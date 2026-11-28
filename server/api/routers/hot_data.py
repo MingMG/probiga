@@ -5502,6 +5502,129 @@ def quant_daily_review(
         }
 
 
+_SECTOR_FLOW_INTRADAY_CACHE: dict[tuple[str, str], dict] = {}
+
+
+def _sector_flow_sample_times(trade_date: str) -> list[str]:
+    times = [f"{trade_date} 09:31:00"]
+    for h, m_start, m_end in ((9, 35, 55), (10, 0, 55), (11, 0, 30), (13, 5, 55), (14, 0, 55), (15, 0, 0)):
+        for m in range(m_start, m_end + 1, 5):
+            times.append(f"{trade_date} {h:02d}:{m:02d}:00")
+    return times
+
+
+@router.get("/hot-data/daily-review/sector-flow-intraday")
+def daily_review_sector_flow_intraday(
+    review_date: str = Query(default_factory=lambda: date.today().isoformat()),
+    level: str = Query(default="sw2"),
+):
+    """Intraday cumulative main net capital flow curves for top inflow/outflow SW industries."""
+    from collections import defaultdict
+    from sqlalchemy import bindparam, text as sa_text
+
+    target = str(review_date or "")[:10]
+    try:
+        date.fromisoformat(target)
+    except ValueError:
+        return {"status": "invalid_date", "trade_date": target, "series": []}
+    level_key = "sw1" if level == "sw1" else "sw2"
+    ind_type = "申万一级" if level_key == "sw1" else "申万二级"
+    cache_key = (target, level_key)
+    cached = _SECTOR_FLOW_INTRADAY_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        engine = get_engine()
+        with engine.connect() as conn:
+            sw_rows = conn.execute(
+                sa_text("SELECT /*+ MAX_EXECUTION_TIME(8000) */ stock_code, industry_name FROM si_industry_sw WHERE industry_type=:t"),
+                {"t": ind_type},
+            ).fetchall()
+            code_to_ind: dict[str, str] = {}
+            ind_to_codes: dict[str, list[str]] = defaultdict(list)
+            for code, ind in sw_rows:
+                c_str, i_str = str(code), str(ind)
+                code_to_ind[c_str] = i_str
+                ind_to_codes[i_str].append(c_str)
+            daily_rows = conn.execute(
+                sa_text("SELECT /*+ MAX_EXECUTION_TIME(8000) */ stock_code, main_net_inflow FROM sm_stock_capital_flow_daily WHERE trade_date=:d"),
+                {"d": target},
+            ).fetchall()
+            if not daily_rows:
+                return {"status": "empty", "trade_date": target, "level": level_key, "level_label": ind_type, "times": [], "series": []}
+            ind_totals: dict[str, float] = defaultdict(float)
+            for code, val in daily_rows:
+                ind = code_to_ind.get(str(code))
+                if ind and val is not None:
+                    ind_totals[ind] += float(val)
+            ranked = sorted(ind_totals.items(), key=lambda x: x[1], reverse=True)
+            top_in = [x for x in ranked[:8] if x[1] > 0]
+            top_out = [x for x in ranked[-5:] if x[1] < 0]
+            chosen = [(name, "in", total) for name, total in top_in] + [(name, "out", total) for name, total in reversed(top_out)]
+            if not chosen:
+                return {"status": "empty", "trade_date": target, "level": level_key, "level_label": ind_type, "times": [], "series": []}
+
+            ts_list = _sector_flow_sample_times(target)
+            stmt = sa_text(
+                "SELECT /*+ MAX_EXECUTION_TIME(8000) */ DATE_FORMAT(trade_time, '%H:%i') AS hhmm, "
+                "SUM(main_net_inflow) AS net_flow "
+                "FROM sm_stock_capital_flow_min FORCE INDEX (idx_scfm_code_time) "
+                "WHERE stock_code IN :codes AND trade_time IN :ts "
+                "GROUP BY trade_time ORDER BY trade_time"
+            ).bindparams(bindparam("codes", expanding=True), bindparam("ts", expanding=True))
+
+            raw_series: list[tuple[str, str, dict[str, float]]] = []
+            all_hhmm: set[str] = set()
+            for ind_name, direction, _ in chosen:
+                codes = ind_to_codes.get(ind_name) or []
+                if not codes:
+                    continue
+                rows = conn.execute(stmt, {"codes": codes, "ts": ts_list}).fetchall()
+                pts = {str(r[0]): round(float(r[1] or 0) / 1e8, 2) for r in rows}
+                all_hhmm.update(pts.keys())
+                raw_series.append((ind_name, direction, pts))
+
+        if not all_hhmm:
+            return {"status": "empty", "trade_date": target, "level": level_key, "level_label": ind_type, "times": [], "series": []}
+        sorted_times = ["09:30"] + sorted(all_hhmm)
+        series = []
+        for ind_name, direction, pts in raw_series:
+            vals = [0.0]
+            last = 0.0
+            for hhmm in sorted_times[1:]:
+                if hhmm in pts:
+                    last = pts[hhmm]
+                vals.append(last)
+            am_idx = max((i for i, t in enumerate(sorted_times) if t <= "11:30"), default=0)
+            series.append({
+                "name": ind_name,
+                "direction": direction,
+                "final_yi": vals[-1],
+                "am_yi": vals[am_idx],
+                "values": vals,
+            })
+        series.sort(key=lambda s: s["final_yi"], reverse=True)
+        inflows = [s for s in series if s["final_yi"] > 0]
+        outflows = [s for s in series if s["final_yi"] < 0]
+        payload = {
+            "status": "ok",
+            "trade_date": target,
+            "level": level_key,
+            "level_label": ind_type,
+            "times": sorted_times,
+            "series": series,
+            "top_in": {"name": inflows[0]["name"], "value_yi": inflows[0]["final_yi"]} if inflows else None,
+            "top_out": {"name": outflows[-1]["name"], "value_yi": outflows[-1]["final_yi"]} if outflows else None,
+            "top4_in_total_yi": round(sum(s["final_yi"] for s in inflows[:4]), 2) if inflows else 0.0,
+        }
+        if len(_SECTOR_FLOW_INTRADAY_CACHE) >= 32:
+            _SECTOR_FLOW_INTRADAY_CACHE.pop(next(iter(_SECTOR_FLOW_INTRADAY_CACHE)))
+        _SECTOR_FLOW_INTRADAY_CACHE[cache_key] = payload
+        return payload
+    except Exception as exc:
+        return {"status": "error", "trade_date": target, "level": level_key, "series": [], "error": type(exc).__name__}
+
+
 @router.get("/hot-data/research-radar")
 def research_radar(trade_date: str = Query(default=None)):
     """研报/博主/财报趋势雷达，用于网站、早报和晚报统一展示。"""
