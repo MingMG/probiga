@@ -939,6 +939,90 @@
     }
     window._loadReviewSectorFlowChart = _loadReviewSectorFlowChart;
 
+    function _renderUnifiedQuantReview(quantData, researchReports) {
+        var market = jsonF(quantData.market_structure_json, {});
+        var industry = jsonF(quantData.industry_rotation_json, {});
+        var factors = researchReports || {};
+        var df = market.decision_facts || {};
+        var breadth = df.breadth || {};
+        var extremes = df.extremes || {};
+        var prevStr = df.previous_strength || {};
+
+        var cards = [];
+        var upCov = market.up_coverage != null ? (Number(market.up_coverage) * 100).toFixed(1) + '%' : '—';
+        var medRet = market.return_median_pct != null ? (Number(market.return_median_pct) >= 0 ? '+' : '') + Number(market.return_median_pct).toFixed(2) + '%' : '—';
+        var medColor = Number(market.return_median_pct || 0) >= 0 ? '#f87171' : '#34d399';
+        cards.push('<div style="background:#0f172a;border:1px solid #1e293b;border-radius:8px;padding:11px 14px"><div style="font-size:11px;color:#94a3b8">市场广度</div><div style="font-size:18px;font-weight:700;color:' + medColor + ';margin-top:3px">' + escHtml(medRet) + ' <span style="font-size:12px;color:#cbd5e1;font-weight:500">上涨 ' + escHtml(upCov) + '</span></div></div>');
+
+        var extUp = extremes.up_count != null ? extremes.up_count : '—';
+        var extDn = extremes.down_count != null ? extremes.down_count : '—';
+        var prevMean = prevStr.mean_return_pct != null ? (Number(prevStr.mean_return_pct) >= 0 ? '+' : '') + Number(prevStr.mean_return_pct).toFixed(2) + '%' : '—';
+        cards.push('<div style="background:#0f172a;border:1px solid #1e293b;border-radius:8px;padding:11px 14px"><div style="font-size:11px;color:#94a3b8">短线情绪（±7%家数 / 昨强反馈）</div><div style="font-size:16px;font-weight:700;color:#f8fafc;margin-top:3px"><span style="color:#f87171">' + escHtml(String(extUp)) + '</span> / <span style="color:#34d399">' + escHtml(String(extDn)) + '</span> <span style="font-size:12px;color:#93c5fd;font-weight:500">反馈 ' + escHtml(prevMean) + '</span></div></div>');
+
+        var leaders = Array.isArray(industry.leaders) ? industry.leaders.slice(0, 3).map(function(x) { return x.industry_name; }).join(' / ') : '—';
+        var corr = industry.rank_correlation != null ? Number(industry.rank_correlation).toFixed(2) : '—';
+        var rotState = industry.rotation_state || '—';
+        cards.push('<div style="background:#0f172a;border:1px solid #1e293b;border-radius:8px;padding:11px 14px"><div style="font-size:11px;color:#94a3b8">领涨行业与轮动</div><div style="font-size:14px;font-weight:700;color:#fbbf24;margin-top:4px">' + escHtml(leaders) + '</div><div style="font-size:11px;color:#94a3b8;margin-top:2px">' + escHtml(rotState) + ' · 相关系数 ' + escHtml(corr) + '</div></div>');
+
+        var factorItems = Array.isArray(factors.factors) ? factors.factors : [];
+        var styleBits = factorItems.slice(0, 4).filter(function(f) { return f.spread_pct_points != null; }).map(function(f) {
+            var v = Number(f.spread_pct_points);
+            return escHtml(f.label || f.factor_key) + ' <span style="color:' + (v >= 0 ? '#f87171' : '#34d399') + '">' + (v >= 0 ? '+' : '') + v.toFixed(1) + '%</span>';
+        });
+        cards.push('<div style="background:#0f172a;border:1px solid #1e293b;border-radius:8px;padding:11px 14px"><div style="font-size:11px;color:#94a3b8">当日风格因子（Q5-Q1）</div><div style="font-size:12.5px;font-weight:600;color:#e2e8f0;margin-top:4px;line-height:1.5">' + (styleBits.length ? styleBits.join(' · ') : '—') + '</div></div>');
+
+        var out = '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;margin-bottom:14px">' + cards.join('') + '</div>';
+        out += '<div id="review-sector-flow-card" style="margin-bottom:16px"></div>';
+
+        var md = factors.market_decision;
+        if (md && md.status === 'COMPLETE' && typeof md.content === 'string' && md.content.trim()) {
+            var body = md.content.trim();
+            // Strip redundant outer title and timestamp blockquotes already shown at top
+            body = body.replace(/^#\s+A股盘后复盘[^\n]*\n+/, '');
+            body = body.replace(/^(?:>\s*(?:行情日|行情同步|研究生成)[^\n]*\n+)+/, '');
+
+            var limitsSection = '';
+            var limIdx = body.indexOf('\n## 哪些信息还会改变判断');
+            if (limIdx >= 0) {
+                limitsSection = body.slice(limIdx + 1).trim();
+                body = body.slice(0, limIdx).trim();
+            }
+
+            var dtContent = (factors.dragon_tiger_evidence && factors.dragon_tiger_evidence.content) ? String(factors.dragon_tiger_evidence.content).trim() : '';
+            if (dtContent && body.indexOf('龙虎榜交叉核对') === -1) {
+                var insertAt = body.indexOf('\n## 验证与放弃条件');
+                if (insertAt >= 0) {
+                    body = body.slice(0, insertAt) + '\n\n' + dtContent + '\n' + body.slice(insertAt);
+                } else {
+                    body += '\n\n' + dtContent;
+                }
+            }
+
+            out += '<div style="background:#111827;border-radius:8px;padding:22px 24px;font-size:14px;line-height:1.8;color:#cbd5e1;font-family:system-ui,-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif">';
+            out += _renderProReview(body);
+            out += '</div>';
+
+            var rawFacts = String(quantData.compact_review || '').split('\n\n## Codex 解读')[0].trim();
+            if (dtContent && rawFacts.indexOf(dtContent) >= 0) {
+                rawFacts = rawFacts.replace(dtContent, '').trim();
+            }
+            var appendixParts = [];
+            if (limitsSection) appendixParts.push(limitsSection);
+            if (rawFacts) appendixParts.push('## 原始量化统计摘要\n\n' + rawFacts);
+            if (appendixParts.length) {
+                out += '<details style="margin-top:12px;background:#0f172a;border:1px solid #334155;border-radius:8px;padding:12px 16px;color:#94a3b8;font-size:13px">';
+                out += '<summary style="cursor:pointer;font-weight:600;color:#cbd5e1">查看原始量化统计与数据边界说明</summary>';
+                out += '<div style="margin-top:12px;line-height:1.75">' + _renderProReview(appendixParts.join('\n\n')) + '</div></details>';
+            }
+            return out;
+        }
+
+        out += '<div style="background:#111827;border-radius:8px;padding:22px 24px;font-size:14px;line-height:1.75;color:#cbd5e1;font-family:system-ui,-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif">';
+        out += _renderProReview(quantData.compact_review || '');
+        out += '</div>';
+        return out;
+    }
+
     function _renderProReview(text) {
         if (!text) return '';
         // Decode textual entities once, then escape every HTML boundary. This
@@ -7282,10 +7366,7 @@
                         html += '</div>';
                     }
                     if (publishStatus === 'ready') {
-                        html += '<div id="review-sector-flow-card" style="margin-bottom:18px"></div>';
-                        html += '<div style="background:#111827;border-radius:8px;padding:22px 24px;font-size:14px;line-height:1.75;color:#cbd5e1;font-family:system-ui,-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif">';
-                        html += _renderProReview(quantData.compact_review || '');
-                        html += '</div>';
+                        html += _renderUnifiedQuantReview(quantData, researchReports);
                         var morning = researchReports.early_briefing;
                         if (morning && morning.status === 'COMPLETE' && morning.report_kind === 'briefing' &&
                                 String(morning.review_date || '').slice(0, 10) === String(reviewDate).slice(0, 10) &&

@@ -87,7 +87,7 @@ def _interpret(engine, digest, *, kind, target, context, now):
     if remaining:
         rules = before + remaining + after
     schema = draft_json_schema()
-    instruction = "你是本报告的唯一解读模型。根据提供的量化事实分析，缺失材料如实说明，文字精炼直接，减少重复免责套话。"
+    instruction = "你是本报告的唯一解读模型。请用自然、凝练的资深交易搭档口吻写作，像面对面讲盘一样直接给出结论与应对，不要堆砌重复的免责套话（系统已在页底统一展示数据边界）。"
     instruction += "市场与情绪中须直接引用index_prices主要指数涨跌幅，并结合factor_style因子横截面差说明当日风格（如超跌高弹性反抽还是趋势股领涨）。"
     instruction += "结合sector_rotation（领涨与领跌/垫底阵营及排名相关系数）、market_decliners（逆势下跌活跃股）与events（盘中消息事件，若为空则如实说明），解释板块间的跷跷板联动关系以及为什么涨这些、跌那些。"
     instruction += "主线与个股观察中，结合technical_indicators的均线、return_20d_pct、return_60d_pct与drawdown_from_60d_high_pct区分超跌反抽（距60日高点深跌、套牢盘重）还是右侧突破（站上均线、套牢盘轻）。"
