@@ -732,6 +732,213 @@
             if (tabPro) { tabPro.style.background = '#1e1e1e'; tabPro.style.color = '#888'; tabPro.style.fontWeight = 'normal'; }
         }
     };
+    var _reviewSectorFlowState = { date: '', level: 'sw2', session: 'all', data: null };
+
+    function _loadReviewSectorFlowChart(reviewDate, level, session) {
+        var box = document.getElementById('review-sector-flow-card');
+        if (!box || !reviewDate) return;
+        level = level || 'sw2';
+        session = session || 'all';
+        _reviewSectorFlowState.date = reviewDate;
+        _reviewSectorFlowState.level = level;
+        _reviewSectorFlowState.session = session;
+        if (_reviewSectorFlowState.data && _reviewSectorFlowState.data.trade_date === reviewDate && _reviewSectorFlowState.data.level === level) {
+            _renderReviewSectorFlowCard(box, _reviewSectorFlowState.data, session);
+            return;
+        }
+        box.innerHTML = '<div style="background:linear-gradient(180deg,#0b172e 0%,#0f1e3a 100%);border:1px solid #1e3a5f;border-radius:10px;padding:16px 20px;color:#93c5fd;font-size:13px">正在加载 ' + escHtml(reviewDate) + ' 板块分时主力资金流向...</div>';
+        fetch('/api/hot-data/daily-review/sector-flow-intraday?review_date=' + encodeURIComponent(reviewDate) + '&level=' + encodeURIComponent(level))
+            .then(function(r) { return r.json(); })
+            .then(function(res) {
+                var targetBox = document.getElementById('review-sector-flow-card');
+                if (!targetBox || _reviewSectorFlowState.date !== reviewDate || _reviewSectorFlowState.level !== level) return;
+                if (!res || res.status !== 'ok' || !Array.isArray(res.series) || !res.series.length) {
+                    targetBox.innerHTML = '<div style="background:#0f172a;border:1px solid #334155;border-radius:8px;padding:12px 16px;color:#94a3b8;font-size:12px">' + escHtml(reviewDate) + ' 暂无分钟级板块主力资金流向数据。</div>';
+                    return;
+                }
+                _reviewSectorFlowState.data = res;
+                _renderReviewSectorFlowCard(targetBox, res, _reviewSectorFlowState.session);
+            })
+            .catch(function() {
+                var targetBox = document.getElementById('review-sector-flow-card');
+                if (targetBox) targetBox.innerHTML = '';
+            });
+    }
+
+    function _renderReviewSectorFlowCard(box, payload, session) {
+        var allTimes = payload.times || [];
+        var idxs = [];
+        for (var i = 0; i < allTimes.length; i++) {
+            var t = allTimes[i];
+            if (session === 'am' && t > '11:30') continue;
+            if (session === 'pm' && t < '13:00') continue;
+            idxs.push(i);
+        }
+        if (idxs.length < 2) {
+            idxs = allTimes.map(function(_, idx) { return idx; });
+        }
+        var times = idxs.map(function(idx) { return allTimes[idx]; });
+        var baseIdx = session === 'pm' ? Math.max(0, idxs[0] - 1) : 0;
+        var series = (payload.series || []).map(function(s) {
+            var baseVal = session === 'pm' ? Number(s.values[baseIdx] || 0) : 0;
+            var vals = idxs.map(function(idx) { return Number((Number(s.values[idx] || 0) - baseVal).toFixed(2)); });
+            return { name: s.name, direction: s.direction, values: vals, endVal: vals[vals.length - 1] };
+        });
+        series.sort(function(a, b) { return b.endVal - a.endVal; });
+
+        var palette = ['#ff5a5f', '#22d3ee', '#fbbf24', '#fb923c', '#a78bfa', '#38bdf8', '#f472b6', '#34d399', '#60a5fa', '#c084fc', '#4ade80', '#2dd4bf', '#94a3b8'];
+        var minV = 0, maxV = 0;
+        series.forEach(function(s) {
+            s.values.forEach(function(v) {
+                if (v < minV) minV = v;
+                if (v > maxV) maxV = v;
+            });
+        });
+        var pad = Math.max(5, (maxV - minV) * 0.12);
+        maxV = Math.ceil((maxV + pad) / 5) * 5;
+        minV = Math.floor((minV - pad) / 5) * 5;
+        if (maxV <= minV) { maxV = 10; minV = -10; }
+
+        var W = 920, H = 430, ML = 58, MR = 185, MT = 22, MB = 36;
+        var plotW = W - ML - MR, plotH = H - MT - MB;
+        function xAt(i) { return ML + (times.length > 1 ? (i / (times.length - 1)) * plotW : 0); }
+        function yAt(v) { return MT + ((maxV - v) / (maxV - minV)) * plotH; }
+
+        var dParts = String(payload.trade_date || '').split('-');
+        var dateLabel = dParts.length === 3 ? (Number(dParts[1]) + '月' + Number(dParts[2]) + '日') : payload.trade_date;
+        var sessionLabel = session === 'am' ? '上午' : session === 'pm' ? '午后增量' : '全天';
+        var inflows = series.filter(function(s) { return s.endVal > 0; });
+        var outflows = series.filter(function(s) { return s.endVal < 0; });
+        var topIn = inflows.length ? inflows[0] : null;
+        var topOut = outflows.length ? outflows[outflows.length - 1] : null;
+        var top4Sum = inflows.slice(0, 4).reduce(function(acc, s) { return acc + s.endVal; }, 0);
+
+        var gridSvg = '';
+        var ticks = 5;
+        for (var g = 0; g <= ticks; g++) {
+            var tv = minV + ((maxV - minV) * g) / ticks;
+            var ty = yAt(tv);
+            gridSvg += '<line x1="' + ML + '" y1="' + ty.toFixed(1) + '" x2="' + (W - MR) + '" y2="' + ty.toFixed(1) + '" stroke="#1e3a5f" stroke-width="1" stroke-dasharray="3,4"/>';
+            gridSvg += '<text x="' + (ML - 8) + '" y="' + (ty + 4).toFixed(1) + '" text-anchor="end" fill="#7ea1c4" font-size="11">' + (tv > 0 ? '+' : '') + tv.toFixed(0) + '</text>';
+        }
+        var yZero = yAt(0);
+        gridSvg += '<line x1="' + ML + '" y1="' + yZero.toFixed(1) + '" x2="' + (W - MR) + '" y2="' + yZero.toFixed(1) + '" stroke="#475569" stroke-width="1.3"/>';
+
+        var xTickTargets = session === 'am' ? ['09:30', '10:00', '10:30', '11:00', '11:30'] : session === 'pm' ? ['13:00', '13:30', '14:00', '14:30', '15:00'] : ['09:30', '10:30', '11:30', '14:00', '15:00'];
+        xTickTargets.forEach(function(lbl) {
+            var idx = times.indexOf(lbl);
+            if (idx >= 0) {
+                var tx = xAt(idx);
+                gridSvg += '<text x="' + tx.toFixed(1) + '" y="' + (H - 12) + '" text-anchor="middle" fill="#7ea1c4" font-size="11">' + lbl + '</text>';
+            }
+        });
+
+        var linesSvg = '';
+        var labelItems = [];
+        series.forEach(function(s, idx) {
+            var color = palette[idx % palette.length];
+            var pts = s.values.map(function(v, i) { return xAt(i).toFixed(1) + ',' + yAt(v).toFixed(1); }).join(' ');
+            var strokeW = idx < 3 || idx >= series.length - 2 ? 2.2 : 1.5;
+            linesSvg += '<polyline fill="none" stroke="' + color + '" stroke-width="' + strokeW + '" stroke-linejoin="round" stroke-linecap="round" points="' + pts + '"/>';
+            var endX = xAt(s.values.length - 1), endY = yAt(s.endVal);
+            linesSvg += '<circle cx="' + endX.toFixed(1) + '" cy="' + endY.toFixed(1) + '" r="3.2" fill="' + color + '"/>';
+            labelItems.push({ name: s.name, val: s.endVal, y: endY, rawY: endY, color: color });
+        });
+
+        // De-overlap right-side labels
+        labelItems.sort(function(a, b) { return a.y - b.y; });
+        var minGap = 17;
+        for (var k = 1; k < labelItems.length; k++) {
+            if (labelItems[k].y - labelItems[k - 1].y < minGap) {
+                labelItems[k].y = labelItems[k - 1].y + minGap;
+            }
+        }
+        var maxLabelY = H - MB + 4;
+        if (labelItems.length && labelItems[labelItems.length - 1].y > maxLabelY) {
+            var overflow = labelItems[labelItems.length - 1].y - maxLabelY;
+            labelItems[labelItems.length - 1].y = maxLabelY;
+            for (var k2 = labelItems.length - 2; k2 >= 0; k2--) {
+                if (labelItems[k2 + 1].y - labelItems[k2].y < minGap) {
+                    labelItems[k2].y = labelItems[k2 + 1].y - minGap;
+                }
+            }
+        }
+        var labelsSvg = '';
+        var endX0 = xAt(times.length - 1);
+        labelItems.forEach(function(it) {
+            var sign = it.val >= 0 ? '+' : '';
+            if (Math.abs(it.y - it.rawY) > 2) {
+                labelsSvg += '<line x1="' + (endX0 + 4).toFixed(1) + '" y1="' + it.rawY.toFixed(1) + '" x2="' + (endX0 + 12).toFixed(1) + '" y2="' + it.y.toFixed(1) + '" stroke="' + it.color + '" stroke-width="0.8" opacity="0.6"/>';
+            }
+            labelsSvg += '<text x="' + (endX0 + 14).toFixed(1) + '" y="' + (it.y + 4).toFixed(1) + '" fill="' + it.color + '" font-size="11.5" font-weight="600">' + escHtml(it.name) + ' ' + sign + it.val.toFixed(1) + '亿</text>';
+        });
+
+        function btnStyle(active) {
+            return 'padding:3px 9px;border-radius:12px;border:1px solid ' + (active ? '#f97316' : '#334155') + ';background:' + (active ? '#f97316' : '#13233f') + ';color:' + (active ? '#fff' : '#cbd5e1') + ';font-size:11px;cursor:pointer;margin-left:4px';
+        }
+        var headline = topIn
+            ? ('前四流入板块吸金 <span style="color:#fb923c">' + top4Sum.toFixed(1) + '亿</span>！' + escHtml(topIn.name) + ' <span style="color:#ff5a5f">' + (topIn.endVal >= 0 ? '+' : '') + topIn.endVal.toFixed(1) + '亿</span> 领跑')
+            : (escHtml(dateLabel) + ' ' + escHtml(payload.level_label || '') + ' 主力资金流向');
+
+        var html = '<div style="background:linear-gradient(180deg,#091428 0%,#0d1b34 100%);border:1px solid #1e3a5f;border-radius:10px;padding:18px 20px;color:#e2e8f0;position:relative">';
+        html += '<div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:10px;margin-bottom:8px">';
+        html += '<div><div style="font-size:13px;color:#93c5fd;font-weight:600">' + escHtml(dateLabel) + escHtml(sessionLabel) + '主力流向 · ' + escHtml(payload.level_label || '申万二级') + '（单位：亿元）</div>';
+        html += '<div style="font-size:18px;font-weight:700;color:#f8fafc;margin-top:4px">' + headline + '</div></div>';
+        html += '<div style="display:flex;flex-wrap:wrap;align-items:center">';
+        html += '<button onclick="_loadReviewSectorFlowChart(\'' + escAttr(payload.trade_date) + '\',\'' + escAttr(payload.level) + '\',\'all\')" style="' + btnStyle(session === 'all') + '">全天</button>';
+        html += '<button onclick="_loadReviewSectorFlowChart(\'' + escAttr(payload.trade_date) + '\',\'' + escAttr(payload.level) + '\',\'am\')" style="' + btnStyle(session === 'am') + '">上午</button>';
+        html += '<button onclick="_loadReviewSectorFlowChart(\'' + escAttr(payload.trade_date) + '\',\'' + escAttr(payload.level) + '\',\'pm\')" style="' + btnStyle(session === 'pm') + '">午后增量</button>';
+        html += '<span style="margin:0 4px;color:#334155">|</span>';
+        html += '<button onclick="_loadReviewSectorFlowChart(\'' + escAttr(payload.trade_date) + '\',\'sw2\',\'' + escAttr(session) + '\')" style="' + btnStyle(payload.level === 'sw2') + '">申万二级</button>';
+        html += '<button onclick="_loadReviewSectorFlowChart(\'' + escAttr(payload.trade_date) + '\',\'sw1\',\'' + escAttr(session) + '\')" style="' + btnStyle(payload.level === 'sw1') + '">申万一级</button>';
+        html += '</div></div>';
+
+        html += '<div id="review-sector-flow-wrap" style="position:relative;width:100%;overflow-x:auto">';
+        html += '<svg id="review-sector-flow-svg" viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;max-width:' + W + 'px;height:auto;display:block;margin:0 auto">';
+        html += gridSvg + linesSvg + labelsSvg;
+        html += '<line id="review-sf-cursor" x1="0" y1="' + MT + '" x2="0" y2="' + (H - MB) + '" stroke="#93c5fd" stroke-width="1" stroke-dasharray="3,3" style="display:none"/>';
+        html += '<rect id="review-sf-hit" x="' + ML + '" y="' + MT + '" width="' + plotW + '" height="' + plotH + '" fill="transparent" style="cursor:crosshair"/>';
+        html += '</svg>';
+        html += '<div id="review-sf-tip" style="display:none;position:absolute;top:10px;left:14px;background:rgba(9,20,40,0.94);border:1px solid #38bdf8;border-radius:8px;padding:8px 11px;font-size:11.5px;line-height:1.55;pointer-events:none;z-index:10;min-width:165px"></div>';
+        html += '</div>';
+
+        html += '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;margin-top:10px">';
+        html += '<div style="background:#10223f;border:1px solid #26436e;border-radius:8px;padding:9px 14px;text-align:center;font-size:13px">流入第一：' + (topIn ? '<b style="color:#ff5a5f">' + escHtml(topIn.name) + ' +' + topIn.endVal.toFixed(1) + '亿</b>' : '—') + '</div>';
+        html += '<div style="background:#10223f;border:1px solid #26436e;border-radius:8px;padding:9px 14px;text-align:center;font-size:13px">流出第一：' + (topOut ? '<b style="color:#34d399">' + escHtml(topOut.name) + ' ' + topOut.endVal.toFixed(1) + '亿</b>' : '—') + '</div>';
+        html += '</div></div>';
+        box.innerHTML = html;
+
+        var hit = document.getElementById('review-sf-hit');
+        var cursor = document.getElementById('review-sf-cursor');
+        var tip = document.getElementById('review-sf-tip');
+        var svgEl = document.getElementById('review-sector-flow-svg');
+        if (hit && cursor && tip && svgEl) {
+            hit.addEventListener('mousemove', function(ev) {
+                var rect = svgEl.getBoundingClientRect();
+                var sx = ((ev.clientX - rect.left) / rect.width) * W;
+                var idx = Math.round(((sx - ML) / plotW) * (times.length - 1));
+                idx = Math.max(0, Math.min(times.length - 1, idx));
+                var cx = xAt(idx);
+                cursor.setAttribute('x1', cx.toFixed(1));
+                cursor.setAttribute('x2', cx.toFixed(1));
+                cursor.style.display = 'block';
+                var snap = series.map(function(s, si) { return { name: s.name, v: s.values[idx], c: palette[si % palette.length] }; });
+                snap.sort(function(a, b) { return b.v - a.v; });
+                var rowsHtml = '<div style="font-weight:700;color:#93c5fd;margin-bottom:4px">' + escHtml(payload.trade_date + ' ' + times[idx]) + '</div>';
+                snap.slice(0, 5).concat(snap.slice(-3)).forEach(function(item) {
+                    rowsHtml += '<div style="display:flex;justify-content:space-between;gap:12px"><span style="color:' + item.c + '">' + escHtml(item.name) + '</span><span>' + (item.v >= 0 ? '+' : '') + item.v.toFixed(1) + '亿</span></div>';
+                });
+                tip.innerHTML = rowsHtml;
+                tip.style.display = 'block';
+            });
+            hit.addEventListener('mouseleave', function() {
+                cursor.style.display = 'none';
+                tip.style.display = 'none';
+            });
+        }
+    }
+    window._loadReviewSectorFlowChart = _loadReviewSectorFlowChart;
+
     function _renderProReview(text) {
         if (!text) return '';
         // Decode textual entities once, then escape every HTML boundary. This
@@ -7075,6 +7282,7 @@
                         html += '</div>';
                     }
                     if (publishStatus === 'ready') {
+                        html += '<div id="review-sector-flow-card" style="margin-bottom:18px"></div>';
                         html += '<div style="background:#111827;border-radius:8px;padding:22px 24px;font-size:14px;line-height:1.75;color:#cbd5e1;font-family:system-ui,-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif">';
                         html += _renderProReview(quantData.compact_review || '');
                         html += '</div>';
@@ -7111,6 +7319,9 @@
                         html += '</tbody></table></div></details>';
                     }
                     c.innerHTML = html;
+                    if (publishStatus === 'ready') {
+                        _loadReviewSectorFlowChart(String(reviewDate).slice(0, 10), 'sw2', 'all');
+                    }
                     return;
                 }
 
