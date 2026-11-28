@@ -170,16 +170,53 @@ def compute_technical_facts(rows: Iterable[Mapping[str, Any]], *, trade_date,
             blocking = True
         prices.append(values)
     positions = {day: index for index, day in enumerate(calendar or [])}
+    last_discontinuity = -1
     for index in range(1, len(records)):
         if calendar and positions.get(parsed[index], -999) != positions.get(parsed[index - 1], -999) + 1:
             continue  # A known missing session is a coverage gap, not an ex-dividend diagnosis.
         previous, current = prices[index - 1]["close"], prices[index]["pre_close"]
         if previous is not None and current is not None and not math.isclose(previous, current, rel_tol=1e-8, abs_tol=1e-8):
             issue("previous_close_discontinuity_pending_verification", trade_date=parsed[index], previous_close=previous, pre_close=current)
+            last_discontinuity = index
             blocking = True
     volumes = [_number(row.get("volume")) for row in records]
     coverage["volume_missing_or_invalid_rows"] = sum(value is None or value < 0 for value in volumes)
     if blocking:
+        issue_codes = {item["code"] for item in issues}
+        if last_discontinuity >= 0 and issue_codes <= {"previous_close_discontinuity_pending_verification", "history_dates_missing"}:
+            tail_prices = prices[last_discontinuity:]
+            tail_parsed = parsed[last_discontinuity:]
+            tail_count = len(tail_prices)
+            if calendar:
+                tail_count = 0
+                obs = set(tail_parsed)
+                for day in reversed(calendar):
+                    if day not in obs or day < tail_parsed[0]:
+                        break
+                    tail_count += 1
+                tail_prices = tail_prices[-tail_count:] if tail_count else []
+            if tail_count >= 5:
+                tail_closes = [row["close"] for row in tail_prices]
+                tail_info: dict[str, Any] = {"status": "OBSERVED", "contiguous_days": tail_count, "start_date": tail_parsed[-tail_count]}
+                for period in MA_WINDOWS:
+                    if tail_count >= period:
+                        mval = _mean(tail_closes[-period:])
+                        if mval is not None and mval > 0:
+                            tail_info["ma" + str(period)] = mval
+                            tail_info["ma" + str(period) + "_deviation_pct"] = (tail_closes[-1] / mval - 1) * 100
+                if tail_count >= 21 and tail_closes[-21] > 0:
+                    tail_info["return_20d_pct"] = _number((tail_closes[-1] / tail_closes[-21] - 1) * 100)
+                if tail_count >= 61 and tail_closes[-61] > 0:
+                    tail_info["return_60d_pct"] = _number((tail_closes[-1] / tail_closes[-61] - 1) * 100)
+                if tail_count >= 60:
+                    h60 = max(row["high"] for row in tail_prices[-60:])
+                    if h60 > 0:
+                        tail_info["drawdown_from_60d_high_pct"] = _number((tail_closes[-1] / h60 - 1) * 100)
+                elif tail_count >= 20:
+                    h20 = max(row["high"] for row in tail_prices[-20:])
+                    if h20 > 0:
+                        tail_info["drawdown_from_recent_high_pct"] = _number((tail_closes[-1] / h20 - 1) * 100)
+                result["post_discontinuity_tail"] = tail_info
         return result
     coverage["price_status"] = "OBSERVED"
     count = len(records)

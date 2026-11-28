@@ -427,6 +427,14 @@ def build_packet(digest: dict, *, report_kind: str, next_trade_date: str, contex
             values.update(history=history, history_count=len(history))
         if (row.get("amount_quality") or {}).get("status") == "OBSERVED":
             values.update(measurements(row, ("amount",)))
+        elif _number(row.get("amount_display")) is not None:
+            values["amount_display"] = _number(row.get("amount_display"))
+        concept_tags = [t.strip() for t in str(row.get("concept_tag") or "").replace("；", ";").split(";") if t.strip()][:3]
+        if concept_tags:
+            values["concept_tags"] = concept_tags
+        sw_inds = [str(x).strip() for x in (row.get("sw_industries") or []) if str(x).strip()][:2]
+        if sw_inds:
+            values["sw_industries"] = sw_inds
         heat = row.get("heat_ranks") or {}
         for key in ("fused", "ths"):
             if _number(heat.get(key)) is not None:
@@ -504,6 +512,18 @@ def build_packet(digest: dict, *, report_kind: str, next_trade_date: str, contex
                     for name, fields in (("ma", ("ma5", "ma10", "ma20", "ma60")), ("macd", ("macd_dif",)),
                                         ("kdj", ("kdj_k",)), ("volume", ("volume_ratio5", "volume_ratio20"))):
                         technical_counts[name + "_stock_count"] += int(any(field in values for field in fields))
+            elif valid_baseline and isinstance(row.get("post_discontinuity_tail"), dict) and row["post_discontinuity_tail"].get("status") == "OBSERVED":
+                tail = row["post_discontinuity_tail"]
+                tail_vals = measurements(tail, ("ma5", "ma10", "ma20", "ma60", "ma5_deviation_pct", "ma10_deviation_pct",
+                                                "ma20_deviation_pct", "ma60_deviation_pct", "return_20d_pct", "return_60d_pct",
+                                                "drawdown_from_60d_high_pct", "drawdown_from_recent_high_pct"))
+                if tail_vals:
+                    tail_vals["contiguous_days"] = int(tail.get("contiguous_days") or 0)
+                    card("market_measurement", "technical_indicators", tail_vals, eid, row.get("source"),
+                         scope="post_discontinuity_continuous_tail", trade_date=baseline_day, window="closed_daily_baseline",
+                         source_snapshot_sha256=row.get("source_snapshot_sha256") or "", acquired_at=technical.get("acquired_at"))
+                    if kind == "stock":
+                        technical_counts["ma_stock_count"] += int(any(f in tail_vals for f in ("ma5", "ma10", "ma20", "ma60")))
             absent = [name for name, fields in (("MA", ("ma5", "ma10", "ma20", "ma60")),
                       ("MACD", ("macd_dif",)), ("KDJ", ("kdj_k",)), ("日成交量比", ("volume_ratio5", "volume_ratio20")))
                       if not any(field in values for field in fields)]
@@ -848,6 +868,32 @@ def validate_draft(raw: str, packet: dict) -> dict:
     return draft
 
 
+def _seat_profile(seats: list[dict], total_buy: float) -> str:
+    """Summarize public seat structure (northbound / institution / Lhasa / active broker) without inventing hidden identities."""
+    if not seats:
+        return ""
+    tags: list[str] = []
+    for seat in seats:
+        name = str(seat.get("name") or "")
+        net = float(seat.get("a_net_amount") or 0)
+        if "股通专用" in name:
+            tags.append(f"北向通道({'净买' if net >= 0 else '净卖'}{_format('a_net_amount', abs(net))})")
+        elif "机构专用" in name:
+            tags.append(f"机构席位({'净买' if net >= 0 else '净卖'}{_format('a_net_amount', abs(net))})")
+        elif "拉萨" in name:
+            tags.append("拉萨系席位")
+    top_buy = max((float(s.get("a_buy_amount") or 0) for s in seats), default=0.0)
+    ratio = (top_buy / total_buy) if total_buy > 0 else 0.0
+    if ratio >= 0.45:
+        structure = f"买一主导（占榜内总买 {ratio * 100:.0f}%，注意次日大资金分歧兑现）"
+    elif len(seats) >= 2:
+        structure = f"多路席位合力（最大单席占榜内总买 {ratio * 100:.0f}%）"
+    else:
+        structure = ""
+    parts = [p for p in [structure, "、".join(dict.fromkeys(tags)) if tags else "以券商活跃营业部为主"] if p]
+    return "；".join(parts)
+
+
 def render_dragon_tiger(packet: dict) -> str:
     """Render verified disclosure facts independently of model interpretation."""
     lines = []
@@ -856,6 +902,10 @@ def render_dragon_tiger(packet: dict) -> str:
     if dragon_facts:
         price_by_entity = {
             item["entity_id"]: item["values"].get("change_pct")
+            for item in packet["facts"].values() if item.get("metric") == "stock_prices"
+        }
+        amount_by_entity = {
+            item["entity_id"]: item["values"].get("amount") or item["values"].get("amount_display")
             for item in packet["facts"].values() if item.get("metric") == "stock_prices"
         }
 
@@ -875,13 +925,25 @@ def render_dragon_tiger(packet: dict) -> str:
             values = fact["values"]
             sector_names = "、".join(packet["entities"][key]["name"] for key in entity.get("sector_ids", []))
             price = price_by_entity.get(fact["entity_id"])
+            stock_amt = amount_by_entity.get(fact["entity_id"])
+            net_val = float(values["a_net_amount"])
+            buy_val = float(values["a_buy_amount"])
+            net_pct_text = f"（占全天成交 {abs(net_val) / float(stock_amt) * 100:.1f}%）" if stock_amt and float(stock_amt) > 0 else ""
             lines += [f"**{entity['name']}（{entity['code']}）**" + (f"｜关联方向：{sector_names}" if sector_names else ""), "",
                       f"[查看同日龙虎榜席位](/?tab=alist&trade_date={task['review_date']}&stock_code={entity['code']}&reason={quote(str(values['reason']), safe='')})",
                       "当日涨跌：" + _format("change_pct", price) + "；上榜原因：" + str(values["reason"]),
-                      "榜内买入 " + _format("a_buy_amount", values["a_buy_amount"]) + "；卖出 " + _format("a_sell_amount", values["a_sell_amount"]) + "；净额 " + _format("a_net_amount", values["a_net_amount"]) + "。"]
-            if price is not None and "日" in str(values["reason"]) and not any(word in str(values["reason"]) for word in ("连续", "累计")):
-                relation = "价格与榜内净额方向一致" if price * values["a_net_amount"] > 0 else "价格与榜内净额方向背离" if price * values["a_net_amount"] < 0 else "方向关系待确认"
-                lines.append("交叉观察：" + relation + "。")
+                      "榜内买入 " + _format("a_buy_amount", values["a_buy_amount"]) + "；卖出 " + _format("a_sell_amount", values["a_sell_amount"]) + "；净额 " + _format("a_net_amount", values["a_net_amount"]) + net_pct_text + "。"]
+            is_single_day = price is not None and "日" in str(values["reason"]) and not any(word in str(values["reason"]) for word in ("连续", "累计"))
+            if is_single_day:
+                relation = "价格与榜内净额方向一致" if price * net_val > 0 else "价格与榜内净额方向背离" if price * net_val < 0 else "方向关系待确认"
+                profile = _seat_profile(values["seats"], buy_val)
+                lines.append("交叉观察：" + relation + (f"；席位结构：{profile}。" if profile else "。"))
+                if price > 0 and net_val > 0:
+                    lines.append("次日博弈看点：单日放量涨停且榜内大额净买，次日重点观察竞价溢价与前30分钟分歧承接，若高开过多且无承接防获利盘兑现。")
+                elif price > 0 and net_val < 0:
+                    lines.append("次日博弈看点：上涨但榜内净卖出（筹码分歧/兑现），次日需谨防接力不足回落，必须以分歧转一致确认。")
+                elif price < 0 and net_val < 0:
+                    lines.append("次日博弈看点：下跌与榜内净卖出同向，短线抛压未释放前不轻易左侧抄底。")
             else:
                 lines.append("多日累计披露窗不与单日涨跌混判。")
             for seat in values["seats"]:
@@ -897,7 +959,9 @@ def render_watch_pool_table(packet: dict) -> str:
     price_cards = [fact for fact in packet["facts"].values() if fact.get("metric") == "stock_prices"]
     if not price_cards:
         return ""
+    task = packet["task"]
     tech_by_eid = {fact["entity_id"]: fact["values"] for fact in packet["facts"].values() if fact.get("metric") == "technical_indicators"}
+    theme_chg_by_eid = {fact["entity_id"]: fact["values"].get("change_pct") for fact in packet["facts"].values() if fact.get("metric") == "theme_prices"}
     lhb_by_eid: dict[str, list[dict]] = {}
     for fact in packet["facts"].values():
         if fact.get("metric") == "dragon_tiger_disclosure":
@@ -905,22 +969,26 @@ def render_watch_pool_table(packet: dict) -> str:
 
     def _classify(prices: dict, tech: dict) -> str:
         dd60 = tech.get("drawdown_from_60d_high_pct")
+        if dd60 is None:
+            dd60 = tech.get("drawdown_from_recent_high_pct")
         ret20 = tech.get("return_20d_pct")
         dev20 = tech.get("ma20_deviation_pct")
         c = prices.get("close") or prices.get("price")
-        ma20, ma60 = tech.get("ma20"), tech.get("ma60")
+        ma5, ma20, ma60 = tech.get("ma5"), tech.get("ma20"), tech.get("ma60")
         if dev20 is not None and dev20 >= 35:
             return "高位加速/谨防过热"
         if dd60 is not None and dd60 <= -30:
             if c is not None and ma20 is not None and c < ma20:
                 return "深跌反抽（仍在MA20下方）"
             return "超跌修复（上方套牢盘重）"
-        if dd60 is not None and dd60 >= -10 and c is not None and ma60 is not None and c > ma60:
+        if dd60 is not None and dd60 >= -10 and c is not None and ((ma60 is not None and c > ma60) or (ma20 is not None and c > ma20)):
             return "右侧主升/套牢盘轻"
         if ret20 is not None and ret20 >= 20:
             return "短线强势"
         if c is not None and ma20 is not None and c >= ma20:
             return "站上MA20观察"
+        if c is not None and ma5 is not None and c >= ma5:
+            return "站上MA5观察"
         return "常规观察"
 
     rows = []
@@ -929,13 +997,27 @@ def render_watch_pool_table(packet: dict) -> str:
         entity = packet["entities"][eid]
         v = card["values"]
         t = tech_by_eid.get(eid) or {}
-        sectors = "、".join(packet["entities"][sid]["name"] for sid in entity.get("sector_ids", [])) or "-"
+        # Show primary surging sector with its today's return, plus other concepts/SW industry
+        matched_sectors = []
+        for sid in entity.get("sector_ids", []):
+            sname = packet["entities"][sid]["name"]
+            schg = theme_chg_by_eid.get(sid)
+            matched_sectors.append((schg if schg is not None else -999.0, sname, schg))
+        matched_sectors.sort(key=lambda x: x[0], reverse=True)
+        sector_parts = [f"**{name}**({chg:+.1f}%)" if chg is not None else name for _, name, chg in matched_sectors]
+        seen_names = {name for _, name, _ in matched_sectors}
+        extra_tags = [tag for tag in (v.get("sw_industries") or []) + (v.get("concept_tags") or []) if tag not in seen_names][:2]
+        sectors = "、".join(sector_parts) + (f" · {'/'.join(extra_tags)}" if extra_tags else "")
+        sectors = sectors or "-"
+
         close_val = v.get("close") if v.get("close") is not None else v.get("price")
         ret1d = _format("change_pct", v.get("change_pct")) if v.get("change_pct") is not None else "-"
         ret5d = _format("cumulative_return_5d_pct", v.get("cumulative_return_5d_pct")) if v.get("cumulative_return_5d_pct") is not None else "-"
         ret20d = _format("return_20d_pct", t.get("return_20d_pct")) if t.get("return_20d_pct") is not None else "-"
-        dd60 = _format("drawdown_from_60d_high_pct", t.get("drawdown_from_60d_high_pct")) if t.get("drawdown_from_60d_high_pct") is not None else "-"
-        amt = _format("amount", v.get("amount")) if v.get("amount") is not None else "-"
+        dd_val = t.get("drawdown_from_60d_high_pct") if t.get("drawdown_from_60d_high_pct") is not None else t.get("drawdown_from_recent_high_pct")
+        dd60 = _format("drawdown_from_60d_high_pct", dd_val) if dd_val is not None else "-"
+        amt_val = v.get("amount") if v.get("amount") is not None else v.get("amount_display")
+        amt = _format("amount", amt_val) if amt_val is not None else "-"
         ma_parts = []
         if t.get("ma5") is not None:
             ma_parts.append(f"MA5:{t['ma5']:.2f}")
@@ -945,15 +1027,20 @@ def render_watch_pool_table(packet: dict) -> str:
             ma_parts.append(f"MA60:{t['ma60']:.2f}")
         ma_str = " / ".join(ma_parts) if ma_parts else "-"
         lhb_list = lhb_by_eid.get(eid) or []
-        lhb_str = f"净{_format('a_net_amount', lhb_list[0]['a_net_amount'])}" if lhb_list else "-"
+        if lhb_list:
+            top_lhb = lhb_list[0]
+            lhb_url = f"/?tab=alist&trade_date={task['review_date']}&stock_code={entity['code']}&reason={quote(str(top_lhb['reason']), safe='')}"
+            lhb_str = f"[净{_format('a_net_amount', top_lhb['a_net_amount'])}]({lhb_url})"
+        else:
+            lhb_str = "-"
         tag = _classify(v, t)
-        sort_key = (not bool(entity.get("sector_ids")), -(v.get("amount") or 0), -(v.get("change_pct") or -999))
+        sort_key = (not bool(entity.get("sector_ids")), -(amt_val or 0), -(v.get("change_pct") or -999))
         rows.append((sort_key, f"| {entity['name']}（{entity['code']}） | {sectors} | {_format('close', close_val) if close_val is not None else '-'} | {ret1d} | {ret5d} | {ret20d} | {dd60} | {amt} | {ma_str} | {lhb_str} | {tag} |"))
     rows.sort(key=lambda item: item[0])
     lines = [
         "## 次日观察票池（量化结构总览）",
         "",
-        "| 股票 | 关联方向 | 收盘价 | 当日涨幅 | 近5日 | 近20日 | 距60日高点 | 成交额 | 关键均线 | 龙虎榜 | 结构定性 |",
+        "| 股票 | 关联方向（主涨板块+行业/概念） | 收盘价 | 当日涨幅 | 近5日 | 近20日 | 距高点回撤 | 成交额 | 关键均线 | 龙虎榜（点击查看） | 结构定性 |",
         "|---|---|---|---|---|---|---|---|---|---|---|",
         *[row for _, row in rows],
     ]
