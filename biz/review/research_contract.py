@@ -310,6 +310,43 @@ def build_packet(digest: dict, *, report_kind: str, next_trade_date: str, contex
     close = facts.get("close_position") or {}
     if close.get("evidence_type") == "OBSERVED" and _number(close.get("median")) is not None:
         card("market_measurement", "daily_range", {"close_position_share": close["median"]}, market_id)
+    if not intraday:
+        factor_block = digest.get("factor_validation_json") or {}
+        if factor_block.get("status") == "available":
+            style_values = {}
+            for item in factor_block.get("factors", []):
+                key = str(item.get("factor_key") or item.get("factor") or item.get("key") or "").strip()
+                spread = _number(item.get("spread_pct_points"))
+                if key and spread is not None:
+                    style_values[key + "_spread_pct"] = spread
+            if style_values:
+                card("market_measurement", "factor_style", style_values, market_id, "T-1冻结因子横截面检验", scope="cross_sectional_style_spread")
+        rotation_block = digest.get("industry_rotation_json") or {}
+        if rotation_block.get("status") == "available":
+            leaders = [[str(x["industry_name"]), _number(x.get("median_return_pct"))]
+                       for x in rotation_block.get("leaders", [])[:5] if x.get("industry_name") and _number(x.get("median_return_pct")) is not None]
+            laggards = [[str(x["industry_name"]), _number(x.get("median_return_pct"))]
+                        for x in rotation_block.get("laggards", [])[:5] if x.get("industry_name") and _number(x.get("median_return_pct")) is not None]
+            rot_values = {}
+            if leaders:
+                rot_values["leaders"] = leaders
+            if laggards:
+                rot_values["laggards"] = laggards
+            if rotation_block.get("rotation_state"):
+                rot_values["rotation_state"] = str(rotation_block["rotation_state"])
+            if _number(rotation_block.get("rank_correlation")) is not None:
+                rot_values["rank_correlation"] = _number(rotation_block.get("rank_correlation"))
+            if _number(rotation_block.get("top3_overlap_count")) is not None:
+                rot_values["top3_overlap_count"] = int(rotation_block["top3_overlap_count"])
+            if rot_values:
+                card("market_measurement", "sector_rotation", rot_values, market_id, "申万一级行业轮动与跷跷板", scope="industry_leaders_and_laggards")
+        decliners_block = context.get("decliners") or {}
+        if decliners_block.get("status") == "OBSERVED" and decliners_block.get("rows"):
+            dec_rows = [[str(r.get("stock_code") or ""), str(r.get("short_name") or r.get("stock_code") or ""),
+                         _number(r.get("change_pct")), _number(r.get("amount"))]
+                        for r in decliners_block["rows"][:5] if r.get("stock_code") and _number(r.get("change_pct")) is not None]
+            if dec_rows:
+                card("market_measurement", "market_decliners", {"items": dec_rows}, market_id, "当日活跃逆势下跌样本", scope="active_decliners_ge_3yi")
     amount_quality = market.get("amount_quality") or {}
     amount_state = amount_quality.get("status") if isinstance(amount_quality, dict) else str(amount_quality)
     if amount_state == "OBSERVED":
@@ -442,6 +479,9 @@ def build_packet(digest: dict, *, report_kind: str, next_trade_date: str, contex
                         deviation = _number(ma.get("last_deviation_pct"))
                         if deviation is not None:
                             values["ma" + period + "_deviation_pct"] = deviation
+                price_range = row.get("range") or {}
+                if price_range.get("status") == "OBSERVED":
+                    values.update(measurements(price_range, ("return_20d_pct", "return_60d_pct", "drawdown_from_60d_high_pct")))
                 for name, fields in (("macd", ("dif", "dea", "hist")), ("kdj", ("k", "d", "j"))):
                     indicator = row.get(name) or {}
                     if indicator.get("status") != "OBSERVED":
@@ -814,29 +854,146 @@ def render_dragon_tiger(packet: dict) -> str:
     task = packet["task"]
     dragon_facts = [fact for fact in packet["facts"].values() if fact.get("metric") == "dragon_tiger_disclosure"]
     if dragon_facts:
+        price_by_entity = {
+            item["entity_id"]: item["values"].get("change_pct")
+            for item in packet["facts"].values() if item.get("metric") == "stock_prices"
+        }
+
+        def _sort_key(fact):
+            entity = packet["entities"][fact["entity_id"]]
+            price = price_by_entity.get(fact["entity_id"])
+            has_sector = bool(entity.get("sector_ids"))
+            is_up = price is not None and price > 0
+            net = float(fact["values"].get("a_net_amount") or 0)
+            return (not has_sector, not is_up, -net)
+
+        dragon_facts.sort(key=_sort_key)
         lines += ["## 板块与个股强弱｜龙虎榜交叉核对", "",
-                  "仅核对观察样本的公开披露；不同上榜原因、单日榜和多日累计榜分开列示，不加总为板块或全市场资金流。公开席位名称不证明实际资金身份。", ""]
+                  "仅核对观察样本的公开披露；单日榜与多日累计榜分开列示，不加总为板块或全市场资金流，公开席位名称不证明实际资金身份，也不单独确认龙头。", ""]
         for fact in dragon_facts:
             entity = packet["entities"][fact["entity_id"]]
             values = fact["values"]
             sector_names = "、".join(packet["entities"][key]["name"] for key in entity.get("sector_ids", []))
-            price = next((item["values"].get("change_pct") for item in packet["facts"].values()
-                          if item.get("metric") == "stock_prices" and item.get("entity_id") == fact["entity_id"]), None)
+            price = price_by_entity.get(fact["entity_id"])
             lines += [f"**{entity['name']}（{entity['code']}）**" + (f"｜关联方向：{sector_names}" if sector_names else ""), "",
                       f"[查看同日龙虎榜席位](/?tab=alist&trade_date={task['review_date']}&stock_code={entity['code']}&reason={quote(str(values['reason']), safe='')})",
                       "当日涨跌：" + _format("change_pct", price) + "；上榜原因：" + str(values["reason"]),
                       "榜内买入 " + _format("a_buy_amount", values["a_buy_amount"]) + "；卖出 " + _format("a_sell_amount", values["a_sell_amount"]) + "；净额 " + _format("a_net_amount", values["a_net_amount"]) + "。"]
             if price is not None and "日" in str(values["reason"]) and not any(word in str(values["reason"]) for word in ("连续", "累计")):
                 relation = "价格与榜内净额方向一致" if price * values["a_net_amount"] > 0 else "价格与榜内净额方向背离" if price * values["a_net_amount"] < 0 else "方向关系待确认"
-                lines.append("交叉观察：" + relation + "；不能据此归因涨跌或确认龙头。")
+                lines.append("交叉观察：" + relation + "。")
             else:
-                lines.append("此披露窗口与单日涨跌未证明一致，不判断同日资金支持或背离。")
+                lines.append("多日累计披露窗不与单日涨跌混判。")
             for seat in values["seats"]:
                 lines.append("- 公开席位样本：" + seat["name"] + "，买入 " + _format("a_buy_amount", seat["a_buy_amount"]) + "，卖出 " + _format("a_sell_amount", seat["a_sell_amount"]) + "，净额 " + _format("a_net_amount", seat["a_net_amount"]))
             if not values["seats"]:
                 lines.append("公开席位明细尚无可核验的匹配样本。")
             lines += ["入库时间：" + _time_text(values["received_at"]) + "；来源：东财龙虎榜日表及同原因席位明细。", ""]
     return "\n".join(lines).strip()
+
+
+def render_watch_pool_table(packet: dict) -> str:
+    """Render a scannable observation watch-pool table from verified packet facts."""
+    price_cards = [fact for fact in packet["facts"].values() if fact.get("metric") == "stock_prices"]
+    if not price_cards:
+        return ""
+    tech_by_eid = {fact["entity_id"]: fact["values"] for fact in packet["facts"].values() if fact.get("metric") == "technical_indicators"}
+    lhb_by_eid: dict[str, list[dict]] = {}
+    for fact in packet["facts"].values():
+        if fact.get("metric") == "dragon_tiger_disclosure":
+            lhb_by_eid.setdefault(fact["entity_id"], []).append(fact["values"])
+
+    def _classify(prices: dict, tech: dict) -> str:
+        dd60 = tech.get("drawdown_from_60d_high_pct")
+        ret20 = tech.get("return_20d_pct")
+        dev20 = tech.get("ma20_deviation_pct")
+        c = prices.get("close") or prices.get("price")
+        ma20, ma60 = tech.get("ma20"), tech.get("ma60")
+        if dev20 is not None and dev20 >= 35:
+            return "高位加速/谨防过热"
+        if dd60 is not None and dd60 <= -30:
+            if c is not None and ma20 is not None and c < ma20:
+                return "深跌反抽（仍在MA20下方）"
+            return "超跌修复（上方套牢盘重）"
+        if dd60 is not None and dd60 >= -10 and c is not None and ma60 is not None and c > ma60:
+            return "右侧主升/套牢盘轻"
+        if ret20 is not None and ret20 >= 20:
+            return "短线强势"
+        if c is not None and ma20 is not None and c >= ma20:
+            return "站上MA20观察"
+        return "常规观察"
+
+    rows = []
+    for card in price_cards:
+        eid = card["entity_id"]
+        entity = packet["entities"][eid]
+        v = card["values"]
+        t = tech_by_eid.get(eid) or {}
+        sectors = "、".join(packet["entities"][sid]["name"] for sid in entity.get("sector_ids", [])) or "-"
+        close_val = v.get("close") if v.get("close") is not None else v.get("price")
+        ret1d = _format("change_pct", v.get("change_pct")) if v.get("change_pct") is not None else "-"
+        ret5d = _format("cumulative_return_5d_pct", v.get("cumulative_return_5d_pct")) if v.get("cumulative_return_5d_pct") is not None else "-"
+        ret20d = _format("return_20d_pct", t.get("return_20d_pct")) if t.get("return_20d_pct") is not None else "-"
+        dd60 = _format("drawdown_from_60d_high_pct", t.get("drawdown_from_60d_high_pct")) if t.get("drawdown_from_60d_high_pct") is not None else "-"
+        amt = _format("amount", v.get("amount")) if v.get("amount") is not None else "-"
+        ma_parts = []
+        if t.get("ma5") is not None:
+            ma_parts.append(f"MA5:{t['ma5']:.2f}")
+        if t.get("ma20") is not None:
+            ma_parts.append(f"MA20:{t['ma20']:.2f}")
+        if t.get("ma60") is not None:
+            ma_parts.append(f"MA60:{t['ma60']:.2f}")
+        ma_str = " / ".join(ma_parts) if ma_parts else "-"
+        lhb_list = lhb_by_eid.get(eid) or []
+        lhb_str = f"净{_format('a_net_amount', lhb_list[0]['a_net_amount'])}" if lhb_list else "-"
+        tag = _classify(v, t)
+        sort_key = (not bool(entity.get("sector_ids")), -(v.get("amount") or 0), -(v.get("change_pct") or -999))
+        rows.append((sort_key, f"| {entity['name']}（{entity['code']}） | {sectors} | {_format('close', close_val) if close_val is not None else '-'} | {ret1d} | {ret5d} | {ret20d} | {dd60} | {amt} | {ma_str} | {lhb_str} | {tag} |"))
+    rows.sort(key=lambda item: item[0])
+    lines = [
+        "## 次日观察票池（量化结构总览）",
+        "",
+        "| 股票 | 关联方向 | 收盘价 | 当日涨幅 | 近5日 | 近20日 | 距60日高点 | 成交额 | 关键均线 | 龙虎榜 | 结构定性 |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
+        *[row for _, row in rows],
+    ]
+    return "\n".join(lines)
+
+
+def render_sector_linkage(packet: dict) -> str:
+    """Render sector rotation seesaw (leaders vs laggards) and active decliners."""
+    rot = next((fact["values"] for fact in packet["facts"].values() if fact.get("metric") == "sector_rotation"), None)
+    dec = next((fact["values"] for fact in packet["facts"].values() if fact.get("metric") == "market_decliners"), None)
+    if not rot and not dec:
+        return ""
+    lines = ["## 板块联动与跷跷板对照", ""]
+    if rot:
+        leaders = "、".join(f"{name}（{val:+.2f}%）" for name, val in rot.get("leaders", []))
+        laggards = "、".join(f"{name}（{val:+.2f}%）" for name, val in rot.get("laggards", []))
+        corr = rot.get("rank_correlation")
+        overlap = rot.get("top3_overlap_count")
+        state = rot.get("rotation_state") or ""
+        if leaders:
+            lines.append(f"- **领涨阵营**：{leaders}")
+        if laggards:
+            lines.append(f"- **领跌/垫底阵营（跷跷板另一端）**：{laggards}")
+        meta = []
+        if overlap is not None:
+            meta.append(f"与前日前三重合 {overlap} 个")
+        if corr is not None:
+            meta.append(f"行业排名相关系数 {corr:.2f}" + ("（明显高低切/跷跷板）" if corr <= -0.2 else "（主线延续）" if corr >= 0.4 else "（结构分化）"))
+        if state:
+            meta.append(f"状态：{state}")
+        if meta:
+            lines.append("- **切换特征**：" + "；".join(meta) + "。")
+    if dec and dec.get("items"):
+        dec_text = "、".join(
+            f"{name}（{code}，{chg:+.2f}%，成交{amt / 1e8:.2f}亿）"
+            for code, name, chg, amt in dec["items"] if chg is not None and amt is not None
+        )
+        if dec_text:
+            lines.append(f"- **逆势下跌活跃股（成交≥3亿）**：{dec_text}")
+    return "\n".join(lines)
 
 
 def render_draft(draft: dict, packet: dict, metadata: dict, *, include_disclosures: bool = True) -> str:
@@ -880,6 +1037,12 @@ def render_draft(draft: dict, packet: dict, metadata: dict, *, include_disclosur
         disclosure_text = render_dragon_tiger(packet)
         if disclosure_text:
             lines += [disclosure_text, ""]
+    linkage_text = render_sector_linkage(packet)
+    if linkage_text:
+        lines += [linkage_text, ""]
+    watch_pool_text = render_watch_pool_table(packet)
+    if watch_pool_text:
+        lines += [watch_pool_text, ""]
     if report["event_units"]:
         lines += ["## 新消息改变了什么", "", text_units(report["event_units"]), ""]
     if report["continuity"]:
@@ -889,12 +1052,18 @@ def render_draft(draft: dict, packet: dict, metadata: dict, *, include_disclosur
             lines += ["**" + labels[change["change"]] + "**：" + text_units(change["reason_units"]), ""]
     lines += ["## 验证与放弃条件", ""]
     for scenario in report["scenarios"]:
-        lines += ["**" + scenario["name"] + "**", "", text_units(scenario["trigger_units"]), "", "允许行动：" + text_units(scenario["action_units"]), "", "放弃条件：" + text_units(scenario["abandon_units"]), ""]
+        lines += [f"**{scenario['name']}**",
+                  "- 触发条件：" + text_units(scenario["trigger_units"]).replace("\n\n", " "),
+                  "- 允许行动：" + text_units(scenario["action_units"]).replace("\n\n", " "),
+                  "- 放弃条件：" + text_units(scenario["abandon_units"]).replace("\n\n", " "), ""]
     labels = {"open": "开盘", "first_30m": "前半小时", "midday": "午间", "close": "尾盘"}
+    check_lines = []
     for window in WINDOWS:
         ids = report["checks"][window]
         if ids:
-            lines += ["- **" + labels[window] + "**：" + text_units(ids).replace("\n\n", " ")]
+            check_lines.append("- **" + labels[window] + "**：" + text_units(ids).replace("\n\n", " "))
+    if check_lines:
+        lines += ["**分时段检查点**", "", *check_lines]
     lines += ["", "## 最强反证", "", text_units(report["counter_evidence_units"])]
     if report["limitation_units"]:
         lines += ["", "## 哪些信息还会改变判断", "", text_units(report["limitation_units"])]

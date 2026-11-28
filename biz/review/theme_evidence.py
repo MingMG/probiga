@@ -132,10 +132,11 @@ def _sector_rows(rows: list[dict], dates: list[str], target: str) -> list[dict]:
     return result
 
 
-def _stock_rows(fused: list[dict], tags: list[dict], sectors: list[dict], bars: list[dict], target: str, dates: list[str]) -> list[dict]:
+def _stock_rows(fused: list[dict], tags: list[dict], sectors: list[dict], bars: list[dict], target: str, dates: list[str],
+                priority_codes: list[str] | None = None) -> list[dict]:
     by_code = {str(row["stock_code"]): row for row in tags}
     fused_by_code = {str(row["stock_code"]): row for row in fused}
-    universe = list(dict.fromkeys([*fused_by_code, *by_code]))
+    universe = list(dict.fromkeys([*fused_by_code, *by_code, *(priority_codes or [])]))
     associations = {}
     for code in universe:
         tag_row, heat = by_code.get(code, {}), fused_by_code.get(code, {})
@@ -143,13 +144,17 @@ def _stock_rows(fused: list[dict], tags: list[dict], sectors: list[dict], bars: 
         associations[code] = [sector["name"] for sector in sectors
                               if (sector["plate_type"] == 1 and bool(_tag_keys(sector["name"]) & tag_keys))
                               or (sector["plate_type"] == 2 and _tag_key(sector["name"]) == _tag_key(heat.get("industry_name")))]
-    # Give observed directions a candidate before filling the attention sample.
+    # Give observed directions a candidate, then include active strong LHB
+    # candidates before filling the rest with the attention sample.
     chosen: list[str] = []
     for sector in sectors:
         matches = [code for code in universe if sector["name"] in associations[code]]
         for code in matches[:2]:
             if code not in chosen:
                 chosen.append(code)
+    for code in (priority_codes or []):
+        if code not in chosen and len(chosen) < 16:
+            chosen.append(code)
     chosen = list(dict.fromkeys(chosen + universe))[:16]
     result = []
     for code in chosen:
@@ -315,10 +320,26 @@ def collect_theme_evidence(engine, trade_date, *, asof) -> dict:
     raw_fused = read("fused_attention", "SELECT snapshot_date,fused_rank,stock_code,short_name,change_pct,industry_name,etl_sync_at FROM st_hot_rank_fused WHERE snapshot_date=:d ORDER BY fused_rank LIMIT 100", {"d": target})
     raw_tags = read("ths_tags", "SELECT snapshot_date,`rank`,stock_code,short_name,change_pct,pop_tag,concept_tag,etl_sync_at FROM st_hot_rank_ths WHERE snapshot_date=:d ORDER BY `rank` LIMIT 100", {"d": target})
     fused, tags = _available(raw_fused, cutoff), _available(raw_tags, cutoff)
+    # Include up to 3 active strong LHB stocks from the same session so the
+    # disclosure cross-check covers leading gainers instead of only laggards.
+    raw_lhb_leaders = _available(read(
+        "dragon_tiger_leaders",
+        "SELECT stock_code,a_net_amount,amount,change_cpt,received_at,etl_sync_at FROM st_a_list_daily "
+        "WHERE trade_date=:d AND quality_status='PROVIDER_COMPLETE' AND permission_status='PUBLIC' "
+        "AND change_cpt>0 ORDER BY amount DESC LIMIT 32",
+        {"d": target},
+    ), cutoff)
+    lhb_priority_codes: list[str] = []
+    for row in raw_lhb_leaders:
+        code = str(row.get("stock_code") or "")
+        if len(code) == 6 and code.isdecimal() and code not in lhb_priority_codes:
+            lhb_priority_codes.append(code)
+            if len(lhb_priority_codes) == 3:
+                break
     # Only the 16 direction-related candidates consume market-history reads.
     # A measured 100-candidate/two-session query exceeded the production limit;
     # this single <=80-row read replaces it without retrying that failed scope.
-    selected_codes = [row["stock_code"] for row in _stock_rows(fused, tags, sectors, [], target, dates)]
+    selected_codes = [row["stock_code"] for row in _stock_rows(fused, tags, sectors, [], target, dates, priority_codes=lhb_priority_codes)]
     codes = selected_codes
     previous = dates[-2] if len(dates) >= 2 else None
     bar_sql = "SELECT stock_code,short_name,trade_date,adjust_type,open,close,pre_close,high,low,amount,volume,data_source,quality_status,received_at,etl_sync_at FROM sm_stock_kline WHERE trade_date IN :dates AND stock_code IN :codes AND k_type=1 AND adjust_type=0 LIMIT 81"
@@ -328,7 +349,7 @@ def collect_theme_evidence(engine, trade_date, *, asof) -> dict:
         receipt = assess_amount_integrity([row for row in bars if _date(row["trade_date"]) == day], trade_date=day)
         receipt.update(coverage_scope="same_day_attention_candidate_sample_not_whole_market", candidate_count=len(codes))
         quality[key] = receipt
-    stocks = _stock_rows(fused, tags, sectors, bars, target, dates)
+    stocks = _stock_rows(fused, tags, sectors, bars, target, dates, priority_codes=lhb_priority_codes)
     daily = read("dragon_tiger_daily", "SELECT trade_date,stock_code,reason,a_buy_amount,a_sell_amount,a_net_amount,data_source,quality_status,permission_status,received_at,etl_sync_at FROM st_a_list_daily WHERE trade_date=:d AND stock_code IN :codes ORDER BY stock_code,reason LIMIT 129", {"d": target, "codes": codes}, ("codes",)) if codes else []
     seats = read("dragon_tiger_seats", "SELECT trade_date,stock_code,reason,operate_code,operate_name,a_buy_amount,a_sell_amount,a_net_amount,etl_sync_at FROM st_a_list_info WHERE trade_date=:d AND stock_code IN :codes ORDER BY stock_code,reason,operate_code LIMIT 1025", {"d": target, "codes": codes}, ("codes",)) if codes else []
     if len(daily) > 128:

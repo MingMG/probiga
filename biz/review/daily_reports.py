@@ -87,8 +87,12 @@ def _interpret(engine, digest, *, kind, target, context, now):
     if remaining:
         rules = before + remaining + after
     schema = draft_json_schema()
-    instruction = "你是本报告的唯一解读模型。根据提供的量化事实分析，缺失材料如实说明。"
-    instruction += "分析板块与个股强弱时，关联同一股票的dragon_tiger_disclosure事实，比较价格反馈与榜内买卖方向的支持或背离；单日榜与多日累计榜不加总，席位名称不等于实际资金身份，没有披露不能当作资金为零。"
+    instruction = "你是本报告的唯一解读模型。根据提供的量化事实分析，缺失材料如实说明，文字精炼直接，减少重复免责套话。"
+    instruction += "市场与情绪中须直接引用index_prices主要指数涨跌幅，并结合factor_style因子横截面差说明当日风格（如超跌高弹性反抽还是趋势股领涨）。"
+    instruction += "结合sector_rotation（领涨与领跌/垫底阵营及排名相关系数）、market_decliners（逆势下跌活跃股）与events（盘中消息事件，若为空则如实说明），解释板块间的跷跷板联动关系以及为什么涨这些、跌那些。"
+    instruction += "主线与个股观察中，结合technical_indicators的均线、return_20d_pct、return_60d_pct与drawdown_from_60d_high_pct区分超跌反抽（距60日高点深跌、套牢盘重）还是右侧突破（站上均线、套牢盘轻）。"
+    instruction += "分析板块与个股强弱时，优先关联主线强势股的dragon_tiger_disclosure事实，比较价格反馈与榜内买卖方向的支持或背离；单日榜与多日累计榜不加总，席位名称不等于实际资金身份，没有披露不能当作资金为零。"
+    instruction += "涨停或大涨股的次日验证与放弃条件，优先结合ma5、pre_close、low或板块相对强度设置，避免机械以跌破昨日涨停收盘价作为唯一放弃线而误杀良性分歧；个股、情景与分时段检查点避免原样复制同一长句。"
     if kind == "briefing":
         instruction += "先处理隔夜美股收盘与已核实的显著外盘风险，再评估A股延续条件。外盘涨跌不能写成A股已发生的走势。"
     messages = _messages(

@@ -97,6 +97,7 @@ def compute_technical_facts(rows: Iterable[Mapping[str, Any]], *, trade_date,
             "cross_definition": "previous <= zero and last > zero is BULLISH; previous >= zero and last < zero is BEARISH"},
         "ma": {str(period): {**_unknown("insufficient_complete_window"), "last_deviation_pct": None,
                              "previous_deviation_pct": None} for period in MA_WINDOWS},
+        "range": {"status": "UNKNOWN", "return_20d_pct": None, "return_60d_pct": None, "drawdown_from_60d_high_pct": None},
         "macd": _unknown("insufficient_warmup"), "kdj": _unknown("insufficient_warmup"),
         "volume": {"status": "UNKNOWN", "unit": None, "ratio5": None, "ratio20": None,
                    "previous_ratio5": None, "previous_ratio20": None, "last_volume": None,
@@ -204,6 +205,13 @@ def compute_technical_facts(rows: Iterable[Mapping[str, Any]], *, trade_date,
             "previous_deviation_pct": (closes[-2] / previous - 1) * 100 if previous is not None and previous > 0 else None,
             "cross": _cross(closes[-2] if count > 1 else None, previous, closes[-1], last),
             "reason": None if previous is not None else ("previous_window_incomplete" if last is not None else "insufficient_complete_window")}
+    ret_20d = _number((closes[-1] / closes[-21] - 1) * 100) if count >= 21 and closes[-21] > 0 else None
+    ret_60d = _number((closes[-1] / closes[-61] - 1) * 100) if count >= 61 and closes[-61] > 0 else None
+    high_60 = max((row["high"] for row in prices[-60:]), default=None) if count >= 60 else None
+    dd_60d = _number((closes[-1] / high_60 - 1) * 100) if high_60 is not None and high_60 > 0 else None
+    if any(value is not None for value in (ret_20d, ret_60d, dd_60d)):
+        result["range"] = {"status": "OBSERVED", "return_20d_pct": ret_20d, "return_60d_pct": ret_60d,
+                           "drawdown_from_60d_high_pct": dd_60d}
     if count >= WARMUP:
         fast, slow = _ema(closes, 12), _ema(closes, 26)
         dif = [left - right for left, right in zip(fast, slow)]

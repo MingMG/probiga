@@ -114,6 +114,23 @@ def collect_context(engine, review_date: str, *, now: datetime | None = None,
         try:
             sql = sql.replace("SELECT ", "SELECT /*+ MAX_EXECUTION_TIME(15000) */ ", 1)
             rows = read_records(text(sql), engine, params=params)
+            if name == "events" and not overnight:
+                # Keep intraday session flashes (09:00-15:30) from being crowded out
+                # by evening headlines when review runs after market close.
+                day_start = datetime.combine(date.fromisoformat(review_date), time(9, 0))
+                day_end = min(cutoff.replace(tzinfo=None), datetime.combine(date.fromisoformat(review_date), time(15, 30)))
+                if day_end >= day_start:
+                    intraday_rows = read_records(text(
+                        "SELECT /*+ MAX_EXECUTION_TIME(15000) */ source, title, content, publish_time, first_seen_at "
+                        "FROM st_news_flash WHERE publish_time>=:s AND publish_time<=:e AND first_seen_at<=:cutoff "
+                        "ORDER BY publish_time DESC LIMIT 30"
+                    ), engine, params={"s": day_start, "e": day_end, "cutoff": cutoff.replace(tzinfo=None)})
+                    seen_keys = {(str(r.get("publish_time")), str(r.get("title") or r.get("content") or "")[:60]) for r in rows}
+                    for item in intraday_rows:
+                        key = (str(item.get("publish_time")), str(item.get("title") or item.get("content") or "")[:60])
+                        if key not in seen_keys:
+                            rows.append(item)
+                            seen_keys.add(key)
             context[name] = {"status": "OBSERVED" if rows else "UNKNOWN",
                              "source": "sm_index_kline" if name == "indices" else "st_news_flash",
                              "rows": rows}
@@ -121,6 +138,20 @@ def collect_context(engine, review_date: str, *, now: datetime | None = None,
                 context[name]["status"] = "EMPTY"
         except Exception as exc:
             context[name] = {"status": "UNKNOWN", "reason": type(exc).__name__}
+    if not overnight:
+        try:
+            decliners = read_records(text(
+                "SELECT /*+ MAX_EXECUTION_TIME(15000) */ k.stock_code, c.short_name, k.close, k.pre_close, "
+                "ROUND((k.close / k.pre_close - 1) * 100, 2) AS change_pct, k.amount "
+                "FROM sm_stock_kline k LEFT JOIN si_all_code c ON k.stock_code = c.stock_code "
+                "WHERE k.trade_date=:d AND k.k_type=1 AND k.adjust_type=0 "
+                "AND k.pre_close > 0 AND k.close < k.pre_close AND k.amount >= 300000000 "
+                "AND (c.short_name IS NULL OR c.short_name NOT LIKE '%ST%') "
+                "ORDER BY (k.close / k.pre_close - 1) ASC LIMIT 6"
+            ), engine, params={"d": review_date})
+            context["decliners"] = {"status": "OBSERVED" if decliners else "EMPTY", "rows": decliners}
+        except Exception as exc:
+            context["decliners"] = {"status": "UNKNOWN", "reason": type(exc).__name__}
     # A close bulletin is older than the latest evening headlines. Query its
     # exact date separately so the latest-news window cannot silently omit it.
     try:
