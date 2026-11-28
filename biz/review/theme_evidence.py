@@ -133,7 +133,7 @@ def _sector_rows(rows: list[dict], dates: list[str], target: str) -> list[dict]:
 
 
 def _stock_rows(fused: list[dict], tags: list[dict], sectors: list[dict], bars: list[dict], target: str, dates: list[str],
-                priority_codes: list[str] | None = None) -> list[dict]:
+                priority_codes: list[str] | None = None, sw_by_code: dict[str, list[str]] | None = None) -> list[dict]:
     by_code = {str(row["stock_code"]): row for row in tags}
     fused_by_code = {str(row["stock_code"]): row for row in fused}
     universe = list(dict.fromkeys([*fused_by_code, *by_code, *(priority_codes or [])]))
@@ -144,17 +144,17 @@ def _stock_rows(fused: list[dict], tags: list[dict], sectors: list[dict], bars: 
         associations[code] = [sector["name"] for sector in sectors
                               if (sector["plate_type"] == 1 and bool(_tag_keys(sector["name"]) & tag_keys))
                               or (sector["plate_type"] == 2 and _tag_key(sector["name"]) == _tag_key(heat.get("industry_name")))]
-    # Give observed directions a candidate, then include active strong LHB
-    # candidates before filling the rest with the attention sample.
+    # Include active strong LHB candidates up front so they enter the top-12
+    # technical-indicator scope alongside sector representatives.
     chosen: list[str] = []
+    for code in (priority_codes or []):
+        if code not in chosen:
+            chosen.append(code)
     for sector in sectors:
         matches = [code for code in universe if sector["name"] in associations[code]]
         for code in matches[:2]:
             if code not in chosen:
                 chosen.append(code)
-    for code in (priority_codes or []):
-        if code not in chosen and len(chosen) < 16:
-            chosen.append(code)
     chosen = list(dict.fromkeys(chosen + universe))[:16]
     result = []
     for code in chosen:
@@ -189,9 +189,17 @@ def _stock_rows(fused: list[dict], tags: list[dict], sectors: list[dict], bars: 
                                 "change_pct": (close / pre - 1) * 100 if history_valid else None,
                                 **_receipt(item, day)})
         complete = len(dates) == 5 and len(history) == 5 and all(item["change_pct"] is not None for item in history)
+        raw_amt = _number(bar.get("amount"))
+        raw_vol = _number(bar.get("volume"))
+        amt_display = raw_amt if amount["status"] == "OBSERVED" else None
+        if amt_display is None and price_status == "OBSERVED" and raw_amt and raw_vol and raw_vol > 0:
+            implied = raw_amt / raw_vol
+            if prices["low"] - 0.002 <= implied <= prices["high"] + 0.002:
+                amt_display = raw_amt
         result.append({
             "status": "OBSERVED", "stock_code": code, "short_name": heat.get("short_name") or tag.get("short_name") or bar.get("short_name"),
             "trade_date": target, "sector_names": associations[code], "concept_tag": tag.get("concept_tag"),
+            "sw_industries": (sw_by_code or {}).get(code, []),
             "tag_source": "同日同花顺个股标签；非PIT行业成员或完整概念成分表", "pop_tag": tag.get("pop_tag"),
             "heat_ranks": {"fused": heat.get("fused_rank"), "ths": tag.get("rank")},
             "rank_basis": "source_attention_rank_not_price_strength_or_leadership",
@@ -201,8 +209,9 @@ def _stock_rows(fused: list[dict], tags: list[dict], sectors: list[dict], bars: 
                                                      "source": bar.get("data_source"), "quality_status": bar.get("quality_status"),
                                                      "previous_close_matches_pre_close": previous_close_match,
                                                      "previous_close_note": "不一致可能涉及除权等原因，不擅自修正前收盘字段"},
-            "amount_quality": amount, "amount": _number(bar.get("amount")) if amount["status"] == "OBSERVED" else None,
-            "volume": _number(bar.get("volume")), "history": history, "history_complete_5d": complete,
+            "amount_quality": amount, "amount": raw_amt if amount["status"] == "OBSERVED" else None,
+            "amount_display": amt_display,
+            "volume": raw_vol, "history": history, "history_complete_5d": complete,
             "cumulative_return_5d_pct": round((math.prod(1 + item["change_pct"] / 100 for item in history) - 1) * 100, 6) if complete else None,
             "received_at": {"fused": _receipt(heat, target)["received_at"], "ths_tag": _receipt(tag, target)["received_at"],
                             "price": _receipt(bar, target)["received_at"]},
@@ -349,7 +358,19 @@ def collect_theme_evidence(engine, trade_date, *, asof) -> dict:
         receipt = assess_amount_integrity([row for row in bars if _date(row["trade_date"]) == day], trade_date=day)
         receipt.update(coverage_scope="same_day_attention_candidate_sample_not_whole_market", candidate_count=len(codes))
         quality[key] = receipt
-    stocks = _stock_rows(fused, tags, sectors, bars, target, dates, priority_codes=lhb_priority_codes)
+    sw_rows = read(
+        "sw_industry_tags",
+        "SELECT stock_code, industry_type, industry_name FROM si_industry_sw WHERE stock_code IN :codes AND industry_type IN ('申万二级','申万一级') LIMIT 64",
+        {"codes": codes},
+        ("codes",),
+    ) if codes else []
+    sw_by_code: dict[str, list[str]] = {}
+    for sr in sorted(sw_rows, key=lambda x: 0 if x.get("industry_type") == "申万二级" else 1):
+        c_code = str(sr.get("stock_code") or "")
+        i_name = str(sr.get("industry_name") or "").strip()
+        if c_code and i_name and i_name not in sw_by_code.get(c_code, []):
+            sw_by_code.setdefault(c_code, []).append(i_name)
+    stocks = _stock_rows(fused, tags, sectors, bars, target, dates, priority_codes=lhb_priority_codes, sw_by_code=sw_by_code)
     daily = read("dragon_tiger_daily", "SELECT trade_date,stock_code,reason,a_buy_amount,a_sell_amount,a_net_amount,data_source,quality_status,permission_status,received_at,etl_sync_at FROM st_a_list_daily WHERE trade_date=:d AND stock_code IN :codes ORDER BY stock_code,reason LIMIT 129", {"d": target, "codes": codes}, ("codes",)) if codes else []
     seats = read("dragon_tiger_seats", "SELECT trade_date,stock_code,reason,operate_code,operate_name,a_buy_amount,a_sell_amount,a_net_amount,etl_sync_at FROM st_a_list_info WHERE trade_date=:d AND stock_code IN :codes ORDER BY stock_code,reason,operate_code LIMIT 1025", {"d": target, "codes": codes}, ("codes",)) if codes else []
     if len(daily) > 128:
