@@ -120,11 +120,14 @@ def _official_suspension_with_native_tick(
     return {**official, **_snapshot_evidence(snapshot, raw, generated)}
 
 
-def listing_evidence(value: Mapping[str, Any], code: str, day: str, *, cutoff: datetime) -> dict:
+def listing_evidence(value: Mapping[str, Any], code: str, day: str, *, cutoff: datetime,
+                     historical: bool = False) -> dict:
     """Validate a preserved exchange/issuer disclosure; never infer from no bars."""
     from server.common.official_listing_evidence import ISSUANCE_SCHEMA, validate_official_listing_evidence
     source = {k: v for k, v in value.items() if k not in {"kind", "target_date"}}
-    result = validate_official_listing_evidence(source, stock_code=code, target_date=day)
+    pub_cutoff = cutoff.date().isoformat() if historical else None
+    result = validate_official_listing_evidence(source, stock_code=code, target_date=day,
+                                                publication_cutoff_date=pub_cutoff)
     if result.get("captured_at") is not None and _stamp(result["captured_at"]) > cutoff:
         raise ValueError("official pre-listing evidence was not yet observed: " + code)
     kind = "IPO_ISSUANCE_DISCLOSURE" if result["schema"] == ISSUANCE_SCHEMA else "EXCHANGE_LISTING_DISCLOSURE"
@@ -246,21 +249,22 @@ def _delisting_evidence(catalog, documents: list[dict], *, code: str, day: str, 
 
 
 def _no_bar_fact(code, *, catalog, day, captured, snapshot, listings, suspensions, delistings,
-                 historical_documents, historical_suspensions):
+                 historical_documents, historical_suspensions, historical=False):
     if code in historical_suspensions:
         kind = "NO_TRADE"
         evidence = validate_suspension_evidence(
             historical_suspensions[code], stock_code=code, day=day,
             cutoff=captured.replace(tzinfo=CHINA),
         )
+    elif code in (listings or {}):
+        kind, evidence = "NOT_LISTED", listing_evidence(listings[code], code, day, cutoff=captured,
+                                                        historical=historical)
     elif historical_documents is not None:
         try:
             kind, evidence = historical_daily_evidence(historical_documents[code], stock_code=code,
                                                        day=day, cutoff=captured)
         except ValueError as exc:
             raise ValueError(f"historical daily lifecycle {day} {code}: {exc}") from exc
-    elif code in (listings or {}):
-        kind, evidence = "NOT_LISTED", listing_evidence(listings[code], code, day, cutoff=captured)
     elif code in delistings:
         kind = "DELISTED"
         evidence = _delisting_evidence(catalog, delistings[code], code=code, day=day, cutoff=captured)
@@ -299,9 +303,12 @@ def build_manifest(*, catalog, calendar, day: str, rows: Sequence[Mapping[str, A
     historical_suspensions = dict(historical_suspensions or {})
     historical = historical_documents is not None or bool(historical_suspensions)
     if historical:
+        hist_docs = set(historical_documents or {})
+        hist_susp = set(historical_suspensions)
+        hist_list = set(listings or {})
         if (captured.date().isoformat() <= day
-                or set(historical_documents or {}) & set(historical_suspensions)
-                or (set(historical_documents or {}) | set(historical_suspensions)) != set(expected) - by_code.keys()):
+                or hist_docs & hist_susp or hist_docs & hist_list or hist_susp & hist_list
+                or (hist_docs | hist_susp | hist_list) != set(expected) - by_code.keys()):
             raise ValueError("historical daily lifecycle inventory differs")
     suspensions = dict(daily_suspension_documents or {})
     if suspensions and (historical
@@ -339,6 +346,7 @@ def build_manifest(*, catalog, calendar, day: str, rows: Sequence[Mapping[str, A
                     code, catalog=catalog, day=day, captured=captured, snapshot=snapshot,
                     listings=listings, suspensions=suspensions, delistings=delistings,
                     historical_documents=historical_documents, historical_suspensions=historical_suspensions,
+                    historical=historical,
                 )
             except (KeyError, ValueError, TypeError, OverflowError) as exc:
                 if not allow_partial:
@@ -439,6 +447,11 @@ def validate_manifest(manifest: Mapping[str, Any], *, catalog, calendar) -> dict
             )
             if entity["classification"] != "NO_TRADE" or proof != entity["evidence"]:
                 raise ValueError("historical suspension classification differs")
+        elif entity["classification"] == "NOT_LISTED":
+            proof = listing_evidence(entity["evidence"], entity["stock_code"], original["trade_date"],
+                                     cutoff=_stamp(original["captured_at"]), historical=historical)
+            if proof != entity["evidence"]:
+                raise ValueError("daily listing evidence differs")
         elif historical:
             classification, proof = historical_daily_evidence(
                 entity["evidence"]["documents"], stock_code=entity["stock_code"],
@@ -446,11 +459,6 @@ def validate_manifest(manifest: Mapping[str, Any], *, catalog, calendar) -> dict
             )
             if classification != entity["classification"] or proof != entity["evidence"]:
                 raise ValueError("historical daily lifecycle evidence differs")
-        elif entity["classification"] == "NOT_LISTED":
-            proof = listing_evidence(entity["evidence"], entity["stock_code"], original["trade_date"],
-                                     cutoff=_stamp(original["captured_at"]))
-            if proof != entity["evidence"]:
-                raise ValueError("daily listing evidence differs")
         elif entity["classification"] == "DELISTED":
             proof = _delisting_evidence(
                 catalog, entity["evidence"]["documents"], code=entity["stock_code"],
@@ -968,7 +976,8 @@ def _load_daily_manifest(engine, day: str, *, decision_known_at: datetime | str,
 
 
 def retained_listing_evidence(engine, codes: Sequence[str], *, target_date: str,
-                              decision_known_at: datetime, include_issuance: bool = False) -> dict[str, dict]:
+                              decision_known_at: datetime, include_issuance: bool = False,
+                              historical: bool = False) -> dict[str, dict]:
     """Reuse each official document only inside the pre-listing interval it proves."""
     requested = set(codes)
     if not requested:
@@ -1016,14 +1025,15 @@ def retained_listing_evidence(engine, codes: Sequence[str], *, target_date: str,
                                          cutoff=_stamp(manifest["captured_at"]))
                 if proof != entity["evidence"]:
                     raise ValueError("retained pre-listing disclosure differs")
-                if target_date < proof["publication_date"]:
+                if not historical and target_date < proof["publication_date"]:
                     continue
                 if "listing_date" in proof:
                     if target_date >= proof["listing_date"]:
                         continue
                 elif not include_issuance or target_date > proof["not_listed_through"]:
                     continue
-                result[code] = listing_evidence(proof, code, target_date, cutoff=_stamp(decision_known_at))
+                result[code] = listing_evidence(proof, code, target_date, cutoff=_stamp(decision_known_at),
+                                                historical=historical)
             if candidates:
                 raise ValueError("retained official listing entity absent from publication")
             if set(result) == requested:
