@@ -388,6 +388,7 @@ def _coverage_manifest(engine, *, session, harvested, run_id, historical_documen
     rows = _harvested_daily_rows(harvested)
     missing = sorted(set(catalog.eligible_codes(day)) - set(harvested["codes"]))
     historical_suspensions = {}
+    historical_listings = {}
     if archive_native_evidence:
         from server.common.formal_analysis_store import FormalAnalysisStore
         from server.common.historical_suspension_evidence import (
@@ -397,6 +398,12 @@ def _coverage_manifest(engine, *, session, harvested, run_id, historical_documen
 
         historical_documents = dict(historical_documents or {})
         unresolved = sorted(set(missing) - set(historical_documents))
+        if unresolved:
+            historical_listings = retained_listing_evidence(
+                engine, unresolved, target_date=day, decision_known_at=cutoff,
+                include_issuance=True, historical=True,
+            )
+            unresolved = sorted(set(unresolved) - set(historical_listings))
         if unresolved:
             symbols = [to_gm_symbol(code) for code in unresolved]
             if len(symbols) > MAX_SECURITIES or None in symbols:
@@ -424,8 +431,9 @@ def _coverage_manifest(engine, *, session, harvested, run_id, historical_documen
         cutoff = dt.datetime.now(CST).replace(tzinfo=None)
         manifest = build_manifest(
             catalog=catalog, calendar=calendar, day=day, rows=rows, run_id=run_id,
-            captured_at=cutoff, historical_documents={code: historical_documents[code] for code in missing
-                                                      if code in historical_documents},
+            captured_at=cutoff, listings=historical_listings or None,
+            historical_documents={code: historical_documents[code] for code in missing
+                                  if code in historical_documents},
             historical_suspensions=historical_suspensions,
             historical_public_bars=historical_public_bars, previous_session=previous_session,
             native_content_sha256=harvested["digest"] if archive_native_evidence else "",

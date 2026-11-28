@@ -124,14 +124,17 @@ def _issuance_document_text(raw: bytes) -> str:
 
 
 def validate_official_listing_evidence(value: Mapping[str, Any], *, stock_code: str,
-                                       target_date: str) -> dict:
+                                       target_date: str,
+                                       publication_cutoff_date: str | None = None) -> dict:
     result = dict(value)
     parsed = urlparse(str(result.get("source_url") or ""))
     match = _DOCUMENT.fullmatch(parsed.path)
+    pub_cutoff = target_date if publication_cutoff_date is None else publication_cutoff_date
+    date.fromisoformat(pub_cutoff)
     if (result.get("schema") not in {SCHEMA, ISSUANCE_SCHEMA} or result.get("stock_code") != stock_code
             or parsed.scheme != "https" or parsed.hostname != "static.cninfo.com.cn"
             or parsed.username or parsed.password or parsed.query or parsed.fragment
-            or match is None or match.group(1) > target_date
+            or match is None or match.group(1) > pub_cutoff
             or result.get("publication_date") != match.group(1)):
         raise ValueError("official listing document provenance differs")
     date.fromisoformat(target_date)
