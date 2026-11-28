@@ -304,3 +304,50 @@ def test_two_environment_refs_do_not_replace_the_required_sentiment_research():
     draft["report"]["conclusion_units"] = ["Uenv", "Urisk"]
     with pytest.raises(ContractError, match="conclusion_requires_market_research_sentiment"):
         run(draft, p)
+
+
+def test_factor_style_and_range_position_projected_and_lhb_prefers_strong_linked_stocks():
+    data, context = material()
+    data["factor_validation_json"] = {
+        "status": "available",
+        "factors": [
+            {"factor_key": "trend", "spread_pct_points": -5.44},
+            {"factor_key": "elasticity", "spread_pct_points": 9.74},
+        ],
+    }
+    stocks = context["theme_evidence"]["stocks"]
+    weak = stocks[0]
+    strong = stocks[1]
+    weak["sector_names"] = []
+    weak["change_pct"] = -4.7
+    weak["dragon_tiger"] = {
+        "status": "OBSERVED", "trade_date": "2026-10-30",
+        "disclosures": [{"reason": "日换手率达到20%的前5只证券", "a_buy_amount": 1e8, "a_sell_amount": 2e8,
+                         "a_net_amount": -1e8, "received_at": "2026-10-30T18:00:00+08:00", "seats": []}],
+    }
+    strong["change_pct"] = 20.0
+    strong["dragon_tiger"] = {
+        "status": "OBSERVED", "trade_date": "2026-10-30",
+        "disclosures": [{"reason": "日涨幅达到15%的前5只证券", "a_buy_amount": 3e8, "a_sell_amount": 1e8,
+                         "a_net_amount": 2e8, "received_at": "2026-10-30T18:00:00+08:00", "seats": []}],
+    }
+    p = build_packet(data, report_kind="review", next_trade_date="2026-11-02", context=context,
+                     previous_research=None, now=NOW, source_digest_sha256="source-hash")
+    style_card = p["facts"][find_fact(p, "factor_style")]
+    assert style_card["values"]["trend_spread_pct"] == -5.44
+    assert style_card["values"]["elasticity_spread_pct"] == 9.74
+    from biz.review.research_contract import render_dragon_tiger, render_sector_linkage, render_watch_pool_table
+    rendered = render_dragon_tiger(p)
+    assert rendered.index(strong["short_name"]) < rendered.index(weak["short_name"])
+    pool_md = render_watch_pool_table(p)
+    assert "次日观察票池" in pool_md and strong["short_name"] in pool_md
+    data["industry_rotation_json"] = {
+        "status": "available", "rotation_state": "轮动", "rank_correlation": -0.33, "top3_overlap_count": 0,
+        "leaders": [{"industry_name": "电子", "median_return_pct": 10.02}],
+        "laggards": [{"industry_name": "银行", "median_return_pct": -1.17}],
+    }
+    context["decliners"] = {"status": "OBSERVED", "rows": [{"stock_code": "001219", "short_name": "青岛食品", "change_pct": -9.99, "amount": 8.8e8}]}
+    p2 = build_packet(data, report_kind="review", next_trade_date="2026-11-02", context=context,
+                      previous_research=None, now=NOW, source_digest_sha256="source-hash")
+    linkage_md = render_sector_linkage(p2)
+    assert "电子（+10.02%）" in linkage_md and "银行（-1.17%）" in linkage_md and "青岛食品" in linkage_md
