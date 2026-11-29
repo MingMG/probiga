@@ -53,6 +53,23 @@ def test_merge_us_close_from_external_fills_missing_cash_indices():
     ]}}
     merged = daily_reports._merge_us_close_from_external(us_close, context)
     assert [r["symbol"] for r in merged["rows"]] == ["nasdaq", "sp500"]
+    assert merged["rows"][0]["captured_at"].endswith("+08:00")
+    # Regression: previously persisted naive captured_at must compare cleanly against tz-aware cutoff.
+    from datetime import datetime
+    from unittest import mock
+    digest = {"factor_validation_json": {"early_briefing": {"us_market_close": {
+        "session_date": "2026-11-27",
+        "rows": [{"symbol": "nasdaq", "display_name": "美股纳斯达克", "change_pct": 2.31,
+                  "captured_at": "2026-11-28 03:00:00", "market_time": "2026-11-28 02:29:32", "source": "em"}],
+    }}}}
+    with mock.patch.object(daily_reports, "fetch_us_cash_close", return_value=[]), \
+         mock.patch.object(daily_reports, "read_records", return_value=[]):
+        prior_us, _ = daily_reports._briefing_us_close(
+            None, digest, "2026-11-30",
+            datetime(2026, 11, 30, 9, 30, tzinfo=daily_reports.TZ),
+            datetime(2026, 11, 29, 17, 30, tzinfo=daily_reports.TZ),
+        )
+    assert any(r["symbol"] == "nasdaq" for r in prior_us["rows"])
 
 
 def test_material_notice_filter_drops_routine_and_keeps_risk_or_material():

@@ -215,6 +215,14 @@ def _is_material_notice(title: str, column_name: str = "") -> bool:
     return any(kw in text_blob for kw in MATERIAL_NOTICE_KEYWORDS)
 
 
+def _as_tz_datetime(value) -> datetime | None:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    dt = datetime.fromisoformat(raw)
+    return dt.replace(tzinfo=TZ) if dt.tzinfo is None else dt.astimezone(TZ)
+
+
 def _merge_us_close_from_external(us_close: dict, context: dict) -> dict:
     """Fill missing US cash indices from already-captured overnight external quotes."""
     existing = {row["symbol"]: row for row in (us_close.get("rows") or []) if row.get("symbol")}
@@ -224,14 +232,16 @@ def _merge_us_close_from_external(us_close: dict, context: dict) -> dict:
         symbol = row.get("symbol")
         if (symbol in US_CASH_INDICES and symbol not in existing
                 and row.get("availability") == "available" and row.get("change_pct") is not None):
+            mkt_dt = _as_tz_datetime(row.get("market_time"))
+            cap_dt = _as_tz_datetime(row.get("captured_at"))
             existing[symbol] = {
                 "symbol": symbol,
                 "display_name": str(row.get("display_name") or symbol),
                 "change_pct": float(row["change_pct"]),
                 "price": float(row["price"]) if row.get("price") is not None else None,
                 "previous_close": float(row["previous_close"]) if row.get("previous_close") is not None else None,
-                "market_time": str(row.get("market_time") or ""),
-                "captured_at": str(row.get("captured_at") or ""),
+                "market_time": mkt_dt.isoformat() if mkt_dt else str(row.get("market_time") or ""),
+                "captured_at": cap_dt.isoformat() if cap_dt else str(row.get("captured_at") or ""),
                 "source": str(row.get("source") or "st_external_market_context"),
             }
     ordered = [existing[s] for s in US_CASH_INDICES if s in existing]
@@ -534,7 +544,8 @@ def _briefing_us_close(engine, digest, target, opening, now):
     if cutoff >= close:
         prior = (digest["factor_validation_json"].get("early_briefing") or {}).get("us_market_close") or {}
         if prior.get("session_date") == session.isoformat() and all(
-            datetime.fromisoformat(row["captured_at"]) <= cutoff for row in prior.get("rows", [])
+            (cap := _as_tz_datetime(row.get("captured_at"))) is not None and cap <= cutoff
+            for row in prior.get("rows", [])
         ):
             rows = prior.get("rows") or []
         if now <= opening and len(rows) < len(US_CASH_INDICES):
