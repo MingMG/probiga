@@ -202,7 +202,10 @@ def test_deferred_shadow_funding_partition_and_readback_reject_new_execution(fix
     assert all(row["funding_manifest_ineligible"]["reason_code"] == MISSING for row in strategies)
     result = {
         "trade_date": TRADE_DATE, "candidate_source": source,
-        "strategies": strategies, "pools": {"watch": [], "tradable": []},
+        "strategies": strategies, "pools": {
+            "observation": [], "confirmation": [], "tradable": [],
+            "trading_gate": {"status": "REDUCE_NEW_BUY", "trading_allowed": True},
+        },
         "allocations": [{"target_type": "CASH", "target_key": "cash", "simulated_weight_pct": 100}],
         "paper_execution_plan": {"targets": [], "funded_sleeves": []},
         "automatic_transition_plan": {"transitions": []},
