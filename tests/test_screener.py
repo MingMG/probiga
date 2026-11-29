@@ -442,3 +442,77 @@ def test_candidate_center_counts_buy_ready_only_when_all_four_gates_pass(monkeyp
     assert by_code["603221"]["new_buy_eligible"] is False
     assert by_code["603221"]["action"] == "EXECUTION_BLOCKED"
     assert result["actionable_output_allowed"] is False
+
+
+def test_divergence_support_preset_filters_chase_and_limit_up_rows(monkeypatch):
+    from server.api.routers import hot_data
+
+    catalog = _client().get("/api/screener/catalog").json()
+    presets = {item["key"]: item for item in catalog["presets"]}
+    assert "divergence_support" in presets
+    assert presets["divergence_support"]["defaults"]["exclude_limit_up"] is True
+
+    captured: dict = {}
+
+    def fake_screen_stocks(**kwargs):
+        captured.update(kwargs)
+        return {
+            "date": "2026-11-30",
+            "freshness": "exact",
+            "data": [
+                {
+                    "stock_code": "300001",
+                    "short_name": "稳健承接",
+                    "change_pct": 3.5,
+                    "turnover_ratio": 5.2,
+                    "main_net_inflow": 25_000_000,
+                    "limit_up_locked": False,
+                },
+                {
+                    "stock_code": "300002",
+                    "short_name": "过度追高",
+                    "change_pct": 12.8,
+                    "turnover_ratio": 8.0,
+                    "main_net_inflow": 40_000_000,
+                    "limit_up_locked": False,
+                },
+                {
+                    "stock_code": "300003",
+                    "short_name": "一字涨停",
+                    "change_pct": 5.0,
+                    "turnover_ratio": 4.0,
+                    "main_net_inflow": 30_000_000,
+                    "limit_up_locked": True,
+                },
+                {
+                    "stock_code": "300004",
+                    "short_name": "换手不足",
+                    "change_pct": 2.0,
+                    "turnover_ratio": 1.2,
+                    "main_net_inflow": 18_000_000,
+                    "limit_up_locked": False,
+                },
+            ],
+        }
+
+    monkeypatch.setattr(hot_data, "screen_stocks", fake_screen_stocks)
+    monkeypatch.setattr(screener, "_enrich_selector_evidence", lambda rows, *_a, **_k: rows)
+    monkeypatch.setattr(screener, "_attach_correlation_clusters", lambda rows, *_a, **_k: rows)
+    monkeypatch.setattr(screener, "_listed_codes", lambda *_a, **_k: None)
+
+    result = screener._run_preset(
+        screener.ScreenerRunRequest(preset="divergence_support", top=20),
+        "2026-11-30",
+    )
+
+    assert captured["mode"] == "flow"
+    assert captured["min_main_flow"] == 10_000_000
+    assert [row["stock_code"] for row in result["data"]] == ["300001"]
+
+    validated = screener._validated_screener_task_payload(
+        screener.ScreenerRunRequest(
+            preset="divergence_support",
+            filters={"exclude_limit_up": False, "max_change": 9.0},
+        )
+    )
+    assert validated["filters"] == {"exclude_limit_up": False, "max_change": 9.0}
