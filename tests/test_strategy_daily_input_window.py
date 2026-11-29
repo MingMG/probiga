@@ -241,3 +241,116 @@ def test_missing_preliminary_snapshot_falls_back_to_full_analysis(monkeypatch):
             publisher_build_sha="a" * 40,
             news_cutoff_time="2026-09-18T22:00:00",
         )
+
+
+def test_retained_qmt_daily_truth_accepts_completed_qmt_datadir_partition(monkeypatch):
+    from types import SimpleNamespace
+    from server.common import qmt_datadir_daily_coverage, qmt_datadir_result
+
+    connection = MagicMock()
+    connection.execute.return_value.mappings.return_value.one_or_none.return_value = None
+    manifest_hash = "1" * 64
+    row_hash = "2" * 64
+    catalog = SimpleNamespace(
+        batch_id="cat-1127",
+        manifest_hash="3" * 64,
+        member_set_hash="4" * 64,
+        eligible_codes=lambda _day: ["000001", "600000"],
+    )
+    monkeypatch.setattr(verified_daily_market_truth, "load_stock_catalog", lambda *_a, **_k: catalog)
+    monkeypatch.setattr(
+        qmt_datadir_daily_coverage,
+        "load_daily_manifest",
+        lambda *_a, **_k: {
+            "run_id": "qdd_20261128000812_1aa90e3e",
+            "manifest_hash": manifest_hash,
+            "catalog_batch_id": "cat-1127",
+        },
+    )
+    monkeypatch.setattr(
+        qmt_datadir_result,
+        "load_receipt",
+        lambda *_a, **_k: {
+            "dataset": "stock_daily",
+            "trade_date": "2026-11-27",
+            "status": "COMPLETE",
+            "source_root": "D:\\datadir",
+            "run_id": "qdd_20261128000812_1aa90e3e",
+            "row_count": 5576,
+            "code_count": 5576,
+            "content_sha256": "5" * 64,
+            "finished_at": datetime(2026, 11, 28, 0, 28, 31),
+            "detail": {
+                "row_hash": row_hash,
+                "eligible_code_count": 5582,
+                "coverage": 1.0,
+                "readback_rows": 5576,
+                "readback_codes": 5576,
+                "full_market_manifest_hash": manifest_hash,
+            },
+        },
+    )
+    truth = verified_daily_market_truth.load_retained_qmt_daily_market_truth(
+        connection,
+        start_date="2026-11-27",
+        end_date="2026-11-27",
+        decision_known_at=datetime(2026, 11, 29, 23, 50, 0),
+    )
+    assert truth.provider == "qmt_datadir"
+    assert truth.row_count == 5576
+    assert truth.code_count == 5576
+    assert truth.catalog_batch_id == "cat-1127"
+
+
+def test_retained_qmt_daily_truth_rejects_mismatched_qmt_datadir_manifest(monkeypatch):
+    from types import SimpleNamespace
+    from server.common import qmt_datadir_daily_coverage, qmt_datadir_result
+
+    connection = MagicMock()
+    connection.execute.return_value.mappings.return_value.one_or_none.return_value = None
+    catalog = SimpleNamespace(
+        batch_id="cat-1127",
+        manifest_hash="3" * 64,
+        member_set_hash="4" * 64,
+        eligible_codes=lambda _day: ["000001"],
+    )
+    monkeypatch.setattr(verified_daily_market_truth, "load_stock_catalog", lambda *_a, **_k: catalog)
+    monkeypatch.setattr(
+        qmt_datadir_daily_coverage,
+        "load_daily_manifest",
+        lambda *_a, **_k: {
+            "run_id": "qdd_1",
+            "manifest_hash": "1" * 64,
+            "catalog_batch_id": "cat-1127",
+        },
+    )
+    monkeypatch.setattr(
+        qmt_datadir_result,
+        "load_receipt",
+        lambda *_a, **_k: {
+            "dataset": "stock_daily",
+            "trade_date": "2026-11-27",
+            "status": "COMPLETE",
+            "source_root": "D:\\datadir",
+            "run_id": "qdd_1",
+            "row_count": 5576,
+            "code_count": 5576,
+            "content_sha256": "5" * 64,
+            "finished_at": datetime(2026, 11, 28, 0, 28, 31),
+            "detail": {
+                "row_hash": "2" * 64,
+                "eligible_code_count": 5582,
+                "coverage": 1.0,
+                "readback_rows": 5576,
+                "readback_codes": 5576,
+                "full_market_manifest_hash": "9" * 64,
+            },
+        },
+    )
+    with pytest.raises(verified_daily_market_truth.VerifiedDailyMarketBlocked):
+        verified_daily_market_truth.load_retained_qmt_daily_market_truth(
+            connection,
+            start_date="2026-11-27",
+            end_date="2026-11-27",
+            decision_known_at=datetime(2026, 11, 29, 23, 50, 0),
+        )

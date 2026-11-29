@@ -1118,10 +1118,9 @@ def materialize_dynamic_shadow_bootstrap_orders(
         50,
         max(1, int(execution_policy.get("maximum_live_positions", 12))),
     )
-    maximum_single_weight = min(
-        0.01,
-        float(portfolio_policy.get("maximum_single_position_weight", 0.12)),
-    )
+    # Internal paper simulation does not cap single-order notional; cash and
+    # portfolio-level guards still enforce bounded exposure.
+    maximum_single_weight = 1.0
     maximum_total_weight = 0.20
     maximum_industry_weight = min(
         0.10,
@@ -1935,8 +1934,14 @@ def materialize_internal_paper_orders(
             buy_materialization_allowed = False
         available_cash_cny = float(account["cash_balance"]) - reserved_cash_cny
         portfolio_policy = dict(config.get("portfolio") or {})
-        maximum_single_weight = float(
-            portfolio_policy.get("maximum_single_position_weight", 0.12)
+        # Internal paper simulation does not impose a separate single-order cap;
+        # available paper cash, total exposure, and position count still apply.
+        maximum_single_weight = (
+            1.0
+            if int(account.get("real_trading_enabled") or 0) == 0
+            else float(
+                portfolio_policy.get("maximum_single_position_weight", 0.12)
+            )
         )
         maximum_total_weight = float(run.get("risk_asset_cap") or 0)
         maximum_theme_weight = float(

@@ -46,6 +46,7 @@ _ROW_SOURCES_BY_PROVIDER = {
     "sina_history": frozenset({"sina_history"}),
     "baostock_tencent": frozenset({"baostock", "tencent_qt"}),
     "gj_big_qmt_inner": frozenset({"gj_big_qmt_inner"}),
+    "qmt_datadir": frozenset({"qmt_datadir"}),
 }
 VERIFIED_FREE_DAILY_ROW_SOURCES = frozenset().union(
     *(_ROW_SOURCES_BY_PROVIDER[source] for source in FREE_DAILY_PROVIDERS)
@@ -443,6 +444,84 @@ def load_verified_daily_market_truth(
     )
 
 
+def _load_qmt_datadir_daily_market_truth(
+    connection: Any,
+    *,
+    day: str,
+    cutoff: str,
+) -> VerifiedDailyMarketTruth | None:
+    from sqlalchemy.exc import DBAPIError
+
+    from server.common.qmt_datadir_daily_coverage import load_daily_manifest
+    from server.common.qmt_datadir_result import load_receipt, partition_from_receipt
+
+    try:
+        manifest = load_daily_manifest(
+            connection, day, decision_known_at=cutoff, verify_rows=False,
+        )
+    except DBAPIError:
+        return None
+    if manifest is None:
+        return None
+    receipt = load_receipt(connection, dataset="stock_daily", trade_date=day)
+    if receipt is None or str(receipt.get("status") or "") != "COMPLETE":
+        return None
+    finished_at = _timestamp(receipt.get("finished_at"))
+    if finished_at > cutoff:
+        return None
+    part = partition_from_receipt(receipt)
+    if (
+        part.get("run_id") != manifest.get("run_id")
+        or part.get("full_market_manifest_hash") != manifest.get("manifest_hash")
+        or int(part.get("row_count") or 0) <= 0
+        or int(part.get("code_count") or 0) <= 0
+        or float(part.get("coverage") or 0.0) < FREE_HISTORY_MIN_CATALOG_COVERAGE
+        or not _SHA256.fullmatch(str(part.get("row_hash") or ""))
+    ):
+        raise VerifiedDailyMarketBlocked("QMT datadir daily partition proof differs")
+    catalog = load_stock_catalog(
+        connection,
+        batch_id=str(manifest["catalog_batch_id"]),
+        decision_known_at=cutoff,
+    )
+    code_set_hash = canonical_digest(sorted(catalog.eligible_codes(day)))
+    row_hash = str(part["row_hash"])
+    row_count = int(part["row_count"])
+    code_count = int(part["code_count"])
+    coverage = float(part["coverage"])
+    stable = {
+        "schema": VERIFIED_DAILY_TRUTH_SCHEMA,
+        "provider": "qmt_datadir",
+        "target_date": day,
+        "receipt_id": str(part["run_id"]),
+        "captured_at": finished_at,
+        "catalog_batch_id": catalog.batch_id,
+        "catalog_manifest_hash": catalog.manifest_hash,
+        "catalog_member_set_hash": catalog.member_set_hash,
+        "row_count": row_count,
+        "code_count": code_count,
+        "code_set_hash": code_set_hash,
+        "row_hash": row_hash,
+        "coverage_ratio": coverage,
+    }
+    return VerifiedDailyMarketTruth(
+        provider="qmt_datadir",
+        target_date=day,
+        receipt_id=str(part["run_id"]),
+        captured_at=finished_at,
+        decision_known_at=cutoff,
+        catalog_batch_id=catalog.batch_id,
+        catalog_manifest_hash=catalog.manifest_hash,
+        catalog_member_set_hash=catalog.member_set_hash,
+        row_count=row_count,
+        code_count=code_count,
+        code_set_hash=code_set_hash,
+        row_hash=row_hash,
+        coverage_ratio=coverage,
+        truth_hash=canonical_digest(stable),
+    )
+
+
 def load_retained_qmt_daily_market_truth(
     connection: Any,
     *,
@@ -485,6 +564,11 @@ def load_retained_qmt_daily_market_truth(
     catalog = load_stock_catalog(connection, decision_known_at=cutoff)
     expected_codes = catalog.eligible_codes(day)
     if run is None:
+        datadir_truth = _load_qmt_datadir_daily_market_truth(
+            connection, day=day, cutoff=cutoff,
+        )
+        if datadir_truth is not None:
+            return datadir_truth
         rows = load_source_daily_rows(
             connection,
             source="gj_big_qmt_inner",
