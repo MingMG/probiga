@@ -2558,54 +2558,43 @@ def validate_complete_qmt_announcement_batch(
                         connection = connection.execution_options(isolation_level="REPEATABLE READ")
             by_batch: dict[str, dict[str, datetime]] = {}
             candidate_filter = " AND batch_id=:required_batch_id" if required_batch else ""
-            from server.common.bounded_read import read_id_batches
-            from server.common.batch_db import _transient_db_errno
-
-            def fetch_candidates(group):
-                stage = f"candidate-discovery:{group[0]}" if mysql else "candidate-discovery"
-                timeout_hint = _live_announcement_read_hint(
-                    mysql=mysql, deadline=deadline, stage=stage, query_timeout_ms=4000,
-                )
-                statement = text(
-                    f"SELECT {timeout_hint}batch_id, stock_code, known_at FROM st_pit_source_coverage "
-                    "WHERE fact_kind='event' AND source=:source "
-                    "AND watermark_kind='QUERY_CUTOFF' "
-                    "AND stock_code IN :codes AND known_at<=:decision_at "
-                    "AND received_at<=:decision_at AND coverage_status='COMPLETE' "
-                    "AND window_start<=:window_start AND window_end>=:window_end"
-                    f"{candidate_filter}"
-                ).bindparams(bindparam("codes", expanding=True)).execution_options(stream_results=True)
-                parameters = {
-                    "source": source_name,
-                    "codes": group,
-                    "decision_at": decision,
-                    "window_start": start,
-                    "window_end": end,
-                }
-                if required_batch:
-                    parameters["required_batch_id"] = required_batch
-                with _live_announcement_reply_budget(connection, deadline=deadline, stage=stage):
-                    with connection.execute(statement, parameters) as rows:
-                        return rows.tuples().all()
-
-            try:
-                candidates_rows = read_id_batches(requested_codes, fetch_candidates,
-                    deadline=deadline, size=min(160, VALIDATION_INVENTORY_CODE_LIMIT),
-                    retryable=lambda exc: not getattr(connection,'invalidated',False) and (
-                        _transient_db_errno(exc) in (1969,3024) or isinstance(exc,QMTAnnouncementBlocked)
-                        and exc.reason_code==LIVE_ANNOUNCEMENT_BATCH_REPLY_DEADLINE),
-                    logger=logger, stage='announcement-live-candidates')
-            except TimeoutError as exc:
-                raise QMTAnnouncementBlocked(LIVE_ANNOUNCEMENT_BATCH_VALIDATION_DEADLINE,
-                    'candidate-discovery') from exc
-            for batch_id, code, known_at in candidates_rows:
-                members = by_batch.setdefault(str(batch_id or ""), {})
-                stock_code = str(code or "").zfill(6)
-                known = _dt(known_at)
-                if stock_code not in members or known > members[stock_code]:
-                    members[stock_code] = known
-            _live_announcement_read_hint(mysql=False, deadline=deadline, stage="candidate-discovery")
             requested_set = set(requested_codes)
+            from server.common.pit_source_coverage_index import PIT_SOURCE_COVERAGE_DATE_INDEX_NAME
+            index_hint = f" FORCE INDEX ({PIT_SOURCE_COVERAGE_DATE_INDEX_NAME})" if mysql else ""
+            timeout_hint = _live_announcement_read_hint(
+                mysql=mysql, deadline=deadline, stage="candidate-discovery",
+            )
+            # Scan the covering source/known/batch index once instead of repeating
+            # non-covering stock_code lookups across the wide coverage table.
+            statement = text(
+                f"SELECT {timeout_hint}batch_id, stock_code, known_at "
+                f"FROM st_pit_source_coverage{index_hint} "
+                "WHERE fact_kind='event' AND source=:source "
+                "AND watermark_kind='QUERY_CUTOFF' "
+                "AND known_at<=:decision_at "
+                "AND received_at<=:decision_at AND coverage_status='COMPLETE' "
+                "AND window_start<=:window_start AND window_end>=:window_end"
+                f"{candidate_filter}"
+            ).execution_options(stream_results=True)
+            parameters: dict[str, Any] = {
+                "source": source_name,
+                "decision_at": decision,
+                "window_start": start,
+                "window_end": end,
+            }
+            if required_batch:
+                parameters["required_batch_id"] = required_batch
+            with _live_announcement_reply_budget(connection, deadline=deadline, stage="candidate-discovery"):
+                with connection.execute(statement, parameters) as rows:
+                    for batch_id, code, known_at in rows.tuples():
+                        stock_code = str(code or "").zfill(6)
+                        if stock_code not in requested_set:
+                            continue
+                        members = by_batch.setdefault(str(batch_id or ""), {})
+                        known = _dt(known_at)
+                        if stock_code not in members or known > members[stock_code]:
+                            members[stock_code] = known
+            _live_announcement_read_hint(mysql=False, deadline=deadline, stage="candidate-discovery")
             candidates = [
                 batch_id for batch_id, rows in by_batch.items()
                 if rows.keys() == requested_set

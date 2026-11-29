@@ -2190,7 +2190,7 @@ def test_live_batch_validates_full_inventory_with_bounded_compressed_primary_key
 
     class InventoryMysqlConnection(mysql_reader.connect):
         def execute(self, statement, params):
-            if "coverage_id, stock_code" in str(statement):
+            if "coverage_id, stock_code" in str(statement) or "batch_id, stock_code, known_at" in str(statement):
                 return self.connection.execute(statement, params)
             return super().execute(statement, params)
 
@@ -2205,8 +2205,7 @@ def test_live_batch_validates_full_inventory_with_bounded_compressed_primary_key
         if f"FROM {SOURCE_COVERAGE_TABLE}" in sql:
             bindings = context.compiled_parameters[0]
             reads.append((connection.get_transaction(), sql, bindings, context.execution_options))
-            if (inventory_damage == "candidate-timeout" and "batch_id, stock_code, known_at" in sql
-                    and sum(key.startswith("codes_") for key in bindings)>10):
+            if inventory_damage == "candidate-timeout" and "batch_id, stock_code, known_at" in sql:
                 raise OperationalError(sql, parameters, Exception(3024, "execution deadline"))
             if (
                 inventory_damage == "inventory-timeout" and "coverage_id, stock_code" in sql
@@ -2224,12 +2223,17 @@ def test_live_batch_validates_full_inventory_with_bounded_compressed_primary_key
                 )
         return sql.replace(" FORCE INDEX (PRIMARY)", "").replace(
             " FORCE INDEX (idx_pit_coverage_batch_stock)", "",
+        ).replace(
+            " FORCE INDEX (idx_pit_coverage_source_known_batch)", "",
         ), parameters
 
     event.listen(engine, "before_cursor_execute", record, retval=True)
     try:
         if inventory_damage == "deadline":
             with pytest.raises(QMTAnnouncementBlocked, match="LIVE_BATCH_VALIDATION_DEADLINE:batch-payload:0"):
+                validate_complete_qmt_announcement_batch(mysql_reader, **options)
+        elif inventory_damage == "candidate-timeout":
+            with pytest.raises(QMTAnnouncementBlocked, match="LIVE_BATCH_REPLY_DEADLINE:candidate-discovery"):
                 validate_complete_qmt_announcement_batch(mysql_reader, **options)
         elif inventory_damage == "inventory-timeout":
             with pytest.raises(QMTAnnouncementBlocked, match="LIVE_BATCH_REPLY_DEADLINE:batch-inventory:20"):
@@ -2242,19 +2246,19 @@ def test_live_batch_validates_full_inventory_with_bounded_compressed_primary_key
     finally:
         event.remove(engine, "before_cursor_execute", record)
     discovery = [
-        [value for key, value in params.items() if key.startswith("codes_")]
-        for _, sql, params, _ in reads if "batch_id, stock_code, known_at" in sql
+        (sql, execution)
+        for _, sql, _, execution in reads if "batch_id, stock_code, known_at" in sql
     ]
+    assert len(discovery) == 1
+    assert all(
+        "FORCE INDEX (idx_pit_coverage_source_known_batch)" in sql
+        and "MAX_EXECUTION_TIME(60000)" in sql
+        and "stock_code IN" not in sql
+        and execution["stream_results"]
+        for sql, execution in discovery
+    )
     if inventory_damage == "candidate-timeout":
-        assert [len(group) for group in discovery] == [20,10,10,20,10,10,5]
-        assert [code for group in discovery if len(group)<=10 for code in group] == list(catalog.codes)
-        assert all("MAX_EXECUTION_TIME(4000)" in sql for _,sql,_,_ in reads
-            if "batch_id, stock_code, known_at" in sql)
-    else:
-        assert discovery == (
-            [list(catalog.codes[offset:offset + 20]) for offset in (0, 20, 40)]
-            if inventory_damage is None else [[catalog.codes[-1]]]
-        )
+        return
     inventory = [(sql, params) for _, sql, params, _ in reads if "coverage_id, stock_code" in sql]
     inventory_ranges = [
         (None, catalog.codes[20], 21), (catalog.codes[20], catalog.codes[40], 21),
