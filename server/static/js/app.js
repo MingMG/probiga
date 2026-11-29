@@ -691,6 +691,19 @@
             })
             .catch(function(err){ alert('生成失败：' + (err.message || err)); });
     };
+    window.exportEarlyBriefing = function() {
+        var b = window._latestEarlyBriefing;
+        if (!b || !b.content) { alert('暂无可导出的早报内容'); return; }
+        var blob = new Blob(['\ufeff' + String(b.content)], {type:'text/markdown;charset=utf-8'});
+        var url = URL.createObjectURL(blob);
+        var a = document.createElement('a');
+        a.href = url;
+        a.download = 'early_briefing_' + (b.date || 'latest') + '.md';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+    };
     window.exportReview = function(d) {
         fetch('/api/hot-data/daily-review/export?review_date=' + encodeURIComponent(d))
             .then(function(r) { return r.json(); })
@@ -7300,6 +7313,52 @@
         'weekly-strategy': function (d, c) {
             return window.renderWeeklyStrategy(c, fetchJsonWithTimeout, escHtml);
         },
+        'early-briefing': function (d, c) {
+            apiGet('/daily-review/quant?review_date=' + d).then(function (quantRes) {
+                quantRes = quantRes || {};
+                var quantData = quantRes.data && quantRes.data.length ? quantRes.data[0] : null;
+                if (quantRes.error && !quantRes.unavailable) {
+                    c.innerHTML = '<div style="padding:18px 20px;background:#2b1115;border:1px solid #7f1d1d;border-radius:8px;color:#fecaca"><div style="font-weight:700;margin-bottom:8px">盘前早报读取失败</div><div style="font-size:13px">' + escHtml(quantRes.error) + '</div></div>';
+                    return;
+                }
+                if (!quantData) {
+                    c.innerHTML = '<div class="loading" style="padding:24px"><p>当前日期暂无盘前早报数据</p><button onclick="switchTab(\'review\')" style="margin-top:10px;padding:7px 16px;border:none;border-radius:6px;background:#1a73e8;color:#fff;cursor:pointer;font-size:13px">查看每日复盘</button></div>';
+                    return;
+                }
+                syncDateFromResponse(quantRes);
+                var reviewDate = quantRes.date || quantData.review_date || d;
+                var publishStatus = String(quantData.publish_status || '').toLowerCase();
+                var researchReports = jsonF(quantData.factor_validation_json, {});
+                var morning = researchReports.early_briefing;
+                var hasMorning = publishStatus === 'ready' && morning &&
+                    morning.status === 'COMPLETE' && morning.report_kind === 'briefing' &&
+                    String(morning.review_date || '').slice(0, 10) === String(reviewDate).slice(0, 10) &&
+                    /^\d{4}-\d{2}-\d{2}$/.test(String(morning.next_trade_date || '')) &&
+                    morning.next_trade_date > String(reviewDate).slice(0, 10) &&
+                    typeof morning.content === 'string' && morning.content.trim();
+                if (!hasMorning) {
+                    var reason = publishStatus !== 'ready'
+                        ? '承接复盘（' + escHtml(reviewDate) + '）质量门禁未通过，盘前早报未发布。'
+                        : '承接行情日 ' + escHtml(reviewDate) + ' 暂无已发布的下一交易日早报。';
+                    c.innerHTML = '<div style="background:#111827;border:1px solid #334155;border-radius:8px;padding:24px;color:#cbd5e1"><div style="font-size:16px;font-weight:700;margin-bottom:8px">盘前早报暂未发布</div><div style="font-size:13px;color:#94a3b8;margin-bottom:14px">' + reason + '</div><button onclick="switchTab(\'review\')" style="padding:7px 16px;border:none;border-radius:6px;background:#1a73e8;color:#fff;cursor:pointer;font-size:13px">查看对应复盘</button></div>';
+                    return;
+                }
+                if (typeof window !== 'undefined') window._latestEarlyBriefing = { date: morning.next_trade_date, content: morning.content };
+                var html = '<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px">';
+                html += '<span style="font-size:16px;font-weight:700;color:inherit">盘前早报 | ' + escHtml(morning.next_trade_date) + '</span>';
+                html += '<div style="display:flex;gap:8px"><button onclick="switchTab(\'review\')" style="padding:6px 14px;border:1px solid #334155;border-radius:6px;background:#1e293b;color:#e2e8f0;cursor:pointer;font-size:12px">查看对应复盘（' + escHtml(reviewDate) + '）</button>';
+                html += '<button onclick="exportEarlyBriefing()" style="padding:6px 14px;border:none;border-radius:6px;background:#1a73e8;color:#fff;cursor:pointer;font-size:12px">导出 Markdown</button></div></div>';
+                if (quantRes.fallback) {
+                    html += '<div style="margin-bottom:12px;padding:9px 12px;border:1px solid #854d0e;background:#422006;color:#fde68a;border-radius:6px;font-size:12px">请求日 ' + escHtml(quantRes.requested_date || d) + ' 暂无对应记录，当前显示最近已发布早报（承接复盘 ' + escHtml(reviewDate) + '）。</div>';
+                }
+                html += '<div class="review-early-briefing" style="background:#111827;color:#cbd5e1;border:1px solid #334155;border-radius:8px;padding:18px 22px">';
+                html += '<div style="margin-bottom:14px;font-size:12px;color:#94a3b8">承接复盘：' + escHtml(morning.review_date) + ' · 生成时间：' + escHtml(String(morning.generated_at || '未记录').replace('T', ' ').replace(/\.\d+(?=[+-]|$)/, '')) + '</div>';
+                html += '<div style="font-size:14px;line-height:1.75;overflow-wrap:anywhere">' + _renderProReview(morning.content) + '</div></div>';
+                c.innerHTML = html;
+            }).catch(function (err) {
+                c.innerHTML = '<div class="loading" style="color:#e74c3c">加载失败: ' + escHtml(err && err.message ? err.message : String(err)) + '</div>';
+            });
+        },
         review: function (d, c) {
             // 统一研究报告为默认视图；目标日完全无量化记录时保留旧版历史视图。
             Promise.all([
@@ -7340,9 +7399,21 @@
                         : '未通过';
                     var gateColor = publishStatus === 'ready' ? (qualityStatus === 'warn' ? '#f59e0b' : '#22c55e') : '#ef4444';
                     var cutoff = quantData.data_cutoff_at ? String(quantData.data_cutoff_at).replace('T', ' ').replace(/\.\d+$/, '') : '-';
-                    var html = '<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:12px">';
+                    var researchReports = jsonF(quantData.factor_validation_json, {});
+                    var morning = researchReports.early_briefing;
+                    var hasMorning = publishStatus === 'ready' && morning &&
+                        morning.status === 'COMPLETE' && morning.report_kind === 'briefing' &&
+                        String(morning.review_date || '').slice(0, 10) === String(reviewDate).slice(0, 10) &&
+                        /^\d{4}-\d{2}-\d{2}$/.test(String(morning.next_trade_date || '')) &&
+                        morning.next_trade_date > String(reviewDate).slice(0, 10) &&
+                        typeof morning.content === 'string' && morning.content.trim();
+                    var html = '<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px">';
                     html += '<span style="font-size:16px;font-weight:700;color:inherit">盘后复盘与次日计划 | ' + escHtml(reviewDate) + '</span>';
-                    html += '<div><button onclick="exportReview(\'' + escAttr(reviewDate) + '\')" style="padding:6px 14px;border:none;border-radius:6px;background:#1a73e8;color:#fff;cursor:pointer;font-size:12px">导出 Markdown</button></div></div>';
+                    html += '<div style="display:flex;gap:8px">';
+                    if (hasMorning) {
+                        html += '<button onclick="switchTab(\'early-briefing\')" style="padding:6px 14px;border:1px solid #334155;border-radius:6px;background:#1e293b;color:#93c5fd;cursor:pointer;font-size:12px">查看次日早报（' + escHtml(morning.next_trade_date) + '）</button>';
+                    }
+                    html += '<button onclick="exportReview(\'' + escAttr(reviewDate) + '\')" style="padding:6px 14px;border:none;border-radius:6px;background:#1a73e8;color:#fff;cursor:pointer;font-size:12px">导出 Markdown</button></div></div>';
                     if (quantRes.fallback) {
                         html += '<div style="margin-bottom:12px;padding:9px 12px;border:1px solid #854d0e;background:#422006;color:#fde68a;border-radius:6px;font-size:12px">请求日 ' + escHtml(quantRes.requested_date || d) + ' 暂无量化复盘，当前显示最近可发布日 ' + escHtml(reviewDate) + '。</div>';
                     }
@@ -7358,7 +7429,6 @@
                     }
                     html += '</details>';
 
-                    var researchReports = jsonF(quantData.factor_validation_json, {});
                     var selectionReview = researchReports.selection_review;
                     if (selectionReview && publishStatus !== 'ready') {
                         html += '<div style="background:#111827;border-radius:8px;padding:18px;margin-bottom:12px">';
@@ -7367,17 +7437,6 @@
                     }
                     if (publishStatus === 'ready') {
                         html += _renderUnifiedQuantReview(quantData, researchReports);
-                        var morning = researchReports.early_briefing;
-                        if (morning && morning.status === 'COMPLETE' && morning.report_kind === 'briefing' &&
-                                String(morning.review_date || '').slice(0, 10) === String(reviewDate).slice(0, 10) &&
-                                /^\d{4}-\d{2}-\d{2}$/.test(String(morning.next_trade_date || '')) &&
-                                morning.next_trade_date > String(reviewDate).slice(0, 10) &&
-                                typeof morning.content === 'string' && morning.content.trim()) {
-                            html += '<details class="review-early-briefing" open style="margin-top:16px;background:#111827;color:#cbd5e1;border:1px solid #334155;border-radius:8px;padding:16px 20px">';
-                            html += '<summary style="cursor:pointer;font-size:15px;font-weight:700;color:#93c5fd">下一交易日早报参考 | ' + escHtml(morning.next_trade_date) + '</summary>';
-                            html += '<div style="margin:12px 0;font-size:12px;color:#94a3b8">承接复盘：' + escHtml(morning.review_date) + ' · 生成时间：' + escHtml(String(morning.generated_at || '未记录').replace('T', ' ').replace(/\.\d+(?=[+-]|$)/, '')) + '</div>';
-                            html += '<div style="font-size:14px;line-height:1.75;overflow-wrap:anywhere">' + _renderProReview(morning.content) + '</div></details>';
-                        }
                     } else {
                         html += '<div style="background:#2b1115;border:1px solid #7f1d1d;border-radius:8px;padding:18px 20px;color:#fecaca">';
                         html += '<div style="font-size:15px;font-weight:700;margin-bottom:10px">本日复盘未发布：质量门禁未通过</div>';
@@ -8412,7 +8471,8 @@
             {id:'qmt-strategy-results', icon:'◫', label:'QMT每日模拟'}
         ]},
         {id:'reports', group:'复盘、早报与日志', items:[
-            {id:'review', icon:'📋', label:'每日复盘与早报'},
+            {id:'early-briefing', icon:'🌅', label:'盘前早报'},
+            {id:'review', icon:'📋', label:'每日复盘'},
             {id:'weekly-strategy', icon:'◫', label:'周度策略'}
         ]},
         {id:'ai', group:'AI 问答', items:[
