@@ -46,6 +46,7 @@ _ROOT = Path(__file__).resolve().parents[3]
 _SCREENER_SCRIPT_PATH = "tools/run_screener_delivery.py"
 _SCREENER_FILTER_KEYS = frozenset(
     {
+        "exclude_limit_up",
         "exclude_st",
         "keyword",
         "limit_pct",
@@ -111,6 +112,20 @@ PRESETS: tuple[dict[str, Any], ...] = (
         "category": "资金",
         "description": "按主力净流入初筛，再结合技术、板块和风险证据确认。",
         "defaults": {"min_main_flow": 5000000},
+    },
+    {
+        "key": "divergence_support",
+        "name": "分歧承接（防追高）",
+        "mode": "flow",
+        "category": "盘中",
+        "description": "普涨次日防追高：过滤一字涨停与过度拉升，保留主力净流入、温和换手（>=3%）且涨幅可控（-2%~7%）的承接候选。",
+        "defaults": {
+            "min_change": -2.0,
+            "max_change": 7.0,
+            "min_turnover": 3.0,
+            "min_main_flow": 10000000,
+            "exclude_limit_up": True,
+        },
     },
     {
         "key": "momentum_ladder",
@@ -377,9 +392,9 @@ def _validated_screener_task_payload(request: ScreenerRunRequest) -> dict[str, A
         raise HTTPException(status_code=422, detail="unknown screener filters")
     normalized_filters: dict[str, Any] = {}
     for key, value in filters.items():
-        if key == "exclude_st":
+        if key in {"exclude_st", "exclude_limit_up"}:
             if type(value) is not bool:
-                raise HTTPException(status_code=422, detail="exclude_st must be boolean")
+                raise HTTPException(status_code=422, detail=f"{key} must be boolean")
             normalized_filters[key] = value
         elif key == "keyword":
             keyword = str(value or "").strip()
@@ -779,8 +794,9 @@ def _apply_filters(
     request: ScreenerRunRequest,
     *,
     listed_codes: set[str] | None = None,
+    preset_defaults: dict[str, Any] | None = None,
 ) -> tuple[list[dict], dict[str, Any]]:
-    filters = request.filters or {}
+    filters = {**(preset_defaults or {}), **(request.filters or {})}
     codes = _codes_for_universe(request.universe, request.concept_code)
     min_change = _number(filters.get("min_change"))
     max_change = _number(filters.get("max_change"))
@@ -790,6 +806,7 @@ def _apply_filters(
     min_score = _number(filters.get("min_score"))
     keyword = str(filters.get("keyword") or "").strip().lower()
     exclude_st = bool(filters.get("exclude_st", True))
+    exclude_limit_up = bool(filters.get("exclude_limit_up", False))
     filtered: list[dict] = []
     for row in rows:
         code = str(row.get("stock_code") or "").zfill(6)
@@ -807,6 +824,8 @@ def _apply_filters(
         ):
             continue
         if keyword and keyword not in f"{code} {name}".lower():
+            continue
+        if exclude_limit_up and row.get("limit_up_locked") is True:
             continue
         change = _number(row.get("change_pct"))
         turnover = _number(row.get("turnover_ratio", row.get("turnover_rate")))
@@ -1059,7 +1078,7 @@ def _run_preset(request: ScreenerRunRequest, target_date: str) -> dict[str, Any]
         top=scan_limit,
         min_change=float(filters.get("min_change", defaults.get("min_change", 0))),
         max_change=float(filters.get("max_change", defaults.get("max_change", 20))),
-        min_turnover=float(filters.get("min_turnover", 0)),
+        min_turnover=float(filters.get("min_turnover", defaults.get("min_turnover", 0))),
         min_main_flow=float(filters.get("min_flow", defaults.get("min_main_flow", 1_000_000))),
         min_boards=int(filters.get("min_boards", defaults.get("min_boards", 2))),
         max_boards=int(filters.get("max_boards", defaults.get("max_boards", 5))),
@@ -1093,6 +1112,7 @@ def _run_preset(request: ScreenerRunRequest, target_date: str) -> dict[str, Any]
         rows,
         request,
         listed_codes=listed_codes,
+        preset_defaults=defaults if preset["key"] == "divergence_support" else None,
     )
     freshness = result.get("freshness") or ("exact" if data_date == target_date else "fallback")
     return {
