@@ -23,6 +23,8 @@ from server.ai_bridge.research import ResearchBridgeError
 
 log = logging.getLogger(__name__)
 FACTS_NOTE = "> 已发布量化事实。AI 解读暂未生成。"
+INDEX_NAMES = {"000001": "上证指数", "399001": "深证成指", "399006": "创业板指", "000688": "科创50", "899050": "北证50"}
+NOTICES_PER_STOCK = 3
 
 
 def _update_report(engine, digest, *, review=None, briefing=None, expected_briefing=None, disclosure_facts=None):
@@ -190,6 +192,13 @@ def _briefing_facts(digest, target, context):
         row["symbol"] == "nasdaq" and row["change_pct"] <= -3 for row in quotes
     ):
         lines.extend(["", "**外盘风险升高。** 开盘先观察 A 股科技方向是否承压，以及上涨家数和前日强势股能否企稳，再评估普涨延续。"])
+    lines.extend(["", f"## 昨日A股收盘｜{digest['review_date']}", ""])
+    index_lines = [
+        f"- {INDEX_NAMES[str(row.get('index_code'))]} {float(row['close']):.2f}（{float(row['change_pct']):+.2f}%）"
+        for row in (context.get("indices") or {}).get("rows") or []
+        if str(row.get("index_code")) in INDEX_NAMES and row.get("close") is not None and row.get("change_pct") is not None
+    ]
+    lines.extend(index_lines or ["指数收盘行情暂不可用。"])
     lines.extend(["", render_compact_review(digest), "", "## 隔夜新闻", ""])
     events = context["events"]
     if events["status"] == "OBSERVED":
@@ -217,13 +226,20 @@ def _briefing_facts(digest, target, context):
         for row in external[:10]:
             label = " ".join(str(row.get("display_name") or row.get("symbol") or "").split())
             stamp = str(row.get("market_time") or "").replace("T", " ")[:16]
-            lines.append(f"- {label} {row['change_pct']}%（{stamp}）")
+            lines.append(f"- {label} {float(row['change_pct']):+.2f}%（{stamp}）")
     notices = context.get("notices") or {}
     lines.extend(["", "## 隔夜公司公告", ""])
     if notices.get("status") == "OBSERVED":
+        shown: dict[str, int] = {}
         for row in notices["rows"]:
-            title = " ".join(str(row.get("title") or "").split())[:180]
-            lines.append(f"- {row['stock_code']} {title}")
+            code = row["stock_code"]
+            shown[code] = shown.get(code, 0) + 1
+            if shown[code] <= NOTICES_PER_STOCK:
+                title = " ".join(str(row.get("title") or "").split())[:180]
+                lines.append(f"- {code} {title}")
+        for code, count in shown.items():
+            if count > NOTICES_PER_STOCK:
+                lines.append(f"- {code} 另有 {count - NOTICES_PER_STOCK} 条公告")
     elif notices.get("status") == "EMPTY":
         lines.append("本窗口未读到带可核实发布时间的公告。")
     else:
