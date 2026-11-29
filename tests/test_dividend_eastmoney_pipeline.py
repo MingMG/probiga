@@ -226,3 +226,32 @@ def test_cutoff_uses_shanghai_day_and_cannot_be_advanced_to_publish_future_rows(
     assert d.validate_collection(batch)["cutoff_date"] == "2026-09-13"
     with pytest.raises(RuntimeError, match="CUTOFF_DIFFERS"):
         d.collect_snapshot(("000001",), provider=provider([native()]), as_of="2026-09-14", observed_at=utc)
+
+
+def test_replace_snapshot_skips_already_retained_source_revisions(monkeypatch):
+    from datetime import timedelta
+    db = engine()
+    first = collection([native("000001"), native("000002")])
+    d.replace_snapshot(db, collection=first, evidence=d.validate_collection(first))
+
+    inserted_revision_batches = []
+    real_insert = d._insert_retained
+
+    def spy_insert(connection, table, columns, records, key_columns):
+        if table == "sm_dividend_source_revision":
+            inserted_revision_batches.append(list(records))
+        return real_insert(connection, table, columns, records, key_columns)
+
+    monkeypatch.setattr(d, "_insert_retained", spy_insert)
+    second = d.collect_snapshot(
+        ("000001", "000002", "000003"),
+        provider=provider([native("000001"), native("000002"), native("000003")]),
+        as_of="2026-09-12",
+        observed_at=NOW + timedelta(minutes=5),
+    )
+    d.replace_snapshot(db, collection=second, evidence=d.validate_collection(second))
+    inserted_ids = [row["event_id"] for batch in inserted_revision_batches for row in batch]
+    assert len(inserted_ids) == 1
+    with db.connect() as c:
+        assert c.execute(text("SELECT COUNT(*) FROM sm_dividend_source_revision")).scalar() == 3
+

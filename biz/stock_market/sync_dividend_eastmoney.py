@@ -419,10 +419,24 @@ def replace_snapshot(engine, *, collection, evidence):
             sql += " ON DUPLICATE KEY UPDATE " + ",".join(c + "=VALUES(" + c + ")" for c in updates)
         for offset in range(0, len(collection.source_rows), 500):
             chunk = collection.source_rows[offset:offset+500]
+            # Existing (event_id, source_hash) rows are immutable; skip redundant
+            # full-JSON INSERT IGNORE writes that stall on the 400k+ row audit table.
+            placeholders = ",".join(f":e_{i}" for i in range(len(chunk)))
+            existing = {
+                (row[0], row[1])
+                for row in connection.execute(
+                    text(f"SELECT event_id, source_hash FROM sm_dividend_source_revision WHERE event_id IN ({placeholders})"),
+                    {f"e_{i}": r["event_id"] for i, r in enumerate(chunk)},
+                ).fetchall()
+            }
+            missing = [
+                {"event_id": r["event_id"], "source_hash": r["data_version"],
+                 "source_payload_json": r["source_payload_json"], "first_received_at": observed_at}
+                for r in chunk if (r["event_id"], r["data_version"]) not in existing
+            ]
             _insert_retained(connection, "sm_dividend_source_revision",
                              ("event_id", "source_hash", "source_payload_json", "first_received_at"),
-                             [{"event_id": r["event_id"], "source_hash": r["data_version"], "source_payload_json": r["source_payload_json"], "first_received_at": observed_at} for r in chunk],
-                             ("event_id", "source_hash"))
+                             missing, ("event_id", "source_hash"))
         for offset in range(0, len(write_rows), 500):
             connection.execute(text(sql), write_rows[offset:offset+500])
         _insert_retained(connection, "sm_dividend_source_snapshot", ("batch_id", "observed_at", "manifest_json", "manifest_hash"),
