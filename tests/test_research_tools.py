@@ -162,6 +162,29 @@ def test_industry_breadth_multi_day_matrix_groups_and_heat(database, monkeypatch
     assert result["matrix"][2]["total_heat"] == 0.0
 
 
+def test_industry_breadth_reuses_native_partitions_when_kline_missing(database, monkeypatch):
+    engine, days = database
+    privileged_migrate_formal_analysis_schema(engine)
+    native_day = days[-5]
+    core = {"trade_date": native_day, "captured_at": DAY + "T16:00:00", "run_id": "native-run",
+            "entities": [{"stock_code": "000001", "classification": "TRADED",
+                          "evidence": {"high": "105", "close": "100", "amount": "200"}}]}
+    manifest = {**core, "manifest_hash": canonical_digest(core)}
+    completion = {"row_count": 1, "run_id": "native-run"}
+    monkeypatch.setattr(tools, "load_daily_native_evidence", lambda *a, **kw: (manifest, completion))
+    monkeypatch.setattr(tools, "load_daily_manifest_completion", lambda *a, **kw: completion)
+    with engine.begin() as conn:
+        for d in days[-20:]:
+            if d != native_day:
+                quote(conn, "000001", d, 120 if d == DAY else 100)
+        conn.execute(text("INSERT INTO qmt_history_coverage_manifest VALUES (:day,:dataset,'EXACT',1,:known,:hash)"),
+                     {"day": native_day, "dataset": tools.NATIVE_EVIDENCE_DATASET, "known": DAY + " 16:00:00", "hash": manifest["manifest_hash"]})
+    result = tools.build_industry_breadth(DAY, period=20, days=1)
+    assert result["sample_count"] == 1 and result["above_count"] == 1
+    assert result["breadth_pct"] == 100
+    assert native_day in result["native_partitions"]
+
+
 def test_complete_native_partition_supplies_real_prices_and_survives_reader_restarts(database,monkeypatch):
     engine, days = database
     privileged_migrate_formal_analysis_schema(engine)
