@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from statistics import mean, median
 from time import monotonic
@@ -344,46 +345,66 @@ def _order_breadth_columns(industry_members):
     return columns, grouped
 
 
+def _load_breadth_day_closes(session: str, now: datetime, deadline: float, *, use_cache: bool) -> dict[str, float]:
+    from server.api.routers.hot_data import _cache_get, _cache_set
+
+    cacheable = use_cache and session < now.date().isoformat()
+    cache_key = f"research-breadth-day:{session}"
+    if cacheable:
+        cached = _cache_get(cache_key, ttl_seconds=3600)
+        if cached is not None:
+            return cached
+    params = {"day": session, "now": now}
+    quality = _quality(params)
+    quotes = _read(get_kline_engine, f"""
+        SELECT /*+ INDEX(sm_stock_kline idx_date_ktype) MAX_EXECUTION_TIME(4000) */
+               stock_code, close
+        FROM sm_stock_kline WHERE trade_date=:day AND k_type=1 AND adjust_type=0
+          AND etl_sync_at<=:now AND close>0 AND {quality}
+        LIMIT 7501
+    """, params, deadline=deadline, limit=7500, stage=f"industry-breadth-day:{session}")
+    closes: dict[str, float] = {}
+    duplicates: set[str] = set()
+    for row in quotes:
+        code = row["stock_code"]
+        if code in duplicates:
+            continue
+        if code in closes:
+            duplicates.add(code)
+            closes.pop(code, None)
+        else:
+            closes[code] = float(row["close"])
+    if cacheable and closes:
+        _cache_set(cache_key, closes)
+    return closes
+
+
 def build_industry_breadth(day, *, period=30, days=25):
     deadline = monotonic() + 50
     now, calendar = _scope(day, deadline, period + days - 1)
     if len(calendar) < period:
         raise ValueError("均线所需交易日历不完整")
     n_sessions = len(calendar)
-    date_index = {session: idx for idx, session in enumerate(calendar)}
+    is_mysql = getattr(get_kline_engine().dialect, "name", "") == "mysql"
+    # Single-day equality queries stay well below the 4s MySQL reply budget;
+    # 4 workers + per-day cache keep cold multi-day loads fast and repeat switches instant.
+    if is_mysql and n_sessions > 1:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            day_maps = list(pool.map(
+                lambda session: _load_breadth_day_closes(session, now, deadline, use_cache=True),
+                calendar,
+            ))
+    else:
+        day_maps = [_load_breadth_day_closes(session, now, deadline, use_cache=is_mysql) for session in calendar]
+
     prices = {}
-    duplicates = set()
-    # Indexed 4-session scans stay well below the live query timeout while
-    # fetching all closes needed for the multi-day rolling MA matrix in one pass.
-    for offset in range(0, n_sessions, 4):
-        batch = calendar[offset:offset + 4]
-        clause, params = _bindings(batch, "day")
-        params.update(now=now)
-        quality = _quality(params)
-        quotes = _read(get_kline_engine, f"""
-            SELECT /*+ INDEX(sm_stock_kline idx_date_ktype) MAX_EXECUTION_TIME(4000) */
-                   trade_date, stock_code, close
-            FROM sm_stock_kline WHERE trade_date IN ({clause}) AND k_type=1 AND adjust_type=0
-              AND etl_sync_at<=:now AND close>0 AND {quality}
-            LIMIT 32001
-        """, params, deadline=deadline, limit=32000, stage=f"industry-breadth-batch:{offset // 4 + 1}")
-        for row in quotes:
-            idx = date_index.get(str(row["trade_date"])[:10])
-            if idx is None:
-                continue
-            code = row["stock_code"]
-            key = (idx, code)
+    for idx, day_closes in enumerate(day_maps):
+        for code, close in day_closes.items():
             series = prices.get(code)
             if series is None:
                 series = [None] * n_sessions
                 prices[code] = series
-            if key in duplicates:
-                continue
-            if series[idx] is not None:
-                duplicates.add(key)
-                series[idx] = None
-            else:
-                series[idx] = float(row["close"])
+            series[idx] = close
 
     run, members = _membership(day, deadline)
     industry_members = defaultdict(set)
