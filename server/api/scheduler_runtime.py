@@ -743,6 +743,9 @@ QUOTE_LANE_TASK_TYPES = {
 ALERT_LANE_TASK_TYPES = {
     "intraday_market_alert",
     "exposure_event_risk_watch",
+    # ~15s every 5 minutes. Production 2026-11-29: the general lane was held by
+    # long analysis jobs and the exclusive analysis_fast lane for 3+ hours.
+    "news_sync",
 }
 # User-visible briefings and reviews get one independent worker slot.  This is
 # deliberately separate from both the general sync pool and the latency lane:
