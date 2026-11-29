@@ -96,23 +96,70 @@ def test_industry_width_requires_complete_verified_window_and_strict_ma(database
                 quote(conn,"000003",day,120)
             quote(conn,"000004",day,500,source="unknown")
         quote(conn,"000001","2026-11-19",1)
-    # Reproduce the production boundary: a large single aggregation cannot
-    # finish, while bounded partitions must preserve the exact whole-window MA.
+    # Reproduce the production boundary: each kline query must stay within a
+    # small bounded date batch while preserving the exact whole-window MA.
     batches=[]
     def bounded(_conn,_cursor,sql,_parameters,context,_many):
-        if 'SUM(close)' in sql or 'AVG(close)' in sql:
+        if 'FROM sm_stock_kline' in sql and 'trade_date, stock_code, close' in sql:
             values=context.compiled_parameters[0]
-            count=values['count']
+            count=sum(1 for key in values if key.startswith('day'))
             if count>5:
-                raise TimeoutError('whole-window aggregate deadline exceeded')
+                raise TimeoutError('whole-window query deadline exceeded')
             batches.append(count)
     event.listen(engine,'before_cursor_execute',bounded)
-    result = tools.build_industry_breadth(DAY,period=period)
+    result = tools.build_industry_breadth(DAY,period=period,days=1)
     assert sum(batches)==period
     assert result["sample_count"] == 2 and result["above_count"] == 1
     assert result["breadth_pct"] == 50
-    assert result["rows"] == [{"industry_code":"I1","industry_name":"电子","member_count":3,
+    assert result["average_breadth"] == 50
+    assert result["total_heat"] == 50
+    assert result["rows"] == [{"industry_code":"I1","industry_name":"电子","short_name":"电子",
+                               "group":"科技与自主可控","member_count":3,
                                "sample_count":2,"above_count":1,"breadth_pct":50}]
+    assert len(result["matrix"]) == 1
+    assert result["matrix"][0]["trade_date"] == DAY
+    assert result["matrix"][0]["values"] == [50.0]
+
+
+def test_industry_breadth_multi_day_matrix_groups_and_heat(database, monkeypatch):
+    engine, days = database
+    # Add 2 more earlier trading days so period=20, days=3 has 22 sessions.
+    extra = []
+    cursor = date.fromisoformat(days[0]) - timedelta(days=1)
+    while len(extra) < 2:
+        if cursor.weekday() < 5:
+            extra.append(cursor.isoformat())
+        cursor -= timedelta(days=1)
+    all_days = sorted(extra + days)
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO si_trade_calendar VALUES (:day,1)"), [{"day": d} for d in extra])
+        for d in all_days[-22:]:
+            # 000001 (电子): rises on last 2 days -> above MA20 on last 2 days
+            quote(conn, "000001", d, 120 if d >= all_days[-2] else 100)
+            # 000002 (煤炭): always flat 100 -> never strictly above MA20
+            quote(conn, "000002", d, 100)
+            # 000003 (银行): rises on last day only -> above MA20 on last day
+            quote(conn, "000003", d, 130 if d == all_days[-1] else 100)
+    monkeypatch.setattr(tools, "_membership", lambda *_: ({"industry_hash": "b"*64, "captured_at": DAY+"T16:00:00"}, [
+        {"stock_code": "000002", "industry_code": "SW_COAL", "industry_name": "煤炭"},
+        {"stock_code": "000003", "industry_code": "SW_BANK", "industry_name": "银行"},
+        {"stock_code": "000001", "industry_code": "SW_ELEC", "industry_name": "1000SW1电子"},
+    ]))
+    result = tools.build_industry_breadth(DAY, period=20, days=3)
+    assert result["days"] == 3
+    assert [g["name"] for g in result["groups"]] == ["科技与自主可控", "复苏线", "周期品"]
+    assert [c["short_name"] for c in result["columns"]] == ["电子", "银行", "煤炭"]
+    assert [m["trade_date"] for m in result["matrix"]] == [all_days[-1], all_days[-2], all_days[-3]]
+    # Newest day: 电子=100, 银行=100, 煤炭=0 -> total_heat=200, avg=66.67
+    assert result["matrix"][0]["values"] == [100.0, 100.0, 0.0]
+    assert result["matrix"][0]["total_heat"] == 200.0
+    assert result["matrix"][0]["average_breadth"] == pytest.approx(200 / 3, rel=1e-3)
+    # Previous day: 电子=100, 银行=0, 煤炭=0 -> total_heat=100
+    assert result["matrix"][1]["values"] == [100.0, 0.0, 0.0]
+    assert result["matrix"][1]["total_heat"] == 100.0
+    # 2 days ago: all 0
+    assert result["matrix"][2]["values"] == [0.0, 0.0, 0.0]
+    assert result["matrix"][2]["total_heat"] == 0.0
 
 
 def test_complete_native_partition_supplies_real_prices_and_survives_reader_restarts(database,monkeypatch):
@@ -197,6 +244,48 @@ const request=async url=>{
  await tools.load('global','2026-11-19',container,{request});
  assert.match(calls.at(-1),/date=2026-11-19.*mode=history/);
  assert.match(container.innerHTML,/观察日期 2026-11-19/);
+})().catch(error=>{console.error(error);process.exitCode=1;});
+'''.replace("PATH",json.dumps(str(path)))
+    result=subprocess.run([node,"-e",body],capture_output=True,text=True,encoding="utf-8",timeout=10)
+    assert result.returncode == 0,result.stdout+result.stderr
+
+
+def test_breadth_heatmap_defaults_ma30_and_renders_grouped_matrix():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node unavailable")
+    path = Path(__file__).resolve().parents[1]/"server/static/js/research-tools.js"
+    body = r'''
+const assert=require('node:assert/strict');
+const tools=require(PATH), calls=[], container={dataset:{},innerHTML:''};
+const request=async url=>{
+ calls.push(url);
+ return {
+  trade_date:'2026-11-20',status:'available',period:30,days:2,
+  sample_count:100,above_count:40,breadth_pct:40,average_breadth:45,total_heat:90,
+  known_at:'2026-11-20 16:00:00',membership_captured_at:'2026-11-20T16:00:00',membership_hash:'a'.repeat(64),
+  groups:[{name:'科技与自主可控',industries:[{industry_code:'I1',industry_name:'电子',short_name:'电子'}]},
+          {name:'周期品',industries:[{industry_code:'I2',industry_name:'煤炭',short_name:'煤炭'}]}],
+  columns:[{industry_code:'I1',industry_name:'电子',short_name:'电子',group:'科技与自主可控',member_count:50},
+           {industry_code:'I2',industry_name:'煤炭',short_name:'煤炭',group:'周期品',member_count:50}],
+  matrix:[
+   {trade_date:'2026-11-20',average_breadth:45,total_heat:90,sample_count:100,above_count:40,breadth_pct:40,values:[80,10],counts:[[40,50],[5,50]]},
+   {trade_date:'2026-11-19',average_breadth:null,total_heat:null,sample_count:0,above_count:0,breadth_pct:null,values:[null,null],counts:[[0,0],[0,0]]}
+  ],
+  rows:[],method:'m',reconstruction_basis:'r'
+ };
+};
+(async()=>{
+ await tools.load('breadth','2026-11-20',container,{request});
+ assert.match(calls[0],/period=30/);
+ assert.match(calls[0],/days=25/);
+ assert.ok(container.innerHTML.includes('科技与自主可控'));
+ assert.ok(container.innerHTML.includes('周期品'));
+ assert.ok(container.innerHTML.includes('总热度'));
+ assert.ok(container.innerHTML.includes('2026/11/20'));
+ assert.ok(container.innerHTML.includes('background:rgb('));
+ assert.ok(container.innerHTML.includes('—'));
+ assert.ok(!container.innerHTML.includes('NaN'));
 })().catch(error=>{console.error(error);process.exitCode=1;});
 '''.replace("PATH",json.dumps(str(path)))
     result=subprocess.run([node,"-e",body],capture_output=True,text=True,encoding="utf-8",timeout=10)

@@ -10,6 +10,53 @@
     const stock = row => `<button class="rt-stock" type="button" data-rt-stock="${escape(row.stock_code)}" data-name="${escape(row.short_name)}">${escape(row.short_name || row.stock_code)}</button><small>${escape(row.stock_code)}</small>`;
     const table = (headers,rows) => `<div class="rt-scroll"><table><thead><tr>${headers.map(x=>'<th>'+escape(x)+'</th>').join('')}</tr></thead><tbody>${rows.join('') || '<tr><td colspan="'+headers.length+'">所选范围没有符合口径的记录</td></tr>'}</tbody></table></div>`;
     const row = cells => '<tr>'+cells.map(x=>'<td>'+x+'</td>').join('')+'</tr>';
+    const heatStops = [[0,[59,148,94]],[25,[119,185,107]],[50,[236,224,120]],[75,[238,155,97]],[100,[226,90,83]]];
+    function heatColor(value) {
+        const v = number(value);
+        if (v === null) return '';
+        const clamped = Math.max(0, Math.min(100, v));
+        for (let i = 1; i < heatStops.length; i++) {
+            const [p0, c0] = heatStops[i - 1], [p1, c1] = heatStops[i];
+            if (clamped <= p1) {
+                const t = (clamped - p0) / (p1 - p0);
+                const rgb = c0.map((a, idx) => Math.round(a + (c1[idx] - a) * t));
+                return `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
+            }
+        }
+        return 'rgb(226,90,83)';
+    }
+    const shortDate = value => String(value || '').replace(/^(\d{4})-0?(\d+)-0?(\d+)$/, '$1/$2/$3');
+    function renderBreadthHeatmap(data) {
+        const columns = data.columns || [], groups = data.groups || [], matrix = data.matrix || [];
+        if (!columns.length || !matrix.length) {
+            return '<section class="rt-panel"><h3>行业宽度 · 收盘价高于 MA'+escape(data.period)+'</h3>'+table(['行业','宽度','站上均线','有效样本 / 行业成员'],(data.rows||[]).map(x=>row([
+                escape(x.industry_name),number(x.breadth_pct)===null?'—':`<span class="rt-width"><i style="width:${Math.max(0,Math.min(100,x.breadth_pct))}%"></i><b>${format(x.breadth_pct,'%',1)}</b></span>`,
+                format(x.above_count,'只',0),format(x.sample_count,'',0)+' / '+format(x.member_count,'',0)
+            ])))+'</section>';
+        }
+        const sepIdx = new Set();
+        let cursor = 0;
+        groups.forEach(g => { sepIdx.add(cursor); cursor += (g.industries || []).length; });
+        const groupHeaders = groups.map((g, gi) => `<th colspan="${(g.industries||[]).length}" class="rt-hm-group rt-hm-g${gi}">${escape(g.name)}</th>`).join('');
+        const colHeaders = columns.map((col, idx) => `<th class="rt-hm-col${sepIdx.has(idx)?' rt-hm-sep':''}" title="${escape(col.industry_name)}（成员 ${col.member_count} 只）">${escape(col.short_name || col.industry_name)}</th>`).join('');
+        const bodyRows = matrix.map(item => {
+            const avgBg = heatColor(item.average_breadth);
+            const avgCell = `<td class="rt-hm-cell rt-hm-avg"${avgBg?` style="background:${avgBg}"`:''} title="${escape(item.trade_date)} · 宽度指数(平均) ${format(item.average_breadth,'',1)} · 全市场站上均线 ${format(item.above_count,'',0)}/${format(item.sample_count,'',0)} (${format(item.breadth_pct,'%',1)})">${number(item.average_breadth)===null?'—':Math.round(item.average_breadth)}</td>`;
+            const cells = columns.map((col, idx) => {
+                const v = (item.values || [])[idx];
+                const pair = (item.counts || [])[idx] || [0, 0];
+                const bg = heatColor(v);
+                const tip = `${item.trade_date} · ${col.short_name || col.industry_name} · ${number(v)===null?'无有效样本':format(v,'%',1)+' ('+pair[0]+'/'+pair[1]+'只)'}`;
+                return `<td class="rt-hm-cell${sepIdx.has(idx)?' rt-hm-sep':''}"${bg?` style="background:${bg}"`:''} title="${escape(tip)}">${number(v)===null?'—':Math.round(v)}</td>`;
+            }).join('');
+            const totalCell = `<td class="rt-hm-cell rt-hm-total"${avgBg?` style="background:${avgBg}"`:''} title="${escape(item.trade_date)} · 总热度 ${format(item.total_heat,'',1)} / ${columns.length*100}">${number(item.total_heat)===null?'—':Math.round(item.total_heat)}</td>`;
+            return `<tr><th class="rt-hm-date" scope="row">${escape(shortDate(item.trade_date))}</th>${avgCell}${cells}${totalCell}</tr>`;
+        }).join('');
+        return '<section class="rt-panel rt-hm-panel"><div class="rt-hm-head"><h3>行业宽度热力图 · MA'+escape(data.period)+' 宽度指数（近'+escape(matrix.length)+'个交易日）</h3><div class="rt-hm-legend"><span>低 0</span><i class="rt-hm-bar"></i><span>高 100</span></div></div>'+
+            '<div class="rt-scroll rt-hm-scroll"><table class="rt-hm-table"><thead>'+
+            '<tr><th rowspan="2" class="rt-hm-date">日期</th><th rowspan="2" class="rt-hm-avg">平均</th>'+groupHeaders+'<th rowspan="2" class="rt-hm-total">总热度</th></tr>'+
+            '<tr>'+colHeaders+'</tr></thead><tbody>'+bodyRows+'</tbody></table></div></section>';
+    }
 
     function render(kind, data) {
         if (kind==='futures') return '<div class="rt-kpis">'+metric('取得报价',format(data.available_count,'项',0))+
@@ -48,12 +95,9 @@
                 stock(x),escape(x.industry || '未启用行业筛选'),format(x.peak),format(x.price),pct(-x.drawdown_pct),money(x.period_amount)
             ])))+'</section><p class="rt-note">'+escape(data.method)+'<br>'+escape(data.coverage_note)+
             (Object.keys(data.native_partitions||{}).length?'<br>复用已认证原生归档分区：'+Object.keys(data.native_partitions).map(escape).join('、'):'')+'</p>';
-        return '<div class="rt-kpis">'+metric('均线窗口',format(data.period,'日',0))+metric('有效股票',format(data.sample_count,'只',0))+
-            metric('站上均线',format(data.above_count,'只',0))+metric('全样本宽度',format(data.breadth_pct,'%',1))+'</div>'+
-            '<section class="rt-panel"><h3>行业宽度 · 收盘价高于 MA'+data.period+'</h3>'+table(['行业','宽度','站上均线','有效样本 / 行业成员'],(data.rows||[]).map(x=>row([
-                escape(x.industry_name),number(x.breadth_pct)===null?'—':`<span class="rt-width"><i style="width:${Math.max(0,Math.min(100,x.breadth_pct))}%"></i><b>${format(x.breadth_pct,'%',1)}</b></span>`,
-                format(x.above_count,'只',0),format(x.sample_count,'',0)+' / '+format(x.member_count,'',0)
-            ])))+'</section><p class="rt-note">'+escape(data.method)+'<br>'+escape(data.reconstruction_basis)+
+        return '<div class="rt-kpis">'+metric('均线窗口',format(data.period,'日',0))+metric('宽度指数（平均）',format(data.average_breadth,'',1))+
+            metric('总热度',format(data.total_heat,'',0))+metric('全样本宽度',format(data.breadth_pct,'%',1)+'<small>'+format(data.above_count,'',0)+' / '+format(data.sample_count,'只',0)+'</small>')+'</div>'+
+            renderBreadthHeatmap(data)+'<p class="rt-note">'+escape(data.method)+'<br>'+escape(data.reconstruction_basis)+
             '<br>行业成分：'+escape(data.membership_captured_at)+' · '+escape(data.membership_hash)+'</p>';
     }
 
@@ -65,11 +109,12 @@
             select('sessions','观察窗口',[[5,'近5个交易日'],[10,'近10个交易日']])+select('horizon','披露后观察',[[1,'1个交易日'],[3,'3个交易日'],[5,'5个交易日'],[10,'10个交易日']]);
         if (kind==='drawdowns') return `<label>区间起点<input type="date" data-rt-control="start" value="${escape(state.start)}" max="${escape(state.date)}"></label>`+
             select('tmt','范围',[['false','成交额前100完整样本'],['true','前100中的TMT行业']]);
-        return select('period','均线窗口',[[20,'20个交易日'],[30,'30个交易日']]);
+        return select('period','均线窗口',[[30,'30日均线'],[20,'20日均线']])+
+            select('days','观察天数',[[15,'近15个交易日'],[20,'近20个交易日'],[25,'近25个交易日'],[30,'近30个交易日']]);
     }
 
     function load(kind,date,container,options) {
-        const state = {date,mode:kind==='global'&&container.dataset.rtGlobalMode==='history'?'history':'latest',seat:'',sessions:5,horizon:1,period:20,tmt:'false',start:date.slice(0,4)+(date.slice(5,7)>='07'?'-07-01':'-01-01')};
+        const state = {date,mode:kind==='global'&&container.dataset.rtGlobalMode==='history'?'history':'latest',seat:'',sessions:5,horizon:1,period:30,days:25,tmt:'false',start:date.slice(0,4)+(date.slice(5,7)>='07'?'-07-01':'-01-01')};
         const generation = String(Date.now())+Math.random();
         container.dataset.rtGeneration = generation;
         let latest = null, sequence = 0, timer = null;
@@ -83,11 +128,11 @@
             const request = ++sequence;
             const query = new URLSearchParams(kind==='futures'?{}:{date});
             const path = {seats:'seat-observation',drawdowns:'period-drawdowns',breadth:'industry-breadth',macro:'macro-release',global:'global-context',futures:'global-futures'}[kind];
-            const keys = {seats:['seat','sessions','horizon'],drawdowns:['start','tmt'],breadth:['period'],macro:[],global:['mode'],futures:[]}[kind];
+            const keys = {seats:['seat','sessions','horizon'],drawdowns:['start','tmt'],breadth:['period','days'],macro:[],global:['mode'],futures:[]}[kind];
             keys.forEach(key=>query.set(key,state[key]));
             shell(latest ? render(kind,latest) : '<p class="rt-loading" role="status">正在读取已保存的观察批次…</p>',true);
             try {
-                const data = await options.request('/api/research/'+path+'?'+query,kind==='drawdowns'?115000:kind==='breadth'?35000:30000,{cache:'no-store'});
+                const data = await options.request('/api/research/'+path+'?'+query,kind==='drawdowns'?115000:kind==='breadth'?60000:30000,{cache:'no-store'});
                 if (!current() || request!==sequence) return;
                 if (kind!=='futures' && data.trade_date!==date) throw new Error('返回的数据日期与所选日期不一致');
                 if (data.status==='unavailable') throw new Error('所选范围尚未取得可核验的公开记录');
