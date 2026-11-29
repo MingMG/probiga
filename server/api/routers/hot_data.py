@@ -1920,6 +1920,9 @@ def a_list_info(trade_date: str = Query(), stock_code: str = Query(), reason: st
             LIMIT 1
         """, {"d": trade_date, "c": stock_code, "reason": reason})
         rows = _read_sql("SELECT id, trade_date, stock_code, operate_name, a_net_amount, a_buy_amount, a_sell_amount, a_buy_amount_rate, a_sell_amount_rate, reason FROM st_a_list_info WHERE trade_date = :d AND stock_code = :c AND (:reason='' OR reason=:reason) ORDER BY a_net_amount DESC", {"d": trade_date, "c": stock_code, "reason": reason})
+        if rows:
+            from biz.review.seat_intelligence import enrich_seat_rows
+            rows = enrich_seat_rows(get_engine(), rows, trade_date=trade_date)
         summary = summary_rows[0] if summary_rows else {}
         if not summary:
             buy_sum = sum(float(r.get("a_buy_amount") or 0) for r in rows)
