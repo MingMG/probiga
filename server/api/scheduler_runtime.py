@@ -5440,22 +5440,15 @@ def _cleanup_stale_running_tasks(engine) -> int:
             started_at < _scheduler_started_at and not has_local_process
         )
         if interrupted_by_restart:
-            if _reconcile_task_from_terminal_history(engine, data, started_at):
-                with _running_lock:
-                    _running_procs.pop(task_id, None)
-                    _running_history_uids.pop(task_id, None)
-                    _running_task_ids.discard(task_id)
-                    _core_running_task_ids.discard(task_id)
-                    _fast_lane_running_task_ids.discard(task_id)
-                    _bulk_history_running_task_ids.discard(task_id)
-                    _provider_maintenance_running_task_ids.discard(task_id)
-                    _quote_lane_running_task_ids.discard(task_id)
-                    _alert_lane_running_task_ids.discard(task_id)
-                    _delivery_lane_running_task_ids.discard(task_id)
-                    _exclusive_running_task_ids.discard(task_id)
-                cleaned += 1
-                continue
-            if _recover_interrupted_manual_claim(engine, data, started_at):
+            if (
+                _reconcile_task_from_terminal_history(engine, data, started_at)
+                or _recover_interrupted_manual_claim(engine, data, started_at)
+                or (
+                    timeout_minutes is not None
+                    and age_minutes >= timeout_minutes + STALE_RUNNING_GRACE_MINUTES
+                    and _release_unaudited_restart_claim(engine, data, started_at)
+                )
+            ):
                 with _running_lock:
                     _running_procs.pop(task_id, None)
                     _running_history_uids.pop(task_id, None)
@@ -5820,6 +5813,56 @@ def _reconcile_task_from_terminal_history(
         history_status,
         history_build,
     )
+    return True
+
+
+def _release_unaudited_restart_claim(engine, row: dict, started_at: datetime) -> bool:
+    """Release a RUNNING summary that has no audit at all after a restart.
+
+    Every current claim commits its leased history row in the same transaction,
+    so a claim with no running audit and no audit at/after its start came from
+    a crashed or legacy launcher. The restart already stopped this host's
+    process group (systemd KillMode=control-group / Windows Job tree), and the
+    caller requires the task's own timeout to have elapsed. Production
+    2026-11-21: news_sync stayed RUNNING for 8 days in exactly this state.
+    """
+    task_id = int(row["id"])
+    now = _now_shanghai_naive()
+    try:
+        with engine.begin() as connection:
+            history_index = _task_history_lock_index(connection)
+            suffix = "" if str(connection.dialect.name).lower() == "sqlite" else " FOR UPDATE"
+            audits = connection.execute(text(
+                f"SELECT run_uid FROM st_scheduled_task_history{history_index} "
+                "WHERE task_id=:task_id AND (status='running' OR run_at>=:since) "
+                f"LIMIT 1{suffix}"
+            ), {"task_id": task_id, "since": started_at - timedelta(seconds=1)}).first()
+            if audits is not None:
+                return False
+            released = connection.execute(text(
+                "UPDATE st_scheduled_tasks SET last_run_status='failed', "
+                "last_run_output=:output, last_run_duration=:duration, updated_at=:now "
+                "WHERE id=:task_id AND last_run_status='running' "
+                "AND last_run_at=:started_at AND last_triggered_at=:last_triggered_at"
+            ), {
+                "task_id": task_id,
+                "started_at": started_at,
+                "last_triggered_at": row.get("last_triggered_at"),
+                "duration": max(0, int((now - started_at).total_seconds())),
+                "now": now,
+                "output": (
+                    "INTERRUPTED_UNAUDITED_CLAIM: RUNNING summary had no run audit; "
+                    f"claimed_at={started_at.isoformat(sep=' ')}; "
+                    f"scheduler_restarted_at={_scheduler_started_at.isoformat(sep=' ')}; "
+                    "released_for_scheduler_catchup=true"
+                ),
+            })
+            if int(getattr(released, "rowcount", 0) or 0) != 1:
+                return False
+    except Exception as exc:
+        logger.warning("无审计运行占用释放失败，保持 running: id=%s error=%s", task_id, type(exc).__name__)
+        return False
+    logger.warning("已释放重启前遗留的无审计运行占用: id=%s claimed_at=%s", task_id, started_at)
     return True
 
 

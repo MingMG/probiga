@@ -1907,7 +1907,20 @@ class ProductionPartitionPublisher:
         }
 
 
+def _readable_reason(exc: BaseException | None) -> str:
+    """Project-authored DATA_BLOCKED text only; driver/HTTP text may hold credentials."""
+    reasons = []
+    while exc is not None and len(reasons) < 3:
+        message = str(exc)
+        reasons.append(
+            message[:600] if message.startswith("DATA_BLOCKED:") else type(exc).__name__
+        )
+        exc = exc.__cause__
+    return " <- ".join(reasons)
+
+
 def _inspection_failure(exc: BaseException) -> dict[str, Any]:
+    print(f"gap-error: {_readable_reason(exc)}", file=sys.stderr, flush=True)
     return {
         "error_type": type(exc).__name__,
         "error_sha256": _digest(str(exc)),
@@ -2724,6 +2737,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             ),
         )
     except Exception as exc:  # noqa: BLE001 - machine-readable failure
+        print(f"gap-error: {_readable_reason(exc)}", file=sys.stderr, flush=True)
         result = _failure_result(
             datasets=datasets,
             lookback_sessions=args.lookback_sessions,
