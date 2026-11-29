@@ -143,6 +143,7 @@ def _native_partitions(start, end, now, deadline):
         partitions[day] = {
             entity["stock_code"]: {
                 "stock_code":entity["stock_code"],"short_name":None,
+                "close":float(entity["evidence"]["close"]),
                 "peak":float(entity["evidence"]["high"]),
                 "period_amount":float(entity["evidence"]["amount"]),
                 "last_close":float(entity["evidence"]["close"]) if day == end else None,
@@ -344,7 +345,7 @@ def _order_breadth_columns(industry_members):
     return columns, grouped
 
 
-def _load_breadth_closes(calendar: list[str], now: datetime, deadline: float, *, use_cache: bool) -> dict[str, dict[str, float]]:
+def _load_breadth_closes(calendar: list[str], now: datetime, deadline: float, *, use_cache: bool) -> tuple[dict[str, dict[str, float]], dict[str, dict]]:
     from server.api.routers.hot_data import _cache_get, _cache_set
 
     today_str = now.date().isoformat()
@@ -391,7 +392,25 @@ def _load_breadth_closes(calendar: list[str], now: datetime, deadline: float, *,
             by_day[session] = closes
             if use_cache and session < today_str and closes:
                 _cache_set(f"research-breadth-day:{session}", closes)
-    return by_day
+
+    # Reuse certified native daily archive partitions for historical dates where
+    # sm_stock_kline has no ordinary verified rows (same contract as period-drawdowns).
+    empty_days = [session for session in missing_days if not by_day.get(session)]
+    native_evidence: dict[str, dict] = {}
+    if empty_days:
+        native, evidence = _native_partitions(empty_days[0], empty_days[-1], now, deadline)
+        for session in empty_days:
+            part = native.get(session)
+            if not part:
+                continue
+            closes = {code: float(row["close"]) for code, row in part.items() if float(row["close"]) > 0}
+            if closes:
+                by_day[session] = closes
+                if session in evidence:
+                    native_evidence[session] = evidence[session]
+                if use_cache and session < today_str:
+                    _cache_set(f"research-breadth-day:{session}", closes)
+    return by_day, native_evidence
 
 
 def build_industry_breadth(day, *, period=30, days=25):
@@ -409,7 +428,7 @@ def build_industry_breadth(day, *, period=30, days=25):
         stock_industries[row["stock_code"]].add(ind_key)
 
     is_mysql = getattr(get_kline_engine().dialect, "name", "") == "mysql"
-    by_day = _load_breadth_closes(calendar, now, deadline, use_cache=is_mysql)
+    by_day, native_evidence = _load_breadth_closes(calendar, now, deadline, use_cache=is_mysql)
 
     prices = {}
     for idx, session in enumerate(calendar):
@@ -498,6 +517,7 @@ def build_industry_breadth(day, *, period=30, days=25):
         "breadth_pct": latest_row["breadth_pct"],
         "average_breadth": latest_row["average_breadth"], "total_heat": latest_row["total_heat"],
         "membership_hash": run["industry_hash"], "membership_captured_at": run["captured_at"],
+        "native_partitions": native_evidence,
         "groups": groups, "columns": columns, "matrix": matrix, "rows": rows,
         "method": "收盘价严格高于含当日在内的N个交易日收盘价均值；行业宽度=站上均线数/有效成员数×100；总热度=各有效行业宽度之和，平均(宽度指数)=总热度/有效行业数。",
         "reconstruction_basis": "按申万一级行业主线分组展示近N个交易日均线宽度热力图，默认30日均线；行业成分采用观察日QMT一级行业快照。",
