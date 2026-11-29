@@ -21574,7 +21574,7 @@ def _validate_deferred_shadow_outcome(result: dict[str, Any]) -> None:
     if (
         any(
             row.get("dominant_strategy") in keys or keys.intersection(row.get("strategies") or ())
-            for rows in result["pools"].values() for row in rows
+            for rows in result["pools"].values() if isinstance(rows, (list, tuple)) for row in rows
         )
         or any(
             (row.get("target_type") == "STRATEGY" and row.get("target_key") in keys)
