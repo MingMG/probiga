@@ -565,3 +565,18 @@ def test_invalid_cli_inputs_are_not_echoed():
     assert output.returncode == 2
     assert "private-secret" not in output.stderr
     assert json.loads(output.stderr)["error"] == "invalid_arguments"
+
+
+def test_scheduler_alert_lane_binding_change_requires_coordinated_release(repo):
+    """Production 2026-11-29 (a356555d): adding news_sync to ALERT_LANE_TASK_TYPES
+    changed contract_sha256 and broke formal_score_recovery when forced via --fast."""
+    path = "server/api/scheduler_runtime.py"
+    repo.write(path, 'ALERT_LANE_TASK_TYPES = {"intraday_market_alert"}\n')
+    base = repo.commit()
+    repo.write(path, 'ALERT_LANE_TASK_TYPES = {"intraday_market_alert", "news_sync"}\n')
+    target = repo.commit()
+    result = repo.classify(target, base=base)
+    assert result["scope"] == "COORDINATED"
+    assert "schema_contract_changed" in result["reason_codes"]
+    assert result["base_contract_sha256"] != result["contract_sha256"]
+
