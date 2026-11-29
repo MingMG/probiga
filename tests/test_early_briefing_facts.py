@@ -1,17 +1,15 @@
-from unittest import mock
-
 from biz.review import daily_reports
 
 
-def test_briefing_facts_show_grouped_external_watchlist_and_filtered_notices():
+def test_briefing_facts_show_grouped_external_aligned_pool_and_filtered_notices():
     context = {
         "cutoff_at": "2026-11-29T08:00:00+08:00",
         "events": {"status": "EMPTY"},
         "us_market_close": {
             "session_date": "2026-11-27",
             "rows": [
-                {"symbol": "sp500", "display_name": "美股标普500", "price": 7297.49, "change_pct": 1.6},
                 {"symbol": "nasdaq", "display_name": "美股纳斯达克", "price": 24129.5, "change_pct": 2.31},
+                {"symbol": "sp500", "display_name": "美股标普500", "price": 7297.49, "change_pct": 1.6},
                 {"symbol": "dow", "display_name": "美股道琼斯", "price": 50774.94, "change_pct": 1.18},
             ],
             "headlines": [],
@@ -22,14 +20,7 @@ def test_briefing_facts_show_grouped_external_watchlist_and_filtered_notices():
             {"symbol": "us_semiconductor", "display_name": "美股半导体ETF", "availability": "available", "change_pct": 4.76},
         ]},
         "watchlist": {
-            "leaders": [{"stock_code": "300324", "short_name": "旋极信息", "change_pct": 20.04, "amount": 3_048_000_000}],
-            "decliners": [{"stock_code": "601988", "short_name": "中国银行", "change_pct": -1.5, "amount": 900_000_000}],
-            "strategy_pool": {
-                "status": "OBSERVED", "total_allow": 12,
-                "rows": [{"stock_code": "002026", "stock_name": "山东威达", "change_pct": 10.02,
-                          "short_term_score": 82.1, "capital_score": 94.4, "technical_score": 97.6,
-                          "event_risk_level": "LOW", "chase_risk_status": "PASS"}],
-            },
+            "theme_stocks": [{"stock_code": "300308", "short_name": "中际旭创"}],
             "holdings": [{"stock_code": "300133", "short_name": "华策影视", "shares": 8300}],
             "focus_notices": [{"stock_code": "300133", "short_name": "华策影视", "title": "股东减持计划公告", "column_name": "减持"}],
             "material_notices": [{"stock_code": "000001", "short_name": "平安银行", "title": "年度业绩快报", "column_name": "业绩快报"}],
@@ -46,8 +37,8 @@ def test_briefing_facts_show_grouped_external_watchlist_and_filtered_notices():
     assert "美股标普500 7297.49（+1.60%）" in text
     assert "美股半导体ETF +4.76% → 映射关注：**半导体/芯片**" in text
     assert "上证指数 3500.50（+1.23%）" in text
-    assert "300324 旋极信息(+20.04%/30.5亿)" in text
-    assert "| 002026 | 山东威达 | +10.02% | 82.1 | 94.4 | 97.6 | 事件LOW |" in text
+    assert "300308 中际旭创" in text
+    assert "策略核心候选" not in text
     assert "【风险:减持】300133 华策影视：股东减持计划公告" in text
     assert "000001 平安银行：年度业绩快报" in text
 

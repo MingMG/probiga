@@ -238,60 +238,13 @@ def _merge_us_close_from_external(us_close: dict, context: dict) -> dict:
     return {**us_close, "rows": ordered}
 
 
-def _collect_briefing_watchlist(engine, review_date: str, cutoff: datetime) -> dict:
-    """Read-only collection of premarket observation pool, holdings, and filtered notices."""
+def _collect_briefing_watchlist(engine, review_date: str, cutoff: datetime, *, theme_stocks: list | None = None) -> dict:
+    """Read-only collection of holdings and overnight risk/material notices aligned with theme watch pool."""
     hint = "/*+ MAX_EXECUTION_TIME(10000) */ " if getattr(engine.dialect, "name", "") == "mysql" else ""
     result: dict = {
-        "leaders": [], "decliners": [],
-        "strategy_pool": {"status": "UNKNOWN", "total_allow": 0, "rows": []},
+        "theme_stocks": list(theme_stocks or []),
         "holdings": [], "focus_notices": [], "material_notices": [],
     }
-    try:
-        result["leaders"] = read_records(text(
-            f"SELECT {hint}k.stock_code, COALESCE(c.short_name, k.stock_code) AS short_name, "
-            "ROUND((k.close / k.pre_close - 1) * 100, 2) AS change_pct, k.amount "
-            "FROM sm_stock_kline k LEFT JOIN si_all_code c ON k.stock_code = c.stock_code "
-            "WHERE k.trade_date=:d AND k.k_type=1 AND k.adjust_type=0 AND k.pre_close > 0 "
-            "AND k.close > k.pre_close AND k.amount >= 500000000 "
-            "AND (c.short_name IS NULL OR c.short_name NOT LIKE '%ST%') "
-            "ORDER BY (k.close / k.pre_close - 1) DESC, k.amount DESC LIMIT 5"
-        ), engine, params={"d": review_date})
-    except Exception:
-        pass
-    try:
-        result["decliners"] = read_records(text(
-            f"SELECT {hint}k.stock_code, COALESCE(c.short_name, k.stock_code) AS short_name, "
-            "ROUND((k.close / k.pre_close - 1) * 100, 2) AS change_pct, k.amount "
-            "FROM sm_stock_kline k LEFT JOIN si_all_code c ON k.stock_code = c.stock_code "
-            "WHERE k.trade_date=:d AND k.k_type=1 AND k.adjust_type=0 AND k.pre_close > 0 "
-            "AND k.close < k.pre_close AND k.amount >= 300000000 "
-            "AND (c.short_name IS NULL OR c.short_name NOT LIKE '%ST%') "
-            "ORDER BY (k.close / k.pre_close - 1) ASC LIMIT 3"
-        ), engine, params={"d": review_date})
-    except Exception:
-        pass
-    try:
-        cnt_rows = read_records(text(
-            f"SELECT {hint}COUNT(*) AS cnt FROM stock_analysis_result "
-            "WHERE analysis_date=:d AND recommend_status='ALLOW'"
-        ), engine, params={"d": review_date})
-        total_allow = int(cnt_rows[0]["cnt"]) if cnt_rows else 0
-        if total_allow > 0:
-            rows = read_records(text(
-                f"SELECT {hint}r.stock_code, COALESCE(NULLIF(r.stock_name, ''), c.short_name, r.stock_code) AS stock_name, "
-                "r.short_term_score, r.capital_score, r.technical_score, r.event_risk_level, r.chase_risk_status, "
-                "CASE WHEN k.pre_close > 0 THEN ROUND((k.close / k.pre_close - 1) * 100, 2) ELSE NULL END AS change_pct "
-                "FROM stock_analysis_result r LEFT JOIN si_all_code c ON r.stock_code = c.stock_code "
-                "LEFT JOIN sm_stock_kline k ON r.stock_code = k.stock_code AND k.trade_date=:d AND k.k_type=1 AND k.adjust_type=0 "
-                "WHERE r.analysis_date=:d AND r.recommend_status='ALLOW' "
-                "AND (c.short_name IS NULL OR c.short_name NOT LIKE '%ST%') "
-                "ORDER BY r.short_term_score DESC, r.capital_score DESC LIMIT 8"
-            ), engine, params={"d": review_date})
-            result["strategy_pool"] = {"status": "OBSERVED", "total_allow": total_allow, "rows": rows}
-        else:
-            result["strategy_pool"] = {"status": "EMPTY", "total_allow": 0, "rows": []}
-    except Exception:
-        pass
     try:
         result["holdings"] = read_records(text(
             f"SELECT {hint}stock_code, COALESCE(short_name, stock_code) AS short_name, shares, cost_price "
@@ -303,10 +256,9 @@ def _collect_briefing_watchlist(engine, review_date: str, cutoff: datetime) -> d
     start = datetime.combine(date.fromisoformat(review_date), time(15))
     cutoff_naive = cutoff.replace(tzinfo=None)
     focus_codes = list(dict.fromkeys(
-        str(r["stock_code"]) for r in [
-            *result["holdings"], *result["strategy_pool"]["rows"],
-            *result["leaders"], *result["decliners"],
-        ] if r.get("stock_code")
+        str(r.get("stock_code") or r.get("code") or "") for r in [
+            *result["holdings"], *result["theme_stocks"],
+        ] if r.get("stock_code") or r.get("code")
     ))
     if focus_codes:
         try:
@@ -366,9 +318,6 @@ def _briefing_header(digest, target, context) -> list[str]:
     missing_idx = [INDEX_NAMES[c] for c in INDEX_NAMES if c not in idx_codes]
     if idx_codes and missing_idx:
         gaps.append(f"指数缺{'/'.join(missing_idx)}")
-    pool_status = ((context.get("watchlist") or {}).get("strategy_pool") or {}).get("status")
-    if pool_status == "EMPTY":
-        gaps.append("当期策略候选池未就绪")
     health = "正常（核心数据齐全）" if not gaps else "⚠️ " + "；".join(gaps)
     cutoff_text = str(context.get("cutoff_at") or "").replace("T", " ")[:19]
     return [
@@ -464,52 +413,24 @@ def _briefing_body(digest, target, context) -> list[str]:
 
     watchlist = context.get("watchlist") or {}
     if watchlist:
-        lines.extend(["", "## 盘前观察票池与排雷（仅作盯盘验证，非下单指令）", ""])
-        leaders = watchlist.get("leaders") or []
-        decliners = watchlist.get("decliners") or []
-        if leaders:
-            lines.append("- **情绪/主线风向标（成交≥5亿领涨）**：" + "、".join(
-                f"{r['stock_code']} {r['short_name']}({float(r['change_pct']):+.2f}%/{_fmt_amount_yi(r.get('amount'))})"
-                for r in leaders
+        lines.extend(["", "## 持仓与主线观察池隔夜排雷（与复盘同源）", ""])
+        theme_stocks = watchlist.get("theme_stocks") or []
+        if theme_stocks:
+            lines.append("- **已纳入排雷的主线观察标的（" + str(len(theme_stocks)) + "只）**：" + "、".join(
+                f"{r.get('stock_code') or r.get('code')} {r.get('short_name') or r.get('name') or ''}".strip()
+                for r in theme_stocks[:12]
             ))
-        if decliners:
-            lines.append("- **逆势活跃弱势股（成交≥3亿）**：" + "、".join(
-                f"{r['stock_code']} {r['short_name']}({float(r['change_pct']):+.2f}%/{_fmt_amount_yi(r.get('amount'))})"
-                for r in decliners
-            ))
-        pool = watchlist.get("strategy_pool") or {}
-        if pool.get("status") == "OBSERVED" and pool.get("rows"):
-            lines.extend([
-                "",
-                f"**策略核心候选（{digest['review_date']} 通过基础筛选 {pool.get('total_allow', len(pool['rows']))} 只，展示短线分前 {len(pool['rows'])}）**",
-                "",
-                "| 代码 | 名称 | 昨日涨跌 | 短线分 | 资金分 | 技术分 | 风险状态 |",
-                "|---|---|---:|---:|---:|---:|---|",
-            ])
-            for r in pool["rows"]:
-                chg = f"{float(r['change_pct']):+.2f}%" if r.get("change_pct") is not None else "—"
-                st = f"{float(r['short_term_score']):.1f}" if r.get("short_term_score") is not None else "—"
-                cap = f"{float(r['capital_score']):.1f}" if r.get("capital_score") is not None else "—"
-                tech = f"{float(r['technical_score']):.1f}" if r.get("technical_score") is not None else "—"
-                chase = str(r.get("chase_risk_status") or "")
-                chase_txt = "/追高待核" if chase == "DATA_BLOCKED" else (f"/追高{chase}" if chase and chase != "PASS" else "")
-                risk = f"事件{r.get('event_risk_level') or '—'}{chase_txt}"
-                lines.append(f"| {r['stock_code']} | {r['stock_name']} | {chg} | {st} | {cap} | {tech} | {risk} |")
-        elif pool.get("status") == "EMPTY":
-            lines.append(f"- **策略核心候选**：当期（{digest['review_date']}）正式候选池未就绪，不沿用旧池。")
-
         holdings = watchlist.get("holdings") or []
         focus_notices = watchlist.get("focus_notices") or []
-        lines.extend(["", "**持仓与候选池隔夜排雷**"])
         if holdings:
-            lines.append("- 当前持仓：" + "、".join(f"{r['stock_code']} {r['short_name']}({int(r['shares'])}股)" for r in holdings[:10]))
+            lines.append("- **当前持仓**：" + "、".join(f"{r['stock_code']} {r['short_name']}({int(r['shares'])}股)" for r in holdings[:10]))
         if focus_notices:
             for r in focus_notices[:8]:
                 tag = _notice_risk_tag(str(r.get("title") or ""), str(r.get("column_name") or ""))
                 title = " ".join(str(r.get("title") or "").split())[:140]
                 lines.append(f"- {tag}{r['stock_code']} {r.get('short_name') or ''}：{title}")
         else:
-            lines.append("- 持仓与上述观察/候选标的在隔夜窗口无新增公告。")
+            lines.append("- **隔夜公告核查**：当前持仓与上述主线观察标的在隔夜窗口无新增公告。")
 
     lines.extend(["", "## 隔夜新闻与全市场重大公告", ""])
     events = context["events"]
@@ -646,10 +567,11 @@ def publish_briefing(engine, review_date, *, persist=True):
     # A late recovery still uses information available before the opening.
     opening = datetime.combine(date.fromisoformat(target), time(9, 30), TZ)
     us_close, cutoff = _briefing_us_close(engine, digest, target, opening, now)
-    context = collect_context(engine, review_date, now=cutoff, overnight=True, include_research=False)
+    context = collect_context(engine, review_date, now=cutoff, overnight=True, include_research=True)
     us_close = _merge_us_close_from_external(us_close, context)
     context["us_market_close"] = us_close
-    context["watchlist"] = _collect_briefing_watchlist(engine, review_date, cutoff)
+    theme_stocks = (context.get("theme_evidence") or {}).get("stocks") or []
+    context["watchlist"] = _collect_briefing_watchlist(engine, review_date, cutoff, theme_stocks=theme_stocks)
     now = datetime.now(TZ)
     facts = {
         "mode": "facts", "status": "COMPLETE", "report_kind": "briefing",
