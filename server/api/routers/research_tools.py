@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from statistics import mean, median
 from time import monotonic
@@ -345,61 +344,68 @@ def _order_breadth_columns(industry_members):
     return columns, grouped
 
 
-def _load_breadth_day_closes(session: str, now: datetime, deadline: float, *, use_cache: bool) -> dict[str, float]:
+def _load_breadth_closes(calendar: list[str], now: datetime, deadline: float, *, use_cache: bool) -> dict[str, dict[str, float]]:
     from server.api.routers.hot_data import _cache_get, _cache_set
 
-    cacheable = use_cache and session < now.date().isoformat()
-    cache_key = f"research-breadth-day:{session}"
-    if cacheable:
-        cached = _cache_get(cache_key, ttl_seconds=3600)
-        if cached is not None:
-            return cached
-    params = {"day": session, "now": now}
-    quality = _quality(params)
-    quotes = _read(get_kline_engine, f"""
-        SELECT /*+ INDEX(sm_stock_kline idx_date_ktype) MAX_EXECUTION_TIME(4000) */
-               stock_code, close
-        FROM sm_stock_kline WHERE trade_date=:day AND k_type=1 AND adjust_type=0
-          AND etl_sync_at<=:now AND close>0 AND {quality}
-        LIMIT 7501
-    """, params, deadline=deadline, limit=7500, stage=f"industry-breadth-day:{session}")
-    closes: dict[str, float] = {}
-    duplicates: set[str] = set()
-    for row in quotes:
-        code = row["stock_code"]
-        if code in duplicates:
-            continue
-        if code in closes:
-            duplicates.add(code)
-            closes.pop(code, None)
-        else:
-            closes[code] = float(row["close"])
-    if cacheable and closes:
-        _cache_set(cache_key, closes)
-    return closes
+    today_str = now.date().isoformat()
+    by_day: dict[str, dict[str, float]] = {}
+    missing_days: list[str] = []
+    for session in calendar:
+        if use_cache and session < today_str:
+            cached = _cache_get(f"research-breadth-day:{session}", ttl_seconds=3600)
+            if cached is not None:
+                by_day[session] = cached
+                continue
+        missing_days.append(session)
+
+    # Sequential 2-day batches stay well within the 4s per-query MySQL reply
+    # budget without contending on the small (pool_size=2) kline connection pool.
+    for offset in range(0, len(missing_days), 2):
+        batch = missing_days[offset:offset + 2]
+        clause, params = _bindings(batch, "day")
+        params.update(now=now)
+        quality = _quality(params)
+        quotes = _read(get_kline_engine, f"""
+            SELECT /*+ INDEX(sm_stock_kline idx_date_ktype) MAX_EXECUTION_TIME(4000) */
+                   trade_date, stock_code, close
+            FROM sm_stock_kline WHERE trade_date IN ({clause}) AND k_type=1 AND adjust_type=0
+              AND etl_sync_at<=:now AND close>0 AND {quality}
+            LIMIT 16001
+        """, params, deadline=deadline, limit=16000, stage=f"industry-breadth-batch:{batch[0]}")
+        batch_closes: dict[str, dict[str, float]] = {session: {} for session in batch}
+        batch_dups: dict[str, set[str]] = {session: set() for session in batch}
+        for row in quotes:
+            session = str(row["trade_date"])[:10]
+            if session not in batch_closes:
+                continue
+            code = row["stock_code"]
+            if code in batch_dups[session]:
+                continue
+            if code in batch_closes[session]:
+                batch_dups[session].add(code)
+                batch_closes[session].pop(code, None)
+            else:
+                batch_closes[session][code] = float(row["close"])
+        for session in batch:
+            closes = batch_closes[session]
+            by_day[session] = closes
+            if use_cache and session < today_str and closes:
+                _cache_set(f"research-breadth-day:{session}", closes)
+    return by_day
 
 
 def build_industry_breadth(day, *, period=30, days=25):
-    deadline = monotonic() + 50
+    deadline = monotonic() + 75
     now, calendar = _scope(day, deadline, period + days - 1)
     if len(calendar) < period:
         raise ValueError("均线所需交易日历不完整")
     n_sessions = len(calendar)
     is_mysql = getattr(get_kline_engine().dialect, "name", "") == "mysql"
-    # Single-day equality queries stay well below the 4s MySQL reply budget;
-    # 4 workers + per-day cache keep cold multi-day loads fast and repeat switches instant.
-    if is_mysql and n_sessions > 1:
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            day_maps = list(pool.map(
-                lambda session: _load_breadth_day_closes(session, now, deadline, use_cache=True),
-                calendar,
-            ))
-    else:
-        day_maps = [_load_breadth_day_closes(session, now, deadline, use_cache=is_mysql) for session in calendar]
+    by_day = _load_breadth_closes(calendar, now, deadline, use_cache=is_mysql)
 
     prices = {}
-    for idx, day_closes in enumerate(day_maps):
-        for code, close in day_closes.items():
+    for idx, session in enumerate(calendar):
+        for code, close in by_day.get(session, {}).items():
             series = prices.get(code)
             if series is None:
                 series = [None] * n_sessions
