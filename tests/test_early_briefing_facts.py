@@ -20,6 +20,7 @@ def test_briefing_facts_show_grouped_external_aligned_pool_and_filtered_notices(
             {"symbol": "us_semiconductor", "display_name": "美股半导体ETF", "availability": "available", "change_pct": 4.76},
         ]},
         "watchlist": {
+            "watch_pool_table": "## 次日观察票池（量化结构总览）\n\n| 股票 |\n|---|\n| 中际旭创（300308） |",
             "theme_stocks": [{"stock_code": "300308", "short_name": "中际旭创"}],
             "holdings": [{"stock_code": "300133", "short_name": "华策影视", "shares": 8300}],
             "focus_notices": [{"stock_code": "300133", "short_name": "华策影视", "title": "股东减持计划公告", "column_name": "减持"}],
@@ -37,7 +38,8 @@ def test_briefing_facts_show_grouped_external_aligned_pool_and_filtered_notices(
     assert "美股标普500 7297.49（+1.60%）" in text
     assert "美股半导体ETF +4.76% → 映射关注：**半导体/芯片**" in text
     assert "上证指数 3500.50（+1.23%）" in text
-    assert "300308 中际旭创" in text
+    assert "## 次日观察票池（量化结构总览）" in text
+    assert "中际旭创（300308）" in text
     assert "策略核心候选" not in text
     assert "【风险:减持】300133 华策影视：股东减持计划公告" in text
     assert "000001 平安银行：年度业绩快报" in text
