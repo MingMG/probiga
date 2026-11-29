@@ -9036,3 +9036,12 @@ def test_restart_releases_only_expired_unaudited_running_claim(history_rows, age
     assert cleaned == int(released)
     assert status == ("failed" if released else "running")
     assert ("INTERRUPTED_UNAUDITED_CLAIM" in (output or "")) is released
+
+
+def test_news_sync_runs_while_long_general_and_exclusive_jobs_hold_their_lanes():
+    """Production 2026-11-29: news_sync waited 3+ hours behind analysis jobs."""
+    row = {"task_type": "news_sync"}
+    with patch.object(scheduler_runtime, "_running_task_ids", {101, 70, 37}), \
+            patch.object(scheduler_runtime, "_exclusive_running_task_ids", {37}), \
+            patch.object(scheduler_runtime, "_alert_lane_running_task_ids", set()):
+        assert scheduler_runtime._scheduler_lane_has_capacity(row, max_general_tasks=2)
