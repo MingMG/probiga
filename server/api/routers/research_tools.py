@@ -344,7 +344,7 @@ def _order_breadth_columns(industry_members):
     return columns, grouped
 
 
-def _load_breadth_closes(calendar: list[str], now: datetime, deadline: float, *, use_cache: bool) -> dict[str, dict[str, float]]:
+def _load_breadth_closes(calendar: list[str], member_codes: list[str], now: datetime, deadline: float, *, use_cache: bool) -> dict[str, dict[str, float]]:
     from server.api.routers.hot_data import _cache_get, _cache_set
 
     today_str = now.date().isoformat()
@@ -358,29 +358,43 @@ def _load_breadth_closes(calendar: list[str], now: datetime, deadline: float, *,
                 continue
         missing_days.append(session)
 
-    # Sequential single-day equality queries stay under the 4s MySQL reply budget
-    # even on cold historical pages and never contend on the pool_size=2 kline pool.
-    for session in missing_days:
-        params = {"day": session, "now": now}
+    if not missing_days or not member_codes:
+        return by_day
+
+    missing_set = set(missing_days)
+    start_day, end_day = missing_days[0], missing_days[-1]
+    fetched: dict[str, dict[str, float]] = {session: {} for session in missing_days}
+    dups: dict[str, set[str]] = {session: set() for session in missing_days}
+    # Chunk by stock_code on idx_kline_code_type_date so each stock's full date
+    # range is read contiguously instead of doing 5,000+ random cold lookups per day.
+    for offset in range(0, len(member_codes), 150):
+        batch_codes = member_codes[offset:offset + 150]
+        clause, params = _bindings(batch_codes, "code")
+        params.update(start=start_day, end=end_day, now=now)
         quality = _quality(params)
         quotes = _read(get_kline_engine, f"""
-            SELECT /*+ INDEX(sm_stock_kline idx_date_ktype) MAX_EXECUTION_TIME(4000) */
-                   stock_code, close
-            FROM sm_stock_kline WHERE trade_date=:day AND k_type=1 AND adjust_type=0
+            SELECT /*+ INDEX(sm_stock_kline idx_kline_code_type_date) MAX_EXECUTION_TIME(3500) */
+                   stock_code, trade_date, close
+            FROM sm_stock_kline WHERE stock_code IN ({clause}) AND k_type=1 AND adjust_type=0
+              AND trade_date BETWEEN :start AND :end
               AND etl_sync_at<=:now AND close>0 AND {quality}
-            LIMIT 7501
-        """, params, deadline=deadline, limit=7500, stage=f"industry-breadth-day:{session}")
-        closes: dict[str, float] = {}
-        dups: set[str] = set()
+            LIMIT 15001
+        """, params, deadline=deadline, limit=15000, stage=f"industry-breadth-codes:{offset // 150 + 1}")
         for row in quotes:
-            code = row["stock_code"]
-            if code in dups:
+            session = str(row["trade_date"])[:10]
+            if session not in missing_set:
                 continue
-            if code in closes:
-                dups.add(code)
-                closes.pop(code, None)
+            code = row["stock_code"]
+            if code in dups[session]:
+                continue
+            if code in fetched[session]:
+                dups[session].add(code)
+                fetched[session].pop(code, None)
             else:
-                closes[code] = float(row["close"])
+                fetched[session][code] = float(row["close"])
+
+    for session in missing_days:
+        closes = fetched[session]
         by_day[session] = closes
         if use_cache and session < today_str and closes:
             _cache_set(f"research-breadth-day:{session}", closes)
@@ -393,8 +407,16 @@ def build_industry_breadth(day, *, period=30, days=25):
     if len(calendar) < period:
         raise ValueError("均线所需交易日历不完整")
     n_sessions = len(calendar)
+    run, members = _membership(day, deadline)
+    industry_members = defaultdict(set)
+    stock_industries = defaultdict(set)
+    for row in members:
+        ind_key = (row["industry_code"], row["industry_name"])
+        industry_members[ind_key].add(row["stock_code"])
+        stock_industries[row["stock_code"]].add(ind_key)
+
     is_mysql = getattr(get_kline_engine().dialect, "name", "") == "mysql"
-    by_day = _load_breadth_closes(calendar, now, deadline, use_cache=is_mysql)
+    by_day = _load_breadth_closes(calendar, sorted(stock_industries.keys()), now, deadline, use_cache=is_mysql)
 
     prices = {}
     for idx, session in enumerate(calendar):
@@ -404,14 +426,6 @@ def build_industry_breadth(day, *, period=30, days=25):
                 series = [None] * n_sessions
                 prices[code] = series
             series[idx] = close
-
-    run, members = _membership(day, deadline)
-    industry_members = defaultdict(set)
-    stock_industries = defaultdict(set)
-    for row in members:
-        ind_key = (row["industry_code"], row["industry_name"])
-        industry_members[ind_key].add(row["stock_code"])
-        stock_industries[row["stock_code"]].add(ind_key)
 
     columns, groups = _order_breadth_columns(industry_members)
     col_index = {(col["industry_code"], col["industry_name"]): i for i, col in enumerate(columns)}
