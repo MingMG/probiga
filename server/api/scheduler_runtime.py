@@ -5692,7 +5692,7 @@ def _reconcile_task_from_terminal_history(
                     history.get("scheduler_instance_id") or ""
                 ).strip()
                 or history_status
-                not in _PIPELINE_TERMINAL_STATUSES
+                not in (_PIPELINE_TERMINAL_STATUSES | {"skipped"})
             ):
                 return False
             task_dates = _scheduler_output_target_dates(
@@ -5709,8 +5709,26 @@ def _reconcile_task_from_terminal_history(
             history_builds = _scheduler_output_build_shas(
                 history.get("output")
             )
+            prior_build = (
+                str(terminal_rows[1].get("build_sha") or "").strip().lower()
+                if len(terminal_rows) >= 2 else ""
+            )
+            # Legacy claims left the previous run's receipt in last_run_output;
+            # a failed/skipped current run with no receipt of its own must not
+            # stay pinned to running merely because last_run_output matches the
+            # immediately preceding history row's build SHA.
+            stale_prior_task_output = (
+                history_status not in {"success", "degraded"}
+                and not history_builds
+                and bool(prior_build)
+                and task_builds == frozenset({prior_build})
+            )
             if (
-                (task_builds and task_builds != frozenset({history_build}))
+                (
+                    task_builds
+                    and not stale_prior_task_output
+                    and task_builds != frozenset({history_build})
+                )
                 or (
                     history_builds
                     and history_builds != frozenset({history_build})

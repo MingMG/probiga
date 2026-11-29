@@ -9045,3 +9045,51 @@ def test_news_sync_runs_while_long_general_and_exclusive_jobs_hold_their_lanes()
             patch.object(scheduler_runtime, "_exclusive_running_task_ids", {37}), \
             patch.object(scheduler_runtime, "_alert_lane_running_task_ids", set()):
         assert scheduler_runtime._scheduler_lane_has_capacity(row, max_general_tasks=2)
+
+
+def test_terminal_history_reconcile_handles_skipped_and_legacy_prior_build_output():
+    """Production 2026-09-18/19: skipped intraday tasks and failed dividend task."""
+    prior_build = "5" * 40
+    current_build = "a" * 40
+
+    # 1) Skipped terminal history (Tasks 41, 75, 43) reconciles cleanly.
+    engine, row, run_at = _terminal_reconcile_engine(
+        task_output=json.dumps({"build_sha": current_build}),
+        history_output='{"status":"skipped","reason":"market_closed"}',
+    )
+    with engine.begin() as conn:
+        conn.execute(sql_text("UPDATE st_scheduled_task_history SET status='skipped'"))
+    assert scheduler_runtime._reconcile_task_from_terminal_history(engine, row, run_at)
+    with engine.connect() as conn:
+        assert conn.execute(sql_text(
+            "SELECT last_run_status FROM st_scheduled_tasks WHERE id=127"
+        )).scalar_one() == "skipped"
+
+    # 2) Failed history whose task row still holds the immediately prior run's
+    #    build_sha in last_run_output (Task 121) reconciles, while an unrelated
+    #    build_sha still fails closed.
+    for prior_in_history, expected in ((prior_build, True), ("9" * 40, False)):
+        eng, task_row, claim_at = _terminal_reconcile_engine(
+            task_output=json.dumps({"build_sha": prior_build}),
+            history_output="scheduler task execution failed: Connection refused",
+        )
+        with eng.begin() as conn:
+            conn.execute(sql_text(
+                "UPDATE st_scheduled_task_history SET id=2, status='failed' WHERE id=1"
+            ))
+            conn.execute(sql_text(
+                "INSERT INTO st_scheduled_task_history "
+                "(id, run_uid, task_id, task_type, run_at, finished_at, "
+                "status, duration, exit_code, host_name, scheduler_instance_id, "
+                "build_sha, trigger_source, output) "
+                "VALUES (1, :uid, 127, :tt, :ra, :fa, 'success', 10, 0, "
+                "'h', 'h-1', :bsha, 'scheduled', 'ok')"
+            ), {
+                "uid": "e" * 32, "tt": task_row["task_type"],
+                "ra": claim_at - timedelta(hours=16),
+                "fa": claim_at - timedelta(hours=15),
+                "bsha": prior_in_history,
+            })
+        assert scheduler_runtime._reconcile_task_from_terminal_history(
+            eng, task_row, claim_at
+        ) is expected
