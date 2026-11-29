@@ -97,18 +97,18 @@ def test_industry_width_requires_complete_verified_window_and_strict_ma(database
             quote(conn,"000004",day,500,source="unknown")
         quote(conn,"000001","2026-11-19",1)
     # Reproduce the production boundary: each kline query must stay bounded to
-    # <=250 stock codes on idx_kline_code_type_date.
+    # <=2 trading days on idx_date_ktype.
     batches=[]
     def bounded(_conn,_cursor,sql,_parameters,context,_many):
-        if 'FROM sm_stock_kline' in sql and 'idx_kline_code_type_date' in sql:
+        if 'FROM sm_stock_kline' in sql and 'idx_date_ktype' in sql:
             values=context.compiled_parameters[0]
-            count=sum(1 for key in values if key.startswith('code'))
-            if count>250:
-                raise TimeoutError('oversized stock_code chunk exceeds live reply budget')
+            count=sum(1 for key in values if key.startswith('day'))
+            if count>2:
+                raise TimeoutError('oversized date batch exceeds live reply budget')
             batches.append(count)
     event.listen(engine,'before_cursor_execute',bounded)
     result = tools.build_industry_breadth(DAY,period=period,days=1)
-    assert sum(batches)==3
+    assert sum(batches)==period
     assert result["sample_count"] == 2 and result["above_count"] == 1
     assert result["breadth_pct"] == 50
     assert result["average_breadth"] == 50
