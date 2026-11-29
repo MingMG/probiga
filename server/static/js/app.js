@@ -8560,7 +8560,13 @@
 
     function renderSidebar(layout, activeId) {
         var sb = el('sidebar');
+        var prevInput = el('sidebarSearchInput');
+        var prevQuery = prevInput ? String(prevInput.value || '') : '';
         var h = '<div class="sidebar-logo">Pro<span>Big</span>A</div>';
+        h += '<div class="sidebar-search">' +
+            '<input type="search" id="sidebarSearchInput" class="sidebar-search-input" placeholder="搜索功能菜单…" aria-label="搜索左侧功能菜单" autocomplete="off" oninput="filterSidebarNav(this.value)" onkeydown="onSidebarSearchKeydown(event)">' +
+            '<button type="button" id="sidebarSearchClear" class="sidebar-search-clear" aria-label="清空搜索" onclick="clearSidebarNavSearch()" hidden>×</button>' +
+            '</div>';
         var collapsedState = readSidebarGroupState();
         var activeItemId = sidebarRouteByTab[activeId];
         layout.forEach(function (g) {
@@ -8573,8 +8579,9 @@
             h += '<div class="sidebar-group-items" id="' + escAttr(itemsId) + '">';
             g.items.forEach(function (it) {
                 var current = it.id === activeItemId;
+                var searchText = [it.label, g.group, it.id].concat(it.aliases || []).join(' ').toLowerCase();
                 var attrs = ' type="button" class="sidebar-item' + (current ? ' active" aria-current="page"' : '"') +
-                    ' data-tab="' + it.id + '"';
+                    ' data-tab="' + it.id + '" data-search-text="' + escAttr(searchText) + '"';
                 if (it.tradingView) {
                     h += '<button' + attrs + ' data-trading-view="' + it.tradingView + '" data-module-page="' + it.modulePage + '" onclick="openTradingModule(\'' + it.id + '\')"><span>' + it.icon + '</span>' + it.label + '</button>';
                 } else {
@@ -8583,8 +8590,89 @@
             });
             h += '</div></div>';
         });
+        h += '<div class="sidebar-search-empty" id="sidebarSearchEmpty" hidden>未找到匹配功能</div>';
         sb.innerHTML = h;
+        if (prevQuery) {
+            var input = el('sidebarSearchInput');
+            if (input) {
+                input.value = prevQuery;
+                window.filterSidebarNav(prevQuery);
+            }
+        }
     }
+
+    window.filterSidebarNav = function (rawQuery) {
+        var sb = el('sidebar');
+        if (!sb) return;
+        var query = String(rawQuery || '').trim().toLowerCase();
+        var tokens = query ? query.split(/\s+/).filter(Boolean) : [];
+        var clearBtn = el('sidebarSearchClear');
+        if (clearBtn) clearBtn.hidden = !tokens.length;
+        var emptyEl = el('sidebarSearchEmpty');
+        var groups = sb.querySelectorAll('.sidebar-group');
+        if (!tokens.length) {
+            var state = readSidebarGroupState();
+            groups.forEach(function (group) {
+                group.hidden = false;
+                var hasActive = false;
+                group.querySelectorAll('.sidebar-item').forEach(function (item) {
+                    item.hidden = false;
+                    if (item.classList.contains('active')) hasActive = true;
+                });
+                var key = String(group.getAttribute('data-group-key') || '');
+                var collapsed = state[key] !== false && !hasActive;
+                group.classList.toggle('collapsed', collapsed);
+                var toggle = group.querySelector('.sidebar-group-toggle');
+                if (toggle) toggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+            });
+            if (emptyEl) emptyEl.hidden = true;
+            return;
+        }
+        var totalMatches = 0;
+        groups.forEach(function (group) {
+            var groupMatches = 0;
+            group.querySelectorAll('.sidebar-item').forEach(function (item) {
+                var hay = String(item.getAttribute('data-search-text') || item.textContent || '').toLowerCase();
+                var matched = tokens.every(function (tok) { return hay.indexOf(tok) !== -1; });
+                item.hidden = !matched;
+                if (matched) groupMatches++;
+            });
+            group.hidden = groupMatches === 0;
+            if (groupMatches > 0) {
+                group.classList.remove('collapsed');
+                var toggle = group.querySelector('.sidebar-group-toggle');
+                if (toggle) toggle.setAttribute('aria-expanded', 'true');
+            }
+            totalMatches += groupMatches;
+        });
+        if (emptyEl) emptyEl.hidden = totalMatches > 0;
+    };
+
+    window.clearSidebarNavSearch = function () {
+        var input = el('sidebarSearchInput');
+        if (input) {
+            input.value = '';
+            input.focus();
+        }
+        window.filterSidebarNav('');
+    };
+
+    window.onSidebarSearchKeydown = function (event) {
+        if (!event) return;
+        if (event.key === 'Escape') {
+            event.preventDefault();
+            window.clearSidebarNavSearch();
+            return;
+        }
+        if (event.key === 'Enter') {
+            var sb = el('sidebar');
+            var first = sb && sb.querySelector('.sidebar-item:not([hidden])');
+            if (first) {
+                event.preventDefault();
+                first.click();
+            }
+        }
+    };
 
     window.toggleNavigation = function () {
         var open = document.body.classList.toggle('navigation-open');

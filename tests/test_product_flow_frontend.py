@@ -800,3 +800,77 @@ const codes = html => [...html.matchAll(/>(\d{6})<\/a>/g)].map(match => match[1]
         encoding="utf-8", capture_output=True, timeout=10,
     )
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js unavailable")
+def test_sidebar_search_is_sticky_and_filters_groups():
+    css = (Path(__file__).resolve().parents[1] / "server/static/css/style.css").read_text(encoding="utf-8")
+    assert ".sidebar-search { position: sticky; top: 0;" in css
+    script = _script()
+    start = script.index("    window.filterSidebarNav = function")
+    end = script.index("    window.toggleNavigation = function", start)
+    helpers = script[start:end]
+    harness = """
+const assert = require('assert');
+global.window = {};
+const makeClassList = (initial=[]) => {
+  const set = new Set(initial);
+  return {
+    add: c => set.add(c), remove: c => set.delete(c),
+    contains: c => set.has(c),
+    toggle: (c, force) => force ? set.add(c) : set.delete(c),
+  };
+};
+const makeItem = (tab, text, active=false) => ({
+  hidden: false, clicked: 0, textContent: text,
+  classList: makeClassList(active ? ['sidebar-item', 'active'] : ['sidebar-item']),
+  getAttribute: k => k === 'data-search-text' ? text.toLowerCase() : null,
+  click() { this.clicked++; },
+});
+const makeGroup = (key, items, collapsed=true) => {
+  const toggle = { attrs: {}, setAttribute(k, v) { this.attrs[k] = v; } };
+  return {
+    hidden: false, items, toggle,
+    classList: makeClassList(collapsed ? ['sidebar-group', 'collapsed'] : ['sidebar-group']),
+    getAttribute: k => k === 'data-group-key' ? key : null,
+    querySelectorAll: sel => sel === '.sidebar-item' ? items : [],
+    querySelector: sel => sel === '.sidebar-group-toggle' ? toggle : null,
+  };
+};
+const item1 = makeItem('workbench', 'A股大看板 今日工作台 workbench', true);
+const item2 = makeItem('industry-breadth', '行业均线宽度 大盘与外围 industry-breadth', false);
+const group1 = makeGroup('desk', [item1], false);
+const group2 = makeGroup('market', [item2], true);
+const clearBtn = { hidden: true };
+const emptyEl = { hidden: true };
+const input = { value: '', focused: false, focus() { this.focused = true; } };
+const sidebar = {
+  querySelectorAll: sel => sel === '.sidebar-group' ? [group1, group2] : [],
+  querySelector: sel => sel === '.sidebar-item:not([hidden])' ? [item1, item2].find(i => !i.hidden) || null : null,
+};
+const el = id => ({ sidebar, sidebarSearchClear: clearBtn, sidebarSearchEmpty: emptyEl, sidebarSearchInput: input })[id] || null;
+const readSidebarGroupState = () => ({ desk: false, market: true });
+""" + helpers + """
+window.filterSidebarNav('宽度');
+assert.strictEqual(group1.hidden, true);
+assert.strictEqual(group2.hidden, false);
+assert.strictEqual(group2.classList.contains('collapsed'), false);
+assert.strictEqual(item2.hidden, false);
+assert.strictEqual(clearBtn.hidden, false);
+assert.strictEqual(emptyEl.hidden, true);
+window.onSidebarSearchKeydown({ key: 'Enter', preventDefault() {} });
+assert.strictEqual(item2.clicked, 1);
+window.filterSidebarNav('不存在的菜单');
+assert.strictEqual(emptyEl.hidden, false);
+window.onSidebarSearchKeydown({ key: 'Escape', preventDefault() {} });
+assert.strictEqual(group1.hidden, false);
+assert.strictEqual(group2.hidden, false);
+assert.strictEqual(group2.classList.contains('collapsed'), true);
+assert.strictEqual(clearBtn.hidden, true);
+assert.strictEqual(emptyEl.hidden, true);
+"""
+    result = subprocess.run(
+        [shutil.which("node") or "node", "-"], input=harness, text=True,
+        encoding="utf-8", capture_output=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
