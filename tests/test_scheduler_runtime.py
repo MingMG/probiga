@@ -8990,3 +8990,49 @@ def test_qmt_native_history_publishers_share_one_exclusive_worker(task_type):
     assert lane is not scheduler_runtime._task_lane_semaphore(
         {"task_type": "qmt_intraday_realtime"},
     )
+
+
+def _unaudited_claim_engine(claimed_at, *, history_rows=()):
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    with engine.begin() as conn:
+        conn.execute(sql_text("""CREATE TABLE st_scheduled_tasks (
+            id INTEGER PRIMARY KEY,task_name TEXT,task_type TEXT,script_path TEXT,
+            interval_minutes INTEGER,last_run_status TEXT,last_run_at DATETIME,
+            last_triggered_at DATETIME,last_run_output TEXT,last_run_duration INTEGER,
+            updated_at DATETIME)"""))
+        conn.execute(sql_text("""CREATE TABLE st_scheduled_task_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,run_uid TEXT,task_id INTEGER,
+            run_at DATETIME,status TEXT)"""))
+        conn.execute(sql_text("""INSERT INTO st_scheduled_tasks VALUES
+            (28,'news','news_sync','tools/sync_news_formal.py',5,'running',:at,:at,NULL,NULL,:at)"""),
+            {"at": claimed_at})
+        for uid, run_at, status in history_rows:
+            conn.execute(sql_text("INSERT INTO st_scheduled_task_history (run_uid,task_id,run_at,status) "
+                                  "VALUES (:uid,28,:run_at,:status)"),
+                         {"uid": uid, "run_at": run_at, "status": status})
+    return engine
+
+
+@pytest.mark.parametrize("history_rows,age,released", [
+    # Production 2026-11-21: summary RUNNING, newest audit is an earlier success.
+    ([("a" * 32, datetime(2026, 11, 21, 18, 17, 19), "success")], timedelta(days=8), True),
+    # A running audit has an owner protocol of its own; never release here.
+    ([("b" * 32, datetime(2026, 11, 21, 18, 23, 7), "running")], timedelta(days=8), False),
+    # Inside the task's own timeout the claim is kept even without an audit.
+    ([], timedelta(minutes=3), False),
+])
+def test_restart_releases_only_expired_unaudited_running_claim(history_rows, age, released):
+    claimed_at = datetime(2026, 11, 21, 18, 23, 7)
+    engine = _unaudited_claim_engine(claimed_at, history_rows=history_rows)
+    with patch.object(scheduler_runtime, "_now_shanghai_naive", return_value=claimed_at + age), \
+            patch.object(scheduler_runtime, "_scheduler_started_at", claimed_at + age), \
+            patch.object(scheduler_runtime, "_should_skip_task_for_host", return_value=False), \
+            patch.object(scheduler_runtime, "_reconcile_task_from_terminal_history", return_value=False), \
+            patch.object(scheduler_runtime, "_recover_interrupted_manual_claim", return_value=False):
+        cleaned = scheduler_runtime._cleanup_stale_running_tasks(engine)
+    with engine.connect() as conn:
+        status, output = conn.execute(sql_text(
+            "SELECT last_run_status,last_run_output FROM st_scheduled_tasks WHERE id=28")).one()
+    assert cleaned == int(released)
+    assert status == ("failed" if released else "running")
+    assert ("INTERRUPTED_UNAUDITED_CLAIM" in (output or "")) is released

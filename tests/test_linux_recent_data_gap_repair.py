@@ -1559,3 +1559,15 @@ def test_missing_canonical_daily_universe_cannot_produce_zero_row_success(monkey
     with pytest.raises(RuntimeError, match="DATA_BLOCKED"):
         publisher(repair.PartitionRef("2026-09-03", "stock_daily_flow"))
     assert _read_historical_flow(engine) == []
+
+
+def test_failure_reason_is_readable_without_exposing_driver_text(capsys):
+    cause = RuntimeError("DATA_BLOCKED: target-date daily K-line set differs: expected=5")
+    blocked = repair.LinuxGapRepairBlocked("DATA_BLOCKED: wrapped")
+    blocked.__cause__ = cause
+    failure = repair._inspection_failure(blocked)
+    repair._inspection_failure(ConnectionError("mysql://user:secret@db/x refused"))
+    err = capsys.readouterr().err
+    assert "DATA_BLOCKED: wrapped <- DATA_BLOCKED: target-date daily K-line set differs" in err
+    assert "gap-error: ConnectionError" in err and "secret" not in err
+    assert set(failure) == {"error_type", "error_sha256", "retryable"}
