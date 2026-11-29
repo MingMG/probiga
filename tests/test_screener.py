@@ -516,3 +516,11 @@ def test_divergence_support_preset_filters_chase_and_limit_up_rows(monkeypatch):
         )
     )
     assert validated["filters"] == {"exclude_limit_up": False, "max_change": 9.0}
+
+
+def test_intraday_battle_embeds_divergence_support_panel():
+    root = Path(__file__).resolve().parents[1]
+    script = (root / "server/static/js/app.js").read_text(encoding="utf-8")
+    assert "/api/screener/history?preset=divergence_support&limit=10" in script
+    assert "triggerBattleDivergenceScreen" in script
+    assert "分歧承接（防追高）候选" in script
