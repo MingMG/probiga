@@ -14,7 +14,9 @@ from biz.review.market_decision import (
     ResearchError, _call_codex, _load_rules, _messages, source_digest_identity,
 )
 from biz.review.quant_digest import generate_quant_digest, persist_quant_digest, render_compact_review
-from biz.review.research_contract import build_packet, draft_json_schema, render_draft, render_dragon_tiger, validate_draft
+from biz.review.research_contract import (
+    build_packet, draft_json_schema, render_draft, render_dragon_tiger, render_watch_pool_table, validate_draft,
+)
 from biz.review.research_flow import (
     TZ, artifact_hash, assert_digest, collect_context, decode_digest, load_digest, next_session, read_records,
 )
@@ -422,10 +424,13 @@ def _briefing_body(digest, target, context) -> list[str]:
     lines.extend(["", *_briefing_yesterday_anchor(digest, context)])
 
     watchlist = context.get("watchlist") or {}
+    watch_pool_md = str(watchlist.get("watch_pool_table") or "").strip()
+    if watch_pool_md:
+        lines.extend(["", watch_pool_md])
     if watchlist:
         lines.extend(["", "## 持仓与主线观察池隔夜排雷（与复盘同源）", ""])
         theme_stocks = watchlist.get("theme_stocks") or []
-        if theme_stocks:
+        if theme_stocks and not watch_pool_md:
             lines.append("- **已纳入排雷的主线观察标的（" + str(len(theme_stocks)) + "只）**：" + "、".join(
                 f"{r.get('stock_code') or r.get('code')} {r.get('short_name') or r.get('name') or ''}".strip()
                 for r in theme_stocks[:12]
@@ -578,11 +583,22 @@ def publish_briefing(engine, review_date, *, persist=True):
     # A late recovery still uses information available before the opening.
     opening = datetime.combine(date.fromisoformat(target), time(9, 30), TZ)
     us_close, cutoff = _briefing_us_close(engine, digest, target, opening, now)
-    context = collect_context(engine, review_date, now=cutoff, overnight=True, include_research=True)
+    context = collect_context(engine, review_date, now=cutoff, overnight=True, include_research=False)
     us_close = _merge_us_close_from_external(us_close, context)
     context["us_market_close"] = us_close
-    theme_stocks = (context.get("theme_evidence") or {}).get("stocks") or []
-    context["watchlist"] = _collect_briefing_watchlist(engine, review_date, cutoff, theme_stocks=theme_stocks)
+    review_packet = ((digest.get("factor_validation_json") or {}).get("market_decision") or {}).get("input_packet")
+    theme_stocks = [
+        {"stock_code": e.get("code"), "short_name": e.get("name")}
+        for e in (review_packet.get("entities") or {}).values()
+        if isinstance(e, dict) and e.get("kind") == "stock" and e.get("code")
+    ] if isinstance(review_packet, dict) else []
+    watchlist = _collect_briefing_watchlist(engine, review_date, cutoff, theme_stocks=theme_stocks)
+    if isinstance(review_packet, dict):
+        try:
+            watchlist["watch_pool_table"] = render_watch_pool_table(review_packet)
+        except Exception as exc:
+            log.warning("Review watch pool table unavailable for briefing %s: %s", target, type(exc).__name__)
+    context["watchlist"] = watchlist
     now = datetime.now(TZ)
     facts = {
         "mode": "facts", "status": "COMPLETE", "report_kind": "briefing",
