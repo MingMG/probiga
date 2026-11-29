@@ -299,51 +299,182 @@ def build_period_drawdowns(day, *, start, tmt=False):
             "coverage_note": "只使用窗口内每个交易日都有已核验不复权日线的股票；新上市、停牌或缺行情的非完整窗口样本不参与排序。"}
 
 
-def build_industry_breadth(day, *, period=20):
-    deadline = monotonic() + 28
-    now, calendar = _scope(day, deadline, period)
-    if len(calendar) != period:
+BREADTH_GROUPS = (
+    ("科技与自主可控", ("电子", "计算机", "传媒", "通信")),
+    ("复苏线", ("国防军工", "电力设备", "房地产", "建筑装饰", "银行", "非银金融", "医药生物",
+                "家用电器", "食品饮料", "汽车", "美容护理", "商贸零售", "社会服务",
+                "交通运输", "纺织服饰", "轻工制造", "机械设备")),
+    ("公共事业", ("公用事业", "环保")),
+    ("周期品", ("建筑材料", "基础化工", "煤炭", "石油石化", "有色金属", "钢铁", "农林牧渔")),
+    ("其它", ("综合",)),
+)
+_BREADTH_RANK = {
+    name: (g_idx, i_idx, group_name)
+    for g_idx, (group_name, names) in enumerate(BREADTH_GROUPS)
+    for i_idx, name in enumerate(names)
+}
+_INDUSTRY_PREFIX_RE = re.compile(r"^(?:1000SW1|SW2021|SW1|申万一级|一级行业)[-\s_]*")
+_INDUSTRY_SUFFIX_RE = re.compile(r"(?:\(申万\)|（申万）)$")
+
+
+def _short_industry_name(name: str) -> str:
+    cleaned = _INDUSTRY_PREFIX_RE.sub("", str(name or "").strip())
+    return _INDUSTRY_SUFFIX_RE.sub("", cleaned).strip() or str(name or "").strip()
+
+
+def _order_breadth_columns(industry_members):
+    entries = []
+    for (code, name), codes in industry_members.items():
+        short = _short_industry_name(name)
+        g_idx, i_idx, group_name = _BREADTH_RANK.get(short, (len(BREADTH_GROUPS) - 1, 999, "其它"))
+        entries.append((g_idx, i_idx, code, {
+            "industry_code": code, "industry_name": name, "short_name": short,
+            "group": group_name, "member_count": len(codes),
+        }))
+    entries.sort(key=lambda item: (item[0], item[1], item[2]))
+    columns = [item[3] for item in entries]
+    grouped = []
+    for col in columns:
+        if not grouped or grouped[-1]["name"] != col["group"]:
+            grouped.append({"name": col["group"], "industries": []})
+        grouped[-1]["industries"].append({
+            "industry_code": col["industry_code"], "industry_name": col["industry_name"],
+            "short_name": col["short_name"],
+        })
+    return columns, grouped
+
+
+def build_industry_breadth(day, *, period=30, days=25):
+    deadline = monotonic() + 50
+    now, calendar = _scope(day, deadline, period + days - 1)
+    if len(calendar) < period:
         raise ValueError("均线所需交易日历不完整")
-    totals = None
-    # The live full-window aggregate timed out; use the same proven five-date
-    # indexed partitions as the drawdown reader and intersect complete samples.
-    for offset in range(0,len(calendar),5):
-        batch = calendar[offset:offset+5]
+    n_sessions = len(calendar)
+    date_index = {session: idx for idx, session in enumerate(calendar)}
+    prices = {}
+    duplicates = set()
+    # Indexed 4-session scans stay well below the live query timeout while
+    # fetching all closes needed for the multi-day rolling MA matrix in one pass.
+    for offset in range(0, n_sessions, 4):
+        batch = calendar[offset:offset + 4]
         clause, params = _bindings(batch, "day")
-        params.update(day=day, now=now, count=len(batch))
+        params.update(now=now)
         quality = _quality(params)
         quotes = _read(get_kline_engine, f"""
-            SELECT /*+ INDEX(sm_stock_kline idx_date_ktype) MAX_EXECUTION_TIME(4000) */ stock_code,
-                   SUM(close) AS total_close,MAX(CASE WHEN trade_date=:day THEN close END) AS last_close
+            SELECT /*+ INDEX(sm_stock_kline idx_date_ktype) MAX_EXECUTION_TIME(4000) */
+                   trade_date, stock_code, close
             FROM sm_stock_kline WHERE trade_date IN ({clause}) AND k_type=1 AND adjust_type=0
               AND etl_sync_at<=:now AND close>0 AND {quality}
-            GROUP BY stock_code HAVING COUNT(*)=:count AND COUNT(DISTINCT trade_date)=:count LIMIT 7001
-        """, params, deadline=deadline, limit=7000, stage=f"industry-breadth-batch:{offset//5+1}")
-        current = {row["stock_code"]:row for row in quotes}
-        if totals is None:
-            totals = current
-        else:
-            totals = {code:{"stock_code":code,"total_close":float(row["total_close"])+float(current[code]["total_close"]),
-                            "last_close":current[code]["last_close"]}
-                      for code,row in totals.items() if code in current}
-    valid = {code: float(row["last_close"]) > float(row["total_close"])/period for code,row in totals.items()}
+            LIMIT 32001
+        """, params, deadline=deadline, limit=32000, stage=f"industry-breadth-batch:{offset // 4 + 1}")
+        for row in quotes:
+            idx = date_index.get(str(row["trade_date"])[:10])
+            if idx is None:
+                continue
+            code = row["stock_code"]
+            key = (idx, code)
+            series = prices.get(code)
+            if series is None:
+                series = [None] * n_sessions
+                prices[code] = series
+            if key in duplicates:
+                continue
+            if series[idx] is not None:
+                duplicates.add(key)
+                series[idx] = None
+            else:
+                series[idx] = float(row["close"])
+
     run, members = _membership(day, deadline)
-    groups = defaultdict(set)
+    industry_members = defaultdict(set)
+    stock_industries = defaultdict(set)
     for row in members:
-        groups[(row["industry_code"], row["industry_name"])].add(row["stock_code"])
+        ind_key = (row["industry_code"], row["industry_name"])
+        industry_members[ind_key].add(row["stock_code"])
+        stock_industries[row["stock_code"]].add(ind_key)
+
+    columns, groups = _order_breadth_columns(industry_members)
+    col_index = {(col["industry_code"], col["industry_name"]): i for i, col in enumerate(columns)}
+    n_cols = len(columns)
+    target_indices = list(range(period - 1, n_sessions))
+    day_sample = {t: 0 for t in target_indices}
+    day_above = {t: 0 for t in target_indices}
+    ind_sample = {t: [0] * n_cols for t in target_indices}
+    ind_above = {t: [0] * n_cols for t in target_indices}
+
+    for code, series in prices.items():
+        col_ids = [col_index[k] for k in stock_industries.get(code, ()) if k in col_index]
+        missing = sum(1 for v in series[:period] if v is None)
+        for t in target_indices:
+            if t >= period:
+                if series[t] is None:
+                    missing += 1
+                if series[t - period] is None:
+                    missing -= 1
+            if missing == 0:
+                above = series[t] > sum(series[t - period + 1:t + 1]) / period
+                day_sample[t] += 1
+                if above:
+                    day_above[t] += 1
+                for cid in col_ids:
+                    ind_sample[t][cid] += 1
+                    if above:
+                        ind_above[t][cid] += 1
+
+    matrix = []
+    for t in reversed(target_indices):
+        values = []
+        counts = []
+        valid_values = []
+        for cid in range(n_cols):
+            sample_n = ind_sample[t][cid]
+            above_n = ind_above[t][cid]
+            counts.append([above_n, sample_n])
+            if sample_n:
+                pct = above_n / sample_n * 100
+                values.append(round(pct, 2))
+                valid_values.append(pct)
+            else:
+                values.append(None)
+        total_heat = round(sum(valid_values), 2) if valid_values else None
+        avg_breadth = round(sum(valid_values) / len(valid_values), 2) if valid_values else None
+        s_count = day_sample[t]
+        a_count = day_above[t]
+        matrix.append({
+            "trade_date": calendar[t],
+            "average_breadth": avg_breadth,
+            "total_heat": total_heat,
+            "sample_count": s_count,
+            "above_count": a_count,
+            "breadth_pct": a_count / s_count * 100 if s_count else None,
+            "values": values,
+            "counts": counts,
+        })
+
+    latest_t = target_indices[-1]
+    latest_row = matrix[0]
     rows = []
-    for (code, name), codes in groups.items():
-        sample = codes & valid.keys()
-        above = sum(valid[stock] for stock in sample)
-        rows.append({"industry_code": code, "industry_name": name, "member_count": len(codes),
-                     "sample_count": len(sample), "above_count": above,
-                     "breadth_pct": above / len(sample) * 100 if sample else None})
+    for cid, col in enumerate(columns):
+        sample_n = ind_sample[latest_t][cid]
+        above_n = ind_above[latest_t][cid]
+        rows.append({
+            "industry_code": col["industry_code"], "industry_name": col["industry_name"],
+            "short_name": col["short_name"], "group": col["group"],
+            "member_count": col["member_count"], "sample_count": sample_n, "above_count": above_n,
+            "breadth_pct": above_n / sample_n * 100 if sample_n else None,
+        })
     rows.sort(key=lambda row: (row["breadth_pct"] is None, -(row["breadth_pct"] or 0), row["industry_code"]))
-    return {**_envelope(day, now), "period": period, "sample_count": len(valid),
-            "above_count": sum(valid.values()), "breadth_pct": sum(valid.values()) / len(valid) * 100 if valid else None,
-            "membership_hash": run["industry_hash"], "membership_captured_at": run["captured_at"], "rows": rows,
-            "method": "收盘价严格高于含当日在内的N个交易日收盘价均值；行业宽度=站上均线数/有效成员数。",
-            "reconstruction_basis": "视频明确提到20或30日均线宽度；原私有热度总分未给公式，此处展示可复算的均线宽度。"}
+    return {
+        **_envelope(day, now),
+        "period": period, "days": len(matrix), "requested_days": days,
+        "sample_count": latest_row["sample_count"], "above_count": latest_row["above_count"],
+        "breadth_pct": latest_row["breadth_pct"],
+        "average_breadth": latest_row["average_breadth"], "total_heat": latest_row["total_heat"],
+        "membership_hash": run["industry_hash"], "membership_captured_at": run["captured_at"],
+        "groups": groups, "columns": columns, "matrix": matrix, "rows": rows,
+        "method": "收盘价严格高于含当日在内的N个交易日收盘价均值；行业宽度=站上均线数/有效成员数×100；总热度=各有效行业宽度之和，平均(宽度指数)=总热度/有效行业数。",
+        "reconstruction_basis": "按申万一级行业主线分组展示近N个交易日均线宽度热力图，默认30日均线；行业成分采用观察日QMT一级行业快照。",
+    }
 
 
 def _serve(builder, *args, cache_seconds=120, **kwargs):
@@ -379,5 +510,6 @@ def period_drawdowns(day: str = Query(alias="date", pattern=r"^\d{4}-\d{2}-\d{2}
 
 @router.get("/research/industry-breadth")
 def industry_breadth(day: str = Query(alias="date", pattern=r"^\d{4}-\d{2}-\d{2}$"),
-                     period: int = Query(20, ge=20, le=30)):
-    return _serve(build_industry_breadth, day, period=period)
+                     period: int = Query(30, ge=20, le=30),
+                     days: int = Query(25, ge=1, le=35)):
+    return _serve(build_industry_breadth, day, period=period, days=days)
