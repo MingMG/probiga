@@ -352,50 +352,43 @@ def _load_breadth_closes(calendar: list[str], now: datetime, deadline: float, *,
     missing_days: list[str] = []
     for session in calendar:
         if use_cache and session < today_str:
-            cached = _cache_get(f"research-breadth-day:{session}", ttl_seconds=3600)
+            cached = _cache_get(f"research-breadth-day:{session}", ttl_seconds=86400)
             if cached is not None:
                 by_day[session] = cached
                 continue
         missing_days.append(session)
 
-    # Sequential 2-day batches stay well within the 4s per-query MySQL reply
-    # budget without contending on the small (pool_size=2) kline connection pool.
-    for offset in range(0, len(missing_days), 2):
-        batch = missing_days[offset:offset + 2]
-        clause, params = _bindings(batch, "day")
-        params.update(now=now)
+    # Sequential single-day equality queries stay under the 4s MySQL reply budget
+    # even on cold historical pages and never contend on the pool_size=2 kline pool.
+    for session in missing_days:
+        params = {"day": session, "now": now}
         quality = _quality(params)
         quotes = _read(get_kline_engine, f"""
             SELECT /*+ INDEX(sm_stock_kline idx_date_ktype) MAX_EXECUTION_TIME(4000) */
-                   trade_date, stock_code, close
-            FROM sm_stock_kline WHERE trade_date IN ({clause}) AND k_type=1 AND adjust_type=0
+                   stock_code, close
+            FROM sm_stock_kline WHERE trade_date=:day AND k_type=1 AND adjust_type=0
               AND etl_sync_at<=:now AND close>0 AND {quality}
-            LIMIT 16001
-        """, params, deadline=deadline, limit=16000, stage=f"industry-breadth-batch:{batch[0]}")
-        batch_closes: dict[str, dict[str, float]] = {session: {} for session in batch}
-        batch_dups: dict[str, set[str]] = {session: set() for session in batch}
+            LIMIT 7501
+        """, params, deadline=deadline, limit=7500, stage=f"industry-breadth-day:{session}")
+        closes: dict[str, float] = {}
+        dups: set[str] = set()
         for row in quotes:
-            session = str(row["trade_date"])[:10]
-            if session not in batch_closes:
-                continue
             code = row["stock_code"]
-            if code in batch_dups[session]:
+            if code in dups:
                 continue
-            if code in batch_closes[session]:
-                batch_dups[session].add(code)
-                batch_closes[session].pop(code, None)
+            if code in closes:
+                dups.add(code)
+                closes.pop(code, None)
             else:
-                batch_closes[session][code] = float(row["close"])
-        for session in batch:
-            closes = batch_closes[session]
-            by_day[session] = closes
-            if use_cache and session < today_str and closes:
-                _cache_set(f"research-breadth-day:{session}", closes)
+                closes[code] = float(row["close"])
+        by_day[session] = closes
+        if use_cache and session < today_str and closes:
+            _cache_set(f"research-breadth-day:{session}", closes)
     return by_day
 
 
 def build_industry_breadth(day, *, period=30, days=25):
-    deadline = monotonic() + 75
+    deadline = monotonic() + 110
     now, calendar = _scope(day, deadline, period + days - 1)
     if len(calendar) < period:
         raise ValueError("均线所需交易日历不完整")

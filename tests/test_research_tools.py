@@ -97,14 +97,14 @@ def test_industry_width_requires_complete_verified_window_and_strict_ma(database
             quote(conn,"000004",day,500,source="unknown")
         quote(conn,"000001","2026-11-19",1)
     # Reproduce the production boundary: each kline query must stay bounded to
-    # at most 2 trading days sequentially so it never hits the 4s reply budget.
+    # a single trading day sequentially so cold historical pages stay under 4s.
     batches=[]
     def bounded(_conn,_cursor,sql,_parameters,context,_many):
-        if 'FROM sm_stock_kline' in sql and 'trade_date, stock_code, close' in sql:
+        if 'FROM sm_stock_kline' in sql and 'stock_code, close' in sql:
             values=context.compiled_parameters[0]
-            count=sum(1 for key in values if key.startswith('day'))
-            if count>2:
-                raise TimeoutError('oversized raw kline batch exceeds live reply budget')
+            count=sum(1 for key in values if key == 'day' or key.startswith('day'))
+            if count>1:
+                raise TimeoutError('multi-day raw kline query exceeds live reply budget')
             batches.append(count)
     event.listen(engine,'before_cursor_execute',bounded)
     result = tools.build_industry_breadth(DAY,period=period,days=1)
