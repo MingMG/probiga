@@ -366,20 +366,20 @@ def _load_breadth_closes(calendar: list[str], member_codes: list[str], now: date
     fetched: dict[str, dict[str, float]] = {session: {} for session in missing_days}
     dups: dict[str, set[str]] = {session: set() for session in missing_days}
     # Chunk by stock_code on idx_kline_code_type_date so each stock's full date
-    # range is read contiguously instead of doing 5,000+ random cold lookups per day.
-    for offset in range(0, len(member_codes), 150):
-        batch_codes = member_codes[offset:offset + 150]
+    # range is read contiguously; 15s per-chunk cap lets cold historical pages finish.
+    for offset in range(0, len(member_codes), 250):
+        batch_codes = member_codes[offset:offset + 250]
         clause, params = _bindings(batch_codes, "code")
         params.update(start=start_day, end=end_day, now=now)
         quality = _quality(params)
         quotes = _read(get_kline_engine, f"""
-            SELECT /*+ INDEX(sm_stock_kline idx_kline_code_type_date) MAX_EXECUTION_TIME(3500) */
+            SELECT /*+ INDEX(sm_stock_kline idx_kline_code_type_date) MAX_EXECUTION_TIME(15000) */
                    stock_code, trade_date, close
             FROM sm_stock_kline WHERE stock_code IN ({clause}) AND k_type=1 AND adjust_type=0
               AND trade_date BETWEEN :start AND :end
               AND etl_sync_at<=:now AND close>0 AND {quality}
-            LIMIT 15001
-        """, params, deadline=deadline, limit=15000, stage=f"industry-breadth-codes:{offset // 150 + 1}")
+            LIMIT 20001
+        """, params, deadline=deadline, limit=20000, stage=f"industry-breadth-codes:{offset // 250 + 1}")
         for row in quotes:
             session = str(row["trade_date"])[:10]
             if session not in missing_set:

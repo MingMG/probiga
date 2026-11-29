@@ -97,13 +97,13 @@ def test_industry_width_requires_complete_verified_window_and_strict_ma(database
             quote(conn,"000004",day,500,source="unknown")
         quote(conn,"000001","2026-11-19",1)
     # Reproduce the production boundary: each kline query must stay bounded to
-    # <=150 stock codes on idx_kline_code_type_date so cold scans stay under 4s.
+    # <=250 stock codes on idx_kline_code_type_date.
     batches=[]
     def bounded(_conn,_cursor,sql,_parameters,context,_many):
         if 'FROM sm_stock_kline' in sql and 'idx_kline_code_type_date' in sql:
             values=context.compiled_parameters[0]
             count=sum(1 for key in values if key.startswith('code'))
-            if count>150:
+            if count>250:
                 raise TimeoutError('oversized stock_code chunk exceeds live reply budget')
             batches.append(count)
     event.listen(engine,'before_cursor_execute',bounded)
