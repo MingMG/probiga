@@ -96,15 +96,15 @@ def test_industry_width_requires_complete_verified_window_and_strict_ma(database
                 quote(conn,"000003",day,120)
             quote(conn,"000004",day,500,source="unknown")
         quote(conn,"000001","2026-11-19",1)
-    # Reproduce the production boundary: each kline query must stay within a
-    # small bounded date batch while preserving the exact whole-window MA.
+    # Reproduce the production boundary: each kline query must stay bounded to
+    # a single trading day so it never hits the 4s live MySQL reply budget.
     batches=[]
     def bounded(_conn,_cursor,sql,_parameters,context,_many):
-        if 'FROM sm_stock_kline' in sql and 'trade_date, stock_code, close' in sql:
+        if 'FROM sm_stock_kline' in sql and 'stock_code, close' in sql:
             values=context.compiled_parameters[0]
-            count=sum(1 for key in values if key.startswith('day'))
-            if count>5:
-                raise TimeoutError('whole-window query deadline exceeded')
+            count=sum(1 for key in values if key == 'day' or key.startswith('day'))
+            if count>1:
+                raise TimeoutError('multi-day raw kline query exceeds live reply budget')
             batches.append(count)
     event.listen(engine,'before_cursor_execute',bounded)
     result = tools.build_industry_breadth(DAY,period=period,days=1)
