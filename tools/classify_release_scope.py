@@ -283,6 +283,7 @@ _WINDOWS_RUNTIME_FILES = (
     'server/common/chase_risk_policy.py',
     'server/common/versioned_strategy_config.py',
     'server/common/strategy_daily_input_window.py',
+    'server/common/verified_daily_market_truth.py',
     'server/trading_v3/config.py',
     'server/trading_v3/calibration.py',
     'server/trading_v3/domain.py',
