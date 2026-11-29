@@ -50,7 +50,6 @@ _ROW_SOURCES_BY_PROVIDER = {
 VERIFIED_FREE_DAILY_ROW_SOURCES = frozenset().union(
     *(_ROW_SOURCES_BY_PROVIDER[source] for source in FREE_DAILY_PROVIDERS)
 )
-_CODE_CHUNK_SIZE = 400
 
 
 class VerifiedDailyMarketBlocked(RuntimeError):
@@ -146,46 +145,38 @@ def load_source_daily_rows(
     row_sources = _ROW_SOURCES_BY_PROVIDER.get(source)
     if not row_sources:
         raise ValueError("unsupported verified daily row source")
+    wanted = set(codes)
+    if not wanted:
+        return []
     source_placeholders = ", ".join(
         f":source_{index}" for index in range(len(row_sources))
     )
-    rows: list[Mapping[str, Any]] = []
-    for offset in range(0, len(codes), _CODE_CHUNK_SIZE):
-        chunk = codes[offset : offset + _CODE_CHUNK_SIZE]
-        placeholders = ", ".join(
-            f":code_{index}" for index in range(len(chunk))
-        )
-        rows.extend(
-            connection.execute(
-                text(
-                    f"""
-                    SELECT /*+ MAX_EXECUTION_TIME(4000) INDEX(sm_stock_kline idx_date_ktype) */
-                           stock_code, trade_date, `open`, `close`, high, low,
-                           volume, amount, pre_close, data_source, quality_status,
-                           permission_status
-                      FROM sm_stock_kline
-                     WHERE stock_code IN ({placeholders})
-                       AND trade_date=:trade_date
-                       AND k_type=1
-                       AND adjust_type=0
-                       AND data_source IN ({source_placeholders})
-                     ORDER BY stock_code
-                    """
-                ),
-                {
-                    "trade_date": target_date,
-                    **{
-                        f"source_{index}": row_source
-                        for index, row_source in enumerate(sorted(row_sources))
-                    },
-                    **{
-                        f"code_{index}": code
-                        for index, code in enumerate(chunk)
-                    },
-                },
-            ).mappings().all()
-        )
-    return rows
+    # Single idx_date_ktype scan avoids repeating ~10k-row scans per 400-code chunk.
+    rows = connection.execute(
+        text(
+            f"""
+            SELECT /*+ MAX_EXECUTION_TIME(15000) INDEX(sm_stock_kline idx_date_ktype) */
+                   stock_code, trade_date, `open`, `close`, high, low,
+                   volume, amount, pre_close, data_source, quality_status,
+                   permission_status
+              FROM sm_stock_kline
+             WHERE trade_date=:trade_date
+               AND k_type=1
+               AND adjust_type=0
+               AND data_source IN ({source_placeholders})
+            """
+        ),
+        {
+            "trade_date": target_date,
+            **{
+                f"source_{index}": row_source
+                for index, row_source in enumerate(sorted(row_sources))
+            },
+        },
+    ).mappings().all()
+    matched = [row for row in rows if row.get("stock_code") in wanted]
+    matched.sort(key=lambda row: str(row.get("stock_code") or ""))
+    return matched
 
 
 @dataclass(frozen=True)

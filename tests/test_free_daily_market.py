@@ -228,3 +228,45 @@ def test_default_daily_publication_uses_fast_batch_source(monkeypatch, capsys):
     assert collector.main(["--date", "latest", "--json"]) == 0
     assert calls == ["batch"]
     assert json.loads(capsys.readouterr().out)["status"] == "COMPLETE"
+
+
+def test_load_source_daily_rows_scans_date_once_for_large_universe():
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    with engine.begin() as connection:
+        connection.execute(text("""
+            CREATE TABLE sm_stock_kline (
+                stock_code TEXT, trade_date TEXT, `open` NUMERIC, `close` NUMERIC,
+                high NUMERIC, low NUMERIC, volume NUMERIC, amount NUMERIC,
+                pre_close NUMERIC, data_source TEXT, quality_status TEXT,
+                permission_status TEXT, k_type INTEGER, adjust_type INTEGER
+            )
+        """))
+        for code in ("600001", "000002", "000001", "999999"):
+            connection.execute(text("""
+                INSERT INTO sm_stock_kline VALUES (
+                    :code,'2026-09-29',10,10.5,10.6,9.9,100,1050,10,
+                    'gj_big_qmt_inner','QMT_ATTESTED','SUPPORTED',1,0
+                )
+            """), {"code": code})
+
+    class CountingConnection:
+        def __init__(self, inner):
+            self._inner = inner
+            self.queries = 0
+
+        def execute(self, *args, **kwargs):
+            self.queries += 1
+            return self._inner.execute(*args, **kwargs)
+
+    requested = [f"{idx:06d}" for idx in range(1, 501)] + ["600001"]
+    with engine.connect() as connection:
+        counted = CountingConnection(connection)
+        rows = load_source_daily_rows(
+            counted,
+            source="gj_big_qmt_inner",
+            target_date="2026-09-29",
+            codes=requested,
+        )
+    assert counted.queries == 1
+    assert [row["stock_code"] for row in rows] == ["000001", "000002", "600001"]
+
