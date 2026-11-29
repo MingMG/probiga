@@ -450,13 +450,27 @@ def build_packet(digest: dict, *, report_kind: str, next_trade_date: str, contex
                         or abs(amounts["a_buy_amount"] - amounts["a_sell_amount"] - amounts["a_net_amount"]) > 0.02):
                     continue
                 seats = []
+                from biz.review.seat_intelligence import classify_seat
                 for seat in disclosure.get("seats", [])[:3]:
                     seat_time = _stamp(seat.get("received_at"))
                     seat_values = measurements(seat, ("a_buy_amount", "a_sell_amount", "a_net_amount"))
                     if (seat.get("name") and seat_time and seat_time <= asof and len(seat_values) == 3
                             and min(seat_values["a_buy_amount"], seat_values["a_sell_amount"]) >= 0
                             and abs(seat_values["a_buy_amount"] - seat_values["a_sell_amount"] - seat_values["a_net_amount"]) <= 0.02):
-                        seats.append({"name": seat["name"], "received_at": seat_time.isoformat(), **seat_values})
+                        meta = classify_seat(seat["name"])
+                        s_entry: dict[str, Any] = {
+                            "name": seat["name"],
+                            "alias": str(seat.get("alias") or meta["alias"]),
+                            "style": str(seat.get("style") or meta["style"]),
+                            "received_at": seat_time.isoformat(),
+                            **seat_values,
+                        }
+                        st90 = seat.get("stats_90d")
+                        if isinstance(st90, dict) and st90.get("status") == "OBSERVED" and str(st90.get("as_of_date") or "9999")[:10] <= review_date:
+                            st_nums = measurements(st90, ("sample_count", "avg_net_buy_yi", "avg_next_open_pct", "avg_next_close_pct", "next_close_win_rate"))
+                            if len(st_nums) == 5:
+                                s_entry["stats_90d"] = {**st_nums, "temperament": str(st90.get("temperament") or "")}
+                        seats.append(s_entry)
                 card("market_measurement", "dragon_tiger_disclosure",
                      {**amounts, "reason": disclosure["reason"], "received_at": received.isoformat(), "seats": seats},
                      eid, "东财龙虎榜公开披露", scope="same_stock_same_disclosure_reason_not_whole_market_flow")
@@ -919,7 +933,7 @@ def render_dragon_tiger(packet: dict) -> str:
 
         dragon_facts.sort(key=_sort_key)
         lines += ["## 板块与个股强弱｜龙虎榜交叉核对", "",
-                  "仅核对观察样本的公开披露；单日榜与多日累计榜分开列示，不加总为板块或全市场资金流，公开席位名称不证明实际资金身份，也不单独确认龙头。", ""]
+                  "仅核对观察样本的公开披露；单日榜与多日累计榜分开列示，不加总为板块或全市场资金流。营业部标签为市场常见参考标签（非实名证实实际资金身份），近90日统计仅含截止日前已完结的次日行情。", ""]
         for fact in dragon_facts:
             entity = packet["entities"][fact["entity_id"]]
             values = fact["values"]
@@ -947,7 +961,17 @@ def render_dragon_tiger(packet: dict) -> str:
             else:
                 lines.append("多日累计披露窗不与单日涨跌混判。")
             for seat in values["seats"]:
-                lines.append("- 公开席位样本：" + seat["name"] + "，买入 " + _format("a_buy_amount", seat["a_buy_amount"]) + "，卖出 " + _format("a_sell_amount", seat["a_sell_amount"]) + "，净额 " + _format("a_net_amount", seat["a_net_amount"]))
+                alias_str = f"【{seat['alias']}" + (f"｜{seat['style']}" if seat.get("style") else "") + "】" if seat.get("alias") else ""
+                st90 = seat.get("stats_90d")
+                st_str = ""
+                if isinstance(st90, dict) and st90.get("sample_count"):
+                    st_str = (
+                        f" ｜ 近90日单日榜净买{int(st90['sample_count'])}次："
+                        f"次日均开{st90['avg_next_open_pct']:+.2f}% / 收盘{st90['avg_next_close_pct']:+.2f}% / "
+                        f"胜率{st90['next_close_win_rate'] * 100:.0f}%"
+                        + (f"（{st90['temperament']}）" if st90.get("temperament") else "")
+                    )
+                lines.append("- 公开席位样本：" + seat["name"] + alias_str + "，买入 " + _format("a_buy_amount", seat["a_buy_amount"]) + "，卖出 " + _format("a_sell_amount", seat["a_sell_amount"]) + "，净额 " + _format("a_net_amount", seat["a_net_amount"]) + st_str)
             if not values["seats"]:
                 lines.append("公开席位明细尚无可核验的匹配样本。")
             lines += ["入库时间：" + _time_text(values["received_at"]) + "；来源：东财龙虎榜日表及同原因席位明细。", ""]

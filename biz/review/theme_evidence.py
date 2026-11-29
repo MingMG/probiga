@@ -380,6 +380,30 @@ def collect_theme_evidence(engine, trade_date, *, asof) -> dict:
         errors.append("dragon_tiger_seats:row_limit_exceeded")
         seats = []
     _attach_dragon_tiger(stocks, daily, seats, target=target, cutoff=cutoff)
+    chosen_seat_names = [
+        seat["name"]
+        for stock in stocks
+        for disc in (stock.get("dragon_tiger") or {}).get("disclosures", [])
+        for seat in disc.get("seats", [])
+        if seat.get("name")
+    ]
+    if chosen_seat_names:
+        from biz.review.seat_intelligence import classify_seat, compute_seat_90d_stats
+        seat_stats = {}
+        if deadline - time.monotonic() > 4:
+            try:
+                seat_stats = compute_seat_90d_stats(engine, chosen_seat_names, as_of_date=target)
+            except Exception as exc:
+                errors.append(f"seat_stats_90d:{type(exc).__name__}")
+        for stock in stocks:
+            for disc in (stock.get("dragon_tiger") or {}).get("disclosures", []):
+                for seat in disc.get("seats", []):
+                    meta = classify_seat(seat.get("name"))
+                    seat["alias"] = meta["alias"]
+                    seat["style"] = meta["style"]
+                    st = seat_stats.get(seat.get("name")) or {}
+                    if st.get("status") == "OBSERVED":
+                        seat["stats_90d"] = st
     coverage = [{"trade_date": day, "plate_type": kind, "observed_rows": sum(_date(row["snapshot_date"]) == day and int(row["plate_type"]) == kind for row in sectors_data)} for day in dates for kind in _SOURCES]
     return {
         "status": "OBSERVED" if sectors or stocks else "UNKNOWN", "trade_date": target, "asof": cutoff.isoformat(),

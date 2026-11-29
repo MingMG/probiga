@@ -10274,14 +10274,32 @@
                 .sort(function (a, b) { return Number(b.a_buy_amount || 0) - Number(a.a_buy_amount || 0); });
             var sellRows = rows.filter(function (r) { return Number(r.a_sell_amount || 0) > Number(r.a_buy_amount || 0); })
                 .sort(function (a, b) { return Number(b.a_sell_amount || 0) - Number(a.a_sell_amount || 0); });
-            function branchTag(name, side) {
-                name = String(name || '');
-                var tag = '';
-                if (name.indexOf('深股通') >= 0 || name.indexOf('沪股通') >= 0) tag = name.indexOf('深股通') >= 0 ? '深股通专用' : '沪股通专用';
-                else if (name.indexOf('机构') >= 0) tag = '机构专用';
-                if (!tag) return '';
-                var color = side === 'sell' ? '#ef4444' : '#3b82f6';
-                return '<div style="margin-top:8px"><span style="display:inline-block;border:1px solid ' + color + ';color:' + color + ';border-radius:5px;padding:2px 7px;font-size:12px;background:#fff">' + tag + '</span></div>';
+            function branchTag(r, side) {
+                var alias = r.seat_alias || '';
+                var style = r.seat_style || '';
+                var st = r.stats_90d || null;
+                var cat = r.seat_category || '';
+                if (!alias && !st) return '';
+                var badgeColor = cat === 'hot_money' ? '#d97706' : cat === 'institution' ? '#7c3aed' : cat === 'northbound' ? '#2563eb' : cat === 'retail_lhasa' ? '#64748b' : cat === 'hq_quant' || cat === 'qfii_quant' ? '#0891b2' : (side === 'sell' ? '#ef4444' : '#3b82f6');
+                var parts = '<div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:6px;align-items:center">';
+                if (alias) {
+                    parts += '<span style="display:inline-block;border:1px solid ' + badgeColor + ';color:' + badgeColor + ';border-radius:5px;padding:1px 7px;font-size:12px;font-weight:600;background:#fff">' + escHtml(alias) + '</span>';
+                }
+                if (style && cat !== 'broker_active') {
+                    parts += '<span style="font-size:12px;color:#64748b">' + escHtml(style) + '</span>';
+                }
+                parts += '</div>';
+                if (st && st.sample_count) {
+                    var openSign = st.avg_next_open_pct >= 0 ? '+' : '';
+                    var closeSign = st.avg_next_close_pct >= 0 ? '+' : '';
+                    var winPct = (Number(st.next_close_win_rate || 0) * 100).toFixed(0) + '%';
+                    var cColor = st.avg_next_close_pct > 0 ? '#dc2626' : st.avg_next_close_pct < 0 ? '#16a34a' : '#475569';
+                    parts += '<div style="margin-top:4px;font-size:12px;color:#475569;background:#f8fafc;border-radius:4px;padding:3px 7px;display:inline-block">' +
+                        '近90日净买 <b>' + st.sample_count + '</b> 次 · 次日均开 <b>' + openSign + Number(st.avg_next_open_pct).toFixed(2) + '%</b> · 收盘 <b style="color:' + cColor + '">' + closeSign + Number(st.avg_next_close_pct).toFixed(2) + '%</b> · 胜率 <b>' + winPct + '</b>' +
+                        (st.temperament ? ' · <span style="color:#b45309;font-weight:600">' + escHtml(st.temperament) + '</span>' : '') +
+                        '</div>';
+                }
+                return parts;
             }
             function branchRows(list, side) {
                 var top = list.slice(0, 10);
@@ -10293,7 +10311,7 @@
                     var rateText = rate != null && rate !== '' ? Number(rate).toFixed(1) + '%' : '-';
                     var nameText = r.operate_name || '-';
                     return '<div style="display:grid;grid-template-columns:minmax(0,1fr) 150px 90px;gap:16px;align-items:center;padding:16px 18px;border-bottom:1px solid #eee">' +
-                        '<div style="min-width:0"><div style="font-size:16px;color:#222;white-space:normal;line-height:1.35">' + nameText + '</div>' + branchTag(nameText, side) + '</div>' +
+                        '<div style="min-width:0"><div style="font-size:16px;color:#222;white-space:normal;line-height:1.35">' + escHtml(nameText) + '</div>' + branchTag(r, side) + '</div>' +
                         '<div style="font-size:16px;font-weight:700;color:#222;text-align:right">' + amountText + '</div>' +
                         '<div style="font-size:15px;color:#666;text-align:center">' + rateText + '</div>' +
                     '</div>';
@@ -10333,7 +10351,7 @@
                 var s = (p - 1) * ps, e = Math.min(s + ps, total);
                 var tbody = document.getElementById('als_tbody');
                 if (tbody) tbody.innerHTML = all.slice(s, e).map(function (r) {
-                    return '<tr><td>' + (r.operate_name || '-') + '</td><td>' + (r.operate_type || '-') + '</td><td class="' + clsPct(r.a_net_amount) + '">' + fmtMoney(r.a_net_amount) + '</td><td>' + fmtMoney(r.a_buy_amount) + '</td><td>' + fmtMoney(r.a_sell_amount) + '</td><td style="font-size:11px;max-width:300px;white-space:normal">' + (r.reason || '-') + '</td></tr>';
+                    return '<tr><td>' + escHtml(r.operate_name || '-') + '</td><td>' + escHtml(r.seat_alias || r.operate_type || '-') + '</td><td class="' + clsPct(r.a_net_amount) + '">' + fmtMoney(r.a_net_amount) + '</td><td>' + fmtMoney(r.a_buy_amount) + '</td><td>' + fmtMoney(r.a_sell_amount) + '</td><td style="font-size:11px;max-width:300px;white-space:normal">' + escHtml(r.reason || '-') + '</td></tr>';
                 }).join('');
                 syncPagedHeader('als');
                 document.getElementById('als_info').textContent = '共 ' + total + ' 条 | ' + (total > 0 ? (s + 1) + '-' + e + '/' + total : '0');
