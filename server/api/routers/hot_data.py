@@ -5380,17 +5380,25 @@ def _quant_review_lookup(review_date: str, adjust_type: int = 0):
     An exact blocked row is intentionally returned as-is.  This keeps a failed
     target-date quality gate from being hidden by older prose.
     """
+    # Deferred join: sort only PK columns (review_date, adjust_type) before
+    # fetching the ~250KB MEDIUMTEXT/LONGTEXT payload for the single winner row.
     rows = _read_sql(
         """
-        SELECT *
-        FROM st_quant_review_digest
-        WHERE adjust_type = :adjust_type
-          AND (
-              review_date = :d
-              OR (review_date < :d AND publish_status = 'ready')
-          )
-        ORDER BY (review_date = :d) DESC, review_date DESC
-        LIMIT 1
+        SELECT d.*
+        FROM st_quant_review_digest AS d
+        INNER JOIN (
+            SELECT review_date, adjust_type
+            FROM st_quant_review_digest
+            WHERE adjust_type = :adjust_type
+              AND (
+                  review_date = :d
+                  OR (review_date < :d AND publish_status = 'ready')
+              )
+            ORDER BY (review_date = :d) DESC, review_date DESC
+            LIMIT 1
+        ) AS picked
+          ON d.review_date = picked.review_date
+         AND d.adjust_type = picked.adjust_type
         """,
         {"d": review_date, "adjust_type": adjust_type},
     )
