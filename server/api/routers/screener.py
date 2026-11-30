@@ -2033,41 +2033,66 @@ def _divergence_live_snapshot(
     limit: int = 10,
     min_change: float = -2.0,
     max_change: float = 7.0,
+    max_price: float = 60.0,
+    exclude_star: bool = True,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Read fresh 9:25 auction / intraday quotes for anti-chase support picks."""
     current = now or datetime.now()
-    if not _intraday_market_day_active(current):
-        return {
-            "status": "waiting",
-            "freshness": "waiting_live",
-            "data_date": current.date().isoformat(),
-            "observed_at": "",
-            "min_amount": 0,
-            "data": [],
-            "total": 0,
-        }
-    min_amount = 5_000_000 if current.time() < time(9, 35) else 50_000_000
-    rows = _engine_rows(
-        """
-        SELECT stock_code, short_name, price, change_pct, volume, amount, snapshot_at
-        FROM sm_stock_current
-        WHERE snapshot_at >= DATE_SUB(NOW(), INTERVAL 15 MINUTE)
-          AND price > 0
-          AND change_pct >= :min_change AND change_pct <= :max_change
-          AND amount >= :min_amount
-          AND stock_code REGEXP '^(00|30|60|68|92)[0-9]{4}$'
-        ORDER BY amount DESC
-        LIMIT :scan_limit
-        """,
-        {
-            "min_change": min_change,
-            "max_change": max_change,
-            "min_amount": min_amount,
-            "scan_limit": max(limit * 4, 40),
-        },
-        context="screener_divergence_live_quotes",
-    )
+    today_str = current.date().isoformat()
+    active_session = _intraday_market_day_active(current)
+    min_amount = 5_000_000 if active_session and current.time() < time(9, 35) else 50_000_000
+    code_regex = "^(00|30|60)[0-9]{4}$" if exclude_star else "^(00|30|60|68|92)[0-9]{4}$"
+    base_params = {
+        "min_change": min_change,
+        "max_change": max_change,
+        "max_price": max_price,
+        "min_amount": min_amount,
+        "code_regex": code_regex,
+        "scan_limit": max(limit * 4, 40),
+    }
+
+    rows: list[dict[str, Any]] = []
+    freshness = "waiting_live"
+    if active_session:
+        rows = _engine_rows(
+            """
+            SELECT stock_code, short_name, price, change_pct, volume, amount, snapshot_at
+            FROM sm_stock_current
+            WHERE snapshot_at >= DATE_SUB(NOW(), INTERVAL 15 MINUTE)
+              AND price > 0 AND (:max_price <= 0 OR price <= :max_price)
+              AND change_pct >= :min_change AND change_pct <= :max_change
+              AND amount >= :min_amount
+              AND stock_code REGEXP :code_regex
+            ORDER BY amount DESC
+            LIMIT :scan_limit
+            """,
+            base_params,
+            context="screener_divergence_live_quotes",
+        )
+        if rows:
+            freshness = "live"
+
+    if not rows:
+        # Preserve today's latest intraday snapshot during lunch break / post-close
+        rows = _engine_rows(
+            """
+            SELECT stock_code, short_name, price, change_pct, volume, amount, snapshot_at
+            FROM sm_stock_current
+            WHERE DATE(snapshot_at) = :today
+              AND price > 0 AND (:max_price <= 0 OR price <= :max_price)
+              AND change_pct >= :min_change AND change_pct <= :max_change
+              AND amount >= :min_amount
+              AND stock_code REGEXP :code_regex
+            ORDER BY amount DESC
+            LIMIT :scan_limit
+            """,
+            {**base_params, "today": today_str},
+            context="screener_divergence_session_quotes",
+        )
+        if rows:
+            freshness = "session_snapshot"
+
     items: list[dict[str, Any]] = []
     for row in rows:
         code = str(row.get("stock_code") or "").zfill(6)
@@ -2075,19 +2100,34 @@ def _divergence_live_snapshot(
         norm_name = name.lower().replace(" ", "")
         if not _A_SHARE_CODE_RE.fullmatch(code) or "st" in norm_name or "退" in name:
             continue
+        if exclude_star and (code.startswith("688") or code.startswith("92")):
+            continue
+        price = _number(row.get("price"))
+        if price is None or price <= 0 or (max_price > 0 and price > max_price):
+            continue
         change = _number(row.get("change_pct"))
         if change is None or change < min_change or change > max_change:
             continue
         if change >= board_limit_trigger_pct(code, name):
             continue
+        amount = _number(row.get("amount"), 0) or 0.0
+        volume = _number(row.get("volume"), 0) or 0.0
+        vwap = round(amount / (volume * 100.0), 2) if volume > 0 and amount > 0 else round(price, 2)
+        if vwap <= 0 or abs(vwap - price) / price > 0.25:
+            vwap = round(price, 2)
+        stop_ratio = 0.95 if code.startswith(("300", "301", "688")) else 0.96
         items.append(
             {
                 "stock_code": code,
                 "stock_name": name,
-                "price": _number(row.get("price")),
+                "price": round(price, 2),
+                "vwap": vwap,
+                "buy_zone_low": round(vwap * 0.995, 2),
+                "buy_zone_high": round(vwap * 1.01, 2),
+                "stop_loss_price": round(vwap * stop_ratio, 2),
                 "change_pct": round(change, 2),
-                "amount": _number(row.get("amount"), 0),
-                "volume": _number(row.get("volume"), 0),
+                "amount": amount,
+                "volume": volume,
                 "snapshot_at": str(row.get("snapshot_at") or ""),
             }
         )
@@ -2096,10 +2136,12 @@ def _divergence_live_snapshot(
     observed_at = max((item["snapshot_at"] for item in items), default="")
     return {
         "status": "ok" if items else "waiting",
-        "freshness": "live" if items else "waiting_live",
-        "data_date": current.date().isoformat(),
+        "freshness": freshness if items else "waiting_live",
+        "data_date": today_str,
         "observed_at": observed_at,
         "min_amount": min_amount,
+        "max_price": max_price,
+        "exclude_star": exclude_star,
         "data": items,
         "total": len(items),
     }
@@ -2110,6 +2152,8 @@ def screener_divergence_live(
     limit: int = Query(default=10, ge=1, le=50),
     min_change: float = Query(default=-2.0, ge=-20.0, le=20.0),
     max_change: float = Query(default=7.0, ge=-20.0, le=20.0),
+    max_price: float = Query(default=60.0, ge=0.0, le=10000.0),
+    exclude_star: bool = Query(default=True),
 ):
     """Lightweight read-only intraday/auction anti-chase candidates from sm_stock_current."""
     try:
@@ -2117,6 +2161,8 @@ def screener_divergence_live(
             limit=limit,
             min_change=min_change,
             max_change=max_change,
+            max_price=max_price,
+            exclude_star=exclude_star,
         )
     except Exception as exc:
         logger.warning("divergence live snapshot unavailable: %s", exc)
@@ -2126,6 +2172,8 @@ def screener_divergence_live(
             "data_date": date.today().isoformat(),
             "observed_at": "",
             "min_amount": 0,
+            "max_price": max_price,
+            "exclude_star": exclude_star,
             "data": [],
             "total": 0,
             "error": str(exc),
