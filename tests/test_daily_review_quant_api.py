@@ -361,3 +361,55 @@ async function runCase(apiGet) {
 """.replace("ESCAPING", json.dumps(escaping)).replace("RENDERER", json.dumps(renderer)).replace("REVIEW", json.dumps(review)), encoding="utf-8")
     result = subprocess.run([node, str(runner)], capture_output=True, text=True, encoding="utf-8", timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_quant_review_lookup_uses_deferred_pk_join_and_preserves_semantics():
+    from sqlalchemy import create_engine, text
+
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    with engine.begin() as conn:
+        conn.execute(text("""
+            CREATE TABLE st_quant_review_digest (
+                review_date TEXT NOT NULL,
+                adjust_type INTEGER NOT NULL,
+                publish_status TEXT NOT NULL,
+                compact_review TEXT NOT NULL,
+                PRIMARY KEY (review_date, adjust_type)
+            )
+        """))
+        conn.execute(
+            text("""
+                INSERT INTO st_quant_review_digest (review_date, adjust_type, publish_status, compact_review)
+                VALUES
+                    ('2026-11-26', 0, 'ready', 'day26'),
+                    ('2026-11-27', 0, 'ready', 'day27'),
+                    ('2026-11-28', 0, 'blocked', 'day28_blocked'),
+                    ('2026-11-29', 1, 'ready', 'day29_adj1')
+            """)
+        )
+
+    executed_sql = []
+
+    def fake_read_sql(sql, params=None):
+        executed_sql.append(sql)
+        with engine.connect() as conn:
+            return [dict(r._mapping) for r in conn.execute(text(sql), params or {})]
+
+    try:
+        with patch("server.api.routers.hot_data._read_sql", side_effect=fake_read_sql):
+            row, fallback = hot_data._quant_review_lookup("2026-11-30", 0)
+            assert (row["review_date"], row["compact_review"], fallback) == ("2026-11-27", "day27", True)
+
+            row, fallback = hot_data._quant_review_lookup("2026-11-28", 0)
+            assert (row["review_date"], row["publish_status"], fallback) == ("2026-11-28", "blocked", False)
+
+            row, fallback = hot_data._quant_review_lookup("2026-11-27", 0)
+            assert (row["review_date"], row["compact_review"], fallback) == ("2026-11-27", "day27", False)
+
+            row, fallback = hot_data._quant_review_lookup("2026-11-25", 0)
+            assert (row, fallback) == (None, False)
+
+        assert executed_sql
+        assert all("INNER JOIN (" in sql and "SELECT review_date, adjust_type" in sql for sql in executed_sql)
+    finally:
+        engine.dispose()
