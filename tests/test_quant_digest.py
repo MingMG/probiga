@@ -472,7 +472,7 @@ def test_db_loader_sql_always_binds_one_adjustment_version_and_target_date():
     assert len(history_calls) == 1
     history_sql, history_params = history_calls[0]
     assert history_params["history_dates"] == [PREVIOUS]
-    assert "MAX_EXECUTION_TIME(45000)" in history_sql
+    assert "MAX_EXECUTION_TIME(90000)" in history_sql
     assert "INDEX(sm_stock_kline idx_date_ktype)" in history_sql
     assert "ORDER BY" not in history_sql
     calendar_sql, calendar_params = next(
