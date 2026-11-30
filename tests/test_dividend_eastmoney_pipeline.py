@@ -311,8 +311,20 @@ def test_replace_snapshot_commits_revisions_per_chunk_and_resumes_after_interrup
 
     calls.clear()
     monkeypatch.setattr(d, "_insert_retained", lambda conn, table, cols, rows, conflict: (calls.append((table, len(rows))), orig_insert(conn, table, cols, rows, conflict))[1])
-    d.replace_snapshot(db, collection=batch, evidence=evidence)
-    # Retry skips already-committed revisions and commits serving + snapshot cleanly.
+    from sqlalchemy import event
+    stage1_sqls = []
+
+    def record(_conn, _cursor, statement, _params, _ctx, _many):
+        if "FROM sm_dividend_source_revision" in statement and "source_payload_json" not in statement:
+            stage1_sqls.append(statement)
+
+    event.listen(db, "before_cursor_execute", record)
+    try:
+        d.replace_snapshot(db, collection=batch, evidence=evidence)
+    finally:
+        event.remove(db, "before_cursor_execute", record)
+    # Retry uses PK-only existence lookup (no LOB payload read) and skips already-committed revisions.
+    assert len(stage1_sqls) == 1
     assert [t for t, _ in calls] == ["sm_dividend_source_snapshot"]
     with db.connect() as c:
         assert c.execute(text("SELECT COUNT(*) FROM sm_dividend")).scalar() == 2
