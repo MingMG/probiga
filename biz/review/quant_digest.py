@@ -1644,6 +1644,7 @@ _MIN_SEALED_HISTORY_ROWS = 1000
 
 def _history_day_cache_path(session: str, adjust_type: int) -> Path:
     import os
+    from pathlib import Path
     import tempfile
 
     preferred = Path("/var/lib/probiga/cache/quant_digest_kline_v1")
