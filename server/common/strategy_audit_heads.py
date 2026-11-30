@@ -8,11 +8,11 @@ def _budget(deadline):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError('STRATEGY_AUDIT_HEAD_READ_DEADLINE')
-    return max(1, min(4000, int(remaining * 1000)))
+    return max(1, min(15000, int(remaining * 1000)))
 
 
 def latest_head(connection, entity, key, *, locking=False, latest_at=None, deadline=None):
-    deadline = time.monotonic() + 8 if deadline is None else deadline
+    deadline = time.monotonic() + 30 if deadline is None else deadline
     suffix = ' FOR UPDATE' if locking and connection.dialect.name == 'mysql' else ''
     parameters = {'entity': entity, 'key': key}
     if latest_at is None:
@@ -28,7 +28,7 @@ def latest_head(connection, entity, key, *, locking=False, latest_at=None, deadl
 
 
 def recent_heads(connection, entity, limit, *, deadline=None):
-    deadline = time.monotonic() + 8 if deadline is None else deadline
+    deadline = time.monotonic() + 30 if deadline is None else deadline
     keys = []
     cursor = ''
     while True:

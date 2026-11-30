@@ -417,16 +417,31 @@ def replace_snapshot(engine, *, collection, evidence):
             sql += " ON CONFLICT(event_id) DO UPDATE SET " + ",".join(c + "=excluded." + c for c in updates)
         else:
             sql += " ON DUPLICATE KEY UPDATE " + ",".join(c + "=VALUES(" + c + ")" for c in updates)
-        for offset in range(0, len(collection.source_rows), 500):
-            chunk = collection.source_rows[offset:offset+500]
-            # Existing (event_id, source_hash) rows are immutable; skip redundant
-            # full-JSON INSERT IGNORE writes that stall on the 400k+ row audit table.
-            placeholders = ",".join(f":e_{i}" for i in range(len(chunk)))
+        # Existing (event_id, source_hash) rows are immutable. Read current pairs
+        # from the much smaller sm_dividend table once, and only probe/insert the
+        # 400k+ row sm_dividend_source_revision table for new or deferred pairs.
+        existing_current = {
+            (row[0], row[1])
+            for row in connection.execute(
+                text("SELECT event_id, data_version FROM sm_dividend")
+            ).fetchall()
+        }
+        unchecked = [
+            r for r in collection.source_rows
+            if (r["event_id"], r["data_version"]) not in existing_current
+        ]
+        for offset in range(0, len(unchecked), 500):
+            chunk = unchecked[offset:offset+500]
+            clauses, params = [], {}
+            for i, r in enumerate(chunk):
+                clauses.append(f"(event_id=:e_{i} AND source_hash=:h_{i})")
+                params[f"e_{i}"] = r["event_id"]
+                params[f"h_{i}"] = r["data_version"]
             existing = {
                 (row[0], row[1])
                 for row in connection.execute(
-                    text(f"SELECT event_id, source_hash FROM sm_dividend_source_revision WHERE event_id IN ({placeholders})"),
-                    {f"e_{i}": r["event_id"] for i, r in enumerate(chunk)},
+                    text("SELECT event_id, source_hash FROM sm_dividend_source_revision WHERE " + " OR ".join(clauses)),
+                    params,
                 ).fetchall()
             }
             missing = [
@@ -464,25 +479,37 @@ def _validate_persisted_batch(connection, batch_id, evidence):
         "SELECT r.event_id,r.source_hash,r.source_payload_json FROM sm_dividend_source_revision r "
         "JOIN sm_dividend c ON c.event_id=r.event_id AND c.data_version=r.source_hash WHERE c.batch_id=:batch_id"
     ), {"batch_id": batch_id}).mappings().all()
+    retained_by_pair = {(r["event_id"], r["source_hash"]): r["source_payload_json"] for r in retained}
     expected = {(r["event_id"], r["data_version"]): r["source_payload_json"] for r in rows}
-    if {(r["event_id"], r["source_hash"]): r["source_payload_json"] for r in retained} != expected:
+    if retained_by_pair != expected:
         raise RuntimeError("DIVIDEND_RETAINED_SOURCE_REVISION_DIFFERS")
     source_rows = []
     members = manifest["source_members"]
     if len(members) != manifest["pagination"]["source_count"] or len({tuple(pair) for pair in members}) != len(members):
         raise RuntimeError("DIVIDEND_SOURCE_MEMBER_SET_INVALID")
-    for offset in range(0, len(members), 500):
-        chunk = members[offset:offset+500]
+    extra_members = []
+    for pair in members:
+        key = (pair[0], pair[1])
+        payload_json = retained_by_pair.get(key)
+        if payload_json is None:
+            extra_members.append(pair)
+            continue
+        restored = normalize_native_row(json.loads(payload_json))
+        if (restored["event_id"], restored["data_version"]) != key:
+            raise RuntimeError("DIVIDEND_SOURCE_REVISION_HASH_DIFFERS")
+        source_rows.append(restored)
+    for offset in range(0, len(extra_members), 500):
+        chunk = extra_members[offset:offset+500]
         clauses, params = [], {}
         for index, (event_id, source_hash) in enumerate(chunk):
             clauses.append(f"(event_id=:event_{index} AND source_hash=:hash_{index})")
             params[f"event_{index}"] = event_id
             params[f"hash_{index}"] = source_hash
-        retained = connection.execute(text("SELECT event_id,source_hash,source_payload_json FROM sm_dividend_source_revision WHERE " + " OR ".join(clauses)), params).mappings().all()
+        extra_retained = connection.execute(text("SELECT event_id,source_hash,source_payload_json FROM sm_dividend_source_revision WHERE " + " OR ".join(clauses)), params).mappings().all()
         expected_pairs = set(map(tuple, chunk))
-        if {(r["event_id"], r["source_hash"]) for r in retained} != expected_pairs:
+        if {(r["event_id"], r["source_hash"]) for r in extra_retained} != expected_pairs:
             raise RuntimeError("DIVIDEND_SOURCE_REVISION_MISSING")
-        for stored_row in retained:
+        for stored_row in extra_retained:
             restored = normalize_native_row(json.loads(stored_row["source_payload_json"]))
             if (restored["event_id"], restored["data_version"]) != (stored_row["event_id"], stored_row["source_hash"]):
                 raise RuntimeError("DIVIDEND_SOURCE_REVISION_HASH_DIFFERS")
