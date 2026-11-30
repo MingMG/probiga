@@ -735,6 +735,8 @@ def test_bad_previous_amount_only_removes_previous_total_and_comparison():
 def test_sealed_history_day_cache_roundtrip(tmp_path, monkeypatch):
     from biz.review import quant_digest
 
+    real_path = quant_digest._history_day_cache_path("2026-10-16", 0)
+    assert real_path.name == "2026-10-16_adj0.json.gz"
     cache_file = tmp_path / "2026-10-16_adj0.json.gz"
     monkeypatch.setattr(quant_digest, "_history_day_cache_path", lambda _s, _a: cache_file)
     monkeypatch.setattr(quant_digest, "_MIN_SEALED_HISTORY_ROWS", 2)
