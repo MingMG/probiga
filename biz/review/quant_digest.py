@@ -1791,7 +1791,7 @@ def load_quant_digest_inputs(
             # sorting would delay the first row without changing the factors.
             history_stmt = text(
                 """
-                SELECT /*+ MAX_EXECUTION_TIME(45000) INDEX(sm_stock_kline idx_date_ktype) */
+                SELECT /*+ MAX_EXECUTION_TIME(90000) INDEX(sm_stock_kline idx_date_ktype) */
                        stock_code, trade_date, adjust_type, close, pre_close
                 FROM sm_stock_kline
                 WHERE trade_date IN :history_dates
@@ -1813,14 +1813,25 @@ def load_quant_digest_inputs(
                     if cached_day is not None:
                         history_chunks.append(cached_day)
                         continue
-                chunk = reader(
-                    history_stmt,
-                    engine,
-                    {
-                        "history_dates": batch_dates,
-                        "adjust_type": adjust_type,
-                    },
-                )
+                chunk = None
+                for attempt in range(2):
+                    try:
+                        chunk = reader(
+                            history_stmt,
+                            engine,
+                            {
+                                "history_dates": batch_dates,
+                                "adjust_type": adjust_type,
+                            },
+                        )
+                        break
+                    except Exception as exc:
+                        if attempt == 0 and "3024" in str(exc):
+                            import time
+                            time.sleep(2)
+                            continue
+                        raise
+                assert chunk is not None
                 if can_cache and not chunk.empty:
                     _write_sealed_history_day_cache(batch_dates[0], adjust_type, chunk)
                 history_chunks.append(chunk)
