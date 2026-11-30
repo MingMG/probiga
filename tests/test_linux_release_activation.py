@@ -455,3 +455,25 @@ def test_release_health_waits_out_previous_scheduler_heartbeat_lease():
         values["HEALTH_RETRIES"] * values["HEALTH_INTERVAL"]
         > previous_scheduler_lease_seconds + polling_window_seconds
     )
+
+
+def test_stop_resets_failed_unit_when_main_pid_is_zero():
+    calls = []
+    unit_state = {"probiga.service": "failed"}
+
+    class StopTimeoutServices(activation.Services):
+        def run(self, *args):
+            calls.append(args)
+            if args[0] == "stop":
+                return ""
+            if args == ("show", "probiga.service", "--property=ActiveState", "--value"):
+                return unit_state["probiga.service"]
+            if args == ("show", "probiga.service", "--property=MainPID", "--value"):
+                return "0"
+            if args == ("reset-failed", "probiga.service"):
+                unit_state["probiga.service"] = "inactive"
+                return ""
+            raise AssertionError(args)
+
+    StopTimeoutServices().stop(["probiga.service"])
+    assert ("reset-failed", "probiga.service") in calls

@@ -299,7 +299,11 @@ class Services:
         ordered = [unit for unit in (*UNITS, *AI_UNITS) if unit in units]
         self.run("stop", *reversed(ordered))
         for unit in units:
-            if self.run("show", unit, "--property=ActiveState", "--value") != "inactive":
+            state = self.run("show", unit, "--property=ActiveState", "--value")
+            if state == "failed" and self.run("show", unit, "--property=MainPID", "--value") == "0":
+                self.run("reset-failed", unit)
+                state = self.run("show", unit, "--property=ActiveState", "--value")
+            if state != "inactive":
                 raise ActivationError("unit_not_stopped")
 
     def start(self, states, *, original):
