@@ -528,6 +528,7 @@ def test_intraday_battle_embeds_divergence_support_panel():
 
 
 def test_divergence_live_endpoint_uses_auction_threshold_and_filters_chase(monkeypatch):
+    monkeypatch.setattr(screener, "_engine_rows", lambda *_a, **_k: [])
     waiting = screener._divergence_live_snapshot(now=datetime(2026, 11, 30, 8, 30, 0))
     assert waiting["freshness"] == "waiting_live"
     assert waiting["data"] == []
@@ -538,13 +539,31 @@ def test_divergence_live_endpoint_uses_auction_threshold_and_filters_chase(monke
         captured.update(params or {})
         return [
             {
-                "stock_code": "300339",
-                "short_name": "润和软件",
-                "price": 35.8,
-                "change_pct": 3.2,
-                "volume": 100000,
-                "amount": 18_000_000,
-                "snapshot_at": "2026-11-30 09:25:05",
+                "stock_code": "300115",
+                "short_name": "长盈精密",
+                "price": 30.20,
+                "change_pct": 3.35,
+                "volume": 60000,
+                "amount": 180_000_000,
+                "snapshot_at": "2026-12-01 09:25:05",
+            },
+            {
+                "stock_code": "688825",
+                "short_name": "长鑫科技",
+                "price": 37.0,
+                "change_pct": 2.0,
+                "volume": 50000,
+                "amount": 185_000_000,
+                "snapshot_at": "2026-12-01 09:25:05",
+            },
+            {
+                "stock_code": "300308",
+                "short_name": "中际旭创",
+                "price": 513.0,
+                "change_pct": 1.8,
+                "volume": 10000,
+                "amount": 513_000_000,
+                "snapshot_at": "2026-12-01 09:25:05",
             },
             {
                 "stock_code": "000002",
@@ -552,8 +571,8 @@ def test_divergence_live_endpoint_uses_auction_threshold_and_filters_chase(monke
                 "price": 5.0,
                 "change_pct": 2.0,
                 "volume": 50000,
-                "amount": 12_000_000,
-                "snapshot_at": "2026-11-30 09:25:05",
+                "amount": 25_000_000,
+                "snapshot_at": "2026-12-01 09:25:05",
             },
             {
                 "stock_code": "300009",
@@ -561,17 +580,34 @@ def test_divergence_live_endpoint_uses_auction_threshold_and_filters_chase(monke
                 "price": 20.0,
                 "change_pct": 9.5,
                 "volume": 80000,
-                "amount": 25_000_000,
-                "snapshot_at": "2026-11-30 09:25:05",
+                "amount": 160_000_000,
+                "snapshot_at": "2026-12-01 09:25:05",
             },
         ]
 
     monkeypatch.setattr(screener, "_engine_rows", fake_rows)
     live = screener._divergence_live_snapshot(
         limit=5,
-        now=datetime(2026, 11, 30, 9, 25, 10),
+        now=datetime(2026, 12, 1, 9, 25, 10),
     )
     assert captured["min_amount"] == 5_000_000
+    assert captured["max_price"] == 60.0
     assert live["freshness"] == "live"
-    assert [row["stock_code"] for row in live["data"]] == ["300339"]
-    assert live["observed_at"] == "2026-11-30 09:25:05"
+    assert [row["stock_code"] for row in live["data"]] == ["300115"]
+    item = live["data"][0]
+    assert item["vwap"] == 30.0
+    assert item["buy_zone_low"] == 29.85
+    assert item["buy_zone_high"] == 30.3
+    assert item["stop_loss_price"] == 28.5
+
+    monkeypatch.setattr(
+        screener,
+        "_engine_rows",
+        lambda sql, params=None, context="": [] if context == "screener_divergence_live_quotes" else fake_rows(sql, params, context),
+    )
+    lunch = screener._divergence_live_snapshot(
+        limit=5,
+        now=datetime(2026, 12, 1, 12, 15, 0),
+    )
+    assert lunch["freshness"] == "session_snapshot"
+    assert [row["stock_code"] for row in lunch["data"]] == ["300115"]
