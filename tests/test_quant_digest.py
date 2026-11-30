@@ -473,6 +473,7 @@ def test_db_loader_sql_always_binds_one_adjustment_version_and_target_date():
     history_sql, history_params = history_calls[0]
     assert history_params["history_dates"] == [PREVIOUS]
     assert "MAX_EXECUTION_TIME(45000)" in history_sql
+    assert "INDEX(sm_stock_kline idx_date_ktype)" in history_sql
     assert "ORDER BY" not in history_sql
     calendar_sql, calendar_params = next(
         (sql, params) for sql, params in calls if params and "history_sessions" in params
@@ -491,11 +492,17 @@ def test_db_loader_sql_always_binds_one_adjustment_version_and_target_date():
     assert loaded["expected_previous_date"] == PREVIOUS
 
 
-@pytest.mark.parametrize("calendar_count,history_sessions,missing_index", [(25, 20, 23), (3, 61, None)])
+@pytest.mark.parametrize(
+    "calendar_count,history_sessions,missing_index",
+    [(25, 20, 23), (3, 61, None), (65, 61, 12)],
+)
 def test_history_loader_batches_exact_calendar_sessions_without_filling_missing_days(
     calendar_count, history_sessions, missing_index,
 ):
+    from math import ceil
     from sqlalchemy import create_engine
+
+    from biz.review.quant_digest import HISTORY_SESSION_BATCH_SIZE
 
     engine = create_engine("sqlite+pysqlite:///:memory:")
     sessions = [day.date().isoformat() for day in pd.bdate_range(end=PREVIOUS, periods=calendar_count)]
@@ -529,8 +536,13 @@ def test_history_loader_batches_exact_calendar_sessions_without_filling_missing_
         )
         expected = set(sessions[-history_sessions:]) - {missing}
         history = loaded["history_bars"]
-        assert len(history_calls) == 1
-        assert set(history_calls[0]["history_dates"]) == set(sessions[-history_sessions:])
+        requested_batches = [list(call["history_dates"]) for call in history_calls]
+        flattened = [day for batch in requested_batches for day in batch]
+        expected_requested = sessions[-history_sessions:]
+        assert len(requested_batches) == ceil(len(expected_requested) / HISTORY_SESSION_BATCH_SIZE)
+        assert all(1 <= len(batch) <= HISTORY_SESSION_BATCH_SIZE for batch in requested_batches)
+        assert len(flattened) == len(set(flattened))
+        assert set(flattened) == set(expected_requested)
         assert set(history["trade_date"]) == expected
         assert len(history) == len(expected) * 2
         assert set(history["adjust_type"]) == {0}
