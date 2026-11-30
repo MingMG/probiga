@@ -522,5 +522,56 @@ def test_intraday_battle_embeds_divergence_support_panel():
     root = Path(__file__).resolve().parents[1]
     script = (root / "server/static/js/app.js").read_text(encoding="utf-8")
     assert "/api/screener/history?preset=divergence_support&limit=10" in script
+    assert "/api/screener/divergence-live?limit=8" in script
     assert "triggerBattleDivergenceScreen" in script
     assert "分歧承接（防追高）候选" in script
+
+
+def test_divergence_live_endpoint_uses_auction_threshold_and_filters_chase(monkeypatch):
+    waiting = screener._divergence_live_snapshot(now=datetime(2026, 11, 30, 8, 30, 0))
+    assert waiting["freshness"] == "waiting_live"
+    assert waiting["data"] == []
+
+    captured: dict = {}
+
+    def fake_rows(sql, params=None, context=""):
+        captured.update(params or {})
+        return [
+            {
+                "stock_code": "300339",
+                "short_name": "润和软件",
+                "price": 35.8,
+                "change_pct": 3.2,
+                "volume": 100000,
+                "amount": 18_000_000,
+                "snapshot_at": "2026-11-30 09:25:05",
+            },
+            {
+                "stock_code": "000002",
+                "short_name": "ST测试",
+                "price": 5.0,
+                "change_pct": 2.0,
+                "volume": 50000,
+                "amount": 12_000_000,
+                "snapshot_at": "2026-11-30 09:25:05",
+            },
+            {
+                "stock_code": "300009",
+                "short_name": "高开追高",
+                "price": 20.0,
+                "change_pct": 9.5,
+                "volume": 80000,
+                "amount": 25_000_000,
+                "snapshot_at": "2026-11-30 09:25:05",
+            },
+        ]
+
+    monkeypatch.setattr(screener, "_engine_rows", fake_rows)
+    live = screener._divergence_live_snapshot(
+        limit=5,
+        now=datetime(2026, 11, 30, 9, 25, 10),
+    )
+    assert captured["min_amount"] == 5_000_000
+    assert live["freshness"] == "live"
+    assert [row["stock_code"] for row in live["data"]] == ["300339"]
+    assert live["observed_at"] == "2026-11-30 09:25:05"
