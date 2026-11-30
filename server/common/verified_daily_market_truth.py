@@ -452,27 +452,44 @@ def _load_qmt_datadir_daily_market_truth(
 ) -> VerifiedDailyMarketTruth | None:
     from sqlalchemy.exc import DBAPIError
 
-    from server.common.qmt_datadir_daily_coverage import load_daily_manifest
+    from server.common.qmt_datadir_daily_coverage import (
+        load_daily_manifest,
+        load_daily_native_evidence,
+    )
     from server.common.qmt_datadir_result import load_receipt, partition_from_receipt
 
     try:
         manifest = load_daily_manifest(
             connection, day, decision_known_at=cutoff, verify_rows=False,
         )
+        receipt = (
+            load_receipt(connection, dataset="stock_daily", trade_date=day)
+            if manifest is not None
+            else None
+        )
+        if manifest is None:
+            native_evidence = load_daily_native_evidence(
+                connection, day, decision_known_at=cutoff,
+            )
+            if native_evidence is not None:
+                manifest, receipt = native_evidence
     except DBAPIError:
         return None
-    if manifest is None:
-        return None
-    receipt = load_receipt(connection, dataset="stock_daily", trade_date=day)
-    if receipt is None or str(receipt.get("status") or "") != "COMPLETE":
+    if manifest is None or receipt is None or str(receipt.get("status") or "") != "COMPLETE":
         return None
     finished_at = _timestamp(receipt.get("finished_at"))
     if finished_at > cutoff:
         return None
     part = partition_from_receipt(receipt)
+    receipt_detail = receipt.get("detail") if isinstance(receipt.get("detail"), Mapping) else {}
+    receipt_manifest_hash = str(
+        part.get("full_market_manifest_hash")
+        or receipt_detail.get("full_market_manifest_hash")
+        or ""
+    )
     if (
         part.get("run_id") != manifest.get("run_id")
-        or part.get("full_market_manifest_hash") != manifest.get("manifest_hash")
+        or receipt_manifest_hash != manifest.get("manifest_hash")
         or int(part.get("row_count") or 0) <= 0
         or int(part.get("code_count") or 0) <= 0
         or float(part.get("coverage") or 0.0) < FREE_HISTORY_MIN_CATALOG_COVERAGE
