@@ -1637,7 +1637,67 @@ def generate_quant_digest_from_frames(
     return result
 
 
-HISTORY_SESSION_BATCH_SIZE = 3
+HISTORY_SESSION_BATCH_SIZE = 1
+_HISTORY_BARS_COLUMNS = ["stock_code", "trade_date", "adjust_type", "close", "pre_close"]
+_MIN_SEALED_HISTORY_ROWS = 1000
+
+
+def _history_day_cache_path(session: str, adjust_type: int) -> Path:
+    import os
+    import tempfile
+
+    preferred = Path("/var/lib/probiga/cache/quant_digest_kline_v1")
+    try:
+        preferred.mkdir(parents=True, exist_ok=True)
+        if os.access(preferred, os.W_OK):
+            return preferred / f"{session}_adj{adjust_type}.json.gz"
+    except Exception:
+        pass
+    fallback = Path(tempfile.gettempdir()) / "probiga_quant_digest_kline_v1"
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback / f"{session}_adj{adjust_type}.json.gz"
+
+
+def _read_sealed_history_day_cache(session: str, adjust_type: int) -> pd.DataFrame | None:
+    import gzip
+
+    path = _history_day_cache_path(session, adjust_type)
+    try:
+        if not path.is_file():
+            return None
+        with gzip.open(path, "rt", encoding="utf-8") as fh:
+            rows = json.load(fh)
+        if not isinstance(rows, list) or len(rows) < _MIN_SEALED_HISTORY_ROWS:
+            return None
+        return pd.DataFrame(rows, columns=_HISTORY_BARS_COLUMNS)
+    except Exception:
+        return None
+
+
+def _write_sealed_history_day_cache(session: str, adjust_type: int, frame: pd.DataFrame) -> None:
+    import gzip
+    import os
+
+    if frame.empty or len(frame) < _MIN_SEALED_HISTORY_ROWS:
+        return
+    try:
+        records = [
+            [
+                str(r[0]),
+                _parse_date(r[1], "history trade_date").isoformat(),
+                int(r[2]),
+                None if pd.isna(r[3]) else float(r[3]),
+                None if pd.isna(r[4]) else float(r[4]),
+            ]
+            for r in frame[_HISTORY_BARS_COLUMNS].itertuples(index=False, name=None)
+        ]
+        path = _history_day_cache_path(session, adjust_type)
+        tmp = path.with_suffix(".gz.tmp")
+        with gzip.open(tmp, "wt", encoding="utf-8") as fh:
+            json.dump(records, fh, separators=(",", ":"))
+        os.replace(tmp, path)
+    except Exception:
+        pass
 
 
 def _default_reader(statement: Any, engine: Any, params: dict[str, Any] | None = None) -> pd.DataFrame:
@@ -1738,24 +1798,36 @@ def load_quant_digest_inputs(
                 """
             ).bindparams(bindparam("history_dates", expanding=True))
             selected_sessions = sessions[:history_sessions]
-            history_chunks = [
-                reader(
+            use_disk_cache = reader is _default_reader
+            history_chunks = []
+            for offset in range(0, len(selected_sessions), HISTORY_SESSION_BATCH_SIZE):
+                batch_dates = selected_sessions[offset:offset + HISTORY_SESSION_BATCH_SIZE]
+                can_cache = (
+                    use_disk_cache
+                    and len(batch_dates) == 1
+                    and batch_dates[0] < previous_date
+                )
+                if can_cache:
+                    cached_day = _read_sealed_history_day_cache(batch_dates[0], adjust_type)
+                    if cached_day is not None:
+                        history_chunks.append(cached_day)
+                        continue
+                chunk = reader(
                     history_stmt,
                     engine,
                     {
-                        "history_dates": selected_sessions[offset:offset + HISTORY_SESSION_BATCH_SIZE],
+                        "history_dates": batch_dates,
                         "adjust_type": adjust_type,
                     },
                 )
-                for offset in range(0, len(selected_sessions), HISTORY_SESSION_BATCH_SIZE)
-            ]
+                if can_cache and not chunk.empty:
+                    _write_sealed_history_day_cache(batch_dates[0], adjust_type, chunk)
+                history_chunks.append(chunk)
             non_empty_chunks = [chunk for chunk in history_chunks if not chunk.empty]
             history_bars = (
                 pd.concat(non_empty_chunks, ignore_index=True)
                 if non_empty_chunks
-                else pd.DataFrame(
-                    columns=["stock_code", "trade_date", "adjust_type", "close", "pre_close"]
-                )
+                else pd.DataFrame(columns=_HISTORY_BARS_COLUMNS)
             )
 
     universe = reader(
