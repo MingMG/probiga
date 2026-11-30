@@ -494,39 +494,51 @@ def replace_snapshot(engine, *, collection, evidence):
     columns = (*ROW_COLUMNS, "batch_id", "received_at", "etl_sync_at")
     sql = f"INSERT INTO sm_dividend ({','.join(columns)}) VALUES ({','.join(':'+c for c in columns)})"
     updates = [col for col in columns if col != "event_id"]
+    # Persist immutable content-addressed audit revisions in independent 500-row
+    # transactions before the serving snapshot commit so a mid-run restart keeps
+    # completed batches and skips them via PK lookup on retry.
+    with engine.connect() as connection:
+        existing_current = dict(
+            connection.execute(text("SELECT event_id, data_version FROM sm_dividend")).tuples().all()
+        )
+    new_revisions = sorted(
+        (
+            r for r in collection.source_rows
+            if existing_current.get(r["event_id"]) != r["data_version"]
+        ),
+        key=lambda r: (r["event_id"], r["data_version"]),
+    )
+    for offset in range(0, len(new_revisions), 500):
+        chunk = new_revisions[offset:offset + 500]
+        pairs = [(r["event_id"], r["data_version"]) for r in chunk]
+        with engine.begin() as chunk_conn:
+            existing_revisions = _query_revision_hashes(chunk_conn, pairs)
+            missing = [
+                {
+                    "event_id": r["event_id"], "source_hash": r["data_version"],
+                    "source_payload_json": r["source_payload_json"], "first_received_at": observed_at,
+                }
+                for r in chunk
+                if (r["event_id"], r["data_version"]) not in existing_revisions
+            ]
+            if missing:
+                _insert_retained(
+                    chunk_conn,
+                    "sm_dividend_source_revision",
+                    ("event_id", "source_hash", "source_payload_json", "first_received_at"),
+                    missing,
+                    ("event_id", "source_hash"),
+                )
     with engine.begin() as connection:
         if connection.dialect.name == "sqlite":
             sql += " ON CONFLICT(event_id) DO UPDATE SET " + ",".join(c + "=excluded." + c for c in updates)
         else:
             sql += " ON DUPLICATE KEY UPDATE " + ",".join(c + "=VALUES(" + c + ")" for c in updates)
-        # Existing (event_id, data_version) rows in sm_dividend already have their
-        # immutable audit revision persisted; skip re-inserting them and update
-        # only snapshot metadata on unchanged projection rows.
+        # Re-read inside the serving transaction so unchanged-row metadata updates
+        # and full upserts remain atomic with sm_dividend_source_snapshot.
         existing_current = dict(
             connection.execute(text("SELECT event_id, data_version FROM sm_dividend")).tuples().all()
         )
-        new_revisions = sorted(
-            (
-                r for r in collection.source_rows
-                if existing_current.get(r["event_id"]) != r["data_version"]
-            ),
-            key=lambda r: (r["event_id"], r["data_version"]),
-        )
-        for offset in range(0, len(new_revisions), 500):
-            chunk = new_revisions[offset:offset + 500]
-            _insert_retained(
-                connection,
-                "sm_dividend_source_revision",
-                ("event_id", "source_hash", "source_payload_json", "first_received_at"),
-                [
-                    {
-                        "event_id": r["event_id"], "source_hash": r["data_version"],
-                        "source_payload_json": r["source_payload_json"], "first_received_at": observed_at,
-                    }
-                    for r in chunk
-                ],
-                ("event_id", "source_hash"),
-            )
         unchanged_ids = [
             r["event_id"] for r in write_rows if existing_current.get(r["event_id"]) == r["data_version"]
         ]
