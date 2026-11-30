@@ -5513,7 +5513,13 @@ def quant_daily_review(
         }
 
 
-_SECTOR_FLOW_INTRADAY_CACHE: dict[tuple[str, str], dict] = {}
+import threading
+
+_SECTOR_FLOW_INTRADAY_CACHE: dict[tuple[str, str], tuple[float | None, dict]] = {}
+_SW_INDUSTRY_MAP_CACHE: dict[str, tuple[float, dict[str, str], dict[str, list[str]]]] = {}
+_SECTOR_FLOW_JOBS_LOCK = threading.Lock()
+_SECTOR_FLOW_JOBS: dict[tuple[str, str], dict] = {}
+_SECTOR_FLOW_CODE_CHUNK_SIZE = 10
 
 
 def _sector_flow_sample_times(trade_date: str) -> list[str]:
@@ -5524,14 +5530,233 @@ def _sector_flow_sample_times(trade_date: str) -> list[str]:
     return times
 
 
+def _sector_flow_disk_path(trade_date: str, level_key: str):
+    import tempfile
+    from pathlib import Path
+
+    preferred_dir = Path("/var/lib/probiga/cache/sector_flow_intraday_v1")
+    try:
+        preferred_dir.mkdir(parents=True, exist_ok=True)
+        if os.access(preferred_dir, os.W_OK):
+            return preferred_dir / f"{trade_date}_{level_key}.json"
+    except Exception:
+        pass
+    fallback_dir = Path(tempfile.gettempdir()) / "probiga_sector_flow_cache_v1"
+    fallback_dir.mkdir(parents=True, exist_ok=True)
+    return fallback_dir / f"{trade_date}_{level_key}.json"
+
+
+def _compute_sector_flow_intraday(
+    engine,
+    target: str,
+    level_key: str,
+    ind_type: str,
+    progress_cb=None,
+) -> dict:
+    import time
+    from collections import defaultdict
+    from concurrent.futures import ThreadPoolExecutor
+    from sqlalchemy import bindparam, text as sa_text
+
+    now_mono = time.monotonic()
+    sw_cached = _SW_INDUSTRY_MAP_CACHE.get(ind_type)
+    if sw_cached is not None and now_mono < sw_cached[0]:
+        code_to_ind, ind_to_codes = sw_cached[1], sw_cached[2]
+    else:
+        with engine.connect() as conn:
+            sw_rows = conn.execute(
+                sa_text("SELECT /*+ MAX_EXECUTION_TIME(15000) */ stock_code, industry_name FROM si_industry_sw WHERE industry_type=:t"),
+                {"t": ind_type},
+            ).fetchall()
+        code_to_ind = {}
+        ind_to_codes = defaultdict(list)
+        for code, ind in sw_rows:
+            c_str, i_str = str(code), str(ind)
+            code_to_ind[c_str] = i_str
+            ind_to_codes[i_str].append(c_str)
+        if code_to_ind:
+            _SW_INDUSTRY_MAP_CACHE[ind_type] = (now_mono + 3600.0, code_to_ind, dict(ind_to_codes))
+
+    with engine.connect() as conn:
+        daily_rows = conn.execute(
+            sa_text("SELECT /*+ MAX_EXECUTION_TIME(15000) */ stock_code, main_net_inflow FROM sm_stock_capital_flow_daily WHERE trade_date=:d"),
+            {"d": target},
+        ).fetchall()
+    if not daily_rows:
+        return {"status": "empty", "trade_date": target, "level": level_key, "level_label": ind_type, "times": [], "series": []}
+
+    ind_totals: dict[str, float] = defaultdict(float)
+    for code, val in daily_rows:
+        ind = code_to_ind.get(str(code))
+        if ind and val is not None:
+            ind_totals[ind] += float(val)
+    ranked = sorted(ind_totals.items(), key=lambda x: x[1], reverse=True)
+    top_in = [x for x in ranked[:8] if x[1] > 0]
+    top_out = [x for x in ranked[-5:] if x[1] < 0]
+    chosen = [(name, "in", total) for name, total in top_in] + [(name, "out", total) for name, total in reversed(top_out)]
+    chosen_with_codes = [(name, direction, ind_to_codes.get(name) or []) for name, direction, _ in chosen if ind_to_codes.get(name)]
+    if not chosen_with_codes:
+        return {"status": "empty", "trade_date": target, "level": level_key, "level_label": ind_type, "times": [], "series": []}
+
+    total_industries = len(chosen_with_codes)
+    if progress_cb is not None:
+        progress_cb(0, total_industries)
+
+    allowed_hhmm = {ts[11:16] for ts in _sector_flow_sample_times(target)}
+    t_start = f"{target} 09:30:00"
+    t_end = f"{target} 15:00:00"
+    is_mysql = getattr(getattr(engine, "dialect", None), "name", "") == "mysql"
+    index_hint = " FORCE INDEX (idx_scfm_code_time)" if is_mysql else ""
+    hhmm_expr = "DATE_FORMAT(trade_time, '%H:%i')" if is_mysql else "SUBSTR(trade_time, 12, 5)"
+    stmt = sa_text(
+        f"SELECT /*+ MAX_EXECUTION_TIME(25000) */ {hhmm_expr} AS hhmm, "
+        "SUM(main_net_inflow) AS net_flow "
+        f"FROM sm_stock_capital_flow_min{index_hint} "
+        "WHERE stock_code IN :codes AND trade_time >= :t0 AND trade_time <= :t1 "
+        "GROUP BY trade_time"
+    ).bindparams(bindparam("codes", expanding=True))
+
+    done_lock = threading.Lock()
+    done_count = [0]
+
+    def _query_one_industry(item: tuple[str, str, list[str]]) -> tuple[str, str, dict[str, float]]:
+        ind_name, direction, codes = item
+        totals_by_hhmm: dict[str, float] = defaultdict(float)
+        with engine.connect() as conn:
+            for offset in range(0, len(codes), _SECTOR_FLOW_CODE_CHUNK_SIZE):
+                chunk = codes[offset:offset + _SECTOR_FLOW_CODE_CHUNK_SIZE]
+                rows = conn.execute(stmt, {"codes": chunk, "t0": t_start, "t1": t_end}).fetchall()
+                for hhmm_raw, net_flow in rows:
+                    hhmm = str(hhmm_raw)
+                    if hhmm in allowed_hhmm and net_flow is not None:
+                        totals_by_hhmm[hhmm] += float(net_flow)
+        pts = {hhmm: round(val / 1e8, 2) for hhmm, val in totals_by_hhmm.items()}
+        if progress_cb is not None:
+            with done_lock:
+                done_count[0] += 1
+                progress_cb(done_count[0], total_industries)
+        return ind_name, direction, pts
+
+    workers = min(3, total_industries)
+    if workers <= 1:
+        raw_series = [_query_one_industry(item) for item in chosen_with_codes]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            raw_series = list(pool.map(_query_one_industry, chosen_with_codes))
+
+    all_hhmm: set[str] = set()
+    for _, _, pts in raw_series:
+        all_hhmm.update(pts.keys())
+    if not all_hhmm:
+        return {"status": "empty", "trade_date": target, "level": level_key, "level_label": ind_type, "times": [], "series": []}
+    sorted_times = ["09:30"] + sorted(all_hhmm)
+    series = []
+    for ind_name, direction, pts in raw_series:
+        vals = [0.0]
+        last = 0.0
+        for hhmm in sorted_times[1:]:
+            if hhmm in pts:
+                last = pts[hhmm]
+            vals.append(last)
+        am_idx = max((i for i, t in enumerate(sorted_times) if t <= "11:30"), default=0)
+        series.append({
+            "name": ind_name,
+            "direction": direction,
+            "final_yi": vals[-1],
+            "am_yi": vals[am_idx],
+            "values": vals,
+        })
+    series.sort(key=lambda s: s["final_yi"], reverse=True)
+    inflows = [s for s in series if s["final_yi"] > 0]
+    outflows = [s for s in series if s["final_yi"] < 0]
+    return {
+        "status": "ok",
+        "trade_date": target,
+        "level": level_key,
+        "level_label": ind_type,
+        "times": sorted_times,
+        "series": series,
+        "top_in": {"name": inflows[0]["name"], "value_yi": inflows[0]["final_yi"]} if inflows else None,
+        "top_out": {"name": outflows[-1]["name"], "value_yi": outflows[-1]["final_yi"]} if outflows else None,
+        "top4_in_total_yi": round(sum(s["final_yi"] for s in inflows[:4]), 2) if inflows else 0.0,
+    }
+
+
+def _store_sector_flow_cache(target: str, level_key: str, payload: dict) -> None:
+    import json
+    import time
+
+    cache_key = (target, level_key)
+    times = payload.get("times") or []
+    is_ok = payload.get("status") == "ok" and bool(payload.get("series"))
+    is_sealed = is_ok and (target < date.today().isoformat() or ("15:00" in times and len(times) >= 45))
+    exp_mono = None if is_sealed else time.monotonic() + 180.0
+    if len(_SECTOR_FLOW_INTRADAY_CACHE) >= 32:
+        _SECTOR_FLOW_INTRADAY_CACHE.pop(next(iter(_SECTOR_FLOW_INTRADAY_CACHE)))
+    _SECTOR_FLOW_INTRADAY_CACHE[cache_key] = (exp_mono, payload)
+    if is_sealed:
+        try:
+            disk_path = _sector_flow_disk_path(target, level_key)
+            tmp_path = disk_path.with_suffix(".json.tmp")
+            tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp_path, disk_path)
+        except Exception:
+            pass
+
+
+def _start_sector_flow_job(target: str, level_key: str, ind_type: str, force: bool = False) -> dict:
+    import time
+
+    cache_key = (target, level_key)
+    now_mono = time.monotonic()
+    with _SECTOR_FLOW_JOBS_LOCK:
+        existing = _SECTOR_FLOW_JOBS.get(cache_key)
+        if existing is not None:
+            if existing.get("state") == "running":
+                return dict(existing)
+            if existing.get("state") == "failed" and not force and (now_mono - float(existing.get("updated_at") or 0.0)) < 30.0:
+                return dict(existing)
+        job = {"state": "running", "done": 0, "total": 13, "error": None, "updated_at": now_mono}
+        _SECTOR_FLOW_JOBS[cache_key] = job
+
+    def _progress(done: int, total: int) -> None:
+        with _SECTOR_FLOW_JOBS_LOCK:
+            cur = _SECTOR_FLOW_JOBS.get(cache_key)
+            if cur is not None:
+                cur["done"] = done
+                cur["total"] = total
+                cur["updated_at"] = time.monotonic()
+
+    def _runner() -> None:
+        try:
+            payload = _compute_sector_flow_intraday(get_engine(), target, level_key, ind_type, progress_cb=_progress)
+            _store_sector_flow_cache(target, level_key, payload)
+            with _SECTOR_FLOW_JOBS_LOCK:
+                _SECTOR_FLOW_JOBS.pop(cache_key, None)
+        except Exception as exc:
+            logger.exception("sector-flow-intraday build failed for %s %s", target, level_key)
+            with _SECTOR_FLOW_JOBS_LOCK:
+                _SECTOR_FLOW_JOBS[cache_key] = {
+                    "state": "failed",
+                    "done": 0,
+                    "total": 0,
+                    "error": type(exc).__name__,
+                    "updated_at": time.monotonic(),
+                }
+
+    threading.Thread(target=_runner, name=f"sector-flow-{target}-{level_key}", daemon=True).start()
+    return dict(job)
+
+
 @router.get("/hot-data/daily-review/sector-flow-intraday")
 def daily_review_sector_flow_intraday(
     review_date: str = Query(default_factory=lambda: date.today().isoformat()),
     level: str = Query(default="sw2"),
+    force: bool = Query(default=False),
 ):
     """Intraday cumulative main net capital flow curves for top inflow/outflow SW industries."""
-    from collections import defaultdict
-    from sqlalchemy import bindparam, text as sa_text
+    import json
+    import time
 
     target = str(review_date or "")[:10]
     try:
@@ -5541,99 +5766,44 @@ def daily_review_sector_flow_intraday(
     level_key = "sw1" if level == "sw1" else "sw2"
     ind_type = "申万一级" if level_key == "sw1" else "申万二级"
     cache_key = (target, level_key)
-    cached = _SECTOR_FLOW_INTRADAY_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-    try:
-        engine = get_engine()
-        with engine.connect() as conn:
-            sw_rows = conn.execute(
-                sa_text("SELECT /*+ MAX_EXECUTION_TIME(8000) */ stock_code, industry_name FROM si_industry_sw WHERE industry_type=:t"),
-                {"t": ind_type},
-            ).fetchall()
-            code_to_ind: dict[str, str] = {}
-            ind_to_codes: dict[str, list[str]] = defaultdict(list)
-            for code, ind in sw_rows:
-                c_str, i_str = str(code), str(ind)
-                code_to_ind[c_str] = i_str
-                ind_to_codes[i_str].append(c_str)
-            daily_rows = conn.execute(
-                sa_text("SELECT /*+ MAX_EXECUTION_TIME(8000) */ stock_code, main_net_inflow FROM sm_stock_capital_flow_daily WHERE trade_date=:d"),
-                {"d": target},
-            ).fetchall()
-            if not daily_rows:
-                return {"status": "empty", "trade_date": target, "level": level_key, "level_label": ind_type, "times": [], "series": []}
-            ind_totals: dict[str, float] = defaultdict(float)
-            for code, val in daily_rows:
-                ind = code_to_ind.get(str(code))
-                if ind and val is not None:
-                    ind_totals[ind] += float(val)
-            ranked = sorted(ind_totals.items(), key=lambda x: x[1], reverse=True)
-            top_in = [x for x in ranked[:8] if x[1] > 0]
-            top_out = [x for x in ranked[-5:] if x[1] < 0]
-            chosen = [(name, "in", total) for name, total in top_in] + [(name, "out", total) for name, total in reversed(top_out)]
-            if not chosen:
-                return {"status": "empty", "trade_date": target, "level": level_key, "level_label": ind_type, "times": [], "series": []}
+    now_mono = time.monotonic()
 
-            ts_list = _sector_flow_sample_times(target)
-            stmt = sa_text(
-                "SELECT /*+ MAX_EXECUTION_TIME(8000) */ DATE_FORMAT(trade_time, '%H:%i') AS hhmm, "
-                "SUM(main_net_inflow) AS net_flow "
-                "FROM sm_stock_capital_flow_min FORCE INDEX (idx_scfm_code_time) "
-                "WHERE stock_code IN :codes AND trade_time IN :ts "
-                "GROUP BY trade_time ORDER BY trade_time"
-            ).bindparams(bindparam("codes", expanding=True), bindparam("ts", expanding=True))
+    if not force:
+        mem_entry = _SECTOR_FLOW_INTRADAY_CACHE.get(cache_key)
+        if mem_entry is not None:
+            exp_mono, mem_payload = mem_entry
+            if exp_mono is None or now_mono < exp_mono:
+                return mem_payload
 
-            raw_series: list[tuple[str, str, dict[str, float]]] = []
-            all_hhmm: set[str] = set()
-            for ind_name, direction, _ in chosen:
-                codes = ind_to_codes.get(ind_name) or []
-                if not codes:
-                    continue
-                rows = conn.execute(stmt, {"codes": codes, "ts": ts_list}).fetchall()
-                pts = {str(r[0]): round(float(r[1] or 0) / 1e8, 2) for r in rows}
-                all_hhmm.update(pts.keys())
-                raw_series.append((ind_name, direction, pts))
+        try:
+            disk_path = _sector_flow_disk_path(target, level_key)
+            if disk_path.is_file():
+                disk_payload = json.loads(disk_path.read_text(encoding="utf-8"))
+                if isinstance(disk_payload, dict) and disk_payload.get("status") == "ok" and disk_payload.get("series"):
+                    _SECTOR_FLOW_INTRADAY_CACHE[cache_key] = (None, disk_payload)
+                    return disk_payload
+        except Exception:
+            pass
 
-        if not all_hhmm:
-            return {"status": "empty", "trade_date": target, "level": level_key, "level_label": ind_type, "times": [], "series": []}
-        sorted_times = ["09:30"] + sorted(all_hhmm)
-        series = []
-        for ind_name, direction, pts in raw_series:
-            vals = [0.0]
-            last = 0.0
-            for hhmm in sorted_times[1:]:
-                if hhmm in pts:
-                    last = pts[hhmm]
-                vals.append(last)
-            am_idx = max((i for i, t in enumerate(sorted_times) if t <= "11:30"), default=0)
-            series.append({
-                "name": ind_name,
-                "direction": direction,
-                "final_yi": vals[-1],
-                "am_yi": vals[am_idx],
-                "values": vals,
-            })
-        series.sort(key=lambda s: s["final_yi"], reverse=True)
-        inflows = [s for s in series if s["final_yi"] > 0]
-        outflows = [s for s in series if s["final_yi"] < 0]
-        payload = {
-            "status": "ok",
+    job = _start_sector_flow_job(target, level_key, ind_type, force=force)
+    if job.get("state") == "failed":
+        return {
+            "status": "error",
             "trade_date": target,
             "level": level_key,
             "level_label": ind_type,
-            "times": sorted_times,
-            "series": series,
-            "top_in": {"name": inflows[0]["name"], "value_yi": inflows[0]["final_yi"]} if inflows else None,
-            "top_out": {"name": outflows[-1]["name"], "value_yi": outflows[-1]["final_yi"]} if outflows else None,
-            "top4_in_total_yi": round(sum(s["final_yi"] for s in inflows[:4]), 2) if inflows else 0.0,
+            "series": [],
+            "error": job.get("error") or "BuildFailed",
         }
-        if len(_SECTOR_FLOW_INTRADAY_CACHE) >= 32:
-            _SECTOR_FLOW_INTRADAY_CACHE.pop(next(iter(_SECTOR_FLOW_INTRADAY_CACHE)))
-        _SECTOR_FLOW_INTRADAY_CACHE[cache_key] = payload
-        return payload
-    except Exception as exc:
-        return {"status": "error", "trade_date": target, "level": level_key, "series": [], "error": type(exc).__name__}
+    return {
+        "status": "computing",
+        "trade_date": target,
+        "level": level_key,
+        "level_label": ind_type,
+        "progress": {"done": int(job.get("done") or 0), "total": int(job.get("total") or 13)},
+        "times": [],
+        "series": [],
+    }
 
 
 @router.get("/hot-data/research-radar")

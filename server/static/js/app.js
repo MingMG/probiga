@@ -745,26 +745,55 @@
             if (tabPro) { tabPro.style.background = '#1e1e1e'; tabPro.style.color = '#888'; tabPro.style.fontWeight = 'normal'; }
         }
     };
-    var _reviewSectorFlowState = { date: '', level: 'sw2', session: 'all', data: null };
+    var _reviewSectorFlowState = { date: '', level: 'sw2', session: 'all', data: null, timer: null };
 
-    function _loadReviewSectorFlowChart(reviewDate, level, session) {
+    function _loadReviewSectorFlowChart(reviewDate, level, session, forceReload) {
         var box = document.getElementById('review-sector-flow-card');
         if (!box || !reviewDate) return;
         level = level || 'sw2';
         session = session || 'all';
+        if (_reviewSectorFlowState.timer) {
+            clearTimeout(_reviewSectorFlowState.timer);
+            _reviewSectorFlowState.timer = null;
+        }
         _reviewSectorFlowState.date = reviewDate;
         _reviewSectorFlowState.level = level;
         _reviewSectorFlowState.session = session;
-        if (_reviewSectorFlowState.data && _reviewSectorFlowState.data.trade_date === reviewDate && _reviewSectorFlowState.data.level === level) {
+        if (!forceReload && _reviewSectorFlowState.data && _reviewSectorFlowState.data.trade_date === reviewDate && _reviewSectorFlowState.data.level === level) {
             _renderReviewSectorFlowCard(box, _reviewSectorFlowState.data, session);
             return;
         }
-        box.innerHTML = '<div style="background:linear-gradient(180deg,#0b172e 0%,#0f1e3a 100%);border:1px solid #1e3a5f;border-radius:10px;padding:16px 20px;color:#93c5fd;font-size:13px">正在加载 ' + escHtml(reviewDate) + ' 板块分时主力资金流向...</div>';
-        fetch('/api/hot-data/daily-review/sector-flow-intraday?review_date=' + encodeURIComponent(reviewDate) + '&level=' + encodeURIComponent(level))
+        var renderRetry = function(targetBox, msg) {
+            targetBox.innerHTML = '<div style="background:#0f172a;border:1px solid #334155;border-radius:8px;padding:12px 16px;color:#cbd5e1;font-size:12.5px;display:flex;justify-content:space-between;align-items:center;gap:12px">'
+                + '<span>📊 ' + escHtml(reviewDate) + ' 板块分时主力资金流向加载未完成（' + escHtml(msg || '请求异常') + '）</span>'
+                + '<button type="button" onclick="_loadReviewSectorFlowChart(\'' + escAttr(reviewDate) + '\',\'' + escAttr(level) + '\',\'' + escAttr(_reviewSectorFlowState.session) + '\',true)" style="padding:4px 12px;border-radius:6px;border:1px solid #3b82f6;background:#1d4ed8;color:#fff;cursor:pointer;font-size:12px">重新加载</button></div>';
+        };
+        if (!box.getAttribute('data-sf-computing')) {
+            box.innerHTML = '<div style="background:linear-gradient(180deg,#0b172e 0%,#0f1e3a 100%);border:1px solid #1e3a5f;border-radius:10px;padding:16px 20px;color:#93c5fd;font-size:13px">正在加载 ' + escHtml(reviewDate) + ' 板块分时主力资金流向...</div>';
+        }
+        var url = '/api/hot-data/daily-review/sector-flow-intraday?review_date=' + encodeURIComponent(reviewDate) + '&level=' + encodeURIComponent(level) + (forceReload ? '&force=1' : '');
+        fetch(url)
             .then(function(r) { return r.json(); })
             .then(function(res) {
                 var targetBox = document.getElementById('review-sector-flow-card');
                 if (!targetBox || _reviewSectorFlowState.date !== reviewDate || _reviewSectorFlowState.level !== level) return;
+                if (res && res.status === 'computing') {
+                    var prog = res.progress || {};
+                    var done = Number(prog.done || 0);
+                    var total = Number(prog.total || 0);
+                    var progText = total > 0 ? '（已完成 ' + done + '/' + total + ' 个行业，完成后自动展示并持久化缓存）' : '（完成后自动展示）';
+                    targetBox.setAttribute('data-sf-computing', '1');
+                    targetBox.innerHTML = '<div style="background:linear-gradient(180deg,#0b172e 0%,#0f1e3a 100%);border:1px solid #1e3a5f;border-radius:10px;padding:16px 20px;color:#93c5fd;font-size:13px">📊 正在后台汇总 ' + escHtml(reviewDate) + ' 板块分时主力资金流向' + escHtml(progText) + '...</div>';
+                    _reviewSectorFlowState.timer = setTimeout(function() {
+                        _loadReviewSectorFlowChart(reviewDate, level, _reviewSectorFlowState.session, false);
+                    }, 4000);
+                    return;
+                }
+                targetBox.removeAttribute('data-sf-computing');
+                if (res && res.status === 'error') {
+                    renderRetry(targetBox, res.error || '查询异常');
+                    return;
+                }
                 if (!res || res.status !== 'ok' || !Array.isArray(res.series) || !res.series.length) {
                     targetBox.innerHTML = '<div style="background:#0f172a;border:1px solid #334155;border-radius:8px;padding:12px 16px;color:#94a3b8;font-size:12px">' + escHtml(reviewDate) + ' 暂无分钟级板块主力资金流向数据。</div>';
                     return;
@@ -772,9 +801,12 @@
                 _reviewSectorFlowState.data = res;
                 _renderReviewSectorFlowCard(targetBox, res, _reviewSectorFlowState.session);
             })
-            .catch(function() {
+            .catch(function(err) {
                 var targetBox = document.getElementById('review-sector-flow-card');
-                if (targetBox) targetBox.innerHTML = '';
+                if (targetBox) {
+                    targetBox.removeAttribute('data-sf-computing');
+                    renderRetry(targetBox, err && err.message ? err.message : '网络异常');
+                }
             });
     }
 

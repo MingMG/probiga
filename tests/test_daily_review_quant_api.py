@@ -413,3 +413,79 @@ def test_quant_review_lookup_uses_deferred_pk_join_and_preserves_semantics():
         assert all("INNER JOIN (" in sql and "SELECT review_date, adjust_type" in sql for sql in executed_sql)
     finally:
         engine.dispose()
+
+
+def test_sector_flow_intraday_chunks_codes_and_returns_computing_until_cached(tmp_path):
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.pool import StaticPool
+
+    engine = create_engine(
+        "sqlite+pysqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    codes = [f"0000{i:02d}" for i in range(1, 13)]  # 12 codes -> 2 chunks (10 + 2)
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE si_industry_sw (stock_code TEXT, industry_name TEXT, industry_type TEXT)"))
+        conn.execute(text("CREATE TABLE sm_stock_capital_flow_daily (stock_code TEXT, trade_date TEXT, main_net_inflow REAL)"))
+        conn.execute(text("CREATE TABLE sm_stock_capital_flow_min (stock_code TEXT, trade_time TEXT, main_net_inflow REAL)"))
+        for code in codes:
+            conn.execute(
+                text("INSERT INTO si_industry_sw VALUES (:c, '半导体', '申万二级')"),
+                {"c": code},
+            )
+            conn.execute(
+                text("INSERT INTO sm_stock_capital_flow_daily VALUES (:c, '2026-11-27', 100000000.0)"),
+                {"c": code},
+            )
+            conn.execute(
+                text("INSERT INTO sm_stock_capital_flow_min VALUES (:c, '2026-11-27 09:35:00', 50000000.0)"),
+                {"c": code},
+            )
+            conn.execute(
+                text("INSERT INTO sm_stock_capital_flow_min VALUES (:c, '2026-11-27 09:37:00', 999999999.0)"),
+                {"c": code},
+            )
+            conn.execute(
+                text("INSERT INTO sm_stock_capital_flow_min VALUES (:c, '2026-11-27 15:00:00', 100000000.0)"),
+                {"c": code},
+            )
+
+    progress_events = []
+    try:
+        hot_data._SW_INDUSTRY_MAP_CACHE.clear()
+        payload = hot_data._compute_sector_flow_intraday(
+            engine,
+            "2026-11-27",
+            "sw2",
+            "申万二级",
+            progress_cb=lambda done, total: progress_events.append((done, total)),
+        )
+        assert payload["status"] == "ok"
+        assert payload["times"] == ["09:30", "09:35", "15:00"]
+        assert len(payload["series"]) == 1
+        assert payload["series"][0]["name"] == "半导体"
+        assert payload["series"][0]["values"] == [0.0, 6.0, 12.0]
+        assert payload["series"][0]["final_yi"] == 12.0
+        assert progress_events == [(0, 1), (1, 1)]
+
+        cache_file = tmp_path / "2026-11-27_sw2.json"
+        hot_data._SECTOR_FLOW_INTRADAY_CACHE.clear()
+        hot_data._SECTOR_FLOW_JOBS.clear()
+        with patch.object(hot_data, "_sector_flow_disk_path", return_value=cache_file), \
+             patch.object(hot_data, "_start_sector_flow_job", return_value={"state": "running", "done": 3, "total": 13}):
+            computing = hot_data.daily_review_sector_flow_intraday("2026-11-27", "sw2", False)
+            assert computing["status"] == "computing"
+            assert computing["progress"] == {"done": 3, "total": 13}
+
+            hot_data._store_sector_flow_cache("2026-11-27", "sw2", payload)
+            assert cache_file.is_file()
+            hot_data._SECTOR_FLOW_INTRADAY_CACHE.clear()
+            served = hot_data.daily_review_sector_flow_intraday("2026-11-27", "sw2", False)
+            assert served["status"] == "ok"
+            assert served["series"][0]["final_yi"] == 12.0
+    finally:
+        hot_data._SECTOR_FLOW_INTRADAY_CACHE.clear()
+        hot_data._SECTOR_FLOW_JOBS.clear()
+        hot_data._SW_INDUSTRY_MAP_CACHE.clear()
+        engine.dispose()
