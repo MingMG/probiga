@@ -32,10 +32,21 @@ RECEIPT_SCHEMA = "probiga.stock-dividend-eastmoney-receipt.v1"
 PAGE_SIZE = 500
 MAX_PAGES = 1000
 MAX_RECEIPT_BYTES = 24000
+# Request only immutable dividend event/financial columns from Eastmoney.
+# Excluding daily-changing derived fields (EX_DIVIDEND_DAYS, DIVIDENT_RATIO,
+# post-hoc *_CLOSE_ADJCHRATE) prevents all 57k historical rows from churning
+# every calendar day while keeping every stored payload lossless and verbatim.
+IMMUTABLE_SOURCE_COLUMNS = (
+    "SECUCODE,SECURITY_CODE,SECURITY_NAME_ABBR,ORG_CODE,SECURITY_INNER_CODE,"
+    "MARKET_TYPE,IS_KCB,REPORT_DATE,PLAN_NOTICE_DATE,NOTICE_DATE,PUBLISH_DATE,"
+    "EQUITY_RECORD_DATE,EX_DIVIDEND_DATE,ASSIGN_PROGRESS,IMPL_PLAN_PROFILE,"
+    "PRETAX_BONUS_RMB,BONUS_RATIO,IT_RATIO,BONUS_IT_RATIO,BASIC_EPS,BVPS,"
+    "PER_CAPITAL_RESERVE,PER_UNASSIGN_PROFIT,PNP_YOY_RATIO,TOTAL_SHARES"
+)
 SOURCE_IDENTITY = {
     "schema": "probiga.eastmoney-dividend-source.v1",
     "endpoint": "https://datacenter-web.eastmoney.com/api/data/v1/get",
-    "report_name": "RPT_SHAREBONUS_DET", "columns": "ALL", "filter": "",
+    "report_name": "RPT_SHAREBONUS_DET", "columns": IMMUTABLE_SOURCE_COLUMNS, "filter": "",
     "sort_columns": "SECURITY_CODE,REPORT_DATE", "sort_types": "1,1",
     "page_size": PAGE_SIZE, "complete_passes": 2,
     "identity_fields": ["SECUCODE", "REPORT_DATE"], "timeout_seconds": 25, "retries": 2,
@@ -194,7 +205,7 @@ class EastmoneyDividendProvider:
                 for attempt in range(SOURCE_IDENTITY["retries"] + 1):
                     try:
                         response = session.get(SOURCE_IDENTITY["endpoint"], params={
-                            "reportName": SOURCE_IDENTITY["report_name"], "columns": "ALL",
+                            "reportName": SOURCE_IDENTITY["report_name"], "columns": SOURCE_IDENTITY["columns"],
                             "sortColumns": SOURCE_IDENTITY["sort_columns"], "sortTypes": "1,1",
                             "pageNumber": number, "pageSize": PAGE_SIZE, "source": "WEB", "client": "WEB",
                         }, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://data.eastmoney.com/yjfp/"}, timeout=25)
@@ -394,6 +405,77 @@ def _insert_retained(connection, table, columns, records, key_columns):
     connection.execute(text(sql), records)
 
 
+def _query_revision_hashes(connection, pairs):
+    """Verify retained (event_id, source_hash) payload SHA-256 via PK range lookups."""
+    observed = {}
+    mysql = connection.dialect.name == "mysql"
+    for offset in range(0, len(pairs), 500):
+        chunk = pairs[offset:offset + 500]
+        params = {}
+        if mysql:
+            tuples_sql = []
+            for i, (event_id, source_hash) in enumerate(chunk):
+                tuples_sql.append(f"(:e_{i},:h_{i})")
+                params[f"e_{i}"] = event_id
+                params[f"h_{i}"] = source_hash
+            rows = connection.execute(
+                text(
+                    "SELECT event_id,source_hash,SHA2(source_payload_json, 256) AS payload_sha "
+                    "FROM sm_dividend_source_revision "
+                    "WHERE (event_id,source_hash) IN (" + ",".join(tuples_sql) + ")"
+                ),
+                params,
+            ).tuples().all()
+            for event_id, source_hash, payload_sha in rows:
+                observed[(event_id, source_hash)] = payload_sha
+        else:
+            clauses = []
+            for i, (event_id, source_hash) in enumerate(chunk):
+                clauses.append(f"(event_id=:e_{i} AND source_hash=:h_{i})")
+                params[f"e_{i}"] = event_id
+                params[f"h_{i}"] = source_hash
+            rows = connection.execute(
+                text(
+                    "SELECT event_id,source_hash,source_payload_json "
+                    "FROM sm_dividend_source_revision WHERE " + " OR ".join(clauses)
+                ),
+                params,
+            ).tuples().all()
+            for event_id, source_hash, payload_json in rows:
+                observed[(event_id, source_hash)] = hashlib.sha256(str(payload_json).encode("utf8")).hexdigest()
+    return observed
+
+
+def _query_revision_payloads(connection, pairs):
+    """Fetch full payloads for extra (deferred/out-of-catalog) source revisions via PK."""
+    result = []
+    mysql = connection.dialect.name == "mysql"
+    for offset in range(0, len(pairs), 500):
+        chunk = pairs[offset:offset + 500]
+        params = {}
+        if mysql:
+            tuples_sql = []
+            for i, (event_id, source_hash) in enumerate(chunk):
+                tuples_sql.append(f"(:e_{i},:h_{i})")
+                params[f"e_{i}"] = event_id
+                params[f"h_{i}"] = source_hash
+            where = "(event_id,source_hash) IN (" + ",".join(tuples_sql) + ")"
+        else:
+            clauses = []
+            for i, (event_id, source_hash) in enumerate(chunk):
+                clauses.append(f"(event_id=:e_{i} AND source_hash=:h_{i})")
+                params[f"e_{i}"] = event_id
+                params[f"h_{i}"] = source_hash
+            where = " OR ".join(clauses)
+        result.extend(
+            connection.execute(
+                text("SELECT event_id,source_hash,source_payload_json FROM sm_dividend_source_revision WHERE " + where),
+                params,
+            ).mappings().all()
+        )
+    return result
+
+
 def replace_snapshot(engine, *, collection, evidence):
     rows = canonical_dividend_rows(collection.rows)
     if evidence != validate_collection(collection):
@@ -417,47 +499,58 @@ def replace_snapshot(engine, *, collection, evidence):
             sql += " ON CONFLICT(event_id) DO UPDATE SET " + ",".join(c + "=excluded." + c for c in updates)
         else:
             sql += " ON DUPLICATE KEY UPDATE " + ",".join(c + "=VALUES(" + c + ")" for c in updates)
-        # Existing (event_id, source_hash) rows are immutable. Read current pairs
-        # from the much smaller sm_dividend table once, and only probe/insert the
-        # 400k+ row sm_dividend_source_revision table for new or deferred pairs.
-        existing_current = {
-            (row[0], row[1])
-            for row in connection.execute(
-                text("SELECT event_id, data_version FROM sm_dividend")
-            ).fetchall()
-        }
-        unchecked = [
-            r for r in collection.source_rows
-            if (r["event_id"], r["data_version"]) not in existing_current
+        # Existing (event_id, data_version) rows in sm_dividend already have their
+        # immutable audit revision persisted; skip re-inserting them and update
+        # only snapshot metadata on unchanged projection rows.
+        existing_current = dict(
+            connection.execute(text("SELECT event_id, data_version FROM sm_dividend")).tuples().all()
+        )
+        new_revisions = sorted(
+            (
+                r for r in collection.source_rows
+                if existing_current.get(r["event_id"]) != r["data_version"]
+            ),
+            key=lambda r: (r["event_id"], r["data_version"]),
+        )
+        for offset in range(0, len(new_revisions), 500):
+            chunk = new_revisions[offset:offset + 500]
+            _insert_retained(
+                connection,
+                "sm_dividend_source_revision",
+                ("event_id", "source_hash", "source_payload_json", "first_received_at"),
+                [
+                    {
+                        "event_id": r["event_id"], "source_hash": r["data_version"],
+                        "source_payload_json": r["source_payload_json"], "first_received_at": observed_at,
+                    }
+                    for r in chunk
+                ],
+                ("event_id", "source_hash"),
+            )
+        unchanged_ids = [
+            r["event_id"] for r in write_rows if existing_current.get(r["event_id"]) == r["data_version"]
         ]
-        for offset in range(0, len(unchecked), 500):
-            chunk = unchecked[offset:offset+500]
-            clauses, params = [], {}
-            for i, r in enumerate(chunk):
-                clauses.append(f"(event_id=:e_{i} AND source_hash=:h_{i})")
-                params[f"e_{i}"] = r["event_id"]
-                params[f"h_{i}"] = r["data_version"]
-            existing = {
-                (row[0], row[1])
-                for row in connection.execute(
-                    text("SELECT event_id, source_hash FROM sm_dividend_source_revision WHERE " + " OR ".join(clauses)),
-                    params,
-                ).fetchall()
-            }
-            missing = [
-                {"event_id": r["event_id"], "source_hash": r["data_version"],
-                 "source_payload_json": r["source_payload_json"], "first_received_at": observed_at}
-                for r in chunk if (r["event_id"], r["data_version"]) not in existing
-            ]
-            _insert_retained(connection, "sm_dividend_source_revision",
-                             ("event_id", "source_hash", "source_payload_json", "first_received_at"),
-                             missing, ("event_id", "source_hash"))
-        for offset in range(0, len(write_rows), 500):
-            connection.execute(text(sql), write_rows[offset:offset+500])
+        changed_rows = [
+            r for r in write_rows if existing_current.get(r["event_id"]) != r["data_version"]
+        ]
+        for offset in range(0, len(unchanged_ids), 500):
+            chunk_ids = unchanged_ids[offset:offset + 500]
+            placeholders = ",".join(f":id_{i}" for i in range(len(chunk_ids)))
+            params = {"batch_id": batch_id, "observed_at": observed_at}
+            params.update({f"id_{i}": eid for i, eid in enumerate(chunk_ids)})
+            connection.execute(
+                text(
+                    "UPDATE sm_dividend SET batch_id=:batch_id,received_at=:observed_at,etl_sync_at=:observed_at "
+                    f"WHERE event_id IN ({placeholders})"
+                ),
+                params,
+            )
+        for offset in range(0, len(changed_rows), 500):
+            connection.execute(text(sql), changed_rows[offset:offset + 500])
         _insert_retained(connection, "sm_dividend_source_snapshot", ("batch_id", "observed_at", "manifest_json", "manifest_hash"),
                          [{"batch_id": batch_id, "observed_at": observed_at, "manifest_json": manifest_json, "manifest_hash": batch_id}], ("batch_id",))
-        _validate_persisted_batch(connection, batch_id, evidence)
-    with engine.connect() as connection:
+        # Validate once before commit so any tampering/mismatch rolls back atomically;
+        # scheduler_validation independently replays post-commit on a fresh connection.
         _validate_persisted_batch(connection, batch_id, evidence)
     return {"batch_id": batch_id, "manifest_hash": batch_id, "row_count": len(rows), "row_hash": _digest(rows),
             "scope_code_count": len(collection.requested_codes), "scope_code_set_hash": code_set_hash(collection.requested_codes)}
@@ -475,14 +568,15 @@ def _validate_persisted_batch(connection, batch_id, evidence):
         raise RuntimeError("DIVIDEND_PERSISTED_SCOPE_DIFFERS")
     if [[r["event_id"], r["data_version"]] for r in rows] != manifest["members"]:
         raise RuntimeError("DIVIDEND_SNAPSHOT_MEMBERS_DIFFERS")
-    retained = connection.execute(text(
-        "SELECT r.event_id,r.source_hash,r.source_payload_json FROM sm_dividend_source_revision r "
-        "JOIN sm_dividend c ON c.event_id=r.event_id AND c.data_version=r.source_hash WHERE c.batch_id=:batch_id"
-    ), {"batch_id": batch_id}).mappings().all()
-    retained_by_pair = {(r["event_id"], r["source_hash"]): r["source_payload_json"] for r in retained}
-    expected = {(r["event_id"], r["data_version"]): r["source_payload_json"] for r in rows}
-    if retained_by_pair != expected:
+    expected_pairs_ordered = [(r["event_id"], r["data_version"]) for r in rows]
+    expected_hashes = {
+        (r["event_id"], r["data_version"]): hashlib.sha256(r["source_payload_json"].encode("utf8")).hexdigest()
+        for r in rows
+    }
+    observed_hashes = _query_revision_hashes(connection, expected_pairs_ordered)
+    if observed_hashes != expected_hashes:
         raise RuntimeError("DIVIDEND_RETAINED_SOURCE_REVISION_DIFFERS")
+    rows_by_pair = {(r["event_id"], r["data_version"]): r for r in rows}
     source_rows = []
     members = manifest["source_members"]
     if len(members) != manifest["pagination"]["source_count"] or len({tuple(pair) for pair in members}) != len(members):
@@ -490,24 +584,14 @@ def _validate_persisted_batch(connection, batch_id, evidence):
     extra_members = []
     for pair in members:
         key = (pair[0], pair[1])
-        payload_json = retained_by_pair.get(key)
-        if payload_json is None:
-            extra_members.append(pair)
+        row = rows_by_pair.get(key)
+        if row is None:
+            extra_members.append(key)
             continue
-        restored = normalize_native_row(json.loads(payload_json))
-        if (restored["event_id"], restored["data_version"]) != key:
-            raise RuntimeError("DIVIDEND_SOURCE_REVISION_HASH_DIFFERS")
-        source_rows.append(restored)
-    for offset in range(0, len(extra_members), 500):
-        chunk = extra_members[offset:offset+500]
-        clauses, params = [], {}
-        for index, (event_id, source_hash) in enumerate(chunk):
-            clauses.append(f"(event_id=:event_{index} AND source_hash=:hash_{index})")
-            params[f"event_{index}"] = event_id
-            params[f"hash_{index}"] = source_hash
-        extra_retained = connection.execute(text("SELECT event_id,source_hash,source_payload_json FROM sm_dividend_source_revision WHERE " + " OR ".join(clauses)), params).mappings().all()
-        expected_pairs = set(map(tuple, chunk))
-        if {(r["event_id"], r["source_hash"]) for r in extra_retained} != expected_pairs:
+        source_rows.append(row)
+    if extra_members:
+        extra_retained = _query_revision_payloads(connection, sorted(extra_members))
+        if {(r["event_id"], r["source_hash"]) for r in extra_retained} != set(extra_members):
             raise RuntimeError("DIVIDEND_SOURCE_REVISION_MISSING")
         for stored_row in extra_retained:
             restored = normalize_native_row(json.loads(stored_row["source_payload_json"]))
