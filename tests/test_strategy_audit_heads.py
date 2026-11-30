@@ -98,3 +98,9 @@ def test_recent_heads_covers_multiple_pages_with_bounded_round_trip_time(journal
     assert clock.now < 1008.0
     assert [(row['entity_key'], row['latest_at'], row['action'], row['audit_id']) for row in actual] == [
         (row['key'], row['at'], row['action'], row['id']) for row in ordered]
+
+
+def test_audit_head_budget_allows_15s_under_contention(monkeypatch):
+    monkeypatch.setattr(strategy_audit_heads, 'time', SimpleNamespace(monotonic=lambda: 100.0))
+    assert strategy_audit_heads._budget(130.0) == 15000
+    assert strategy_audit_heads._budget(102.5) == 2500

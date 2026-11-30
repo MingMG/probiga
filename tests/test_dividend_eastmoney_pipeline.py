@@ -255,3 +255,25 @@ def test_replace_snapshot_skips_already_retained_source_revisions(monkeypatch):
     with db.connect() as c:
         assert c.execute(text("SELECT COUNT(*) FROM sm_dividend_source_revision")).scalar() == 3
 
+
+def test_validate_persisted_batch_reuses_joined_revision_payloads():
+    from sqlalchemy import event
+
+    db = engine()
+    batch = collection([native("000001"), native("000002")])
+    evidence = d.validate_collection(batch)
+    result = d.replace_snapshot(db, collection=batch, evidence=evidence)
+    or_queries = []
+
+    def record(_conn, _cursor, statement, _params, _ctx, _many):
+        if "FROM sm_dividend_source_revision WHERE " in statement:
+            or_queries.append(statement)
+
+    event.listen(db, "before_cursor_execute", record)
+    try:
+        with db.connect() as c:
+            d._validate_persisted_batch(c, result["batch_id"], evidence)
+    finally:
+        event.remove(db, "before_cursor_execute", record)
+    assert or_queries == []
+
