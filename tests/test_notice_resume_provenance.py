@@ -275,3 +275,20 @@ def test_identical_reobserved_source_keeps_first_database_capture_and_publicatio
         task={"task_type": "notice_eastmoney"}, output=json.dumps(receipt),
         started_at=started, now=case.clock[0])
     assert ok, message
+
+
+def test_read_history_repair_codes_uses_loose_group_by_without_union(notice_partitions):
+    case = notice_partitions
+    with case.engine.begin() as connection:
+        connection.execute(text(
+            "INSERT INTO si_notice_eastmoney (stock_code, art_code, notice_date, title) "
+            "VALUES ('600519', 'A1', '2026-10-01', 't1'), ('600519', 'A2', '2026-10-02', 't2'), "
+            "('000001', 'A3', '2026-10-03', 't3')"
+        ))
+    case.statements.clear()
+    codes = notice.read_history_repair_codes(case.engine)
+    assert codes == ["000001", "000002", "600519"]
+    notice_sqls = [sql for sql, _params in case.statements if "si_notice_eastmoney" in sql]
+    assert len(notice_sqls) == 1
+    assert "GROUP BY stock_code" in notice_sqls[0]
+    assert "UNION" not in notice_sqls[0].upper()
