@@ -1637,7 +1637,7 @@ def generate_quant_digest_from_frames(
     return result
 
 
-HISTORY_SESSION_BATCH_SIZE = 10
+HISTORY_SESSION_BATCH_SIZE = 3
 
 
 def _default_reader(statement: Any, engine: Any, params: dict[str, Any] | None = None) -> pd.DataFrame:

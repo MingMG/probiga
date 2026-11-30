@@ -329,7 +329,7 @@ async function runCase(apiGet) {
   });
   assert.match(timedOut.html, /每日复盘加载失败/);
   assert.match(timedOut.html, /请求超时/);
-  assert.match(timedOut.html, /loadTab\('review'\)/);
+  assert.match(timedOut.html, /switchTab\('review'\)/);
   assert.doesNotMatch(timedOut.html, /加载中\.\.\./);
   assert.equal(timedOut.statusCalls.length, 1);
   assert.equal(timedOut.statusCalls[0].isErr, true);

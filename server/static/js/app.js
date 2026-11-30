@@ -7636,7 +7636,7 @@
                 var detail = err && err.isTimeout
                     ? '请求超时（超过 15 秒），后台可能正在生成复盘或数据库繁忙，请稍后重试。'
                     : (err && err.message ? err.message : String(err || '网络异常'));
-                c.innerHTML = '<div style="padding:18px 20px;background:#2b1115;border:1px solid #7f1d1d;border-radius:8px;color:#fecaca"><div style="font-weight:700;margin-bottom:8px">每日复盘加载失败</div><div style="font-size:13px">' + escHtml(detail) + '</div><button type="button" onclick="loadTab(\'review\')" style="margin-top:12px;padding:6px 14px;border:none;border-radius:6px;background:#b91c1c;color:#fff;cursor:pointer;font-size:12px">重新加载</button></div>';
+                c.innerHTML = '<div style="padding:18px 20px;background:#2b1115;border:1px solid #7f1d1d;border-radius:8px;color:#fecaca"><div style="font-weight:700;margin-bottom:8px">每日复盘加载失败</div><div style="font-size:13px">' + escHtml(detail) + '</div><button type="button" onclick="switchTab(\'review\')" style="margin-top:12px;padding:6px 14px;border:none;border-radius:6px;background:#b91c1c;color:#fff;cursor:pointer;font-size:12px">重新加载</button></div>';
                 setStatus('每日复盘加载失败', true);
             });
         },
