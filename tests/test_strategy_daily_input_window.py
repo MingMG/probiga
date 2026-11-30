@@ -354,3 +354,60 @@ def test_retained_qmt_daily_truth_rejects_mismatched_qmt_datadir_manifest(monkey
             end_date="2026-11-27",
             decision_known_at=datetime(2026, 11, 29, 23, 50, 0),
         )
+
+
+def test_retained_qmt_daily_truth_accepts_native_evidence_archive(monkeypatch):
+    from types import SimpleNamespace
+    from server.common import qmt_datadir_daily_coverage
+
+    connection = MagicMock()
+    connection.execute.return_value.mappings.return_value.one_or_none.return_value = None
+    manifest_hash = "a" * 64
+    row_hash = "b" * 64
+    catalog = SimpleNamespace(
+        batch_id="cat-0929",
+        manifest_hash="c" * 64,
+        member_set_hash="d" * 64,
+        eligible_codes=lambda _day: ["000001", "600000"],
+    )
+    monkeypatch.setattr(verified_daily_market_truth, "load_stock_catalog", lambda *_a, **_k: catalog)
+    monkeypatch.setattr(qmt_datadir_daily_coverage, "load_daily_manifest", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        qmt_datadir_daily_coverage,
+        "load_daily_native_evidence",
+        lambda *_a, **_k: (
+            {
+                "run_id": "qdd_native_0929",
+                "manifest_hash": manifest_hash,
+                "catalog_batch_id": "cat-0929",
+            },
+            {
+                "dataset": "stock_daily_native_evidence",
+                "trade_date": "2026-09-29",
+                "status": "COMPLETE",
+                "source_root": "D:\\datadir",
+                "run_id": "qdd_native_0929",
+                "row_count": 5559,
+                "code_count": 5559,
+                "content_sha256": "e" * 64,
+                "finished_at": datetime(2026, 11, 19, 9, 19, 16),
+                "detail": {
+                    "row_hash": row_hash,
+                    "eligible_code_count": 5559,
+                    "coverage": 1.0,
+                    "readback_rows": 5559,
+                    "readback_codes": 5559,
+                    "full_market_manifest_hash": manifest_hash,
+                },
+            },
+        ),
+    )
+    truth = verified_daily_market_truth.load_retained_qmt_daily_market_truth(
+        connection,
+        start_date="2026-09-29",
+        end_date="2026-09-29",
+        decision_known_at=datetime(2026, 11, 30, 9, 27, 0),
+    )
+    assert truth.provider == "qmt_datadir"
+    assert truth.row_count == 5559
+    assert truth.catalog_batch_id == "cat-0929"

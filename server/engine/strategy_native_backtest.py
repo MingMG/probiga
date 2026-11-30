@@ -153,7 +153,7 @@ def _start(connection,strategies,days,published,source_hash,*,frozen=None,
     state={'schema':SCHEMA,'architecture':'PREPARED_TYPED_NATIVE_JOB_V2',
         'run_id':request['sha256'],'request_identity':request['sha256'],'request':request,
         'trade_date':days[-1],'strategies':strategies,'published':published,'sessions':days,
-        'requested_at':requested,'price_cutoff':cutoff,'deadline_at':str(now_shanghai()+timedelta(hours=24)),
+        'requested_at':requested,'price_cutoff':cutoff,'deadline_at':str(now_shanghai()+timedelta(hours=72)),
         'input_archives':archives,'source_run_id':frozen['run_id'] if frozen else None,
         'source_hash':source_hash,'rule_hash':canonical_sha256(versions),'contract':algorithm['sha256'],
         'algorithm_identity':algorithm,'producer_identity':producer,'feature_algorithm_sha256':feature_algorithm_identity(algorithm),
@@ -794,7 +794,7 @@ def _native_tick(engine):
             claimed=claim(connection,deadline=attempt_started+CLAIM_SECONDS)
             if claimed is None:return {'status':'idle'}
             state,owner=claimed
-            if str(now_shanghai())>state['deadline_at']:raise TimeoutError('原生实验超过24小时执行时限')
+            if str(now_shanghai())>state['deadline_at']:raise TimeoutError('原生实验超过执行时限')
             from server.engine.native_research_identity import algorithm_identity
             if algorithm_identity(state['config'])['sha256']!=state['contract']:
                 raise ValueError('冻结实验算法在当前执行器不可用，禁止替换版本继续')
