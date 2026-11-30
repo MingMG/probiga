@@ -154,16 +154,19 @@ def test_source_outside_current_catalog_is_retained_and_replayed_for_full_pagina
 def test_atomic_failure_keeps_previous_projection_and_all_audit():
     db = engine()
     old = collection()
-    d.replace_snapshot(db, collection=old, evidence=d.validate_collection(old))
+    old_evidence = d.validate_collection(old)
+    old_result = d.replace_snapshot(db, collection=old, evidence=old_evidence)
     with db.begin() as c:
         c.exec_driver_sql("CREATE TRIGGER fail_dividend BEFORE UPDATE ON sm_dividend BEGIN SELECT RAISE(ABORT, 'forced'); END")
     new = collection([native(IMPL_PLAN_PROFILE="10派3元")])
     with pytest.raises(Exception, match="forced"):
         d.replace_snapshot(db, collection=new, evidence=d.validate_collection(new))
     with db.connect() as c:
-        assert c.execute(text("SELECT COUNT(*) FROM sm_dividend_source_revision")).scalar() == 1
+        # Append-only content-addressed revisions survive for resume while active snapshot and projection stay intact.
+        assert c.execute(text("SELECT COUNT(*) FROM sm_dividend_source_revision")).scalar() == 2
         assert c.execute(text("SELECT COUNT(*) FROM sm_dividend_source_snapshot")).scalar() == 1
         assert c.execute(text("SELECT dividend_plan FROM sm_dividend")).scalar() == old.rows[0]["dividend_plan"]
+        d._validate_persisted_batch(c, old_result["batch_id"], old_evidence)
 
 
 def test_retained_revision_tampering_blocks_transaction_and_replay():
@@ -283,4 +286,35 @@ def test_source_identity_excludes_daily_volatile_eastmoney_fields():
     cols = set(d.SOURCE_IDENTITY["columns"].split(","))
     assert d.NATIVE_REQUIRED <= cols
     assert not (cols & {"EX_DIVIDEND_DAYS", "DIVIDENT_RATIO", "BD10_CLOSE_ADJCHRATE", "D10_CLOSE_ADJCHRATE", "D30_CLOSE_ADJCHRATE"})
+
+
+def test_replace_snapshot_commits_revisions_per_chunk_and_resumes_after_interruption(monkeypatch):
+    db = engine()
+    batch = collection([native("000001"), native("000002")])
+    evidence = d.validate_collection(batch)
+    orig_insert = d._insert_retained
+    calls = []
+
+    def fail_on_snapshot(connection, table, columns, rows, conflict):
+        calls.append((table, len(rows)))
+        if table == "sm_dividend_source_snapshot":
+            raise RuntimeError("SIMULATED_SCHEDULER_RESTART")
+        return orig_insert(connection, table, columns, rows, conflict)
+
+    monkeypatch.setattr(d, "_insert_retained", fail_on_snapshot)
+    with pytest.raises(RuntimeError, match="SIMULATED_SCHEDULER_RESTART"):
+        d.replace_snapshot(db, collection=batch, evidence=evidence)
+    with db.connect() as c:
+        # Revisions survived the interrupted serving transaction, while sm_dividend rolled back.
+        assert c.execute(text("SELECT COUNT(*) FROM sm_dividend_source_revision")).scalar() == 2
+        assert c.execute(text("SELECT COUNT(*) FROM sm_dividend")).scalar() == 0
+
+    calls.clear()
+    monkeypatch.setattr(d, "_insert_retained", lambda conn, table, cols, rows, conflict: (calls.append((table, len(rows))), orig_insert(conn, table, cols, rows, conflict))[1])
+    d.replace_snapshot(db, collection=batch, evidence=evidence)
+    # Retry skips already-committed revisions and commits serving + snapshot cleanly.
+    assert [t for t, _ in calls] == ["sm_dividend_source_snapshot"]
+    with db.connect() as c:
+        assert c.execute(text("SELECT COUNT(*) FROM sm_dividend")).scalar() == 2
+        assert c.execute(text("SELECT COUNT(*) FROM sm_dividend_source_revision")).scalar() == 2
 
