@@ -895,16 +895,15 @@ def read_history_repair_codes(engine: Engine) -> list[str]:
     """Return current catalog plus every legacy notice association to repair."""
 
     with engine.connect() as connection:
-        rows = connection.execute(text("""
-            SELECT stock_code
-            FROM (
-                SELECT stock_code FROM si_all_code
-                UNION
-                SELECT stock_code FROM si_notice_eastmoney
-            ) AS notice_repair_universe
-            ORDER BY stock_code
-        """)).fetchall()
-    return [str(row[0]).strip().zfill(6) for row in rows]
+        catalog_rows = connection.execute(text("SELECT stock_code FROM si_all_code")).fetchall()
+        # Separate GROUP BY lets MySQL use loose index scan (Using index for group-by)
+        # on idx_notice_stock instead of materializing all 8M+ notice rows in a UNION.
+        notice_rows = connection.execute(
+            text("SELECT stock_code FROM si_notice_eastmoney GROUP BY stock_code")
+        ).fetchall()
+    return sorted(
+        {str(row[0]).strip().zfill(6) for row in (*catalog_rows, *notice_rows) if row[0] is not None}
+    )
 
 
 def _coverage_ratio(numerator: int, denominator: int) -> float:
