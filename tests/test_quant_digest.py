@@ -730,3 +730,27 @@ def test_bad_previous_amount_only_removes_previous_total_and_comparison():
     assert market["previous_total_amount"] is None
     assert market["amount_change_pct"] is None
     assert result["industry_rotation_json"]["amount_concentration_top5"] is not None
+
+
+def test_sealed_history_day_cache_roundtrip(tmp_path, monkeypatch):
+    from biz.review import quant_digest
+
+    cache_file = tmp_path / "2026-10-16_adj0.json.gz"
+    monkeypatch.setattr(quant_digest, "_history_day_cache_path", lambda _s, _a: cache_file)
+    monkeypatch.setattr(quant_digest, "_MIN_SEALED_HISTORY_ROWS", 2)
+
+    frame = pd.DataFrame(
+        [
+            {"stock_code": "000001", "trade_date": "2026-10-16", "adjust_type": 0, "close": 10.5, "pre_close": 10.0},
+            {"stock_code": "000002", "trade_date": "2026-10-16", "adjust_type": 0, "close": 20.0, "pre_close": None},
+        ]
+    )
+    assert quant_digest._read_sealed_history_day_cache("2026-10-16", 0) is None
+    quant_digest._write_sealed_history_day_cache("2026-10-16", 0, frame)
+    assert cache_file.is_file()
+    loaded = quant_digest._read_sealed_history_day_cache("2026-10-16", 0)
+    assert loaded is not None
+    assert list(loaded["stock_code"]) == ["000001", "000002"]
+    assert list(loaded["trade_date"]) == ["2026-10-16", "2026-10-16"]
+    assert loaded.iloc[0]["close"] == pytest.approx(10.5)
+    assert pd.isna(loaded.iloc[1]["pre_close"])
