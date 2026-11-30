@@ -9,6 +9,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime
+import gc
 import hashlib
 import json
 import math
@@ -405,6 +406,35 @@ def _insert_retained(connection, table, columns, records, key_columns):
     connection.execute(text(sql), records)
 
 
+def _query_existing_revision_pairs(connection, pairs):
+    """Check (event_id, source_hash) presence using only the PK index without reading LOB payloads."""
+    existing = set()
+    mysql = connection.dialect.name == "mysql"
+    for offset in range(0, len(pairs), 500):
+        chunk = pairs[offset:offset + 500]
+        params = {}
+        if mysql:
+            tuples_sql = []
+            for i, (event_id, source_hash) in enumerate(chunk):
+                tuples_sql.append(f"(:e_{i},:h_{i})")
+                params[f"e_{i}"] = event_id
+                params[f"h_{i}"] = source_hash
+            where = "(event_id,source_hash) IN (" + ",".join(tuples_sql) + ")"
+        else:
+            clauses = []
+            for i, (event_id, source_hash) in enumerate(chunk):
+                clauses.append(f"(event_id=:e_{i} AND source_hash=:h_{i})")
+                params[f"e_{i}"] = event_id
+                params[f"h_{i}"] = source_hash
+            where = " OR ".join(clauses)
+        rows = connection.execute(
+            text("SELECT event_id,source_hash FROM sm_dividend_source_revision WHERE " + where),
+            params,
+        ).tuples().all()
+        existing.update((event_id, source_hash) for event_id, source_hash in rows)
+    return existing
+
+
 def _query_revision_hashes(connection, pairs):
     """Verify retained (event_id, source_hash) payload SHA-256 via PK range lookups."""
     observed = {}
@@ -490,13 +520,14 @@ def replace_snapshot(engine, *, collection, evidence):
         raise RuntimeError("DIVIDEND_SNAPSHOT_EXCEEDS_STORAGE")
     batch_id = _digest(manifest)
     observed_at = collection.observed_at.replace(tzinfo=None)
-    write_rows = [{**row, "batch_id": batch_id, "received_at": observed_at, "etl_sync_at": observed_at} for row in rows]
+    result = {"batch_id": batch_id, "manifest_hash": batch_id, "row_count": len(rows), "row_hash": _digest(rows),
+              "scope_code_count": len(collection.requested_codes), "scope_code_set_hash": code_set_hash(collection.requested_codes)}
     columns = (*ROW_COLUMNS, "batch_id", "received_at", "etl_sync_at")
     sql = f"INSERT INTO sm_dividend ({','.join(columns)}) VALUES ({','.join(':'+c for c in columns)})"
     updates = [col for col in columns if col != "event_id"]
     # Persist immutable content-addressed audit revisions in independent 500-row
     # transactions before the serving snapshot commit so a mid-run restart keeps
-    # completed batches and skips them via PK lookup on retry.
+    # completed batches and skips them via PK-only lookup on retry.
     with engine.connect() as connection:
         existing_current = dict(
             connection.execute(text("SELECT event_id, data_version FROM sm_dividend")).tuples().all()
@@ -508,11 +539,12 @@ def replace_snapshot(engine, *, collection, evidence):
         ),
         key=lambda r: (r["event_id"], r["data_version"]),
     )
+    del existing_current
     for offset in range(0, len(new_revisions), 500):
         chunk = new_revisions[offset:offset + 500]
         pairs = [(r["event_id"], r["data_version"]) for r in chunk]
         with engine.begin() as chunk_conn:
-            existing_revisions = _query_revision_hashes(chunk_conn, pairs)
+            existing_revisions = _query_existing_revision_pairs(chunk_conn, pairs)
             missing = [
                 {
                     "event_id": r["event_id"], "source_hash": r["data_version"],
@@ -529,6 +561,7 @@ def replace_snapshot(engine, *, collection, evidence):
                     missing,
                     ("event_id", "source_hash"),
                 )
+    del new_revisions
     with engine.begin() as connection:
         if connection.dialect.name == "sqlite":
             sql += " ON CONFLICT(event_id) DO UPDATE SET " + ",".join(c + "=excluded." + c for c in updates)
@@ -540,11 +573,12 @@ def replace_snapshot(engine, *, collection, evidence):
             connection.execute(text("SELECT event_id, data_version FROM sm_dividend")).tuples().all()
         )
         unchanged_ids = [
-            r["event_id"] for r in write_rows if existing_current.get(r["event_id"]) == r["data_version"]
+            r["event_id"] for r in rows if existing_current.get(r["event_id"]) == r["data_version"]
         ]
         changed_rows = [
-            r for r in write_rows if existing_current.get(r["event_id"]) != r["data_version"]
+            r for r in rows if existing_current.get(r["event_id"]) != r["data_version"]
         ]
+        del existing_current
         for offset in range(0, len(unchanged_ids), 500):
             chunk_ids = unchanged_ids[offset:offset + 500]
             placeholders = ",".join(f":id_{i}" for i in range(len(chunk_ids)))
@@ -558,22 +592,31 @@ def replace_snapshot(engine, *, collection, evidence):
                 params,
             )
         for offset in range(0, len(changed_rows), 500):
-            connection.execute(text(sql), changed_rows[offset:offset + 500])
+            batch_rows = [
+                {**row, "batch_id": batch_id, "received_at": observed_at, "etl_sync_at": observed_at}
+                for row in changed_rows[offset:offset + 500]
+            ]
+            connection.execute(text(sql), batch_rows)
         _insert_retained(connection, "sm_dividend_source_snapshot", ("batch_id", "observed_at", "manifest_json", "manifest_hash"),
                          [{"batch_id": batch_id, "observed_at": observed_at, "manifest_json": manifest_json, "manifest_hash": batch_id}], ("batch_id",))
+        # Release large in-memory row copies before _validate_persisted_batch reads
+        # the committed scope back, keeping peak RSS well below the scheduler budget.
+        del rows, unchanged_ids, changed_rows, manifest, manifest_json
+        gc.collect()
         # Validate once before commit so any tampering/mismatch rolls back atomically;
         # scheduler_validation independently replays post-commit on a fresh connection.
         _validate_persisted_batch(connection, batch_id, evidence)
-    return {"batch_id": batch_id, "manifest_hash": batch_id, "row_count": len(rows), "row_hash": _digest(rows),
-            "scope_code_count": len(collection.requested_codes), "scope_code_set_hash": code_set_hash(collection.requested_codes)}
+    return result
 
 
 def _validate_persisted_batch(connection, batch_id, evidence):
     stored = connection.execute(text("SELECT manifest_json,manifest_hash FROM sm_dividend_source_snapshot WHERE batch_id=:batch_id"), {"batch_id": batch_id}).mappings().first()
     if stored is None:
         raise RuntimeError("DIVIDEND_SNAPSHOT_AUDIT_MISSING")
+    manifest_hash = stored["manifest_hash"]
     manifest = json.loads(stored["manifest_json"])
-    if _digest(manifest) != batch_id or stored["manifest_hash"] != batch_id or manifest["collection"] != evidence:
+    del stored
+    if _digest(manifest) != batch_id or manifest_hash != batch_id or manifest["collection"] != evidence:
         raise RuntimeError("DIVIDEND_SNAPSHOT_AUDIT_DIFFERS")
     rows = canonical_dividend_rows(_read_scope(connection, batch_id))
     if len(rows) != evidence["row_count"] or _digest(rows) != evidence["row_hash"]:
@@ -588,6 +631,7 @@ def _validate_persisted_batch(connection, batch_id, evidence):
     observed_hashes = _query_revision_hashes(connection, expected_pairs_ordered)
     if observed_hashes != expected_hashes:
         raise RuntimeError("DIVIDEND_RETAINED_SOURCE_REVISION_DIFFERS")
+    del expected_pairs_ordered, expected_hashes, observed_hashes
     rows_by_pair = {(r["event_id"], r["data_version"]): r for r in rows}
     source_rows = []
     members = manifest["source_members"]
