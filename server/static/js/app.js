@@ -3584,13 +3584,22 @@
                 '</div>';
             }).join('');
         }
-        function renderDivergenceRows(rows) {
+        function renderDivergenceRows(rows, isLive) {
             rows = (rows || []).slice(0, 8);
             if (!rows.length) {
-                return '<div class="battle-empty">暂无分歧承接结果；点「立即刷新筛选」按最新盘面跑一批（主力净流入≥1000万、涨幅-2%~7%、换手≥3%、剔除一字板）。</div>';
+                return '<div class="battle-empty">暂无分歧承接结果；9:25 竞价及盘中会自动切实时快照，也可点「立即刷新筛选」跑盘前备选。</div>';
             }
             return rows.map(function (r) {
                 var chg = numberValue(r.change_pct, 0);
+                if (isLive) {
+                    var amt = numberValue(r.amount, 0);
+                    return '<div class="battle-stock-row">' +
+                        '<div class="battle-stock-main"><div class="battle-row-title">' + stockInline(r.stock_code, r.stock_name || r.short_name) + ' <span class="battle-code">' + escHtml(r.stock_code || '') + '</span></div>' +
+                        '<div class="battle-row-sub">现价 ' + escHtml(fmtPrice(r.price)) + ' · 成交额 ' + escHtml(fmtMoney(amt)) + ' · 实时承接</div></div>' +
+                        '<div class="battle-stock-side"><div class="' + (chg >= 0 ? 'battle-up' : 'battle-down') + '">' + pct(chg) + '</div>' +
+                        '<div>' + actionPill('实时', 'buy') + '</div></div>' +
+                    '</div>';
+                }
                 var turn = numberValue(r.turnover_ratio != null ? r.turnover_ratio : r.turnover_rate, 0);
                 var flow = numberValue(r.main_net_inflow, 0);
                 var score = numberValue(r.score != null ? r.score : rowScore(r), 0);
@@ -3627,8 +3636,11 @@
             var portfolio = data.portfolio || {};
             var candidates = data.candidates || {};
             var divergence = data.divergence || {};
-            var divergenceRows = Array.isArray(divergence.data) ? divergence.data : [];
-            var divergenceDate = divergence.data_date || (divergence.run && divergence.run.data_date) || '';
+            var divergenceLive = data.divergenceLive || {};
+            var divergenceLiveRows = divergenceLive.freshness === 'live' && Array.isArray(divergenceLive.data) ? divergenceLive.data : [];
+            var divergenceIsLive = divergenceLiveRows.length > 0;
+            var divergenceRows = divergenceIsLive ? divergenceLiveRows : (Array.isArray(divergence.data) ? divergence.data : []);
+            var divergenceDate = divergenceIsLive ? (divergenceLive.observed_at || divergenceLive.data_date || '') : (divergence.data_date || (divergence.run && divergence.run.data_date) || '');
             var formalPoolCurrent = candidates.formal_current === true;
             var qmt = data.qmt || {};
             var recRows = (rec.data || []).slice().sort(function (a, b) { return rowScore(b) - rowScore(a); });
@@ -3716,9 +3728,9 @@
             html += '<div class="sc-freshness ' + (formalPoolCurrent ? 'ok' : 'error') + '"><strong>' + (formalPoolCurrent ? 'VERIFIED COMPLETED / 当前策略选股结果（咨询只读）' : 'RESEARCH_ONLY / 正式策略池不可执行') + '</strong><span>请求日 ' + escHtml(candidates.requested_date || '-') + ' · 决策日 ' + escHtml(candidates.decision_date || '-') + ' · 数据日 ' + escHtml(candidates.data_date || '-') + ' · run_uid ' + escHtml(String(candidates.run_uid || '-').slice(0, 12)) + (formalPoolCurrent ? '；选股身份、日期与完整性已通过，V3 仍为 ADVISORY_ONLY，模拟和真实下单权限都不由此接口授予。' : '；' + escHtml(candidates.blocking_reason || '旧日期、未验证或研究只读候选已隔离。')) + '</span></div>';
 
             html += '<section class="battle-grid">';
-            html += '<div class="battle-panel battle-panel-wide"><div class="battle-panel-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span>分歧承接（防追高）候选</span><span><button id="battleDivergenceRunBtn" class="sc-secondary" style="padding:3px 10px;font-size:12px" onclick="window.triggerBattleDivergenceScreen()">立即刷新筛选</button> <a href="javascript:void(0)" style="font-size:12px;margin-left:6px" onclick="switchTab(\'screen\')">调参数 ↗</a></span></div>';
-            html += renderDivergenceRows(divergenceRows);
-            html += '<div class="battle-mini-meta">主力净流入≥1000万 · 涨幅 -2%~7% · 换手≥3% · 剔除一字涨停' + (divergenceDate ? ' · 数据日 ' + escHtml(divergenceDate) : '') + '</div></div>';
+            html += '<div class="battle-panel battle-panel-wide"><div class="battle-panel-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span>分歧承接（防追高）候选 ' + (divergenceIsLive ? actionPill('实时', 'buy') : actionPill('盘前备选', 'watch')) + '</span><span><button id="battleDivergenceRunBtn" class="sc-secondary" style="padding:3px 10px;font-size:12px" onclick="window.triggerBattleDivergenceScreen()">立即刷新筛选</button> <a href="javascript:void(0)" style="font-size:12px;margin-left:6px" onclick="switchTab(\'screen\')">调参数 ↗</a></span></div>';
+            html += renderDivergenceRows(divergenceRows, divergenceIsLive);
+            html += '<div class="battle-mini-meta">' + (divergenceIsLive ? ('实时快照 ' + escHtml(divergenceDate) + ' · 涨幅 -2%~7% · 成交额≥' + escHtml(fmtMoney(Number(divergenceLive.min_amount || 0))) + ' · 剔除ST/涨停') : ('盘前备选 · 主力净流入≥1000万 · 涨幅 -2%~7% · 换手≥3% · 9:25 自动切实时' + (divergenceDate ? ' · 数据日 ' + escHtml(divergenceDate) : ''))) + '</div></div>';
 
             html += '<div class="battle-panel"><div class="battle-panel-title">主线进攻方向</div>';
             html += renderSectorRows(risingSectors, '暂无明显拉升行业');
@@ -3766,7 +3778,8 @@
                         fetchRawJsonWithTimeout('/api/portfolio/list', 5000).catch(function () { return {}; }),
                         fetchRawJsonWithTimeout('/api/v3/stock-pool?trade_date=' + encodeURIComponent(recDate), 12000).catch(function () { return {}; }),
                         fetchRawJsonWithTimeout('/api/health/qmt-bridge', 5000).catch(function () { return {}; }),
-                        fetchRawJsonWithTimeout('/api/screener/history?preset=divergence_support&limit=10', 7000).catch(function () { return {}; })
+                        fetchRawJsonWithTimeout('/api/screener/history?preset=divergence_support&limit=10', 7000).catch(function () { return {}; }),
+                        fetchRawJsonWithTimeout('/api/screener/divergence-live?limit=8', 5000).catch(function () { return {}; })
                     ]).then(function (results) {
                         var strategyEnvelope = results[5] || {};
                         var strategyPool = strategyEnvelope.data || strategyEnvelope || {};
@@ -3817,6 +3830,7 @@
                             },
                             qmt: results[6] || {},
                             divergence: results[7] || {},
+                            divergenceLive: results[8] || {},
                         };
                     });
                 })
