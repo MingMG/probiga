@@ -288,3 +288,76 @@ assert.doesNotMatch(unsafeLinks, /<a\b/);
 """.replace("ESCAPING", json.dumps(escaping)).replace("RENDERER", json.dumps(renderer)), encoding="utf-8")
     result = subprocess.run([node, str(runner)], capture_output=True, text=True, encoding="utf-8", timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_review_loader_renders_retry_card_on_quant_timeout_and_tolerates_legacy_failure(tmp_path):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js unavailable")
+    source = (Path(__file__).resolve().parents[1] / "server/static/js/app.js").read_text(encoding="utf-8")
+    escaping = source[source.index("    function escAttr(v) {"):source.index("    function safeText(v)")]
+    renderer = source[source.index("    function _renderUnifiedQuantReview("):source.index("    function portfolioCapitalInflowAlerts(")]
+    review = source[source.index("        review: function (d, c) {"):source.index("        portfolio: function (d, c, options) {")]
+    runner = tmp_path / "review-timeout-recovery.cjs"
+    runner.write_text(r"""
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+
+async function runCase(apiGet) {
+  const statusCalls = [];
+  const context = {
+    apiGet,
+    syncDateFromResponse() {},
+    jsonF(raw, fallback) { try { return typeof raw === 'string' ? JSON.parse(raw) : (raw || fallback); } catch { return fallback; } },
+    _loadReviewSectorFlowChart() {},
+    setStatus(msg, isErr) { statusCalls.push({ msg, isErr }); },
+  };
+  vm.runInNewContext(ESCAPING + RENDERER + 'const loaders = {' + REVIEW + '}; this.loaders = loaders;', context);
+  const container = { innerHTML: '<div class="loading">加载中...</div>' };
+  await context.loaders.review('2026-11-30', container);
+  return { html: container.innerHTML, statusCalls };
+}
+
+(async () => {
+  const timedOut = await runCase(path => {
+    if (path.startsWith('/daily-review/quant')) {
+      const err = new Error('Timed out after 15000ms');
+      err.isTimeout = true;
+      return Promise.reject(err);
+    }
+    return Promise.resolve({ date: '2026-08-05', fallback: true, data: [{ review_date: '2026-08-05' }] });
+  });
+  assert.match(timedOut.html, /每日复盘加载失败/);
+  assert.match(timedOut.html, /请求超时/);
+  assert.match(timedOut.html, /loadTab\('review'\)/);
+  assert.doesNotMatch(timedOut.html, /加载中\.\.\./);
+  assert.equal(timedOut.statusCalls.length, 1);
+  assert.equal(timedOut.statusCalls[0].isErr, true);
+
+  const legacyFailed = await runCase(path => {
+    if (path.startsWith('/daily-review/quant')) {
+      return Promise.resolve({
+        date: '2026-11-27',
+        requested_date: '2026-11-30',
+        fallback: true,
+        data: [{
+          review_date: '2026-11-27',
+          publish_status: 'ready',
+          data_cutoff_at: '2026-11-27T18:00:00',
+          quality_json: JSON.stringify({ status: 'pass', coverage: { target: 0.99 } }),
+          market_structure_json: '{}',
+          industry_rotation_json: '{}',
+          factor_validation_json: '{}',
+          compact_review: '# 量化复盘正文',
+        }],
+      });
+    }
+    return Promise.reject(new Error('legacy table timeout'));
+  });
+  assert.match(legacyFailed.html, /盘后复盘与次日计划 \| 2026-11-27/);
+  assert.match(legacyFailed.html, /量化复盘正文/);
+  assert.equal(legacyFailed.statusCalls.length, 0);
+})().catch(error => { console.error(error); process.exit(1); });
+""".replace("ESCAPING", json.dumps(escaping)).replace("RENDERER", json.dumps(renderer)).replace("REVIEW", json.dumps(review)), encoding="utf-8")
+    result = subprocess.run([node, str(runner)], capture_output=True, text=True, encoding="utf-8", timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr

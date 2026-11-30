@@ -1637,6 +1637,9 @@ def generate_quant_digest_from_frames(
     return result
 
 
+HISTORY_SESSION_BATCH_SIZE = 10
+
+
 def _default_reader(statement: Any, engine: Any, params: dict[str, Any] | None = None) -> pd.DataFrame:
     return read_frame(statement, engine, params=params)
 
@@ -1721,21 +1724,38 @@ def load_quant_digest_inputs(
         if any(session > previous_date for session in sessions):
             raise ValueError("history calendar contains a date after the frozen date")
         if sessions:
-            # Equality on each calendar date uses all columns of idx_date_ktype.
+            # Query small date batches through idx_date_ktype so MySQL does not
+            # fall back to a full scan or saturate I/O across 61 sessions at once.
             # The factor builder orders each stock's observations itself; SQL
             # sorting would delay the first row without changing the factors.
-            history_bars = reader(
-                text(
-                    """
-                    SELECT /*+ MAX_EXECUTION_TIME(45000) */
-                           stock_code, trade_date, adjust_type, close, pre_close
-                    FROM sm_stock_kline
-                    WHERE trade_date IN :history_dates
-                      AND k_type = 1 AND adjust_type = :adjust_type
-                    """
-                ).bindparams(bindparam("history_dates", expanding=True)),
-                engine,
-                {"history_dates": sessions[:history_sessions], "adjust_type": adjust_type},
+            history_stmt = text(
+                """
+                SELECT /*+ MAX_EXECUTION_TIME(45000) INDEX(sm_stock_kline idx_date_ktype) */
+                       stock_code, trade_date, adjust_type, close, pre_close
+                FROM sm_stock_kline
+                WHERE trade_date IN :history_dates
+                  AND k_type = 1 AND adjust_type = :adjust_type
+                """
+            ).bindparams(bindparam("history_dates", expanding=True))
+            selected_sessions = sessions[:history_sessions]
+            history_chunks = [
+                reader(
+                    history_stmt,
+                    engine,
+                    {
+                        "history_dates": selected_sessions[offset:offset + HISTORY_SESSION_BATCH_SIZE],
+                        "adjust_type": adjust_type,
+                    },
+                )
+                for offset in range(0, len(selected_sessions), HISTORY_SESSION_BATCH_SIZE)
+            ]
+            non_empty_chunks = [chunk for chunk in history_chunks if not chunk.empty]
+            history_bars = (
+                pd.concat(non_empty_chunks, ignore_index=True)
+                if non_empty_chunks
+                else pd.DataFrame(
+                    columns=["stock_code", "trade_date", "adjust_type", "close", "pre_close"]
+                )
             )
 
     universe = reader(
