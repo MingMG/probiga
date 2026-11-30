@@ -5637,12 +5637,7 @@ def _compute_sector_flow_intraday(
                 progress_cb(done_count[0], total_industries)
         return ind_name, direction, pts
 
-    workers = min(3, total_industries)
-    if workers <= 1:
-        raw_series = [_query_one_industry(item) for item in chosen_with_codes]
-    else:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            raw_series = list(pool.map(_query_one_industry, chosen_with_codes))
+    raw_series = [_query_one_industry(item) for item in chosen_with_codes]
 
     all_hhmm: set[str] = set()
     for _, _, pts in raw_series:
