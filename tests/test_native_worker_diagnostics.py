@@ -88,6 +88,7 @@ def test_worker_defaults_announcement_batch_size_and_bounded_read_timeout(monkey
     assert worker.main() == 0
     assert captured[0][0] == '40'
     assert captured[0][1]['read_timeout'] == 60
+    assert captured[0][1]['write_timeout'] == 60
 
     monkeypatch.setenv('PROBIGA_ANNOUNCEMENT_REVISION_QUERY_BATCH_SIZE', '25')
     assert worker.main() == 0

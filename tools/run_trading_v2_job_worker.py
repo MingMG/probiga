@@ -98,9 +98,9 @@ def main() -> int:
     # Avoid repeated 15s MAX_EXECUTION_TIME splits on 160-ID announcement revision batches.
     os.environ.setdefault("PROBIGA_ANNOUNCEMENT_REVISION_QUERY_BATCH_SIZE", "40")
     logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s %(message)s")
-    # 60s bounded read timeout prevents cutting off ~28s finance_seal_history reads at 15s.
+    # 60s bounded read/write timeout keeps _live_announcement_reply_budget aligned with 60s query budget.
     engine = create_batch_engine(pool_timeout=5,
-        connect_args={'connect_timeout': 8, 'read_timeout': 60, 'write_timeout': 10})
+        connect_args={'connect_timeout': 8, 'read_timeout': 60, 'write_timeout': 60})
     try:
         with worker_timing_logs():
             result = run_with_diagnostics(engine)
