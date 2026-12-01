@@ -64,6 +64,19 @@ def _canonical_json(value):
 def _digest(value):
     return hashlib.sha256(_canonical_json(value).encode("utf8")).hexdigest()
 
+
+def _digest_json_array(raw_json_strings: Iterable[str]) -> str:
+    """Compute SHA-256 of a canonical JSON array without materializing all parsed dicts."""
+    digest = hashlib.sha256(b"[")
+    first = True
+    for item in raw_json_strings:
+        if not first:
+            digest.update(b",")
+        first = False
+        digest.update(item.encode("utf8"))
+    digest.update(b"]")
+    return digest.hexdigest()
+
 def _code(value):
     code = str(value or "").strip()
     if not re.fullmatch(r"[0-9]{6}", code):
@@ -336,13 +349,13 @@ def validate_pagination(proof, source_rows=None):
         raise RuntimeError("DIVIDEND_NATIVE_SNAPSHOT_HASH_MISSING")
     if source_rows is not None:
         rows = sorted(canonical_dividend_rows(source_rows), key=lambda r: (r["stock_code"], r["report_period"]))
-        raw = [json.loads(row["source_payload_json"]) for row in rows]
-        if (len(rows) != count or _digest(raw) != proof["snapshot_row_hash"]
+        if (len(rows) != count
+            or _digest_json_array(row["source_payload_json"] for row in rows) != proof["snapshot_row_hash"]
             or _digest([(r["stock_code"], r["report_period"]) for r in rows]) != previous):
             raise RuntimeError("DIVIDEND_NATIVE_SNAPSHOT_REPLAY_DIFFERS")
         for index, receipt in enumerate(proof["passes"][-1]["page_receipts"]):
             chunk = rows[index*PAGE_SIZE:(index+1)*PAGE_SIZE]
-            if (_digest([json.loads(r["source_payload_json"]) for r in chunk]) != receipt["row_hash"]
+            if (_digest_json_array(r["source_payload_json"] for r in chunk) != receipt["row_hash"]
                 or _digest([r["event_id"] for r in chunk]) != receipt["event_set_hash"]):
                 raise RuntimeError("DIVIDEND_NATIVE_PAGE_REPLAY_DIFFERS")
 
@@ -407,9 +420,25 @@ def _insert_retained(connection, table, columns, records, key_columns):
 
 
 def _query_existing_revision_pairs(connection, pairs):
-    """Check (event_id, source_hash) presence using only the PK index without reading LOB payloads."""
+    """Check (event_id, source_hash) presence via contiguous PK range scans on large MySQL batches."""
     existing = set()
     mysql = connection.dialect.name == "mysql"
+    if mysql and len(pairs) >= 1000:
+        ordered = sorted(pairs)
+        for offset in range(0, len(ordered), 4000):
+            chunk = ordered[offset:offset + 4000]
+            needed = set(chunk)
+            rows = connection.execute(
+                text(
+                    "SELECT event_id,source_hash FROM sm_dividend_source_revision "
+                    "WHERE event_id>=:lo AND event_id<=:hi"
+                ),
+                {"lo": chunk[0][0], "hi": chunk[-1][0]},
+            ).tuples().all()
+            for pair in rows:
+                if pair in needed:
+                    existing.add(pair)
+        return existing
     for offset in range(0, len(pairs), 500):
         chunk = pairs[offset:offset + 500]
         params = {}
@@ -436,9 +465,27 @@ def _query_existing_revision_pairs(connection, pairs):
 
 
 def _query_revision_hashes(connection, pairs):
-    """Verify retained (event_id, source_hash) payload SHA-256 via PK range lookups."""
+    """Verify retained (event_id, source_hash) payload SHA-256 via PK range scans."""
     observed = {}
     mysql = connection.dialect.name == "mysql"
+    if mysql and len(pairs) >= 1000:
+        ordered = sorted(pairs)
+        for offset in range(0, len(ordered), 4000):
+            chunk = ordered[offset:offset + 4000]
+            needed = set(chunk)
+            rows = connection.execute(
+                text(
+                    "SELECT event_id,source_hash,SHA2(source_payload_json, 256) AS payload_sha "
+                    "FROM sm_dividend_source_revision "
+                    "WHERE event_id>=:lo AND event_id<=:hi"
+                ),
+                {"lo": chunk[0][0], "hi": chunk[-1][0]},
+            ).tuples().all()
+            for event_id, source_hash, payload_sha in rows:
+                pair = (event_id, source_hash)
+                if pair in needed:
+                    observed[pair] = payload_sha
+        return observed
     for offset in range(0, len(pairs), 500):
         chunk = pairs[offset:offset + 500]
         params = {}
@@ -507,6 +554,11 @@ def _query_revision_payloads(connection, pairs):
 
 
 def replace_snapshot(engine, *, collection, evidence):
+    return _replace_snapshot_from_box(engine, [collection], evidence=evidence)
+
+
+def _replace_snapshot_from_box(engine, collection_box, *, evidence):
+    collection = collection_box[0]
     rows = canonical_dividend_rows(collection.rows)
     if evidence != validate_collection(collection):
         raise RuntimeError("DIVIDEND_COLLECTION_PROOF_DIFFERS")
@@ -525,9 +577,9 @@ def replace_snapshot(engine, *, collection, evidence):
     columns = (*ROW_COLUMNS, "batch_id", "received_at", "etl_sync_at")
     sql = f"INSERT INTO sm_dividend ({','.join(columns)}) VALUES ({','.join(':'+c for c in columns)})"
     updates = [col for col in columns if col != "event_id"]
-    # Persist immutable content-addressed audit revisions in independent 500-row
-    # transactions before the serving snapshot commit so a mid-run restart keeps
-    # completed batches and skips them via PK-only lookup on retry.
+    # Persist immutable content-addressed audit revisions in independent batches
+    # before the serving snapshot commit so a mid-run restart keeps completed
+    # batches and skips them via contiguous PK range scans on retry.
     with engine.connect() as connection:
         existing_current = dict(
             connection.execute(text("SELECT event_id, data_version FROM sm_dividend")).tuples().all()
@@ -540,25 +592,26 @@ def replace_snapshot(engine, *, collection, evidence):
         key=lambda r: (r["event_id"], r["data_version"]),
     )
     del existing_current
-    for offset in range(0, len(new_revisions), 500):
-        chunk = new_revisions[offset:offset + 500]
-        pairs = [(r["event_id"], r["data_version"]) for r in chunk]
-        with engine.begin() as chunk_conn:
-            existing_revisions = _query_existing_revision_pairs(chunk_conn, pairs)
-            missing = [
-                {
-                    "event_id": r["event_id"], "source_hash": r["data_version"],
-                    "source_payload_json": r["source_payload_json"], "first_received_at": observed_at,
-                }
-                for r in chunk
-                if (r["event_id"], r["data_version"]) not in existing_revisions
-            ]
-            if missing:
+    for offset in range(0, len(new_revisions), 4000):
+        window = new_revisions[offset:offset + 4000]
+        pairs = [(r["event_id"], r["data_version"]) for r in window]
+        with engine.connect() as read_conn:
+            existing_revisions = _query_existing_revision_pairs(read_conn, pairs)
+        missing_rows = [
+            {
+                "event_id": r["event_id"], "source_hash": r["data_version"],
+                "source_payload_json": r["source_payload_json"], "first_received_at": observed_at,
+            }
+            for r in window
+            if (r["event_id"], r["data_version"]) not in existing_revisions
+        ]
+        for ins_offset in range(0, len(missing_rows), 500):
+            with engine.begin() as chunk_conn:
                 _insert_retained(
                     chunk_conn,
                     "sm_dividend_source_revision",
                     ("event_id", "source_hash", "source_payload_json", "first_received_at"),
-                    missing,
+                    missing_rows[ins_offset:ins_offset + 500],
                     ("event_id", "source_hash"),
                 )
     del new_revisions
@@ -599,9 +652,10 @@ def replace_snapshot(engine, *, collection, evidence):
             connection.execute(text(sql), batch_rows)
         _insert_retained(connection, "sm_dividend_source_snapshot", ("batch_id", "observed_at", "manifest_json", "manifest_hash"),
                          [{"batch_id": batch_id, "observed_at": observed_at, "manifest_json": manifest_json, "manifest_hash": batch_id}], ("batch_id",))
-        # Release large in-memory row copies before _validate_persisted_batch reads
-        # the committed scope back, keeping peak RSS well below the scheduler budget.
-        del rows, unchanged_ids, changed_rows, manifest, manifest_json
+        # Release collection and all staging copies before _validate_persisted_batch
+        # reads the committed scope back so peak RSS stays well below the cgroup limit.
+        collection_box.clear()
+        del collection, rows, unchanged_ids, changed_rows, manifest, manifest_json
         gc.collect()
         # Validate once before commit so any tampering/mismatch rolls back atomically;
         # scheduler_validation independently replays post-commit on a fresh connection.
@@ -740,11 +794,14 @@ def run_sync(engine, *, now=None, provider=None):
     collection = collect_snapshot(universe.codes, provider=provider or EastmoneyDividendProvider(),
                                   as_of=universe.as_of, observed_at=current)
     evidence = validate_collection(collection)
-    database = replace_snapshot(engine, collection=collection, evidence=evidence)
+    pag_summary = pagination_summary(collection.pagination)
+    collection_box = [collection]
+    del collection
+    database = _replace_snapshot_from_box(engine, collection_box, evidence=evidence)
     return _receipt({"schema": RECEIPT_SCHEMA, "status": "PASS", "sync_date": universe.as_of,
                      "provider": PROVIDER_ID, "executor_owner": "linux_provider", "acquisition_status": "COMPLETE",
                      "source_quality": evidence["source_quality"], "collection": evidence, "database": database,
-                     "source_identity": SOURCE_IDENTITY, "pagination_summary": pagination_summary(collection.pagination), "schema_hash": schema["schema_hash"],
+                     "source_identity": SOURCE_IDENTITY, "pagination_summary": pag_summary, "schema_hash": schema["schema_hash"],
                      "catalog": {"batch_id": universe.catalog_batch_id, "manifest_hash": universe.catalog_manifest_hash,
                                  "member_set_hash": universe.catalog_member_set_hash, "captured_at": universe.catalog_captured_at,
                                  "target_code_set_hash": universe.code_set_hash}})

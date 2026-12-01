@@ -330,3 +330,26 @@ def test_replace_snapshot_commits_revisions_per_chunk_and_resumes_after_interrup
         assert c.execute(text("SELECT COUNT(*) FROM sm_dividend")).scalar() == 2
         assert c.execute(text("SELECT COUNT(*) FROM sm_dividend_source_revision")).scalar() == 2
 
+
+def test_digest_json_array_matches_canonical_digest():
+    rows = [d.normalize_native_row(native("000001")), d.normalize_native_row(native("000002", IMPL_PLAN_PROFILE="10派3.5元"))]
+    expected = d._digest([json.loads(r["source_payload_json"]) for r in rows])
+    assert d._digest_json_array(r["source_payload_json"] for r in rows) == expected
+
+
+def test_replace_snapshot_from_box_clears_collection_before_validation(monkeypatch):
+    db = engine()
+    batch = collection([native("000001"), native("000002")])
+    evidence = d.validate_collection(batch)
+    box = [batch]
+    observed_box_len = []
+    orig_validate = d._validate_persisted_batch
+
+    def spy_validate(connection, batch_id, ev):
+        observed_box_len.append(len(box))
+        return orig_validate(connection, batch_id, ev)
+
+    monkeypatch.setattr(d, "_validate_persisted_batch", spy_validate)
+    d._replace_snapshot_from_box(db, box, evidence=evidence)
+    assert observed_box_len == [0]
+
