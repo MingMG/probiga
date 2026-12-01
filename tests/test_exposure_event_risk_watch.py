@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -114,6 +114,99 @@ def test_deadline_after_named_lock_acquisition_releases_the_session_lock():
             now_fn=lambda: state["now"],
         )
     assert failed.value.stage == "database_lock_commit"
+    assert state["locked"] is False
+    engine.dispose()
+
+
+def test_exposure_publish_waits_for_busy_announcement_lock_before_failing(monkeypatch):
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    cutoff = datetime(2026, 12, 2, 6, 7)
+    state = {"calls": 0, "now": cutoff, "timeouts": [], "locked": False, "always_busy": False}
+    engine.dialect.name = "mysql"
+
+    def register_functions(dbapi_connection, _record):
+        def acquire(_name, timeout):
+            state["calls"] += 1
+            state["timeouts"].append(int(timeout))
+            if state["always_busy"] or state["calls"] == 1:
+                state["now"] = state["now"] + timedelta(seconds=max(1, int(timeout)))
+                return 0
+            state["locked"] = True
+            return 1
+
+        def release(_name):
+            state["locked"] = False
+            return 1
+
+        dbapi_connection.create_function("GET_LOCK", 2, acquire)
+        dbapi_connection.create_function("RELEASE_LOCK", 1, release)
+
+    event.listen(engine, "connect", register_functions)
+    monkeypatch.setattr(
+        exposure_risk_watch,
+        "append_event_revision",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            revision_id="c" * 64, content_hash="d" * 64
+        ),
+    )
+    monkeypatch.setattr(
+        exposure_risk_watch,
+        "append_source_coverage",
+        lambda *_args, watermark_evidence, **_kwargs: SimpleNamespace(
+            source_response_hash=watermark_evidence["source_response_hash"],
+            coverage_id="e" * 64,
+        ),
+    )
+    catalog = AnnouncementCatalog(
+        batch_id="scope",
+        manifest_hash="a" * 64,
+        member_set_hash="b" * 64,
+        codes=("000001",),
+        qmt_by_code={"000001": "000001.SZ"},
+    )
+    entries = [{"stock_code": "000001", "source_response_hash": "d" * 64}]
+    ids = exposure_risk_watch._publish_batch(
+        engine,
+        batch_id="batch-wait-ok",
+        batch_root_hash="c" * 64,
+        entries=entries,
+        fact_cutoff_at=cutoff,
+        received_at=cutoff,
+        window_start=cutoff.date(),
+        catalog=catalog,
+        results={"000001": []},
+        receipts={"000001": {}},
+        scope={},
+        deadline_at=cutoff + timedelta(minutes=10),
+        now_fn=lambda: state["now"],
+    )
+    assert ids == ["e" * 64]
+    assert state["calls"] == 2
+    assert state["timeouts"] == [15, 15]
+    assert state["locked"] is False
+
+    # When the publisher lock remains busy past the bounded wait window, fail closed.
+    state.update({"calls": 0, "now": cutoff, "timeouts": [], "locked": False, "always_busy": True})
+    with pytest.raises(exposure_risk_watch.ExposureRiskWatchError) as failed:
+        exposure_risk_watch._publish_batch(
+            engine,
+            batch_id="batch-wait-timeout",
+            batch_root_hash="c" * 64,
+            entries=entries,
+            fact_cutoff_at=cutoff,
+            received_at=cutoff,
+            window_start=cutoff.date(),
+            catalog=catalog,
+            results={"000001": []},
+            receipts={"000001": {}},
+            scope={},
+            deadline_at=cutoff + timedelta(minutes=10),
+            now_fn=lambda: state["now"],
+        )
+    assert failed.value.stage == "database_publish"
+    assert failed.value.reason == "ANNOUNCEMENT_PUBLISHER_ALREADY_RUNNING"
+    assert state["calls"] == 13
+    assert state["timeouts"][-1] == 0
     assert state["locked"] is False
     engine.dispose()
 
