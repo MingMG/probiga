@@ -392,8 +392,8 @@ def get_wecom_webhook(kind: str = "default", required: bool = False) -> str:
       - news: WECOM_NEWS_WEBHOOK_URL, fallback to default
       - briefing: WECOM_BRIEFING_WEBHOOK_URL, fallback to default
       - intraday: WECOM_INTRADAY_WEBHOOK_URL, fallback to briefing/default
-      - collection_alert: WECOM_COLLECTION_ALERT_WEBHOOK_URL, fallback to
-        QMT_ALERT_WEBHOOK_URL/news/briefing/default
+      - collection_alert: WECOM_COLLECTION_ALERT_WEBHOOK_URL only (never
+        silently falls back to news/briefing groups)
     """
     settings = get_settings()
     if kind == "news":
@@ -407,13 +407,7 @@ def get_wecom_webhook(kind: str = "default", required: bool = False) -> str:
             or settings.wecom_webhook_url
         )
     elif kind == "collection_alert":
-        url = (
-            settings.wecom_collection_alert_webhook_url
-            or settings.qmt_alert_webhook_url
-            or settings.wecom_news_webhook_url
-            or settings.wecom_briefing_webhook_url
-            or settings.wecom_webhook_url
-        )
+        url = settings.wecom_collection_alert_webhook_url
     else:
         url = settings.wecom_webhook_url
     url = (url or "").strip()
