@@ -248,6 +248,9 @@ class EastmoneyDividendProvider:
     def full_snapshot(self, *, as_of: str) -> tuple[list[dict], dict]:
         passes, retained = [], None
         for pass_index in range(2):
+            # Drop pass-0 raw rows before fetching pass-1 so peak RSS never holds two full copies.
+            retained = None
+            gc.collect()
             first = self.page(1)
             pages = [first]
             with ThreadPoolExecutor(max_workers=4) as pool:
@@ -256,8 +259,9 @@ class EastmoneyDividendProvider:
             for page in pages:
                 if (page["count"], page["pages"]) != (first["count"], first["pages"]):
                     raise RuntimeError("DIVIDEND_NATIVE_PAGINATION_DRIFT")
+                page_rows = page.pop("rows")
                 ids = []
-                for raw in page["rows"]:
+                for raw in page_rows:
                     # Capture the complete native inventory, including dates
                     # announced ahead of the current calendar day. Eligibility
                     # is checked separately before the strategy projection.
@@ -268,9 +272,10 @@ class EastmoneyDividendProvider:
                     ordered.append((row["stock_code"], row["report_period"]))
                     ids.append(row["event_id"])
                     raw_rows.append(raw)
-                receipts.append({"page": page["page"], "row_count": len(page["rows"]),
-                                 "version": page["version"], "row_hash": _digest(page["rows"]),
+                receipts.append({"page": page["page"], "row_count": len(page_rows),
+                                 "version": page["version"], "row_hash": _digest(page_rows),
                                  "event_set_hash": _digest(ids)})
+            del pages
             if len(raw_rows) != first["count"] or ordered != sorted(ordered):
                 raise RuntimeError("DIVIDEND_NATIVE_PAGINATION_ORDER_OR_COUNT")
             proof = {"source_count": first["count"], "page_count": first["pages"],
@@ -279,11 +284,12 @@ class EastmoneyDividendProvider:
                 raise RuntimeError("DIVIDEND_NATIVE_COMPLETE_PASSES_DIFFER")
             passes.append(proof)
             retained = raw_rows
+            del raw_rows, seen, ordered
         # A version belongs to one response page. We never invent a global
         # provider revision or claim cross-page transactional source reads.
         return retained, {"schema": "probiga.dividend-full-pagination.v1", "complete_passes": 2,
                           "source_count": len(retained), "passes": passes,
-                          "snapshot_row_hash": _digest(retained)}
+                          "snapshot_row_hash": _digest_json_array(_canonical_json(raw) for raw in retained)}
 
 
 @dataclass(frozen=True)
@@ -305,12 +311,26 @@ def collect_snapshot(codes, *, provider, as_of, observed_at):
         raise RuntimeError("DIVIDEND_COLLECTION_CUTOFF_DIFFERS")
     raw_rows, proof = provider.full_snapshot(as_of=as_of)
     requested_set = set(requested)
-    source_codes = {raw["SECURITY_CODE"] for raw in raw_rows}
-    source_rows = tuple(normalize_native_row(raw) for raw in raw_rows)
-    rows = canonical_dividend_rows(row for row in source_rows
-                                   if row["stock_code"] in requested_set and _eligible_at(row, as_of))
+    source_codes = set()
+    source_rows_list = []
+    seen = set()
+    for raw in raw_rows:
+        source_codes.add(raw["SECURITY_CODE"])
+        row = normalize_native_row(raw)
+        if row["event_id"] in seen:
+            raise RuntimeError("DIVIDEND_DUPLICATE_SOURCE_EVENT")
+        seen.add(row["event_id"])
+        source_rows_list.append(row)
+    del raw_rows, seen
+    gc.collect()
+    # Reuse the freshly normalized row dicts instead of re-parsing 80k JSON payloads.
+    rows = sorted(
+        (row for row in source_rows_list if row["stock_code"] in requested_set and _eligible_at(row, as_of)),
+        key=lambda row: row["event_id"],
+    )
     return DividendCollection(requested, tuple(sorted(requested_set & source_codes)),
-                              tuple(sorted(requested_set - source_codes)), tuple(rows), proof, observed_at, source_rows)
+                              tuple(sorted(requested_set - source_codes)), tuple(rows), proof, observed_at,
+                              tuple(source_rows_list))
 
 
 def _collection_cutoff(observed_at):
@@ -322,7 +342,7 @@ def _eligible_at(row, cutoff):
     return row["report_date"] <= cutoff and row["plan_notice_date"] <= cutoff
 
 
-def validate_pagination(proof, source_rows=None):
+def validate_pagination(proof, source_rows=None, *, _precanonicalized: bool = False):
     if (not isinstance(proof, dict) or proof.get("schema") != "probiga.dividend-full-pagination.v1"
         or proof.get("complete_passes") != 2 or not isinstance(proof.get("passes"), list) or len(proof["passes"]) != 2):
         raise RuntimeError("DIVIDEND_FULL_PAGINATION_PROOF_MISSING")
@@ -348,7 +368,8 @@ def validate_pagination(proof, source_rows=None):
     if not re.fullmatch(r"[0-9a-f]{64}", str(proof.get("snapshot_row_hash") or "")):
         raise RuntimeError("DIVIDEND_NATIVE_SNAPSHOT_HASH_MISSING")
     if source_rows is not None:
-        rows = sorted(canonical_dividend_rows(source_rows), key=lambda r: (r["stock_code"], r["report_period"]))
+        canonical = source_rows if _precanonicalized else canonical_dividend_rows(source_rows)
+        rows = sorted(canonical, key=lambda r: (r["stock_code"], r["report_period"]))
         if (len(rows) != count
             or _digest_json_array(row["source_payload_json"] for row in rows) != proof["snapshot_row_hash"]
             or _digest([(r["stock_code"], r["report_period"]) for r in rows]) != previous):
@@ -369,34 +390,45 @@ def _quality(rows):
 
 
 def validate_collection(collection, *, min_nonempty_code_ratio=0.2):
-    validate_pagination(collection.pagination, collection.source_rows)
+    source = canonical_dividend_rows(collection.source_rows)
+    validate_pagination(collection.pagination, source, _precanonicalized=True)
     requested, nonempty, empty = set(collection.requested_codes), set(collection.nonempty_codes), set(collection.empty_codes)
     if requested != nonempty | empty or nonempty & empty:
         raise RuntimeError("DIVIDEND_UNIVERSE_ACCOUNTING_DIFFERS")
-    rows = canonical_dividend_rows(collection.rows)
-    source = canonical_dividend_rows(collection.source_rows)
     source_codes = {row["stock_code"] for row in source}
     if source_codes & requested != nonempty or requested - source_codes != empty:
         raise RuntimeError("DIVIDEND_NONEMPTY_EVENT_SET_DIFFERS")
     cutoff = _collection_cutoff(collection.observed_at)
-    scoped = [row for row in source if row["stock_code"] in requested]
-    eligible = [row for row in scoped if _eligible_at(row, cutoff)]
-    deferred = [row for row in scoped if not _eligible_at(row, cutoff)]
+    eligible, deferred = [], []
+    for row in source:
+        if row["stock_code"] in requested:
+            (eligible if _eligible_at(row, cutoff) else deferred).append(row)
+    del source
+    rows = canonical_dividend_rows(collection.rows)
     if rows != eligible:
         raise RuntimeError("DIVIDEND_ELIGIBLE_EVENT_SET_DIFFERS")
+    del eligible
     ratio = len(nonempty) / len(requested)
     if min_nonempty_code_ratio != 0.2 or ratio < 0.2:
         raise RuntimeError("DIVIDEND_NONEMPTY_EVIDENCE_UNREASONABLE")
+    row_hash = _digest_json_array(_canonical_json(row) for row in rows)
+    quality = _quality(rows)
+    row_count = len(rows)
+    deferred_count = len(deferred)
+    deferred_code_count = len({row["stock_code"] for row in deferred})
+    deferred_hash = _digest([[r["event_id"], r["data_version"]] for r in deferred])
+    del rows, deferred
+    gc.collect()
     return {"requested_code_count": len(requested), "requested_code_set_hash": code_set_hash(requested),
             "responded_code_count": len(requested), "responded_code_set_hash": code_set_hash(requested),
             "nonempty_code_count": len(nonempty), "nonempty_code_set_hash": code_set_hash(nonempty),
             "authoritative_empty_code_count": len(empty), "authoritative_empty_code_set_hash": code_set_hash(empty),
-            "failure_count": 0, "nonempty_code_ratio": ratio, "row_count": len(rows), "row_hash": _digest(rows),
+            "failure_count": 0, "nonempty_code_ratio": ratio, "row_count": row_count, "row_hash": row_hash,
             "response_status_manifest_hash": _digest([[c, "NONEMPTY" if c in nonempty else "ABSENT_FROM_COMPLETE_SOURCE"] for c in sorted(requested)]),
-            "pagination_hash": _digest(collection.pagination), "source_quality": _quality(rows),
-            "cutoff_date": cutoff, "deferred_event_count": len(deferred),
-            "deferred_code_count": len({row["stock_code"] for row in deferred}),
-            "deferred_event_set_hash": _digest([[r["event_id"], r["data_version"]] for r in deferred])}
+            "pagination_hash": _digest(collection.pagination), "source_quality": quality,
+            "cutoff_date": cutoff, "deferred_event_count": deferred_count,
+            "deferred_code_count": deferred_code_count,
+            "deferred_event_set_hash": deferred_hash}
 
 
 def _read_scope(connection, batch_id):
@@ -544,9 +576,9 @@ def replace_snapshot(engine, *, collection, evidence):
 
 def _replace_snapshot_from_box(engine, collection_box, *, evidence):
     collection = collection_box[0]
-    rows = canonical_dividend_rows(collection.rows)
     if evidence != validate_collection(collection):
         raise RuntimeError("DIVIDEND_COLLECTION_PROOF_DIFFERS")
+    rows = canonical_dividend_rows(collection.rows)
     manifest = {"schema": "probiga.dividend-source-snapshot.v1", "source_identity": SOURCE_IDENTITY,
                 "observed_at": collection.observed_at.isoformat(), "requested_codes": list(collection.requested_codes),
                 "empty_codes": list(collection.empty_codes), "pagination": collection.pagination,
@@ -557,7 +589,8 @@ def _replace_snapshot_from_box(engine, collection_box, *, evidence):
         raise RuntimeError("DIVIDEND_SNAPSHOT_EXCEEDS_STORAGE")
     batch_id = _digest(manifest)
     observed_at = collection.observed_at.replace(tzinfo=None)
-    result = {"batch_id": batch_id, "manifest_hash": batch_id, "row_count": len(rows), "row_hash": _digest(rows),
+    result = {"batch_id": batch_id, "manifest_hash": batch_id, "row_count": len(rows),
+              "row_hash": _digest_json_array(_canonical_json(row) for row in rows),
               "scope_code_count": len(collection.requested_codes), "scope_code_set_hash": code_set_hash(collection.requested_codes)}
     columns = (*ROW_COLUMNS, "batch_id", "received_at", "etl_sync_at")
     sql = f"INSERT INTO sm_dividend ({','.join(columns)}) VALUES ({','.join(':'+c for c in columns)})"
@@ -658,7 +691,7 @@ def _validate_persisted_batch(connection, batch_id, evidence):
     if _digest(manifest) != batch_id or manifest_hash != batch_id or manifest["collection"] != evidence:
         raise RuntimeError("DIVIDEND_SNAPSHOT_AUDIT_DIFFERS")
     rows = canonical_dividend_rows(_read_scope(connection, batch_id))
-    if len(rows) != evidence["row_count"] or _digest(rows) != evidence["row_hash"]:
+    if len(rows) != evidence["row_count"] or _digest_json_array(_canonical_json(row) for row in rows) != evidence["row_hash"]:
         raise RuntimeError("DIVIDEND_PERSISTED_SCOPE_DIFFERS")
     if [[r["event_id"], r["data_version"]] for r in rows] != manifest["members"]:
         raise RuntimeError("DIVIDEND_SNAPSHOT_MEMBERS_DIFFERS")
@@ -693,12 +726,14 @@ def _validate_persisted_batch(connection, batch_id, evidence):
             if (restored["event_id"], restored["data_version"]) != (stored_row["event_id"], stored_row["source_hash"]):
                 raise RuntimeError("DIVIDEND_SOURCE_REVISION_HASH_DIFFERS")
             source_rows.append(restored)
-    validate_pagination(manifest["pagination"], source_rows)
+    del rows_by_pair, members
     requested = tuple(manifest["requested_codes"])
     source_codes = {r["stock_code"] for r in source_rows}
     empty = tuple(sorted(set(requested) - source_codes))
     replayed = DividendCollection(requested, tuple(sorted(set(requested) & source_codes)), empty,
                                    tuple(rows), manifest["pagination"], datetime.fromisoformat(manifest["observed_at"]), tuple(source_rows))
+    del rows, source_rows
+    gc.collect()
     if (manifest.get("source_identity") != SOURCE_IDENTITY or list(empty) != manifest["empty_codes"]
         or validate_collection(replayed) != evidence):
         raise RuntimeError("DIVIDEND_SNAPSHOT_SOURCE_ACCOUNTING_DIFFERS")
