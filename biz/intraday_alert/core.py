@@ -303,19 +303,41 @@ def validate_qmt_snapshot(
 
 def load_validated_snapshot(current_engine: Engine, *, now: datetime) -> ValidatedSnapshot:
     with current_engine.connect() as connection:
-        receipt = connection.execute(
-            text(
-                """
-                SELECT receipt_id, source_provider, source_snapshot_token,
-                       source_full_file_token, source_generated_at, heartbeat_at,
-                       expected_count, observed_count, coverage, published_at,
-                       capture_mode, quality_status, evidence_json
-                FROM st_qmt_realtime_sync_receipt_v2
-                ORDER BY published_at DESC, created_at DESC
-                LIMIT 1
-                """
-            )
-        ).mappings().first()
+        # Probe per source_provider so MySQL uses idx_qmt_realtime_source_published
+        # instead of scanning the full receipt history table every minute.
+        providers = [
+            row[0]
+            for row in connection.execute(
+                text("SELECT DISTINCT source_provider FROM st_qmt_realtime_sync_receipt_v2")
+            ).all()
+        ]
+        receipt = None
+        best_order: tuple[str, str] | None = None
+        for provider in providers:
+            where_clause = "source_provider = :source_provider" if provider is not None else "source_provider IS NULL"
+            params = {"source_provider": provider} if provider is not None else {}
+            candidate = connection.execute(
+                text(
+                    f"""
+                    SELECT receipt_id, source_provider, source_snapshot_token,
+                           source_full_file_token, source_generated_at, heartbeat_at,
+                           expected_count, observed_count, coverage, published_at,
+                           created_at, capture_mode, quality_status, evidence_json
+                    FROM st_qmt_realtime_sync_receipt_v2
+                    WHERE {where_clause}
+                    ORDER BY published_at DESC, created_at DESC
+                    LIMIT 1
+                    """
+                ),
+                params,
+            ).mappings().first()
+            if candidate is None:
+                continue
+            order_key = (str(candidate.get("published_at") or ""), str(candidate.get("created_at") or ""))
+            if best_order is None or order_key > best_order:
+                best_order = order_key
+                receipt = dict(candidate)
+                receipt.pop("created_at", None)
         rows = connection.execute(
             text(
                 """

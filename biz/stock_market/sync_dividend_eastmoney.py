@@ -465,29 +465,14 @@ def _query_existing_revision_pairs(connection, pairs):
 
 
 def _query_revision_hashes(connection, pairs):
-    """Verify retained (event_id, source_hash) payload SHA-256 via PK range scans."""
+    """Verify retained (event_id, source_hash) payload SHA-256 via sorted PK tuple lookups."""
     observed = {}
     mysql = connection.dialect.name == "mysql"
-    if mysql and len(pairs) >= 1000:
-        ordered = sorted(pairs)
-        for offset in range(0, len(ordered), 4000):
-            chunk = ordered[offset:offset + 4000]
-            needed = set(chunk)
-            rows = connection.execute(
-                text(
-                    "SELECT event_id,source_hash,SHA2(source_payload_json, 256) AS payload_sha "
-                    "FROM sm_dividend_source_revision "
-                    "WHERE event_id>=:lo AND event_id<=:hi"
-                ),
-                {"lo": chunk[0][0], "hi": chunk[-1][0]},
-            ).tuples().all()
-            for event_id, source_hash, payload_sha in rows:
-                pair = (event_id, source_hash)
-                if pair in needed:
-                    observed[pair] = payload_sha
-        return observed
-    for offset in range(0, len(pairs), 500):
-        chunk = pairs[offset:offset + 500]
+    # Sort by PK order so MySQL visits leaf pages sequentially without scanning
+    # historical revisions of the same event_id or hashing discarded LOB payloads.
+    ordered = sorted(pairs)
+    for offset in range(0, len(ordered), 500):
+        chunk = ordered[offset:offset + 500]
         params = {}
         if mysql:
             tuples_sql = []

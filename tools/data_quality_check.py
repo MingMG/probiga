@@ -683,13 +683,20 @@ def _bounded_acquisition_check(operation, timeout_seconds=8.0):
 
 
 def check_dividend_acquisition(engine: Engine, trade_date: str) -> CheckResult:
+    # Sort only lightweight PK/timestamp rows before reading manifest_json LOB.
     row = _row(engine, """
-        SELECT observed_at,
-               JSON_EXTRACT(manifest_json, '$.collection.requested_code_count') AS requested,
-               JSON_EXTRACT(manifest_json, '$.collection.responded_code_count') AS responded,
-               JSON_EXTRACT(manifest_json, '$.collection.row_count') AS event_count,
-               JSON_EXTRACT(manifest_json, '$.collection.failure_count') AS failures
-        FROM sm_dividend_source_snapshot ORDER BY observed_at DESC LIMIT 1
+        SELECT s.observed_at,
+               JSON_EXTRACT(s.manifest_json, '$.collection.requested_code_count') AS requested,
+               JSON_EXTRACT(s.manifest_json, '$.collection.responded_code_count') AS responded,
+               JSON_EXTRACT(s.manifest_json, '$.collection.row_count') AS event_count,
+               JSON_EXTRACT(s.manifest_json, '$.collection.failure_count') AS failures
+        FROM sm_dividend_source_snapshot s
+        JOIN (
+            SELECT batch_id
+            FROM sm_dividend_source_snapshot
+            ORDER BY observed_at DESC
+            LIMIT 1
+        ) latest ON latest.batch_id = s.batch_id
     """)
     requested = int(row.get("requested") or 0)
     ok = (requested > 0 and int(row.get("responded") or 0) == requested

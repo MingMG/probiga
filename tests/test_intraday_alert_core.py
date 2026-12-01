@@ -414,3 +414,66 @@ def test_sector_leaders_keep_the_verified_current_price_for_research_conditions(
     members = {row["stock_code"]: {"industry_code": "sector", "industry_name": "sample"} for row in rows}
     result = aggregate_sectors(rows, members, {"available": True})
     assert [row["price"] for row in result["items"][0]["leaders"]] == [14, 13, 12]
+
+
+def test_load_validated_snapshot_scopes_latest_receipt_by_source_provider_index():
+    from sqlalchemy import create_engine, event, text
+    from biz.intraday_alert.core import load_validated_snapshot
+
+    eng = create_engine("sqlite:///:memory:")
+    with eng.begin() as conn:
+        conn.exec_driver_sql(
+            """
+            CREATE TABLE st_qmt_realtime_sync_receipt_v2 (
+                receipt_id TEXT PRIMARY KEY, source_provider TEXT, source_snapshot_token TEXT,
+                source_full_file_token TEXT, source_generated_at TEXT, heartbeat_at TEXT,
+                expected_count INT, observed_count INT, coverage REAL, published_at TEXT,
+                created_at TEXT, capture_mode TEXT, quality_status TEXT, evidence_json TEXT
+            )
+            """
+        )
+        conn.exec_driver_sql(
+            """
+            CREATE TABLE sm_stock_current (
+                stock_code TEXT, short_name TEXT, price REAL, change_pct REAL, volume REAL,
+                amount REAL, snapshot_at TEXT, data_source TEXT, source_time TEXT,
+                received_at TEXT, batch_id TEXT, quality_status TEXT, permission_status TEXT
+            )
+            """
+        )
+        conn.execute(
+            text(
+                "INSERT INTO st_qmt_realtime_sync_receipt_v2 VALUES "
+                "(:id,:sp,:tok,:ftok,:gen,:hb,100,100,1.0,:pub,:cre,'LIVE_FORWARD','PASS',:ev)"
+            ),
+            [
+                {
+                    "id": "old-r", "sp": "other_provider", "tok": "1", "ftok": "1",
+                    "gen": "2026-08-13 10:14:00", "hb": "2026-08-13 10:14:05",
+                    "pub": "2026-08-13 10:14:10", "cre": "2026-08-13 10:14:10",
+                    "ev": json.dumps({"full_batch_id": "batch-old"}),
+                },
+                {
+                    "id": "new-r", "sp": "gj_big_qmt_inner", "tok": "2", "ftok": "2",
+                    "gen": "2026-08-13 10:15:00", "hb": "2026-08-13 10:15:05",
+                    "pub": "2026-08-13 10:15:10", "cre": "2026-08-13 10:15:10",
+                    "ev": json.dumps({"full_batch_id": "batch-new"}),
+                },
+            ],
+        )
+        conn.execute(
+            text(
+                "INSERT INTO sm_stock_current VALUES "
+                "(:code,'股票',10.0,1.0,1000,1000000,'2026-08-13 10:15:00','gj_big_qmt_inner',"
+                "'2026-08-13 10:15:00','2026-08-13 10:15:05','batch-new','PASS','ALLOWED')"
+            ),
+            [{"code": f"{i:06d}"} for i in range(100)],
+        )
+
+    sqls = []
+    event.listen(eng, "before_cursor_execute", lambda _c, _cur, stmt, *_a: sqls.append(stmt))
+    snapshot = load_validated_snapshot(eng, now=NOW)
+    assert snapshot.receipt["receipt_id"] == "new-r"
+    assert len(snapshot.rows) == 100
+    assert any("SELECT DISTINCT source_provider" in s for s in sqls)
+    assert any("WHERE source_provider = " in s for s in sqls)

@@ -353,3 +353,42 @@ def test_replace_snapshot_from_box_clears_collection_before_validation(monkeypat
     d._replace_snapshot_from_box(db, box, evidence=evidence)
     assert observed_box_len == [0]
 
+
+def test_query_revision_hashes_mysql_uses_sorted_pk_tuple_in_without_full_history_scan():
+    executed = []
+
+    class FakeResult:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def tuples(self):
+            return self
+
+        def all(self):
+            return self._rows
+
+    class FakeMySQLConn:
+        class dialect:
+            name = "mysql"
+
+        def execute(self, stmt, params):
+            sql = str(stmt)
+            executed.append((sql, dict(params)))
+            count = len(params) // 2
+            return FakeResult([
+                (params[f"e_{i}"], params[f"h_{i}"], f"sha-{params[f'e_{i}']}")
+                for i in range(count)
+            ])
+
+    pairs = [(f"{1200 - i:064x}", f"{i:064x}") for i in range(1200)]
+    observed = d._query_revision_hashes(FakeMySQLConn(), pairs)
+    assert len(observed) == 1200
+    assert len(executed) == 3  # 500 + 500 + 200
+    seen_ids = []
+    for sql, params in executed:
+        assert "WHERE (event_id,source_hash) IN (" in sql
+        assert "event_id>=:lo" not in sql
+        for i in range(len(params) // 2):
+            seen_ids.append(params[f"e_{i}"])
+    assert seen_ids == sorted(seen_ids)
+
