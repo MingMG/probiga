@@ -924,6 +924,33 @@ def require_analysis_diagnostics(parent_fd, name):
     finally:
         os.close(descriptor)
 
+atomic_checkpoint_tmp_re = re.compile(
+    r"^\.(?P<target>target-turnover-snapshot-v1\.json|stock-finance-daily-v2\.json)"
+    r"\.\d+\.[0-9a-f]{24}\.(?P<ext>tmp|bak)$"
+)
+
+def has_live_checkpoint_backup(dir_fd, target_name, target_stat):
+    prefix = f".{target_name}."
+    for sibling in os.listdir(dir_fd):
+        if not (sibling.startswith(prefix) and sibling.endswith(".bak")):
+            continue
+        if atomic_checkpoint_tmp_re.fullmatch(sibling) is None:
+            continue
+        try:
+            sibling_stat = os.lstat(sibling, dir_fd=dir_fd)
+        except FileNotFoundError:
+            continue
+        if (
+            stat.S_ISREG(sibling_stat.st_mode)
+            and sibling_stat.st_uid == expected_uid
+            and sibling_stat.st_gid == expected_gid
+            and stat.S_IMODE(sibling_stat.st_mode) == 0o600
+            and (sibling_stat.st_dev, sibling_stat.st_ino)
+            == (target_stat.st_dev, target_stat.st_ino)
+        ):
+            return True
+    return False
+
 directory_fd = os.open(
     root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 )
@@ -932,8 +959,11 @@ try:
         try:
             observed = os.lstat(name, dir_fd=directory_fd)
         except FileNotFoundError:
-            if name in {"sector-heatmap-v1.sqlite3" + suffix for suffix in ("-journal", "-wal", "-shm")}:
-                continue  # A live SQLite writer can remove its temporary sidecar.
+            if (
+                name in {"sector-heatmap-v1.sqlite3" + suffix for suffix in ("-journal", "-wal", "-shm")}
+                or atomic_checkpoint_tmp_re.fullmatch(name) is not None
+            ):
+                continue  # A live writer can remove its temporary sidecar or atomic checkpoint file.
             raise
         # Validated read-only by migrate_legacy_flow_progress inspect; moved
         # only after all writers stop, before the final flat-log check.
@@ -988,12 +1018,29 @@ try:
                 os.close(upper_fd)
             continue
         observed_mode = stat.S_IMODE(observed.st_mode)
+        atomic_match = atomic_checkpoint_tmp_re.fullmatch(name)
+        if atomic_match is not None:
+            allowed_nlinks = {1, 2} if atomic_match.group("ext") == "bak" else {1}
+            if not (
+                stat.S_ISREG(observed.st_mode)
+                and observed.st_uid == expected_uid
+                and observed.st_gid == expected_gid
+                and observed.st_nlink in allowed_nlinks
+                and observed_mode == 0o600
+            ):
+                raise SystemExit(f"unsafe detached job log entry: {name!r}")
+            continue
         allowed_modes = {0o600, 0o644} if name in legacy_names else {0o600}
+        link_ok = observed.st_nlink == 1 or (
+            name in legacy_names
+            and observed.st_nlink == 2
+            and has_live_checkpoint_backup(directory_fd, name, observed)
+        )
         if not (
             stat.S_ISREG(observed.st_mode)
             and observed.st_uid == expected_uid
             and observed.st_gid == expected_gid
-            and observed.st_nlink == 1
+            and link_ok
             and observed_mode in allowed_modes
         ):
             raise SystemExit(f"unsafe detached job log entry: {name!r}")

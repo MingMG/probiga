@@ -205,7 +205,13 @@ def _request_page(
     last_error: BaseException | None = None
     for attempt in range(1, max(1, attempts) + 1):
         try:
-            response = session.get(EASTMONEY_URL, params=params, timeout=timeout)
+            extra_headers = {"Connection": "close"} if attempt > 1 else None
+            response = session.get(
+                EASTMONEY_URL,
+                params=params,
+                timeout=timeout,
+                **({"headers": extra_headers} if extra_headers else {}),
+            )
             response.raise_for_status()
             payload = response.json()
             if not isinstance(payload, Mapping):

@@ -271,7 +271,9 @@ _WINDOWS_RUNTIME_FILES = (
     "server/common/minute_acquisition_reuse.py",
     # The Windows scheduler launches this producer and its full-market validator.
     "tools/sync_qmt_announcement_pit.py",
+    "server/common/announcement_provider.py",
     "server/common/qmt_announcement_pit.py",
+    "server/common/collection_alert.py",
     # The Windows scheduler validates its active release and captures bootstrap evidence.
     "server/common/qmt_edge_release_receipt.py",
     "tools/run_qmt_windows_edge_release_bootstrap.py",

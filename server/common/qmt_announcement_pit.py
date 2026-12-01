@@ -890,6 +890,98 @@ def _fallback_receipt_valid(
     )
 
 
+def load_verified_cninfo_org_ids(
+    engine: Engine,
+    stock_codes: Sequence[str],
+) -> dict[str, str]:
+    """Resolve missing CNInfo orgIds strictly from prior verified COMPLETE receipts."""
+
+    unresolved = {
+        str(code or "").strip().zfill(6)
+        for code in stock_codes
+        if re.fullmatch(r"\d{6}", str(code or "").strip().zfill(6))
+    }
+    if not unresolved:
+        return {}
+    mysql = engine.dialect.name == "mysql"
+    timeout_hint = "/*+ MAX_EXECUTION_TIME(8000) */ " if mysql else ""
+    resolved: dict[str, str] = {}
+    with engine.connect() as connection:
+        batch_rows = connection.execute(
+            text(
+                f"SELECT {timeout_hint}batch_id FROM st_pit_source_coverage "
+                "WHERE fact_kind='event' AND source=:source "
+                "AND watermark_kind IN ('QUERY_CUTOFF', 'HISTORICAL_RECONSTRUCTION') "
+                "AND coverage_status='COMPLETE' "
+                "ORDER BY known_at DESC LIMIT 30"
+            ),
+            {"source": CNINFO_ANNOUNCEMENT_SOURCE},
+        ).scalars().all()
+        recent_batches: list[str] = []
+        for batch_id in batch_rows:
+            text_id = str(batch_id or "").strip()
+            if text_id and text_id not in recent_batches:
+                recent_batches.append(text_id)
+                if len(recent_batches) >= 3:
+                    break
+        for batch_id in recent_batches:
+            if not unresolved:
+                break
+            target_codes = sorted(unresolved)
+            placeholders = ", ".join(f":code_{idx}" for idx in range(len(target_codes)))
+            params: dict[str, Any] = {
+                "source": CNINFO_ANNOUNCEMENT_SOURCE,
+                "batch_id": batch_id,
+                **{f"code_{idx}": code for idx, code in enumerate(target_codes)},
+            }
+            rows = connection.execute(
+                text(
+                    f"SELECT {timeout_hint}stock_code, payload_json "
+                    "FROM st_pit_source_coverage "
+                    "WHERE fact_kind='event' AND source=:source "
+                    "AND batch_id=:batch_id "
+                    f"AND stock_code IN ({placeholders})"
+                ),
+                params,
+            ).mappings().all()
+            for row in rows:
+                code = str(row.get("stock_code") or "").strip().zfill(6)
+                if code not in unresolved:
+                    continue
+                raw_payload = row.get("payload_json")
+                try:
+                    payload = (
+                        json.loads(raw_payload)
+                        if isinstance(raw_payload, (str, bytes, bytearray))
+                        else raw_payload
+                    )
+                except Exception:
+                    continue
+                if not isinstance(payload, Mapping):
+                    continue
+                evidence = payload.get("evidence")
+                if not isinstance(evidence, Mapping):
+                    continue
+                receipt = evidence.get("provider_receipt")
+                if not isinstance(receipt, Mapping):
+                    continue
+                receipt_hash = str(evidence.get("provider_receipt_hash") or "").strip()
+                if receipt_hash and canonical_hash(dict(receipt)) != receipt_hash:
+                    continue
+                org_id = str(receipt.get("org_id") or "").strip()
+                if (
+                    receipt.get("schema") == CNINFO_PROVIDER_RECEIPT_SCHEMA
+                    and receipt.get("status") == "COMPLETE"
+                    and receipt.get("source") == CNINFO_ANNOUNCEMENT_SOURCE
+                    and str(receipt.get("stock_code") or "") == code
+                    and re.fullmatch(r"[A-Za-z0-9_-]{4,64}", org_id) is not None
+                    and receipt.get("query_stock_identity") == f"{code},{org_id}"
+                ):
+                    resolved[code] = org_id
+                    unresolved.discard(code)
+    return resolved
+
+
 def parse_qmt_publication_time(value: Any) -> datetime:
     """Parse an exact QMT publication instant; date-only values are rejected."""
 
@@ -4368,6 +4460,9 @@ def synchronize_qmt_announcements(
     cninfo_directory = None
     if source_name == CNINFO_ANNOUNCEMENT_SOURCE:
         _connect_announcement_transport(xtdata, source=source_name)
+        prepare_catalog = getattr(xtdata, "prepare_catalog_codes", None)
+        if callable(prepare_catalog):
+            prepare_catalog(catalog.codes)
         read_directory = getattr(xtdata, "capture_directory_identity", None)
         if callable(read_directory):
             cninfo_directory = _cninfo_directory_identity(read_directory())
@@ -4881,6 +4976,9 @@ def synchronize_historical_cninfo_announcements(
     binder = getattr(adapter, "bind_capture_deadline", None)
     if callable(binder):
         binder(fact_cutoff_at=started_at, max_capture_delay=capture_deadline - started_at)
+    prepare_catalog = getattr(adapter, "prepare_catalog_codes", None)
+    if callable(prepare_catalog):
+        prepare_catalog(catalog.codes)
     window_start = target - timedelta(days=int(window_days))
     window_end = target
     requested_start = _qmt_time(datetime.combine(window_start, datetime.min.time()))

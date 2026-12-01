@@ -884,7 +884,7 @@ def main(argv: list[str] | None = None) -> int:
             from integrations.wecom.delivery import deliver_markdown
             from server.common.config import get_wecom_webhook
 
-            webhook = get_wecom_webhook("briefing", required=False)
+            webhook = get_wecom_webhook("collection_alert", required=False)
             if webhook:
                 try:
                     delivery = deliver_markdown(
@@ -892,7 +892,7 @@ def main(argv: list[str] | None = None) -> int:
                         message,
                         engine=engine,
                         delivery_kind="daily_data_acceptance",
-                        webhook_kind="briefing",
+                        webhook_kind="collection_alert",
                         title=f"## 每日数据验收｜{report['target_date']}",
                         idempotency_key=_alert_identity(report),
                     )

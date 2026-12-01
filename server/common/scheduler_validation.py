@@ -1323,6 +1323,10 @@ _COLLECTOR_SKIP_CONTRACTS = {
         frozenset({"outside_continuous_auction", "not_trade_day"}),
     ("intraday_realtime", "tools/crawl_realtime_batch.py"):
         frozenset({"market_closed"}),
+    ("qmt_intraday_realtime", "tools/sync_qmt_realtime.py"):
+        frozenset({"market_closed"}),
+    ("intraday_minute_kline", "tools/crawl_minute_kline.py"):
+        frozenset({"market_closed"}),
     ("jq_minute_gml", "tools/sync_jq_minute_gml.py"):
         frozenset({"market_closed"}),
 }
@@ -1584,6 +1588,19 @@ def _public_stock_minute_payload(task, output, return_code):
 def _public_minute_output_status(task, output, return_code):
     if _is_imported_public_stock_minute(task):
         try:
+            options = _public_minute_options(task)
+            result = _collector_machine_payload(output)
+            if (
+                return_code == 0
+                and result is not None
+                and result.get("status") == "skipped"
+                and options.skip_closed
+                and options.trade_date is None
+                and result.get("reason") == "market_closed"
+                and set(result) == {"status", "reason", "now"}
+            ):
+                datetime.strptime(result["now"], "%Y-%m-%d %H:%M:%S")
+                return "skipped"
             payload = _public_stock_minute_payload(
                 task,
                 output,
@@ -7049,52 +7066,10 @@ def _validate_notice_history_repair_receipt(
                       FROM si_all_code
                      ORDER BY stock_code
                 """)).mappings().all()
-                grouped_rows = connection.execute(text("""
-                    SELECT stock_code, qmt_code, COUNT(*) AS row_count
+                distinct_code_rows = connection.execute(text("""
+                    SELECT DISTINCT stock_code
                       FROM si_notice_eastmoney
-                     GROUP BY stock_code, qmt_code
-                     ORDER BY stock_code, qmt_code
-                """)).mappings().all()
-                summary = dict(connection.execute(text("""
-                    SELECT COUNT(*) AS row_count,
-                           SUM(CASE
-                               WHEN association_validated IS NULL
-                                 OR association_validated <> 1
-                                 OR notice_date IS NULL
-                                 OR TRIM(COALESCE(art_code, '')) = ''
-                                 OR TRIM(COALESCE(title, '')) = ''
-                                 OR TRIM(COALESCE(data_source, ''))
-                                    <> :data_source
-                                 OR source_time IS NULL
-                                 OR received_at IS NULL
-                                 OR etl_sync_at IS NULL
-                                 OR source_time > received_at
-                                 OR received_at <> etl_sync_at
-                                 OR TRIM(COALESCE(batch_id, '')) = ''
-                                 OR TRIM(COALESCE(data_version, ''))
-                                    <> :data_version
-                                 OR TRIM(COALESCE(quality_status, ''))
-                                    <> :quality_status
-                                 OR TRIM(COALESCE(permission_status, ''))
-                                    <> :permission_status
-                               THEN 1 ELSE 0 END) AS invalid_row_count
-                      FROM si_notice_eastmoney
-                """), {
-                    "data_source": _NOTICE_PROVIDER_ID,
-                    "data_version": _NOTICE_DATA_VERSION,
-                    "quality_status": _NOTICE_QUALITY_STATUS,
-                    "permission_status": _NOTICE_PERMISSION_STATUS,
-                }).mappings().one())
-                duplicate = connection.execute(text("""
-                    SELECT stock_code, art_code, COUNT(*) AS identity_count
-                      FROM si_notice_eastmoney
-                     GROUP BY stock_code, art_code
-                    HAVING COUNT(*) <> 1
-                     LIMIT 1
-                """)).mappings().first()
-                batch_rows = connection.execute(text("""
-                    SELECT DISTINCT batch_id
-                      FROM si_notice_eastmoney
+                     ORDER BY stock_code
                 """)).mappings().all()
 
                 catalog_codes = [
@@ -7115,31 +7090,81 @@ def _validate_notice_history_repair_receipt(
                 if not catalog_set.issubset(requested_set):
                     return False, "notice history: frozen universe misses current catalog codes"
 
+                # Scan si_notice_eastmoney in bounded indexed stock_code chunks
+                # instead of 4 separate full-table scans that hit MySQL read timeouts.
+                persisted_codes = [
+                    str(row.get("stock_code") or "").strip()
+                    for row in distinct_code_rows
+                ]
                 counts_by_code: dict[str, int] = {}
                 current_codes: set[str] = set()
-                for row in grouped_rows:
-                    code = str(row.get("stock_code") or "").strip().zfill(6)
-                    qmt_code = str(row.get("qmt_code") or "").strip().upper()
-                    count = int(row.get("row_count") or 0)
-                    if (
-                        re.fullmatch(r"\d{6}", code) is None
-                        or code not in requested_set
-                        or qmt_code != to_qmt_symbol(code)
-                        or count <= 0
-                    ):
-                        return False, "notice history: persisted code or QMT identity is invalid"
-                    counts_by_code[code] = counts_by_code.get(code, 0) + count
-                    current_codes.add(code)
+                total_scanned = 0
+                invalid_row_count = 0
+                has_duplicate = False
+                invalid_batch_id = False
+                chunk_size = 100
+                for offset in range(0, len(persisted_codes), chunk_size):
+                    chunk = persisted_codes[offset:offset + chunk_size]
+                    placeholders = ", ".join(f":sc_{idx}" for idx in range(len(chunk)))
+                    chunk_rows = connection.execute(
+                        text(
+                            "SELECT stock_code, qmt_code, art_code, notice_date, title, "
+                            "association_validated, data_source, source_time, received_at, "
+                            "etl_sync_at, batch_id, data_version, quality_status, permission_status "
+                            "FROM si_notice_eastmoney "
+                            f"WHERE stock_code IN ({placeholders})"
+                        ),
+                        {f"sc_{idx}": code for idx, code in enumerate(chunk)},
+                    ).mappings().all()
+                    seen_pairs: set[tuple[str, str]] = set()
+                    for row in chunk_rows:
+                        total_scanned += 1
+                        code = str(row.get("stock_code") or "").strip().zfill(6)
+                        qmt_code = str(row.get("qmt_code") or "").strip().upper()
+                        if (
+                            re.fullmatch(r"\d{6}", code) is None
+                            or code not in requested_set
+                            or qmt_code != to_qmt_symbol(code)
+                        ):
+                            return False, "notice history: persisted code or QMT identity is invalid"
+                        counts_by_code[code] = counts_by_code.get(code, 0) + 1
+                        current_codes.add(code)
+                        art_code = str(row.get("art_code") or "").strip()
+                        pair = (code, art_code)
+                        if pair in seen_pairs:
+                            has_duplicate = True
+                        else:
+                            seen_pairs.add(pair)
+                        batch_id_val = str(row.get("batch_id") or "").strip()
+                        if not _is_hex(batch_id_val, 64):
+                            invalid_batch_id = True
+                        source_time = row.get("source_time")
+                        received_at = row.get("received_at")
+                        etl_sync_at = row.get("etl_sync_at")
+                        if (
+                            row.get("association_validated") != 1
+                            or row.get("notice_date") is None
+                            or not art_code
+                            or not str(row.get("title") or "").strip()
+                            or str(row.get("data_source") or "").strip() != _NOTICE_PROVIDER_ID
+                            or source_time is None
+                            or received_at is None
+                            or etl_sync_at is None
+                            or source_time > received_at
+                            or received_at != etl_sync_at
+                            or not batch_id_val
+                            or str(row.get("data_version") or "").strip() != _NOTICE_DATA_VERSION
+                            or str(row.get("quality_status") or "").strip() != _NOTICE_QUALITY_STATUS
+                            or str(row.get("permission_status") or "").strip() != _NOTICE_PERMISSION_STATUS
+                        ):
+                            invalid_row_count += 1
                 current_row_count = sum(counts_by_code.values())
                 if (
                     current_row_count <= 0
-                    or current_row_count != int(summary.get("row_count") or 0)
-                    or int(summary.get("invalid_row_count") or 0) != 0
-                    or duplicate is not None
-                    or any(
-                        not _is_hex(row.get("batch_id"), 64)
-                        for row in batch_rows
-                    )
+                    or current_row_count != total_scanned
+                    or invalid_row_count != 0
+                    or has_duplicate
+                    or invalid_batch_id
                 ):
                     return False, "notice history: full table provenance or identity is invalid"
 

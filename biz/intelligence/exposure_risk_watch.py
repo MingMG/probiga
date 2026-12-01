@@ -8,6 +8,7 @@ publishes the complete scope atomically into the existing PIT event ledger.
 from __future__ import annotations
 
 import json
+import re
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -214,6 +215,9 @@ def read_exposure_watch_checkpoint_progress(
     }
 
 
+_NON_STOCK_FUND_RE = re.compile(r"^(?:15|16|50|51|56|58)\d{4}$")
+
+
 def build_exposure_catalog(
     engine: Any,
     *,
@@ -222,7 +226,12 @@ def build_exposure_catalog(
 ) -> tuple[AnnouncementCatalog, dict[str, Any]]:
     """Bind the targeted scope to the immutable QMT instrument catalogue."""
 
-    codes = tuple(sorted(str(code).zfill(6) for code in exposure_sources))
+    all_codes = tuple(sorted(str(code).zfill(6) for code in exposure_sources))
+    excluded_non_stock_codes = sorted(
+        code for code in all_codes if _NON_STOCK_FUND_RE.fullmatch(code) is not None
+    )
+    excluded_set = set(excluded_non_stock_codes)
+    codes = tuple(code for code in all_codes if code not in excluded_set)
     with engine.connect() as connection:
         stock_catalog = load_stock_catalog(
             connection,
@@ -253,6 +262,8 @@ def build_exposure_catalog(
         "upstream_catalog_manifest_hash": stock_catalog.manifest_hash,
         "upstream_catalog_member_set_hash": stock_catalog.member_set_hash,
     }
+    if excluded_non_stock_codes:
+        scope["excluded_non_stock_codes"] = excluded_non_stock_codes
     scope_hash = canonical_hash(scope)
     catalog = AnnouncementCatalog(
         batch_id=f"exposure-scope-{scope_hash[:32]}",
