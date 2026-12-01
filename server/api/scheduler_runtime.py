@@ -10743,6 +10743,27 @@ def _task_history_finish(
             raise _TerminalPersistencePending("scheduler terminal post-commit readback differs")
         with _running_lock:
             _pending_terminal_writes.pop(str(run_uid), None)
+        if status in {"failed", "blocked", "timeout"}:
+            try:
+                from server.common.collection_alert import (
+                    notify_task_terminal_alert_best_effort,
+                )
+
+                notify_task_terminal_alert_best_effort(
+                    engine,
+                    identity=intent["identity"],
+                    status=status,
+                    duration=duration,
+                    exit_code=normalized_exit_code,
+                    output=persisted_output,
+                    observed_at=intent["observed_at"],
+                )
+            except Exception as alert_exc:
+                logger.warning(
+                    "Failed to dispatch collection alert for %s: %s",
+                    run_uid,
+                    type(alert_exc).__name__,
+                )
         if activation_receipt:
             try:
                 from server.api.routers.hot_data import (

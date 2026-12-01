@@ -336,6 +336,7 @@ def _fallback_announcement_adapter(
     provider_name: str,
     *,
     provider_factory=None,
+    engine=None,
 ):
     """Build one audited fallback transport without touching a browser UI."""
 
@@ -349,7 +350,12 @@ def _fallback_announcement_adapter(
     if provider_factory is not None:
         provider = provider_factory(selected)
     elif selected == "cninfo":
-        provider = CninfoMarketAnnouncementProvider()
+        resolver = None
+        if engine is not None:
+            from server.common.qmt_announcement_pit import load_verified_cninfo_org_ids
+
+            resolver = lambda missing: load_verified_cninfo_org_ids(engine, missing)
+        provider = CninfoMarketAnnouncementProvider(verified_org_id_resolver=resolver)
     elif selected == "eastmoney":
         provider = EastmoneyAnnouncementProvider()
     else:
@@ -2371,7 +2377,7 @@ def main(argv: list[str] | None = None, *, premarket_source: bool = False) -> in
                     execution_origin=execution_origin,
                 )
                 checkpoint_dir = _checkpoint_root(args.checkpoint_dir, target)
-                fallback = _fallback_announcement_adapter("cninfo")
+                fallback = _fallback_announcement_adapter("cninfo", engine=engine)
                 if os.name == "nt" and _is_production() and not manual_research:
                     progress = MinuteImportProgress(
                         run_id=validation_run_uid, total_units=len(catalog.codes), operation="historical_reconstruction",
@@ -2499,7 +2505,7 @@ def main(argv: list[str] | None = None, *, premarket_source: bool = False) -> in
                     fallback = None
                     try:
                         fallback = _fallback_announcement_adapter(
-                            args.fallback_provider
+                            args.fallback_provider, engine=engine
                         )
                         fallback_options = _announcement_capture_options(
                             fallback, engine=engine, no_resume=args.no_resume,

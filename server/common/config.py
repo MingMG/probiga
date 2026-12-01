@@ -86,6 +86,8 @@ class Settings(BaseSettings):
     wecom_news_webhook_url: str | None = None
     wecom_briefing_webhook_url: str | None = None
     wecom_intraday_webhook_url: str | None = None
+    wecom_collection_alert_webhook_url: str | None = None
+    qmt_alert_webhook_url: str | None = None
     deepseek_api_key: str | None = None
     deepseek_model: str = "deepseek-chat"
 
@@ -390,6 +392,8 @@ def get_wecom_webhook(kind: str = "default", required: bool = False) -> str:
       - news: WECOM_NEWS_WEBHOOK_URL, fallback to default
       - briefing: WECOM_BRIEFING_WEBHOOK_URL, fallback to default
       - intraday: WECOM_INTRADAY_WEBHOOK_URL, fallback to briefing/default
+      - collection_alert: WECOM_COLLECTION_ALERT_WEBHOOK_URL, fallback to
+        QMT_ALERT_WEBHOOK_URL/briefing/default
     """
     settings = get_settings()
     if kind == "news":
@@ -399,6 +403,13 @@ def get_wecom_webhook(kind: str = "default", required: bool = False) -> str:
     elif kind == "intraday":
         url = (
             settings.wecom_intraday_webhook_url
+            or settings.wecom_briefing_webhook_url
+            or settings.wecom_webhook_url
+        )
+    elif kind == "collection_alert":
+        url = (
+            settings.wecom_collection_alert_webhook_url
+            or settings.qmt_alert_webhook_url
             or settings.wecom_briefing_webhook_url
             or settings.wecom_webhook_url
         )

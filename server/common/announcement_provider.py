@@ -17,7 +17,7 @@ import random
 import re
 import threading
 import time
-from typing import Any, Callable, Mapping, Protocol
+from typing import Any, Callable, Mapping, Protocol, Sequence
 
 import pandas as pd
 
@@ -659,6 +659,7 @@ class CninfoMarketAnnouncementProvider:
         sleep_fn: Callable[[float], None] = time.sleep,
         monotonic_fn: Callable[[], float] = time.monotonic,
         jitter_fn: Callable[[float, float], float] = random.uniform,
+        verified_org_id_resolver: Callable[[Sequence[str]], Mapping[str, str]] | None = None,
     ) -> None:
         if int(page_size) != 30:
             raise ValueError("CNInfo per-stock page size must be 30")
@@ -691,8 +692,20 @@ class CninfoMarketAnnouncementProvider:
         self._master_raw_hash = ""
         self._master_member_set_hash = ""
         self._master_start_captured_at = ""
+        self._verified_org_id_resolver = verified_org_id_resolver
+        self._requested_catalog_codes: tuple[str, ...] = ()
+        self._supplemented_org_ids: dict[str, str] = {}
         self._fetched_codes: set[str] = set()
         self._fetched_lock = threading.Lock()
+
+    def prepare_catalog_codes(self, codes: Sequence[str]) -> None:
+        normalized = tuple(sorted({
+            str(code or "").strip().zfill(6)
+            for code in codes
+            if re.fullmatch(r"\d{6}", str(code or "").strip().zfill(6))
+        }))
+        with self._master_lock:
+            self._requested_catalog_codes = normalized
 
     def bind_capture_deadline(self, *, remaining_seconds: float) -> None:
         remaining = float(remaining_seconds)
@@ -900,6 +913,8 @@ class CninfoMarketAnnouncementProvider:
 
     def _security_master_snapshot(
         self,
+        *,
+        allow_resolve_missing: bool = False,
     ) -> tuple[dict[str, dict[str, str]], str, str, str, str]:
         body = self._request_json(
             "GET", self.security_master_endpoint, detail="security-master"
@@ -933,6 +948,38 @@ class CninfoMarketAnnouncementProvider:
                 "org_id": org_id,
                 "category": category,
             }
+        # CNInfo temporarily drops stocks undergoing ST-cap removal / renaming
+        # from szse_stock.json even though hisAnnouncement/query still serves
+        # their permanent orgId. Supplement only absent requested codes from
+        # previously committed, verified CNInfo receipts.
+        if (
+            allow_resolve_missing
+            and self._verified_org_id_resolver is not None
+            and self._requested_catalog_codes
+        ):
+            missing_codes = [
+                code for code in self._requested_catalog_codes if code not in master
+            ]
+            if missing_codes:
+                resolved = self._verified_org_id_resolver(missing_codes) or {}
+                supplemented: dict[str, str] = {}
+                for raw_code, raw_org_id in resolved.items():
+                    code = str(raw_code or "").strip().zfill(6)
+                    org_id = str(raw_org_id or "").strip()
+                    if (
+                        code in missing_codes
+                        and re.fullmatch(r"\d{6}", code) is not None
+                        and re.fullmatch(r"[A-Za-z0-9_-]{4,64}", org_id) is not None
+                    ):
+                        supplemented[code] = org_id
+                self._supplemented_org_ids = supplemented
+        for code, org_id in sorted(self._supplemented_org_ids.items()):
+            if code not in master:
+                master[code] = {
+                    "code": code,
+                    "org_id": org_id,
+                    "category": "verified_historical_fallback",
+                }
         manifest_hash = _canonical_hash({
             "schema": "probiga.cninfo-security-master.v1",
             "members": [master[code] for code in sorted(master)],
@@ -951,7 +998,7 @@ class CninfoMarketAnnouncementProvider:
         with self._master_lock:
             if self._master_by_code is None:
                 master, manifest_hash, raw_hash, member_set_hash, captured_at = (
-                    self._security_master_snapshot()
+                    self._security_master_snapshot(allow_resolve_missing=True)
                 )
                 self._master_by_code = master
                 self._master_start_hash = manifest_hash
@@ -1867,6 +1914,11 @@ class ProviderBackedAnnouncementAdapter:
     def connect(self, *, port: int, remember_if_success: bool) -> None:
         if remember_if_success is not False or not 1 <= int(port) <= 65535:
             raise RuntimeError("announcement fallback connection contract differs")
+
+    def prepare_catalog_codes(self, codes: Sequence[str]) -> None:
+        preparer = getattr(self._provider, "prepare_catalog_codes", None)
+        if callable(preparer):
+            preparer(codes)
 
     def capture_directory_identity(self) -> dict[str, str]:
         reader = getattr(self._provider, "capture_directory_identity", None)

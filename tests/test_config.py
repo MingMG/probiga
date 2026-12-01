@@ -80,6 +80,43 @@ class ConfigTest(unittest.TestCase):
             get_settings.cache_clear()
             self.assertEqual(get_wecom_webhook("intraday"), "https://default")
 
+    def test_wecom_collection_alert_prefers_dedicated_then_qmt_then_briefing(self):
+        with patch.dict(
+            os.environ,
+            {
+                "WECOM_WEBHOOK_URL": "https://default",
+                "WECOM_BRIEFING_WEBHOOK_URL": "https://briefing",
+                "QMT_ALERT_WEBHOOK_URL": "https://qmt-alert",
+                "WECOM_COLLECTION_ALERT_WEBHOOK_URL": "https://collection-alert",
+            },
+        ):
+            get_settings.cache_clear()
+            self.assertEqual(get_wecom_webhook("collection_alert"), "https://collection-alert")
+
+        with patch.dict(
+            os.environ,
+            {
+                "WECOM_WEBHOOK_URL": "https://default",
+                "WECOM_BRIEFING_WEBHOOK_URL": "https://briefing",
+                "QMT_ALERT_WEBHOOK_URL": "https://qmt-alert",
+                "WECOM_COLLECTION_ALERT_WEBHOOK_URL": "",
+            },
+        ):
+            get_settings.cache_clear()
+            self.assertEqual(get_wecom_webhook("collection_alert"), "https://qmt-alert")
+
+        with patch.dict(
+            os.environ,
+            {
+                "WECOM_WEBHOOK_URL": "https://default",
+                "WECOM_BRIEFING_WEBHOOK_URL": "https://briefing",
+                "QMT_ALERT_WEBHOOK_URL": "",
+                "WECOM_COLLECTION_ALERT_WEBHOOK_URL": "",
+            },
+        ):
+            get_settings.cache_clear()
+            self.assertEqual(get_wecom_webhook("collection_alert"), "https://briefing")
+
     def test_api_mysql_pool_config_uses_small_machine_defaults(self):
         with patch("server.common.config.get_settings", return_value=SimpleNamespace(
             api_mysql_pool_size=0,

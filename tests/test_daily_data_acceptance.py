@@ -266,6 +266,7 @@ def test_failed_acceptance_sends_one_actionable_alert(monkeypatch):
     assert "membership" in args[1]
     assert "rerun task 65" in args[1]
     assert kwargs["delivery_kind"] == "daily_data_acceptance"
+    assert kwargs["webhook_kind"] == "collection_alert"
 
 
 def test_successful_acceptance_stays_silent(monkeypatch):

@@ -496,6 +496,55 @@ def test_diagnostic_progress_atomic_publication_during_preflight(tmp_path: Path,
     assert (completed.returncode == 0) == (phase == "live" and temporary), completed.stderr
 
 
+@pytest.mark.parametrize("phase", ["live", "quiescent"])
+@pytest.mark.parametrize("scenario", ["bak_link", "bak_vanished", "tmp_present", "external_hardlink"])
+def test_atomic_checkpoint_backup_handling_during_preflight(
+    tmp_path: Path,
+    phase: str,
+    scenario: str,
+) -> None:
+    deploy = (ROOT / "deploy/production_deploy.sh").read_text(encoding="utf-8")
+    function = "prepare_probiga_job_log_root" if phase == "live" else "migrate_probiga_job_log_legacy_modes"
+    body = deploy.split(function + "() {", 1)[1].split("\n}\n", 1)[0]
+    script = body.split("<<'PY' || return 2\n", 1)[1].split("\nPY", 1)[0]
+    if phase == "live":
+        assert "atomic_checkpoint_tmp_re" in script
+        assert "has_live_checkpoint_backup" in script
+    else:
+        assert "atomic_checkpoint_tmp_re" not in script
+    if os.name != "posix" or not hasattr(os, "O_DIRECTORY"):
+        return
+    root = tmp_path / "jobs"
+    root.mkdir(mode=0o700)
+    root.chmod(0o700)
+    target = root / "target-turnover-snapshot-v1.json"
+    _write_job_log(target, 0o600)
+    bak_name = ".target-turnover-snapshot-v1.json.1166796.c3006fb89cee110691f6a0ec.bak"
+    tmp_name = ".target-turnover-snapshot-v1.json.1166796.c3006fb89cee110691f6a0ec.tmp"
+    if scenario == "bak_link":
+        os.link(target, root / bak_name)
+    elif scenario == "bak_vanished":
+        os.link(target, root / bak_name)
+        race = "original_lstat=os.lstat\ndef unlink_before_stat(name, *args, **kwargs):\n"
+        race += f" if name == {bak_name!r}:\n  os.unlink(name, dir_fd=kwargs['dir_fd'])\n"
+        race += " return original_lstat(name, *args, **kwargs)\nos.lstat=unlink_before_stat\n\n"
+        script = script.replace("directory_fd = os.open(", race + "directory_fd = os.open(", 1)
+    elif scenario == "tmp_present":
+        _write_job_log(root / tmp_name, 0o600)
+    elif scenario == "external_hardlink":
+        os.link(target, tmp_path / "outside.json")
+    completed = subprocess.run(
+        [sys.executable, "-I", "-", str(root), str(os.geteuid()), str(os.getegid())],
+        input=script,
+        text=True,
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    expected_ok = phase == "live" and scenario != "external_hardlink"
+    assert (completed.returncode == 0) == expected_ok, completed.stderr
+
+
 def test_job_log_legacy_modes_are_migrated_only_for_exact_allowlist(
     tmp_path: Path,
 ) -> None:

@@ -757,6 +757,39 @@ def test_cninfo_missing_catalog_member_never_becomes_empty_complete() -> None:
     )
 
 
+def test_cninfo_supplements_temporarily_omitted_stock_from_verified_historical_org_id() -> None:
+    master = _master("000001")
+    client = _Client(
+        masters=[master, master],
+        rows_by_code={
+            "000001": [_row("000001", 0)],
+            "000698": [_row("000698", 0)],
+        },
+    )
+    requested_missing: list[list[str]] = []
+
+    def resolver(missing: list[str]) -> dict[str, str]:
+        requested_missing.append(list(missing))
+        return {"000698": "org-000698"}
+
+    provider = CninfoMarketAnnouncementProvider(
+        client=client,
+        minimum_request_interval=0.0,
+        now_fn=lambda: datetime(2026, 12, 1, 22, 45, 0),
+        verified_org_id_resolver=resolver,
+    )
+    provider.prepare_catalog_codes(["000001", "000698"])
+    r1 = _fetch(provider, "000001")
+    r2 = _fetch(provider, "000698")
+    finalized = provider.finalize_receipts({"000001": r1.receipt, "000698": r2.receipt})
+    assert requested_missing == [["000698"]]
+    assert len(r2.rows) == 1
+    assert finalized["000698"]["org_id"] == "org-000698"
+    assert finalized["000698"]["query_stock_identity"] == "000698,org-000698"
+    assert finalized["000001"]["security_master_sha256"] == finalized["000698"]["security_master_sha256"]
+    assert finalized["000001"]["security_master_end_sha256"] == finalized["000698"]["security_master_sha256"]
+
+
 def test_cninfo_duplicate_across_pages_blocks_complete() -> None:
     rows = [_row("000001", index) for index in range(31)]
     rows[30]["announcementId"] = rows[0]["announcementId"]
