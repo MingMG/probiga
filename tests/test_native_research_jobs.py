@@ -261,11 +261,11 @@ def test_prepare_budget_uses_original_attempt_start_and_remains_bounded(monkeypa
     monkeypatch.setattr(native.signal,'setitimer',lambda _kind,seconds:timers.append(seconds),raising=False)
     monkeypatch.setattr(native.signal,'ITIMER_REAL',0,raising=False)
     monkeypatch.setattr(native.time,'monotonic',lambda:400)
-    assert native._atomic_prepare_deadline(100,arm_timer=True)==1000
+    assert native._atomic_prepare_deadline(100,arm_timer=True)==1900
     monkeypatch.setattr(native.time,'monotonic',lambda:700)
-    assert native._atomic_prepare_deadline(100,arm_timer=True)==1000
-    assert timers==[600,300]
-    monkeypatch.setattr(native.time,'monotonic',lambda:1000)
+    assert native._atomic_prepare_deadline(100,arm_timer=True)==1900
+    assert timers==[1500,1200]
+    monkeypatch.setattr(native.time,'monotonic',lambda:1900)
     with pytest.raises(native.NativeStepDeadline,match='PREPARE_ATTEMPT_DEADLINE'):
         native._atomic_prepare_deadline(100,arm_timer=False)
 

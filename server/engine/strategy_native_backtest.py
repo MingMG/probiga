@@ -764,9 +764,9 @@ def native_tick(engine):
 
 
 def _atomic_prepare_deadline(attempt_started, *, arm_timer):
-    # Preparation includes the announcement validator's existing 15-minute
-    # budget as well as verified input decoding and durable writes.
-    deadline = attempt_started + 900
+    # Preparation includes full-market announcement verification plus verified
+    # input decoding and durable writes under concurrent RDS load (30 min cap).
+    deadline = attempt_started + 1800
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise NativeStepDeadline('NATIVE_PREPARE_ATTEMPT_DEADLINE')
