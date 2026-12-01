@@ -56,6 +56,14 @@ _PAYMENT = re.compile(r"确保其资金账户在" + _DATE
 _ALLOTMENT = re.compile(r"获配后在" + _DATE + r"[（(]T\+2日[）)]缴纳认购资金")
 _SUBSCRIPTION = re.compile(r"(?:网上申购日(?:期)?|网下申购日与网上申购日同|(?:网上|网下)申购时间)"
                            r"为" + _DATE + r"[（(]T日[）)]")
+_ALLOCATION_RESULT = re.compile(
+    r"T\+3日" + _DATE + r"(?:[（(]周[一二三四五六日天][）)])?"
+    r"[^T]{0,40}确定最终配售结果"
+)
+_ISSUANCE_RESULT = re.compile(
+    r"T\+4日" + _DATE + r"(?:[（(]周[一二三四五六日天][）)])?"
+    r"[^T]{0,40}(?:刊登《发行结果公告》|募集资金划付发行人账户)"
+)
 
 
 class OfficialListingEvidenceError(RuntimeError):
@@ -90,7 +98,7 @@ def _issuance_through(source_text: str, *, stock_code: str) -> str:
     if (not _ISSUANCE_TITLE.search(compact[:240]) or set(_ISSUER_CODE.findall(compact)) != {stock_code}):
         raise ValueError("IPO issuance document security identity differs")
     milestones = []
-    for patterns in ((_PAYMENT, _ALLOTMENT), (_SUBSCRIPTION,)):
+    for patterns in ((_PAYMENT, _ALLOTMENT), (_SUBSCRIPTION,), (_ALLOCATION_RESULT,), (_ISSUANCE_RESULT,)):
         dates = {date(*(int(part) for part in m.groups()))
                  for pattern in patterns for m in pattern.finditer(compact)}
         if len(dates) > 1:
@@ -112,11 +120,16 @@ def _issuance_document_text(raw: bytes) -> str:
         if reader.is_encrypted:
             raise ValueError("encrypted PDF")
         pages, size = [], 0
-        for page in reader.pages[:16]:
+        for index, page in enumerate(reader.pages[:32]):
             part = page.extract_text() or ""
-            size += len(part.encode("utf-8")) + 1
-            if size > 256 * 1024 or "\ufffd" in part:
+            next_size = size + len(part.encode("utf-8")) + 1
+            if "\ufffd" in part:
                 raise ValueError("issuance extract is invalid")
+            if next_size > 256 * 1024:
+                if index < 16:
+                    raise ValueError("issuance extract is invalid")
+                break
+            size = next_size
             pages.append(part)
         return "\n".join(pages)
     except Exception as exc:
