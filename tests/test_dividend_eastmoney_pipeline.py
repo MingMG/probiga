@@ -392,3 +392,19 @@ def test_query_revision_hashes_mysql_uses_sorted_pk_tuple_in_without_full_histor
             seen_ids.append(params[f"e_{i}"])
     assert seen_ids == sorted(seen_ids)
 
+
+def test_validate_collection_avoids_redundant_canonicalization_and_matches_digest(monkeypatch):
+    item = collection([native("000001"), native("000002")], codes=("000001", "000002"))
+    assert d._digest_json_array(d._canonical_json(r) for r in item.rows) == d._digest(list(item.rows))
+    calls = []
+    orig = d.canonical_dividend_rows
+    def spy(items):
+        batch = list(items)
+        calls.append(len(batch))
+        return orig(batch)
+    monkeypatch.setattr(d, "canonical_dividend_rows", spy)
+    evidence = d.validate_collection(item)
+    assert len(calls) == 2
+    assert evidence["row_hash"] == d._digest(list(item.rows))
+
+
