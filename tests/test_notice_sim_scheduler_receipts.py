@@ -872,6 +872,89 @@ def test_notice_history_validation_aggregates_in_sql_without_row_pull(tmp_path, 
     assert not any("SELECT stock_code, qmt_code, art_code, notice_date, title" in sql for sql in notice_queries)
 
 
+def test_notice_history_validation_mysql_uses_pk_range_and_covering_index(tmp_path, monkeypatch):
+    engine, task, receipt, _ledger_path, started_at, finished_at = (
+        _history_scheduler_fixture(tmp_path, monkeypatch)
+    )
+    executed_sql: list[str] = []
+
+    class _FakeDialect:
+        name = "mysql"
+
+    class _MysqlAdapterConn:
+        dialect = _FakeDialect()
+
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def begin(self):
+            return self._inner.begin()
+
+        def execute(self, statement, params=None):
+            sql = str(statement)
+            executed_sql.append(sql)
+            # Translate MySQL-only syntax and SQLite implicit PK (rowid) for deterministic check.
+            sql = sql.replace(" FORCE INDEX (uk_notice_stock_art)", "")
+            sql = sql.replace("MIN(id)", "MIN(rowid)").replace("MAX(id)", "MAX(rowid)")
+            sql = sql.replace("WHERE id >= :id_lo AND id < :id_hi", "WHERE rowid >= :id_lo AND rowid < :id_hi")
+            sql = sql.replace(
+                "OR LOWER(TRIM(batch_id)) NOT REGEXP '^[0-9a-f]{64}$'",
+                "OR LOWER(TRIM(batch_id)) GLOB '*[^0-9a-f]*'",
+            )
+            return self._inner.execute(text(sql), params or {})
+
+    class _MysqlAdapterEngine:
+        def connect(self):
+            raw = engine.connect()
+            adapter = _MysqlAdapterConn(raw)
+
+            class _Ctx:
+                def __enter__(self):
+                    return adapter
+
+                def __exit__(self, exc_type, exc, tb):
+                    raw.close()
+                    return False
+
+            return _Ctx()
+
+    monkeypatch.setattr(
+        scheduler_validation,
+        "routed_read_engine",
+        lambda _sql, _eng: _MysqlAdapterEngine(),
+    )
+    result = scheduler_validation.validate_scheduler_task_result(
+        task,
+        engine=engine,
+        output=json.dumps(receipt, ensure_ascii=False, sort_keys=True),
+        started_at=started_at,
+        now=finished_at,
+    )
+    assert result.checked is True
+    assert result.ok is True, result.message
+    assert any("SELECT MIN(id) AS min_id, MAX(id) AS max_id FROM si_notice_eastmoney" in s for s in executed_sql)
+    assert any("WHERE id >= :id_lo AND id < :id_hi" in s and "GROUP BY stock_code" in s for s in executed_sql)
+    assert any("FORCE INDEX (uk_notice_stock_art)" in s and "COUNT(DISTINCT TRIM(art_code))" in s for s in executed_sql)
+
+    # Confirm MySQL path still rejects corrupted qmt_code.
+    with engine.begin() as connection:
+        connection.execute(text("UPDATE si_notice_eastmoney SET qmt_code='999999.SZ' WHERE stock_code='000001'"))
+    bad = scheduler_validation.validate_scheduler_task_result(
+        task,
+        engine=engine,
+        output=json.dumps(receipt, ensure_ascii=False, sort_keys=True),
+        started_at=started_at,
+        now=finished_at,
+    )
+    assert bad.checked is True and bad.ok is False and "QMT identity" in bad.message
+
+
 def _sim_engine():
     engine = _engine()
     with engine.begin() as connection:
