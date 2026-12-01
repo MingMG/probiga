@@ -21,6 +21,99 @@ from tools.fetch_sector_heat_east_daily import _source_timestamp
 
 _LOCK = Lock()
 _ZONE = ZoneInfo("Asia/Shanghai")
+_INTRADAY_RETENTION_DAYS = 7
+
+
+def _compact_intraday_rows(rows: list[dict]) -> list[list]:
+    compact = []
+    for row in rows:
+        try:
+            change_pct = float(row["f3"]) if row.get("f3") is not None else None
+        except (TypeError, ValueError):
+            change_pct = None
+        try:
+            inflow = float(row["f62"]) if row.get("f62") is not None else None
+        except (TypeError, ValueError):
+            inflow = None
+        try:
+            amount = float(row["f6"]) if row.get("f6") is not None else None
+        except (TypeError, ValueError):
+            amount = None
+        compact.append([
+            str(row.get("f12") or ""),
+            str(row.get("f14") or "").strip(),
+            round(change_pct, 2) if change_pct is not None else None,
+            round(inflow, 2) if inflow is not None else None,
+            round(amount, 2) if amount is not None else None,
+        ])
+    return compact
+
+
+def _record_intraday_minute(db: sqlite3.Connection, kind: int, selected: str, observed_at: datetime, rows: list[dict]) -> None:
+    stamps = [_source_timestamp(row.get("f124")) for row in rows]
+    valid_stamps = [s for s in stamps if s is not None and s.date().isoformat() == selected]
+    stamp = max(valid_stamps) if valid_stamps else observed_at
+    minute = stamp.strftime("%H:%M")
+    if minute < "09:25" or minute > "15:05":
+        return
+    compact_payload = json.dumps(_compact_intraday_rows(rows), ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    cutoff_day = (datetime.fromisoformat(selected).date() - timedelta(days=_INTRADAY_RETENTION_DAYS)).isoformat()
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS live_board_intraday ("
+        "kind TEXT NOT NULL, day TEXT NOT NULL, minute TEXT NOT NULL, "
+        "captured_at TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY (kind, day, minute))"
+    )
+    db.execute(
+        "INSERT OR REPLACE INTO live_board_intraday (kind, day, minute, captured_at, payload) VALUES (?,?,?,?,?)",
+        (str(kind), selected, minute, observed_at.isoformat(), compact_payload),
+    )
+    db.execute("DELETE FROM live_board_intraday WHERE kind=? AND day < ?", (str(kind), cutoff_day))
+
+
+def read_intraday_board_history(kind: int, selected: str) -> list[dict]:
+    """Read persisted 1-minute board trajectory for a trading day (kind=3 concept, kind=2 industry)."""
+    db_path = _path(create=False)
+    if not db_path.exists():
+        return []
+    with closing(sqlite3.connect(db_path, timeout=2)) as db:
+        has_table = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='live_board_intraday'"
+        ).fetchone()
+        points: list[dict] = []
+        if has_table:
+            rows = db.execute(
+                "SELECT minute, captured_at, payload FROM live_board_intraday WHERE kind=? AND day=? ORDER BY minute ASC",
+                (str(kind), selected),
+            ).fetchall()
+            for minute, captured_at, payload in rows:
+                try:
+                    items = json.loads(payload)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(items, list) and items:
+                    points.append({"minute": str(minute), "captured_at": str(captured_at), "rows": items})
+        if points:
+            return points
+        has_snap = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='live_board_snapshot'"
+        ).fetchone()
+        if not has_snap:
+            return []
+        snap = db.execute(
+            "SELECT day, captured_at, payload FROM live_board_snapshot WHERE kind=?",
+            (str(kind),),
+        ).fetchone()
+        if snap and snap[0] == selected:
+            try:
+                raw_rows = json.loads(snap[2])
+            except (TypeError, ValueError):
+                return []
+            if isinstance(raw_rows, list) and raw_rows:
+                stamps = [_source_timestamp(r.get("f124")) for r in raw_rows]
+                valid_stamps = [s for s in stamps if s is not None and s.date().isoformat() == selected]
+                minute = (max(valid_stamps) if valid_stamps else datetime.fromisoformat(snap[1])).strftime("%H:%M")
+                return [{"minute": minute, "captured_at": str(snap[1]), "rows": _compact_intraday_rows(raw_rows)}]
+        return []
 
 
 def _validate(rows, selected, now):
@@ -104,6 +197,7 @@ def read_live_boards(selected: str, *, now: datetime) -> dict:
                     digest = canonical_digest(rows)
                     with db:
                         db.execute("INSERT OR REPLACE INTO live_board_snapshot VALUES (?,?,?,?,?)", (str(kind), selected, now.isoformat(), digest, payload))
+                        _record_intraday_minute(db, kind, selected, now, rows)
                     check = db.execute("SELECT digest,payload FROM live_board_snapshot WHERE kind=?", (str(kind),)).fetchone()
                     if check != (digest, payload):
                         raise RuntimeError("sector_live: durable readback differs")

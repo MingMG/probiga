@@ -14,6 +14,63 @@ from tools.sync_eastmoney_concept_market import _resolved_curl_json
 
 _LOCK = Lock()
 _ZONE = ZoneInfo("Asia/Shanghai")
+_INTRADAY_RETENTION_DAYS = 7
+
+
+def _record_index_intraday_minute(db: sqlite3.Connection, selected: str, observed_at: datetime, normalized: list[dict]) -> None:
+    if not normalized:
+        return
+    stamps = []
+    for item in normalized:
+        try:
+            stamps.append(datetime.fromisoformat(str(item.get("as_of") or "")).replace(tzinfo=None))
+        except ValueError:
+            pass
+    stamp = max(stamps) if stamps else observed_at
+    minute = stamp.strftime("%H:%M")
+    if minute < "09:25" or minute > "15:05":
+        return
+    compact = [
+        [str(item["index_code"]), str(item["index_name"]), round(float(item["price"]), 2), round(float(item["change_pct"]), 2)]
+        for item in normalized
+    ]
+    cutoff_day = (datetime.fromisoformat(selected).date() - timedelta(days=_INTRADAY_RETENTION_DAYS)).isoformat()
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS live_index_intraday ("
+        "day TEXT NOT NULL, minute TEXT NOT NULL, captured_at TEXT NOT NULL, payload TEXT NOT NULL, "
+        "PRIMARY KEY (day, minute))"
+    )
+    db.execute(
+        "INSERT OR REPLACE INTO live_index_intraday (day, minute, captured_at, payload) VALUES (?,?,?,?)",
+        (selected, minute, observed_at.isoformat(), json.dumps(compact, ensure_ascii=False, allow_nan=False, separators=(",", ":"))),
+    )
+    db.execute("DELETE FROM live_index_intraday WHERE day < ?", (cutoff_day,))
+
+
+def read_intraday_index_history(selected: str) -> list[dict]:
+    """Read persisted 1-minute major index observations for a trading day."""
+    db_path = _path(create=False)
+    if not db_path.exists():
+        return []
+    with closing(sqlite3.connect(db_path, timeout=1)) as db:
+        has_table = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='live_index_intraday'"
+        ).fetchone()
+        if not has_table:
+            return []
+        rows = db.execute(
+            "SELECT minute, captured_at, payload FROM live_index_intraday WHERE day=? ORDER BY minute ASC",
+            (selected,),
+        ).fetchall()
+        points: list[dict] = []
+        for minute, captured_at, payload in rows:
+            try:
+                items = json.loads(payload)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(items, list) and items:
+                points.append({"minute": str(minute), "captured_at": str(captured_at), "rows": items})
+        return points
 
 
 def _fetch(names, timeout):
@@ -87,6 +144,7 @@ def read_live_indices(names, selected, *, now, deadline):
             payload, digest = json.dumps(rows, allow_nan=False), canonical_digest(rows)
             with db:
                 db.execute("INSERT OR REPLACE INTO live_index_snapshot VALUES (1,?,?,?,?)", (selected, observed_at.isoformat(), digest, payload))
+                _record_index_intraday_minute(db, selected, observed_at, normalized)
             if db.execute("SELECT digest,payload FROM live_index_snapshot WHERE slot=1").fetchone() != (digest, payload):
                 raise RuntimeError("index_live: durable readback differs")
             return normalized

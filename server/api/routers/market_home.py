@@ -1368,3 +1368,361 @@ def sector_heatmap(requested: str = Query(alias="date", pattern=r"^\d{4}-\d{2}-\
     if selected_day < now.date():
         return build_sector_heatmap(selected_day, now=now)
     raise HTTPException(status_code=503, detail="dashboard sector snapshot not published")
+
+
+_ROTATION_INDEX_NAMES = {
+    "000001": "上证指数",
+    "000300": "沪深300",
+    "399006": "创业板指",
+    "000852": "中证1000",
+}
+
+
+def _trading_minute_offset(hhmm: str) -> int:
+    try:
+        hour, minute = int(hhmm[:2]), int(hhmm[3:5])
+    except (TypeError, ValueError):
+        return 0
+    total = hour * 60 + minute
+    if total >= 13 * 60:
+        total -= 90  # exclude 11:30-13:00 lunch break
+    return total - (9 * 60 + 30)
+
+
+def build_sector_intraday_rotation(
+    selected: str,
+    *,
+    kind: str = "concept",
+    metric: str = "net_inflow",
+    window_min: int = 15,
+    extra: str = "",
+    now: datetime | None = None,
+) -> dict:
+    from server.common.index_live import read_intraday_index_history, read_live_indices
+    from server.common.sector_live import read_intraday_board_history, read_live_boards
+
+    now_dt = now or datetime.now(SHANGHAI).replace(tzinfo=None)
+    kind_key = "industry" if kind == "industry" else "concept"
+    kind_num = 2 if kind_key == "industry" else 3
+    metric_key = "change_pct" if metric == "change_pct" else "net_inflow"
+    win = window_min if window_min in (5, 15, 30, 60) else 15
+
+    board_points = read_intraday_board_history(kind_num, selected)
+    index_points = read_intraday_index_history(selected)
+
+    is_today_live = selected == now_dt.date().isoformat() and time(9, 25) <= now_dt.time() <= time(15, 10)
+    if is_today_live:
+        need_board = not board_points
+        if board_points:
+            try:
+                last_cap = datetime.fromisoformat(board_points[-1]["captured_at"])
+                need_board = (now_dt - last_cap).total_seconds() > 60
+            except ValueError:
+                need_board = True
+        if need_board:
+            try:
+                read_live_boards(selected, now=now_dt)
+                board_points = read_intraday_board_history(kind_num, selected)
+            except Exception as exc:
+                logger.warning("sector intraday rotation live board refresh skipped: %s", exc)
+        if not index_points or (
+            index_points
+            and (now_dt - datetime.fromisoformat(index_points[-1]["captured_at"])).total_seconds() > 60
+        ):
+            try:
+                read_live_indices(_ROTATION_INDEX_NAMES, selected, now=now_dt, deadline=monotonic() + 4)
+                index_points = read_intraday_index_history(selected)
+            except Exception as exc:
+                logger.warning("sector intraday rotation live index refresh skipped: %s", exc)
+
+    if not board_points:
+        return {
+            "status": "empty",
+            "trade_date": selected,
+            "kind": kind_key,
+            "kind_label": "行业板块" if kind_key == "industry" else "概念板块",
+            "metric": metric_key,
+            "window_min": win,
+            "as_of": None,
+            "point_count": 0,
+            "times": [],
+            "series": [],
+            "indices": [],
+            "pulse": {"base_minute": None, "latest_minute": None, "top_surge": [], "top_dump": []},
+            "timeline": [],
+            "all_boards": [],
+            "note": "当前尚无该交易日的盘中分钟轨迹（交易时段 09:25 起每分钟自动累积）。",
+        }
+
+    times = [pt["minute"] for pt in board_points]
+    latest_minute = times[-1]
+    latest_as_of = f"{selected} {latest_minute}"
+
+    # Build per-board time series indexed by minute position
+    board_meta: dict[str, str] = {}
+    board_inflow: dict[str, list[float | None]] = {}
+    board_change: dict[str, list[float | None]] = {}
+    n_pts = len(times)
+    for idx, pt in enumerate(board_points):
+        for item in pt["rows"]:
+            if not isinstance(item, list) or len(item) < 4:
+                continue
+            code, name, chg, inflow = str(item[0]), str(item[1]), item[2], item[3]
+            if not code or not name:
+                continue
+            board_meta[code] = name
+            if code not in board_inflow:
+                board_inflow[code] = [None] * n_pts
+                board_change[code] = [None] * n_pts
+            board_inflow[code][idx] = round(float(inflow) / 1e8, 2) if inflow is not None else None
+            board_change[code][idx] = round(float(chg), 2) if chg is not None else None
+
+    # Find pulse window baseline index
+    latest_offset = _trading_minute_offset(latest_minute)
+    base_idx = 0
+    for idx in range(n_pts - 1, -1, -1):
+        if latest_offset - _trading_minute_offset(times[idx]) >= win:
+            base_idx = idx
+            break
+    base_minute = times[base_idx]
+
+    def _latest_valid(vals: list[float | None]) -> float | None:
+        for v in reversed(vals):
+            if v is not None:
+                return v
+        return None
+
+    def _at_or_before(vals: list[float | None], target_idx: int) -> float | None:
+        for i in range(target_idx, -1, -1):
+            if vals[i] is not None:
+                return vals[i]
+        return None
+
+    snapshot_rows = []
+    for code, name in board_meta.items():
+        inf_vals = board_inflow[code]
+        chg_vals = board_change[code]
+        cur_inf = _latest_valid(inf_vals)
+        cur_chg = _latest_valid(chg_vals)
+        base_inf = _at_or_before(inf_vals, base_idx)
+        base_chg = _at_or_before(chg_vals, base_idx)
+        delta_inf = round(cur_inf - base_inf, 2) if (cur_inf is not None and base_inf is not None) else 0.0
+        delta_chg = round(cur_chg - base_chg, 2) if (cur_chg is not None and base_chg is not None) else 0.0
+        snapshot_rows.append({
+            "code": code,
+            "name": name,
+            "inflow_yi": cur_inf,
+            "change_pct": cur_chg,
+            "delta_inflow_yi": delta_inf,
+            "delta_change_pct": delta_chg,
+        })
+
+    # Choose default top inflow/outflow (or gainer/loser) + user pinned extra boards
+    valid_for_metric = [
+        r for r in snapshot_rows
+        if (r["inflow_yi"] if metric_key == "net_inflow" else r["change_pct"]) is not None
+    ]
+    valid_for_metric.sort(
+        key=lambda r: float(r["inflow_yi"] if metric_key == "net_inflow" else r["change_pct"]),
+        reverse=True,
+    )
+    top_pos = [
+        (r["code"], "in")
+        for r in valid_for_metric[:8]
+        if float(r["inflow_yi"] if metric_key == "net_inflow" else r["change_pct"]) > 0
+    ]
+    top_neg = [
+        (r["code"], "out")
+        for r in reversed(valid_for_metric[-5:])
+        if float(r["inflow_yi"] if metric_key == "net_inflow" else r["change_pct"]) < 0
+    ]
+    chosen_codes: list[tuple[str, str]] = []
+    seen_codes: set[str] = set()
+    for code, direction in top_pos + top_neg:
+        if code not in seen_codes:
+            seen_codes.add(code)
+            chosen_codes.append((code, direction))
+
+    extra_tokens = [tok.strip() for tok in str(extra or "").split(",") if tok.strip()]
+    added_extra = 0
+    for tok in extra_tokens:
+        if added_extra >= 8:
+            break
+        matched = None
+        for r in valid_for_metric:
+            if r["code"] == tok or r["name"] == tok:
+                matched = r
+                break
+        if matched is None:
+            for r in valid_for_metric:
+                if tok in r["name"]:
+                    matched = r
+                    break
+        if matched and matched["code"] not in seen_codes:
+            seen_codes.add(matched["code"])
+            chosen_codes.append((matched["code"], "pinned"))
+            added_extra += 1
+
+    row_by_code = {r["code"]: r for r in snapshot_rows}
+    series = []
+    for code, direction in chosen_codes:
+        r = row_by_code[code]
+        series.append({
+            "code": code,
+            "name": r["name"],
+            "direction": direction,
+            "latest_inflow_yi": r["inflow_yi"],
+            "latest_change_pct": r["change_pct"],
+            "delta_inflow_yi": r["delta_inflow_yi"],
+            "delta_change_pct": r["delta_change_pct"],
+            "inflow_values": board_inflow[code],
+            "change_values": board_change[code],
+        })
+
+    # Pulse rankings (recent window_min delta)
+    pulse_valid = [r for r in snapshot_rows if r["inflow_yi"] is not None]
+    pulse_by_inflow = sorted(pulse_valid, key=lambda r: r["delta_inflow_yi"], reverse=True)
+    top_surge = [r for r in pulse_by_inflow[:8] if r["delta_inflow_yi"] > 0]
+    top_dump = [r for r in reversed(pulse_by_inflow[-8:]) if r["delta_inflow_yi"] < 0]
+
+    # Align major indices to board times
+    idx_by_minute: dict[str, dict[str, tuple[float, float]]] = {}
+    for pt in index_points:
+        minute_map: dict[str, tuple[float, float]] = {}
+        for item in pt["rows"]:
+            if isinstance(item, list) and len(item) >= 4:
+                minute_map[str(item[0])] = (float(item[2]), float(item[3]))
+        idx_by_minute[pt["minute"]] = minute_map
+    idx_minutes_sorted = sorted(idx_by_minute.keys())
+
+    indices_payload = []
+    sh_series: list[float | None] = []
+    for code, label in _ROTATION_INDEX_NAMES.items():
+        chg_series: list[float | None] = []
+        latest_price = None
+        latest_chg = None
+        ptr = 0
+        last_seen: tuple[float, float] | None = None
+        for t in times:
+            while ptr < len(idx_minutes_sorted) and idx_minutes_sorted[ptr] <= t:
+                val = idx_by_minute[idx_minutes_sorted[ptr]].get(code)
+                if val is not None:
+                    last_seen = val
+                ptr += 1
+            if last_seen is not None:
+                latest_price, latest_chg = last_seen
+                chg_series.append(round(last_seen[1], 2))
+            else:
+                chg_series.append(None)
+        if code == "000001":
+            sh_series = chg_series
+        indices_payload.append({
+            "code": code,
+            "name": label,
+            "price": latest_price,
+            "change_pct": latest_chg,
+            "change_values": chg_series,
+        })
+
+    # Build rotation relay timeline buckets (every win trading minutes)
+    timeline = []
+    if n_pts >= 2:
+        buckets: list[tuple[int, int]] = []
+        cur_start = 0
+        cur_bucket_id = _trading_minute_offset(times[0]) // win
+        for i in range(1, n_pts):
+            b_id = _trading_minute_offset(times[i]) // win
+            if b_id != cur_bucket_id:
+                buckets.append((cur_start, i - 1))
+                cur_start = i - 1
+                cur_bucket_id = b_id
+        buckets.append((cur_start, n_pts - 1))
+
+        for s_idx, e_idx in reversed(buckets):
+            if e_idx <= s_idx:
+                continue
+            deltas = []
+            for code, name in board_meta.items():
+                v_start = _at_or_before(board_inflow[code], s_idx)
+                v_end = _at_or_before(board_inflow[code], e_idx)
+                if v_start is None or v_end is None:
+                    continue
+                d_val = round(v_end - v_start, 2)
+                c_start = _at_or_before(board_change[code], s_idx)
+                c_end = _at_or_before(board_change[code], e_idx)
+                d_chg = round(c_end - c_start, 2) if (c_start is not None and c_end is not None) else None
+                deltas.append((code, name, d_val, d_chg))
+            deltas.sort(key=lambda x: x[2], reverse=True)
+            leaders = [
+                {"code": c, "name": n, "delta_inflow_yi": d, "delta_change_pct": dc}
+                for c, n, d, dc in deltas[:3]
+                if d > 0
+            ]
+            laggards = [
+                {"code": c, "name": n, "delta_inflow_yi": d, "delta_change_pct": dc}
+                for c, n, d, dc in reversed(deltas[-2:])
+                if d < 0
+            ]
+            sh_delta = None
+            if s_idx < len(sh_series) and e_idx < len(sh_series) and sh_series[s_idx] is not None and sh_series[e_idx] is not None:
+                sh_delta = round(sh_series[e_idx] - sh_series[s_idx], 2)
+            timeline.append({
+                "start": times[s_idx],
+                "end": times[e_idx],
+                "sh_delta_pct": sh_delta,
+                "leaders": leaders,
+                "laggards": laggards,
+            })
+
+    all_boards = sorted(
+        [
+            [r["code"], r["name"], r["change_pct"], r["inflow_yi"], r["delta_inflow_yi"]]
+            for r in snapshot_rows
+            if r["inflow_yi"] is not None or r["change_pct"] is not None
+        ],
+        key=lambda x: (x[3] if x[3] is not None else -1e9),
+        reverse=True,
+    )
+
+    return {
+        "status": "ok",
+        "trade_date": selected,
+        "kind": kind_key,
+        "kind_label": "行业板块" if kind_key == "industry" else "概念板块",
+        "metric": metric_key,
+        "window_min": win,
+        "as_of": latest_as_of,
+        "point_count": n_pts,
+        "times": times,
+        "series": series,
+        "indices": indices_payload,
+        "pulse": {
+            "base_minute": base_minute,
+            "latest_minute": latest_minute,
+            "top_surge": top_surge,
+            "top_dump": top_dump,
+        },
+        "timeline": timeline[:16],
+        "all_boards": all_boards,
+        "note": f"东财盘中实时观测 · 已记录 {n_pts} 个分钟点（最新 {latest_minute}）",
+    }
+
+
+@router.get("/monitor/sector-intraday-rotation")
+def sector_intraday_rotation(
+    requested: str | None = Query(default=None, alias="date", pattern=r"^\d{4}-\d{2}-\d{2}$"),
+    kind: str = Query(default="concept", pattern=r"^(concept|industry)$"),
+    metric: str = Query(default="net_inflow", pattern=r"^(net_inflow|change_pct)$"),
+    window_min: int = Query(default=15, ge=5, le=60),
+    extra: str = Query(default=""),
+) -> dict:
+    now = datetime.now(SHANGHAI).replace(tzinfo=None)
+    selected = requested or now.date().isoformat()
+    return build_sector_intraday_rotation(
+        selected,
+        kind=kind,
+        metric=metric,
+        window_min=window_min,
+        extra=extra,
+        now=now,
+    )

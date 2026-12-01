@@ -53,6 +53,7 @@
         ACTIVE_TAB = String(tabId || '');
         window._activeTab = ACTIVE_TAB;
         if (previousTab === 'workbench' && ACTIVE_TAB !== 'workbench' && window.MarketHome) window.MarketHome.stop();
+        if (previousTab === 'intraday-flow' && ACTIVE_TAB !== 'intraday-flow' && window.IntradayFlowRotation) window.IntradayFlowRotation.stop();
         if (previousTab === 'market-context' && ACTIVE_TAB !== 'market-context' && window.MarketWorkbench) window.MarketWorkbench.stop();
         if (previousTab === 'trading-day' && ACTIVE_TAB !== 'trading-day' && window.TradingDayDesk) window.TradingDayDesk.stop();
         if (previousTab === 'qmt-strategy-results' && ACTIVE_TAB !== 'qmt-strategy-results' && window.QmtStrategyResults) window.QmtStrategyResults.stop();
@@ -6995,6 +6996,13 @@
 
     /* ===== Tabs ===== */
     var LOADERS = {
+        'intraday-flow': function (d, c) {
+            return window.IntradayFlowRotation.load(d, c, {
+                request:fetchRawJsonWithTimeout,
+                isActive:function(){return activeTabId() === 'intraday-flow';},
+                status:setStatus
+            });
+        },
         'engineering-acceptance': function (d, c) {
             return window.ProjectWorkflow.load(c, {
                 request:fetchRawJsonWithTimeout,
@@ -8499,6 +8507,7 @@
     /* ===== 功能导航 ===== */
     var APP_NAV = [
         {id:'desk', group:'今日工作台', items:[
+            {id:'intraday-flow', icon:'🌊', label:'盘中资金轮动'},
             {id:'workbench', icon:'◉', label:'A股大看板'},
             {id:'trading-day', icon:'◷', label:'今日看盘'},
             {id:'command', icon:'🧭', label:'智能决策'},
