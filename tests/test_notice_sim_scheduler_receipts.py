@@ -846,6 +846,32 @@ def test_notice_history_rejects_tampered_protected_ledger(
     assert "protected COMPLETE ledger is invalid" in result.message
 
 
+def test_notice_history_validation_aggregates_in_sql_without_row_pull(tmp_path, monkeypatch):
+    from sqlalchemy import event
+
+    engine, task, receipt, _ledger_path, started_at, finished_at = (
+        _history_scheduler_fixture(tmp_path, monkeypatch)
+    )
+    executed_sql: list[str] = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def _record(_conn, _cursor, statement, _params, _ctx, _many):
+        executed_sql.append(statement)
+
+    result = scheduler_validation.validate_scheduler_task_result(
+        task,
+        engine=engine,
+        output=json.dumps(receipt, ensure_ascii=False, sort_keys=True),
+        started_at=started_at,
+        now=finished_at,
+    )
+    assert result.checked is True
+    assert result.ok is True
+    notice_queries = [sql for sql in executed_sql if "si_notice_eastmoney" in sql]
+    assert any("GROUP BY stock_code" in sql and "COUNT(*)" in sql for sql in notice_queries)
+    assert not any("SELECT stock_code, qmt_code, art_code, notice_date, title" in sql for sql in notice_queries)
+
+
 def _sim_engine():
     engine = _engine()
     with engine.begin() as connection:

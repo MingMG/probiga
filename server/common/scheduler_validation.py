@@ -7090,74 +7090,127 @@ def _validate_notice_history_repair_receipt(
                 if not catalog_set.issubset(requested_set):
                     return False, "notice history: frozen universe misses current catalog codes"
 
-                # Scan si_notice_eastmoney in bounded indexed stock_code chunks
-                # instead of 4 separate full-table scans that hit MySQL read timeouts.
-                persisted_codes = [
-                    str(row.get("stock_code") or "").strip()
+                # Aggregate si_notice_eastmoney in SQL per small indexed stock_code chunk
+                # so the scheduler daemon never loads 200k+ historical rows (~650 MiB) into RAM.
+                raw_persisted_codes = [
+                    str(row.get("stock_code") or "")
                     for row in distinct_code_rows
                 ]
+                norm_by_raw: dict[str, str] = {}
+                raws_by_norm: dict[str, list[str]] = {}
+                for raw_code in raw_persisted_codes:
+                    norm_code = raw_code.strip().zfill(6)
+                    if (
+                        re.fullmatch(r"\d{6}", norm_code) is None
+                        or norm_code not in requested_set
+                    ):
+                        return False, "notice history: persisted code or QMT identity is invalid"
+                    norm_by_raw[raw_code] = norm_code
+                    raws_by_norm.setdefault(norm_code, []).append(raw_code)
                 counts_by_code: dict[str, int] = {}
                 current_codes: set[str] = set()
                 total_scanned = 0
                 invalid_row_count = 0
                 has_duplicate = False
                 invalid_batch_id = False
-                chunk_size = 100
-                for offset in range(0, len(persisted_codes), chunk_size):
-                    chunk = persisted_codes[offset:offset + chunk_size]
+                is_mysql = connection.dialect.name == "mysql"
+                batch_expr = (
+                    "SUM(CASE WHEN batch_id IS NULL OR LENGTH(TRIM(batch_id)) != 64 "
+                    "OR LOWER(TRIM(batch_id)) NOT REGEXP '^[0-9a-f]{64}$' THEN 1 ELSE 0 END) AS invalid_batch_count"
+                    if is_mysql
+                    else "0 AS invalid_batch_count"
+                )
+                chunk_size = 20 if is_mysql else 100
+                for offset in range(0, len(raw_persisted_codes), chunk_size):
+                    chunk = raw_persisted_codes[offset:offset + chunk_size]
                     placeholders = ", ".join(f":sc_{idx}" for idx in range(len(chunk)))
-                    chunk_rows = connection.execute(
+                    params: dict[str, Any] = {
+                        f"sc_{idx}": code for idx, code in enumerate(chunk)
+                    }
+                    params.update({
+                        "provider_id": _NOTICE_PROVIDER_ID,
+                        "data_version": _NOTICE_DATA_VERSION,
+                        "quality_status": _NOTICE_QUALITY_STATUS,
+                        "permission_status": _NOTICE_PERMISSION_STATUS,
+                    })
+                    agg_rows = connection.execute(
                         text(
-                            "SELECT stock_code, qmt_code, art_code, notice_date, title, "
-                            "association_validated, data_source, source_time, received_at, "
-                            "etl_sync_at, batch_id, data_version, quality_status, permission_status "
+                            "SELECT stock_code, "
+                            "COUNT(*) AS row_count, "
+                            "COUNT(DISTINCT TRIM(art_code)) AS distinct_art_count, "
+                            "COUNT(DISTINCT UPPER(TRIM(qmt_code))) AS distinct_qmt_count, "
+                            "MIN(UPPER(TRIM(qmt_code))) AS min_qmt_code, "
+                            "SUM(CASE WHEN qmt_code IS NULL THEN 1 ELSE 0 END) AS null_qmt_count, "
+                            "SUM(CASE WHEN "
+                            "association_validated IS NULL OR association_validated != 1 "
+                            "OR notice_date IS NULL "
+                            "OR art_code IS NULL OR TRIM(art_code) = '' "
+                            "OR title IS NULL OR TRIM(title) = '' "
+                            "OR data_source IS NULL OR TRIM(data_source) != :provider_id "
+                            "OR source_time IS NULL "
+                            "OR received_at IS NULL "
+                            "OR etl_sync_at IS NULL "
+                            "OR source_time > received_at "
+                            "OR received_at != etl_sync_at "
+                            "OR batch_id IS NULL OR TRIM(batch_id) = '' "
+                            "OR data_version IS NULL OR TRIM(data_version) != :data_version "
+                            "OR quality_status IS NULL OR TRIM(quality_status) != :quality_status "
+                            "OR permission_status IS NULL OR TRIM(permission_status) != :permission_status "
+                            "THEN 1 ELSE 0 END) AS invalid_row_count, "
+                            f"{batch_expr} "
                             "FROM si_notice_eastmoney "
-                            f"WHERE stock_code IN ({placeholders})"
+                            f"WHERE stock_code IN ({placeholders}) "
+                            "GROUP BY stock_code"
                         ),
-                        {f"sc_{idx}": code for idx, code in enumerate(chunk)},
+                        params,
                     ).mappings().all()
-                    seen_pairs: set[tuple[str, str]] = set()
-                    for row in chunk_rows:
-                        total_scanned += 1
-                        code = str(row.get("stock_code") or "").strip().zfill(6)
-                        qmt_code = str(row.get("qmt_code") or "").strip().upper()
+                    for agg in agg_rows:
+                        raw_code = str(agg.get("stock_code") or "")
+                        norm_code = norm_by_raw.get(raw_code, raw_code.strip().zfill(6))
+                        row_count = int(agg.get("row_count") or 0)
+                        distinct_art_count = int(agg.get("distinct_art_count") or 0)
+                        distinct_qmt_count = int(agg.get("distinct_qmt_count") or 0)
+                        min_qmt_code = str(agg.get("min_qmt_code") or "")
+                        null_qmt_count = int(agg.get("null_qmt_count") or 0)
                         if (
-                            re.fullmatch(r"\d{6}", code) is None
-                            or code not in requested_set
-                            or qmt_code != to_qmt_symbol(code)
+                            null_qmt_count > 0
+                            or distinct_qmt_count != 1
+                            or min_qmt_code != to_qmt_symbol(norm_code)
                         ):
                             return False, "notice history: persisted code or QMT identity is invalid"
-                        counts_by_code[code] = counts_by_code.get(code, 0) + 1
-                        current_codes.add(code)
-                        art_code = str(row.get("art_code") or "").strip()
-                        pair = (code, art_code)
-                        if pair in seen_pairs:
+                        total_scanned += row_count
+                        counts_by_code[norm_code] = counts_by_code.get(norm_code, 0) + row_count
+                        current_codes.add(norm_code)
+                        if distinct_art_count != row_count:
                             has_duplicate = True
-                        else:
-                            seen_pairs.add(pair)
-                        batch_id_val = str(row.get("batch_id") or "").strip()
-                        if not _is_hex(batch_id_val, 64):
+                        invalid_row_count += int(agg.get("invalid_row_count") or 0)
+                        if int(agg.get("invalid_batch_count") or 0) > 0:
                             invalid_batch_id = True
-                        source_time = row.get("source_time")
-                        received_at = row.get("received_at")
-                        etl_sync_at = row.get("etl_sync_at")
-                        if (
-                            row.get("association_validated") != 1
-                            or row.get("notice_date") is None
-                            or not art_code
-                            or not str(row.get("title") or "").strip()
-                            or str(row.get("data_source") or "").strip() != _NOTICE_PROVIDER_ID
-                            or source_time is None
-                            or received_at is None
-                            or etl_sync_at is None
-                            or source_time > received_at
-                            or received_at != etl_sync_at
-                            or not batch_id_val
-                            or str(row.get("data_version") or "").strip() != _NOTICE_DATA_VERSION
-                            or str(row.get("quality_status") or "").strip() != _NOTICE_QUALITY_STATUS
-                            or str(row.get("permission_status") or "").strip() != _NOTICE_PERMISSION_STATUS
-                        ):
-                            invalid_row_count += 1
+                    if not is_mysql:
+                        batch_rows = connection.execute(
+                            text(
+                                "SELECT DISTINCT batch_id FROM si_notice_eastmoney "
+                                f"WHERE stock_code IN ({placeholders})"
+                            ),
+                            {f"sc_{idx}": code for idx, code in enumerate(chunk)},
+                        ).scalars().all()
+                        if any(not _is_hex(str(val or "").strip(), 64) for val in batch_rows):
+                            invalid_batch_id = True
+                for norm_code, colliding_raws in raws_by_norm.items():
+                    if len(colliding_raws) > 1:
+                        ph = ", ".join(f":cr_{i}" for i in range(len(colliding_raws)))
+                        distinct_cnt = int(
+                            connection.execute(
+                                text(
+                                    "SELECT COUNT(DISTINCT TRIM(art_code)) FROM si_notice_eastmoney "
+                                    f"WHERE stock_code IN ({ph})"
+                                ),
+                                {f"cr_{i}": code for i, code in enumerate(colliding_raws)},
+                            ).scalar()
+                            or 0
+                        )
+                        if distinct_cnt != counts_by_code.get(norm_code, 0):
+                            has_duplicate = True
                 current_row_count = sum(counts_by_code.values())
                 if (
                     current_row_count <= 0
