@@ -580,3 +580,15 @@ def test_scheduler_alert_lane_binding_change_requires_coordinated_release(repo):
     assert "schema_contract_changed" in result["reason_codes"]
     assert result["base_contract_sha256"] != result["contract_sha256"]
 
+
+def test_official_listing_evidence_change_requires_coordinated_windows_release(repo):
+    path = "server/common/official_listing_evidence.py"
+    repo.write(path, "ISSUANCE_DAYS = 2\n")
+    base = repo.commit()
+    repo.write(path, "ISSUANCE_DAYS = 4\n")
+    target = repo.commit()
+    result = repo.classify(target, base=base)
+    assert result["scope"] == "COORDINATED"
+    assert "windows_runtime_changed" in result["reason_codes"]
+    assert path in result["windows_runtime_changed_paths"]
+

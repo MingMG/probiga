@@ -95,6 +95,8 @@ def run_with_diagnostics(engine):
 
 def main() -> int:
     load_project_env()
+    # Avoid repeated 15s MAX_EXECUTION_TIME splits on 160-ID announcement revision batches.
+    os.environ.setdefault("PROBIGA_ANNOUNCEMENT_REVISION_QUERY_BATCH_SIZE", "40")
     logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s %(message)s")
     engine = create_batch_engine(pool_timeout=5,
         connect_args={'connect_timeout': 8, 'read_timeout': 15, 'write_timeout': 10})

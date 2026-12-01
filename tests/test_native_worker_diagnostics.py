@@ -74,6 +74,25 @@ def test_idle_planner_enqueues_without_direct_native_execution(monkeypatch,capsy
     assert json.loads(capsys.readouterr().out)['native_submissions']['business_started'] is False
 
 
+def test_worker_defaults_announcement_revision_batch_size_to_40_without_overriding_env(monkeypatch):
+    import os
+    from types import SimpleNamespace
+    monkeypatch.delenv('PROBIGA_ANNOUNCEMENT_REVISION_QUERY_BATCH_SIZE', raising=False)
+    monkeypatch.setattr(worker, 'load_project_env', lambda: None)
+    monkeypatch.setattr(worker, 'create_batch_engine', lambda **_kwargs: SimpleNamespace(dispose=lambda: None))
+    seen = []
+    monkeypatch.setattr(worker, 'run_with_diagnostics', lambda _engine: (
+        seen.append(os.environ.get('PROBIGA_ANNOUNCEMENT_REVISION_QUERY_BATCH_SIZE')),
+        {'status': 'COMPLETE'},
+    )[1])
+    assert worker.main() == 0
+    assert seen == ['40']
+
+    monkeypatch.setenv('PROBIGA_ANNOUNCEMENT_REVISION_QUERY_BATCH_SIZE', '25')
+    assert worker.main() == 0
+    assert seen == ['40', '25']
+
+
 def test_worker_connection_ends_when_mysql_accepts_without_sending_a_greeting():
     import socket
     import subprocess

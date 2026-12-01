@@ -262,6 +262,8 @@ _WINDOWS_RUNTIME_FILES = (
     "server/common/historical_daily_bar_evidence.py",
     "server/common/historical_suspension_evidence.py",
     "server/common/official_historical_daily_evidence.py",
+    # import_qmt_datadir_daily resolves official pre-listing IPO disclosures on Windows.
+    "server/common/official_listing_evidence.py",
     "server/common/qmt_post_close_block_evidence.py",
     "server/common/qmt_daily_market_truth.py",
     "server/common/qmt_datadir_daily_coverage.py",
