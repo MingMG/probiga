@@ -108,7 +108,7 @@ DEFAULT_OVERLAP_DAYS = 3
 DEFAULT_BATCH_SIZE = 100
 # The provider is queried per issuer. Keep a full-market capture resumable and
 # reserve a separate window for the final anchor, validation and atomic write.
-HISTORICAL_RECONSTRUCTION_BUDGET = timedelta(hours=2)
+HISTORICAL_RECONSTRUCTION_BUDGET = timedelta(hours=4)
 HISTORICAL_RECONSTRUCTION_PUBLISH_RESERVE = timedelta(minutes=15)
 HISTORICAL_CAPTURE_DEADLINE = "QMT_ANNOUNCEMENT_RECONSTRUCTION_CAPTURE_DEADLINE"
 HISTORICAL_PUBLISH_DEADLINE = "QMT_ANNOUNCEMENT_RECONSTRUCTION_PUBLISH_DEADLINE"
@@ -4183,6 +4183,10 @@ def _publish_batch(
 
     def bindings_by_stock(connection: Any) -> Iterator[tuple[str, list[dict[str, str]]]]:
         nonlocal db_phase
+        # Write all event revisions before coverage rows so the smaller event table
+        # stays hot in InnoDB's buffer pool instead of getting evicted every batch
+        # by the multi-GB coverage table.
+        all_bindings: list[tuple[str, list[dict[str, str]]]] = []
         for offset in range(0, len(catalog.codes), DEFAULT_BATCH_SIZE):
             codes = catalog.codes[offset:offset + DEFAULT_BATCH_SIZE]
             db_phase = "event_revision_write"
@@ -4191,15 +4195,22 @@ def _publish_batch(
                 known_at=received_at, received_at=received_at,
                 source=source_name, batch_id=batch_id,
             ))
-            db_phase = "coverage_write"
             for code in codes:
-                yield code, [
-                    {
-                        "revision_id": receipt.revision_id,
-                        "content_hash": receipt.content_hash,
-                    }
-                    for receipt in islice(event_receipts, len(results[code]))
-                ]
+                all_bindings.append((
+                    code,
+                    [
+                        {
+                            "revision_id": receipt.revision_id,
+                            "content_hash": receipt.content_hash,
+                        }
+                        for receipt in islice(event_receipts, len(results[code]))
+                    ],
+                ))
+        db_phase = "coverage_write"
+        for index, (code, bindings) in enumerate(all_bindings):
+            if deadline_monotonic is not None or index % 100 == 0:
+                check_deadline(f"db-coverage:{index}")
+            yield code, bindings
 
     def coverage_arguments(connection: Any) -> Iterator[dict[str, Any]]:
         for code, bindings in bindings_by_stock(connection):

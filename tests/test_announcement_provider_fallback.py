@@ -2867,3 +2867,72 @@ def test_historical_reconstruction_retry_resumes_same_sealed_checkpoint(
     complete = json.loads((finished / "complete.json").read_text(encoding="utf-8"))
     assert complete["batch_id"] == finished.name
     assert complete["publication_batch_id"] == result["batch_id"] != finished.name
+
+
+def test_historical_reconstruction_writes_all_events_before_coverages_and_has_4h_budget(
+    tmp_path, monkeypatch
+):
+    from sqlalchemy import event
+    import server.common.qmt_announcement_pit as announcement
+
+    assert announcement.HISTORICAL_RECONSTRUCTION_BUDGET == timedelta(hours=4)
+    target = date(2026, 9, 10)
+    started = datetime.now(announcement.SHANGHAI).replace(tzinfo=None, microsecond=0)
+    codes = tuple(f"{i:06d}" for i in range(1, 5))
+    catalog = AnnouncementCatalog(
+        batch_id="catalog-phase-order",
+        manifest_hash="a" * 64,
+        member_set_hash="b" * 64,
+        codes=codes,
+        qmt_by_code={code: f"{code}.SZ" for code in codes},
+    )
+    authority = _historical_authority(catalog, target)
+    authority["qmt_daily_truth"].update(decision_known_at=started.isoformat(), manifest_hash="d" * 64)
+    authority["qmt_daily_truth_sha256"] = pit_canonical_hash(authority["qmt_daily_truth"])
+    client = _Client(
+        masters=[_master(*codes)],
+        rows_by_code={code: [_row_on_date(code, 0, target)] for code in codes},
+    )
+    provider = CninfoMarketAnnouncementProvider(
+        client=client, minimum_request_interval=0,
+        now_fn=lambda: started + timedelta(seconds=5),
+    )
+    monkeypatch.setattr(announcement, "DEFAULT_BATCH_SIZE", 2)
+    monkeypatch.setenv("PROBIGA_JOB_LOG_ROOT", str(tmp_path / "jobs"))
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    ensure_pit_fact_schema(engine)
+
+    write_tables: list[str] = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def _record(_conn, _cursor, statement, _params, _ctx, _many):
+        sql = str(statement)
+        if "INSERT INTO st_pit_event_revision" in sql:
+            write_tables.append("event")
+        elif "INSERT INTO st_pit_source_coverage" in sql:
+            write_tables.append("coverage")
+
+    result = synchronize_historical_cninfo_announcements(
+        engine,
+        adapter=ProviderBackedAnnouncementAdapter(provider, workers=1),
+        checkpoint_root=tmp_path,
+        catalog=catalog,
+        context=HistoricalReconstructionContext(
+            target_trade_date=target,
+            source_query_cutoff_at=datetime.combine(target, datetime.max.time()),
+            reconstruction_started_at=started,
+            scheduler_run_uid="5" * 32,
+            build_sha="6" * 40,
+            authority=authority,
+        ),
+        now_fn=lambda: started + timedelta(seconds=10),
+        batch_size=2,
+    )
+    assert result["status"] == "COMPLETE"
+    assert result["event_count"] == len(codes)
+    assert result["coverage_count"] == len(codes)
+    assert "event" in write_tables and "coverage" in write_tables
+    # All event batches must finish before the first coverage write starts.
+    assert max(i for i, t in enumerate(write_tables) if t == "event") < min(
+        i for i, t in enumerate(write_tables) if t == "coverage"
+    )
