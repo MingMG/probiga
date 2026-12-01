@@ -110,6 +110,20 @@ class ConfigTest(unittest.TestCase):
             {
                 "WECOM_WEBHOOK_URL": "https://default",
                 "WECOM_BRIEFING_WEBHOOK_URL": "https://briefing",
+                "WECOM_NEWS_WEBHOOK_URL": "https://news-alert",
+                "QMT_ALERT_WEBHOOK_URL": "",
+                "WECOM_COLLECTION_ALERT_WEBHOOK_URL": "",
+            },
+        ):
+            get_settings.cache_clear()
+            self.assertEqual(get_wecom_webhook("collection_alert"), "https://news-alert")
+
+        with patch.dict(
+            os.environ,
+            {
+                "WECOM_WEBHOOK_URL": "https://default",
+                "WECOM_BRIEFING_WEBHOOK_URL": "https://briefing",
+                "WECOM_NEWS_WEBHOOK_URL": "",
                 "QMT_ALERT_WEBHOOK_URL": "",
                 "WECOM_COLLECTION_ALERT_WEBHOOK_URL": "",
             },

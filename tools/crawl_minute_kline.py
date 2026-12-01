@@ -1545,6 +1545,16 @@ def main():
             }), flush=True)
             return 2
         target_date = args.trade_date or started.date().isoformat()
+        if args.skip_closed and args.trade_date is None:
+            # Public stock minute import requires post-close verified daily anchors.
+            closed_day = authoritative_closed_trade_date(
+                create_batch_engine(),
+                now=started,
+                close_ready_time=wall_time(15, 30),
+            )
+            if closed_day != started.date().isoformat():
+                print(_result_json({"status": "skipped", "reason": "market_closed", "now": started.isoformat(sep=" ")}), flush=True)
+                return 0
         build = str(
             os.environ.get("PROBIGA_SCHEDULER_BUILD_SHA")
             or os.environ.get("PROBIGA_BUILD_COMMIT_SHA")

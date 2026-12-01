@@ -17,6 +17,10 @@ from server.common.config import get_wecom_webhook
 log = logging.getLogger(__name__)
 
 ALERT_STATUSES = frozenset({"failed", "blocked", "timeout"})
+_BENIGN_NON_WINDOW_MARKERS = (
+    "release catch-up current-snapshot publication window is not open",
+    "CURRENT_SESSION_NOT_CLOSED",
+)
 _ERROR_LINE_RE = re.compile(
     r"(?:ERROR|FAILED|BLOCKED|TIMEOUT|DATA_BLOCKED|Exception|Error:|reason_code|error_type|detail)",
     re.IGNORECASE,
@@ -124,6 +128,11 @@ def send_task_terminal_alert(
 
     normalized_status = str(status or "").strip().lower()
     if normalized_status not in ALERT_STATUSES:
+        return False
+    raw_output_text = str(output or "")
+    if normalized_status == "blocked" and any(
+        marker in raw_output_text for marker in _BENIGN_NON_WINDOW_MARKERS
+    ):
         return False
     webhook = get_wecom_webhook("collection_alert", required=False)
     if not webhook:

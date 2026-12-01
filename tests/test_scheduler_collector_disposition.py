@@ -49,12 +49,18 @@ def test_exact_collector_skip(reason):
     assert disposition({"status": "skipped", "reason": reason}) == "skipped"
 
 
-@pytest.mark.parametrize("task,reason", [
-    ({"task_type": "intraday_realtime", "script_path": "tools/crawl_realtime_batch.py"}, "market_closed"),
-    ({"task_type": "jq_minute_gml", "script_path": "tools/sync_jq_minute_gml.py"}, "market_closed"),
+@pytest.mark.parametrize("task,reason,extra", [
+    ({"task_type": "intraday_realtime", "script_path": "tools/crawl_realtime_batch.py"}, "market_closed", {}),
+    ({"task_type": "qmt_intraday_realtime", "script_path": "tools/sync_qmt_realtime.py"}, "market_closed", {}),
+    (
+        {"task_type": "intraday_minute_kline", "script_path": "tools/crawl_minute_kline.py", "script_args": "--type stock --min-coverage 0.70 --skip-closed"},
+        "market_closed",
+        {"now": "2026-12-01 13:40:00"},
+    ),
+    ({"task_type": "jq_minute_gml", "script_path": "tools/sync_jq_minute_gml.py"}, "market_closed", {}),
 ])
-def test_existing_collector_machine_skip_contracts(task, reason):
-    assert disposition({"status": "skipped", "reason": reason}, task=task) == "skipped"
+def test_existing_collector_machine_skip_contracts(task, reason, extra):
+    assert disposition({"status": "skipped", "reason": reason, **extra}, task=task) == "skipped"
 
 
 @pytest.mark.parametrize("patch_task,patch_payload,code", [

@@ -193,3 +193,86 @@ def test_load_verified_cninfo_org_ids_reads_only_valid_complete_receipts():
         )
     resolved = load_verified_cninfo_org_ids(engine, ["000698", "000002", "999999"])
     assert resolved == {"000698": "gssz0000698"}
+
+
+def test_send_task_terminal_alert_suppresses_benign_non_window_deferral(monkeypatch):
+    engine = create_engine("sqlite:///:memory:")
+    delivered = []
+    monkeypatch.setattr(
+        "server.common.collection_alert.get_wecom_webhook",
+        lambda kind, required=False: "https://example.invalid/collection-alert",
+    )
+    monkeypatch.setattr(
+        "server.common.collection_alert.deliver_markdown",
+        lambda *args, **kwargs: delivered.append((args, kwargs)),
+    )
+    sent = send_task_terminal_alert(
+        engine,
+        identity={"task_id": 4, "task_name": "同花顺热门概念", "task_type": "hot_concept", "host_name": "h", "run_uid": "u"},
+        status="blocked",
+        duration=1,
+        exit_code=None,
+        output="DATA_BLOCKED: release catch-up current-snapshot publication window is not open",
+        observed_at="2026-12-01T09:00:00",
+    )
+    assert sent is False
+    assert delivered == []
+
+
+def test_build_exposure_catalog_excludes_non_stock_etf_codes(monkeypatch):
+    from datetime import datetime
+    from biz.intelligence import exposure_risk_watch
+
+    fake_catalog = SimpleNamespace(
+        batch_id="cat-1",
+        manifest_hash="a" * 64,
+        member_set_hash="b" * 64,
+        members=[{"stock_code": "000001", "qmt_code": "000001.SZ"}],
+        eligible_codes=lambda _target: ["000001"],
+    )
+    monkeypatch.setattr(
+        exposure_risk_watch,
+        "load_stock_catalog",
+        lambda _conn, decision_known_at: fake_catalog,
+    )
+    engine = create_engine("sqlite:///:memory:")
+    catalog, scope = exposure_risk_watch.build_exposure_catalog(
+        engine,
+        exposure_sources={"000001": ["USER_HOLDING"], "159915": ["USER_WATCHLIST"]},
+        decision_at=datetime(2026, 12, 1, 22, 56, 0),
+    )
+    assert catalog.codes == ("000001",)
+    assert scope["excluded_non_stock_codes"] == ["159915"]
+
+
+def test_intraday_capital_flow_retry_forces_fresh_connection():
+    import requests
+    from tools.crawl_intraday_capital_flow_fast import _request_page
+
+    calls = []
+
+    class _FakeResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"data": {"total": 1, "diff": []}}
+
+    class _FakeSession:
+        def get(self, url, params=None, timeout=None, headers=None):
+            calls.append(headers)
+            if len(calls) == 1:
+                raise requests.ConnectionError("RemoteDisconnected")
+            return _FakeResp()
+
+    payload = _request_page(
+        _FakeSession(),
+        page=1,
+        page_size=100,
+        timeout=5.0,
+        attempts=3,
+        retry_delay=0.0,
+        sleep=lambda _s: None,
+    )
+    assert payload["data"]["total"] == 1
+    assert calls == [None, {"Connection": "close"}]
