@@ -44,6 +44,32 @@ def test_issue_period_covers_lottery_day_and_payment_day_without_inventing_listi
             source.validate_official_listing_evidence(item, stock_code="301661", target_date=day)
 
 
+def test_issue_schedule_covers_t3_allocation_and_t4_result_notice_before_listing():
+    body = (
+        issuance_evidence()["source_text"]
+        + "\nT+3 日 2026 年 12 月 1 日（周二）保荐人（主承销商）根据网上网下资金到账情况确定最终配售结果和包销金额\n"
+        + "T+4 日 2026 年 12 月 2 日（周三）刊登《发行结果公告》、《招股说明书》募集资金划付发行人账户"
+    )
+    item = {
+        **issuance_evidence(),
+        "not_listed_through": "2026-12-02",
+        "source_text": body,
+        "source_text_sha256": sha256(body.encode()).hexdigest(),
+    }
+    for day in ("2026-12-01", "2026-12-02"):
+        result = source.validate_official_listing_evidence(item, stock_code="301661", target_date=day)
+        assert result == item and "listing_date" not in result
+    with pytest.raises(ValueError):
+        source.validate_official_listing_evidence(item, stock_code="301661", target_date="2026-12-03")
+    conflicting = {
+        **item,
+        "source_text": body + "\nT+4 日 2026 年 12 月 3 日（周四）刊登《发行结果公告》",
+    }
+    conflicting["source_text_sha256"] = sha256(conflicting["source_text"].encode()).hexdigest()
+    with pytest.raises(ValueError):
+        source.validate_official_listing_evidence(conflicting, stock_code="301661", target_date="2026-12-01")
+
+
 @pytest.mark.parametrize("field,replacement", [
     ("not_listed_through", "2026-12-15"), ("announcement_id", "901"), ("listing_date", "2026-12-02"),
     ("source_text", "首次公开发行股票并在创业板上市网上申购情况及中签率公告。公司简称猎奇智能。"
