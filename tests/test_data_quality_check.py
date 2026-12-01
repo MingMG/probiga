@@ -620,6 +620,34 @@ class DataQualityCheckTest(unittest.TestCase):
         create_batch_engine.assert_called_once_with()
         run_checks_mock.assert_called_once_with(engine, None, include_realtime=False)
 
+    def test_check_dividend_acquisition_avoids_sorting_manifest_lob(self):
+        import json
+        from sqlalchemy import create_engine, event, text
+
+        eng = create_engine("sqlite:///:memory:")
+        with eng.begin() as conn:
+            conn.exec_driver_sql(
+                "CREATE TABLE sm_dividend_source_snapshot ("
+                "batch_id TEXT PRIMARY KEY, observed_at TEXT, manifest_json TEXT)"
+            )
+            old_manifest = json.dumps({"collection": {"requested_code_count": 5000, "responded_code_count": 5000, "row_count": 50000, "failure_count": 0}})
+            new_manifest = json.dumps({"collection": {"requested_code_count": 5582, "responded_code_count": 5582, "row_count": 57205, "failure_count": 0}})
+            conn.execute(
+                text("INSERT INTO sm_dividend_source_snapshot VALUES (:b, :o, :m)"),
+                [
+                    {"b": "old-batch", "o": "2026-11-29 10:00:00", "m": old_manifest},
+                    {"b": "new-batch", "o": "2026-12-01 10:03:34", "m": new_manifest},
+                ],
+            )
+        sqls = []
+        event.listen(eng, "before_cursor_execute", lambda _c, _cur, stmt, *_a: sqls.append(stmt))
+        result = data_quality_check.check_dividend_acquisition(eng, "2026-12-01")
+        self.assertEqual(result.status, "PASS")
+        self.assertEqual(int(result.details["event_count"]), 57205)
+        self.assertEqual(len(sqls), 1)
+        self.assertIn("JOIN (", sqls[0])
+        self.assertIn("SELECT batch_id", sqls[0])
+
 
 if __name__ == "__main__":
     unittest.main()
