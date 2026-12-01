@@ -2558,6 +2558,11 @@ def validate_complete_qmt_announcement_batch(
                         connection = connection.execution_options(isolation_level="REPEATABLE READ")
             by_batch: dict[str, dict[str, datetime]] = {}
             candidate_filter = " AND batch_id=:required_batch_id" if required_batch else ""
+            known_from = (
+                requested_cutoff
+                if requested_cutoff is not None
+                else datetime.combine(end, datetime.min.time())
+            )
             requested_set = set(requested_codes)
             from server.common.pit_source_coverage_index import PIT_SOURCE_COVERAGE_DATE_INDEX_NAME
             index_hint = f" FORCE INDEX ({PIT_SOURCE_COVERAGE_DATE_INDEX_NAME})" if mysql else ""
@@ -2566,18 +2571,21 @@ def validate_complete_qmt_announcement_batch(
             )
             # Scan the covering source/known/batch index once instead of repeating
             # non-covering stock_code lookups across the wide coverage table.
+            # Bound known_at below because every valid QUERY_CUTOFF batch satisfies
+            # known_at == received_at >= event_cutoff >= requested_cutoff (and >= window_end).
             statement = text(
                 f"SELECT {timeout_hint}batch_id, stock_code, known_at "
                 f"FROM st_pit_source_coverage{index_hint} "
                 "WHERE fact_kind='event' AND source=:source "
                 "AND watermark_kind='QUERY_CUTOFF' "
-                "AND known_at<=:decision_at "
+                "AND known_at>=:known_from AND known_at<=:decision_at "
                 "AND received_at<=:decision_at AND coverage_status='COMPLETE' "
                 "AND window_start<=:window_start AND window_end>=:window_end"
                 f"{candidate_filter}"
             ).execution_options(stream_results=True)
             parameters: dict[str, Any] = {
                 "source": source_name,
+                "known_from": known_from,
                 "decision_at": decision,
                 "window_start": start,
                 "window_end": end,
