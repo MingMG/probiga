@@ -496,15 +496,28 @@ def _publish_batch(
         lock_acquired = False
         try:
             if connection.dialect.name == "mysql":
-                check_deadline("database_publisher_lock")
-                acquired = connection.execute(
-                    text("SELECT GET_LOCK('probiga:qmt-announcement-pit', 0)")
-                ).scalar_one()
-                if int(acquired or 0) != 1:
-                    raise ExposureRiskWatchError(
-                        "database_publish", "ANNOUNCEMENT_PUBLISHER_ALREADY_RUNNING"
+                lock_wait_budget = 180
+                lock_wait_deadline = min(
+                    deadline_at - timedelta(seconds=10),
+                    _now_shanghai(now_fn()) + timedelta(seconds=lock_wait_budget),
+                )
+                while True:
+                    check_deadline("database_publisher_lock")
+                    remaining_wait = int(
+                        (lock_wait_deadline - _now_shanghai(now_fn())).total_seconds()
                     )
-                lock_acquired = True
+                    step_timeout = max(0, min(15, remaining_wait))
+                    acquired = connection.execute(
+                        text("SELECT GET_LOCK('probiga:qmt-announcement-pit', :timeout)"),
+                        {"timeout": step_timeout},
+                    ).scalar_one()
+                    if int(acquired or 0) == 1:
+                        lock_acquired = True
+                        break
+                    if acquired is None or remaining_wait <= 0 or step_timeout == 0:
+                        raise ExposureRiskWatchError(
+                            "database_publish", "ANNOUNCEMENT_PUBLISHER_ALREADY_RUNNING"
+                        )
                 check_deadline("database_lock_commit")
                 connection.commit()
             with connection.begin():
