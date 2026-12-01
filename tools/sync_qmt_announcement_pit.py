@@ -971,7 +971,7 @@ def _existing_live_batch_inventory(
     from server.common.pit_source_coverage_index import PIT_SOURCE_COVERAGE_DATE_INDEX_NAME
 
     mysql = connection.dialect.name == "mysql"
-    query_budget = "/*+ MAX_EXECUTION_TIME(10000) */ " if mysql else ""
+    query_budget = "/*+ MAX_EXECUTION_TIME(30000) */ " if mysql else ""
     index_hint = f" FORCE INDEX (`{PIT_SOURCE_COVERAGE_DATE_INDEX_NAME}`)" if mysql else ""
     target_close = datetime.combine(target, DAILY_CLOSE_READY_TIME)
     # Group first so a pre-close batch cannot displace exact-session evidence,
@@ -1657,6 +1657,7 @@ def validate_existing_complete_qmt_announcement_batch(
         window_start=window_start,
         window_end=window_end,
         source=selected_source,
+        _required_batch_id=batch_id,
     )
     capture_seconds = int((received_at - fact_cutoff_at).total_seconds())
     closed_sessions_at_cutoff = [

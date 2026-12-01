@@ -2246,16 +2246,18 @@ def test_live_batch_validates_full_inventory_with_bounded_compressed_primary_key
     finally:
         event.remove(engine, "before_cursor_execute", record)
     discovery = [
-        (sql, execution)
-        for _, sql, _, execution in reads if "batch_id, stock_code, known_at" in sql
+        (sql, params, execution)
+        for _, sql, params, execution in reads if "batch_id, stock_code, known_at" in sql
     ]
     assert len(discovery) == 1
     assert all(
         "FORCE INDEX (idx_pit_coverage_source_known_batch)" in sql
         and "MAX_EXECUTION_TIME(60000)" in sql
+        and "known_at>=" in sql
+        and params.get("known_from") == cutoff
         and "stock_code IN" not in sql
         and execution["stream_results"]
-        for sql, execution in discovery
+        for sql, params, execution in discovery
     )
     if inventory_damage == "candidate-timeout":
         return
@@ -3443,3 +3445,120 @@ def test_second_daily_qmt_batch_validates_the_complete_coverage_chain():
         if item["fact_kind"] == "event"
     )
     assert event_receipt["batch_id"] == "qmt-ann-20260825-second"
+
+
+def test_candidate_discovery_bounds_known_at_below_to_avoid_full_history_scan():
+    """Reproduce production candidate-discovery timeout when prior batches fill the covering index."""
+    from server.common.pit_source_coverage_index import PIT_SOURCE_COVERAGE_DATE_INDEX_NAME
+    from server.common.qmt_announcement_pit import _publish_batch, build_batch_root
+
+    engine = _engine()
+    catalog = _install_catalog(engine, _catalog(("000001", "000001.SZ"), ("600519", "600519.SH")))
+    cutoff = datetime(2026, 8, 25, 18, 20)
+    received = cutoff + timedelta(minutes=5)
+    start = cutoff.date() - timedelta(days=30)
+    results = {
+        "000001": parse_qmt_announcement_frame(
+            stock_code="000001", qmt_code="000001.SZ",
+            frame=_frame("000001", "2026-08-25 17:50:00"), fact_cutoff_at=cutoff, window_start=start,
+        ),
+        "600519": [],
+    }
+    batch_id = "qmt-ann-20260825T182000-bounded-lower"
+    root, entries = build_batch_root(
+        batch_id=batch_id, fact_cutoff_at=cutoff, received_at=received,
+        window_start=start, window_end=cutoff.date(), catalog=catalog, results=results,
+    )
+    _publish_batch(
+        engine, batch_id=batch_id, batch_root_hash=root, entries=entries,
+        fact_cutoff_at=cutoff, received_at=received,
+        window_start=start, window_end=cutoff.date(), catalog=catalog, results=results,
+    )
+    # Seed 4,000 historical QUERY_CUTOFF rows before target date and build the
+    # exact covering index; an unbounded known_at<=:decision_at scan visits all of them.
+    with engine.begin() as connection:
+        connection.execute(text(
+            f"CREATE INDEX IF NOT EXISTS {PIT_SOURCE_COVERAGE_DATE_INDEX_NAME} "
+            f"ON {SOURCE_COVERAGE_TABLE} "
+            "(fact_kind,source,watermark_kind,known_at,batch_id,stock_code,"
+            "received_at,covered_through_at,window_start,window_end,coverage_status,result_count)"
+        ))
+        template = dict(connection.execute(text(
+            f"SELECT * FROM {SOURCE_COVERAGE_TABLE} LIMIT 1"
+        )).mappings().one())
+        old_rows = [
+            {
+                **template,
+                "coverage_id": f"{i:064x}",
+                "scope_hash": f"1{i:063x}",
+                "coverage_fingerprint_hash": f"2{i:063x}",
+                "batch_id": f"qmt-ann-old-{i // 2}",
+                "stock_code": "000001" if i % 2 == 0 else "600519",
+                "known_at": f"2026-08-{(i % 20) + 1:02d} 18:00:00",
+                "received_at": f"2026-08-{(i % 20) + 1:02d} 18:00:00",
+                "covered_through_at": f"2026-08-{(i % 20) + 1:02d} 17:55:00",
+                "window_start": "2026-07-01",
+                "window_end": "2026-08-20",
+                "result_count": 0,
+                "payload_json": "{}",
+            }
+            for i in range(4000)
+        ]
+        cols = ",".join(template)
+        vals = ",".join(":" + c for c in template)
+        connection.execute(text(
+            f"INSERT INTO {SOURCE_COVERAGE_TABLE} ({cols}) VALUES ({vals})"
+        ), old_rows)
+
+    def _run_with_step_counter(sql_text, params):
+        with engine.connect() as conn:
+            dbapi = conn.connection.driver_connection
+            steps = {"n": 0}
+            def _count():
+                steps["n"] += 1
+                return 0
+            dbapi.set_progress_handler(_count, 1)
+            try:
+                rows = conn.execute(text(sql_text), params).tuples().all()
+            finally:
+                dbapi.set_progress_handler(None, 0)
+            return rows, steps["n"]
+
+    unbounded_rows, unbounded_steps = _run_with_step_counter(
+        f"SELECT batch_id, stock_code, known_at FROM {SOURCE_COVERAGE_TABLE} "
+        f"INDEXED BY {PIT_SOURCE_COVERAGE_DATE_INDEX_NAME} "
+        "WHERE fact_kind='event' AND source=:source AND watermark_kind='QUERY_CUTOFF' "
+        "AND known_at<=:decision_at AND received_at<=:decision_at "
+        "AND coverage_status='COMPLETE' AND window_start<=:window_start AND window_end>=:window_end",
+        {"source": QMT_ANNOUNCEMENT_SOURCE, "decision_at": received, "window_start": start, "window_end": cutoff.date()},
+    )
+    bounded_rows, bounded_steps = _run_with_step_counter(
+        f"SELECT batch_id, stock_code, known_at FROM {SOURCE_COVERAGE_TABLE} "
+        f"INDEXED BY {PIT_SOURCE_COVERAGE_DATE_INDEX_NAME} "
+        "WHERE fact_kind='event' AND source=:source AND watermark_kind='QUERY_CUTOFF' "
+        "AND known_at>=:known_from AND known_at<=:decision_at AND received_at<=:decision_at "
+        "AND coverage_status='COMPLETE' AND window_start<=:window_start AND window_end>=:window_end",
+        {"source": QMT_ANNOUNCEMENT_SOURCE, "known_from": cutoff, "decision_at": received, "window_start": start, "window_end": cutoff.date()},
+    )
+    assert len(unbounded_rows) == 2 and len(bounded_rows) == 2
+    assert unbounded_steps > bounded_steps * 50
+
+    seen_known_from = []
+    def _record(_conn, _cursor, sql, params, context, _many):
+        if "batch_id, stock_code, known_at" in sql:
+            seen_known_from.append(context.compiled_parameters[0].get("known_from"))
+    event.listen(engine, "before_cursor_execute", _record)
+    try:
+        proof_with_cutoff = validate_complete_qmt_announcement_batch(
+            engine, codes=catalog.codes, decision_at=received, fact_cutoff_at=cutoff,
+            window_start=start, window_end=cutoff.date(), source=QMT_ANNOUNCEMENT_SOURCE,
+        )
+        proof_without_cutoff = validate_complete_qmt_announcement_batch(
+            engine, codes=catalog.codes, decision_at=received, fact_cutoff_at=None,
+            window_start=start, window_end=cutoff.date(), source=QMT_ANNOUNCEMENT_SOURCE,
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", _record)
+    assert proof_with_cutoff["batch_id"] == batch_id
+    assert proof_without_cutoff["batch_id"] == batch_id
+    assert seen_known_from == [cutoff, datetime.combine(cutoff.date(), datetime.min.time())]
