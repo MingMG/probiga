@@ -18,7 +18,7 @@ INPUT_VERSION = "probiga.research-input.v3"
 DRAFT_VERSION = "probiga.research-draft.v3"
 # Includes bounded technical/PIT evidence and the eight-unit parent baseline.
 # Provider/bridge envelopes enforce their separate transport byte limits.
-MAX_PACKET_BYTES = 48 * 1024
+MAX_PACKET_BYTES = 80 * 1024
 MAX_DRAFT_CHARS = 50_000
 TZ = ZoneInfo("Asia/Shanghai")
 ROLES = ("总策略负责人", "情绪周期分析师", "相对强度分析师", "博弈与资金分析师", "主线交易员", "风险经理", "反方审查员", "复盘审计员")
