@@ -523,7 +523,10 @@ def test_intraday_battle_embeds_divergence_support_panel():
     script = (root / "server/static/js/app.js").read_text(encoding="utf-8")
     assert "/api/screener/history?preset=divergence_support&limit=10" in script
     assert "/api/screener/divergence-live?limit=8" in script
+    assert "/api/screener/track-ledger?limit=20" in script
     assert "triggerBattleDivergenceScreen" in script
+    assert "trackBattleStock" in script
+    assert "推荐跟踪账本（有头有尾）" in script
     assert "分歧承接（防追高）候选" in script
 
 
@@ -603,7 +606,15 @@ def test_divergence_live_endpoint_uses_auction_threshold_and_filters_chase(monke
     monkeypatch.setattr(
         screener,
         "_engine_rows",
-        lambda sql, params=None, context="": [] if context == "screener_divergence_live_quotes" else fake_rows(sql, params, context),
+        lambda sql, params=None, context="": (
+            []
+            if context == "screener_divergence_live_quotes"
+            else (
+                [{"sa": "2026-12-01 11:30:00"}]
+                if context == "screener_divergence_latest_snapshot"
+                else fake_rows(sql, params, context)
+            )
+        ),
     )
     lunch = screener._divergence_live_snapshot(
         limit=5,
@@ -611,3 +622,105 @@ def test_divergence_live_endpoint_uses_auction_threshold_and_filters_chase(monke
     )
     assert lunch["freshness"] == "session_snapshot"
     assert [row["stock_code"] for row in lunch["data"]] == ["300115"]
+
+    midnight = screener._divergence_live_snapshot(
+        limit=5,
+        now=datetime(2026, 12, 2, 0, 30, 0),
+    )
+    assert midnight["freshness"] == "latest_close_snapshot"
+    assert midnight["data_date"] == "2026-12-01"
+    assert [row["stock_code"] for row in midnight["data"]] == ["300115"]
+
+
+def test_track_ledger_lifecycle_and_win_rate(monkeypatch):
+    engine = create_engine("sqlite+pysqlite://", poolclass=StaticPool,
+                           connect_args={"check_same_thread": False})
+    with engine.begin() as conn:
+        conn.execute(text("""
+            CREATE TABLE st_screener_candidate_pool (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, stock_code TEXT, stock_name TEXT,
+                source TEXT, screen_name TEXT, score REAL, as_of_date TEXT, status TEXT,
+                reason TEXT, payload_json TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """))
+
+    def query(sql, params=None, context=""):
+        with engine.connect() as conn:
+            return [dict(row) for row in conn.execute(text(sql), params or {}).mappings()]
+
+    monkeypatch.setattr(screener, "_ensure_tables", lambda: None)
+    monkeypatch.setattr(screener, "get_engine", lambda: engine)
+    monkeypatch.setattr(screener, "_engine_rows", query)
+    monkeypatch.setattr(
+        screener,
+        "_latest_prices_for_codes",
+        lambda codes: {
+            "600601": {"price": 10.70, "change_pct": 8.6, "as_of": "2026-12-03 10:00:00", "source": "sm_stock_current"},
+            "300115": {"price": 27.00, "change_pct": -3.9, "as_of": "2026-12-03 10:00:00", "source": "sm_stock_current"},
+        },
+    )
+
+    with _client() as client:
+        r1 = client.post("/api/screener/track-ledger", json={
+            "stock_code": "600601", "stock_name": "方正科技",
+            "entry_price": 9.85, "stop_loss_price": 9.45, "take_profit_price": 10.65,
+            "as_of_date": "2026-12-02", "reason": "机构+沪股通合力封板",
+        })
+        assert r1.status_code == 200
+        r2 = client.post("/api/screener/track-ledger", json={
+            "stock_code": "300115", "stock_name": "长盈精密",
+            "entry_price": 28.55, "stop_loss_price": 27.20, "take_profit_price": 31.00,
+            "as_of_date": "2026-12-01", "reason": "机器人核心",
+        })
+        assert r2.status_code == 200
+
+        ledger = client.get("/api/screener/track-ledger").json()
+        assert ledger["status"] == "ok"
+        assert ledger["summary"]["active_count"] == 2
+        assert ledger["summary"]["win_count"] == 1
+        assert ledger["summary"]["win_rate_pct"] == 50.0
+        by_code = {row["stock_code"]: row for row in ledger["data"]}
+        assert by_code["600601"]["track_state"] == "HIT_TARGET"
+        assert by_code["300115"]["track_state"] == "HIT_STOP"
+
+        closed = client.post("/api/screener/track-ledger/600601/close", json={"exit_reason": "到达止盈"}).json()
+        assert closed["status"] == "ok"
+        assert closed["exit_price"] == 10.70
+
+        ledger2 = client.get("/api/screener/track-ledger").json()
+        assert ledger2["summary"]["active_count"] == 1
+        assert ledger2["summary"]["closed_count"] == 1
+    engine.dispose()
+
+
+def test_sector_movement_prefers_fresher_stock_current_over_stale_rt_snapshot(monkeypatch):
+    from server.api.routers import hot_data
+
+    monkeypatch.setattr(hot_data, "_cache_get", lambda *_a, **_k: None)
+    monkeypatch.setattr(hot_data, "_cache_set", lambda *_a, **_k: None)
+
+    def fake_read_sql(sql, params=None):
+        text_sql = str(sql)
+        if "FROM sm_stock_current WHERE price > 0" in text_sql:
+            return [{"sa": "2026-12-02 15:00:00"}]
+        if "FROM sm_rt_quote_snapshot" in text_sql:
+            return [{"sa": "2026-09-18 11:34:26"}]
+        if "MAX(trade_date) AS td FROM sm_stock_kline" in text_sql:
+            return [{"td": "2026-12-02"}]
+        if "FROM sm_stock_current" in text_sql:
+            return [
+                {"stock_code": "600601", "short_name": "方正科技", "now_pct": 10.06, "now_amt": 3_988_000_000},
+                {"stock_code": "002436", "short_name": "兴森科技", "now_pct": 9.99, "now_amt": 2_500_000_000},
+            ]
+        if "FROM si_stock_plate_east" in text_sql:
+            return [
+                {"stock_code": "600601", "plate_name": "半导体"},
+                {"stock_code": "002436", "plate_name": "半导体"},
+            ]
+        return []
+
+    monkeypatch.setattr(hot_data, "_read_sql", fake_read_sql)
+    res = hot_data.sector_movement(group_by="all")
+    assert res["snapshot_time"] == "2026-12-02 15:00:00"
+    assert res["industry_sectors"][0]["name"] == "半导体"
