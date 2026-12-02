@@ -198,6 +198,31 @@ def test_new_tasks_without_prior_policy_stay_fenced(engine, tmp_path):
     assert all(row["enabled"] == 0 for row in _rows(engine))
 
 
+def test_restore_enabled_policy_reads_stdin_once_across_transient_reconnect(engine, tmp_path, monkeypatch):
+    import io
+
+    old = _snapshot(engine, tmp_path, enabled=1)
+    with engine.begin() as connection:
+        connection.execute(text("UPDATE st_scheduled_tasks SET enabled=0"))
+    before = _rows(engine)
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(old.read_bytes()), encoding="utf-8"))
+    monkeypatch.setattr(announcement.time, "sleep", lambda _s: None)
+    original_begin = engine.begin
+    calls = {"n": 0}
+
+    def _flaky_begin():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OperationalError(None, None, pymysql.err.OperationalError(2013, "Lost connection"))
+        return original_begin()
+
+    monkeypatch.setattr(engine, "begin", _flaky_begin)
+    result = announcement._restore_enabled_policy(engine, Path("-"))
+    assert calls["n"] == 2
+    assert result["restored_row_count"] == 6
+    assert _rows(engine) == [{**row, "enabled": 1} for row in before]
+
+
 @pytest.mark.parametrize("enabled", [0, 1])
 def test_quality_reinstall_preserves_all_existing_windows_qmt_policy(engine, enabled):
     tasks = [task for task in quality.TASKS if task["task_type"] in WINDOWS_QMT_EDGE_TASK_TYPES]

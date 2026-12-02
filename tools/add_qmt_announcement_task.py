@@ -312,11 +312,13 @@ def _restore_snapshot(engine, path: Path) -> dict[str, Any]:
 
 
 def _restore_enabled_policy(engine, path: Path) -> dict[str, Any]:
+    # Read stdin/file once before retry so a reconnect never re-reads EOF.
+    snapshot = _read_snapshot(path)
     # Restoring exact sealed bits is idempotent, including an unknown commit.
     # A dropped connection must not strand the whole release after cutover.
     for attempt in range(2):
         try:
-            return _restore_enabled_policy_transaction(engine, path)
+            return _restore_enabled_policy_transaction(engine, snapshot)
         except DBAPIError as exc:
             args = getattr(exc.orig, "args", ())
             errno = args[0] if args and type(args[0]) is int else None
@@ -327,7 +329,7 @@ def _restore_enabled_policy(engine, path: Path) -> dict[str, Any]:
             time.sleep(0.5)
 
 
-def _restore_enabled_policy_transaction(engine, path: Path) -> dict[str, Any]:
+def _restore_enabled_policy_transaction(engine, path: Path | dict[str, Any]) -> dict[str, Any]:
     """Restore only the pre-cutover user policy, never old runtime/configuration.
 
     The deployment's existing sealed OLD snapshot is taken before its temporary
@@ -335,7 +337,7 @@ def _restore_enabled_policy_transaction(engine, path: Path) -> dict[str, Any]:
     All identities are checked under the same transaction before any update.
     """
 
-    snapshot = _read_snapshot(path)
+    snapshot = path if isinstance(path, dict) else _read_snapshot(path)
     definitions = (TASK, *QMT_OPERATIONS_TASKS)
     prior_rows = [(row, True) for row in snapshot["rows"]] + [
         (row, False) for row in snapshot["operations"]["rows"]
