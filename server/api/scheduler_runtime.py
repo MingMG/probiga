@@ -4908,7 +4908,7 @@ def _strategy_pipeline_dependencies_ready(
             for dependency in evidence_dependencies
             if dependency in latest_histories
         ]
-        if downstream_history is not None:
+        if downstream_history is not None and row.get("_dependency_recovery_due") is not True:
             selected_histories.append(downstream_history)
         ready, reason = evaluate_immutable_daily_dependency_histories(
             task_type,
@@ -4933,7 +4933,7 @@ def _strategy_pipeline_dependencies_ready(
                 if current.tzinfo is not None:
                     current = current.astimezone(PRODUCTION_TIMEZONE).replace(tzinfo=None)
                 with engine.connect() as connection:
-                    load_qmt_daily_market_truth(
+                    daily_truth = load_qmt_daily_market_truth(
                         connection,
                         start_date=expected_trade_date,
                         end_date=expected_trade_date,
@@ -4941,6 +4941,29 @@ def _strategy_pipeline_dependencies_ready(
                     )
             except Exception as exc:
                 return False, f"qmt_stock_daily_canonical:{type(exc).__name__}"
+            if (
+                "target_turnover_snapshot" in evidence_dependencies
+                and isinstance(getattr(daily_truth, "run_id", None), str)
+                and daily_truth.run_id
+            ):
+                turnover_evidence = _history_validation_evidence(
+                    latest_histories["target_turnover_snapshot"].get("output")
+                )
+                turnover_replay = str(
+                    turnover_evidence.get("replay_output")
+                    if turnover_evidence else ""
+                )
+                turnover_payloads = [
+                    item for item in _iter_scheduler_output_payloads(turnover_replay)
+                    if isinstance(item.get("authority_proof_identity"), str)
+                    and item.get("authority_proof_identity")
+                ]
+                if (
+                    turnover_payloads
+                    and turnover_payloads[-1]["authority_proof_identity"]
+                    != daily_truth.run_id
+                ):
+                    return False, "target_turnover_snapshot:stale_daily_manifest"
         if ready and task_type == "analysis_fast":
             # Only these exact, validated terminal histories decide whether the
             # planned cutoff was missed. A newer optional collector is irrelevant.
