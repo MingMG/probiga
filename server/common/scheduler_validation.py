@@ -3511,6 +3511,7 @@ def scheduler_output_status(
         )
     if task_type in _QMT_ANNOUNCEMENT_RECEIPT_TASK_TYPES:
         candidates: list[Mapping[str, Any]] = []
+        compact_refs: list[Mapping[str, Any]] = []
         for line in str(output or "").splitlines():
             candidate = line.strip()
             if not candidate.startswith("{"):
@@ -3519,12 +3520,32 @@ def scheduler_output_status(
                 payload = json.loads(candidate)
             except (TypeError, ValueError, json.JSONDecodeError):
                 continue
-            if (
-                isinstance(payload, Mapping)
-                and payload.get("schema")
-                == "probiga.qmt-announcement-task-result.v1"
-            ):
+            if not isinstance(payload, Mapping):
+                continue
+            if payload.get("schema") == "probiga.qmt-announcement-task-result.v1":
                 candidates.append(payload)
+            elif payload.get("schema") == "probiga.qmt-announcement-task-result-ref.v1":
+                compact_refs.append(payload)
+        if not candidates and len(compact_refs) == 1 and return_code is not None:
+            ref = compact_refs[0]
+            receipt_hash = str(ref.get("receipt_sha256") or "")
+            if (
+                ref.get("source_schema") == "probiga.qmt-announcement-task-result.v1"
+                and len(receipt_hash) == 64
+                and all(ch in "0123456789abcdef" for ch in receipt_hash)
+            ):
+                ref_status = str(ref.get("status") or "")
+                if (
+                    int(return_code) == 0
+                    and ref_status == "COMPLETE"
+                    and bool(ref.get("batch_id"))
+                    and bool(ref.get("batch_root_hash"))
+                    and bool(ref.get("trade_date"))
+                ):
+                    return "success"
+                if ref_status == "DATA_BLOCKED":
+                    return "blocked"
+            return "failed"
         if len(candidates) != 1 or return_code is None:
             return "failed"
         try:

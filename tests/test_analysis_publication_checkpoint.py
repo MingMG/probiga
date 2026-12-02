@@ -85,6 +85,96 @@ def test_disabled_morning_publishers_cannot_replace_the_canonical_pool():
         assert not publication_receipt_is_valid(forged)
 
 
+def test_oversized_announcement_receipt_compacts_for_history_and_reloads_from_checkpoint():
+    from server.common.qmt_announcement_pit import QMT_ANNOUNCEMENT_SCHEDULER_RECOVERY_ORIGIN
+
+    engine = create_engine("sqlite:///:memory:")
+    control.privileged_migrate_daily_delivery_schema(engine)
+    run_uid = "a" * 32
+    build_sha = "b" * 40
+    large_notice = "招股意向书及发行公告全文" * 3000
+    receipt = {
+        "schema": "probiga.qmt-announcement-task-result.v1",
+        "status": "COMPLETE",
+        "mode": "HISTORICAL_RECONSTRUCTION_EXISTING",
+        "reason_code": "QMT_ANNOUNCEMENT_EXISTING_HISTORICAL_RECONSTRUCTION_COMPLETE",
+        "trade_date": "2026-12-01",
+        "source": "cninfo.announcement",
+        "batch_id": "cninfo-ann-reconstruction-20261201-test",
+        "batch_root_hash": "c" * 64,
+        "reconstruction_sha256": "d" * 64,
+        "fact_cutoff_at": "2026-12-01T23:59:59.999999",
+        "decision_at": "2026-12-02T08:18:19.464913",
+        "received_at": "2026-12-02T08:18:19.464913",
+        "source_query_cutoff_at": "2026-12-01T23:59:59.999999",
+        "window_start": "2026-11-01",
+        "window_end": "2026-12-01",
+        "catalog_batch_id": "cat-20261201",
+        "catalog_manifest_hash": "e" * 64,
+        "catalog_member_set_hash": "f" * 64,
+        "stock_count": 5582,
+        "coverage_count": 5582,
+        "event_count": 100,
+        "empty_stock_count": 5482,
+        "capture_seconds": 10,
+        "execution_origin": QMT_ANNOUNCEMENT_SCHEDULER_RECOVERY_ORIGIN,
+        "validation_run_uid": run_uid,
+        "validation_build_sha": build_sha,
+        "automatic_real_order_submission": False,
+        "real_order_authority": False,
+        "reconstruction_provenance": {
+            "execution_origin": QMT_ANNOUNCEMENT_SCHEDULER_RECOVERY_ORIGIN,
+            "authority": {"reconciliation": {"official_prelisting_entities": [{"stock_code": "301661", "text": large_notice}]}},
+        },
+    }
+    raw_output = json.dumps(receipt, ensure_ascii=False, separators=(",", ":"))
+    assert len(raw_output.encode("utf-8")) > scheduler_runtime._HISTORY_REPLAY_OUTPUT_LIMIT
+
+    replay = scheduler_runtime._history_validation_replay_output(raw_output)
+    assert len(replay.encode("utf-8")) < scheduler_runtime._HISTORY_REPLAY_OUTPUT_LIMIT
+    assert large_notice not in replay
+    assert scheduler_runtime.scheduler_output_status(
+        {"task_type": "qmt_announcement_pit"}, replay, return_code=0,
+    ) == "success"
+
+    root = hashlib.sha256(replay.encode()).hexdigest()
+    evidence = dict(
+        schema=control.SCHEDULER_VALIDATION_EVIDENCE_SCHEMA,
+        run_uid=run_uid, task_type="qmt_announcement_pit", build_sha=build_sha,
+        target_trade_date="2026-12-01", status="success", exit_code=0,
+        validation_checked=True, validation_ok=True, replay_output=replay,
+        replay_output_sha256=root, input_receipt_root_sha256=root,
+    )
+    evidence["evidence_sha256"] = control.canonical_sha256(evidence)
+    bound = control.bind_announcement_receipt_checkpoint(evidence, receipt)
+    assert bound["announcement_receipt"] == receipt
+
+    tampered = dict(receipt, batch_root_hash="0" * 64)
+    with pytest.raises(control.DailyDeliveryControlError, match="announcement receipt differs"):
+        control.bind_announcement_receipt_checkpoint(evidence, tampered)
+
+    started = datetime(2026, 12, 2, 16, 26, 56)
+    finished = datetime(2026, 12, 2, 17, 21, 34)
+    with patch.object(control, "_control_now", return_value=started):
+        control.start_daily_stage_attempt(
+            engine, scheduler_run_uid=run_uid, stage_name="qmt_announcement_pit",
+            trade_date="2026-12-01", release_id=build_sha, strategy_release_id="b" * 64,
+            lease_owner="test", lease_seconds=3600,
+        )
+    with engine.begin() as connection:
+        control.finish_daily_stage_attempt(
+            connection, scheduler_run_uid=run_uid, status="success",
+            input_root_sha256=root, checkpoint=bound, now=finished,
+        )
+    with patch("server.common.qmt_announcement_pit.validate_task_result", return_value="complete"):
+        loaded = control.select_frozen_initial_announcement_source(
+            engine, trade_date="2026-12-01", decision_at=datetime(2026, 12, 2, 17, 25, 0),
+        )
+    assert loaded is not None
+    assert loaded.receipt["batch_id"] == receipt["batch_id"]
+    assert loaded.receipt["reconstruction_provenance"] == receipt["reconstruction_provenance"]
+
+
 def test_checkpoint_extractor_rejects_multiple_nested_publications():
     output = "\n".join(json.dumps({"publication_receipt": receipt}) for receipt in
                        (scored_publication(), scored_publication(run_uid="3" * 32)))

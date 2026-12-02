@@ -190,6 +190,72 @@ def analysis_publication_degradations(receipt: Mapping[str, object], *, engine=N
     return result
 
 
+def announcement_receipt_reference(receipt: Mapping[str, object]) -> dict[str, object]:
+    """Bounded history identity; full oversized announcement receipt lives in checkpoint."""
+    if (
+        not isinstance(receipt, Mapping)
+        or receipt.get("schema") != "probiga.qmt-announcement-task-result.v1"
+    ):
+        raise DailyDeliveryControlError("announcement task receipt is invalid")
+    return {
+        "schema": "probiga.qmt-announcement-task-result-ref.v1",
+        "source_schema": "probiga.qmt-announcement-task-result.v1",
+        "receipt_sha256": canonical_sha256(receipt),
+        "trade_date": receipt.get("trade_date"),
+        "mode": receipt.get("mode"),
+        "status": receipt.get("status"),
+        "reason_code": receipt.get("reason_code"),
+        "source": receipt.get("source"),
+        "batch_id": receipt.get("batch_id"),
+        "batch_root_hash": receipt.get("batch_root_hash"),
+        "reconstruction_sha256": receipt.get("reconstruction_sha256"),
+        "fact_cutoff_at": receipt.get("fact_cutoff_at"),
+        "received_at": receipt.get("received_at"),
+        "window_start": receipt.get("window_start"),
+        "window_end": receipt.get("window_end"),
+        "stock_count": receipt.get("stock_count"),
+        "coverage_count": receipt.get("coverage_count"),
+        "event_count": receipt.get("event_count"),
+        "empty_stock_count": receipt.get("empty_stock_count"),
+        "validation_run_uid": receipt.get("validation_run_uid"),
+        "validation_build_sha": receipt.get("validation_build_sha"),
+    }
+
+
+def _announcement_receipt_references(output: str) -> list[dict]:
+    result = []
+    def visit(value):
+        if isinstance(value, dict):
+            if value.get("schema") == "probiga.qmt-announcement-task-result-ref.v1":
+                result.append(value)
+            for child in value.values():
+                visit(child)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child)
+    for line in output.splitlines():
+        if line.strip().startswith("{"):
+            try:
+                visit(json.loads(line))
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+    return result
+
+
+def bind_announcement_receipt_checkpoint(
+    checkpoint: Mapping[str, object], receipt: Mapping[str, object],
+) -> dict[str, object]:
+    reference = announcement_receipt_reference(receipt)
+    replay = str(checkpoint.get("replay_output") or "")
+    if reference not in _announcement_receipt_references(replay):
+        raise DailyDeliveryControlError("announcement receipt differs from validated history")
+    core = {key: value for key, value in checkpoint.items() if key != "evidence_sha256"}
+    core["announcement_receipt"] = dict(receipt)
+    if len(json.dumps(core, ensure_ascii=False).encode("utf-8")) > 15 * 1024 * 1024:
+        raise DailyDeliveryControlError("announcement checkpoint exceeds MEDIUMTEXT budget")
+    return {**core, "evidence_sha256": canonical_sha256(core)}
+
+
 def bind_analysis_publication_checkpoint(
     checkpoint: Mapping[str, object], receipt: Mapping[str, object], *, engine=None,
 ) -> dict[str, object]:
@@ -378,17 +444,33 @@ def _read_signed_announcement_completion(
         except DailyDeliveryFenceLost:
             continue
         matches = []
-        for raw in str(checkpoint["replay_output"]).splitlines():
+        bound_announcement = checkpoint.get("announcement_receipt")
+        if isinstance(bound_announcement, Mapping):
             try:
-                item = json.loads(raw)
-            except (TypeError, ValueError):
-                continue
+                expected_ref = announcement_receipt_reference(bound_announcement)
+                if expected_ref not in _announcement_receipt_references(str(checkpoint["replay_output"])):
+                    raise DailyDeliveryControlError("announcement checkpoint binding differs")
+            except (TypeError, ValueError, DailyDeliveryControlError) as exc:
+                if batch is None:
+                    continue
+                raise DailyDeliveryControlError("announcement completion receipt differs") from exc
             if (
-                isinstance(item, dict)
-                and item.get("schema") == QMT_ANNOUNCEMENT_TASK_SCHEMA
-                and (batch is None or item.get("batch_id") == batch["batch_id"])
+                bound_announcement.get("schema") == QMT_ANNOUNCEMENT_TASK_SCHEMA
+                and (batch is None or bound_announcement.get("batch_id") == batch["batch_id"])
             ):
-                matches.append(item)
+                matches.append(dict(bound_announcement))
+        else:
+            for raw in str(checkpoint["replay_output"]).splitlines():
+                try:
+                    item = json.loads(raw)
+                except (TypeError, ValueError):
+                    continue
+                if (
+                    isinstance(item, dict)
+                    and item.get("schema") == QMT_ANNOUNCEMENT_TASK_SCHEMA
+                    and (batch is None or item.get("batch_id") == batch["batch_id"])
+                ):
+                    matches.append(item)
         if not matches:
             continue
         if len(matches) != 1:

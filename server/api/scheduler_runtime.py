@@ -8194,6 +8194,20 @@ def _history_validation_replay_output(machine_output: object) -> str:
         if isinstance(value, dict):
             if value.get("schema") == "probiga.analysis-strategy-pool-publication.v1":
                 return analysis_publication_reference(value)
+            if value.get("schema") == "probiga.qmt-announcement-task-result.v1":
+                encoded_size = len(
+                    json.dumps(
+                        value,
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        default=str,
+                    ).encode("utf-8")
+                )
+                if encoded_size > _HISTORY_REPLAY_OUTPUT_LIMIT:
+                    from server.common.daily_delivery_control import announcement_receipt_reference
+
+                    return announcement_receipt_reference(value)
             return {key: compact_publications(item) for key, item in value.items()}
         if isinstance(value, list):
             return [compact_publications(item) for item in value]
@@ -10580,9 +10594,16 @@ def _task_history_finish(
                 history_evidence = {**amended, "evidence_sha256": canonical_sha256(amended)}
                 output = json.dumps(history_evidence, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             if publication_receipt is not None and status == "success":
-                stage_checkpoint = bind_analysis_publication_checkpoint(
-                    history_evidence or {}, publication_receipt, engine=conn,
-                )
+                if normalized_task_type == "qmt_announcement_pit":
+                    from server.common.daily_delivery_control import bind_announcement_receipt_checkpoint
+
+                    stage_checkpoint = bind_announcement_receipt_checkpoint(
+                        history_evidence or {}, publication_receipt,
+                    )
+                else:
+                    stage_checkpoint = bind_analysis_publication_checkpoint(
+                        history_evidence or {}, publication_receipt, engine=conn,
+                    )
             stage_attempt = None
             if daily_control_required:
                 stage_attempt = finish_daily_stage_attempt(
@@ -11556,6 +11577,23 @@ def _run_task_impl(
                 )
                 if not prepared:
                     full_publication_receipt = _analysis_publication_for_checkpoint(machine_output)
+            elif task_type == "qmt_announcement_pit":
+                from server.common.qmt_announcement_pit import QMT_ANNOUNCEMENT_TASK_SCHEMA
+                from server.common.scheduler_validation import _single_nested_machine_payload
+
+                announcement_receipt = _single_nested_machine_payload(
+                    machine_output, schema=QMT_ANNOUNCEMENT_TASK_SCHEMA,
+                )
+                if isinstance(announcement_receipt, Mapping) and len(
+                    json.dumps(
+                        announcement_receipt,
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        default=str,
+                    ).encode("utf-8")
+                ) > _HISTORY_REPLAY_OUTPUT_LIMIT:
+                    full_publication_receipt = dict(announcement_receipt)
             history_output = _history_output_with_validation_evidence(
                 output,
                 evidence,
