@@ -352,3 +352,143 @@ def test_ready_formal_analysis_catchup_and_cron_rank_first_and_drain(monkeypatch
     assert "stock_minute_flow" not in launched
     assert "analysis_fast" not in launched
     assert launched == ["news_sync"]
+
+
+def test_dependency_recovery_unblocks_turnover_rerun_and_blocks_stale_analysis_manifest(
+    monkeypatch,
+):
+    import hashlib
+
+    now = datetime(2026, 12, 3, 3, 25, 0)
+    build_sha = "5" * 40
+    target = "2026-12-02"
+
+    def _hist(task_type, run_at, finished_at, payload, *, idx, status="success"):
+        replay = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        run_uid = f"{idx:032x}"
+        core = {
+            "schema": runtime._HISTORY_EVIDENCE_SCHEMA,
+            "run_uid": run_uid,
+            "task_id": idx,
+            "task_name": task_type,
+            "task_type": task_type,
+            "build_sha": build_sha,
+            "status": status,
+            "exit_code": 0,
+            "started_at": run_at.isoformat(sep=" "),
+            "validation_checked": True,
+            "validation_ok": True,
+            "validation_message": "ok",
+            "machine_output_sha256": hashlib.sha256(replay.encode("utf-8")).hexdigest(),
+            "replay_output": replay,
+            "replay_output_sha256": hashlib.sha256(replay.encode("utf-8")).hexdigest(),
+            "input_receipt_root_sha256": hashlib.sha256(replay.encode("utf-8")).hexdigest(),
+            "target_trade_date": target,
+        }
+        evidence = json.dumps({
+            **core,
+            "evidence_sha256": hashlib.sha256(
+                json.dumps(core, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest(),
+        })
+        return {
+            "history_id": idx,
+            "run_uid": run_uid,
+            "task_type": task_type,
+            "run_at": run_at,
+            "finished_at": finished_at,
+            "status": status,
+            "exit_code": 0,
+            "output": f"{replay}\n---SCHEDULER-VALIDATION---\n{evidence}",
+            "build_sha": build_sha,
+        }
+
+    stale_turnover = _hist(
+        "target_turnover_snapshot",
+        datetime(2026, 12, 3, 2, 33, 17),
+        datetime(2026, 12, 3, 2, 34, 36),
+        {"authority_proof_identity": "qdd_old_184018", "target_trade_date": target},
+        idx=1,
+    )
+    fresh_daily = _hist(
+        "qmt_stock_daily_canonical",
+        datetime(2026, 12, 3, 2, 39, 22),
+        datetime(2026, 12, 3, 2, 57, 35),
+        {"run_id": "qdd_new_024104", "target_trade_date": target},
+        idx=2,
+    )
+    all_histories = [
+        stale_turnover,
+        fresh_daily,
+        _hist("qmt_announcement_pit", datetime(2026, 12, 2, 18, 3, 27), datetime(2026, 12, 2, 21, 59, 6), {"target_trade_date": target}, idx=3),
+        _hist("capital_flow_batch_fast", datetime(2026, 12, 3, 3, 0, 37), datetime(2026, 12, 3, 3, 1, 23), {"target_trade_date": target}, idx=4),
+        _hist("stock_finance", datetime(2026, 12, 3, 2, 33, 18), datetime(2026, 12, 3, 3, 0, 36), {"target_trade_date": target}, idx=5, status="degraded"),
+    ]
+    task_rows = [
+        {"task_type": h["task_type"], "enabled": 1, "last_triggered_at": h["run_at"], "last_run_status": h["status"], "last_run_output": h["output"], "id": h["history_id"]}
+        for h in all_histories
+    ] + [
+        {"task_type": "analysis_fast", "enabled": 1, "last_triggered_at": datetime(2026, 12, 3, 3, 3, 53), "last_run_status": "failed", "last_run_output": "", "id": 37},
+    ]
+
+    class _MapResult:
+        def __init__(self, items):
+            self._items = items
+        def mappings(self):
+            return self._items
+
+    class _FakeConn:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def execute(self, stmt, params=None):
+            sql = str(stmt)
+            if "FROM st_scheduled_tasks" in sql:
+                wanted = {v for k, v in (params or {}).items() if k.startswith("dependency_")}
+                return _MapResult([r for r in task_rows if r["task_type"] in wanted])
+            if "FROM st_scheduled_task_history" in sql:
+                wanted = {v for k, v in (params or {}).items() if k.startswith("dependency_")}
+                return _MapResult([h for h in all_histories if h["task_type"] in wanted])
+            return _MapResult([])
+
+    class _FakeEngine:
+        def connect(self):
+            return _FakeConn()
+
+    class _Truth:
+        run_id = "qdd_new_024104"
+
+    monkeypatch.setattr(runtime, "_scheduler_build_commit_sha", lambda: build_sha)
+    monkeypatch.setattr(runtime, "_dependency_component_build_shas", lambda *_a, **_kw: {"linux": build_sha, "windows": build_sha})
+    monkeypatch.setattr(runtime, "_load_completed_stock_finance_history", lambda *_a, **_kw: None)
+    monkeypatch.setattr(runtime, "_load_certified_initial_announcement_history", lambda *_a, **_kw: None)
+    monkeypatch.setattr(runtime, "load_qmt_daily_market_truth", lambda *_a, **_kw: _Truth())
+
+    # 1. Stale turnover with _dependency_recovery_due=True is unblocked to re-run.
+    turnover_row = {
+        "task_type": "target_turnover_snapshot",
+        "_scheduler_target_trade_date": target,
+        "_dependency_recovery_due": True,
+    }
+    assert runtime._strategy_pipeline_dependencies_ready(turnover_row, _FakeEngine(), now) == (True, "ready")
+
+    # 2. analysis_fast refuses stale turnover whose authority_proof_identity differs from live daily truth.
+    analysis_row = {
+        "task_type": "analysis_fast",
+        "_scheduler_target_trade_date": target,
+    }
+    assert runtime._strategy_pipeline_dependencies_ready(analysis_row, _FakeEngine(), now) == (
+        False,
+        "target_turnover_snapshot:stale_daily_manifest",
+    )
+
+    # 3. Once turnover re-runs with matching authority_proof_identity, analysis_fast is ready.
+    all_histories[0] = _hist(
+        "target_turnover_snapshot",
+        datetime(2026, 12, 3, 3, 20, 0),
+        datetime(2026, 12, 3, 3, 21, 0),
+        {"authority_proof_identity": "qdd_new_024104", "target_trade_date": target},
+        idx=11,
+    )
+    assert runtime._strategy_pipeline_dependencies_ready(analysis_row, _FakeEngine(), now) == (True, "ready")
