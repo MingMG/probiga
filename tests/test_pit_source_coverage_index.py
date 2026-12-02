@@ -277,6 +277,42 @@ def test_existing_date_index_stops_fetching_wide_rows_for_batch_inventory(storag
     assert fixture.ddl_calls == 1
 
 
+def test_scope_covering_index_avoids_wide_row_reads_for_event_inventory(storage):
+    name = migration.PIT_SOURCE_COVERAGE_SCOPE_INDEX_NAME
+    columns = migration.PIT_SOURCE_COVERAGE_SCOPE_INDEX_COLUMNS
+    fixture = MysqlIndexFixture(storage, name=name)
+    original = source_rows(storage)
+    before = pit_facts.pit_fact_schema_health(storage)
+
+    first = migration.ensure_pit_source_coverage_scope_index(fixture)
+    assert first == {
+        "table": "st_pit_source_coverage",
+        "index": name,
+        "columns": list(columns),
+        "unique": False,
+        "created": True,
+        "verified": True,
+    }
+    second = migration.ensure_pit_source_coverage_scope_index(fixture)
+    assert second == {**first, "created": False}
+    assert fixture.ddl_calls == 1
+    assert source_rows(storage) == original
+    assert pit_facts.pit_fact_schema_health(storage) == before
+
+    # InnoDB appends PRIMARY KEY (coverage_id) to every secondary index leaf;
+    # SQLite uses implicit rowid, so verify all non-PK columns are covered here.
+    query = (
+        f'SELECT stock_code, scope_hash, revision_no '
+        f'FROM st_pit_source_coverage INDEXED BY "{name}" '
+        "WHERE scope_hash IN ('" + "a" * 64 + "') AND fact_kind='event' AND source='cninfo.announcement' "
+        "AND known_at<='2026-12-02 00:00:00' AND received_at<='2026-12-02 00:00:00' "
+        "ORDER BY scope_hash, revision_no"
+    )
+    with storage.connect() as connection:
+        plan = str(connection.exec_driver_sql("EXPLAIN QUERY PLAN " + query).all())
+    assert "COVERING INDEX" in plan
+
+
 @pytest.mark.parametrize('statement', [
     'ALTER TABLE `st_pit_source_coverage` DROP INDEX `idx_pit_coverage_source_known_batch`, ADD INDEX x (stock_code)',
     ' alter  table probiga.st_pit_source_coverage ADD INDEX x (stock_code)',

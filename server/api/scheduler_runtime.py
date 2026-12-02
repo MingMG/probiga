@@ -767,16 +767,6 @@ PROVIDER_MAINTENANCE_LANE_TASK_TYPES = {
     "stock_finance_historical_repair",
     "stock_dividend_eastmoney",
 }
-# Non-urgent background backfill/dividend scans serialize with each other and
-# yield to bulk history jobs and the cross-host announcement publisher lock so
-# they do not thrash the 3 GiB InnoDB buffer pool concurrently.
-BACKGROUND_RDS_MAINTENANCE_TASK_TYPES = frozenset({
-    "notice_eastmoney_historical_repair",
-    "stock_dividend_eastmoney",
-    "stock_finance_historical_repair",
-})
-_ANNOUNCEMENT_PUBLISHER_LOCK_NAME = "probiga:qmt-announcement-pit"
-_announcement_lock_probe_cache: tuple[float, bool] = (0.0, False)
 PACKAGED_RESEARCH_POOL_SEED_SCRIPT = (
     "tools/run_trading_v3_research_pool.py"
 )
@@ -6864,13 +6854,20 @@ def _task_lane_semaphore(row: dict) -> threading.Semaphore:
     return _get_task_semaphore()
 
 
+def _is_background_rds_maintenance_task(row: dict) -> bool:
+    return str(row.get("task_type") or "").strip() in {
+        "notice_eastmoney_historical_repair",
+        "stock_dividend_eastmoney",
+        "stock_finance_historical_repair",
+    }
+
+
 def _is_announcement_publisher_lock_held(engine) -> bool:
     """Bounded cached probe so background RDS maintenance yields to announcement publish."""
-    global _announcement_lock_probe_cache
     if engine is None or getattr(getattr(engine, "dialect", None), "name", "") != "mysql":
         return False
     now_mono = time.monotonic()
-    checked_at, cached_held = _announcement_lock_probe_cache
+    checked_at, cached_held = getattr(_is_announcement_publisher_lock_held, "_cache", (0.0, False))
     if checked_at > 0.0 and (now_mono - checked_at) < 30.0:
         return cached_held
     held = False
@@ -6880,12 +6877,12 @@ def _is_announcement_publisher_lock_held(engine) -> bool:
                 text(
                     "SELECT /*+ MAX_EXECUTION_TIME(2000) */ IS_USED_LOCK(:lock_name)"
                 ),
-                {"lock_name": _ANNOUNCEMENT_PUBLISHER_LOCK_NAME},
+                {"lock_name": "probiga:qmt-announcement-pit"},
             ).scalar()
             held = holder is not None
     except Exception:
         held = False
-    _announcement_lock_probe_cache = (now_mono, held)
+    setattr(_is_announcement_publisher_lock_held, "_cache", (now_mono, held))
     return held
 
 
@@ -6906,7 +6903,7 @@ def _scheduler_lane_has_capacity(row: dict, *, max_general_tasks: int) -> bool:
     if _uses_provider_maintenance_lane(row):
         if len(_provider_maintenance_running_task_ids) >= 2:
             return False
-        if str(row.get("task_type") or "").strip() in BACKGROUND_RDS_MAINTENANCE_TASK_TYPES:
+        if _is_background_rds_maintenance_task(row):
             if _bulk_history_running_task_ids:
                 return False
             if len(_provider_maintenance_running_task_ids - _core_running_task_ids) >= 1:
@@ -12367,8 +12364,7 @@ def _check_and_run_tasks(mode: str = "embedded", stop_event: threading.Event | N
                     row["_trigger_source"] = "release_catchup"
 
                 if (
-                    str(row.get("task_type") or "").strip()
-                    in BACKGROUND_RDS_MAINTENANCE_TASK_TYPES
+                    _is_background_rds_maintenance_task(row)
                     and _is_announcement_publisher_lock_held(engine)
                 ):
                     logger.debug(

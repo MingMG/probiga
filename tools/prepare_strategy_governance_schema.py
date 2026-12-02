@@ -5566,6 +5566,7 @@ def _cutover_schema(
         from server.common.pit_source_coverage_index import (
             ensure_pit_source_coverage_batch_index,
             ensure_pit_source_coverage_date_index,
+            ensure_pit_source_coverage_scope_index,
         )
         from server.common.scheduler_runtime_schema import (
             migrate_scheduler_runtime_heartbeat,
@@ -5756,6 +5757,8 @@ def _cutover_schema(
         pit_fact_batch_index = ensure_pit_source_coverage_batch_index(boundary.migrator_engine)
         cutover_substage = "pit_fact_announcement_date_index"
         pit_fact_announcement_date_index = ensure_pit_source_coverage_date_index(boundary.migrator_engine)
+        cutover_substage = "pit_fact_scope_covering_index"
+        pit_fact_scope_covering_index = ensure_pit_source_coverage_scope_index(boundary.migrator_engine)
         cutover_substage = "legacy_completed_run_binding"
         legacy_binding = apply_legacy_completed_run_binding(
             boundary.migrator_engine
@@ -6314,14 +6317,20 @@ def _prepare_native_replay_schema() -> dict[str, Any]:
         with boundary.runtime_engine.connect() as probe:
             if probe.execute(text('SELECT IS_USED_LOCK(:name)'),{'name':native_schema_lock}).scalar() is not None:
                 raise RuntimeError('NATIVE_SCHEMA_PREVIOUS_DDL_NOT_TERMINAL')
-        from server.common.pit_source_coverage_index import ensure_pit_source_coverage_date_index
+        from server.common.pit_source_coverage_index import (
+            ensure_pit_source_coverage_date_index,
+            ensure_pit_source_coverage_scope_index,
+        )
         if boundary.migrator_engine is None:raise RuntimeError('native job migrator unavailable')
         _assert_pit_index_ddl_terminal(boundary.migrator_engine)
         inventory_index=ensure_pit_source_coverage_date_index(boundary.migrator_engine)
+        scope_index=ensure_pit_source_coverage_scope_index(boundary.migrator_engine)
         try:
             detail=validate_native_job_schema(boundary.runtime_engine)
-            return {'status':'ok','phase':'native-replay','migration_required':inventory_index['created'],
-                    'announcement_inventory_index':inventory_index,**detail}
+            return {'status':'ok','phase':'native-replay',
+                    'migration_required':bool(inventory_index['created'] or scope_index['created']),
+                    'announcement_inventory_index':inventory_index,
+                    'announcement_scope_index':scope_index,**detail}
         except (RuntimeError,KeyError):
             pass
         if boundary.migrator_engine is None:raise RuntimeError('native job migrator unavailable')

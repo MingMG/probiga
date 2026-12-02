@@ -3313,7 +3313,7 @@ def test_live_common_cutoff_preserves_full_event_chains_with_bounded_mysql_trans
     inventories, size_reads, payloads = [], [], []
 
     def record(connection, _cursor, sql, parameters, context, _many):
-        if "FORCE INDEX (uk_pit_coverage_scope_revision)" in sql:
+        if "FORCE INDEX (idx_pit_coverage_scope_rev_envelope)" in sql:
             bindings = context.compiled_parameters[0]
             scopes = [value for key, value in bindings.items() if key.startswith("scope_hashes_")]
             inventories.append((connection.get_transaction(), scopes, sql, context.execution_options))
@@ -3332,7 +3332,7 @@ def test_live_common_cutoff_preserves_full_event_chains_with_bounded_mysql_trans
             if fault == "missing-payload" and len(inventories) == 2:
                 sql += f" AND coverage_id<>'{ids[0]}'"
         return sql.replace(" FORCE INDEX (PRIMARY)", "").replace(
-            " FORCE INDEX (uk_pit_coverage_scope_revision)", "",
+            " FORCE INDEX (idx_pit_coverage_scope_rev_envelope)", "",
         ), parameters
 
     def assert_bounded_reads():

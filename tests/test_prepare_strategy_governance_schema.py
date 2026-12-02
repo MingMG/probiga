@@ -4627,6 +4627,15 @@ def test_no_delta_cutover_never_enables_trust_and_still_triple_verifies_off(
         ),
     )
     monkeypatch.setattr(
+        pit_source_coverage_index,
+        "ensure_pit_source_coverage_scope_index",
+        lambda engine: (
+            calls.append("pit-scope-covering-index-off")
+            or (engine is migrator_engine or pytest.fail("scope index used the runtime engine"))
+            and {"created": False, "verified": True}
+        ),
+    )
+    monkeypatch.setattr(
         qmt_reference,
         "attest_prepared_reference_schema",
         lambda _engine: {
