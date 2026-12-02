@@ -195,3 +195,160 @@ def test_daily_partial_rejects_unrelated_or_unverified_receipts(monkeypatch, cas
     row = _daily_row(monkeypatch, now, payload, finished=datetime(2026, 11, 27, 23, 40, 56),
                      corrupt=case == "tampered", enabled=int(case != "disabled"))
     assert not runtime._task_status_is_retryable(row)
+
+
+def test_ready_formal_analysis_catchup_and_cron_rank_first_and_drain(monkeypatch):
+    now = datetime(2026, 12, 3, 1, 36, 51)
+    analysis_catchup = {
+        "id": 37,
+        "task_name": "盘后快速分析",
+        "task_type": "analysis_fast",
+        "script_path": "biz/analysis/sync_analysis_fast.py",
+        "script_args": "",
+        "cron_time": "22:20",
+        "interval_minutes": 0,
+        "enabled": 1,
+        "last_run_status": "failed",
+        "last_run_at": datetime(2026, 12, 3, 0, 1, 59),
+        "last_triggered_at": datetime(2026, 12, 3, 0, 1, 59),
+        "_release_catchup_authorized": True,
+        "_release_expected_target_required": True,
+        "_release_expected_target_available": True,
+        "_release_expected_target_date": "2026-12-02",
+        "_release_history_available": True,
+        "_release_terminal_build_sha": "0" * 40,
+        "_scheduler_target_trade_date": "2026-12-02",
+        "_scheduler_target_available": True,
+    }
+    analysis_cron = {
+        **analysis_catchup,
+        "_release_catchup_authorized": False,
+        "last_run_at": datetime(2026, 12, 1, 22, 20, 0),
+        "last_triggered_at": datetime(2026, 12, 1, 22, 20, 0),
+    }
+    minute_flow = {
+        "id": 73,
+        "task_type": "stock_minute_flow",
+        "interval_minutes": 15,
+        "last_triggered_at": datetime(2026, 12, 3, 0, 0, 47),
+    }
+    repair = {
+        "id": 99,
+        "task_type": "linux_recent_data_gap_repair",
+        "interval_minutes": 30,
+        "last_triggered_at": datetime(2026, 12, 2, 20, 0, 0),
+    }
+    monkeypatch.setattr(runtime, "_scheduler_build_commit_sha", lambda: "a" * 40)
+    assert runtime._scheduler_task_sort_key(analysis_catchup, now=now) < (
+        runtime._scheduler_task_sort_key(repair, now=now)
+    )
+    assert runtime._scheduler_task_sort_key(analysis_catchup, now=now) < (
+        runtime._scheduler_task_sort_key(minute_flow, now=now)
+    )
+    assert runtime._scheduler_task_sort_key(analysis_cron, now=now) < (
+        runtime._scheduler_task_sort_key(minute_flow, now=now)
+    )
+
+    launched = []
+    monkeypatch.setattr(runtime, "_now_shanghai_naive", lambda: now)
+    monkeypatch.setattr(runtime, "_write_scheduler_heartbeat", lambda _e, _m: None)
+    monkeypatch.setattr(runtime, "_standalone_heartbeat_allows_dispatch", lambda _e, _m: (True, {}))
+    monkeypatch.setattr(runtime, "_retry_pending_terminal_writes", lambda _e: None)
+    monkeypatch.setattr(runtime, "_cleanup_stale_running_tasks", lambda _e: None)
+    monkeypatch.setattr(runtime, "_maybe_cleanup_history", lambda _e: None)
+    monkeypatch.setattr(runtime, "_attach_daily_recovery_targets", lambda *a, **kw: None)
+    monkeypatch.setattr(runtime, "_attach_research_pool_recovery_target", lambda *a, **kw: None)
+    monkeypatch.setattr(runtime, "_attach_release_analysis_recovery_request", lambda *a, **kw: None)
+    monkeypatch.setattr(runtime, "_attach_release_catchup_expected_targets", lambda *a, **kw: None)
+    monkeypatch.setattr(runtime, "_attach_release_catchup_history", lambda *a, **kw: None)
+    monkeypatch.setattr(runtime, "_attach_completed_stock_finance_target", lambda *a, **kw: None)
+    monkeypatch.setattr(runtime, "_attach_release_catchup_authorization", lambda *a, **kw: (True, "active"))
+    monkeypatch.setattr(runtime, "_qmt_windows_dispatch_preflight", lambda *a, **kw: (False, "linux_only"))
+    monkeypatch.setattr(runtime, "_should_skip_task_for_host", lambda _r: False)
+    monkeypatch.setattr(runtime, "scheduler_task_host_owner", lambda _r: runtime.SCHEDULER_OWNER_LINUX)
+    monkeypatch.setattr(runtime, "_strategy_pipeline_dependencies_ready", lambda *a, **kw: (True, "ready"))
+    monkeypatch.setattr(runtime, "_release_catchup_dependencies_ready", lambda *a, **kw: (True, "ready"))
+    monkeypatch.setattr(runtime, "_should_skip_non_trading_day", lambda *a, **kw: False)
+    monkeypatch.setattr(runtime, "_should_skip_outside_intraday_window", lambda *a, **kw: False)
+    monkeypatch.setattr(runtime, "_release_build_catchup_allowed", lambda row, now: row["task_type"] == "analysis_fast")
+    monkeypatch.setattr(runtime, "_release_build_catchup_pending", lambda _r: False)
+    monkeypatch.setattr(
+        runtime,
+        "_claim_task_run_with_audit",
+        lambda row, _e, **_kw: (launched.append(row["task_type"]) or False, ""),
+    )
+    monkeypatch.setattr(runtime, "_wait_for_scheduler_poll", lambda _ev, _sec: True)
+
+    rows = [
+        analysis_catchup,
+        {
+            "id": 73,
+            "task_name": "公开源全市场分钟资金流",
+            "task_type": "stock_minute_flow",
+            "script_path": "tools/collect_public_stock_minute_flow.py",
+            "script_args": "",
+            "cron_time": "",
+            "interval_minutes": 15,
+            "enabled": 1,
+            "date_param": "",
+            "last_run_at": datetime(2026, 12, 3, 0, 0, 47),
+            "last_triggered_at": datetime(2026, 12, 3, 0, 0, 47),
+            "last_run_status": "failed",
+            "last_run_duration": 10,
+            "last_run_output": "",
+        },
+        {
+            "id": 10,
+            "task_name": "多源财经快讯同步",
+            "task_type": "news_sync",
+            "script_path": "tools/sync_news.py",
+            "script_args": "",
+            "cron_time": "",
+            "interval_minutes": 5,
+            "enabled": 1,
+            "date_param": "",
+            "last_run_at": datetime(2026, 12, 3, 1, 20, 0),
+            "last_triggered_at": datetime(2026, 12, 3, 1, 20, 0),
+            "last_run_status": "success",
+            "last_run_duration": 8,
+            "last_run_output": "",
+        },
+    ]
+
+    class _FakeResult:
+        def keys(self):
+            return list(rows[0].keys())
+        def fetchall(self):
+            return [tuple(r.get(k) for k in self.keys()) for r in rows]
+
+    class _FakeConn:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def execute(self, *_a, **_kw):
+            return _FakeResult()
+
+    class _FakeEngine:
+        def connect(self):
+            return _FakeConn()
+
+    monkeypatch.setattr(runtime, "get_engine", lambda: _FakeEngine())
+    monkeypatch.setattr(runtime, "_running_task_ids", {999})
+    monkeypatch.setattr(runtime, "_alert_lane_running_task_ids", set())
+    monkeypatch.setattr(runtime, "_exclusive_running_task_ids", set())
+    monkeypatch.setattr(runtime, "_scheduler_stopping", False)
+
+    class _StopAfterOne:
+        def __init__(self):
+            self.calls = 0
+        def is_set(self):
+            return self.calls > 0
+        def wait(self, _timeout=None):
+            self.calls += 1
+            return True
+
+    runtime._check_and_run_tasks(mode="standalone", stop_event=_StopAfterOne())
+    assert "stock_minute_flow" not in launched
+    assert "analysis_fast" not in launched
+    assert launched == ["news_sync"]

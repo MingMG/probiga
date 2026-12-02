@@ -5096,7 +5096,15 @@ def _scheduler_task_sort_key(row: dict, *, now: datetime) -> tuple[int, float, i
         # local-data proof.  Do not let repeated optional release catch-ups
         # consume a single scheduler worker indefinitely ahead of it.
         return (0, -9 * 24 * 60 * 60.0, int(row.get("id") or 0))
-    if task_type == "analysis_fast" and row.get("_dependency_recovery_due") is True:
+    if (
+        task_type == "analysis_fast"
+        and row.get("_release_analysis_research_mode") is not True
+        and (
+            row.get("_dependency_recovery_due") is True
+            or _release_build_catchup_allowed(row, now=now)
+            or _cron_due(row, now=now)
+        )
+    ):
         # The validated prerequisites are checked again before dispatch.
         return (0, -8.5 * 24 * 60 * 60.0, int(row.get("id") or 0))
     bounded_acquisition_repair = task_type in {
@@ -12483,6 +12491,8 @@ def _check_and_run_tasks(mode: str = "embedded", stop_event: threading.Event | N
                             and (
                                 release_recovery_requested
                                 or row.get("_dependency_recovery_due") is True
+                                or release_catchup_due
+                                or _cron_due(row, now=now)
                             )
                             and row.get("_release_analysis_research_mode") is not True
                             and uses_exclusive_lane
