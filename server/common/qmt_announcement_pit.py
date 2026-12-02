@@ -2551,11 +2551,15 @@ def _load_live_announcement_batch_rows(
     batch_id: str,
     catalog_codes: Sequence[str],
     deadline: float,
+    order_by_primary_key: bool = False,
 ) -> Iterator[dict[str, Any]]:
     """Prove complete batch membership before bounded primary-key payload reads."""
     keys = _load_live_announcement_batch_inventory(
         connection, source=source, batch_id=batch_id, catalog_codes=catalog_codes, deadline=deadline,
     )
+    if order_by_primary_key:
+        # Read clustered InnoDB rows in PRIMARY KEY order to cut random disk I/O.
+        keys = sorted(keys, key=lambda item: item[0])
     for offset in range(0, len(keys), VALIDATION_READ_BATCH_SIZE):
         expected = keys[offset : offset + VALIDATION_READ_BATCH_SIZE]
         codes_by_id = dict(expected)
@@ -2571,8 +2575,13 @@ def _load_live_announcement_batch_rows(
                 coverage_ids=[coverage_id for coverage_id, _ in payload_keys],
                 deadline=deadline, stage=f"batch-payload:{payload_offset}",
             )
+            sort_key = (
+                (lambda row: row["coverage_id"])
+                if order_by_primary_key
+                else (lambda row: row["stock_code"])
+            )
             for (coverage_id, payload_bytes), row in zip(
-                payload_keys, sorted(rows, key=lambda row: row["stock_code"]), strict=True,
+                payload_keys, sorted(rows, key=sort_key), strict=True,
             ):
                 if (
                     coverage_id != row["coverage_id"]
@@ -3442,6 +3451,7 @@ def validate_complete_historical_reconstruction_batch(
                         batch_id=batch_id,
                         catalog_codes=catalog_codes,
                         deadline=deadline,
+                        order_by_primary_key=True,
                     ):
                         revision_no = int(row["revision_no"])
                         supersedes = str(row.get("supersedes_coverage_id") or "") or None
@@ -3567,6 +3577,7 @@ def validate_complete_historical_reconstruction_batch(
                         raise ValueError("reconstruction batch roots differ")
                     root = next(iter(roots))
                     incremental = shared_incremental
+                    entries.sort(key=lambda entry: entry["stock_code"])
                     expected_root = _batch_root_from_entries(
                         batch_id=batch_id,
                         fact_cutoff_at=cutoff,
