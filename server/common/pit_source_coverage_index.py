@@ -28,6 +28,18 @@ PIT_SOURCE_COVERAGE_DATE_INDEX_DDL = (
     "ALGORITHM=INPLACE, LOCK=NONE"
 )
 
+PIT_SOURCE_COVERAGE_SCOPE_INDEX_NAME = "idx_pit_coverage_scope_rev_envelope"
+PIT_SOURCE_COVERAGE_SCOPE_INDEX_COLUMNS = (
+    "scope_hash", "revision_no", "fact_kind", "source",
+    "stock_code", "known_at", "received_at",
+)
+PIT_SOURCE_COVERAGE_SCOPE_INDEX_DDL = (
+    "ALTER TABLE `st_pit_source_coverage` "
+    "ADD INDEX `idx_pit_coverage_scope_rev_envelope` "
+    "(`scope_hash`,`revision_no`,`fact_kind`,`source`,`stock_code`,`known_at`,`received_at`), "
+    "ALGORITHM=INPLACE, LOCK=NONE"
+)
+
 
 def _index_rows(connection, index_name: str):
     return connection.execute(text(
@@ -112,4 +124,11 @@ def ensure_pit_source_coverage_date_index(engine) -> dict:
     return _ensure_index(
         engine, PIT_SOURCE_COVERAGE_DATE_INDEX_NAME, PIT_SOURCE_COVERAGE_DATE_INDEX_COLUMNS,
         PIT_SOURCE_COVERAGE_DATE_INDEX_DDL, "date index",
+    )
+
+
+def ensure_pit_source_coverage_scope_index(engine) -> dict:
+    return _ensure_index(
+        engine, PIT_SOURCE_COVERAGE_SCOPE_INDEX_NAME, PIT_SOURCE_COVERAGE_SCOPE_INDEX_COLUMNS,
+        PIT_SOURCE_COVERAGE_SCOPE_INDEX_DDL, "scope index",
     )

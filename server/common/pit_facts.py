@@ -5109,7 +5109,7 @@ def _read_indexed_event_coverage_inventory(
     columns = "coverage_id, stock_code, scope_hash, revision_no"
     inventory = text(
         f"SELECT {hint}{columns} "
-        f"FROM {SOURCE_COVERAGE_TABLE} FORCE INDEX (uk_pit_coverage_scope_revision) "
+        f"FROM {SOURCE_COVERAGE_TABLE} FORCE INDEX (idx_pit_coverage_scope_rev_envelope) "
         "WHERE scope_hash IN :scope_hashes AND fact_kind='event' AND source=:source "
         "AND known_at<=:decision_at AND received_at<=:decision_at "
         "ORDER BY scope_hash, revision_no"

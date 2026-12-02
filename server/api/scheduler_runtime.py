@@ -6854,6 +6854,38 @@ def _task_lane_semaphore(row: dict) -> threading.Semaphore:
     return _get_task_semaphore()
 
 
+def _is_background_rds_maintenance_task(row: dict) -> bool:
+    return str(row.get("task_type") or "").strip() in {
+        "notice_eastmoney_historical_repair",
+        "stock_dividend_eastmoney",
+        "stock_finance_historical_repair",
+    }
+
+
+def _is_announcement_publisher_lock_held(engine) -> bool:
+    """Bounded cached probe so background RDS maintenance yields to announcement publish."""
+    if engine is None or getattr(getattr(engine, "dialect", None), "name", "") != "mysql":
+        return False
+    now_mono = time.monotonic()
+    checked_at, cached_held = getattr(_is_announcement_publisher_lock_held, "_cache", (0.0, False))
+    if checked_at > 0.0 and (now_mono - checked_at) < 30.0:
+        return cached_held
+    held = False
+    try:
+        with engine.connect() as conn:
+            holder = conn.execute(
+                text(
+                    "SELECT /*+ MAX_EXECUTION_TIME(2000) */ IS_USED_LOCK(:lock_name)"
+                ),
+                {"lock_name": "probiga:qmt-announcement-pit"},
+            ).scalar()
+            held = holder is not None
+    except Exception:
+        held = False
+    setattr(_is_announcement_publisher_lock_held, "_cache", (now_mono, held))
+    return held
+
+
 def _scheduler_lane_has_capacity(row: dict, *, max_general_tasks: int) -> bool:
     """Return lane capacity while ``_running_lock`` is held by the caller."""
     if _exclusive_running_task_ids and not _uses_alert_lane(row):
@@ -6869,7 +6901,14 @@ def _scheduler_lane_has_capacity(row: dict, *, max_general_tasks: int) -> bool:
     if _uses_bulk_history_lane(row):
         return len(_bulk_history_running_task_ids) < 1
     if _uses_provider_maintenance_lane(row):
-        return len(_provider_maintenance_running_task_ids) < 2
+        if len(_provider_maintenance_running_task_ids) >= 2:
+            return False
+        if _is_background_rds_maintenance_task(row):
+            if _bulk_history_running_task_ids:
+                return False
+            if len(_provider_maintenance_running_task_ids - _core_running_task_ids) >= 1:
+                return False
+        return True
     if _uses_fast_lane(row):
         return len(_fast_lane_running_task_ids) < 1
     general_ids = (
@@ -12323,6 +12362,16 @@ def _check_and_run_tasks(mode: str = "embedded", stop_event: threading.Event | N
 
                 if release_catchup_due:
                     row["_trigger_source"] = "release_catchup"
+
+                if (
+                    _is_background_rds_maintenance_task(row)
+                    and _is_announcement_publisher_lock_held(engine)
+                ):
+                    logger.debug(
+                        "Announcement publisher lock busy on RDS; defer background maintenance %s",
+                        task_name,
+                    )
+                    continue
 
                 with _running_lock:
                     if _scheduler_stopping:
