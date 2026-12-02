@@ -152,7 +152,7 @@ def sync_local_research_mirror(
     *,
     start_date: str,
     end_date: str,
-    chunk_days: int = 5,
+    chunk_days: int = 2,
     sleep_ms: int = 150,
     defer_if_locked: bool = True,
     max_chunks: int = 0,
@@ -162,7 +162,7 @@ def sync_local_research_mirror(
     local_conn = sqlite3.connect(str(sqlite_path))
     ensure_local_schema(local_conn)
     is_mysql = getattr(getattr(engine, "dialect", None), "name", "") == "mysql"
-    hint = "/*+ MAX_EXECUTION_TIME(15000) */ " if is_mysql else ""
+    hint = "/*+ MAX_EXECUTION_TIME(30000) */ " if is_mysql else ""
     force_idx = " FORCE INDEX (idx_date_ktype)" if is_mysql else ""
     summary: dict[str, Any] = {
         "status": "COMPLETE",
@@ -205,30 +205,40 @@ def sync_local_research_mirror(
             )
             local_conn.commit()
 
-            # Sync missing PIT industry snapshots (monthly anchor + latest).
-            snap_rows = conn.execute(
-                text(
-                    f"SELECT {hint}DISTINCT snapshot_date FROM qmt_industry_member_snapshot "
-                    "WHERE source = :src AND quality_status = :qs AND industry_type = :itype "
-                    "AND snapshot_date <= :e ORDER BY snapshot_date"
-                ),
-                {"src": QMT_INDUSTRY_SOURCE, "qs": QMT_VALIDATED, "itype": SW_LEVEL_ONE, "e": end_date},
-            ).fetchall()
+            # Sync missing PIT industry snapshots using the tiny run table when present
+            # (avoids full DISTINCT scan of qmt_industry_member_snapshot on 3 GiB RDS).
+            try:
+                snap_rows = conn.execute(
+                    text(
+                        f"SELECT {hint}DISTINCT snapshot_date FROM qmt_membership_snapshot_run "
+                        "WHERE source = :src AND quality_status = :qs "
+                        "AND snapshot_date <= :e ORDER BY snapshot_date"
+                    ),
+                    {"src": QMT_INDUSTRY_SOURCE, "qs": QMT_VALIDATED, "e": end_date},
+                ).fetchall()
+            except Exception:
+                snap_rows = conn.execute(
+                    text(
+                        f"SELECT {hint}DISTINCT snapshot_date FROM qmt_industry_member_snapshot "
+                        "WHERE source = :src AND quality_status = :qs AND industry_type = :itype "
+                        "AND snapshot_date <= :e ORDER BY snapshot_date"
+                    ),
+                    {"src": QMT_INDUSTRY_SOURCE, "qs": QMT_VALIDATED, "itype": SW_LEVEL_ONE, "e": end_date},
+                ).fetchall()
             picked_snaps = _select_monthly_snapshots([_date_str(r[0]) for r in snap_rows], start_date)
             existing_snaps = {
                 r[0] for r in local_conn.execute("SELECT DISTINCT snapshot_date FROM qmt_industry_member_snapshot")
             }
             missing_snaps = [s for s in picked_snaps if s not in existing_snaps]
-            if missing_snaps:
-                ind_sql = text(
-                    f"SELECT {hint}snapshot_date, stock_code, industry_name "
-                    "FROM qmt_industry_member_snapshot "
-                    "WHERE source = :src AND quality_status = :qs AND industry_type = :itype "
-                    "AND snapshot_date IN :snaps"
-                ).bindparams(bindparam("snaps", expanding=True))
+            for snap_day in missing_snaps:
                 ind_rows = conn.execute(
-                    ind_sql,
-                    {"src": QMT_INDUSTRY_SOURCE, "qs": QMT_VALIDATED, "itype": SW_LEVEL_ONE, "snaps": missing_snaps},
+                    text(
+                        f"SELECT {hint}snapshot_date, stock_code, industry_name "
+                        "FROM qmt_industry_member_snapshot "
+                        "WHERE source = :src AND quality_status = :qs AND industry_type = :itype "
+                        "AND snapshot_date = :snap_day"
+                    ),
+                    {"src": QMT_INDUSTRY_SOURCE, "qs": QMT_VALIDATED, "itype": SW_LEVEL_ONE, "snap_day": snap_day},
                 ).fetchall()
                 local_conn.executemany(
                     "INSERT OR REPLACE INTO qmt_industry_member_snapshot (snapshot_date, stock_code, industry_name) "
@@ -329,7 +339,7 @@ def main() -> int:
     parser.add_argument("--start", default=default_start, help="Start date YYYY-MM-DD (inclusive)")
     parser.add_argument("--end", default=default_end, help="End date YYYY-MM-DD (inclusive)")
     parser.add_argument("--sqlite-path", default=str(DEFAULT_SQLITE_PATH), help="Target local SQLite path")
-    parser.add_argument("--chunk-days", type=int, default=5, help="Trading days per RDS query chunk")
+    parser.add_argument("--chunk-days", type=int, default=2, help="Trading days per RDS query chunk")
     parser.add_argument("--sleep-ms", type=int, default=150, help="Polite delay between RDS chunks (ms)")
     parser.add_argument("--max-chunks", type=int, default=0, help="Optional chunk cap per invocation (0=all)")
     parser.add_argument("--env-file", default="", help="Optional .env file path")
@@ -339,7 +349,7 @@ def main() -> int:
     from tools.env_config import create_tool_engine, load_project_env
 
     load_project_env(args.env_file or None)
-    engine = create_tool_engine(connect_args={"connect_timeout": 8, "read_timeout": 30, "write_timeout": 15})
+    engine = create_tool_engine(connect_args={"connect_timeout": 8, "read_timeout": 45, "write_timeout": 15})
     result = sync_local_research_mirror(
         engine,
         Path(args.sqlite_path),
