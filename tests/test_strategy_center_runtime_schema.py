@@ -349,3 +349,71 @@ def test_governance_wrong_manifest_hash_blocks_before_writer_lock():
 
     governance_engine.assert_not_called()
     _assert_select_only(connection.statements)
+
+
+def test_persist_strategy_center_signal_bounds_varchar_columns_and_preserves_full_version():
+    import json
+
+    writes = []
+    long_v3_version = "trading_v3.12.0-paper:weak_market_structural_mainline"
+    long_ai_version = "research-rule-v1:b7acc472135eed7348c3ef07"
+    assert len(long_v3_version) == 53
+    assert len(long_ai_version) == 41
+    snapshot = {
+        "trade_date": "2026-12-02",
+        "source_status": "fresh",
+        "market_state": {"key": "neutral_rotation", "confidence": 70, "input": {}, "evidence": []},
+        "candidates": [
+            {
+                "stock_code": "000001",
+                "strategy_signals": [
+                    {
+                        "stock_code": "000001",
+                        "stock_name": "平安银行",
+                        "strategy_key": "weak_market_structural_mainline",
+                        "strategy_version": long_v3_version,
+                        "model_version": long_v3_version,
+                        "market_state": "neutral_rotation",
+                        "signal_direction": "BUY",
+                        "signal_status": "CONFIRMED",
+                        "risk_level": "LOW",
+                        "gate_status": "PASS",
+                        "gate_reason": "G" * 620,
+                        "today_signal": "T" * 620,
+                    },
+                    {
+                        "stock_code": "000001",
+                        "stock_name": "平安银行",
+                        "strategy_key": "auto_b7acc472135eed7348c3ef07",
+                        "strategy_version": long_ai_version,
+                        "model_version": long_ai_version,
+                        "market_state": "neutral_rotation",
+                        "signal_direction": "BUY",
+                        "signal_status": "OBSERVATION",
+                        "risk_level": "LOW",
+                        "gate_status": "PASS",
+                        "gate_reason": None,
+                        "today_signal": None,
+                    },
+                ],
+            }
+        ],
+        "conflicts": [],
+    }
+    with patch.object(
+        strategy_center,
+        "_db_write",
+        side_effect=lambda sql, params=None: writes.append((str(sql), dict(params or {}))),
+    ):
+        strategy_center.persist_strategy_center_snapshot(snapshot, ensure_tables=False)
+
+    signal_writes = [params for sql, params in writes if "INSERT INTO st_strategy_center_signal" in sql]
+    assert len(signal_writes) == 2
+    for row, full_ver in zip(signal_writes, (long_v3_version, long_ai_version), strict=True):
+        assert len(row["model_version"]) == 40
+        assert row["model_version"] == full_ver[:40]
+        assert json.loads(row["data_snapshot_json"])["strategy_version"] == full_ver
+    assert len(signal_writes[0]["gate_reason"]) == 500
+    assert len(signal_writes[0]["today_signal"]) == 500
+    assert signal_writes[1]["gate_reason"] is None
+    assert signal_writes[1]["today_signal"] is None
