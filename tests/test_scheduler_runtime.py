@@ -1653,6 +1653,41 @@ class SchedulerRuntimeTest(unittest.TestCase):
             )
         )
 
+    def test_background_rds_maintenance_serializes_and_yields_to_bulk_history(self):
+        notice_repair = {"task_type": "notice_eastmoney_historical_repair"}
+        dividend = {"task_type": "stock_dividend_eastmoney"}
+
+        # A running non-core provider maintenance task blocks a second background scan.
+        scheduler_runtime._running_task_ids.add(121)
+        scheduler_runtime._provider_maintenance_running_task_ids.add(121)
+        self.assertFalse(
+            scheduler_runtime._scheduler_lane_has_capacity(
+                notice_repair, max_general_tasks=2
+            )
+        )
+        # Core daily stock_finance still retains the second provider slot.
+        self.assertTrue(
+            scheduler_runtime._scheduler_lane_has_capacity(
+                {"task_type": "stock_finance"}, max_general_tasks=2
+            )
+        )
+
+        # An active bulk history worker (e.g. trading_v2_job_worker) defers background scans.
+        scheduler_runtime._provider_maintenance_running_task_ids.clear()
+        scheduler_runtime._running_task_ids.clear()
+        scheduler_runtime._running_task_ids.add(70)
+        scheduler_runtime._bulk_history_running_task_ids.add(70)
+        self.assertFalse(
+            scheduler_runtime._scheduler_lane_has_capacity(
+                dividend, max_general_tasks=2
+            )
+        )
+        self.assertTrue(
+            scheduler_runtime._scheduler_lane_has_capacity(
+                {"task_type": "stock_finance"}, max_general_tasks=2
+            )
+        )
+
     def test_research_pool_runs_exclusively_except_for_safety_alerts(self):
         research = {"task_type": "trading_v3_research_pool"}
         self.assertTrue(scheduler_runtime._uses_exclusive_lane(research))
