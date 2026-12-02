@@ -3634,7 +3634,7 @@
                         '<div class="battle-row-sub">现价 ' + escHtml(fmtPrice(r.price)) + ' · 黄线 ' + escHtml(vwapText) + ' · 低吸 ' + escHtml(zoneText) + ' · 止损 ' + escHtml(stopText) + '</div>' +
                         '<div class="battle-row-sub">成交额 ' + escHtml(fmtMoney(amt)) + ' · 非688 · ≤60元</div></div>' +
                         '<div class="battle-stock-side"><div class="' + (chg >= 0 ? 'battle-up' : 'battle-down') + '">' + pct(chg) + '</div>' +
-                        '<div>' + actionPill(isLive === 'live' ? '实时' : '当日快照', isLive === 'live' ? 'buy' : 'watch') + '</div></div>' +
+                        '<div>' + actionPill(isLive === 'live' ? '实时' : (isLive === 'session_snapshot' ? '当日快照' : '收盘快照'), isLive === 'live' ? 'buy' : 'watch') + ' <button class="sc-secondary" style="padding:1px 6px;font-size:11px;margin-left:4px" onclick="window.trackBattleStock(\'' + escAttr(r.stock_code) + '\',\'' + escAttr(r.stock_name || r.short_name || '') + '\',' + Number(r.price || 0) + ',' + Number(r.stop_loss_price || 0) + ',\'' + escAttr(zoneText) + '\')">+跟踪</button></div></div>' +
                     '</div>';
                 }
                 var turn = numberValue(r.turnover_ratio != null ? r.turnover_ratio : r.turnover_rate, 0);
@@ -3648,6 +3648,55 @@
                 '</div>';
             }).join('');
         }
+        function renderTrackLedgerRows(ledger) {
+            var rows = (ledger && Array.isArray(ledger.data)) ? ledger.data.slice(0, 10) : [];
+            if (!rows.length) {
+                return '<div class="battle-empty">暂无跟踪记录；在上方候选点「+跟踪」，就会持续记录入池价、现价盈亏和止损/止盈触发状态。</div>';
+            }
+            return rows.map(function (r) {
+                var ret = r.return_pct != null ? numberValue(r.return_pct, 0) : null;
+                var stateMap = { HIT_STOP: ['触发止损', 'risk'], HIT_TARGET: ['到达止盈', 'buy'], TRACKING: ['跟踪中', 'watch'], CLOSED: ['已结案', ''] };
+                var st = stateMap[r.track_state] || ['跟踪中', 'watch'];
+                return '<div class="battle-stock-row">' +
+                    '<div class="battle-stock-main"><div class="battle-row-title">' + stockInline(r.stock_code, r.stock_name) + ' <span class="battle-code">' + escHtml(r.stock_code || '') + '</span> <span class="battle-code">' + escHtml(r.as_of_date || '') + ' · ' + escHtml(r.track_style || '') + '</span></div>' +
+                    '<div class="battle-row-sub">入池 ' + escHtml(fmtPrice(r.entry_price)) + ' → ' + (r.status === 'CLOSED' ? '结案 ' : '现价 ') + escHtml(fmtPrice(r.current_price)) + ' · 止损 ' + escHtml(fmtPrice(r.stop_loss_price)) + ' · 止盈 ' + escHtml(fmtPrice(r.take_profit_price)) + '</div>' +
+                    (r.reason || r.exit_reason ? '<div class="battle-row-sub">' + escHtml(shortText(r.status === 'CLOSED' ? (r.exit_reason || r.reason) : r.reason, 80)) + '</div>' : '') + '</div>' +
+                    '<div class="battle-stock-side"><div class="' + (ret == null ? '' : (ret >= 0 ? 'battle-up' : 'battle-down')) + '">' + (ret == null ? '-' : pct(ret)) + '</div>' +
+                    '<div>' + actionPill(st[0], st[1]) + (r.status === 'ACTIVE' ? ' <button class="sc-secondary" style="padding:1px 6px;font-size:11px;margin-left:4px" onclick="window.closeBattleTrack(\'' + escAttr(r.stock_code) + '\')">结案</button>' : '') + '</div></div>' +
+                '</div>';
+            }).join('');
+        }
+        window.trackBattleStock = function (code, name, price, stopLoss, buyZone) {
+            if (!code || !(price > 0)) return;
+            fetch('/api/screener/track-ledger', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    stock_code: String(code),
+                    stock_name: String(name || code),
+                    entry_price: Number(price),
+                    stop_loss_price: stopLoss > 0 ? Number(stopLoss) : null,
+                    buy_zone: String(buyZone || ''),
+                    track_style: '分歧承接'
+                })
+            }).then(function (resp) { return resp.json(); }).then(function (res) {
+                var ok = res && res.status === 'ok';
+                setStatus(ok ? ('已加入推荐跟踪账本：' + (name || code) + '（基准 ' + price + '）') : '加入跟踪失败', !ok);
+                if (ok) fetchBattle(true);
+            }).catch(function (e) { setStatus('加入跟踪失败：' + (e && e.message ? e.message : e), true); });
+        };
+        window.closeBattleTrack = function (code) {
+            if (!code) return;
+            fetch('/api/screener/track-ledger/' + encodeURIComponent(code) + '/close', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ exit_reason: '盘中作战台手动结案' })
+            }).then(function (resp) { return resp.json(); }).then(function (res) {
+                var ok = res && res.status === 'ok';
+                setStatus(ok ? ('已结案归档：' + code) : '结案失败', !ok);
+                if (ok) fetchBattle(true);
+            }).catch(function (e) { setStatus('结案失败：' + (e && e.message ? e.message : e), true); });
+        };
         window.triggerBattleDivergenceScreen = function () {
             var btn = document.getElementById('battleDivergenceRunBtn');
             if (btn) { btn.disabled = true; btn.textContent = '提交中...'; }
@@ -3674,7 +3723,9 @@
             var candidates = data.candidates || {};
             var divergence = data.divergence || {};
             var divergenceLive = data.divergenceLive || {};
-            var divergenceLiveMode = (divergenceLive.freshness === 'live' || divergenceLive.freshness === 'session_snapshot') && Array.isArray(divergenceLive.data) && divergenceLive.data.length > 0 ? divergenceLive.freshness : '';
+            var trackLedger = data.trackLedger || {};
+            var trackSummary = trackLedger.summary || {};
+            var divergenceLiveMode = (divergenceLive.freshness === 'live' || divergenceLive.freshness === 'session_snapshot' || divergenceLive.freshness === 'latest_close_snapshot') && Array.isArray(divergenceLive.data) && divergenceLive.data.length > 0 ? divergenceLive.freshness : '';
             var divergenceRows = divergenceLiveMode ? divergenceLive.data : (Array.isArray(divergence.data) ? divergence.data : []);
             var divergenceDate = divergenceLiveMode ? (divergenceLive.observed_at || divergenceLive.data_date || '') : (divergence.data_date || (divergence.run && divergence.run.data_date) || '');
             var formalPoolCurrent = candidates.formal_current === true;
@@ -3764,11 +3815,16 @@
             html += '<div class="sc-freshness ' + (formalPoolCurrent ? 'ok' : 'error') + '"><strong>' + (formalPoolCurrent ? 'VERIFIED COMPLETED / 当前策略选股结果（咨询只读）' : 'RESEARCH_ONLY / 正式策略池不可执行') + '</strong><span>请求日 ' + escHtml(candidates.requested_date || '-') + ' · 决策日 ' + escHtml(candidates.decision_date || '-') + ' · 数据日 ' + escHtml(candidates.data_date || '-') + ' · run_uid ' + escHtml(String(candidates.run_uid || '-').slice(0, 12)) + (formalPoolCurrent ? '；选股身份、日期与完整性已通过，V3 仍为 ADVISORY_ONLY，模拟和真实下单权限都不由此接口授予。' : '；' + escHtml(candidates.blocking_reason || '旧日期、未验证或研究只读候选已隔离。')) + '</span></div>';
 
             html += '<section class="battle-grid">';
-            html += '<div class="battle-panel battle-panel-wide"><div class="battle-panel-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span>分歧承接（防追高）候选 ' + (divergenceLiveMode === 'live' ? actionPill('实时', 'buy') : (divergenceLiveMode === 'session_snapshot' ? actionPill('当日快照', 'watch') : actionPill('盘前备选', 'watch'))) + '</span><span><button id="battleDivergenceRunBtn" class="sc-secondary" style="padding:3px 10px;font-size:12px" onclick="window.triggerBattleDivergenceScreen()">立即刷新筛选</button> <a href="javascript:void(0)" style="font-size:12px;margin-left:6px" onclick="switchTab(\'screen\')">调参数 ↗</a></span></div>';
+            html += '<div class="battle-panel battle-panel-wide"><div class="battle-panel-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span>分歧承接（防追高）候选 ' + (divergenceLiveMode === 'live' ? actionPill('实时', 'buy') : (divergenceLiveMode === 'session_snapshot' ? actionPill('当日快照', 'watch') : (divergenceLiveMode === 'latest_close_snapshot' ? actionPill('最新收盘快照', 'watch') : actionPill('盘前备选', 'watch')))) + '</span><span><button id="battleDivergenceRunBtn" class="sc-secondary" style="padding:3px 10px;font-size:12px" onclick="window.triggerBattleDivergenceScreen()">立即刷新筛选</button> <a href="javascript:void(0)" style="font-size:12px;margin-left:6px" onclick="switchTab(\'screen\')">调参数 ↗</a></span></div>';
             html += renderDivergenceRows(divergenceRows, divergenceLiveMode);
-            html += '<div class="battle-mini-meta">' + (divergenceLiveMode ? ((divergenceLiveMode === 'live' ? '实时快照 ' : '当日最新快照 ') + escHtml(divergenceDate) + ' · 非688 · 股价≤60元 · 涨幅 -2%~7% · 成交额≥' + escHtml(fmtMoney(Number(divergenceLive.min_amount || 0))) + ' · 低吸/止损按黄线自动计算') : ('盘前备选 · 主力净流入≥1000万 · 涨幅 -2%~7% · 换手≥3% · 9:25 自动切实时' + (divergenceDate ? ' · 数据日 ' + escHtml(divergenceDate) : ''))) + '</div></div>';
+            html += '<div class="battle-mini-meta">' + (divergenceLiveMode ? ((divergenceLiveMode === 'live' ? '实时快照 ' : (divergenceLiveMode === 'session_snapshot' ? '当日最新快照 ' : '最新交易日收盘快照 ')) + escHtml(divergenceDate) + ' · 非688 · 股价≤60元 · 涨幅 -2%~7% · 成交额≥' + escHtml(fmtMoney(Number(divergenceLive.min_amount || 0))) + ' · 低吸/止损按黄线自动计算') : ('盘前备选 · 主力净流入≥1000万 · 涨幅 -2%~7% · 换手≥3% · 9:25 自动切实时' + (divergenceDate ? ' · 数据日 ' + escHtml(divergenceDate) : ''))) + '</div></div>';
 
-            html += '<div class="battle-panel"><div class="battle-panel-title">主线进攻方向</div>';
+            var trackMeta = '跟踪中 ' + Number(trackSummary.active_count || 0) + ' · 已结案 ' + Number(trackSummary.closed_count || 0) + (trackSummary.win_rate_pct != null ? (' · 胜率 ' + fmt(trackSummary.win_rate_pct, 1) + '%') : '') + (trackSummary.avg_return_pct != null ? (' · 均收益 ' + pct(trackSummary.avg_return_pct)) : '');
+            html += '<div class="battle-panel battle-panel-wide"><div class="battle-panel-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span>推荐跟踪账本（有头有尾）</span><span style="font-size:12px;font-weight:400;opacity:0.8">' + escHtml(trackMeta) + '</span></div>';
+            html += renderTrackLedgerRows(trackLedger);
+            html += '</div>';
+
+            html += '<div class="battle-panel"><div class="battle-panel-title" style="display:flex;justify-content:space-between;align-items:center"><span>主线进攻方向</span><span style="font-size:11px;font-weight:400;opacity:0.75">' + escHtml(movement.snapshot_time || '-') + '</span></div>';
             html += renderSectorRows(risingSectors, '暂无明显拉升行业');
             html += '</div>';
             html += '<div class="battle-panel"><div class="battle-panel-title">资金流入板块</div>';
@@ -3815,7 +3871,8 @@
                         fetchRawJsonWithTimeout('/api/v3/stock-pool?trade_date=' + encodeURIComponent(recDate), 12000).catch(function () { return {}; }),
                         fetchRawJsonWithTimeout('/api/health/qmt-bridge', 5000).catch(function () { return {}; }),
                         fetchRawJsonWithTimeout('/api/screener/history?preset=divergence_support&limit=10', 7000).catch(function () { return {}; }),
-                        fetchRawJsonWithTimeout('/api/screener/divergence-live?limit=8', 5000).catch(function () { return {}; })
+                        fetchRawJsonWithTimeout('/api/screener/divergence-live?limit=8', 5000).catch(function () { return {}; }),
+                        fetchRawJsonWithTimeout('/api/screener/track-ledger?limit=20', 5000).catch(function () { return {}; })
                     ]).then(function (results) {
                         var strategyEnvelope = results[5] || {};
                         var strategyPool = strategyEnvelope.data || strategyEnvelope || {};
@@ -3867,6 +3924,7 @@
                             qmt: results[6] || {},
                             divergence: results[7] || {},
                             divergenceLive: results[8] || {},
+                            trackLedger: results[9] || {},
                         };
                     });
                 })
@@ -3880,7 +3938,7 @@
                         fetchRawJsonWithTimeout('/api/portfolio/live', 25000)
                             .then(function (livePortfolio) {
                                 portfolioLivePending = false;
-                                if (requestSeq !== intradayBattleRequestSeq || !livePortfolio || !livePortfolio.data) return;
+                                if (requestSeq !== intradayBattleRequestSeq || !livePortfolio || !Array.isArray(livePortfolio.data) || !livePortfolio.data.length) return;
                                 data.portfolio = livePortfolio;
                                 lastHtml = renderBattle(data);
                                 c.innerHTML = lastHtml;

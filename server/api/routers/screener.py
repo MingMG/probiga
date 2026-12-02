@@ -2073,25 +2073,64 @@ def _divergence_live_snapshot(
         if rows:
             freshness = "live"
 
+    data_date = today_str
     if not rows:
-        # Preserve today's latest intraday snapshot during lunch break / post-close
-        rows = _engine_rows(
-            """
-            SELECT stock_code, short_name, price, change_pct, volume, amount, snapshot_at
-            FROM sm_stock_current
-            WHERE DATE(snapshot_at) = :today
-              AND price > 0 AND (:max_price <= 0 OR price <= :max_price)
-              AND change_pct >= :min_change AND change_pct <= :max_change
-              AND amount >= :min_amount
-              AND stock_code REGEXP :code_regex
-            ORDER BY amount DESC
-            LIMIT :scan_limit
-            """,
-            {**base_params, "today": today_str},
-            context="screener_divergence_session_quotes",
+        # Preserve latest available snapshot during lunch break / post-close / past midnight
+        latest_snap = _engine_rows(
+            "SELECT MAX(snapshot_at) AS sa FROM sm_stock_current WHERE price > 0",
+            context="screener_divergence_latest_snapshot",
         )
-        if rows:
-            freshness = "session_snapshot"
+        latest_date = str((latest_snap[0] if latest_snap else {}).get("sa") or "")[:10]
+        if latest_date:
+            rows = _engine_rows(
+                """
+                SELECT stock_code, short_name, price, change_pct, volume, amount, snapshot_at
+                FROM sm_stock_current
+                WHERE DATE(snapshot_at) = :snap_date
+                  AND price > 0 AND (:max_price <= 0 OR price <= :max_price)
+                  AND change_pct >= :min_change AND change_pct <= :max_change
+                  AND amount >= :min_amount
+                  AND stock_code REGEXP :code_regex
+                ORDER BY amount DESC
+                LIMIT :scan_limit
+                """,
+                {**base_params, "snap_date": latest_date},
+                context="screener_divergence_session_quotes",
+            )
+            if rows:
+                data_date = latest_date
+                freshness = "session_snapshot" if latest_date == today_str else "latest_close_snapshot"
+
+    if not rows:
+        latest_kline = _engine_rows(
+            "SELECT MAX(trade_date) AS td FROM sm_stock_kline WHERE k_type = 1 AND adjust_type = 0",
+            context="screener_divergence_latest_kline_date",
+        )
+        kline_date = str((latest_kline[0] if latest_kline else {}).get("td") or "")[:10]
+        if kline_date:
+            rows = _engine_rows(
+                """
+                SELECT k.stock_code,
+                       COALESCE(NULLIF(k.short_name, ''), c.short_name, k.stock_code) AS short_name,
+                       k.close AS price, k.change_pct, k.volume, k.amount,
+                       CAST(k.trade_date AS CHAR) AS snapshot_at
+                FROM sm_stock_kline k
+                LEFT JOIN si_all_code c ON c.stock_code = k.stock_code
+                WHERE k.trade_date = :kline_date
+                  AND k.k_type = 1 AND k.adjust_type = 0
+                  AND k.close > 0 AND (:max_price <= 0 OR k.close <= :max_price)
+                  AND k.change_pct >= :min_change AND k.change_pct <= :max_change
+                  AND k.amount >= :min_amount
+                  AND k.stock_code REGEXP :code_regex
+                ORDER BY k.amount DESC
+                LIMIT :scan_limit
+                """,
+                {**base_params, "kline_date": kline_date},
+                context="screener_divergence_kline_fallback",
+            )
+            if rows:
+                data_date = kline_date
+                freshness = "latest_close_snapshot"
 
     items: list[dict[str, Any]] = []
     for row in rows:
@@ -2137,7 +2176,7 @@ def _divergence_live_snapshot(
     return {
         "status": "ok" if items else "waiting",
         "freshness": freshness if items else "waiting_live",
-        "data_date": today_str,
+        "data_date": data_date,
         "observed_at": observed_at,
         "min_amount": min_amount,
         "max_price": max_price,
@@ -2178,3 +2217,274 @@ def screener_divergence_live(
             "total": 0,
             "error": str(exc),
         }
+
+
+class TrackLedgerCreateRequest(BaseModel):
+    stock_code: str = Field(..., min_length=6, max_length=12)
+    stock_name: str = Field(default="", max_length=64)
+    entry_price: float = Field(..., gt=0)
+    stop_loss_price: float | None = Field(default=None, gt=0)
+    take_profit_price: float | None = Field(default=None, gt=0)
+    buy_zone: str = Field(default="", max_length=64)
+    as_of_date: str = Field(default="")
+    reason: str = Field(default="", max_length=300)
+    track_style: str = Field(default="分歧承接", max_length=64)
+
+
+class TrackLedgerCloseRequest(BaseModel):
+    exit_price: float | None = Field(default=None, gt=0)
+    exit_reason: str = Field(default="手动结案", max_length=200)
+
+
+def _latest_prices_for_codes(codes: list[str]) -> dict[str, dict[str, Any]]:
+    """Fetch freshest available price per stock from sm_stock_current then sm_stock_kline."""
+    clean = [str(c).strip().zfill(6) for c in codes if _A_SHARE_CODE_RE.fullmatch(str(c).strip().zfill(6))]
+    if not clean:
+        return {}
+    params = {f"tc_{i}": code for i, code in enumerate(clean)}
+    ph = ",".join(f":tc_{i}" for i in range(len(clean)))
+    prices: dict[str, dict[str, Any]] = {}
+    try:
+        for row in _engine_rows(
+            f"SELECT stock_code, price, change_pct, snapshot_at FROM sm_stock_current WHERE price > 0 AND stock_code IN ({ph})",
+            params,
+            context="track_ledger_current_prices",
+        ):
+            code = str(row.get("stock_code") or "").zfill(6)
+            price = _number(row.get("price"))
+            if price and price > 0:
+                prices[code] = {
+                    "price": round(price, 2),
+                    "change_pct": _number(row.get("change_pct")),
+                    "as_of": str(row.get("snapshot_at") or ""),
+                    "source": "sm_stock_current",
+                }
+    except Exception:
+        pass
+    missing = [code for code in clean if code not in prices]
+    if missing:
+        m_params = {f"tk_{i}": code for i, code in enumerate(missing)}
+        m_ph = ",".join(f":tk_{i}" for i in range(len(missing)))
+        try:
+            for row in _engine_rows(
+                f"""
+                SELECT k.stock_code, k.close AS price, k.change_pct, k.trade_date
+                FROM sm_stock_kline k
+                INNER JOIN (
+                    SELECT stock_code, MAX(trade_date) AS max_td
+                    FROM sm_stock_kline
+                    WHERE k_type = 1 AND adjust_type = 0 AND stock_code IN ({m_ph})
+                    GROUP BY stock_code
+                ) m ON m.stock_code = k.stock_code AND m.max_td = k.trade_date
+                WHERE k.k_type = 1 AND k.adjust_type = 0
+                """,
+                m_params,
+                context="track_ledger_kline_prices",
+            ):
+                code = str(row.get("stock_code") or "").zfill(6)
+                price = _number(row.get("price"))
+                if price and price > 0:
+                    prices[code] = {
+                        "price": round(price, 2),
+                        "change_pct": _number(row.get("change_pct")),
+                        "as_of": _clean_date(row.get("trade_date")),
+                        "source": "sm_stock_kline",
+                    }
+        except Exception:
+            pass
+    return prices
+
+
+@router.get("/screener/track-ledger")
+def screener_track_ledger(limit: int = Query(default=30, ge=1, le=100)):
+    """Return tracked recommendations with live PnL, stop/target status, and win-rate summary."""
+    try:
+        _ensure_tables()
+        rows = _engine_rows(
+            """
+            SELECT id, stock_code, stock_name, screen_name, as_of_date, status, reason, payload_json, created_at, updated_at
+            FROM st_screener_candidate_pool
+            WHERE source = 'battle_track'
+            ORDER BY CASE WHEN status = 'ACTIVE' THEN 0 ELSE 1 END, updated_at DESC, id DESC
+            LIMIT :limit
+            """,
+            {"limit": limit},
+            context="screener_track_ledger_list",
+        )
+        active_codes = [str(r.get("stock_code") or "").zfill(6) for r in rows if str(r.get("status") or "") == "ACTIVE"]
+        live_map = _latest_prices_for_codes(active_codes)
+        items: list[dict[str, Any]] = []
+        evaluated_returns: list[float] = []
+        active_count = 0
+        closed_count = 0
+        for row in rows:
+            code = str(row.get("stock_code") or "").zfill(6)
+            payload = _json_dict(row.get("payload_json"))
+            entry_price = _number(payload.get("entry_price"))
+            stop_loss = _number(payload.get("stop_loss_price"))
+            take_profit = _number(payload.get("take_profit_price"))
+            status = str(row.get("status") or "ACTIVE").upper()
+            if status == "ACTIVE":
+                active_count += 1
+                live = live_map.get(code) or {}
+                cur_price = _number(live.get("price"))
+                price_as_of = str(live.get("as_of") or "")
+                ret_pct = round((cur_price - entry_price) / entry_price * 100.0, 2) if (cur_price and entry_price and entry_price > 0) else None
+                track_state = "TRACKING"
+                if cur_price is not None:
+                    if stop_loss is not None and cur_price <= stop_loss:
+                        track_state = "HIT_STOP"
+                    elif take_profit is not None and cur_price >= take_profit:
+                        track_state = "HIT_TARGET"
+            else:
+                closed_count += 1
+                cur_price = _number(payload.get("exit_price"))
+                price_as_of = str(payload.get("closed_at") or row.get("updated_at") or "")
+                ret_pct = _number(payload.get("exit_return_pct"))
+                if ret_pct is None and cur_price and entry_price and entry_price > 0:
+                    ret_pct = round((cur_price - entry_price) / entry_price * 100.0, 2)
+                track_state = "CLOSED"
+            if ret_pct is not None:
+                evaluated_returns.append(ret_pct)
+            items.append({
+                "id": row.get("id"),
+                "stock_code": code,
+                "stock_name": str(row.get("stock_name") or code),
+                "track_style": str(payload.get("track_style") or row.get("screen_name") or "分歧承接"),
+                "as_of_date": _clean_date(row.get("as_of_date")),
+                "status": status,
+                "track_state": track_state,
+                "entry_price": entry_price,
+                "current_price": cur_price,
+                "return_pct": ret_pct,
+                "stop_loss_price": stop_loss,
+                "take_profit_price": take_profit,
+                "buy_zone": str(payload.get("buy_zone") or ""),
+                "reason": str(row.get("reason") or ""),
+                "exit_reason": str(payload.get("exit_reason") or ""),
+                "price_as_of": price_as_of,
+            })
+        win_count = sum(1 for value in evaluated_returns if value > 0)
+        eval_count = len(evaluated_returns)
+        return {
+            "status": "ok",
+            "summary": {
+                "active_count": active_count,
+                "closed_count": closed_count,
+                "evaluated_count": eval_count,
+                "win_count": win_count,
+                "win_rate_pct": round(win_count / eval_count * 100.0, 1) if eval_count else None,
+                "avg_return_pct": round(sum(evaluated_returns) / eval_count, 2) if eval_count else None,
+            },
+            "data": items,
+            "total": len(items),
+        }
+    except Exception as exc:
+        logger.warning("track ledger unavailable: %s", exc)
+        return {"status": "degraded", "summary": {}, "data": [], "total": 0, "error": str(exc)}
+
+
+@router.post("/screener/track-ledger")
+def screener_track_ledger_add(request: TrackLedgerCreateRequest):
+    """Save or refresh a tracked stock with explicit entry/stop/target levels."""
+    code = str(request.stock_code or "").strip().zfill(6)
+    if not _A_SHARE_CODE_RE.fullmatch(code):
+        raise HTTPException(status_code=422, detail="invalid stock_code")
+    _ensure_tables()
+    as_of = _clean_date(request.as_of_date) or date.today().isoformat()
+    stop_ratio = 0.95 if code.startswith(("300", "301", "688")) else 0.96
+    target_ratio = 1.12 if code.startswith(("300", "301", "688")) else 1.08
+    stop_loss = round(request.stop_loss_price, 2) if request.stop_loss_price else round(request.entry_price * stop_ratio, 2)
+    take_profit = round(request.take_profit_price, 2) if request.take_profit_price else round(request.entry_price * target_ratio, 2)
+    payload = {
+        "entry_price": round(request.entry_price, 2),
+        "stop_loss_price": stop_loss,
+        "take_profit_price": take_profit,
+        "buy_zone": request.buy_zone.strip(),
+        "track_style": request.track_style.strip() or "分歧承接",
+        "decision_scope": "RESEARCH_ONLY",
+        "actionable": False,
+    }
+    payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    with get_engine().begin() as conn:
+        existing = conn.execute(
+            text("SELECT id FROM st_screener_candidate_pool WHERE stock_code = :code AND source = 'battle_track' LIMIT 1"),
+            {"code": code},
+        ).scalar()
+        if existing is not None:
+            conn.execute(
+                text("""
+                    UPDATE st_screener_candidate_pool
+                    SET stock_name = :name, screen_name = :style, as_of_date = :as_of,
+                        status = 'ACTIVE', reason = :reason, payload_json = :payload_json,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = :id
+                """),
+                {
+                    "id": existing,
+                    "name": request.stock_name.strip() or code,
+                    "style": payload["track_style"],
+                    "as_of": as_of,
+                    "reason": request.reason.strip(),
+                    "payload_json": payload_json,
+                },
+            )
+        else:
+            conn.execute(
+                text("""
+                    INSERT INTO st_screener_candidate_pool
+                      (stock_code, stock_name, source, screen_name, score, as_of_date, status, reason, payload_json)
+                    VALUES (:code, :name, 'battle_track', :style, 0, :as_of, 'ACTIVE', :reason, :payload_json)
+                """),
+                {
+                    "code": code,
+                    "name": request.stock_name.strip() or code,
+                    "style": payload["track_style"],
+                    "as_of": as_of,
+                    "reason": request.reason.strip(),
+                    "payload_json": payload_json,
+                },
+            )
+    return {"status": "ok", "stock_code": code, "as_of_date": as_of, **payload}
+
+
+@router.post("/screener/track-ledger/{stock_code}/close")
+def screener_track_ledger_close(stock_code: str, request: TrackLedgerCloseRequest | None = None):
+    """Archive a tracked pick with its final exit price and return."""
+    code = str(stock_code or "").strip().zfill(6)
+    if not _A_SHARE_CODE_RE.fullmatch(code):
+        raise HTTPException(status_code=422, detail="invalid stock_code")
+    _ensure_tables()
+    body = request or TrackLedgerCloseRequest()
+    with get_engine().begin() as conn:
+        row = conn.execute(
+            text("""
+                SELECT id, payload_json FROM st_screener_candidate_pool
+                WHERE stock_code = :code AND source = 'battle_track' LIMIT 1
+            """),
+            {"code": code},
+        ).mappings().first()
+        if not row:
+            raise HTTPException(status_code=404, detail="tracked stock not found")
+        payload = _json_dict(row.get("payload_json"))
+        entry_price = _number(payload.get("entry_price"))
+        exit_price = body.exit_price
+        if exit_price is None:
+            live = _latest_prices_for_codes([code]).get(code) or {}
+            exit_price = _number(live.get("price")) or entry_price
+        exit_return = round((exit_price - entry_price) / entry_price * 100.0, 2) if (exit_price and entry_price and entry_price > 0) else None
+        payload.update({
+            "exit_price": round(exit_price, 2) if exit_price else None,
+            "exit_return_pct": exit_return,
+            "exit_reason": body.exit_reason.strip() or "手动结案",
+            "closed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        })
+        conn.execute(
+            text("""
+                UPDATE st_screener_candidate_pool
+                SET status = 'CLOSED', payload_json = :payload_json, updated_at = CURRENT_TIMESTAMP
+                WHERE id = :id
+            """),
+            {"id": row["id"], "payload_json": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))},
+        )
+    return {"status": "ok", "stock_code": code, "exit_price": payload["exit_price"], "exit_return_pct": exit_return}

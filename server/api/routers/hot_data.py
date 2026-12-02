@@ -10736,44 +10736,83 @@ def sector_movement(group_by: str = Query(default="industry", regex="^(industry|
     try:
         from collections import defaultdict
 
-        now_snap = _read_sql("SELECT MAX(snapshot_at) AS sa FROM sm_rt_quote_snapshot")
-        if not now_snap or not now_snap[0].get("sa"):
-            return {"sectors": [], "error": "无实时数据"}
-        now_sa = now_snap[0]["sa"]
-
-        prev_snap = _read_sql(
-            "SELECT MAX(snapshot_at) AS sa FROM sm_rt_quote_snapshot "
-            "WHERE snapshot_at <= :t - INTERVAL 2 MINUTE",
-            {"t": now_sa},
+        cur_snap = _read_sql("SELECT MAX(snapshot_at) AS sa FROM sm_stock_current WHERE price > 0")
+        cur_sa = cur_snap[0].get("sa") if cur_snap else None
+        rt_snap = _read_sql("SELECT MAX(snapshot_at) AS sa FROM sm_rt_quote_snapshot")
+        rt_sa = rt_snap[0].get("sa") if rt_snap else None
+        kline_snap = _read_sql(
+            "SELECT MAX(trade_date) AS td FROM sm_stock_kline WHERE k_type = 1 AND adjust_type = 0"
         )
-        has_prev = bool(prev_snap and prev_snap[0].get("sa"))
-        prev_sa = prev_snap[0]["sa"] if has_prev else None
+        kline_td = str(kline_snap[0].get("td") or "")[:10] if kline_snap else ""
 
         stock_limit = 1200
         min_abs_change = 0.3
         min_amount = 30_000_000
-        raw = _read_sql("""
-            SELECT stock_code, short_name, change_pct AS now_pct, amount AS now_amt
-            FROM sm_rt_quote_snapshot
-            WHERE snapshot_at = :nsa
-              AND (ABS(COALESCE(change_pct, 0)) >= :min_abs_change OR COALESCE(amount, 0) >= :min_amount)
-            ORDER BY ABS(COALESCE(change_pct, 0)) DESC, COALESCE(amount, 0) DESC
-            LIMIT :stock_limit
-        """, {"nsa": now_sa, "min_abs_change": min_abs_change, "min_amount": min_amount, "stock_limit": stock_limit})
+        has_prev = False
+        now_sa = None
+        raw: list[dict] = []
 
-        prev_pct_map = {}
-        if has_prev:
-            prev_rows = _read_sql("""
-                SELECT stock_code, change_pct AS prev_pct
-                FROM sm_rt_quote_snapshot
-                WHERE snapshot_at = :psa
-            """, {"psa": prev_sa})
-            prev_pct_map = {str(r["stock_code"]): r.get("prev_pct") for r in prev_rows}
-            for row in raw:
-                row["prev_pct"] = prev_pct_map.get(str(row["stock_code"]))
-        else:
+        # Prefer freshest source: sm_stock_current > sm_stock_kline > legacy sm_rt_quote_snapshot
+        cur_date = str(cur_sa)[:10] if cur_sa else ""
+        rt_date = str(rt_sa)[:10] if rt_sa else ""
+        if cur_sa and (not rt_sa or str(cur_sa) >= str(rt_sa)) and (not kline_td or cur_date >= kline_td):
+            now_sa = cur_sa
+            raw = _read_sql("""
+                SELECT stock_code, short_name, change_pct AS now_pct, amount AS now_amt
+                FROM sm_stock_current
+                WHERE DATE(snapshot_at) = :cur_date
+                  AND price > 0
+                  AND (ABS(COALESCE(change_pct, 0)) >= :min_abs_change OR COALESCE(amount, 0) >= :min_amount)
+                ORDER BY ABS(COALESCE(change_pct, 0)) DESC, COALESCE(amount, 0) DESC
+                LIMIT :stock_limit
+            """, {"cur_date": cur_date, "min_abs_change": min_abs_change, "min_amount": min_amount, "stock_limit": stock_limit})
             for row in raw:
                 row["prev_pct"] = None
+        elif kline_td and (not rt_sa or kline_td > rt_date):
+            now_sa = kline_td
+            raw = _read_sql("""
+                SELECT k.stock_code, COALESCE(NULLIF(k.short_name, ''), c.short_name, k.stock_code) AS short_name,
+                       k.change_pct AS now_pct, k.amount AS now_amt
+                FROM sm_stock_kline k
+                LEFT JOIN si_all_code c ON c.stock_code = k.stock_code
+                WHERE k.trade_date = :td AND k.k_type = 1 AND k.adjust_type = 0
+                  AND (ABS(COALESCE(k.change_pct, 0)) >= :min_abs_change OR COALESCE(k.amount, 0) >= :min_amount)
+                ORDER BY ABS(COALESCE(k.change_pct, 0)) DESC, COALESCE(k.amount, 0) DESC
+                LIMIT :stock_limit
+            """, {"td": kline_td, "min_abs_change": min_abs_change, "min_amount": min_amount, "stock_limit": stock_limit})
+            for row in raw:
+                row["prev_pct"] = None
+        elif rt_sa:
+            now_sa = rt_sa
+            prev_snap = _read_sql(
+                "SELECT MAX(snapshot_at) AS sa FROM sm_rt_quote_snapshot "
+                "WHERE snapshot_at <= :t - INTERVAL 2 MINUTE",
+                {"t": now_sa},
+            )
+            has_prev = bool(prev_snap and prev_snap[0].get("sa"))
+            prev_sa = prev_snap[0]["sa"] if has_prev else None
+            raw = _read_sql("""
+                SELECT stock_code, short_name, change_pct AS now_pct, amount AS now_amt
+                FROM sm_rt_quote_snapshot
+                WHERE snapshot_at = :nsa
+                  AND (ABS(COALESCE(change_pct, 0)) >= :min_abs_change OR COALESCE(amount, 0) >= :min_amount)
+                ORDER BY ABS(COALESCE(change_pct, 0)) DESC, COALESCE(amount, 0) DESC
+                LIMIT :stock_limit
+            """, {"nsa": now_sa, "min_abs_change": min_abs_change, "min_amount": min_amount, "stock_limit": stock_limit})
+            if has_prev:
+                prev_rows = _read_sql("""
+                    SELECT stock_code, change_pct AS prev_pct
+                    FROM sm_rt_quote_snapshot
+                    WHERE snapshot_at = :psa
+                """, {"psa": prev_sa})
+                prev_pct_map = {str(r["stock_code"]): r.get("prev_pct") for r in prev_rows}
+                for row in raw:
+                    row["prev_pct"] = prev_pct_map.get(str(row["stock_code"]))
+            else:
+                for row in raw:
+                    row["prev_pct"] = None
+        else:
+            return {"sectors": [], "error": "无实时数据"}
 
         codes = [str(r["stock_code"]) for r in raw]
         if not codes:
