@@ -706,7 +706,7 @@ def test_sector_movement_prefers_fresher_stock_current_over_stale_rt_snapshot(mo
             return [{"sa": "2026-12-02 15:00:00"}]
         if "FROM sm_rt_quote_snapshot" in text_sql:
             return [{"sa": "2026-09-18 11:34:26"}]
-        if "MAX(trade_date) AS td FROM sm_stock_kline" in text_sql:
+        if "FROM sm_market_overview_daily" in text_sql:
             return [{"td": "2026-12-02"}]
         if "FROM sm_stock_current" in text_sql:
             return [
