@@ -2821,6 +2821,7 @@ def validate_complete_qmt_announcement_batch(
                     for row in _load_live_announcement_batch_rows(
                         connection, source=source_name, batch_id=candidate,
                         catalog_codes=catalog_codes, deadline=deadline,
+                        order_by_primary_key=True,
                     ):
                         payload, evidence = _live_announcement_payload_evidence(row)
                         stock_code = str(row["stock_code"]).zfill(6)
@@ -2966,6 +2967,9 @@ def validate_complete_qmt_announcement_batch(
                                 {key: value for key, value in row.items() if key != "payload_json"},
                                 payload["fact_bindings"],
                             )
+                    entries.sort(key=lambda item: item["stock_code"])
+                    delta_entries.sort(key=lambda item: item["stock_code"])
+                    prefix_entries.sort(key=lambda item: item["stock_code"])
                     if fallback_delta and (
                         _announcement_delta_root(
                             source=source_name, fact_cutoff=event_cutoff, capture_start=capture_start,
@@ -3085,7 +3089,9 @@ def validate_complete_qmt_announcement_batch(
                     _live_announcement_read_hint(mysql=False, deadline=deadline, stage="batch-verified")
                     if _baseline_capture is not None:
                         # A rejected candidate never contributes rows to the next capture.
-                        _baseline_capture.accept(baseline_rows)
+                        _baseline_capture.accept(
+                            {code: baseline_rows[code] for code in sorted(baseline_rows)}
+                        )
                     if _capture_bound_members is not None:
                         if set(bound_members) != requested_set:
                             raise ValueError("bound event coverage is incomplete")

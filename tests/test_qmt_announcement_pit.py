@@ -3562,3 +3562,52 @@ def test_candidate_discovery_bounds_known_at_below_to_avoid_full_history_scan():
     assert proof_with_cutoff["batch_id"] == batch_id
     assert proof_without_cutoff["batch_id"] == batch_id
     assert seen_known_from == [cutoff, datetime.combine(cutoff.date(), datetime.min.time())]
+
+
+def test_validate_complete_qmt_announcement_batch_uses_pk_order_and_bounded_batch(
+    monkeypatch, tmp_path,
+):
+    from server.common import qmt_announcement_pit as qap
+
+    engine = _engine()
+    catalog = _install_catalog(engine, _catalog(
+        ("000001", "000001.SZ"),
+        ("000002", "000002.SZ"),
+        ("600000", "600000.SH"),
+    ))
+    _patch_catalog(monkeypatch, catalog)
+    cutoff = datetime(2026, 8, 25, 18, 20)
+    received = datetime(2026, 8, 25, 18, 21)
+    sync_result = synchronize_qmt_announcements(
+        engine,
+        xtdata=_XtData({
+            "000001.SZ": _frame("000001"),
+            "000002.SZ": _frame("000002"),
+            "600000.SH": _frame("600000"),
+        }),
+        checkpoint_root=tmp_path,
+        now_fn=_Clock(cutoff, received),
+    )
+    assert sync_result["status"] == "COMPLETE"
+
+    observed = []
+    original_loader = qap._load_live_announcement_batch_rows
+
+    def _recording_loader(*args, **kwargs):
+        observed.append((kwargs.get("order_by_primary_key"), kwargs.get("batch_size")))
+        yield from original_loader(*args, **kwargs)
+
+    monkeypatch.setattr(qap, "_load_live_announcement_batch_rows", _recording_loader)
+    proof = validate_complete_qmt_announcement_batch(
+        engine,
+        codes=catalog.codes,
+        decision_at=received,
+        fact_cutoff_at=cutoff,
+        window_start=date(2026, 8, 1),
+        window_end=cutoff.date(),
+        source=QMT_ANNOUNCEMENT_SOURCE,
+    )
+    assert proof["batch_id"] == sync_result["batch_id"]
+    assert proof["batch_root_hash"] == sync_result["batch_root_hash"]
+    assert observed == [(True, None)]
+    engine.dispose()
