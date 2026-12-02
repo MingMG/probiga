@@ -10740,9 +10740,7 @@ def sector_movement(group_by: str = Query(default="industry", regex="^(industry|
         cur_sa = cur_snap[0].get("sa") if cur_snap else None
         rt_snap = _read_sql("SELECT MAX(snapshot_at) AS sa FROM sm_rt_quote_snapshot")
         rt_sa = rt_snap[0].get("sa") if rt_snap else None
-        kline_snap = _read_sql(
-            "SELECT MAX(trade_date) AS td FROM sm_stock_kline WHERE k_type = 1 AND adjust_type = 0"
-        )
+        kline_snap = _read_sql("SELECT MAX(trade_date) AS td FROM sm_market_overview_daily")
         kline_td = str(kline_snap[0].get("td") or "")[:10] if kline_snap else ""
 
         stock_limit = 1200
@@ -10760,12 +10758,18 @@ def sector_movement(group_by: str = Query(default="industry", regex="^(industry|
             raw = _read_sql("""
                 SELECT stock_code, short_name, change_pct AS now_pct, amount AS now_amt
                 FROM sm_stock_current
-                WHERE DATE(snapshot_at) = :cur_date
+                WHERE snapshot_at >= :cur_start AND snapshot_at <= :cur_end
                   AND price > 0
                   AND (ABS(COALESCE(change_pct, 0)) >= :min_abs_change OR COALESCE(amount, 0) >= :min_amount)
                 ORDER BY ABS(COALESCE(change_pct, 0)) DESC, COALESCE(amount, 0) DESC
                 LIMIT :stock_limit
-            """, {"cur_date": cur_date, "min_abs_change": min_abs_change, "min_amount": min_amount, "stock_limit": stock_limit})
+            """, {
+                "cur_start": f"{cur_date} 00:00:00",
+                "cur_end": f"{cur_date} 23:59:59",
+                "min_abs_change": min_abs_change,
+                "min_amount": min_amount,
+                "stock_limit": stock_limit,
+            })
             for row in raw:
                 row["prev_pct"] = None
         elif kline_td and (not rt_sa or kline_td > rt_date):

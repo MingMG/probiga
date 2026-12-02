@@ -2103,7 +2103,7 @@ def _divergence_live_snapshot(
 
     if not rows:
         latest_kline = _engine_rows(
-            "SELECT MAX(trade_date) AS td FROM sm_stock_kline WHERE k_type = 1 AND adjust_type = 0",
+            "SELECT MAX(trade_date) AS td FROM sm_market_overview_daily",
             context="screener_divergence_latest_kline_date",
         )
         kline_date = str((latest_kline[0] if latest_kline else {}).get("td") or "")[:10]
