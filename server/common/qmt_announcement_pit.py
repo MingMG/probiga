@@ -2551,11 +2551,15 @@ def _load_live_announcement_batch_rows(
     batch_id: str,
     catalog_codes: Sequence[str],
     deadline: float,
+    order_by_primary_key: bool = False,
 ) -> Iterator[dict[str, Any]]:
     """Prove complete batch membership before bounded primary-key payload reads."""
     keys = _load_live_announcement_batch_inventory(
         connection, source=source, batch_id=batch_id, catalog_codes=catalog_codes, deadline=deadline,
     )
+    if order_by_primary_key:
+        # Read clustered InnoDB rows in PRIMARY KEY order to cut random disk I/O.
+        keys = sorted(keys, key=lambda item: item[0])
     for offset in range(0, len(keys), VALIDATION_READ_BATCH_SIZE):
         expected = keys[offset : offset + VALIDATION_READ_BATCH_SIZE]
         codes_by_id = dict(expected)
@@ -2571,8 +2575,13 @@ def _load_live_announcement_batch_rows(
                 coverage_ids=[coverage_id for coverage_id, _ in payload_keys],
                 deadline=deadline, stage=f"batch-payload:{payload_offset}",
             )
+            sort_key = (
+                (lambda row: row["coverage_id"])
+                if order_by_primary_key
+                else (lambda row: row["stock_code"])
+            )
             for (coverage_id, payload_bytes), row in zip(
-                payload_keys, sorted(rows, key=lambda row: row["stock_code"]), strict=True,
+                payload_keys, sorted(rows, key=sort_key), strict=True,
             ):
                 if (
                     coverage_id != row["coverage_id"]
@@ -3154,10 +3163,10 @@ def validate_complete_historical_reconstruction_batch(
 ) -> dict[str, Any]:
     """Validate one exact post-hoc CNINFO batch and its actual knowledge time."""
 
-    from server.common.pit_facts import (
-        _coverage_payload_columns,
-        _coverage_payload_row,
-        _validate_coverage_chain,
+    from server.common.pit_facts import _validate_coverage_chain
+    from server.common.pit_source_coverage_index import (
+        PIT_SOURCE_COVERAGE_BATCH_INDEX_NAME,
+        PIT_SOURCE_COVERAGE_SCOPE_INDEX_NAME,
     )
     from server.common.qmt_stock_catalog import load_stock_catalog
 
@@ -3179,145 +3188,95 @@ def validate_complete_historical_reconstruction_batch(
         raise QMTAnnouncementBlocked(
             "QMT_ANNOUNCEMENT_RECONSTRUCTION_SCOPE_INVALID"
         )
+    deadline = monotonic() + LIVE_ANNOUNCEMENT_BATCH_VALIDATION_BUDGET_SECONDS
     try:
         with engine.connect() as connection:
-            dialect = str(connection.dialect.name or "").lower()
-            if dialect == "mysql" and str(
-                connection.get_isolation_level() or ""
-            ).upper() not in {"REPEATABLE READ", "SERIALIZABLE"}:
-                raise ValueError(
-                    "announcement reconstruction requires a repeatable-read snapshot"
-                )
-            mysql = dialect == "mysql"
-            payload_columns = _coverage_payload_columns(mysql)
-            statement = text(
-                f"SELECT {payload_columns} FROM st_pit_source_coverage "
-                "WHERE fact_kind='event' AND source=:source "
-                "AND stock_code IN :codes AND known_at<=:decision_at "
-                "AND received_at<=:decision_at "
-                "ORDER BY stock_code, scope_hash, revision_no"
-            ).bindparams(bindparam("codes", expanding=True)).execution_options(stream_results=True)
-            # Every valid candidate must cover this required stock. If its
-            # historical row is absent, reading unrelated payload chains for
-            # the entire universe cannot establish a complete batch.
-            first_code_has_coverage = connection.execute(
-                text(
-                    "SELECT /*+ MAX_EXECUTION_TIME(2500) */ 1 "
-                    "FROM st_pit_source_coverage "
-                    "WHERE fact_kind='event' AND source=:source "
-                    "AND stock_code=:stock_code "
-                    "AND watermark_kind='HISTORICAL_RECONSTRUCTION' "
-                    "AND coverage_status='COMPLETE' "
-                    "AND window_start<=:window_start AND window_end>=:window_end "
-                    "AND known_at<=:decision_at AND received_at<=:decision_at "
-                    "LIMIT 1"
-                ),
-                {
-                    "source": CNINFO_ANNOUNCEMENT_SOURCE,
-                    "stock_code": requested[0],
-                    "window_start": start,
-                    "window_end": end,
-                    "decision_at": decision,
-                },
-            ).scalar_one_or_none()
-            if first_code_has_coverage is None:
-                raise QMTAnnouncementBlocked(
-                    "QMT_ANNOUNCEMENT_COMPLETE_BATCH_NOT_FOUND", "no-common-batch"
-                )
-            by_batch: dict[str, dict[str, datetime]] = {}
-            scope_heads: dict[str, str] = {}
-            candidate_links: dict[str, dict[str, tuple[str, str]]] = {}
-            for offset in range(0, len(requested), VALIDATION_READ_BATCH_SIZE):
-                code_batch = requested[
-                    offset : offset + VALIDATION_READ_BATCH_SIZE
-                ]
-                with connection.execute(
-                    statement,
-                    {
-                        "source": CNINFO_ANNOUNCEMENT_SOURCE,
-                        "codes": code_batch,
-                        "decision_at": decision,
-                    },
-                ) as rows:
-                    for _, scope_rows in groupby(
-                        rows.mappings(),
-                        key=lambda row: (row["stock_code"], row["scope_hash"]),
-                    ):
-                        chain = [
-                            _coverage_payload_row(row, mysql=mysql, stage="announcement_history")
-                            for row in scope_rows
-                        ]
-                        _validate_coverage_chain(chain)
-                        if capture_historical_selection is not None:
-                            head = chain[-1]
-                            scope_heads[str(head["stock_code"]).zfill(6)] = str(head["coverage_id"])
-                        # A later live/query-cutoff revision must not hide an
-                        # earlier immutable reconstruction for this exact target.
-                        for candidate in chain:
-                            if (
-                                candidate.get("watermark_kind")
-                                == "HISTORICAL_RECONSTRUCTION"
-                                and str(candidate.get("coverage_status") or "")
-                                == "COMPLETE"
-                                and date.fromisoformat(
-                                    str(candidate.get("window_start"))[:10]
-                                ) <= start
-                                and date.fromisoformat(
-                                    str(candidate.get("window_end"))[:10]
-                                ) >= end
-                            ):
-                                batch_id = str(candidate.get("batch_id") or "")
-                                code = str(candidate.get("stock_code") or "").zfill(6)
-                                by_batch.setdefault(batch_id, {})[code] = _dt(
-                                    candidate.get("known_at")
-                                )
-                                if capture_historical_selection is not None:
-                                    candidate_links.setdefault(batch_id, {})[code] = (
-                                        str(candidate["coverage_id"]),
-                                        str(candidate["scope_hash"]),
-                                    )
-            candidates = [
-                batch_id for batch_id, batch_codes in by_batch.items()
-                if set(batch_codes) == set(requested)
-            ]
-            candidates.sort(
-                key=lambda batch_id: max(by_batch[batch_id].values()),
-                reverse=True,
+            mysql = str(connection.dialect.name or "").lower() == "mysql"
+            if mysql:
+                with _live_announcement_reply_budget(
+                    connection, deadline=deadline, stage="historical-snapshot-isolation",
+                ):
+                    if str(connection.get_isolation_level() or "").upper() not in {
+                        "REPEATABLE READ", "SERIALIZABLE",
+                    }:
+                        raise ValueError(
+                            "announcement reconstruction requires a repeatable-read snapshot"
+                        )
+            requested_set = set(requested)
+            decision_index_hint = " FORCE INDEX (idx_pit_coverage_decision)" if mysql else ""
+            batch_index_hint = f" FORCE INDEX ({PIT_SOURCE_COVERAGE_BATCH_INDEX_NAME})" if mysql else ""
+            scope_index_hint = f" FORCE INDEX ({PIT_SOURCE_COVERAGE_SCOPE_INDEX_NAME})" if mysql else ""
+            timeout_hint = _live_announcement_read_hint(
+                mysql=mysql, deadline=deadline, stage="historical-candidate-discovery",
             )
+            # Every complete batch must cover requested[0], and its knowledge time
+            # cannot precede the target cutoff date. Discover candidate batch IDs
+            # from this single security before full-catalog verification below.
+            candidate_statement = text(
+                f"SELECT {timeout_hint}batch_id, MAX(known_at) AS max_known_at "
+                f"FROM st_pit_source_coverage{decision_index_hint} "
+                "WHERE fact_kind='event' AND stock_code=:first_code "
+                "AND known_at>=:known_from AND known_at<=:decision_at "
+                "AND window_start<=:window_start AND window_end>=:window_end "
+                "AND source=:source "
+                "AND watermark_kind='HISTORICAL_RECONSTRUCTION' "
+                "AND coverage_status='COMPLETE' "
+                "AND received_at<=:decision_at "
+                "GROUP BY batch_id "
+                "ORDER BY max_known_at DESC, batch_id DESC"
+            )
+            with _live_announcement_reply_budget(
+                connection, deadline=deadline, stage="historical-candidate-discovery",
+            ):
+                candidate_rows = connection.execute(
+                    candidate_statement,
+                    {
+                        "first_code": requested[0],
+                        "source": CNINFO_ANNOUNCEMENT_SOURCE,
+                        "known_from": datetime.combine(end, datetime.min.time()),
+                        "decision_at": decision,
+                        "window_start": start,
+                        "window_end": end,
+                    },
+                ).tuples().all()
+            _live_announcement_read_hint(
+                mysql=False, deadline=deadline, stage="historical-candidate-discovery",
+            )
+            candidates = [str(batch_id or "") for batch_id, _ in candidate_rows if str(batch_id or "")]
             failure_codes: list[str] = []
             for batch_id in candidates:
                 try:
-                    batch_rows = [
-                        dict(row)
-                        for row in connection.execute(
+                    timeout_hint = _live_announcement_read_hint(
+                        mysql=mysql, deadline=deadline, stage="historical-first-member-inventory",
+                    )
+                    with _live_announcement_reply_budget(
+                        connection, deadline=deadline, stage="historical-first-member-inventory",
+                    ):
+                        first_id = connection.execute(
                             text(
-                                "SELECT stock_code, window_start, window_end, "
-                                "result_count FROM st_pit_source_coverage "
+                                f"SELECT {timeout_hint}coverage_id "
+                                f"FROM st_pit_source_coverage{batch_index_hint} "
                                 "WHERE fact_kind='event' AND source=:source "
-                                "AND batch_id=:batch_id ORDER BY stock_code"
+                                "AND batch_id=:batch_id ORDER BY stock_code LIMIT 1"
                             ),
                             {
                                 "source": CNINFO_ANNOUNCEMENT_SOURCE,
                                 "batch_id": batch_id,
                             },
-                        ).mappings()
-                    ]
-                    if not batch_rows:
+                        ).scalar_one_or_none()
+                    if first_id is None:
                         raise ValueError("reconstruction batch is empty")
-                    first_row = connection.execute(
-                        text(
-                            "SELECT payload_json FROM st_pit_source_coverage "
-                            "WHERE fact_kind='event' AND source=:source "
-                            "AND batch_id=:batch_id AND stock_code=:stock_code LIMIT 1"
-                        ),
-                        {
-                            "source": CNINFO_ANNOUNCEMENT_SOURCE,
-                            "batch_id": batch_id,
-                            "stock_code": batch_rows[0]["stock_code"],
-                        },
-                    ).mappings().first()
-                    if first_row is None:
+                    first_rows = _read_live_announcement_payload_rows(
+                        connection,
+                        source=CNINFO_ANNOUNCEMENT_SOURCE,
+                        batch_id=batch_id,
+                        coverage_ids=[first_id],
+                        deadline=deadline,
+                        stage="historical-first-member-payload",
+                    )
+                    if len(first_rows) != 1 or first_rows[0]["coverage_id"] != first_id:
                         raise ValueError("reconstruction batch is empty")
+                    first_row = first_rows[0]
                     first_raw = str(first_row.get("payload_json") or "")
                     first_payload = json.loads(first_raw)
                     if canonical_json(first_payload) != first_raw:
@@ -3327,18 +3286,12 @@ def validate_complete_historical_reconstruction_batch(
                     )
                     if not isinstance(first_evidence, dict):
                         raise ValueError("reconstruction evidence is absent")
-                    batch_starts = {
-                        date.fromisoformat(str(row.get("window_start"))[:10])
-                        for row in batch_rows
-                    }
-                    batch_ends = {
-                        date.fromisoformat(str(row.get("window_end"))[:10])
-                        for row in batch_rows
-                    }
-                    if len(batch_starts) != 1 or len(batch_ends) != 1:
-                        raise ValueError("reconstruction batch window differs")
-                    batch_start = next(iter(batch_starts))
-                    batch_end = next(iter(batch_ends))
+                    batch_start = date.fromisoformat(
+                        str(first_row.get("window_start"))[:10]
+                    )
+                    batch_end = date.fromisoformat(
+                        str(first_row.get("window_end"))[:10]
+                    )
                     if batch_start > start or batch_end != end:
                         raise ValueError("reconstruction batch does not cover request")
                     provenance = first_evidence.get(
@@ -3346,7 +3299,7 @@ def validate_complete_historical_reconstruction_batch(
                     )
                     if not isinstance(provenance, dict):
                         raise ValueError("reconstruction provenance is absent")
-                    del first_raw, first_payload, first_evidence, first_row
+                    del first_raw, first_payload, first_evidence, first_row, first_rows
                     provenance_core = {
                         key: value
                         for key, value in provenance.items()
@@ -3397,19 +3350,17 @@ def validate_complete_historical_reconstruction_batch(
                         )
                     ):
                         raise ValueError("reconstruction provenance differs")
-                    catalog = load_stock_catalog(
-                        connection,
-                        batch_id=str(provenance.get("catalog_batch_id") or ""),
-                        decision_known_at=decision,
-                    )
-                    catalog_codes = catalog.eligible_codes(target.isoformat())
-                    row_codes = [
-                        str(row.get("stock_code") or "").zfill(6)
-                        for row in batch_rows
-                    ]
+                    with _live_announcement_reply_budget(
+                        connection, deadline=deadline, stage="historical-stock-catalog",
+                    ):
+                        catalog = load_stock_catalog(
+                            connection,
+                            batch_id=str(provenance.get("catalog_batch_id") or ""),
+                            decision_known_at=decision,
+                        )
+                    catalog_codes = sorted(catalog.eligible_codes(target.isoformat()))
                     if (
-                        row_codes != sorted(catalog_codes)
-                        or not set(requested).issubset(row_codes)
+                        not set(requested).issubset(catalog_codes)
                         or provenance.get("catalog_batch_id") != catalog.batch_id
                         or provenance.get("catalog_manifest_hash")
                         != catalog.manifest_hash
@@ -3456,8 +3407,11 @@ def validate_complete_historical_reconstruction_batch(
                         from server.common.qmt_datadir_daily_coverage import load_daily_manifest
 
                         truth = authority["qmt_daily_truth"]
-                        native = load_daily_manifest(connection, target.isoformat(), decision_known_at=reconstructed,
-                                                     manifest_hash=truth["truth_hash"], verify_rows=False)
+                        with _live_announcement_reply_budget(
+                            connection, deadline=deadline, stage="historical-daily-manifest",
+                        ):
+                            native = load_daily_manifest(connection, target.isoformat(), decision_known_at=reconstructed,
+                                                         manifest_hash=truth["truth_hash"], verify_rows=False)
                         entities = {item["stock_code"]: item for item in (native or {}).get("entities", ())}
                         if any(entities.get(item["stock_code"]) != item["native_daily_entity"] for item in additions):
                             raise ValueError("reconstruction added listing native trade proof differs")
@@ -3474,6 +3428,9 @@ def validate_complete_historical_reconstruction_batch(
                     incremental_hashes: set[str] = set()
                     shared_incremental: dict[str, Any] | None = None
                     payload_row_count = 0
+                    event_count = 0
+                    empty_stock_count = 0
+                    selected_rows: dict[str, tuple[Mapping[str, Any], str, int]] = {}
                     members: dict[str, tuple[Mapping[str, Any], bool]] = {}
                     security_master = provenance.get("security_master")
                     if not isinstance(security_master, dict):
@@ -3488,128 +3445,131 @@ def validate_complete_historical_reconstruction_batch(
                         <= master_ended <= reconstructed
                     ):
                         raise ValueError("security master timing differs")
-                    batch_payload_statement = text(
-                        f"SELECT {payload_columns} FROM st_pit_source_coverage "
-                        "WHERE fact_kind='event' AND source=:source "
-                        "AND batch_id=:batch_id AND stock_code IN :codes "
-                        "ORDER BY stock_code"
-                    ).bindparams(bindparam("codes", expanding=True))
-                    for offset in range(
-                        0,
-                        len(catalog_codes),
-                        VALIDATION_READ_BATCH_SIZE,
+                    for row in _load_live_announcement_batch_rows(
+                        connection,
+                        source=CNINFO_ANNOUNCEMENT_SOURCE,
+                        batch_id=batch_id,
+                        catalog_codes=catalog_codes,
+                        deadline=deadline,
+                        order_by_primary_key=True,
                     ):
-                        code_batch = catalog_codes[
-                            offset : offset + VALIDATION_READ_BATCH_SIZE
-                        ]
-                        for raw_row in connection.execute(
-                            batch_payload_statement,
-                            {
-                                "source": CNINFO_ANNOUNCEMENT_SOURCE,
-                                "batch_id": batch_id,
-                                "codes": code_batch,
-                            },
-                        ).mappings():
-                            row = _coverage_payload_row(raw_row, mysql=mysql, stage="announcement_history")
-                            raw = str(row.get("payload_json") or "")
-                            payload = json.loads(raw)
-                            if canonical_json(payload) != raw:
-                                raise ValueError("coverage payload is not canonical")
-                            evidence = payload.get("watermark", {}).get("evidence")
-                            if not isinstance(evidence, dict):
-                                raise ValueError("reconstruction evidence is absent")
-                            code = str(row.get("stock_code") or "").zfill(6)
-                            receipt = evidence.get("provider_receipt")
-                            receipt_hash = str(
-                                evidence.get("provider_receipt_hash") or ""
+                        revision_no = int(row["revision_no"])
+                        supersedes = str(row.get("supersedes_coverage_id") or "") or None
+                        if (
+                            revision_no < 1
+                            or (revision_no == 1 and supersedes is not None)
+                            or (revision_no > 1 and not _SHA256_RE.fullmatch(supersedes or ""))
+                        ):
+                            raise ValueError("reconstruction coverage revision differs")
+                        _validate_coverage_chain(
+                            [row], first_revision=revision_no, previous_id=supersedes,
+                        )
+                        if (
+                            row.get("watermark_kind") != "HISTORICAL_RECONSTRUCTION"
+                            or str(row.get("coverage_status") or "") != "COMPLETE"
+                            or date.fromisoformat(str(row.get("window_start"))[:10]) != batch_start
+                            or date.fromisoformat(str(row.get("window_end"))[:10]) != batch_end
+                        ):
+                            raise ValueError("reconstruction batch window differs")
+                        raw = str(row.get("payload_json") or "")
+                        payload = json.loads(raw)
+                        if canonical_json(payload) != raw:
+                            raise ValueError("coverage payload is not canonical")
+                        evidence = payload.get("watermark", {}).get("evidence")
+                        if not isinstance(evidence, dict):
+                            raise ValueError("reconstruction evidence is absent")
+                        code = str(row.get("stock_code") or "").zfill(6)
+                        receipt = evidence.get("provider_receipt")
+                        receipt_hash = str(
+                            evidence.get("provider_receipt_hash") or ""
+                        )
+                        incremental = evidence.get("incremental_proof")
+                        source_rows = payload.get("source_rows")
+                        if not isinstance(receipt, dict):
+                            raise ValueError("provider receipt is absent")
+                        receipt_captured = _dt(receipt.get("captured_at"))
+                        row_result_count = int(row.get("result_count") or 0)
+                        if (
+                            evidence.get("reconstruction_provenance") != provenance
+                            or _dt(row.get("known_at")) != reconstructed
+                            or _dt(row.get("received_at")) != reconstructed
+                            or _dt(row.get("covered_through_at")) != cutoff
+                            or canonical_hash(receipt) != receipt_hash
+                            or not isinstance(source_rows, list)
+                            or not master_started <= receipt_captured <= master_ended
+                            or receipt.get("security_master_started_at")
+                            != security_master.get("started_at")
+                            or receipt.get("security_master_ended_at")
+                            != security_master.get("ended_at")
+                            or receipt.get("directory_raw_sha256")
+                            != security_master.get("directory_raw_sha256")
+                            or receipt.get("directory_manifest_hash")
+                            != security_master.get("directory_manifest_hash")
+                            or receipt.get("directory_member_set_hash")
+                            != security_master.get("directory_member_set_hash")
+                            or receipt.get("directory_member_count")
+                            != security_master.get("directory_member_count")
+                            or receipt.get("directory_attestation_sha256")
+                            != security_master.get("directory_attestation_sha256")
+                            or receipt.get("requested_catalog_member_set_sha256")
+                            != security_master.get(
+                                "requested_catalog_member_set_sha256"
                             )
-                            incremental = evidence.get("incremental_proof")
-                            source_rows = payload.get("source_rows")
-                            if not isinstance(receipt, dict):
-                                raise ValueError("provider receipt is absent")
-                            receipt_captured = _dt(receipt.get("captured_at"))
-                            if (
-                                evidence.get("reconstruction_provenance") != provenance
-                                or _dt(row.get("known_at")) != reconstructed
-                                or _dt(row.get("received_at")) != reconstructed
-                                or _dt(row.get("covered_through_at")) != cutoff
-                                or canonical_hash(receipt) != receipt_hash
-                                or not isinstance(source_rows, list)
-                                or not master_started <= receipt_captured <= master_ended
-                                or receipt.get("security_master_started_at")
-                                != security_master.get("started_at")
-                                or receipt.get("security_master_ended_at")
-                                != security_master.get("ended_at")
-                                or receipt.get("directory_raw_sha256")
-                                != security_master.get("directory_raw_sha256")
-                                or receipt.get("directory_manifest_hash")
-                                != security_master.get("directory_manifest_hash")
-                                or receipt.get("directory_member_set_hash")
-                                != security_master.get("directory_member_set_hash")
-                                or receipt.get("directory_member_count")
-                                != security_master.get("directory_member_count")
-                                or receipt.get("directory_attestation_sha256")
-                                != security_master.get("directory_attestation_sha256")
-                                or receipt.get("requested_catalog_member_set_sha256")
-                                != security_master.get(
-                                    "requested_catalog_member_set_sha256"
+                            or any(
+                                not isinstance(item, dict)
+                                or not str(item.get("source_event_id") or "")
+                                or not _SHA256_RE.fullmatch(
+                                    str(item.get("source_row_hash") or "")
                                 )
-                                or any(
-                                    not isinstance(item, dict)
-                                    or not str(item.get("source_event_id") or "")
-                                    or not _SHA256_RE.fullmatch(
-                                        str(item.get("source_row_hash") or "")
-                                    )
-                                    or not _source_publication_within_window(
-                                        item,
-                                        window_start=batch_start,
-                                        fact_cutoff_at=cutoff,
-                                    )
-                                    for item in source_rows
+                                or not _source_publication_within_window(
+                                    item,
+                                    window_start=batch_start,
+                                    fact_cutoff_at=cutoff,
                                 )
-                                or not _fallback_receipt_valid(
-                                    receipt,
-                                    source=CNINFO_ANNOUNCEMENT_SOURCE,
-                                    stock_code=code,
-                                    qmt_code=qmt_by_code[code],
-                                    requested_start_time=requested_start,
-                                    requested_end_time=requested_end,
-                                    result_count=int(row.get("result_count") or 0),
-                                    catalog_codes=catalog_codes,
-                                )
-                                or not isinstance(incremental, dict)
-                            ):
-                                raise ValueError("reconstruction member differs")
-                            roots.add(
-                                str(evidence.get("global_batch_root_hash") or "")
+                                for item in source_rows
                             )
-                            incremental_hashes.add(canonical_hash(incremental))
-                            if shared_incremental is None:
-                                shared_incremental = incremental
-                            entries.append({
-                                "stock_code": code,
-                                "source_response_hash": str(
-                                    row.get("source_response_hash") or ""
-                                ),
-                                "result_count": int(row.get("result_count") or 0),
-                                "provider_receipt_hash": receipt_hash,
-                            })
-                            if code in scope_heads:
-                                coverage_id = str(row["coverage_id"])
-                                if candidate_links[batch_id].get(code) != (
-                                    coverage_id, str(row["scope_hash"]),
-                                ):
-                                    raise ValueError("reconstruction selection coverage identity differs")
-                                members[code] = (
-                                    MappingProxyType({
-                                        key: value for key, value in row.items()
-                                        if key != "payload_json"
-                                    }),
-                                    coverage_id == scope_heads[code],
-                                )
-                            payload_row_count += 1
+                            or not _fallback_receipt_valid(
+                                receipt,
+                                source=CNINFO_ANNOUNCEMENT_SOURCE,
+                                stock_code=code,
+                                qmt_code=qmt_by_code[code],
+                                requested_start_time=requested_start,
+                                requested_end_time=requested_end,
+                                result_count=row_result_count,
+                                catalog_codes=catalog_codes,
+                            )
+                            or not isinstance(incremental, dict)
+                        ):
+                            raise ValueError("reconstruction member differs")
+                        roots.add(
+                            str(evidence.get("global_batch_root_hash") or "")
+                        )
+                        incremental_hashes.add(canonical_hash(incremental))
+                        if shared_incremental is None:
+                            shared_incremental = incremental
+                        entries.append({
+                            "stock_code": code,
+                            "source_response_hash": str(
+                                row.get("source_response_hash") or ""
+                            ),
+                            "result_count": row_result_count,
+                            "provider_receipt_hash": receipt_hash,
+                        })
+                        if capture_historical_selection is not None and code in requested_set:
+                            selected_rows[code] = (
+                                MappingProxyType({
+                                    key: value for key, value in row.items()
+                                    if key != "payload_json"
+                                }),
+                                str(row["scope_hash"]),
+                                revision_no,
+                            )
+                        payload_row_count += 1
+                        event_count += row_result_count
+                        if row_result_count == 0:
+                            empty_stock_count += 1
                     if (
-                        payload_row_count != len(batch_rows)
+                        payload_row_count != len(catalog_codes)
                         or len(roots) != 1
                         or len(incremental_hashes) != 1
                         or shared_incremental is None
@@ -3617,6 +3577,7 @@ def validate_complete_historical_reconstruction_batch(
                         raise ValueError("reconstruction batch roots differ")
                     root = next(iter(roots))
                     incremental = shared_incremental
+                    entries.sort(key=lambda entry: entry["stock_code"])
                     expected_root = _batch_root_from_entries(
                         batch_id=batch_id,
                         fact_cutoff_at=cutoff,
@@ -3650,8 +3611,41 @@ def validate_complete_historical_reconstruction_batch(
                         }) != incremental.get("chain_root_hash")
                     ):
                         raise ValueError("reconstruction batch root differs")
-                    if capture_historical_selection is not None and len(members) != len(requested):
-                        raise ValueError("reconstruction selection does not cover requested stocks")
+                    if capture_historical_selection is not None:
+                        if len(selected_rows) != len(requested):
+                            raise ValueError("reconstruction selection does not cover requested stocks")
+                        scope_hashes = sorted({scope_hash for _, scope_hash, _ in selected_rows.values()})
+                        max_rev_by_scope: dict[str, int] = {}
+                        for offset in range(0, len(scope_hashes), VALIDATION_INVENTORY_CODE_LIMIT):
+                            scope_chunk = scope_hashes[offset : offset + VALIDATION_INVENTORY_CODE_LIMIT]
+                            stage = f"historical-scope-heads:{offset}"
+                            timeout_hint = _live_announcement_read_hint(
+                                mysql=mysql, deadline=deadline, stage=stage,
+                            )
+                            head_statement = text(
+                                f"SELECT {timeout_hint}scope_hash, MAX(revision_no) "
+                                f"FROM st_pit_source_coverage{scope_index_hint} "
+                                "WHERE scope_hash IN :scope_hashes "
+                                "AND fact_kind='event' AND source=:source "
+                                "AND known_at<=:decision_at AND received_at<=:decision_at "
+                                "GROUP BY scope_hash"
+                            ).bindparams(bindparam("scope_hashes", expanding=True))
+                            with _live_announcement_reply_budget(
+                                connection, deadline=deadline, stage=stage,
+                            ):
+                                for scope_hash, max_rev in connection.execute(
+                                    head_statement,
+                                    {
+                                        "scope_hashes": scope_chunk,
+                                        "source": CNINFO_ANNOUNCEMENT_SOURCE,
+                                        "decision_at": decision,
+                                    },
+                                ).tuples():
+                                    max_rev_by_scope[str(scope_hash)] = int(max_rev)
+                        for code, (member_row, scope_hash, revision_no) in selected_rows.items():
+                            if scope_hash not in max_rev_by_scope:
+                                raise ValueError("reconstruction selection coverage identity differs")
+                            members[code] = (member_row, revision_no == max_rev_by_scope[scope_hash])
                     batch = {
                         "schema": QMT_ANNOUNCEMENT_RECONSTRUCTION_BATCH_SCHEMA,
                         "status": "COMPLETE",
@@ -3678,20 +3672,22 @@ def validate_complete_historical_reconstruction_batch(
                         "catalog_manifest_hash": catalog.manifest_hash,
                         "catalog_member_set_hash": catalog.member_set_hash,
                         "catalog_member_count": len(catalog_codes),
-                        "coverage_count": len(batch_rows),
-                        "event_count": sum(
-                            int(row.get("result_count") or 0)
-                            for row in batch_rows
-                        ),
-                        "empty_stock_count": sum(
-                            int(row.get("result_count") or 0) == 0
-                            for row in batch_rows
-                        ),
+                        "coverage_count": payload_row_count,
+                        "event_count": event_count,
+                        "empty_stock_count": empty_stock_count,
                         "reconstruction_provenance": provenance,
                         "reconstruction_sha256": provenance[
                             "reconstruction_sha256"
                         ],
                     }
+                except QMTAnnouncementBlocked as exc:
+                    if exc.reason_code in {
+                        LIVE_ANNOUNCEMENT_BATCH_VALIDATION_DEADLINE,
+                        LIVE_ANNOUNCEMENT_BATCH_REPLY_DEADLINE,
+                        LIVE_ANNOUNCEMENT_BATCH_REPLY_FAILED,
+                    }:
+                        raise
+                    failure_codes.append(exc.reason_code)
                 except SQLAlchemyError:
                     # Transport failure is not evidence that the batch is absent.
                     raise
