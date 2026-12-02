@@ -1939,17 +1939,42 @@ def test_historical_reconstruction_uses_target_cutoff_and_actual_known_time(
         sqlite = fixture_connection.connection.driver_connection
         sqlite.create_function("COMPRESS", 1, mysql_compress)
         sqlite.create_function("OCTET_LENGTH", 1, lambda value: len(value.encode("utf-8")))
-    with monkeypatch.context() as mysql_reader:
-        mysql_reader.setattr(engine.dialect, "name", "mysql")
-        compressed_proof = validate_complete_historical_reconstruction_batch(
-            engine,
-            codes=catalog.codes,
-            decision_at=reconstructed + timedelta(seconds=1),
-            window_start=target - timedelta(days=30),
-            window_end=target,
-            expected_trade_date=target,
+    mysql_queries: list[str] = []
+
+    def strip_mysql_hints(_conn, _cursor, statement, parameters, _context, _executemany):
+        mysql_queries.append(statement)
+        return (
+            statement.replace(" FORCE INDEX (PRIMARY)", "")
+            .replace(" FORCE INDEX (idx_pit_coverage_decision)", "")
+            .replace(" FORCE INDEX (idx_pit_coverage_batch_stock)", "")
+            .replace(" FORCE INDEX (idx_pit_coverage_scope_rev_envelope)", ""),
+            parameters,
         )
+
+    mysql_selections = []
+    event.listen(engine, "before_cursor_execute", strip_mysql_hints, retval=True)
+    try:
+        with monkeypatch.context() as mysql_reader:
+            mysql_reader.setattr(engine.dialect, "name", "mysql")
+            compressed_proof = validate_complete_historical_reconstruction_batch(
+                engine,
+                codes=catalog.codes,
+                decision_at=reconstructed + timedelta(seconds=1),
+                window_start=target - timedelta(days=30),
+                window_end=target,
+                expected_trade_date=target,
+                capture_historical_selection=mysql_selections.append,
+            )
+    finally:
+        event.remove(engine, "before_cursor_execute", strip_mysql_hints)
     assert compressed_proof == proof
+    assert len(mysql_selections) == 1
+    assert all(is_head for _, is_head in mysql_selections[0].members.values())
+    assert any("FORCE INDEX (idx_pit_coverage_decision)" in sql for sql in mysql_queries)
+    assert any("FORCE INDEX (idx_pit_coverage_batch_stock)" in sql for sql in mysql_queries)
+    assert any("FORCE INDEX (PRIMARY)" in sql and "COMPRESS(payload_json)" in sql for sql in mysql_queries)
+    assert any("FORCE INDEX (idx_pit_coverage_scope_rev_envelope)" in sql for sql in mysql_queries)
+    assert not any("ORDER BY stock_code, scope_hash, revision_no" in sql for sql in mysql_queries)
 
     from server.common import daily_delivery_control
     from tests.test_qmt_announcement_pit import _install_authoritative_calendar
@@ -2117,6 +2142,7 @@ def test_historical_reconstruction_uses_target_cutoff_and_actual_known_time(
         provider_receipts=later_receipts,
         now_fn=lambda: live_received,
     )
+    reused_selections = []
     reused = validate_complete_historical_reconstruction_batch(
         engine,
         codes=catalog.codes,
@@ -2124,8 +2150,11 @@ def test_historical_reconstruction_uses_target_cutoff_and_actual_known_time(
         window_start=target - timedelta(days=30),
         window_end=target,
         expected_trade_date=target,
+        capture_historical_selection=reused_selections.append,
     )
     assert reused["batch_id"] == result["batch_id"]
+    assert len(reused_selections) == 1
+    assert all(not is_head for _, is_head in reused_selections[0].members.values())
     from server.common.historical_announcement_read import validate_dated_announcement_batch
     from server.common import pit_facts
 
@@ -2936,3 +2965,125 @@ def test_historical_reconstruction_writes_all_events_before_coverages_and_has_4h
     assert max(i for i, t in enumerate(write_tables) if t == "event") < min(
         i for i, t in enumerate(write_tables) if t == "coverage"
     )
+
+
+def test_validate_complete_historical_reconstruction_batch_uses_covering_indexes_and_bounded_pk_reads(
+    tmp_path, monkeypatch
+):
+    import zlib
+    from sqlalchemy import event
+
+    target = date(2026, 9, 10)
+    started = datetime(2026, 9, 11, 9, 0, 0)
+    reconstructed = datetime(2026, 9, 11, 9, 0, 20)
+    codes = ("000001", "600519")
+    catalog = AnnouncementCatalog(
+        batch_id="catalog-covering-val",
+        manifest_hash="a" * 64,
+        member_set_hash="b" * 64,
+        codes=codes,
+        qmt_by_code={"000001": "000001.SZ", "600519": "600519.SH"},
+    )
+    authority = _historical_authority_v3(catalog, target)
+    client = _Client(
+        masters=[_master(*codes)],
+        rows_by_code={"000001": [_row_on_date("000001", 0, target)], "600519": []},
+    )
+    provider = CninfoMarketAnnouncementProvider(
+        client=client, minimum_request_interval=0,
+        now_fn=lambda: started + timedelta(seconds=5),
+    )
+    monkeypatch.setattr(
+        ProviderBackedAnnouncementAdapter, "bind_capture_deadline",
+        lambda adapter, **_kwargs: setattr(adapter, "_deadline_monotonic", float("inf")),
+    )
+    values = iter((started, reconstructed))
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    ensure_pit_fact_schema(engine)
+    result = synchronize_historical_cninfo_announcements(
+        engine,
+        adapter=ProviderBackedAnnouncementAdapter(provider, workers=1),
+        checkpoint_root=tmp_path,
+        catalog=catalog,
+        context=HistoricalReconstructionContext(
+            target_trade_date=target,
+            source_query_cutoff_at=datetime.combine(target, datetime.max.time()),
+            reconstruction_started_at=started,
+            scheduler_run_uid="1" * 32,
+            build_sha="2" * 40,
+            authority=authority,
+        ),
+        now_fn=lambda: next(values, reconstructed + timedelta(seconds=1)),
+        batch_size=2,
+    )
+    assert result["status"] == "COMPLETE"
+
+    class _CatalogProof:
+        batch_id = catalog.batch_id
+        manifest_hash = catalog.manifest_hash
+        member_set_hash = catalog.member_set_hash
+        members = (
+            {"stock_code": "000001", "qmt_code": "000001.SZ"},
+            {"stock_code": "600519", "qmt_code": "600519.SH"},
+        )
+
+        @staticmethod
+        def eligible_codes(_target: str):
+            return list(catalog.codes)
+
+    monkeypatch.setattr(
+        "server.common.qmt_stock_catalog.load_stock_catalog",
+        lambda *_args, **_kwargs: _CatalogProof(),
+    )
+
+    def mysql_compress(value):
+        raw = value.encode("utf-8")
+        frame = len(raw).to_bytes(4, "little") + zlib.compress(raw)
+        return frame + b"." if frame.endswith(b" ") else frame
+
+    with engine.connect() as fixture_connection:
+        sqlite = fixture_connection.connection.driver_connection
+        sqlite.create_function("COMPRESS", 1, mysql_compress)
+        sqlite.create_function("OCTET_LENGTH", 1, lambda value: len(value.encode("utf-8")))
+
+    sql_log: list[str] = []
+
+    def strip_mysql_hints(_conn, _cursor, statement, parameters, _context, _executemany):
+        sql_log.append(statement)
+        return (
+            statement.replace(" FORCE INDEX (PRIMARY)", "")
+            .replace(" FORCE INDEX (idx_pit_coverage_decision)", "")
+            .replace(" FORCE INDEX (idx_pit_coverage_batch_stock)", "")
+            .replace(" FORCE INDEX (idx_pit_coverage_scope_rev_envelope)", ""),
+            parameters,
+        )
+
+    selections = []
+    event.listen(engine, "before_cursor_execute", strip_mysql_hints, retval=True)
+    try:
+        with monkeypatch.context() as mysql_ctx:
+            mysql_ctx.setattr(engine.dialect, "name", "mysql")
+            proof = validate_complete_historical_reconstruction_batch(
+                engine,
+                codes=catalog.codes,
+                decision_at=reconstructed + timedelta(seconds=1),
+                window_start=target - timedelta(days=30),
+                window_end=target,
+                expected_trade_date=target,
+                capture_historical_selection=selections.append,
+            )
+    finally:
+        event.remove(engine, "before_cursor_execute", strip_mysql_hints)
+
+    assert proof["batch_id"] == result["batch_id"]
+    assert proof["batch_root_hash"] == result["batch_root_hash"]
+    assert proof["coverage_count"] == 2
+    assert proof["event_count"] == 1
+    assert proof["empty_stock_count"] == 1
+    assert len(selections) == 1
+    assert all(is_head for _, is_head in selections[0].members.values())
+    assert any("FORCE INDEX (idx_pit_coverage_decision)" in sql for sql in sql_log)
+    assert any("FORCE INDEX (idx_pit_coverage_batch_stock)" in sql for sql in sql_log)
+    assert any("FORCE INDEX (PRIMARY)" in sql and "COMPRESS(payload_json)" in sql for sql in sql_log)
+    assert any("FORCE INDEX (idx_pit_coverage_scope_rev_envelope)" in sql for sql in sql_log)
+    assert not any("ORDER BY stock_code, scope_hash, revision_no" in sql for sql in sql_log)
