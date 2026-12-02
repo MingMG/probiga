@@ -2552,6 +2552,7 @@ def _load_live_announcement_batch_rows(
     catalog_codes: Sequence[str],
     deadline: float,
     order_by_primary_key: bool = False,
+    batch_size: int | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Prove complete batch membership before bounded primary-key payload reads."""
     keys = _load_live_announcement_batch_inventory(
@@ -2560,8 +2561,9 @@ def _load_live_announcement_batch_rows(
     if order_by_primary_key:
         # Read clustered InnoDB rows in PRIMARY KEY order to cut random disk I/O.
         keys = sorted(keys, key=lambda item: item[0])
-    for offset in range(0, len(keys), VALIDATION_READ_BATCH_SIZE):
-        expected = keys[offset : offset + VALIDATION_READ_BATCH_SIZE]
+    row_batch_size = max(1, int(batch_size or VALIDATION_READ_BATCH_SIZE))
+    for offset in range(0, len(keys), row_batch_size):
+        expected = keys[offset : offset + row_batch_size]
         codes_by_id = dict(expected)
         sizes = _read_live_announcement_payload_sizes(
             connection, source=source, batch_id=batch_id, coverage_ids=list(codes_by_id),
@@ -3188,7 +3190,7 @@ def validate_complete_historical_reconstruction_batch(
         raise QMTAnnouncementBlocked(
             "QMT_ANNOUNCEMENT_RECONSTRUCTION_SCOPE_INVALID"
         )
-    deadline = monotonic() + LIVE_ANNOUNCEMENT_BATCH_VALIDATION_BUDGET_SECONDS
+    deadline = monotonic() + max(LIVE_ANNOUNCEMENT_BATCH_VALIDATION_BUDGET_SECONDS, 90 * 60)
     try:
         with engine.connect() as connection:
             mysql = str(connection.dialect.name or "").lower() == "mysql"
@@ -3452,6 +3454,7 @@ def validate_complete_historical_reconstruction_batch(
                         catalog_codes=catalog_codes,
                         deadline=deadline,
                         order_by_primary_key=True,
+                        batch_size=min(16, VALIDATION_READ_BATCH_SIZE),
                     ):
                         revision_no = int(row["revision_no"])
                         supersedes = str(row.get("supersedes_coverage_id") or "") or None
