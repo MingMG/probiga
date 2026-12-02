@@ -8507,6 +8507,8 @@
     /* ===== 功能导航 ===== */
     var APP_NAV = [
         {id:'desk', group:'今日工作台', items:[
+            {id:'early-briefing', icon:'🌅', label:'盘前早报'},
+            {id:'review', icon:'📋', label:'每日复盘'},
             {id:'intraday-flow', icon:'🌊', label:'盘中资金轮动'},
             {id:'workbench', icon:'◉', label:'A股大看板'},
             {id:'trading-day', icon:'◷', label:'今日看盘'},
@@ -8575,8 +8577,6 @@
             {id:'qmt-strategy-results', icon:'◫', label:'QMT每日模拟'}
         ]},
         {id:'reports', group:'复盘、早报与日志', items:[
-            {id:'early-briefing', icon:'🌅', label:'盘前早报'},
-            {id:'review', icon:'📋', label:'每日复盘'},
             {id:'weekly-strategy', icon:'◫', label:'周度策略'}
         ]},
         {id:'ai', group:'AI 问答', items:[
