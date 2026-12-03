@@ -142,7 +142,7 @@
         redirectToLogin();
         return;
       }
-      injectAccountControl(data.user);
+      injectAccountControl(data.user || data.operator);
       scheduleRefresh(data);
     }).catch(function () {
       redirectToLogin();

@@ -472,8 +472,6 @@ def _verify_persisted_decision_truth(
 ) -> tuple[dict[str, Any], float, bool, str]:
     """Revalidate the immutable decision snapshot before creating BUYs."""
 
-    if enforce_current_account and str(account.get("status") or "") != "ACTIVE":
-        raise RuntimeError("V3_ACCOUNT_NOT_ACTIVE")
     if enforce_current_account and int(account.get("real_trading_enabled") or 0) != 0:
         raise RuntimeError("V3_REAL_TRADING_SWITCH_ENABLED")
     if enforce_current_account and float(account.get("cash_balance") or 0) < 0:
@@ -484,6 +482,11 @@ def _verify_persisted_decision_truth(
         nonlocal integrity_reason
         if not integrity_reason:
             integrity_reason = reason
+
+    if enforce_current_account and str(account.get("status") or "") != "ACTIVE":
+        # Non-ACTIVE accounts block new BUYs via decision_truth_verified=False,
+        # while still allowing risk-reducing SELL exits to materialize.
+        block("V3_ACCOUNT_NOT_ACTIVE")
 
     try:
         portfolio = json.loads(str(run.get("portfolio_json") or "{}"))
@@ -2024,8 +2027,9 @@ def materialize_internal_paper_orders(
             protective_stop = float(
                 invalidation.get("protective_stop") or 0.0
             )
+            price_digits = 3 if str(code).startswith(("51", "56", "58", "15", "16")) else 2
             limit_price = Decimal(
-                str(round(reference_price * 0.995, 3))
+                str(round(reference_price * 0.995, price_digits))
             )
             exit_result = _persist_exit_chain(
                 connection,
@@ -2266,10 +2270,20 @@ def materialize_internal_paper_orders(
                     "reason": "REFERENCE_PRICE_INVALID",
                 })
                 continue
+            code_norm = str(code).strip().zfill(6)
+            is_etf = code_norm.startswith(("51", "56", "58", "15", "16"))
+            is_star = code_norm.startswith("688")
+            lot_size = 100
+            first_buy_min = 200 if is_star else lot_size
+            delta = (delta // lot_size) * lot_size
+            if delta <= 0 or (current_quantity == 0 and delta < first_buy_min):
+                skipped.append({
+                    "stock_code": code,
+                    "reason": "BELOW_MINIMUM_LOT_SIZE",
+                })
+                continue
             if current_quantity == 0:
-                probe_quantity = (
-                    max(1, target_quantity // 200) * 100
-                )
+                probe_quantity = max(first_buy_min, (target_quantity // 200) * 100)
                 probe_value = probe_quantity * reference_price
                 if probe_value >= float(
                     config["portfolio"]["minimum_economic_order_cny"]
@@ -2282,16 +2296,17 @@ def materialize_internal_paper_orders(
             worst_price_premium = float(
                 execution_policy.get("worst_price_premium_pct", 1.0)
             ) / 100.0
+            price_digits = 3 if is_etf else 2
             limit_price = round(
                 reference_price * (1.0 + maximum_entry_premium),
-                3,
+                price_digits,
             )
             worst_price = round(
                 reference_price * (1.0 + worst_price_premium),
-                3,
+                price_digits,
             )
             stop_pct = float(target["initial_stop_pct"] or -5.0)
-            initial_stop = round(reference_price * (1 + stop_pct / 100), 3)
+            initial_stop = round(reference_price * (1 + stop_pct / 100), price_digits)
             intent_id = uuid.uuid4().hex
             intent_payload = [
                 account_id,

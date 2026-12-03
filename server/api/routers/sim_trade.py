@@ -1084,6 +1084,7 @@ def sim_trade_positions(
             code = r["stock_code"]
             bp = _safe_float(r["buy_price"])
             lp = live_prices.get(code)
+            cp = None
             if lp and lp.get("price", 0) > 0:
                 cp = lp["price"]
             elif trade_mode == "forward":
@@ -1091,9 +1092,9 @@ def sim_trade_positions(
                     bd = r.get("buy_date")
                     bd_str = str(bd)[:10] if bd else date.today().isoformat()
                     cur = get_latest_stock_minute_price(code, bd_str)
-                    cp = _safe_float(cur.get("price")) if cur else bp
+                    cp = _safe_float(cur.get("price")) if cur else None
                 except Exception:
-                    cp = bp
+                    cp = None
             else:
                 try:
                     cur = _read_sql("""
@@ -1101,12 +1102,19 @@ def sim_trade_positions(
                         WHERE stock_code = :c AND k_type = 1
                         ORDER BY trade_date DESC LIMIT 1
                     """, {"c": code})
-                    cp = _safe_float(cur[0]["close"]) if cur else bp
+                    cp = _safe_float(cur[0]["close"]) if cur else None
                 except Exception:
-                    cp = bp
-            r["cur_price"] = round(cp, 2)
-            r["pnl"] = round((cp - bp) * _safe_int(r["buy_shares"]), 2)
-            r["pnl_rate"] = round(((cp - bp) / bp * 100), 2) if bp > 0 else 0
+                    cp = None
+            if cp is not None and cp > 0:
+                r["cur_price"] = round(cp, 2)
+                r["pnl"] = round((cp - bp) * _safe_int(r["buy_shares"]), 2)
+                r["pnl_rate"] = round(((cp - bp) / bp * 100), 2) if bp > 0 else 0
+                r["price_missing"] = False
+            else:
+                r["cur_price"] = None
+                r["pnl"] = None
+                r["pnl_rate"] = None
+                r["price_missing"] = True
 
             bd = r.get("buy_date")
             if isinstance(bd, str):
@@ -1145,6 +1153,7 @@ def sim_trade_history(
 
         where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
 
+        params["lim"] = max(1, min(int(limit), 500))
         rows = _read_sql(f"""
             SELECT id, stock_code, short_name, strategy_type, trade_mode,
                    buy_price, buy_shares, buy_date, buy_time, buy_amount,
@@ -1155,7 +1164,7 @@ def sim_trade_history(
             FROM st_sim_position
             {where}
             ORDER BY COALESCE(sell_date, buy_date) DESC, id DESC
-            LIMIT {int(limit)}
+            LIMIT :lim
         """, params)
 
         for r in rows:
@@ -1201,6 +1210,7 @@ def sim_trade_flow(
 
         where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
 
+        params["lim"] = max(1, min(int(limit), 500))
         rows = _read_sql(f"""
             SELECT id, stock_code, short_name, flow_type, source,
                    strategy_type, trade_mode, trans_type, price, shares, amount,
@@ -1208,7 +1218,7 @@ def sim_trade_flow(
             FROM st_trade_flow
             {where}
             ORDER BY trans_date DESC, trans_time DESC, id DESC
-            LIMIT {int(limit)}
+            LIMIT :lim
         """, params)
 
         for r in rows:

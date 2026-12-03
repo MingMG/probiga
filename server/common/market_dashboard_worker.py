@@ -56,7 +56,9 @@ def claim(token):
             if process_identity(previous["pid"]) == previous["process_identity"]:
                 raise RuntimeError("expired dashboard owner process is still present")
             if previous["child_pid"] and process_identity(previous["child_pid"]) is not None:
-                raise RuntimeError("previous dashboard capture process is still present")
+                # Prior capture child may still be draining after an abrupt crash;
+                # yield and retry instead of killing the supervisor thread permanently.
+                return False
             db.execute("""UPDATE dashboard_capture SET status='FAILED',finished_at=?,error='producer_owner_lost'
                 WHERE status='RUNNING'""", (store.iso(now),))
         db.execute("""INSERT OR REPLACE INTO dashboard_owner VALUES

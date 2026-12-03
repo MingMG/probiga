@@ -165,6 +165,12 @@
         mounted={dispose:function(){alive=false;clearInterval(timer);controllers.forEach(function(c){c.abort();});document.removeEventListener('visibilitychange',resume);}};
         return load();
     }
-    window.ProBigADataMonitor={mount:mount};
+    function dispose() {
+        if (mounted) {
+            mounted.dispose();
+            mounted = null;
+        }
+    }
+    window.ProBigADataMonitor={mount:mount,dispose:dispose};
     if (typeof module !== 'undefined' && module.exports) module.exports={summarize:summarize,esc:esc,shift:shift};
 })();

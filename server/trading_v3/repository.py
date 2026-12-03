@@ -1823,68 +1823,6 @@ class TradingV3Repository:
             result.append(item)
         return result
 
-    @staticmethod
-    def _hypothesis_row(
-        row: dict[str, Any],
-    ) -> dict[str, Any]:
-        item = dict(row)
-        item["probability"] = float(
-            item.pop("current_probability") or 0.0
-        )
-        for source, target in (
-            ("supporting_evidence_json", "supporting_evidence"),
-            ("opposing_evidence_json", "opposing_evidence"),
-            ("triggers_json", "triggers"),
-            ("invalidations_json", "invalidations"),
-            ("strategy_keys_json", "strategy_keys"),
-        ):
-            item[target] = json.loads(str(item.pop(source) or "[]"))
-        return item
-
-    @classmethod
-    def _hypothesis_domain(
-        cls,
-        row: dict[str, Any],
-    ) -> TradeHypothesis:
-        item = cls._hypothesis_row(row)
-        return TradeHypothesis(
-            hypothesis_key=str(item["hypothesis_key"]),
-            run_uid=str(item["run_uid"]),
-            trade_date=str(item["trade_date"])[:10],
-            scope_type=str(item["scope_type"]),
-            scope_code=str(item["scope_code"]),
-            scope_name=str(item["scope_name"]),
-            direction=str(item["direction"]),
-            state=str(item["state"]),
-            probability=float(item["probability"]),
-            prior_probability=float(item["prior_probability"]),
-            probability_kind=str(item["probability_kind"]),
-            confidence=float(item["confidence"]),
-            score=float(item["score"]),
-            horizon_minutes=int(item["horizon_minutes"]),
-            alpha_half_life_minutes=int(
-                item["alpha_half_life_minutes"]
-            ),
-            proposed_action=str(item["proposed_action"]),
-            max_position_weight=float(item["max_position_weight"]),
-            theme_code=str(item["theme_code"] or ""),
-            role=str(item["role"]),
-            thesis=str(item["thesis"]),
-            counter_thesis=str(item["counter_thesis"]),
-            supporting_evidence=tuple(
-                item["supporting_evidence"]
-            ),
-            opposing_evidence=tuple(item["opposing_evidence"]),
-            triggers=tuple(item["triggers"]),
-            invalidations=tuple(item["invalidations"]),
-            strategy_keys=tuple(item["strategy_keys"]),
-            feature_time=item["feature_time"],
-            valid_until=item["valid_until"],
-            source_forecast_count=int(
-                item["source_forecast_count"] or 0
-            ),
-        )
-
     def stock_pool(
         self,
         *,

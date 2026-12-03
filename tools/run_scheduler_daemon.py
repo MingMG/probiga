@@ -668,20 +668,34 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
         control = _start_windows_shutdown_monitor(build_sha=build_sha)
+        posix_stop_event = None
+        if control is None and os.name != "nt":
+            import signal as _signal
+
+            posix_stop_event = threading.Event()
+
+            def _handle_posix_stop(_signum, _frame):
+                from server.api.scheduler_runtime import begin_scheduler_shutdown
+
+                begin_scheduler_shutdown()
+                posix_stop_event.set()
+
+            _signal.signal(_signal.SIGTERM, _handle_posix_stop)
+            _signal.signal(_signal.SIGINT, _handle_posix_stop)
         print(
             "ProBigA scheduler daemon starting "
             f"(max_concurrent_tasks={info['scheduler_max_concurrent_tasks']}, "
             f"poll_seconds={info['scheduler_poll_seconds']})"
         )
         run_scheduler_forever(
-            stop_event=control[0] if control is not None else None,
+            stop_event=control[0] if control is not None else posix_stop_event,
         )
         return 0
     finally:
         try:
-            if control is not None:
-                # A targeted Windows stop must let each owning worker commit
-                # its terminal audit before the wrapper closes the Job tree.
+            if control is not None or os.name != "nt":
+                # Let each owning worker commit its terminal audit before exit
+                # so systemd restarts do not orphan running leases.
                 wait_for_owned_scheduler_tasks(stop_owned=True)
             _finish_windows_shutdown_monitor(control)
         finally:

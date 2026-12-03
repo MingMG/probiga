@@ -28,10 +28,14 @@ def bundle(day):
 
 
 class SnapshotHub:
-    def __init__(self, *, interval=1, heartbeat=10):
+    def __init__(self, *, interval=1, heartbeat=10, max_clients=64, max_days=8):
         self.interval, self.heartbeat = interval, heartbeat
+        self.max_clients, self.max_days = max_clients, max_days
         self.clients, self.latest, self.versions = {}, {}, {}
         self.task = None
+
+    def total_clients(self) -> int:
+        return sum(len(queues) for queues in self.clients.values())
 
     @staticmethod
     def offer(queue, message):
@@ -41,6 +45,10 @@ class SnapshotHub:
         queue.put_nowait(message)
 
     def subscribe(self, day):
+        if self.total_clients() >= self.max_clients:
+            raise RuntimeError("snapshot_hub_client_limit_reached")
+        if day not in self.clients and len(self.clients) >= self.max_days:
+            raise RuntimeError("snapshot_hub_day_limit_reached")
         queue = asyncio.Queue(maxsize=1)
         self.clients.setdefault(day, set()).add(queue)
         if day in self.latest:
@@ -128,8 +136,12 @@ async def market_stream(websocket: WebSocket):
     except ValueError:
         await websocket.close(code=1008)
         return
+    try:
+        queue = hub.subscribe(day)
+    except RuntimeError:
+        await websocket.close(code=1013)
+        return
     await websocket.accept()
-    queue = hub.subscribe(day)
     try:
         while True:
             message = await asyncio.wait_for(queue.get(), timeout=20)

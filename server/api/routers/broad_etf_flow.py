@@ -189,8 +189,14 @@ def _fetch_sse_share_day(trade_date: str) -> tuple[str, dict[str, dict[str, Any]
     return trade_date, result
 
 
+_MAX_XLSX_DOWNLOAD_BYTES = 16 * 1024 * 1024
+_MAX_XLSX_SHEET_XML_BYTES = 32 * 1024 * 1024
+
+
 def _xlsx_inline_rows(content: bytes) -> list[list[str]]:
     """Read simple inline-string XLSX rows without an openpyxl dependency."""
+    if len(content) > _MAX_XLSX_DOWNLOAD_BYTES:
+        raise ValueError(f"XLSX payload exceeds {_MAX_XLSX_DOWNLOAD_BYTES} bytes")
     namespace = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
     with zipfile.ZipFile(io.BytesIO(content)) as workbook:
         sheet_name = next(
@@ -198,7 +204,13 @@ def _xlsx_inline_rows(content: bytes) -> list[list[str]]:
             for name in workbook.namelist()
             if name.startswith("xl/worksheets/sheet") and name.endswith(".xml")
         )
-        root = ElementTree.fromstring(workbook.read(sheet_name))
+        info = workbook.getinfo(sheet_name)
+        if info.file_size > _MAX_XLSX_SHEET_XML_BYTES:
+            raise ValueError(f"XLSX worksheet exceeds {_MAX_XLSX_SHEET_XML_BYTES} bytes")
+        raw_xml = workbook.read(sheet_name)
+        if len(raw_xml) > _MAX_XLSX_SHEET_XML_BYTES:
+            raise ValueError(f"XLSX worksheet exceeds {_MAX_XLSX_SHEET_XML_BYTES} bytes")
+        root = ElementTree.fromstring(raw_xml)
 
     result: list[list[str]] = []
     for row in root.findall(f".//{namespace}sheetData/{namespace}row"):

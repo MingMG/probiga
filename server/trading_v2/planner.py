@@ -8,7 +8,7 @@ from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import text
+from sqlalchemy import inspect as sa_inspect, text
 from sqlalchemy.engine import Connection
 
 from .config import canonical_json_hash
@@ -145,13 +145,17 @@ def _initial_target_quantity(
 def _reserve_pending_entry_exposure(
     account_state: AccountSnapshot,
     pending_rows: list[dict[str, Any]],
+    *,
+    held_codes: set[str] | None = None,
 ) -> tuple[AccountSnapshot, set[str]]:
     """Treat approved but unfilled buys as occupied slots and reserved cash."""
+    held = {str(c).zfill(6) for c in (held_codes or set())}
     pending_codes = {
         str(row["stock_code"]).zfill(6) for row in pending_rows
     }
     if not pending_rows:
         return account_state, pending_codes
+    new_pending_codes = pending_codes - held
     reserved_cash = sum(
         (
             decimal_value(row["limit_price"])
@@ -195,6 +199,7 @@ def _reserve_pending_entry_exposure(
                 str(row["stock_code"]).zfill(6)
                 for row in pending_rows
                 if str(row["theme_code"] or "") == theme
+                and str(row["stock_code"]).zfill(6) not in held
             }
         )
     return (
@@ -211,7 +216,7 @@ def _reserve_pending_entry_exposure(
                 account_state.current_open_risk + pending_open_risk
             ),
             position_count=(
-                account_state.position_count + len(pending_codes)
+                account_state.position_count + len(new_pending_codes)
             ),
             theme_position_counts=theme_counts,
             theme_market_values=theme_values,
@@ -226,44 +231,55 @@ def _account_snapshot(
     account: dict[str, Any],
     trade_date: date,
 ) -> AccountSnapshot:
+    has_etf_kline = False
+    try:
+        has_etf_kline = bool(sa_inspect(connection).has_table("sm_etf_kline"))
+    except Exception:
+        has_etf_kline = False
+    etf_subquery = (
+        """
+                           (
+                               SELECT e.close
+                               FROM sm_etf_kline e
+                               WHERE BINARY e.etf_code =
+                                   BINARY st_position_lot_v2.stock_code
+                                 AND e.k_type = 1
+                                 AND e.adjust_type = 0
+                                 AND e.trade_date <= :trade_date
+                               ORDER BY e.trade_date DESC
+                               LIMIT 1
+                           ),
+        """
+        if has_etf_kline
+        else ""
+    )
+    price_expr = f"""COALESCE(
+                           (
+                               SELECT k.close
+                               FROM sm_stock_kline k
+                               WHERE BINARY k.stock_code =
+                                   BINARY st_position_lot_v2.stock_code
+                                 AND k.k_type = 1
+                                 AND k.adjust_type = 0
+                                 AND k.trade_date <= :trade_date
+                               ORDER BY k.trade_date DESC
+                               LIMIT 1
+                           ),
+                           {etf_subquery}
+                           cost_price
+                       )"""
     positions = connection.execute(
         text(
-            """
+            f"""
             SELECT stock_code,
                    MAX(theme_code) AS theme_code,
                    SUM(
                        remaining_quantity
-                       * COALESCE(
-                           (
-                               SELECT k.close
-                               FROM sm_stock_kline k
-                               WHERE BINARY k.stock_code =
-                                   BINARY st_position_lot_v2.stock_code
-                                 AND k.k_type = 1
-                                 AND k.adjust_type = 0
-                                 AND k.trade_date <= :trade_date
-                               ORDER BY k.trade_date DESC
-                               LIMIT 1
-                           ),
-                           cost_price
-                       )
+                       * {price_expr}
                    ) AS value,
                    SUM(GREATEST(
                        0,
-                       COALESCE(
-                           (
-                               SELECT k.close
-                               FROM sm_stock_kline k
-                               WHERE BINARY k.stock_code =
-                                   BINARY st_position_lot_v2.stock_code
-                                 AND k.k_type = 1
-                                 AND k.adjust_type = 0
-                                 AND k.trade_date <= :trade_date
-                               ORDER BY k.trade_date DESC
-                               LIMIT 1
-                           ),
-                           cost_price
-                       ) - protective_stop)
+                       {price_expr} - protective_stop)
                        * remaining_quantity) AS open_risk
             FROM st_position_lot_v2
             WHERE account_id = :account_id AND remaining_quantity > 0
@@ -364,6 +380,16 @@ def persist_portfolio_competition(
         )
         if expires_at <= earliest_at:
             raise ValueError("execution_expires_at must be after execution_at")
+    held_rows = connection.execute(
+        text(
+            """
+            SELECT DISTINCT stock_code
+            FROM st_position_lot_v2
+            WHERE account_id = :account_id AND remaining_quantity > 0
+            """
+        ),
+        {"account_id": account["account_id"]},
+    ).scalars().all()
     pending_rows = connection.execute(
         text(
             """
@@ -374,6 +400,7 @@ def persist_portfolio_competition(
             FROM st_order_v2 o
             JOIN st_trade_intent_v2 i ON i.intent_id = o.intent_id
             WHERE o.account_id = :account_id
+              AND o.side = 'BUY'
               AND o.status IN (
                   'RISK_APPROVED','QUEUED','PARTIALLY_FILLED'
               )
@@ -389,6 +416,7 @@ def persist_portfolio_competition(
     account_state, pending_codes = _reserve_pending_entry_exposure(
         account_state,
         [dict(row) for row in pending_rows],
+        held_codes={str(c).zfill(6) for c in held_rows},
     )
     capacity = max(0, policy.maximum_positions - account_state.position_count)
     ordered = sorted(candidates, key=_candidate_competition_order_key)

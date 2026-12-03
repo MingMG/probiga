@@ -22,6 +22,104 @@ def _account_open_date(created_at: datetime | date | str) -> date:
     return datetime.fromisoformat(str(created_at).replace(" ", "T")).date()
 
 
+def _order_cash_ledger_chain(cash_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Order equal-timestamp cash rows along their true balance chain.
+
+    Multiple fills within one execution tick share the same 1-second DATETIME
+    ``occurred_at``.  Sorting same-second rows by random ``cash_event_id`` hash
+    fabricates balance-chain mismatches, so reconstruct the exact predecessor
+    edge ``balance_after - amount == running_cash`` within each timestamp bucket.
+    """
+    if len(cash_rows) <= 1:
+        return list(cash_rows)
+    ordered: list[dict[str, Any]] = []
+    running = Decimal("0.00")
+    idx = 0
+    total = len(cash_rows)
+    while idx < total:
+        ts = cash_rows[idx]["occurred_at"]
+        end = idx + 1
+        while end < total and cash_rows[end]["occurred_at"] == ts:
+            end += 1
+        bucket = [dict(r) for r in cash_rows[idx:end]]
+        if len(bucket) == 1:
+            row = bucket[0]
+            ordered.append(row)
+            running = money(running + Decimal(str(row["amount"])))
+        else:
+            remaining = list(bucket)
+            bucket_ordered: list[dict[str, Any]] = []
+            cur = running
+            if len(remaining) <= 12:
+                used = [False] * len(remaining)
+                solution: list[int] | None = None
+
+                def _dfs(cur_bal: Decimal, path: list[int]) -> bool:
+                    nonlocal solution
+                    if len(path) == len(remaining):
+                        solution = list(path)
+                        return True
+                    for i, cand in enumerate(remaining):
+                        if used[i]:
+                            continue
+                        amt = Decimal(str(cand["amount"]))
+                        expected_after = money(cur_bal + amt)
+                        if money(Decimal(str(cand["balance_after"]))) == expected_after:
+                            used[i] = True
+                            path.append(i)
+                            if _dfs(expected_after, path):
+                                return True
+                            path.pop()
+                            used[i] = False
+                    return False
+
+                if _dfs(cur, []):
+                    assert solution is not None
+                    bucket_ordered = [remaining[i] for i in solution]
+                    for row in bucket_ordered:
+                        cur = money(cur + Decimal(str(row["amount"])))
+                elif idx == 0:
+                    # Handle windowed/non-zero opening balance slices by trying unique root starts.
+                    afters = {money(Decimal(str(r["balance_after"]))) for r in remaining}
+                    root_starts = [
+                        money(Decimal(str(r["balance_after"])) - Decimal(str(r["amount"])))
+                        for r in remaining
+                        if money(Decimal(str(r["balance_after"])) - Decimal(str(r["amount"]))) not in afters
+                    ]
+                    for start_bal in root_starts:
+                        used = [False] * len(remaining)
+                        solution = None
+                        if _dfs(start_bal, []):
+                            assert solution is not None
+                            bucket_ordered = [remaining[i] for i in solution]
+                            cur = start_bal
+                            for row in bucket_ordered:
+                                cur = money(cur + Decimal(str(row["amount"])))
+                            break
+                else:
+                    bucket_ordered = remaining
+                    for row in bucket_ordered:
+                        cur = money(cur + Decimal(str(row["amount"])))
+            else:
+                while remaining:
+                    match_idx = next(
+                        (
+                            i
+                            for i, cand in enumerate(remaining)
+                            if money(cur + Decimal(str(cand["amount"])))
+                            == money(Decimal(str(cand["balance_after"])))
+                        ),
+                        0,
+                    )
+                    row = remaining.pop(match_idx)
+                    bucket_ordered.append(row)
+                    cur = money(cur + Decimal(str(row["amount"])))
+            ordered.extend(bucket_ordered)
+            running = cur
+        idx = end
+    return ordered
+
+
 def reconcile_account(
     engine: Engine,
     *,
@@ -114,18 +212,23 @@ def reconcile_account(
                 "checks": checks,
                 "reconciliation_hash": reconciliation_hash,
             }
-        cash_rows = connection.execute(
-            text(
-                """
-                SELECT amount, balance_after, occurred_at, cash_event_id
-                FROM st_cash_ledger_v2
-                WHERE account_id = :account_id
-                  AND occurred_at < DATE_ADD(:trade_date, INTERVAL 1 DAY)
-                ORDER BY occurred_at, cash_event_id
-                """
-            ),
-            {"account_id": account_id, "trade_date": trade_date},
-        ).mappings().all()
+        cash_rows = _order_cash_ledger_chain(
+            [
+                dict(r)
+                for r in connection.execute(
+                    text(
+                        """
+                        SELECT amount, balance_after, occurred_at, cash_event_id
+                        FROM st_cash_ledger_v2
+                        WHERE account_id = :account_id
+                          AND occurred_at < DATE_ADD(:trade_date, INTERVAL 1 DAY)
+                        ORDER BY occurred_at, cash_event_id
+                        """
+                    ),
+                    {"account_id": account_id, "trade_date": trade_date},
+                ).mappings().all()
+            ]
+        )
         running_cash = Decimal("0")
         cash_chain_difference = Decimal("0")
         for row in cash_rows:
@@ -215,30 +318,34 @@ def reconcile_account(
             if materialized_position_check_applied
             else 0
         )
-        order_difference = int(
-            connection.execute(
-                text(
-                    """
-                    SELECT COALESCE(SUM(ABS(o.filled_quantity - COALESCE(f.fill_qty, 0))), 0)
-                    FROM st_order_v2 o
-                    LEFT JOIN (
-                        SELECT order_id, SUM(quantity) AS fill_qty
-                        FROM st_fill_v2
-                        WHERE filled_at <
-                            DATE_ADD(:trade_date, INTERVAL 1 DAY)
-                        GROUP BY order_id
-                    ) f ON f.order_id = o.order_id
-                    WHERE o.account_id = :account_id
-                      AND o.created_at <
-                          DATE_ADD(:trade_date, INTERVAL 1 DAY)
-                    """
-                ),
-                {
-                    "account_id": account_id,
-                    "trade_date": trade_date,
-                },
-            ).scalar()
-            or 0
+        order_difference = (
+            int(
+                connection.execute(
+                    text(
+                        """
+                        SELECT COALESCE(SUM(ABS(o.filled_quantity - COALESCE(f.fill_qty, 0))), 0)
+                        FROM st_order_v2 o
+                        LEFT JOIN (
+                            SELECT order_id, SUM(quantity) AS fill_qty
+                            FROM st_fill_v2
+                            WHERE filled_at <
+                                DATE_ADD(:trade_date, INTERVAL 1 DAY)
+                            GROUP BY order_id
+                        ) f ON f.order_id = o.order_id
+                        WHERE o.account_id = :account_id
+                          AND o.created_at <
+                              DATE_ADD(:trade_date, INTERVAL 1 DAY)
+                        """
+                    ),
+                    {
+                        "account_id": account_id,
+                        "trade_date": trade_date,
+                    },
+                ).scalar()
+                or 0
+            )
+            if materialized_position_check_applied
+            else 0
         )
         duplicate_fill_count = int(
             connection.execute(

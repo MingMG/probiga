@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
 """热门数据查询 API + 首页看板"""
+import html as _html
 import json
 import logging
 import math
 import os
 import re
 import time as _time
+import uuid as _uuid
 from collections import OrderedDict
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -113,8 +115,7 @@ import threading as _threading
 
 _cache_lock = _threading.Lock()
 _cache_store: OrderedDict[str, tuple[float, object]] = OrderedDict()
-_market_sentiment_locks_lock = _threading.Lock()
-_market_sentiment_locks: dict[str, object] = {}
+_MARKET_SENTIMENT_LOCK_STRIPES = tuple(_threading.Lock() for _ in range(64))
 _job_lock = _threading.Lock()
 _job_running: dict[str, bool] = {
     "recommended_stocks": False,
@@ -286,12 +287,7 @@ def _market_sentiment_cache_ttl() -> int:
 
 
 def _market_sentiment_key_lock(key: str):
-    with _market_sentiment_locks_lock:
-        lock = _market_sentiment_locks.get(key)
-        if lock is None:
-            lock = _threading.Lock()
-            _market_sentiment_locks[key] = lock
-        return lock
+    return _MARKET_SENTIMENT_LOCK_STRIPES[hash(str(key)) % len(_MARKET_SENTIMENT_LOCK_STRIPES)]
 
 
 def _json_safe_value(value):
@@ -942,12 +938,16 @@ def _fetch_live_east_rank(top: int = 100) -> pd.DataFrame:
     if df.empty:
         return df
 
-    codes = df["stock_code"].astype(str).tolist()
+    codes = [c for c in df["stock_code"].astype(str).tolist() if re.fullmatch(r"\d{6}", c)]
     try:
-        placeholders = ",".join([f"'{c}'" for c in codes])
-        names = _read_sql(f"SELECT stock_code, short_name FROM si_all_code WHERE stock_code IN ({placeholders})")
-        name_map = {str(r["stock_code"]): r.get("short_name") or "" for r in names}
-        df["short_name"] = df["stock_code"].map(name_map).fillna("")
+        if codes:
+            ph, code_params = _sql_in_params("ec", codes)
+            names = _read_sql(
+                f"SELECT stock_code, short_name FROM si_all_code WHERE stock_code IN ({ph})",
+                code_params,
+            )
+            name_map = {str(r["stock_code"]): r.get("short_name") or "" for r in names}
+            df["short_name"] = df["stock_code"].map(name_map).fillna("")
     except Exception as exc:
         _record_fallback('_fetch_live_east_rank:392', exc)
 
@@ -1438,13 +1438,15 @@ def _market_clock_latest_data_date(today: str) -> str:
     try:
         expected_trade_date = _market_clock_trade_date_from_calendar(today)
         if expected_trade_date == today:
+            today_start = f"{today} 00:00:00"
+            next_day = f"{(date.fromisoformat(today) + timedelta(days=1)).isoformat()} 00:00:00"
             rows = _read_sql(
                 """
                 SELECT GREATEST(
                     COALESCE((
                         SELECT CASE WHEN COUNT(DISTINCT stock_code) >= 3000 THEN DATE(MAX(snapshot_at)) END
                         FROM sm_stock_current
-                        WHERE DATE(snapshot_at) = :today
+                        WHERE snapshot_at >= :today_start AND snapshot_at < :next_day
                     ), '1000-01-01'),
                     COALESCE((
                         SELECT CASE WHEN COUNT(*) >= 20 THEN MAX(snapshot_date) END
@@ -1458,7 +1460,7 @@ def _market_clock_latest_data_date(today: str) -> str:
                     ), '1000-01-01')
                 ) AS d
                 """,
-                {"today": today},
+                {"today": today, "today_start": today_start, "next_day": next_day},
             )
             d = str(rows[0].get("d") or "")[:10] if rows else ""
             if d == today:
@@ -3308,16 +3310,17 @@ def screen_stocks(
                 rows = []
             else:
                 # 第二步: Python批量补算趋势指标
-                codes = [str(r["stock_code"]).strip().zfill(6) for r in raw_rows]
-                ph = ",".join(f"'{c}'" for c in codes)
+                codes = [str(r["stock_code"]).strip().zfill(6) for r in raw_rows if re.fullmatch(r"\d{6}", str(r["stock_code"]).strip().zfill(6))]
+                ph, hist_params = _sql_in_params("ts", codes)
+                hist_params["d"] = td
                 hist_sql = f"""
                     SELECT stock_code, trade_date, close, high, low, volume
                     FROM sm_stock_kline
                     WHERE stock_code IN ({ph}) AND k_type=1 AND adjust_type=0
-                      AND trade_date <= '{td}' AND trade_date > DATE_SUB('{td}', INTERVAL 80 DAY)
+                      AND trade_date <= :d AND trade_date > DATE_SUB(:d, INTERVAL 80 DAY)
                     ORDER BY stock_code, trade_date DESC
                 """
-                hist = _read_sql(hist_sql)
+                hist = _read_sql(hist_sql, hist_params) if codes else []
                 from collections import defaultdict
                 code_hist = defaultdict(list)
                 for h in hist:
@@ -3411,15 +3414,16 @@ def screen_stocks(
                 rows = []
             else:
                 # 第二步: 获取这些股票近20日K线，Python计算连板数
-                codes = [str(r["stock_code"]) for r in today_limit]
-                ph = ",".join([f"'{c}'" for c in codes])
+                codes = [str(r["stock_code"]).strip().zfill(6) for r in today_limit if re.fullmatch(r"\d{6}", str(r["stock_code"]).strip().zfill(6))]
+                ph, hist_params = _sql_in_params("ld", codes)
+                hist_params["d"] = td
                 hist = _read_sql(f"""
                     SELECT stock_code, trade_date, change_pct
                     FROM sm_stock_kline
                     WHERE stock_code IN ({ph}) AND k_type=1 AND adjust_type=0
-                      AND trade_date BETWEEN DATE_SUB('{td}', INTERVAL 30 DAY) AND '{td}'
+                      AND trade_date BETWEEN DATE_SUB(:d, INTERVAL 30 DAY) AND :d
                     ORDER BY stock_code, trade_date DESC
-                """)
+                """, hist_params) if codes else []
                 from collections import defaultdict
                 hist_map = defaultdict(list)
                 for h in hist:
@@ -3565,9 +3569,68 @@ def screen_stocks(
         }
 
 
+_AI_SCREEN_ALLOWED_TABLES = frozenset({
+    "sm_stock_kline",
+    "sm_stock_capital_flow_daily",
+    "si_concept_constituent_ths",
+    "si_concept_code_ths",
+    "st_news_flash",
+    "si_all_code",
+})
+_AI_SCREEN_FORBIDDEN_SQL_RE = re.compile(
+    r"(?:--|/\*|\*/|;|#|\b(?:insert|update|delete|drop|alter|create|replace|truncate|"
+    r"grant|revoke|call|set|show|describe|desc\s+table|explain|load|outfile|dumpfile|"
+    r"into\s+outfile|into\s+dumpfile|sleep|benchmark|get_lock|release_lock|lock|"
+    r"information_schema|mysql|performance_schema|sys|union\s+all\s+select\s+.*from\s+information_schema)\b)",
+    re.IGNORECASE,
+)
+_AI_SCREEN_TABLE_REF_RE = re.compile(
+    r"\b(?:FROM|JOIN)\s+`?([A-Za-z0-9_]+)`?(?:\.`?([A-Za-z0-9_]+)`?)?",
+    re.IGNORECASE,
+)
+
+
+def _validate_ai_screen_sql(raw_sql: str, *, max_limit: int = 50) -> str:
+    """Enforce read-only, single-statement, allowlisted-table SELECT SQL for AI screener."""
+    sql = str(raw_sql or "").strip().rstrip(";").strip()
+    if not sql:
+        raise ValueError("AI 未生成有效 SQL")
+    if len(sql) > 6000:
+        raise ValueError("AI 生成的 SQL 过长")
+    if not re.match(r"^SELECT\b", sql, re.IGNORECASE):
+        raise ValueError("仅允许执行只读 SELECT 查询")
+    # Strip single-quoted literals before checking keywords and table references.
+    scrubbed = re.sub(r"'(?:''|\\'|[^'])*'", "''", sql)
+    if _AI_SCREEN_FORBIDDEN_SQL_RE.search(scrubbed):
+        raise ValueError("SQL 包含禁止的关键字、注释或多语句")
+    referenced = set()
+    for match in _AI_SCREEN_TABLE_REF_RE.finditer(scrubbed):
+        first = (match.group(1) or "").lower()
+        second = (match.group(2) or "").lower()
+        if second:
+            raise ValueError(f"禁止跨库表引用: {first}.{second}")
+        if first in {"(", "select"}:
+            continue
+        referenced.add(first)
+    if not referenced:
+        raise ValueError("SQL 必须查询允许的行情表")
+    disallowed = referenced - _AI_SCREEN_ALLOWED_TABLES
+    if disallowed:
+        raise ValueError(f"SQL 引用了未授权表: {', '.join(sorted(disallowed))}")
+    bounded_limit = max(1, min(int(max_limit or 20), 50))
+    limit_match = re.search(r"\bLIMIT\s+(\d+)(?:\s*,\s*(\d+))?\s*$", scrubbed, re.IGNORECASE)
+    if limit_match:
+        actual = int(limit_match.group(2) or limit_match.group(1))
+        if actual > bounded_limit:
+            sql = re.sub(r"\bLIMIT\s+\d+(?:\s*,\s*\d+)?\s*$", f"LIMIT {bounded_limit}", sql, flags=re.IGNORECASE)
+    else:
+        sql = f"{sql} LIMIT {bounded_limit}"
+    return re.sub(r"^SELECT\b", "SELECT /*+ MAX_EXECUTION_TIME(10000) */", sql, count=1, flags=re.IGNORECASE)
+
+
 @router.get("/hot-data/ai-screen")
 def ai_screen(
-    query: str = Query(default="", description="自然语言选股描述"),
+    query: str = Query(default="", max_length=300, description="自然语言选股描述"),
     trade_date: str = Query(default_factory=lambda: date.today().isoformat()),
     top: int = Query(default=20, ge=1, le=50),
 ):
@@ -3681,16 +3744,17 @@ k.stock_code REGEXP '^(0|60)' AND k.short_name NOT LIKE '%ST%'
             msg_hist.append({"role": "user", "content": "你没生成sql字段，请重新生成包含sql的JSON"})
             continue
 
-        final_sql = sql
         try:
-            rows = _read_sql(sql, {"d": td})
+            safe_sql = _validate_ai_screen_sql(sql, max_limit=TOP)
+            final_sql = safe_sql
+            rows = _read_sql(safe_sql, {"d": td})
         except Exception as e:
             err_msg = str(e)[:300]
             if round_num < 2:
                 msg_hist.append({"role": "assistant", "content": json.dumps(parsed, ensure_ascii=False)})
-                msg_hist.append({"role": "user", "content": f"SQL执行报错: {err_msg}。请修正SQL重新生成，必须用MySQL 5.7语法。检查：1)INTERVAL值是否正确 2)列名是否存在 3)子查询括号是否匹配 4)HAVING是否在正确位置"})
+                msg_hist.append({"role": "user", "content": f"SQL校验或执行报错: {err_msg}。请仅生成查询允许行情表的单条只读 MySQL 5.7 SELECT SQL。"})
                 continue
-            return {"data": [], "total": 0, "error": f"SQL执行失败(已重试{round_num+1}次): {err_msg}", "sql": sql}
+            return {"data": [], "total": 0, "error": f"SQL执行失败(已重试{round_num+1}次): {err_msg}"}
 
         if rows:
             break
@@ -5273,9 +5337,10 @@ def _generate_ai_analysis(
 考虑因素：当前位置相对成本价的盈亏、估值是否合理、资金面方向、技术面趋势、支撑压力位。
 """
 
+        summary_text = "\n".join(summary_parts)
         prompt = f"""你是一个全球顶尖的A股交易员和投资分析师。请根据以下数据，给出专业投资分析。你的分析要犀利、直接、有判断力，不要模棱两可。
 
-{'chr(10)'.join(summary_parts)}
+{summary_text}
 {holding_prompt}
 
 请严格按照以下格式返回分析文本（不要返回JSON，直接返回文本；每段标题和顺序必须一致）：
@@ -5515,7 +5580,8 @@ def quant_daily_review(
 
 import threading
 
-_SECTOR_FLOW_INTRADAY_CACHE: dict[tuple[str, str], tuple[float | None, dict]] = {}
+_SECTOR_FLOW_CACHE_LOCK = threading.Lock()
+_SECTOR_FLOW_INTRADAY_CACHE: OrderedDict[tuple[str, str], tuple[float | None, dict]] = OrderedDict()
 _SW_INDUSTRY_MAP_CACHE: dict[str, tuple[float, dict[str, str], dict[str, list[str]]]] = {}
 _SECTOR_FLOW_JOBS_LOCK = threading.Lock()
 _SECTOR_FLOW_JOBS: dict[tuple[str, str], dict] = {}
@@ -5534,16 +5600,22 @@ def _sector_flow_disk_path(trade_date: str, level_key: str):
     import tempfile
     from pathlib import Path
 
+    safe_date = date.fromisoformat(str(trade_date)[:10]).isoformat()
+    safe_level = "sw1" if level_key == "sw1" else "sw2"
     preferred_dir = Path("/var/lib/probiga/cache/sector_flow_intraday_v1")
     try:
-        preferred_dir.mkdir(parents=True, exist_ok=True)
-        if os.access(preferred_dir, os.W_OK):
-            return preferred_dir / f"{trade_date}_{level_key}.json"
+        if not (os.path.lexists(preferred_dir) and preferred_dir.is_symlink()):
+            preferred_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if os.access(preferred_dir, os.W_OK):
+                return preferred_dir / f"{safe_date}_{safe_level}.json"
     except Exception:
         pass
-    fallback_dir = Path(tempfile.gettempdir()) / "probiga_sector_flow_cache_v1"
-    fallback_dir.mkdir(parents=True, exist_ok=True)
-    return fallback_dir / f"{trade_date}_{level_key}.json"
+    uid_suffix = getattr(os, "geteuid", lambda: os.getpid())()
+    fallback_dir = Path(tempfile.gettempdir()) / f"probiga_sector_flow_cache_v1_{uid_suffix}"
+    if os.path.lexists(fallback_dir) and fallback_dir.is_symlink():
+        raise RuntimeError("sector flow cache directory must not be a symlink")
+    fallback_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return fallback_dir / f"{safe_date}_{safe_level}.json"
 
 
 def _compute_sector_flow_intraday(
@@ -5577,7 +5649,8 @@ def _compute_sector_flow_intraday(
         if code_to_ind:
             _SW_INDUSTRY_MAP_CACHE[ind_type] = (now_mono + 3600.0, code_to_ind, dict(ind_to_codes))
 
-    with engine.connect() as conn:
+    flow_engine = get_minute_engine() if engine is get_engine() else engine
+    with flow_engine.connect() as conn:
         daily_rows = conn.execute(
             sa_text("SELECT /*+ MAX_EXECUTION_TIME(15000) */ stock_code, main_net_inflow FROM sm_stock_capital_flow_daily WHERE trade_date=:d"),
             {"d": target},
@@ -5605,7 +5678,7 @@ def _compute_sector_flow_intraday(
     allowed_hhmm = {ts[11:16] for ts in _sector_flow_sample_times(target)}
     t_start = f"{target} 09:30:00"
     t_end = f"{target} 15:00:00"
-    is_mysql = getattr(getattr(engine, "dialect", None), "name", "") == "mysql"
+    is_mysql = getattr(getattr(flow_engine, "dialect", None), "name", "") == "mysql"
     index_hint = " FORCE INDEX (idx_scfm_code_time)" if is_mysql else ""
     hhmm_expr = "DATE_FORMAT(trade_time, '%H:%i')" if is_mysql else "SUBSTR(trade_time, 12, 5)"
     stmt = sa_text(
@@ -5622,7 +5695,7 @@ def _compute_sector_flow_intraday(
     def _query_one_industry(item: tuple[str, str, list[str]]) -> tuple[str, str, dict[str, float]]:
         ind_name, direction, codes = item
         totals_by_hhmm: dict[str, float] = defaultdict(float)
-        with engine.connect() as conn:
+        with flow_engine.connect() as conn:
             for offset in range(0, len(codes), _SECTOR_FLOW_CODE_CHUNK_SIZE):
                 chunk = codes[offset:offset + _SECTOR_FLOW_CODE_CHUNK_SIZE]
                 rows = conn.execute(stmt, {"codes": chunk, "t0": t_start, "t1": t_end}).fetchall()
@@ -5686,17 +5759,29 @@ def _store_sector_flow_cache(target: str, level_key: str, payload: dict) -> None
     is_ok = payload.get("status") == "ok" and bool(payload.get("series"))
     is_sealed = is_ok and (target < date.today().isoformat() or ("15:00" in times and len(times) >= 45))
     exp_mono = None if is_sealed else time.monotonic() + 180.0
-    if len(_SECTOR_FLOW_INTRADAY_CACHE) >= 32:
-        _SECTOR_FLOW_INTRADAY_CACHE.pop(next(iter(_SECTOR_FLOW_INTRADAY_CACHE)))
-    _SECTOR_FLOW_INTRADAY_CACHE[cache_key] = (exp_mono, payload)
+    with _SECTOR_FLOW_CACHE_LOCK:
+        _SECTOR_FLOW_INTRADAY_CACHE[cache_key] = (exp_mono, payload)
+        _SECTOR_FLOW_INTRADAY_CACHE.move_to_end(cache_key)
+        while len(_SECTOR_FLOW_INTRADAY_CACHE) > 32:
+            _SECTOR_FLOW_INTRADAY_CACHE.popitem(last=False)
     if is_sealed:
+        tmp_path = None
         try:
             disk_path = _sector_flow_disk_path(target, level_key)
-            tmp_path = disk_path.with_suffix(".json.tmp")
+            if os.path.lexists(disk_path) and disk_path.is_symlink():
+                raise RuntimeError("sector flow cache target must not be a symlink")
+            tmp_path = disk_path.with_name(f".{disk_path.name}.{_uuid.uuid4().hex}.tmp")
             tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
             os.replace(tmp_path, disk_path)
+            tmp_path = None
         except Exception:
             pass
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
 
 
 def _start_sector_flow_job(target: str, level_key: str, ind_type: str, force: bool = False) -> dict:
@@ -5764,18 +5849,22 @@ def daily_review_sector_flow_intraday(
     now_mono = time.monotonic()
 
     if not force:
-        mem_entry = _SECTOR_FLOW_INTRADAY_CACHE.get(cache_key)
-        if mem_entry is not None:
-            exp_mono, mem_payload = mem_entry
-            if exp_mono is None or now_mono < exp_mono:
-                return mem_payload
+        with _SECTOR_FLOW_CACHE_LOCK:
+            mem_entry = _SECTOR_FLOW_INTRADAY_CACHE.get(cache_key)
+            if mem_entry is not None and (mem_entry[0] is None or now_mono < mem_entry[0]):
+                _SECTOR_FLOW_INTRADAY_CACHE.move_to_end(cache_key)
+                return mem_entry[1]
 
         try:
             disk_path = _sector_flow_disk_path(target, level_key)
-            if disk_path.is_file():
+            if not (os.path.lexists(disk_path) and disk_path.is_symlink()) and disk_path.is_file():
                 disk_payload = json.loads(disk_path.read_text(encoding="utf-8"))
                 if isinstance(disk_payload, dict) and disk_payload.get("status") == "ok" and disk_payload.get("series"):
-                    _SECTOR_FLOW_INTRADAY_CACHE[cache_key] = (None, disk_payload)
+                    with _SECTOR_FLOW_CACHE_LOCK:
+                        _SECTOR_FLOW_INTRADAY_CACHE[cache_key] = (None, disk_payload)
+                        _SECTOR_FLOW_INTRADAY_CACHE.move_to_end(cache_key)
+                        while len(_SECTOR_FLOW_INTRADAY_CACHE) > 32:
+                            _SECTOR_FLOW_INTRADAY_CACHE.popitem(last=False)
                     return disk_payload
         except Exception:
             pass
@@ -5934,7 +6023,13 @@ def generate_daily_review(
 def print_daily_review(review_date: str = Query(default_factory=lambda: date.today().isoformat())):
     """复盘数据打印页 — 含图表"""
     try:
-        rows = _read_sql("SELECT * FROM st_daily_review WHERE review_date = :d", {"d": review_date})
+        canonical_date = date.fromisoformat(str(review_date or "").strip()).isoformat()
+    except ValueError:
+        return Response("<h2>日期参数无效，请使用 YYYY-MM-DD</h2>".encode("utf-8"),
+                        status_code=400, media_type="text/html; charset=utf-8")
+    esc = lambda v: _html.escape(str(v if v is not None else ""), quote=True)
+    try:
+        rows = _read_sql("SELECT * FROM st_daily_review WHERE review_date = :d", {"d": canonical_date})
         if not rows:
             return HTMLResponse("<h2>暂无数据</h2>")
         r = rows[0]
@@ -6012,13 +6107,13 @@ def print_daily_review(review_date: str = Query(default_factory=lambda: date.tod
 
         def tag_list(items):
             if not items: return ""
-            return " ".join([f"<span class='tag'>{s.get('name','-') if isinstance(s,dict) else s}</span>" for s in items])
+            return " ".join([f"<span class='tag'>{esc(s.get('name','-') if isinstance(s,dict) else s)}</span>" for s in items])
 
         html = f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>复盘数据 | {review_date}</title>
+<title>复盘数据 | {esc(canonical_date)}</title>
 <style>
 *{{margin:0;padding:0;box-sizing:border-box}}
 body{{font-family:'Microsoft YaHei','PingFang SC',sans-serif;background:#1a1a2e;padding:16px;color:#e0e0e0}}
@@ -6057,21 +6152,21 @@ th{{color:#888;font-weight:500;font-size:12px}}
 </head>
 <body>
 <div class="page">
-<h1>📋 复盘数据 | {review_date}</h1>
+<h1>📋 复盘数据 | {esc(canonical_date)}</h1>
 <div class="sub">ProBigA 智能生成 · 复盘参考</div>
 
 {charts_html}
 
 <h2>📊 市场总览</h2>
 <div class="cards">
-<div class="card"><div class="label">市场热度</div><div class="val blue">{heat}</div></div>
-<div class="card"><div class="label">成交额</div><div class="val orange">{amt}</div></div>
-<div class="card"><div class="label">{idx_name}</div><div class="val">{idx_price}</div></div>
+<div class="card"><div class="label">市场热度</div><div class="val blue">{esc(heat)}</div></div>
+<div class="card"><div class="label">成交额</div><div class="val orange">{esc(amt)}</div></div>
+<div class="card"><div class="label">{esc(idx_name)}</div><div class="val">{esc(idx_price)}</div></div>
 <div class="card"><div class="label">涨跌幅</div><div class="val {"red" if idx_chg>=0 else "green"}">{idx_chg:+.2f}%</div></div>
-<div class="card"><div class="label">量能</div><div class="val">{r.get("total_amount_change","-")}</div></div>
+<div class="card"><div class="label">量能</div><div class="val">{esc(r.get("total_amount_change","-"))}</div></div>
 <div class="card"><div class="label">观望资金</div><div class="val">{sideline:.1f}%</div></div>
 </div>
-<div class="note">{heat_note}</div>
+<div class="note">{esc(heat_note)}</div>
 
 <h2>🔥 板块热度</h2>
 <table><thead><tr><th style="width:50%">热度上升板块</th><th style="width:20%">涨跌幅</th><th style="width:30%">热度下降板块</th><th style="width:20%">涨跌幅</th></tr></thead><tbody>
@@ -6082,13 +6177,13 @@ th{{color:#888;font-weight:500;font-size:12px}}
             cold_item = cold[i] if i < len(cold) else None
             html += "<tr>"
             if h and isinstance(h, dict):
-                chg = h.get("change_pct")
-                html += f"<td>{h.get('name','-')}</td><td class=\"{'up' if (chg or 0) >= 0 else 'down'}\">{chg:+.2f}%</td>"
+                chg = float(h.get("change_pct") or 0)
+                html += f"<td>{esc(h.get('name','-'))}</td><td class=\"{'up' if chg >= 0 else 'down'}\">{chg:+.2f}%</td>"
             else:
                 html += "<td></td><td></td>"
             if cold_item and isinstance(cold_item, dict):
-                chg = cold_item.get("change_pct")
-                html += f"<td>{cold_item.get('name','-')}</td><td class=\"{'up' if (chg or 0) >= 0 else 'down'}\">{chg:+.2f}%</td>"
+                chg = float(cold_item.get("change_pct") or 0)
+                html += f"<td>{esc(cold_item.get('name','-'))}</td><td class=\"{'up' if chg >= 0 else 'down'}\">{chg:+.2f}%</td>"
             else:
                 html += "<td></td><td></td>"
             html += "</tr>"
@@ -6105,19 +6200,20 @@ th{{color:#888;font-weight:500;font-size:12px}}
             html += "<h2>📐 指数技术分析</h2>"
             for ia in idx_a:
                 if isinstance(ia, dict):
-                    html += f"<div class='tech'><b>{ia.get('name','')}</b> ({ia.get('price','')}) — {ia.get('note','')} | 均线: {ia.get('ma20','-')}</div>"
+                    html += f"<div class='tech'><b>{esc(ia.get('name',''))}</b> ({esc(ia.get('price',''))}) — {esc(ia.get('note',''))} | 均线: {esc(ia.get('ma20','-'))}</div>"
 
         html += f"<h2>📝 综合结论</h2>"
-        html += f"<div class='summary'>{r.get('summary','暂无')}</div>"
-        html += f"<div class='disclaimer'>{r.get('disclaimer','⚠️ 本建议仅供参考，不构成投资建议')}</div>"
+        html += f"<div class='summary'>{esc(r.get('summary','暂无'))}</div>"
+        html += f"<div class='disclaimer'>{esc(r.get('disclaimer','⚠️ 本建议仅供参考，不构成投资建议'))}</div>"
         html += """</div>
 </body></html>"""
 
         return Response(content=html.encode("utf-8"), media_type="text/html; charset=utf-8",
-                        headers={"Content-Disposition": f"attachment; filename=review_{review_date}.html"})
-    except Exception as e:
-        return Response(f"<h2>生成失败: {e}</h2>".encode("utf-8"),
-                        media_type="text/html; charset=utf-8")
+                        headers={"Content-Disposition": f"attachment; filename=\"review_{canonical_date}.html\""})
+    except Exception:
+        logger.exception("print_daily_review failed for %s", canonical_date)
+        return Response("<h2>生成失败，请稍后重试</h2>".encode("utf-8"),
+                        status_code=500, media_type="text/html; charset=utf-8")
 
 
 @router.get("/hot-data/daily-review/export")
@@ -11964,9 +12060,13 @@ def _recommended_stocks_v2(
                 if q.get("short_name") and not r.get("short_name"):
                     r["short_name"] = q.get("short_name")
 
-    quote_codes = [str(r["stock_code"]).zfill(6) for r in rows if r.get("stock_code")]
+    quote_codes = [
+        str(r["stock_code"]).strip().zfill(6)
+        for r in rows
+        if r.get("stock_code") and re.fullmatch(r"\d{6}", str(r["stock_code"]).strip().zfill(6))
+    ]
     if quote_codes:
-        placeholders = ",".join(f"'{c}'" for c in quote_codes)
+        placeholders, quote_code_params = _sql_in_params("qc", quote_codes)
         quotes: dict[str, dict] = {}
         try:
             snapshot_date = _latest_date_not_after("sm_stock_snapshot", trade_date) or _latest_date("sm_stock_snapshot")
@@ -11976,7 +12076,7 @@ def _recommended_stocks_v2(
                     FROM sm_stock_snapshot
                     WHERE trade_date = :d
                       AND stock_code IN ({placeholders})
-                """, {"d": snapshot_date})
+                """, {"d": snapshot_date, **quote_code_params})
                 for q in q_rows:
                     q["quote_trade_date"] = str(q.get("trade_date") or snapshot_date)[:10]
                     q["quote_source"] = "snapshot"
@@ -11992,7 +12092,7 @@ def _recommended_stocks_v2(
                     WHERE k_type = 1
                       AND trade_date = :d
                       AND stock_code IN ({placeholders})
-                """, {"d": kline_date})
+                """, {"d": kline_date, **quote_code_params})
                 for q in k_rows:
                     code = str(q["stock_code"]).zfill(6)
                     q["quote_trade_date"] = str(q.get("trade_date") or kline_date)[:10]
@@ -13436,14 +13536,19 @@ def run_recommended_stocks(
     )
 
 
-def _compute_mainforce_behavior_fast(stock_code: str, trade_date: str = None) -> dict:
+def _compute_mainforce_behavior_fast(
+    stock_code: str,
+    trade_date: str = None,
+    *,
+    resolved_trade_date: str | None = None,
+) -> dict:
     """Fast mainforce view based on snapshot + recent capital flow.
 
     This path avoids sm_stock_kline, which is frequently blocked by metadata locks
     during ingestion and should not sit on the interactive UI critical path.
     """
     requested_trade_date = str(trade_date or date.today().isoformat()).strip()[:10]
-    trade_date = _latest_market_analysis_date(requested_trade_date)
+    trade_date = resolved_trade_date or _latest_market_analysis_date(requested_trade_date)
     name_rows = _read_sql("SELECT short_name FROM si_all_code WHERE stock_code = :c", {"c": stock_code})
     short_name = name_rows[0]["short_name"] if name_rows else stock_code
 
@@ -14241,13 +14346,14 @@ def mainforce_scan(trade_date: str = Query(default=None), top: int = Query(defau
     if not candidates:
         return {"trade_date": trade_date, "results": [], "summary": {"建仓": 0, "洗盘": 0, "出货": 0}}
 
-    # 并行分析各股票主力行为（原来串行逐个查库，并行后快 4-8 倍）
+    # Bounded concurrency keeps mainforce-scan inside the 4-connection API pool.
     from concurrent.futures import ThreadPoolExecutor, as_completed
+    resolved_td = _latest_market_analysis_date(trade_date)
 
     def _analyze_one(row):
         code = row["stock_code"]
         try:
-            analysis = _compute_mainforce_behavior_fast(code, trade_date)
+            analysis = _compute_mainforce_behavior_fast(code, trade_date, resolved_trade_date=resolved_td)
             if analysis.get("behavior") in ("建仓", "洗盘", "出货"):
                 return {
                     "stock_code": code,
@@ -14269,7 +14375,7 @@ def mainforce_scan(trade_date: str = Query(default=None), top: int = Query(defau
     results = []
     summary = {"建仓": 0, "洗盘": 0, "出货": 0}
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:
         futures = {pool.submit(_analyze_one, row): row for row in candidates}
         for future in as_completed(futures):
             item = future.result()

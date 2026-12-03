@@ -343,14 +343,31 @@ def _validate_on_connection(connection) -> None:
             raise RuntimeError(f"portfolio runtime index drift: {table} missing={sorted(missing)}")
 
 
-def validate_portfolio_runtime_schema(engine, *, connection=None) -> None:
+import threading
+from weakref import WeakKeyDictionary
+
+_PORTFOLIO_SCHEMA_CACHE_LOCK = threading.Lock()
+_PORTFOLIO_SCHEMA_VALIDATED: WeakKeyDictionary[object, bool] = WeakKeyDictionary()
+
+
+def validate_portfolio_runtime_schema(engine, *, connection=None, bypass_cache: bool = False) -> None:
     """Validate the portfolio API surface with information-schema reads only."""
 
     if connection is not None:
         _validate_on_connection(connection)
         return
+    if not bypass_cache:
+        with _PORTFOLIO_SCHEMA_CACHE_LOCK:
+            if _PORTFOLIO_SCHEMA_VALIDATED.get(engine):
+                return
     with engine.connect() as bound_connection:
         _validate_on_connection(bound_connection)
+    if not bypass_cache:
+        with _PORTFOLIO_SCHEMA_CACHE_LOCK:
+            try:
+                _PORTFOLIO_SCHEMA_VALIDATED[engine] = True
+            except TypeError:
+                pass
 
 
 def _single_column(connection, table: str, column: str) -> dict[str, Any] | None:

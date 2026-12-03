@@ -314,7 +314,7 @@ button:disabled {
           <div class="form-row">
             <input id="commitMessage" maxlength="160" placeholder="提交说明，例如：add deploy console">
           </div>
-          <label class="check-row"><input type="checkbox" id="addAll" checked> 自动 git add -A</label>
+          <label class="check-row"><input type="checkbox" id="addAll"> 自动 git add -A</label>
           <div style="margin-top:12px;"><button id="commitPushBtn">提交并发布</button></div>
         </div>
         <div class="action">
@@ -475,8 +475,17 @@ async function startRun(action) {
 }
 
 $("refreshBtn").addEventListener("click", refreshStatus);
-$("pushBtn").addEventListener("click", () => startRun("push"));
-$("commitPushBtn").addEventListener("click", () => startRun("commit_push"));
+$("pushBtn").addEventListener("click", () => {
+  const branch = $("branch").textContent || "-";
+  const commit = $("commit").textContent || "-";
+  if (confirm(`确认推送分支 ${branch} (${commit}) 到 origin main？`)) startRun("push");
+});
+$("commitPushBtn").addEventListener("click", () => {
+  const branch = $("branch").textContent || "-";
+  const count = $("changedCount").textContent || "0";
+  const addAllNote = $("addAll").checked ? "（含 git add -A 全部未跟踪文件）" : "（仅已暂存文件）";
+  if (confirm(`确认在 ${branch} 提交 ${count} 个变更${addAllNote}并推送到 origin main？`)) startRun("commit_push");
+});
 $("localBtn").addEventListener("click", () => {
   if (confirm("确定要在本机执行 deploy/deploy.ps1 吗？")) startRun("local");
 });

@@ -2,6 +2,7 @@
     'use strict';
     const titles = {seats:'公开席位交易观察', drawdowns:'区间高点回撤研究', breadth:'行业均线宽度', macro:'宏观经济原表', global:'外围与大类资产', futures:'全球期货监测'};
     const escape = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    const safeHttpUrl = value => { try { const u = new URL(String(value || '').trim(), root.location ? root.location.origin : 'https://example.invalid'); return (u.protocol === 'http:' || u.protocol === 'https:') ? u.href : ''; } catch (e) { return ''; } };
     const number = value => value !== null && value !== undefined && Number.isFinite(Number(value)) ? Number(value) : null;
     const format = (value, unit='', digits=2) => number(value) === null ? '—' : Number(value).toLocaleString('zh-CN', {minimumFractionDigits:digits,maximumFractionDigits:digits}) + unit;
     const pct = value => `<span class="${number(value) > 0 ? 'rt-up' : number(value) < 0 ? 'rt-down' : ''}">${number(value) > 0 ? '+' : ''}${format(value,'%')}</span>`;
@@ -67,10 +68,10 @@
                 escape(x.market_time)+'<small>'+(x.freshness==='RECENT'?'最近报价':'最近一次观察，非当前成交')+'</small>'
             ])))+'</section><p class="rt-note">'+escape(data.method)+'<br>'+escape(data.horizon_method)+
             '<br>缺少来源：'+(data.missing_instruments||[]).map(escape).join('；')+'</p>';
-        if (kind==='macro') return '<section class="rt-panel"><h3>'+escape(data.title)+'</h3><p>官方发布时间 '+escape(data.published_at)+' · <a href="'+escape(data.source_url)+'" target="_blank" rel="noopener noreferrer">国家统计局原文</a></p>'+
+        if (kind==='macro') { const macroUrl = safeHttpUrl(data.source_url); return '<section class="rt-panel"><h3>'+escape(data.title)+'</h3><p>官方发布时间 '+escape(data.published_at)+(macroUrl ? ' · <a href="'+escape(macroUrl)+'" target="_blank" rel="noopener noreferrer">国家统计局原文</a>' : '')+'</p>'+
             table(['指标（原单位）',escape(data.headers?.[1] || '当月')+' · 绝对量','当月同比(%)',escape(data.headers?.[2] || '累计')+' · 绝对量','累计同比(%)'],(data.rows||[]).map(x=>row([
                 escape(x.indicator),escape(x.current_value),escape(x.current_yoy),escape(x.cumulative_value),escape(x.cumulative_yoy)
-            ])))+'</section><p class="rt-note">'+escape(data.method)+'</p>';
+            ])))+'</section><p class="rt-note">'+escape(data.method)+'</p>'; }
         if (kind==='global') return '<div class="rt-kpis">'+metric('有效观察',format(data.available_count,'项',0))+metric('批次标的',format(data.expected_count,'项',0))+
             metric('批次状态',data.acquisition_status==='COMPLETE'?'完整':data.acquisition_status==='PARTIAL'?'部分可用':'不可用')+metric('采集时间',escape(data.known_at))+'</div>'+
             '<section class="rt-panel"><h3>同批次跨市场观察</h3>'+table(['标的','观察价格','较前收变化','市场时间','数据来源 / 缺失原因'],(data.rows||[]).map(x=>row([

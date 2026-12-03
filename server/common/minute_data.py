@@ -173,13 +173,20 @@ def _minute_select_sql(table: str, *, single_day: bool, limit: int | None = None
         """
 
 
-def get_stock_minute_prices(stock_code: str, start_date: str, end_date: str = "") -> list[dict[str, Any]]:
-    """Read ordered minute prices for a stock over a date range."""
+def get_stock_minute_prices(
+    stock_code: str,
+    start_date: str,
+    end_date: str = "",
+    *,
+    max_rows: int = 10000,
+) -> list[dict[str, Any]]:
+    """Read ordered minute prices for a stock over a bounded date range."""
     code = str(stock_code).strip().zfill(6)
     end_date = end_date or start_date
     table = get_minute_stock_table()
+    bounded_limit = max(1, min(int(max_rows or 10000), 50000))
     return _read_rows(
-        _minute_select_sql(table, single_day=False),
+        _minute_select_sql(table, single_day=False, limit=bounded_limit),
         {"c": code, "s": start_date[:10], "e": end_date[:10]},
     )
 

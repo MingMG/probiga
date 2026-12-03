@@ -94,7 +94,7 @@ def _combine_complete(left, right):
     } for code, row in left.items() if code in right}
 
 
-def _native_partitions(start, end, now, deadline):
+def _native_partition_candidates(start, end, now, deadline):
     candidates = _read(get_engine, f"""
         SELECT /*+ MAX_EXECUTION_TIME(2000) */ trade_date,manifest_hash FROM {MANIFEST_TABLE}
         WHERE dataset=:dataset AND status='EXACT' AND strategy_eligible=1
@@ -102,8 +102,7 @@ def _native_partitions(start, end, now, deadline):
         ORDER BY captured_at DESC,manifest_hash DESC LIMIT 261
     """, {"dataset":NATIVE_EVIDENCE_DATASET,"start":start,"end":end,"now":now},
         deadline=deadline,limit=260,stage="native-research-partitions")
-    partitions, evidence = {}, {}
-    store = FormalAnalysisStore(get_engine())
+    native_days = {}
     seen = set()
     for candidate in candidates:
         day = str(candidate["trade_date"])[:10]
@@ -118,40 +117,55 @@ def _native_partitions(start, end, now, deadline):
         """, params,deadline=deadline,limit=1,stage="native-research-source-selection")
         if ordinary[0]["n"]:
             continue
-        digest = candidate["manifest_hash"]
-        cached = store.get(digest,"research_native_daily",day)
-        with get_engine().connect() as connection:
-            with _live_announcement_reply_budget(connection,deadline=deadline,stage="native-research-proof"):
-                if cached is None:
-                    archived = load_daily_native_evidence(connection,day,decision_known_at=now,manifest_hash=digest)
-                    if archived is None:
-                        raise ValueError("原生分区缺少对应的完整归档证明")
-                    manifest, completion = archived
-                else:
-                    manifest = cached["manifest"]
-                    if (manifest["manifest_hash"] != digest or manifest["trade_date"] != day
-                            or canonical_digest({k:v for k,v in manifest.items() if k!="manifest_hash"}) != digest
-                            or datetime.fromisoformat(manifest["captured_at"]) > now):
-                        raise ValueError("原生研究缓存的数据身份不一致")
-                    completion = load_daily_manifest_completion(connection,day,manifest=manifest,decision_known_at=now)
-                    if completion is None or canonical_digest(completion) != cached["completion_sha256"]:
-                        raise ValueError("原生研究缓存的正式完成记录已改变")
-        if cached is None:
-            # Content-addressed artifacts survive API restarts and unrelated releases.
-            store.get_or_put(digest,"research_native_daily",day,
-                             {"manifest":manifest,"completion_sha256":canonical_digest(completion)})
-        partitions[day] = {
-            entity["stock_code"]: {
-                "stock_code":entity["stock_code"],"short_name":None,
-                "close":float(entity["evidence"]["close"]),
-                "peak":float(entity["evidence"]["high"]),
-                "period_amount":float(entity["evidence"]["amount"]),
-                "last_close":float(entity["evidence"]["close"]) if day == end else None,
-                "observations":1,
-            } for entity in manifest["entities"] if entity["classification"] == "TRADED"
-        }
-        evidence[day] = {"manifest_hash":manifest["manifest_hash"],"run_id":manifest["run_id"],
-                         "captured_at":manifest["captured_at"],"row_count":completion["row_count"]}
+        native_days[day] = candidate["manifest_hash"]
+    return native_days
+
+
+def _load_native_partition(day, digest, *, end, now, deadline, store):
+    cached = store.get(digest,"research_native_daily",day)
+    with get_engine().connect() as connection:
+        with _live_announcement_reply_budget(connection,deadline=deadline,stage="native-research-proof"):
+            if cached is None:
+                archived = load_daily_native_evidence(connection,day,decision_known_at=now,manifest_hash=digest)
+                if archived is None:
+                    raise ValueError("原生分区缺少对应的完整归档证明")
+                manifest, completion = archived
+            else:
+                manifest = cached["manifest"]
+                if (manifest["manifest_hash"] != digest or manifest["trade_date"] != day
+                        or canonical_digest({k:v for k,v in manifest.items() if k!="manifest_hash"}) != digest
+                        or datetime.fromisoformat(manifest["captured_at"]) > now):
+                    raise ValueError("原生研究缓存的数据身份不一致")
+                completion = load_daily_manifest_completion(connection,day,manifest=manifest,decision_known_at=now)
+                if completion is None or canonical_digest(completion) != cached["completion_sha256"]:
+                    raise ValueError("原生研究缓存的正式完成记录已改变")
+    if cached is None:
+        # Content-addressed artifacts survive API restarts and unrelated releases.
+        store.get_or_put(digest,"research_native_daily",day,
+                         {"manifest":manifest,"completion_sha256":canonical_digest(completion)})
+    part = {
+        entity["stock_code"]: {
+            "stock_code":entity["stock_code"],"short_name":None,
+            "close":float(entity["evidence"]["close"]),
+            "peak":float(entity["evidence"]["high"]),
+            "period_amount":float(entity["evidence"]["amount"]),
+            "last_close":float(entity["evidence"]["close"]) if day == end else None,
+            "observations":1,
+        } for entity in manifest["entities"] if entity["classification"] == "TRADED"
+    }
+    ev = {"manifest_hash":manifest["manifest_hash"],"run_id":manifest["run_id"],
+          "captured_at":manifest["captured_at"],"row_count":completion["row_count"]}
+    return part, ev
+
+
+def _native_partitions(start, end, now, deadline):
+    native_days = _native_partition_candidates(start, end, now, deadline)
+    partitions, evidence = {}, {}
+    store = FormalAnalysisStore(get_engine())
+    for day, digest in native_days.items():
+        partitions[day], evidence[day] = _load_native_partition(
+            day, digest, end=end, now=now, deadline=deadline, store=store,
+        )
     return partitions, evidence
 
 
@@ -252,13 +266,15 @@ def build_period_drawdowns(day, *, start, tmt=False):
     window = [value for value in calendar if value >= start]
     if start > day or not window or (date.fromisoformat(day) - date.fromisoformat(start)).days > 365:
         raise ValueError("区间必须位于所选日之前的一年内")
-    native, native_evidence = _native_partitions(window[0], day, now, deadline)
+    native_days = _native_partition_candidates(window[0], day, now, deadline)
+    native_evidence = {}
+    native_store = FormalAnalysisStore(get_engine()) if native_days else None
     aggregate = None
     # Twenty-session scans exceeded the live query budget; five sessions keep
     # each native-data partition bounded without one request per security.
     for offset in range(0, len(window), 5):
         batch = window[offset:offset+5]
-        ordinary_days = [session for session in batch if session not in native]
+        ordinary_days = [session for session in batch if session not in native_days]
         clause, params = _bindings(ordinary_days, "day")
         params.update(day=day, now=now, count=len(ordinary_days))
         quality = _quality(params)
@@ -275,8 +291,12 @@ def build_period_drawdowns(day, *, start, tmt=False):
         if not ordinary_days:
             current = None
         for session in batch:
-            if session in native:
-                current = _combine_complete(current, native[session])
+            if session in native_days:
+                native_part, ev = _load_native_partition(
+                    session, native_days[session], end=day, now=now, deadline=deadline, store=native_store,
+                )
+                native_evidence[session] = ev
+                current = _combine_complete(current, native_part)
         # Intersect complete partitions; missing bars never become zero returns.
         aggregate = _combine_complete(aggregate, current)
     rows = sorted((aggregate or {}).values(), key=lambda row: (-row["period_amount"], row["stock_code"]))
@@ -398,16 +418,19 @@ def _load_breadth_closes(calendar: list[str], now: datetime, deadline: float, *,
     empty_days = [session for session in missing_days if not by_day.get(session)]
     native_evidence: dict[str, dict] = {}
     if empty_days:
-        native, evidence = _native_partitions(empty_days[0], empty_days[-1], now, deadline)
+        native_days = _native_partition_candidates(empty_days[0], empty_days[-1], now, deadline)
+        store = FormalAnalysisStore(get_engine()) if native_days else None
         for session in empty_days:
-            part = native.get(session)
-            if not part:
+            digest = native_days.get(session)
+            if not digest:
                 continue
+            part, ev = _load_native_partition(
+                session, digest, end=empty_days[-1], now=now, deadline=deadline, store=store,
+            )
             closes = {code: float(row["close"]) for code, row in part.items() if float(row["close"]) > 0}
             if closes:
                 by_day[session] = closes
-                if session in evidence:
-                    native_evidence[session] = evidence[session]
+                native_evidence[session] = ev
                 if use_cache and session < today_str:
                     _cache_set(f"research-breadth-day:{session}", closes)
     return by_day, native_evidence

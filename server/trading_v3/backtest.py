@@ -1000,7 +1000,7 @@ def _signal_samples(
         & (frame["trade_date"].dt.date <= end_date)
         & (frame["amount20"] >= 50_000_000)
         & (frame["amount"] > 0)
-        & (frame["close"] >= 2)
+        & ((frame["raw_close"] if "raw_close" in frame else frame["close"]) >= 2)
         & (frame["close_above_ma20"] == 1)
         & (frame["ma20_above_ma60"] == 1)
         & (
@@ -1874,6 +1874,25 @@ def _simulate_portfolio(
                     reason="INVALID_HELD_POSITION_MARK",
                     side="MARK",
                 )
+                continue
+            prior_mark = float(position.get("last_mark_price") or 0.0)
+            raw_pre_close = row.get("raw_pre_close")
+            if (
+                prior_mark > 0
+                and raw_pre_close is not None
+                and not pd.isna(raw_pre_close)
+                and float(raw_pre_close) > 0
+                and abs(float(raw_pre_close) - prior_mark) / prior_mark > 0.02
+            ):
+                # Corporate action (split/dividend) discontinuity between unadjusted bars;
+                # block stop evaluation rather than fabricating a phantom hard-stop loss.
+                record_data_gap(
+                    code=code,
+                    day=day,
+                    reason="CORPORATE_ACTION_DATA_BLOCKED",
+                    side="MARK",
+                )
+                position["last_mark_price"] = float(raw_close)
                 continue
             position["last_mark_price"] = float(raw_close)
             if float(row["amount"] or 0) <= 0:

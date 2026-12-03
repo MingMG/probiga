@@ -29,7 +29,7 @@
     }
 
     function renderScenarios(data) {
-        var colors = {CONTINUATION: '#15803d', DIVERGENCE: '#c2410c', RETREAT: '#b91c1c', ROTATION: '#1d4ed8', REPAIR: '#7c3aed', STABILIZE: '#475569'};
+        var colors = {CONTINUATION: '#b91c1c', DIVERGENCE: '#c2410c', RETREAT: '#15803d', ROTATION: '#1d4ed8', REPAIR: '#7c3aed', STABILIZE: '#475569'};
         return '<section style="margin-top:16px;"><div class="section-title">🗺 明天三种剧本</div><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(235px,1fr));gap:12px;">' +
             (data.scenarios || []).map(function (scenario) {
                 var color = colors[scenario.key] || '#334155';
@@ -56,10 +56,10 @@
                     '<div style="font-size:12px;color:' + color + ';font-weight:900;text-align:right;">短线 ' + number(stock.short_term_score, 1) + '<br>资金 ' + number(stock.capital_score, 1) + '</div></div>' +
                     '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin-top:12px;">' +
                     metric('昨收', number(stock.close, 2)) + metric('明日涨停参考', number(stock.next_limit_up_price, 2), color) + metric('前日VWAP', number(stock.previous_vwap, 2)) + '</div>' +
-                    '<div style="font-size:12px;color:#475569;line-height:1.65;margin-top:11px;"><strong>周五证据：</strong>最低 ' + number(stock.low_return_pct, 2) + '%，低点回拉 ' + number(stock.rebound_from_low_pct, 2) + '%，首次封板 ' + esc(stock.first_limit_time || '—') + '，开板 ' + number(stock.open_board_count, 0) + ' 次</div>' +
+                    '<div style="font-size:12px;color:#475569;line-height:1.65;margin-top:11px;"><strong>' + esc(data.trade_date || '上一交易日') + ' 证据：</strong>最低 ' + number(stock.low_return_pct, 2) + '%，低点回拉 ' + number(stock.rebound_from_low_pct, 2) + '%，首次封板 ' + esc(stock.first_limit_time || '—') + '，开板 ' + number(stock.open_board_count, 0) + ' 次</div>' +
                     '<div style="font-size:12px;color:#475569;line-height:1.65;margin-top:7px;"><strong>触发：</strong>' + esc(stock.trigger || '等待次日盘中确认') + '</div>' +
                     '<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:7px;margin-top:11px;">' +
-                    metric('入场下沿', number(stock.entry_price_low, 2)) + metric('入场上沿', number(stock.entry_price_high, 2)) + metric('失效线', number(stock.stop_loss_price, 2), '#b91c1c') + metric('第一目标', number(stock.take_profit_1, 2), '#15803d') + '</div>' +
+                    metric('入场下沿', number(stock.entry_price_low, 2)) + metric('入场上沿', number(stock.entry_price_high, 2)) + metric('失效线', number(stock.stop_loss_price, 2), '#15803d') + metric('第一目标', number(stock.take_profit_1, 2), '#b91c1c') + '</div>' +
                     '<div style="font-size:11px;color:#9a3412;margin-top:9px;line-height:1.55;"><strong>失效：</strong>' + esc(stock.invalidation || '龙头炸板或跌破计划止损') + '</div></article>';
             }).join('') + '</div></section>';
     }
@@ -93,10 +93,10 @@
             '<div style="font-size:25px;font-weight:900;margin-top:3px;">' + esc(data.market_mode_label) + ' · ' + esc(data.tactical_style) + '</div></div>' +
             '<div style="font-size:12px;color:#dbeafe;line-height:1.7;max-width:680px;">' + (data.evidence || []).map(esc).join(' · ') + '</div></div></section>' +
             '<section style="margin-top:12px;display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:9px;">' +
-            metric('上涨宽度', number(current.breadth_pct, 1) + '%', '#15803d') +
-            metric('等权涨幅', number(current.average_change_pct, 2) + '%', '#15803d') +
+            metric('上涨宽度', number(current.breadth_pct, 1) + '%', Number(current.breadth_pct) >= 50 ? '#b91c1c' : '#15803d') +
+            metric('等权涨幅', number(current.average_change_pct, 2) + '%', Number(current.average_change_pct) >= 0 ? '#b91c1c' : '#15803d') +
             metric('涨停代理', number(current.limit_up_count, 0) + ' 家', '#b91c1c') +
-            metric('跌停代理', number(current.limit_down_count, 0) + ' 家', '#b91c1c') +
+            metric('跌停代理', number(current.limit_down_count, 0) + ' 家', '#15803d') +
             metric('成交额', money(current.amount_cny)) +
             metric('前日宽度', number(previous.breadth_pct, 1) + '%', '#64748b') + '</section>' +
             renderScenarios(data) + renderStocks(data) + renderTimeline(data) +
