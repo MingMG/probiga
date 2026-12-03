@@ -131,3 +131,28 @@ def test_release_manifest_cli_is_wired_into_production_deploy():
     assert "server.common.release_manifest write" in source
     assert '--root "$CODE_VALIDATION_ROOT"' in source
     assert 'test -r "$CODE_VALIDATION_ROOT/probiga.release.json"' in source
+
+
+def test_register_runtime_release_manifest_retries_transient_deadlock(monkeypatch):
+    from sqlalchemy.exc import OperationalError
+
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    release_manifest.privileged_migrate_release_manifest_schema(engine)
+    payload = _manifest()
+    attempts = {"begin": 0}
+    real_begin = engine.begin
+
+    class _ProxyEngine:
+        def connect(self):
+            return engine.connect()
+
+        def begin(self):
+            attempts["begin"] += 1
+            if attempts["begin"] == 1:
+                raise OperationalError("INSERT", {}, Exception(1213, "Deadlock found"))
+            return real_begin()
+
+    monkeypatch.setattr(release_manifest.time, "sleep", lambda _s: None)
+    registered = release_manifest.register_runtime_release_manifest(_ProxyEngine(), payload)
+    assert registered == payload
+    assert attempts["begin"] == 2
