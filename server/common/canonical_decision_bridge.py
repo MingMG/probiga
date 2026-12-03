@@ -12,6 +12,7 @@ import hashlib
 import json
 import re
 from datetime import date, datetime
+from collections import OrderedDict
 from threading import Lock
 from time import monotonic
 from typing import Any
@@ -24,9 +25,10 @@ from server.trading_v3.candidate_dynamics import enrich_candidate_dynamics
 
 
 _SNAPSHOT_CACHE_SECONDS = 30.0
-_SNAPSHOT_CACHE: dict[
+_SNAPSHOT_CACHE_MAX_ENTRIES = 64
+_SNAPSHOT_CACHE: OrderedDict[
     tuple[int, str], tuple[float, dict[str, Any] | None]
-] = {}
+] = OrderedDict()
 _SNAPSHOT_CACHE_LOCK = Lock()
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _RUN_UID_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -151,16 +153,22 @@ def _load_snapshot(requested: str) -> dict[str, Any] | None:
     with _SNAPSHOT_CACHE_LOCK:
         cached = _SNAPSHOT_CACHE.get(key)
         if cached and now - cached[0] < _SNAPSHOT_CACHE_SECONDS:
+            _SNAPSHOT_CACHE.move_to_end(key)
             return cached[1]
-        try:
-            snapshot = load_canonical_governance_snapshot(
-                trade_date=requested
-            )
-        except Exception:
-            snapshot = None
-        snapshot = snapshot if isinstance(snapshot, dict) else None
+    # Run synchronous DB I/O outside the cache lock so concurrent requests never pile up.
+    try:
+        snapshot = load_canonical_governance_snapshot(
+            trade_date=requested
+        )
+    except Exception:
+        snapshot = None
+    snapshot = snapshot if isinstance(snapshot, dict) else None
+    with _SNAPSHOT_CACHE_LOCK:
         _SNAPSHOT_CACHE[key] = (monotonic(), snapshot)
-        return snapshot
+        _SNAPSHOT_CACHE.move_to_end(key)
+        while len(_SNAPSHOT_CACHE) > _SNAPSHOT_CACHE_MAX_ENTRIES:
+            _SNAPSHOT_CACHE.popitem(last=False)
+    return snapshot
 
 
 def _canonical_snapshot(trade_date: date | str | None) -> dict[str, Any] | None:

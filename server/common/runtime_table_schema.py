@@ -235,12 +235,20 @@ def _validate_runtime_tables_on_connection(
             )
 
 
+import threading
+from weakref import WeakKeyDictionary
+
+_VALIDATED_RUNTIME_TABLES_LOCK = threading.Lock()
+_VALIDATED_RUNTIME_TABLES: WeakKeyDictionary[object, set[tuple[str, tuple[str, ...]]]] = WeakKeyDictionary()
+
+
 def validate_runtime_tables(
     engine,
     contracts: Mapping[str, RuntimeTable],
     *,
     context: str,
     connection=None,
+    bypass_cache: bool = False,
 ) -> None:
     """Validate a frozen table contract using SELECT statements only."""
 
@@ -249,10 +257,22 @@ def validate_runtime_tables(
             connection, contracts, context=context,
         )
         return
+    cache_key = (str(context), tuple(sorted(contracts.keys())))
+    if not bypass_cache:
+        with _VALIDATED_RUNTIME_TABLES_LOCK:
+            cached = _VALIDATED_RUNTIME_TABLES.get(engine)
+            if cached and cache_key in cached:
+                return
     with engine.connect() as bound_connection:
         _validate_runtime_tables_on_connection(
             bound_connection, contracts, context=context,
         )
+    if not bypass_cache:
+        with _VALIDATED_RUNTIME_TABLES_LOCK:
+            try:
+                _VALIDATED_RUNTIME_TABLES.setdefault(engine, set()).add(cache_key)
+            except TypeError:
+                pass
 
 
 def privileged_normalize_mysql_storage(

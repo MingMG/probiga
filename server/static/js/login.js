@@ -114,7 +114,7 @@
         'Accept': 'application/json',
         'Content-Type': 'application/json'
       },
-      body: JSON.stringify({ username: userValue, password: passwordValue })
+      body: JSON.stringify({ username: userValue, password: passwordValue, token: passwordValue })
     }).then(parseResponse)
       .then(function () {
         window.location.replace(safeNext());

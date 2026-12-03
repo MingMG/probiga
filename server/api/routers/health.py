@@ -9,7 +9,7 @@ import secrets
 import subprocess
 from time import monotonic
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 
@@ -1567,17 +1567,19 @@ def health_qmt_bridge():
 
 
 @router.get("/health/qmt-capabilities")
-def health_qmt_capabilities(force: bool = False):
+def health_qmt_capabilities(force: bool = False, request: Request = None):
     from integrations.qmt import bridge
     from integrations.qmt.diagnostics import capabilities
+    from server.api.admin_auth import is_request_authenticated
 
     runtime = _get_qmt_live_runtime_config()
     # The production API runs on Linux while the licensed QMT SDK and client
     # run on the Windows collector.  Enabling the server-side freshness loop
     # must not make this endpoint probe a non-existent local Windows runtime.
-    # ``force=true`` remains available for hosts that intentionally configure
-    # a local SDK probe.
-    if not force and not bridge.is_probe_runtime_configured():
+    # ``force=true`` remains available only for authenticated operator probes
+    # (or direct local calls), preventing unauthenticated probe abuse.
+    allow_force = bool(force) and (request is None or is_request_authenticated(request))
+    if not allow_force and not bridge.is_probe_runtime_configured():
         return {
             "ok": False,
             "provider": "gj_qmt",
@@ -1587,16 +1589,18 @@ def health_qmt_capabilities(force: bool = False):
             "rows": [],
         }
     timeout = max(2, int(get_gj_qmt_config()["ping_timeout"] or 8) + 4)
-    return capabilities(timeout=timeout, force=force)
+    return capabilities(timeout=timeout, force=allow_force)
 
 
 @router.get("/health/qmt-core-probe")
-def health_qmt_core_probe(force: bool = False):
+def health_qmt_core_probe(force: bool = False, request: Request = None):
     from integrations.qmt import bridge
     from integrations.qmt.diagnostics import core_probe
+    from server.api.admin_auth import is_request_authenticated
 
     runtime = _get_qmt_live_runtime_config()
-    if not force and not bridge.is_probe_runtime_configured():
+    allow_force = bool(force) and (request is None or is_request_authenticated(request))
+    if not allow_force and not bridge.is_probe_runtime_configured():
         return {
             "ok": False,
             "provider": "gj_qmt",
@@ -1606,4 +1610,4 @@ def health_qmt_core_probe(force: bool = False):
             "probes": [],
         }
     timeout = max(15, int(get_gj_qmt_config()["ping_timeout"] or 8) + 22)
-    return core_probe(timeout=timeout, force=force)
+    return core_probe(timeout=timeout, force=allow_force)

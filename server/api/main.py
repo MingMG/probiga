@@ -37,6 +37,7 @@ from server.api.scheduler_runtime import (
     wait_for_owned_scheduler_tasks,
 )
 from server.common.config import get_api_lifespan_config, get_api_observability_config
+from server.common.current_data import dispose_current_engine
 from server.common.kline_data import dispose_kline_engine
 from server.common.minute_data import dispose_minute_engine
 from server.common.release_manifest import (
@@ -170,6 +171,7 @@ def dispose_shared_engines() -> None:
         ("api", dispose_api_engine),
         ("minute", dispose_minute_engine),
         ("kline", dispose_kline_engine),
+        ("current", dispose_current_engine),
     ):
         try:
             dispose()
@@ -218,7 +220,7 @@ async def lifespan(_: FastAPI):
         from server.api.data_monitor import stop_monitor
         await run_in_threadpool(stop_monitor)
         stop_embedded_scheduler()
-        await run_in_threadpool(wait_for_owned_scheduler_tasks)
+        await run_in_threadpool(lambda: wait_for_owned_scheduler_tasks(stop_owned=True))
         if qmt_live_runtime_started:
             stop_qmt_live_runtime()
         if market_radar_runtime_started:

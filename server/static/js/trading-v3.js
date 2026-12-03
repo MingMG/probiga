@@ -180,6 +180,9 @@
   function parentMessage(type,payload){
     if(window.parent===window)return false;
     var targetOrigin=window.location.origin;
+    if(!targetOrigin||targetOrigin==='null'){
+      try{var refOrigin=new URL(document.referrer).origin;targetOrigin=(refOrigin&&refOrigin!=='null')?refOrigin:'*'}catch(ignore){targetOrigin='*'}
+    }
     try{window.parent.postMessage(Object.assign({type:type},payload||{}),targetOrigin);return true}catch(ignore){return false}
   }
   function activateView(view,options){
@@ -1190,5 +1193,6 @@
   el('formalBacktestRows').addEventListener('change',function(event){var checkbox=event.target.closest('[data-compare-backtest]');if(!checkbox)return;var uid=String(checkbox.dataset.compareBacktest||''),selected=state.compareBacktests||[];if(checkbox.checked){if(selected.length>=2&&selected.indexOf(uid)<0){checkbox.checked=false;state.formalBacktestMessage='最多选择两条回测记录进行比较。';renderFormalResearch();return}if(selected.indexOf(uid)<0)selected=selected.concat(uid)}else selected=selected.filter(function(value){return value!==uid});state.compareBacktests=selected;renderFormalResearch();notifyParentResize()});
   el('formalBacktestCompare').addEventListener('click',function(){renderFormalBacktestComparison();var node=el('formalBacktestComparison');if(node&&node.innerHTML)node.scrollIntoView({behavior:'smooth',block:'nearest'});notifyParentResize()});
   el('runDaily').addEventListener('click',function(){runDailyAction(this)});
-  el('refresh').addEventListener('click',function(){resumeTrackedJobs();load()});document.addEventListener('visibilitychange',function(){if(!document.hidden)refreshCandidatePools()});setInterval(refreshWatchlistStrategy,60000);setInterval(refreshCandidatePools,30000);var formalStartDate=new Date();formalStartDate.setFullYear(formalStartDate.getFullYear()-1);el('formalBacktestStart').value=formalStartDate.getFullYear()+'-'+String(formalStartDate.getMonth()+1).padStart(2,'0')+'-'+String(formalStartDate.getDate()).padStart(2,'0');state.requestedDate=requestedFrameDate()||state.requestedDate;state.requestedDateMode=requestedFrameDateMode();resumeTrackedJobs();activateView(requestedView());load();
+  function isFrameVisible(){if(document.hidden)return false;try{return !window.frameElement||window.frameElement.offsetParent!==null}catch(ignore){return true}}
+  el('refresh').addEventListener('click',function(){resumeTrackedJobs();load()});document.addEventListener('visibilitychange',function(){if(isFrameVisible())refreshCandidatePools()});setInterval(function(){if(isFrameVisible())refreshWatchlistStrategy()},60000);setInterval(function(){if(isFrameVisible())refreshCandidatePools()},30000);var formalStartDate=new Date();formalStartDate.setFullYear(formalStartDate.getFullYear()-1);el('formalBacktestStart').value=formalStartDate.getFullYear()+'-'+String(formalStartDate.getMonth()+1).padStart(2,'0')+'-'+String(formalStartDate.getDate()).padStart(2,'0');state.requestedDate=requestedFrameDate()||state.requestedDate;state.requestedDateMode=requestedFrameDateMode();resumeTrackedJobs();activateView(requestedView());load();
 })();

@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from datetime import date, datetime, time
-from decimal import Decimal
+from decimal import Decimal, ROUND_DOWN
 from typing import Any
 
 from sqlalchemy import text
@@ -1069,17 +1069,26 @@ def monitor_positions(
                         "execution_date": execution_date,
                     },
                 ).mappings().first()
-                if not rule or rule["limit_ratio"] is None:
-                    action["order_status"] = "INSTRUMENT_RULE_BLOCKED"
+                code_str = str(row["stock_code"]).strip().zfill(6)
+                is_etf = code_str.startswith(("51", "56", "58", "15", "16"))
+                tick_size = (
+                    decimal_value(rule["tick_size"])
+                    if rule and rule.get("tick_size") is not None
+                    else (Decimal("0.001") if is_etf else Decimal("0.01"))
+                )
+                if tick_size <= 0:
+                    tick_size = Decimal("0.001") if is_etf else Decimal("0.01")
+                if rule and rule["limit_ratio"] is not None:
+                    exit_ratio = decimal_value(rule["limit_ratio"])
                 else:
-                    limit_price = (
-                        facts["last_price"]
-                        * (
-                            Decimal("1")
-                            - decimal_value(rule["limit_ratio"])
-                        )
-                    )
-                    action["order"] = _persist_exit_chain(
+                    # Risk-reducing exits must never be silently dropped for ETFs or ST stocks
+                    # whose limit_ratio is omitted in st_instrument_rule_v2.
+                    exit_ratio = Decimal("0.10")
+                raw_limit = facts["last_price"] * (Decimal("1") - exit_ratio)
+                limit_price = (raw_limit / tick_size).to_integral_value(rounding=ROUND_DOWN) * tick_size
+                if limit_price <= 0:
+                    limit_price = tick_size
+                action["order"] = _persist_exit_chain(
                         connection,
                         account_id=account_id,
                         run_uid=run_uid,

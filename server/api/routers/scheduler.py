@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """定时任务管理 API"""
+from collections import OrderedDict
 import copy
 import json
 import os
@@ -38,8 +39,11 @@ from server.api.scheduler_runtime import (
 router = APIRouter(tags=["scheduler"])
 _QUALITY_CACHE_TTL_SECONDS = 300
 _QUALITY_REALTIME_CACHE_TTL_SECONDS = 60
+_QUALITY_CACHE_MAX_ENTRIES = 32
 _quality_cache_lock = threading.Lock()
-_quality_cache: dict[tuple[str, bool, bool], tuple[float, dict]] = {}
+_quality_cache: OrderedDict[tuple[str, bool, bool], tuple[float, dict]] = OrderedDict()
+_CRON_TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d(?:,(?:[01]\d|2[0-3]):[0-5]\d)*$")
+_DATE_PARAM_RE = re.compile(r"^(?:|today|latest|yesterday|prev_trade_day|\d{4}-\d{2}-\d{2}|\d{1,3})$", re.IGNORECASE)
 
 def _read_sql(sql: str, params: dict = None) -> list[dict]:
     return read_sql_rows(get_engine(), sql, params, context="scheduler")
@@ -481,12 +485,19 @@ def scheduler_quality(
     fast: bool = True,
 ):
     normalized_date = trade_date.strip()
+    if normalized_date:
+        try:
+            normalized_date = date.fromisoformat(normalized_date).isoformat()
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="trade_date must be YYYY-MM-DD") from exc
     cache_key = (normalized_date, bool(include_realtime), bool(fast))
     ttl_seconds = _QUALITY_REALTIME_CACHE_TTL_SECONDS if include_realtime else _QUALITY_CACHE_TTL_SECONDS
     now = time.monotonic()
     if not force:
         with _quality_cache_lock:
             cached = _quality_cache.get(cache_key)
+            if cached and now - cached[0] < ttl_seconds:
+                _quality_cache.move_to_end(cache_key)
         if cached and now - cached[0] < ttl_seconds:
             payload = copy.deepcopy(cached[1])
             payload["cached"] = True
@@ -509,6 +520,9 @@ def scheduler_quality(
     payload["cache_age_seconds"] = 0
     with _quality_cache_lock:
         _quality_cache[cache_key] = (time.monotonic(), copy.deepcopy(payload))
+        _quality_cache.move_to_end(cache_key)
+        while len(_quality_cache) > _QUALITY_CACHE_MAX_ENTRIES:
+            _quality_cache.popitem(last=False)
     return payload
 
 
@@ -539,14 +553,25 @@ def toggle_task(task_id: int):
 
 @router.post("/scheduler/tasks/{task_id}/cron")
 def update_cron(task_id: int, cron_time: str = Query()):
-    update_scheduler_task(get_engine(), task_id, {"cron_time": cron_time})
-    return {"id": task_id, "cron_time": cron_time}
+    normalized = str(cron_time or "").strip()
+    if not _CRON_TIME_RE.fullmatch(normalized):
+        raise HTTPException(status_code=422, detail="cron_time 必须为 HH:MM（多个时间以逗号分隔）")
+    update_scheduler_task(get_engine(), task_id, {"cron_time": normalized})
+    return {"id": task_id, "cron_time": normalized}
 
 
 @router.post("/scheduler/tasks/{task_id}/date-param")
 def update_date_param(task_id: int, date_param: str = Query(default="")):
-    update_scheduler_task(get_engine(), task_id, {"date_param": date_param})
-    return {"id": task_id, "date_param": date_param}
+    normalized = str(date_param or "").strip()
+    if len(normalized) > 32 or not _DATE_PARAM_RE.fullmatch(normalized):
+        raise HTTPException(status_code=422, detail="date_param 格式无效，仅支持留空、today/latest/YYYY-MM-DD 或天数")
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", normalized):
+        try:
+            date.fromisoformat(normalized)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="date_param 日期无效") from exc
+    update_scheduler_task(get_engine(), task_id, {"date_param": normalized})
+    return {"id": task_id, "date_param": normalized}
 
 
 @router.post("/scheduler/tasks/{task_id}/run")

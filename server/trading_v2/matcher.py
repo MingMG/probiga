@@ -74,6 +74,8 @@ class PaperMatcher:
             max(0, visible_cap),
             max(0, int(liquidity_quantity)),
         )
+        if side == OrderSide.BUY and remaining_quantity >= 100:
+            quantity = (quantity // 100) * 100
         if quantity <= 0:
             return self._wait(WaitingReason.WAIT_LIQUIDITY, "executable quantity is zero", quote.event_id)
         return MatchResult(

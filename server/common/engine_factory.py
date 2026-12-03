@@ -140,12 +140,23 @@ def create_pooled_engine(
     if parsed_url.get_backend_name() != "mysql":
         return create_engine(url, **engine_kwargs)
 
+    engine_kwargs.setdefault("pool_recycle", 1800)
+
     query_overrides = _tls_override_keys(parsed_url.query)
     if query_overrides:
         raise RuntimeError(
             "MySQL TLS parameters must not be embedded in the database URL: "
             + ", ".join(sorted(query_overrides))
         )
+
+    caller_connect_args = dict(engine_kwargs.pop("connect_args", {}) or {})
+    if parsed_url.drivername == "mysql+pymysql":
+        from server.common.config import get_mysql_socket_timeout_seconds
+
+        default_socket_timeout = get_mysql_socket_timeout_seconds()
+        caller_connect_args.setdefault("connect_timeout", 10)
+        caller_connect_args.setdefault("read_timeout", default_socket_timeout)
+        caller_connect_args.setdefault("write_timeout", default_socket_timeout)
 
     ca_path = _validated_runtime_ca(_get_runtime_tls_config())
     if ca_path is not None:
@@ -158,7 +169,6 @@ def create_pooled_engine(
                 "MYSQL_TLS_REQUIRED=true forbids creator/module overrides that bypass TLS policy"
             )
 
-        caller_connect_args = dict(engine_kwargs.pop("connect_args", {}) or {})
         connect_overrides = _tls_override_keys(caller_connect_args)
         if connect_overrides:
             raise RuntimeError(
@@ -171,6 +181,7 @@ def create_pooled_engine(
                 "ssl_verify_cert": True,
             }
         )
+    if caller_connect_args:
         engine_kwargs["connect_args"] = caller_connect_args
 
     engine = create_engine(url, **engine_kwargs)

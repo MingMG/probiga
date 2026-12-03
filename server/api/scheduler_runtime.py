@@ -7102,7 +7102,9 @@ def start_detached_python_job(
             "text": True,
         }
         if os.name != "nt":
-            popen_kwargs["preexec_fn"] = lambda: os.nice(max(0, int(nice)))
+            popen_kwargs["start_new_session"] = True
+            if int(nice) > 0:
+                cmd = ["nice", "-n", str(int(nice)), *cmd]
         proc = subprocess.Popen(cmd, **popen_kwargs)
     finally:
         stdout_handle.close()
@@ -11354,7 +11356,7 @@ def _run_task_impl(
         if os.name == "nt":
             popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         else:
-            popen_kwargs["preexec_fn"] = os.setsid
+            popen_kwargs["start_new_session"] = True
         with _running_lock:
             if _scheduler_stopping or (
                 _windows_scheduler_lease is not None and not _windows_scheduler_lease.authorized()
@@ -11453,8 +11455,25 @@ def _run_task_impl(
                     return
                 stdout, stderr = _drain_exited_formal_analysis_child(proc)
             else:
+                if scheduler_diagnostic_stream is not None:
+                    faulthandler.cancel_dump_traceback_later()
+                    scheduler_diagnostic_stream.close()
+                    scheduler_diagnostic_stream = None
                 _terminate_process(proc)
-                stdout, stderr = proc.communicate()
+                try:
+                    stdout, stderr = proc.communicate(timeout=2)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    for stream in (proc.stdout, proc.stderr):
+                        if stream is not None:
+                            try:
+                                stream.close()
+                            except OSError:
+                                pass
+                    stdout, stderr = "", ""
             with _running_lock:
                 if _running_procs.get(task_id) is proc:
                     _running_procs.pop(task_id, None)

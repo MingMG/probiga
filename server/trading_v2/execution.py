@@ -846,6 +846,21 @@ def _execute_one(
                 cutover=canonical_cutover,
                 now=evidence_now,
             )
+        # Canonical lock order across V2/V3 writers: account -> order/intent -> lot.
+        account_row = connection.execute(
+            text(
+                """
+                SELECT * FROM st_trade_account_v2
+                WHERE account_id = :account_id FOR UPDATE
+                """
+            ),
+            {"account_id": account_id},
+        ).mappings().first()
+        if not account_row:
+            raise RuntimeError("V2 account not found")
+        account = dict(account_row)
+        if canonical_cutover is not None and bool(account.get("real_trading_enabled")):
+            raise RuntimeError("prepared canonical execution is paper-only")
         order_row = connection.execute(
             text(
                 """
@@ -1069,24 +1084,6 @@ def _execute_one(
                 }
             )
 
-        account = None
-        if canonical_cutover is not None:
-            account_row = connection.execute(
-                text(
-                    """
-                    SELECT * FROM st_trade_account_v2
-                    WHERE account_id = :account_id FOR UPDATE
-                    """
-                ),
-                {"account_id": account_id},
-            ).mappings().first()
-            if not account_row:
-                raise RuntimeError("V2 account not found")
-            account = dict(account_row)
-            if bool(account.get("real_trading_enabled")):
-                raise RuntimeError(
-                    "prepared canonical execution is paper-only"
-                )
         if now >= order["expires_at"]:
             connection.execute(
                 text(
@@ -1108,19 +1105,6 @@ def _execute_one(
             )
             return finish({"order_id": order_id, "status": "EXPIRED"})
 
-        if account is None:
-            account_row = connection.execute(
-                text(
-                    """
-                    SELECT * FROM st_trade_account_v2
-                    WHERE account_id = :account_id FOR UPDATE
-                    """
-                ),
-                {"account_id": account_id},
-            ).mappings().first()
-            if not account_row:
-                raise RuntimeError("V2 account not found")
-            account = dict(account_row)
         paper_blocks: list[str] = []
         if str(account["status"]) != "ACTIVE":
             paper_blocks.append(f"ACCOUNT_{account['status']}")

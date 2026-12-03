@@ -2,6 +2,10 @@
 """Authenticated Windows-QMT result ingestion into the Linux-owned database."""
 from __future__ import annotations
 
+from collections import OrderedDict
+import threading
+import time
+
 from fastapi import APIRouter, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 
@@ -17,6 +21,7 @@ from server.api.qmt_strategy_results import (
 )
 from server.common.config import get_ai_bridge_config
 from server.common.qmt_linux_ingest_protocol import (
+    MAX_CLOCK_SKEW_SECONDS,
     MAX_COMMIT_BYTES,
     MAX_PLAN_BYTES,
     QmtLinuxIngestProtocolError,
@@ -27,6 +32,47 @@ from server.common.qmt_linux_ingest_protocol import (
 
 
 router = APIRouter(prefix="/qmt-ingest", tags=["qmt-ingest"])
+
+_NONCE_LOCK = threading.Lock()
+_SEEN_NONCES: OrderedDict[str, float] = OrderedDict()
+_MAX_SEEN_NONCES = 4096
+
+
+def _register_nonce_or_reject(nonce: str) -> None:
+    now = time.monotonic()
+    cutoff = now - float(MAX_CLOCK_SKEW_SECONDS)
+    with _NONCE_LOCK:
+        while _SEEN_NONCES:
+            oldest_key, oldest_ts = next(iter(_SEEN_NONCES.items()))
+            if oldest_ts < cutoff or len(_SEEN_NONCES) >= _MAX_SEEN_NONCES:
+                _SEEN_NONCES.popitem(last=False)
+            else:
+                break
+        if nonce in _SEEN_NONCES:
+            raise QmtLinuxIngestProtocolError("QMT ingestion nonce already used")
+        _SEEN_NONCES[nonce] = now
+
+
+def _decode_and_verify_request(
+    raw_body: bytes,
+    *,
+    limit: int,
+    timestamp: str | None,
+    nonce: str | None,
+    signature: str | None,
+) -> tuple[dict, str]:
+    payload = decode_object(raw_body, limit=limit)
+    secret = str(get_ai_bridge_config().get("token") or "")
+    verify_request_headers(
+        secret,
+        payload,
+        timestamp=timestamp,
+        nonce=nonce,
+        signature=signature,
+    )
+    if nonce:
+        _register_nonce_or_reject(str(nonce).strip())
+    return payload, secret
 
 
 async def _signed_body(request: Request, *, limit: int) -> tuple[dict, str]:
@@ -43,11 +89,10 @@ async def _signed_body(request: Request, *, limit: int) -> tuple[dict, str]:
         if len(body) > limit:
             raise HTTPException(status_code=413, detail="QMT ingestion body is too large")
     try:
-        payload = decode_object(bytes(body), limit=limit)
-        secret = str(get_ai_bridge_config().get("token") or "")
-        verify_request_headers(
-            secret,
-            payload,
+        payload, secret = await run_in_threadpool(
+            _decode_and_verify_request,
+            bytes(body),
+            limit=limit,
             timestamp=request.headers.get("X-ProBigA-QMT-Ingest-Time"),
             nonce=request.headers.get("X-ProBigA-QMT-Ingest-Nonce"),
             signature=request.headers.get("X-ProBigA-QMT-Ingest-Signature"),
@@ -63,7 +108,7 @@ async def _execute(request: Request, *, limit: int, operation):
         result = await run_in_threadpool(operation, payload)
     except (QmtLinuxIngestError, QmtLinuxIngestProtocolError, QmtStrategyResultError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return signed_response(secret, result)
+    return await run_in_threadpool(signed_response, secret, result)
 
 
 @router.post("/plan")

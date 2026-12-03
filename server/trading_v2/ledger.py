@@ -285,10 +285,17 @@ class LedgerBook:
         return fill
 
     def equity(self, prices: dict[str, Decimal]) -> Decimal:
+        missing = sorted({
+            lot.stock_code
+            for lot in self.lots
+            if lot.remaining_quantity > 0 and lot.stock_code not in prices
+        })
+        if missing:
+            raise ValueError(f"missing valuation prices for held lots: {', '.join(missing)}")
         market_value = sum(
             decimal_value(prices[lot.stock_code]) * lot.remaining_quantity
             for lot in self.lots
-            if lot.remaining_quantity > 0 and lot.stock_code in prices
+            if lot.remaining_quantity > 0
         )
         return money(self.cash_balance + market_value)
 

@@ -14,8 +14,8 @@
 <link rel="stylesheet" href="/static/css/data-monitor.css?v=1">
 <link rel="stylesheet" href="/static/css/qmt-strategy-results.css?v=1">
 <link rel="stylesheet" href="/static/css/project-workflow.css?v=1">
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
-<script src="/static/js/auth.js?v=2"></script>
+<script src="/static/js/vendor/chart.umd.min.js?v=4.4.0" defer></script>
+<script src="/static/js/auth.js?v=3"></script>
 </head>
 <body>
 
@@ -165,8 +165,8 @@
         <input id="tradeQty" type="number" placeholder="100" style="width:100%;padding:8px 12px;border-radius:6px;border:1px solid #444;background:#2a2a2e;color:#e0e0e0;font-size:14px">
       </div>
       <div style="display:flex;gap:10px">
-        <button onclick="pfExecTransact('buy')" style="flex:1;padding:10px;border:none;border-radius:6px;background:#388e3c;color:#fff;cursor:pointer;font-size:14px;font-weight:600">加仓</button>
-        <button onclick="pfExecTransact('sell')" style="flex:1;padding:10px;border:none;border-radius:6px;background:#c62828;color:#fff;cursor:pointer;font-size:14px;font-weight:600">减仓</button>
+        <button onclick="pfExecTransact('buy')" style="flex:1;padding:10px;border:none;border-radius:6px;background:#c62828;color:#fff;cursor:pointer;font-size:14px;font-weight:600">加仓</button>
+        <button onclick="pfExecTransact('sell')" style="flex:1;padding:10px;border:none;border-radius:6px;background:#2e7d32;color:#fff;cursor:pointer;font-size:14px;font-weight:600">减仓</button>
       </div>
     </div>
   </div>
@@ -235,9 +235,7 @@ var PAGE_TITLES = {
   capital:'💰 个股资金',
   'broad-etf-flow':'🏛 宽基资金监测',
   mainforce:'🔍 主力行为分析',
-  screen:'🎯 条件选股（研究）',
   'jq-picks':'🤖 聚宽策略',
-  'strategy-center':'🏆 策略研究与竞技',
   recommended:'💎 AI推荐买入',
   'market-outlook':'🔭 明日推演',
   hunter:'🏹 狩猎场',

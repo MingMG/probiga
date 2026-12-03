@@ -107,10 +107,13 @@ def read_frame_direct(sql: object, engine: Engine, params: dict | None = None) -
                 attempts,
                 delay,
             )
-            try:
-                engine.dispose()
-            except Exception:
-                logger.debug("Failed to dispose engine after transient read error", exc_info=True)
+            # Only dispose on transport disconnect errnos; lock wait (1205) and
+            # deadlock (1213) do not invalidate pooled connections.
+            if errno not in {1205, 1213}:
+                try:
+                    engine.dispose()
+                except Exception:
+                    logger.debug("Failed to dispose engine after transient read error", exc_info=True)
             time.sleep(delay)
     raise RuntimeError("unreachable batch SQL retry state")
 

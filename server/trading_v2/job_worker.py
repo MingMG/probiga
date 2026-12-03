@@ -10,7 +10,7 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import bindparam, text
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection, Engine
 
 from .config import canonical_json_hash
 from .decision_worker import run_daily_decision
@@ -90,6 +90,47 @@ def _heartbeat(
         )
 
 
+def _reclaim_expired_running_jobs(
+    connection: Connection,
+    *,
+    now: datetime,
+    stale_seconds: int = 7200,
+) -> int:
+    """Reclaim orphaned RUNNING jobs whose worker died without terminal write."""
+    cutoff = now - timedelta(seconds=max(600, int(stale_seconds)))
+    stale_rows = connection.execute(
+        text(
+            """
+            SELECT job_id FROM st_job_v2
+            WHERE status = 'RUNNING'
+              AND job_type <> 'NATIVE_REPLAY'
+              AND finished_at IS NULL
+              AND started_at IS NOT NULL
+              AND started_at < :cutoff
+            FOR UPDATE
+            """
+        ),
+        {"cutoff": cutoff},
+    ).scalars().all()
+    if not stale_rows:
+        return 0
+    for job_id in stale_rows:
+        connection.execute(
+            text(
+                """
+                UPDATE st_job_v2
+                SET status = 'FAILED',
+                    finished_at = :now,
+                    error_code = 'WORKER_LEASE_EXPIRED',
+                    error_message = 'Job exceeded running lease without completion and was reclaimed.'
+                WHERE job_id = :job_id AND status = 'RUNNING'
+                """
+            ),
+            {"job_id": job_id, "now": now},
+        )
+    return len(stale_rows)
+
+
 def _claim_job(engine: Engine) -> dict[str, Any] | None:
     with engine.begin() as connection:
         lock = connection.execute(
@@ -98,6 +139,8 @@ def _claim_job(engine: Engine) -> dict[str, Any] | None:
         if int(lock or 0) != 1:
             return None
         try:
+            now = datetime.now()
+            _reclaim_expired_running_jobs(connection, now=now)
             row = connection.execute(
                 text(
                     """
@@ -107,7 +150,7 @@ def _claim_job(engine: Engine) -> dict[str, Any] | None:
                     ORDER BY requested_at, job_id
                     LIMIT 1 FOR UPDATE
                     """
-                ), {"now": datetime.now()}
+                ), {"now": now}
             ).mappings().first()
             if not row:
                 return None

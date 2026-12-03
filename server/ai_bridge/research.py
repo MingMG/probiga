@@ -53,8 +53,14 @@ def get_research_engine(engine):
         if cached is not None:
             return cached
         source_url = engine.url
-        bounded = create_batch_engine(url=source_url, pool_timeout=8,
-            connect_args={"connect_timeout": 8, "read_timeout": 15, "write_timeout": 15})
+        bounded = create_batch_engine(
+            url=source_url,
+            pool_size=2,
+            max_overflow=0,
+            pool_recycle=1800,
+            pool_timeout=8,
+            connect_args={"connect_timeout": 8, "read_timeout": 15, "write_timeout": 15},
+        )
         if bounded.dialect.name != "mysql" or bounded.url != source_url:
             bounded.dispose()
             _fail("engine", "research_database_identity_mismatch")

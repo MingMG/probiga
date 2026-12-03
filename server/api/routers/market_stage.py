@@ -34,7 +34,7 @@ REQUEST_SECONDS = 20
 
 @lru_cache(maxsize=2)
 def _read_engine(url: str):
-    return create_pooled_engine(url, pool_pre_ping=False, pool_size=2, max_overflow=0,
+    return create_pooled_engine(url, pool_pre_ping=True, pool_recycle=1800, pool_size=2, max_overflow=0,
                                 pool_timeout=2, connect_args={"connect_timeout": 3,
                                 "read_timeout": 3, "write_timeout": 3})
 

@@ -196,9 +196,16 @@ def _run_process(run: dict, cmd: list[str], *, env: dict[str, str] | None = None
         errors="replace",
     )
     assert proc.stdout is not None
-    for line in proc.stdout:
-        _append_log(run, line)
-    code = proc.wait()
+    timer = threading.Timer(300.0, proc.kill)
+    timer.daemon = True
+    timer.start()
+    try:
+        for line in proc.stdout:
+            _append_log(run, line)
+        code = proc.wait(timeout=10)
+    finally:
+        timer.cancel()
+        proc.stdout.close()
     if code != 0:
         raise RuntimeError(f"Command exited with code {code}: {' '.join(cmd)}")
 
@@ -277,10 +284,6 @@ def deploy_status():
 @router.post("/deploy/run")
 def deploy_run(request: DeployRunRequest):
     _require_in_app_deploy_enabled()
-    running = [r for r in _runs.values() if r.get("status") == "running"]
-    if running:
-        raise HTTPException(status_code=409, detail=f"Deploy task already running: {running[-1]['id']}")
-
     run_id = uuid.uuid4().hex[:12]
     run = {
         "id": run_id,
@@ -292,7 +295,15 @@ def deploy_run(request: DeployRunRequest):
         "error": "",
     }
     with _lock:
+        active = [r for r in _runs.values() if r.get("status") in {"queued", "running"}]
+        if active:
+            raise HTTPException(status_code=409, detail=f"Deploy task already running: {active[-1]['id']}")
         _runs[run_id] = run
+        while len(_runs) > MAX_HISTORY:
+            oldest_id = next(iter(_runs))
+            if oldest_id == run_id:
+                break
+            _runs.pop(oldest_id, None)
 
     thread = threading.Thread(target=_deploy_worker, args=(run_id, request), daemon=True, name=f"deploy-{run_id}")
     thread.start()

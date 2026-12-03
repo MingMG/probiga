@@ -360,6 +360,18 @@ async def get_market_breadth_intraday(
     )
 
 
+def _collect_schema_refs(node: Any, out: set[str]) -> None:
+    if isinstance(node, dict):
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/components/schemas/"):
+            out.add(ref.split("/")[-1])
+        for value in node.values():
+            _collect_schema_refs(value, out)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_schema_refs(item, out)
+
+
 @router.get(
     "/openapi.json",
     include_in_schema=False,
@@ -367,6 +379,14 @@ async def get_market_breadth_intraday(
 )
 def briefing_openapi(request: Request) -> dict[str, Any]:
     """Return only the ten AI tools, never the application's mutation routes."""
+    if not bool(get_briefing_tools_config().get("enabled")):
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "briefing_tools_disabled",
+                "message": "Briefing tools are disabled.",
+            },
+        )
 
     schema = deepcopy(request.app.openapi())
     schema["info"] = {
@@ -378,11 +398,29 @@ def briefing_openapi(request: Request) -> dict[str, Any]:
         ),
     }
     prefix = "/api/briefing-tools/"
-    schema["paths"] = {
+    filtered_paths = {
         path: operations
         for path, operations in schema.get("paths", {}).items()
         if path.startswith(prefix) and path != f"{prefix}openapi.json"
     }
+    schema["paths"] = filtered_paths
+    components = schema.get("components")
+    if isinstance(components, dict) and isinstance(components.get("schemas"), dict):
+        all_schemas = components["schemas"]
+        needed: set[str] = set()
+        _collect_schema_refs(filtered_paths, needed)
+        queue = list(needed)
+        while queue:
+            name = queue.pop()
+            nested: set[str] = set()
+            _collect_schema_refs(all_schemas.get(name), nested)
+            for dep in nested:
+                if dep not in needed and dep in all_schemas:
+                    needed.add(dep)
+                    queue.append(dep)
+        components["schemas"] = {
+            name: body for name, body in all_schemas.items() if name in needed
+        }
     return schema
 
 

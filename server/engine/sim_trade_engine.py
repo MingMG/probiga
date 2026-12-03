@@ -626,49 +626,6 @@ def _fetch_live_price_sina(stock_code: str) -> dict | None:
         return None
 
 
-def _fetch_live_prices_batch(stock_codes: list[str]) -> dict[str, dict]:
-    """批量获取实时价格(新浪接口，一次请求拿多只)"""
-    try:
-        import requests
-        clean = [str(c).strip().zfill(6) for c in stock_codes if c]
-        if not clean:
-            return {}
-        symbols = ",".join(_sina_symbol(c) for c in clean)
-        resp = requests.get(
-            f"https://hq.sinajs.cn/list={symbols}",
-            headers={"User-Agent": "Mozilla/5.0 ProBigA", "Referer": "https://finance.sina.com.cn"},
-            timeout=15,
-        )
-        result = {}
-        for line in resp.text.strip().split("\n"):
-            if "=" not in line or '""' in line:
-                continue
-            var_part, val_part = line.split("=", 1)
-            code = var_part.split("_")[-1][2:]
-            fields = val_part.strip('";\r ').split(",")
-            if len(fields) < 4:
-                continue
-            try:
-                price = float(fields[3] or 0)
-                pre_close = float(fields[2] or 0)
-                if price <= 0:
-                    price = pre_close
-                if price > 0:
-                    result[code] = {
-                        "price": price, "source": "sina_live",
-                        "short_name": fields[0],
-                        "change_pct": round((price - pre_close) / pre_close * 100, 2) if pre_close > 0 else 0,
-                        "volume": _safe_float(fields[8]) if len(fields) > 8 else 0,
-                        "turnover": _safe_float(fields[9]) if len(fields) > 9 else 0,
-                    }
-            except (ValueError, IndexError):
-                continue
-        return result
-    except Exception as e:
-        logger.warning(f"批量新浪行情获取失败: {e}")
-        return {}
-
-
 def _fetch_qmt_snapshot_prices(stock_codes: list[str]) -> dict[str, dict]:
     clean = [str(c).strip().zfill(6) for c in stock_codes if c]
     if not clean:
@@ -756,7 +713,8 @@ def _sell_quote_engine():
         pool_size=1,
         max_overflow=0,
         pool_timeout=2,
-        pool_pre_ping=False,
+        pool_recycle=1800,
+        pool_pre_ping=True,
         connect_args={"connect_timeout": 3, "read_timeout": 3, "write_timeout": 3},
     )
 
@@ -782,45 +740,6 @@ def _fetch_native_sell_quotes(stock_codes: list[str], now: datetime) -> dict[str
         return {}
     quotes = ({**row, "source": PROVIDER_ID} for row in rows)
     return {quote["stock_code"]: quote for quote in quotes if _sell_quote_is_fresh(quote, now)}
-
-
-def _get_current_price(stock_code: str) -> dict | None:
-    """获取股票当前价格：盘中走实时行情接口，盘后走数据库"""
-    code = str(stock_code).strip().zfill(6)
-
-    # 盘中：直接调新浪实时接口
-    if _is_trading_time():
-        live = _fetch_live_price_sina(code)
-        if live and live.get("price", 0) > 0:
-            return live
-        # 接口失败时降级到数据库快照
-        try:
-            rows = _read_sql(f"""
-                SELECT price, snapshot_at FROM sm_rt_quote_snapshot
-                WHERE stock_code = :c
-                  AND snapshot_at >= NOW() - INTERVAL {SNAPSHOT_FALLBACK_MAX_AGE_MINUTES} MINUTE
-                ORDER BY snapshot_at DESC
-                LIMIT 1
-            """, {"c": code})
-            if rows and rows[0].get("price") and float(rows[0]["price"]) > 0:
-                return {"price": float(rows[0]["price"]), "source": "snapshot_fallback"}
-        except Exception:
-            pass
-
-    # 盘后/非交易日：从数据库取最新收盘价
-    try:
-        rows = _read_sql("""
-            SELECT close AS price, trade_date FROM sm_stock_kline
-            WHERE stock_code = :c AND k_type = 1
-            ORDER BY trade_date DESC LIMIT 1
-        """, {"c": code})
-        if rows and rows[0].get("price") and float(rows[0]["price"]) > 0:
-            return {"price": float(rows[0]["price"]), "source": "kline_close",
-                    "trade_date": str(rows[0].get("trade_date", ""))[:10]}
-    except Exception as e:
-        logger.warning(f"获取 {code} 收盘价失败: {e}")
-
-    return None
 
 
 def _get_current_price(stock_code: str) -> dict | None:
@@ -894,11 +813,10 @@ def get_minute_prices(stock_code: str, start_date: str, end_date: str = "") -> l
 
 
 def _calc_shares(price: float, amount: int) -> int:
-    """计算可买股数(100的整数倍)"""
-    if price <= 0:
+    """计算可买股数(100的整数倍)；预算不足1手时返回0避免超支。"""
+    if price <= 0 or amount <= 0:
         return 0
-    shares = int(amount / price / 100) * 100
-    return max(shares, 100)
+    return int(amount / price / 100) * 100
 
 
 def _check_risk_level(stock_risk: str, max_risk: str) -> bool:
@@ -908,18 +826,30 @@ def _check_risk_level(stock_risk: str, max_risk: str) -> bool:
     return r <= m
 
 
+def _board_near_limit_threshold(price_info: dict | None) -> float:
+    code = str((price_info or {}).get("stock_code") or "").strip().zfill(6)
+    name = str((price_info or {}).get("short_name") or "").upper()
+    if "ST" in name:
+        return 4.7
+    if code.startswith(("92", "8", "4")):
+        return 29.7
+    if code.startswith(("30", "68")):
+        return 19.7
+    return 9.7
+
+
 def _is_near_limit_up(price_info: dict | None) -> bool:
     """A股模拟撮合：接近涨停时不模拟追价买入。"""
     if not price_info:
         return False
-    return _safe_float(price_info.get("change_pct")) >= 9.7
+    return _safe_float(price_info.get("change_pct")) >= _board_near_limit_threshold(price_info)
 
 
 def _is_near_limit_down(price_info: dict | None) -> bool:
     """A股模拟撮合：接近跌停时认为卖出流动性不足。"""
     if not price_info:
         return False
-    return _safe_float(price_info.get("change_pct")) <= -9.7
+    return _safe_float(price_info.get("change_pct")) <= -_board_near_limit_threshold(price_info)
 
 
 def _open_change_pct(row: dict) -> float | None:
@@ -1760,12 +1690,14 @@ class SimTradeEngine:
         if price_info.get("source") == "kline_close":
             self._mark_order_waiting(order["id"], "实时撮合禁止使用日K收盘价")
             return {"order_id": order["id"], "status": "waiting", "reason": "stale_price"}
-        if _is_near_limit_up(price_info):
+        price_with_code = {**price_info, "stock_code": order.get("stock_code"), "short_name": order.get("short_name") or price_info.get("short_name")}
+        if _is_near_limit_up(price_with_code):
             self._mark_order_waiting(order["id"], "接近涨停，买入订单等待")
             return {"order_id": order["id"], "status": "waiting", "reason": "limit_up"}
         limit_price = _safe_float(order.get("limit_price"), _safe_float(order.get("target_price")))
-        if limit_price > 0 and price > limit_price:
-            self._mark_order_waiting(order["id"], f"当前价{price:.2f}高于限价{limit_price:.2f}")
+        fill_price = self._slipped_price("BUY", price)
+        if limit_price > 0 and (price > limit_price or fill_price > limit_price):
+            self._mark_order_waiting(order["id"], f"滑点后成交价{fill_price:.2f}高于限价{limit_price:.2f}")
             return {"order_id": order["id"], "status": "waiting", "reason": "above_limit"}
 
         liquidity_shares = self._liquidity_shares(order, price_info)
@@ -1773,16 +1705,33 @@ class SimTradeEngine:
             self._mark_order_waiting(order["id"], "可模拟流动性不足100股")
             return {"order_id": order["id"], "status": "waiting", "reason": "liquidity"}
 
-        fill_price = self._slipped_price("BUY", price)
+        # Exclude this order's own reserved notional from available cash to avoid double-reserving.
+        self_reserved = _safe_float(order.get("remaining_shares")) * _safe_float(order.get("limit_price"), _safe_float(order.get("target_price")))
+        usable_cash = _safe_float(state.get("cash_available_after_buffer")) + max(0.0, self_reserved)
         shares = int(liquidity_shares / 100) * 100
         amount = round(fill_price * shares, 2)
-        if amount > _safe_float(state.get("cash_available_after_buffer")):
-            affordable = int(_safe_float(state.get("cash_available_after_buffer")) / fill_price / 100) * 100
+        buy_fee_est = portfolio_trade_fee("buy", fill_price, shares)
+        if amount + buy_fee_est > usable_cash:
+            affordable = int(usable_cash / (fill_price * 1.001) / 100) * 100
             shares = max(0, min(shares, affordable))
             amount = round(fill_price * shares, 2)
         if shares < 100:
             self._mark_order_waiting(order["id"], "现金缓冲后可用资金不足")
             return {"order_id": order["id"], "status": "waiting", "reason": "cash"}
+
+        # Serialize BUY order fill against concurrent scans/ticks via row lock.
+        with _get_engine().begin() as conn:
+            locked = conn.execute(
+                text("SELECT status, remaining_shares FROM st_sim_order WHERE id = :id FOR UPDATE"),
+                {"id": order["id"]},
+            ).mappings().first()
+            if not locked or str(locked.get("status") or "") not in ("PENDING", "PARTIAL"):
+                return {"order_id": order["id"], "status": "skipped", "reason": "already_processed"}
+            rem = int(locked.get("remaining_shares") or 0)
+            if rem < 100:
+                return {"order_id": order["id"], "status": "skipped", "reason": "no_remaining_shares"}
+            shares = min(shares, (rem // 100) * 100)
+            amount = round(fill_price * shares, 2)
 
         buy_signal = {
             "stock_code": order["stock_code"],
@@ -1947,6 +1896,7 @@ class SimTradeEngine:
             "profit_rate": profit_rate,
             "profit": profit,
             "fee": total_fee,
+            "sell_fee": round(sell_fee, 2),
             "holding_days": holding_days,
             "reason": "sim_order_match",
             "reason_detail": (order.get("reason") or "") + f"；撮合成交价{fill_price:.2f}",
@@ -1957,7 +1907,7 @@ class SimTradeEngine:
         }
         ret = self.execute_sell(sell_signal, connection=connection)
         self._fill_order(
-            order_id, fill_price, shares, round(fill_price * shares, 2), total_fee, position_id,
+            order_id, fill_price, shares, round(fill_price * shares, 2), round(sell_fee, 2), position_id,
             connection=connection,
         )
         self._log_event(
@@ -2019,172 +1969,6 @@ class SimTradeEngine:
                 state = self.portfolio_state(trade_mode, trade_date, price_map)
             matched.append(ret)
         return matched
-
-    def run_event_tick(self, trade_date: str = "", *, auto_prepare: bool = True, strict: bool = True) -> dict:
-        """自动模拟交易 tick。
-
-        - 卖出：盘中每次 tick 做风控检查。
-        - 买入：只执行 signal pool 中 NEW 状态的信号；每个信号最多成交一次。
-        """
-        _ensure_tables()
-        trade_date = (trade_date or date.today().isoformat())[:10]
-        result = {
-            "status": "ok",
-            "mode": "live",
-            "trade_date": trade_date,
-            "is_trade_date": _is_trade_date(trade_date),
-            "is_trading_time": _is_trading_time(),
-            "is_buy_window": _is_buy_execution_time(),
-            "prepare": None,
-            "sell_signals": [],
-            "forward_sell_signals": [],
-            "buy_signals": {stype: [] for stype in STRATEGY_CONFIG},
-            "expired_count": 0,
-            "signal_counts": self.signal_pool_counts(trade_date),
-        }
-
-        if not result["is_trade_date"]:
-            result["status"] = "skipped"
-            result["reason"] = f"{trade_date} 不是交易日，模拟交易tick跳过"
-            return result
-
-        if auto_prepare:
-            prepare = self.prepare_signal_pool(trade_date=trade_date, strict=strict)
-            result["prepare"] = prepare
-
-        sell_signals = self.check_sell_signals()
-        for sig in sell_signals:
-            ret = self.execute_sell(sig)
-            result["sell_signals"].append({**sig, **ret})
-
-        forward_sell_signals = self.check_forward_sell_signals()
-        for sig in forward_sell_signals:
-            ret = self.execute_sell(sig)
-            result["forward_sell_signals"].append({**sig, **ret})
-
-        if _is_signal_expire_time():
-            result["expired_count"] = self._expire_unfilled_signals(trade_date)
-            result["signal_counts"] = self.signal_pool_counts(trade_date)
-            return result
-
-        if not _is_buy_execution_time():
-            result["signal_counts"] = self.signal_pool_counts(trade_date)
-            return result
-
-        rows = _read_sql("""
-            SELECT *
-            FROM st_sim_signal
-            WHERE trade_mode = 'live'
-              AND trade_date = :trade_date
-              AND status = 'NEW'
-            ORDER BY final_trade_score DESC, ai_score DESC, id ASC
-            LIMIT 200
-        """, {"trade_date": trade_date})
-        if not rows:
-            result["signal_counts"] = self.signal_pool_counts(trade_date)
-            return result
-
-        live_prices = _fetch_live_prices_batch([r["stock_code"] for r in rows])
-        holding_count_cache: dict[str, int] = {}
-        holding_codes_cache: dict[str, set] = {}
-
-        for row in rows:
-            stype = row["strategy_type"]
-            cfg = STRATEGY_CONFIG.get(stype)
-            if not cfg:
-                self._mark_signal_check(row["id"], "未知策略", "REJECTED")
-                continue
-
-            if stype not in holding_count_cache:
-                holding_count_cache[stype] = self._get_holding_count(stype, trade_mode="live")
-                holding_codes_cache[stype] = self._get_holding_codes(stype, trade_mode="live")
-            if holding_count_cache[stype] >= cfg["max_holding"]:
-                self._mark_signal_check(row["id"], f"{cfg['name']}策略已满仓")
-                continue
-            if row["stock_code"] in holding_codes_cache[stype]:
-                self._mark_signal_check(row["id"], "同策略已持仓，信号不重复成交", "REJECTED")
-                continue
-
-            price_info = live_prices.get(row["stock_code"])
-            if not price_info or price_info.get("price", 0) <= 0:
-                price_info = _get_current_price(row["stock_code"])
-            if not price_info or price_info.get("price", 0) <= 0:
-                self._mark_signal_check(row["id"], "未获取到可用实时价格")
-                continue
-            if price_info.get("source") == "kline_close":
-                self._mark_signal_check(row["id"], "当前无实时价，不能用收盘价自动买入")
-                continue
-            if _is_near_limit_up(price_info):
-                self._mark_signal_check(row["id"], "接近涨停，模拟执行不追入")
-                continue
-
-            price = float(price_info["price"])
-            entry_low = _safe_float(row.get("entry_price_low"), 0.0)
-            entry_high = _safe_float(row.get("entry_price_high"), 0.0)
-            if entry_low > 0 and entry_high > 0 and not (entry_low <= price <= entry_high):
-                self._mark_signal_check(row["id"], f"当前价{price:.2f}不在买入区间{entry_low:.2f}~{entry_high:.2f}")
-                continue
-
-            shares = _calc_shares(price, cfg["buy_amount"])
-            if shares <= 0:
-                self._mark_signal_check(row["id"], "按每笔金额无法买入100股整数手")
-                continue
-
-            order_reason = (
-                f"信号日{str(row['signal_date'])[:10]}，交易日{trade_date}，"
-                f"事件驱动模拟订单；价格来源{price_info.get('source', '')}；{row.get('reason') or ''}"
-            )
-            try:
-                order_id = self._create_order(row, price, shares, order_reason)
-                buy_signal = {
-                    "stock_code": row["stock_code"],
-                    "short_name": row.get("short_name") or row["stock_code"],
-                    "strategy_type": stype,
-                    "trade_mode": "live",
-                    "buy_date": trade_date,
-                    "buy_time": datetime.now().strftime("%H:%M:%S"),
-                    "price": price,
-                    "shares": shares,
-                    "amount": round(price * shares, 2),
-                    "ai_score": _safe_float(row.get("ai_score")),
-                    "short_score": _safe_float(row.get("short_score")),
-                    "long_score": _safe_float(row.get("long_score")),
-                    "capital_score": _safe_float(row.get("capital_score")),
-                    "technical_score": _safe_float(row.get("technical_score")),
-                    "fundamental_score": _safe_float(row.get("fundamental_score")),
-                    "event_risk_level": row.get("event_risk_level") or "LOW",
-                    "reason": order_reason + f"；模拟订单#{order_id}",
-                    "price_source": price_info.get("source", ""),
-                    "signal_id": row["id"],
-                    "order_id": order_id,
-                }
-                ret = self.execute_buy(buy_signal)
-                self._fill_order(
-                    order_id,
-                    price,
-                    shares,
-                    ret.get("amount", round(price * shares, 2)),
-                    ret.get("fee", 0),
-                    ret.get("position_id", 0),
-                )
-                _exec_sql("""
-                    UPDATE st_sim_signal
-                    SET status = 'FILLED',
-                        filled_order_id = :order_id,
-                        filled_position_id = :position_id,
-                        last_check_reason = '已生成模拟订单并成交',
-                        last_check_at = NOW(),
-                        updated_at = NOW()
-                    WHERE id = :id
-                """, {"id": row["id"], "order_id": order_id, "position_id": ret.get("position_id", 0)})
-                holding_count_cache[stype] += 1
-                holding_codes_cache[stype].add(row["stock_code"])
-                result["buy_signals"][stype].append({**buy_signal, **ret})
-            except Exception as exc:
-                self._mark_signal_check(row["id"], f"模拟订单执行失败: {exc}")
-
-        result["signal_counts"] = self.signal_pool_counts(trade_date)
-        return result
 
     # ────────────────────────────────────────
     # 买入信号检测
@@ -2336,6 +2120,8 @@ class SimTradeEngine:
                         budget,
                         "已生成模拟买入订单，等待撮合",
                     )
+                    holding_count_cache[stype] = holding_count_cache.get(stype, 0) + 1
+                    holding_codes_cache.setdefault(stype, set()).add(row["stock_code"])
                     self._log_event(
                         "BUY_ORDER_CREATED",
                         signal_id=row["id"],
@@ -2591,6 +2377,7 @@ class SimTradeEngine:
                     "profit_rate": round(profit_rate, 2),
                     "profit": net_profit,
                     "fee": total_fee,
+                    "sell_fee": round(sell_fee, 2),
                     "holding_days": holding_days,
                     "reason": reason,
                     "reason_detail": reason_detail,
@@ -2717,6 +2504,13 @@ class SimTradeEngine:
         shares = sell_signal["shares"]
         amount = round(price * shares, 2)
         fee = sell_signal.get("fee", 0)
+        # st_sim_position.fee_total stores round-trip fee; st_trade_flow records only the sell leg
+        # because execute_buy already recorded buy_fee on the BUY flow row.
+        sell_flow_fee = (
+            sell_signal["sell_fee"]
+            if sell_signal.get("sell_fee") is not None
+            else portfolio_trade_fee("sell", price, shares)
+        )
         profit = sell_signal["profit"]
         profit_rate = sell_signal["profit_rate"]
         reason = sell_signal["reason"]
@@ -2762,7 +2556,7 @@ class SimTradeEngine:
                 "price": price,
                 "shares": shares,
                 "amount": amount,
-                "fee": round(fee, 2),
+                "fee": round(sell_flow_fee, 2),
                 "reason": reason_detail,
                 "ai": sell_signal.get("ai_score", 0),
                 "date": sell_date,
@@ -2991,6 +2785,7 @@ class SimTradeEngine:
                     "profit_rate": round(profit_rate, 2),
                     "profit": net_profit,
                     "fee": total_fee,
+                    "sell_fee": round(sell_fee, 2),
                     "holding_days": holding_days,
                     "reason": reason,
                     "reason_detail": reason_detail,
@@ -3040,12 +2835,15 @@ class SimTradeEngine:
 
             prior_max_rate = 0.0
             if cfg["trailing_activate"]:
-                try:
-                    max_price = get_max_stock_minute_price(code, str(buy_d), trade_date)
-                    if max_price > 0:
-                        prior_max_rate = ((max_price - buy_price) / buy_price) * 100
-                except Exception:
-                    prior_max_rate = 0.0
+                prior_end = td - timedelta(days=1)
+                if prior_end >= buy_d:
+                    try:
+                        # Strictly exclude trade_date itself to prevent intraday look-ahead leakage.
+                        max_price = get_max_stock_minute_price(code, str(buy_d), prior_end.isoformat())
+                        if max_price > 0:
+                            prior_max_rate = ((max_price - buy_price) / buy_price) * 100
+                    except Exception:
+                        prior_max_rate = 0.0
 
             max_rate = prior_max_rate
             latest_row = None
@@ -3136,6 +2934,7 @@ class SimTradeEngine:
             "profit_rate": round(profit_rate, 2),
             "profit": net_profit,
             "fee": total_fee,
+            "sell_fee": round(sell_fee, 2),
             "holding_days": holding_days,
             "reason": reason,
             "reason_detail": reason_detail,
@@ -3291,7 +3090,9 @@ class SimTradeEngine:
                     f"持仓{holding_days}天, 及时止损{detail_suffix}"
                 )
                 should_sell = True
-                sell_price = round(buy_price * (1 + cfg["stop_loss"] / 100), 2)
+                open_price = _safe_float(rows[0].get("open"))
+                raw_stop_price = round(buy_price * (1 + cfg["stop_loss"] / 100), 2)
+                sell_price = round(min(raw_stop_price, open_price), 2) if open_price > 0 else raw_stop_price
                 sell_time = _random_intraday_time(code + trade_date + "sl", "am")
             # 止盈: 当日最高价达到止盈线(假设盘中触发)
             elif high_rate >= cfg["take_profit"]:
@@ -3335,6 +3136,7 @@ class SimTradeEngine:
                     "profit_rate": round(final_rate, 2),
                     "profit": net_profit,
                     "fee": total_fee,
+                    "sell_fee": round(sell_fee, 2),
                     "holding_days": holding_days,
                     "reason": reason,
                     "reason_detail": reason_detail,

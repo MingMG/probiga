@@ -173,19 +173,23 @@ def jq_minute_status(include_quota: bool = False):
             validate_jq_minute_runtime(engine)
             schema_status = "valid"
             latest_rows = _read_sql(
-                f"SELECT MAX(trade_time) AS latest_trade_time, "
-                f"MAX(trade_date) AS latest_trade_date, COUNT(*) AS total_rows "
-                f"FROM `{TABLE_NAME}`"
+                f"SELECT /*+ MAX_EXECUTION_TIME(10000) */ "
+                f"trade_time AS latest_trade_time, trade_date AS latest_trade_date "
+                f"FROM `{TABLE_NAME}` ORDER BY trade_date DESC, trade_time DESC LIMIT 1"
             )
             latest = latest_rows[0] if latest_rows else None
-            day_rows = _read_sql(
-                f"SELECT trade_date, COUNT(DISTINCT stock_code) AS stock_count, "
-                f"COUNT(*) AS row_count, MAX(trade_time) AS latest_trade_time "
-                f"FROM `{TABLE_NAME}` "
-                f"WHERE trade_date=(SELECT MAX(trade_date) FROM `{TABLE_NAME}`) "
-                f"GROUP BY trade_date"
-            )
-            latest_day = day_rows[0] if day_rows else None
+            latest_trade_date = latest.get("latest_trade_date") if latest else None
+            if latest_trade_date is not None:
+                day_rows = _read_sql(
+                    f"SELECT /*+ MAX_EXECUTION_TIME(10000) */ trade_date, "
+                    f"COUNT(DISTINCT stock_code) AS stock_count, "
+                    f"COUNT(*) AS row_count, MAX(trade_time) AS latest_trade_time "
+                    f"FROM `{TABLE_NAME}` "
+                    f"WHERE trade_date=:d "
+                    f"GROUP BY trade_date",
+                    {"d": latest_trade_date},
+                )
+                latest_day = day_rows[0] if day_rows else None
         except Exception:
             schema_status = "invalid"
 
