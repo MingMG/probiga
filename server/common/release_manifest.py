@@ -7,11 +7,13 @@ import json
 import os
 import re
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 
 MANIFEST_SCHEMA = "probiga.release-manifest.v1"
@@ -289,37 +291,6 @@ def register_runtime_release_manifest(
     manifest: Mapping[str, object],
 ) -> dict[str, str]:
     normalized = validate_release_manifest(manifest)
-    params = {**normalized, "registered_at": datetime.now()}
-    with engine.begin() as connection:
-        if _dialect_name(connection) == "sqlite":
-            statement = text(f"""
-                INSERT OR IGNORE INTO {REGISTRY_TABLE}
-                    (release_id, source_tree_hash, migration_version, built_at,
-                     artifact_hash, manifest_sha256, registered_at)
-                VALUES
-                    (:release_id, :source_tree_hash, :migration_version, :built_at,
-                     :artifact_hash, :manifest_sha256, :registered_at)
-            """)
-        else:
-            statement = text(f"""
-                INSERT INTO {REGISTRY_TABLE}
-                    (release_id, source_tree_hash, migration_version, built_at,
-                     artifact_hash, manifest_sha256, registered_at)
-                VALUES
-                    (:release_id, :source_tree_hash, :migration_version, :built_at,
-                     :artifact_hash, :manifest_sha256, :registered_at)
-                ON DUPLICATE KEY UPDATE release_id=release_id
-            """)
-        connection.execute(statement, params)
-        row = connection.execute(
-            text(f"""
-                SELECT release_id, source_tree_hash, migration_version, built_at,
-                       artifact_hash, manifest_sha256
-                FROM {REGISTRY_TABLE} WHERE release_id=:release_id
-            """),
-            {"release_id": normalized["release_id"]},
-        ).mappings().first()
-    registered = {key: str(value) for key, value in dict(row or {}).items()}
     expected_registered = {
         key: normalized[key]
         for key in (
@@ -331,6 +302,61 @@ def register_runtime_release_manifest(
             "manifest_sha256",
         )
     }
+    select_stmt = text(f"""
+        SELECT release_id, source_tree_hash, migration_version, built_at,
+               artifact_hash, manifest_sha256
+        FROM {REGISTRY_TABLE} WHERE release_id=:release_id
+    """)
+    last_exc: Exception | None = None
+    row = None
+    # Both probiga.service and probiga-scheduler.service register the new release
+    # concurrently at cutover; check existing first, use INSERT IGNORE to avoid
+    # secondary unique-key ON DUPLICATE KEY UPDATE InnoDB deadlocks, and retry
+    # bounded transient DB errors.
+    for attempt in range(5):
+        params = {**normalized, "registered_at": datetime.now()}
+        try:
+            with engine.connect() as connection:
+                existing = connection.execute(
+                    select_stmt,
+                    {"release_id": normalized["release_id"]},
+                ).mappings().first()
+            if existing is not None:
+                row = existing
+                break
+            with engine.begin() as connection:
+                if _dialect_name(connection) == "sqlite":
+                    statement = text(f"""
+                        INSERT OR IGNORE INTO {REGISTRY_TABLE}
+                            (release_id, source_tree_hash, migration_version, built_at,
+                             artifact_hash, manifest_sha256, registered_at)
+                        VALUES
+                            (:release_id, :source_tree_hash, :migration_version, :built_at,
+                             :artifact_hash, :manifest_sha256, :registered_at)
+                    """)
+                else:
+                    statement = text(f"""
+                        INSERT IGNORE INTO {REGISTRY_TABLE}
+                            (release_id, source_tree_hash, migration_version, built_at,
+                             artifact_hash, manifest_sha256, registered_at)
+                        VALUES
+                            (:release_id, :source_tree_hash, :migration_version, :built_at,
+                             :artifact_hash, :manifest_sha256, :registered_at)
+                    """)
+                connection.execute(statement, params)
+                row = connection.execute(
+                    select_stmt,
+                    {"release_id": normalized["release_id"]},
+                ).mappings().first()
+            break
+        except (OperationalError, IntegrityError) as exc:
+            last_exc = exc
+            if attempt >= 4:
+                raise
+            time.sleep(0.25 * (attempt + 1))
+    if row is None and last_exc is not None:
+        raise last_exc
+    registered = {key: str(value) for key, value in dict(row or {}).items()}
     if registered != expected_registered:
         raise ReleaseManifestError("database release manifest identity differs")
     return normalized
