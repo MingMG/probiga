@@ -2019,7 +2019,15 @@ def _fetch_live_capital_flow_rank(sort: str, top: int, stock_code: str = "") -> 
 
 def _capital_flow_daily_rows(trade_date: str, sort: str, top: int, stock_code: str = "") -> tuple[list[dict], str, bool]:
     order = "DESC" if sort == "desc" else "ASC"
-    params = {"d": trade_date}
+    used_date = trade_date
+    fallback = False
+    if not stock_code.strip():
+        # Avoid guaranteed-empty scan + second fallback scan when requested date exceeds latest persisted daily flow.
+        latest_daily = _latest_date("sm_stock_capital_flow_daily", "trade_date")
+        if latest_daily and trade_date > latest_daily:
+            used_date = latest_daily
+            fallback = True
+    params = {"d": used_date}
     where = "f.trade_date = :d"
     if stock_code.strip():
         where += " AND f.stock_code LIKE :c"
@@ -2031,7 +2039,7 @@ def _capital_flow_daily_rows(trade_date: str, sort: str, top: int, stock_code: s
     sql = f"""
         SELECT f.stock_code, f.trade_date,
                f.main_net_inflow, f.max_net_inflow, f.lg_net_inflow,
-               f.mid_net_inflow, f.sm_net_inflow, f.data_source
+               f.mid_net_inflow, f.sm_net_inflow, f.data_source, f.etl_sync_at
         FROM sm_stock_capital_flow_daily f
         WHERE {where}
         ORDER BY f.main_net_inflow {order}
@@ -2039,11 +2047,9 @@ def _capital_flow_daily_rows(trade_date: str, sort: str, top: int, stock_code: s
     if top > 0:
         sql += f" LIMIT {top}"
     rows = _read_sql(sql, params)
-    used_date = trade_date
-    fallback = False
-    if not rows and not stock_code.strip():
+    if not rows and not stock_code.strip() and not fallback:
         fb = _fallback_date("sm_stock_capital_flow_daily", "trade_date", trade_date)
-        if fb != trade_date:
+        if fb != used_date:
             params["d"] = fb
             rows = _read_sql(sql, params)
             used_date = fb
@@ -2257,23 +2263,56 @@ def capital_flow(
                 live_error = str(e)[:200]
 
         target_date = _portfolio_close_trade_date() if mode != "intraday" else trade_date
-        rows, used_date, fallback = _capital_flow_daily_rows(target_date, sort, top, stock_code)
-        label = "盘后日终" if mode != "intraday" else "实时失败，已回落日级"
-        result = {
-            "date": used_date,
-            "fallback": fallback,
-            "data": rows,
-            "total": len(rows),
-            "sort": sort,
-            "top": top,
-            "mode": "post_close" if mode != "intraday" else "intraday_fallback",
-            "mode_label": label,
-            "source": "daily_db",
-            "data_time": _capital_flow_daily_time(used_date),
-        }
-        if live_error:
-            result["live_error"] = live_error
-        return result
+        cache_key = f"capital_flow:{mode}:{target_date}:{sort}:{int(top)}:{stock_code.strip()}"
+        cached = _cache_get(cache_key, ttl_seconds=60)
+        if cached is not None:
+            return cached
+        with _market_sentiment_key_lock(cache_key):
+            cached = _cache_get(cache_key, ttl_seconds=60)
+            if cached is not None:
+                return cached
+            latest_daily = _latest_date("sm_stock_capital_flow_daily", "trade_date") if not stock_code.strip() else ""
+            if mode != "intraday" and latest_daily and target_date > latest_daily:
+                try:
+                    min_rows, min_time = _capital_flow_intraday_min_rows(target_date, sort, top, stock_code)
+                    if min_rows:
+                        result = {
+                            "date": target_date,
+                            "fallback": False,
+                            "data": min_rows,
+                            "total": len(min_rows),
+                            "sort": sort,
+                            "top": top,
+                            "mode": "post_close",
+                            "mode_label": "盘后分钟快照（日级待入库）",
+                            "source": "intraday_flow_min",
+                            "snapshot_at": min_time,
+                            "data_time": min_time,
+                        }
+                        _cache_set(cache_key, result)
+                        return result
+                except Exception as exc:
+                    live_error = str(exc)[:200]
+            rows, used_date, fallback = _capital_flow_daily_rows(target_date, sort, top, stock_code)
+            sync_times = [str(r.get("etl_sync_at") or "")[:19] for r in rows if r.get("etl_sync_at")]
+            data_time = max(sync_times) if sync_times else _capital_flow_daily_time(used_date)
+            label = "盘后日终" if mode != "intraday" else "实时失败，已回落日级"
+            result = {
+                "date": used_date,
+                "fallback": fallback,
+                "data": rows,
+                "total": len(rows),
+                "sort": sort,
+                "top": top,
+                "mode": "post_close" if mode != "intraday" else "intraday_fallback",
+                "mode_label": label,
+                "source": "daily_db",
+                "data_time": data_time,
+            }
+            if live_error:
+                result["live_error"] = live_error
+            _cache_set(cache_key, result)
+            return result
     except Exception as e:
         return {"date": trade_date, "data": [], "total": 0, "error": str(e)}
 
