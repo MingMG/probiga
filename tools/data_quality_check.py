@@ -1053,7 +1053,8 @@ def _legacy_check_news_and_notices(engine: Engine, trade_date: str) -> CheckResu
     notice_count = int(_scalar(engine, """
         SELECT COUNT(*)
         FROM si_notice_eastmoney
-        WHERE notice_date BETWEEN DATE_SUB(:d, INTERVAL 7 DAY) AND :d
+        WHERE association_validated IN (0, 1)
+          AND notice_date BETWEEN DATE_SUB(:d, INTERVAL 7 DAY) AND :d
     """, {"d": trade_date}) or 0)
     ok = news_count >= 10 and notice_count >= 100
     warn = not ok and (news_count > 0 or notice_count > 0)
@@ -1074,6 +1075,39 @@ def _latest_day_count(
     predicate: str = "",
 ) -> dict[str, Any]:
     """Return latest business date and its coverage for a fixed internal table."""
+    if table == "sm_index_minute" and date_column == "trade_date" and not predicate:
+        # sm_index_minute is indexed on (index_code, trade_time), not trade_date.
+        latest_time = _scalar(
+            engine,
+            "SELECT MAX(t) FROM ("
+            "SELECT MAX(trade_time) AS t FROM sm_index_minute WHERE index_code='000001' "
+            "UNION ALL SELECT MAX(trade_time) AS t FROM sm_index_minute WHERE index_code='399001' "
+            "UNION ALL SELECT MAX(trade_time) AS t FROM sm_index_minute WHERE index_code='000300'"
+            ") m",
+        )
+        latest = _fmt_date(latest_time)
+        if latest:
+            with engine.connect() as conn:
+                codes = [
+                    str(r[0]) for r in conn.execute(text(
+                        "SELECT DISTINCT index_code FROM sm_index_current"
+                    )).fetchall() if r and r[0]
+                ]
+            if codes:
+                placeholders = ", ".join(f":c{i}" for i in range(len(codes)))
+                params = {f"c{i}": code for i, code in enumerate(codes)}
+                params.update({"start_ts": f"{latest} 00:00:00", "end_ts": f"{latest} 23:59:59"})
+                row = _row(engine, f"""
+                    SELECT COUNT(DISTINCT index_code) AS entity_count, COUNT(*) AS row_count
+                    FROM sm_index_minute
+                    WHERE index_code IN ({placeholders})
+                      AND trade_time BETWEEN :start_ts AND :end_ts
+                """, params)
+                return {
+                    "latest_date": latest,
+                    "entity_count": int(row.get("entity_count") or 0),
+                    "row_count": int(row.get("row_count") or 0),
+                }
     latest = _fmt_date(_scalar(
         engine,
         f"SELECT MAX({date_column}) FROM {table}" + (f" WHERE {predicate}" if predicate else ""),
@@ -1323,7 +1357,8 @@ def check_news_and_notices(engine: Engine, trade_date: str,
     notice_count = int(_scalar(engine, """
         SELECT COUNT(*)
         FROM si_notice_eastmoney
-        WHERE notice_date BETWEEN DATE_SUB(:d, INTERVAL 7 DAY) AND :d
+        WHERE association_validated IN (0, 1)
+          AND notice_date BETWEEN DATE_SUB(:d, INTERVAL 7 DAY) AND :d
     """, {"d": trade_date}) or 0)
     latest = news_row.get("latest_publish_time")
     latest = datetime.fromisoformat(str(latest)) if latest is not None else None

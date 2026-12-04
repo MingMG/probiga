@@ -239,3 +239,104 @@ def test_worker_is_terminated_when_network_or_parser_never_returns(monkeypatch):
     with pytest.raises(source.OfficialListingEvidenceError, match="total_deadline_exceeded"):
         source.load_official_listing_evidence(["001381"], target_date="2026-11-02", deadline_seconds=0.2)
     assert time.monotonic()-started < 3
+
+
+def _post_issuance_evidence(not_listed_through="2026-12-03", captured_at="2026-12-04T11:30:00+08:00"):
+    body = (
+        issuance_evidence()["source_text"]
+        + "\nT+4 日 2026 年 12 月 2 日（周三）刊登《发行结果公告》、《招股说明书》募集资金划付发行人账户"
+    )
+    items = [
+        {"announcement_id": "1225685486", "publication_date": "2026-11-25",
+         "title": "首次公开发行股票并在创业板上市发行公告"},
+        {"announcement_id": "1225700535", "publication_date": "2026-12-02",
+         "title": "首次公开发行股票并在创业板上市发行结果公告"},
+    ]
+    return {
+        **issuance_evidence(),
+        "not_listed_through": not_listed_through,
+        "source_text": body,
+        "source_text_sha256": sha256(body.encode()).hexdigest(),
+        "captured_at": captured_at,
+        "listing_notice_absence": {
+            "org_id": "9900063694",
+            "column": "szse",
+            "window_start": "2026-11-25",
+            "window_end": not_listed_through,
+            "announcements": items,
+            "announcements_sha256": source._absence_digest(items),
+        },
+    }
+
+
+def test_post_issuance_listing_notice_absence_proves_unlisted_after_t4_and_fails_closed():
+    item = _post_issuance_evidence()
+    validated = source.validate_official_listing_evidence(item, stock_code="301661", target_date="2026-12-03")
+    assert validated == item
+    # Does not extend past window_end into the next trading session.
+    with pytest.raises(ValueError):
+        source.validate_official_listing_evidence(item, stock_code="301661", target_date="2026-12-04")
+    # Reject capture prior to 15:00 close on window_end.
+    early = _post_issuance_evidence(captured_at="2026-12-03T14:59:59+08:00")
+    with pytest.raises(ValueError, match="before target session close"):
+        source.validate_official_listing_evidence(early, stock_code="301661", target_date="2026-12-03")
+    # Reject if inventory contains a listing disclosure.
+    listed = _post_issuance_evidence()
+    listed_items = listed["listing_notice_absence"]["announcements"] + [
+        {"announcement_id": "1225709999", "publication_date": "2026-12-02",
+         "title": "首次公开发行股票并在创业板上市之上市公告书提示性公告"}
+    ]
+    listed["listing_notice_absence"]["announcements"] = listed_items
+    listed["listing_notice_absence"]["announcements_sha256"] = source._absence_digest(listed_items)
+    with pytest.raises(ValueError, match="listing disclosure present"):
+        source.validate_official_listing_evidence(listed, stock_code="301661", target_date="2026-12-03")
+    # Reject missing anchor or tampered digest.
+    tampered = _post_issuance_evidence()
+    tampered["listing_notice_absence"]["announcements_sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="anchor or seal"):
+        source.validate_official_listing_evidence(tampered, stock_code="301661", target_date="2026-12-03")
+    # Reject window beyond 30-day post-issuance cap.
+    too_far = _post_issuance_evidence(not_listed_through="2027-01-15", captured_at="2027-01-16T10:00:00+08:00")
+    with pytest.raises(ValueError, match="bounds differ"):
+        source.validate_official_listing_evidence(too_far, stock_code="301661", target_date="2027-01-15")
+
+
+def test_post_issuance_discovery_seals_absence_and_rejects_listed_issuer(monkeypatch):
+    issue_row = dict(
+        secCode="301661", secName="猎奇智能", orgId="9900063694", announcementTime=1795536000000,
+        announcementTitle="首次公开发行股票并在创业板上市发行公告",
+        announcementId="1225685486", adjunctUrl="finalpage/2026-11-25/1225685486.PDF",
+    )
+    result_row = dict(
+        secCode="301661", secName="猎奇智能", orgId="9900063694", announcementTime=1796140800000,
+        announcementTitle="首次公开发行股票并在创业板上市发行结果公告",
+        announcementId="1225700535", adjunctUrl="finalpage/2026-12-02/1225700535.PDF",
+    )
+    body = _post_issuance_evidence()["source_text"]
+    extra_inventory = []
+
+    def fetch(_session, method, url, **kw):
+        if url.endswith("_stock.json"):
+            return json.dumps({"stockList": [dict(code="301661", category="A股", orgId="9900063694")]}).encode()
+        if method == "POST":
+            key = kw["data"].get("searchkey")
+            if key == "上市公告书":
+                return json.dumps({"announcements": [], "hasMore": False}).encode()
+            if key == "上市发行公告":
+                return json.dumps({"announcements": [issue_row], "hasMore": False}).encode()
+            return json.dumps({"announcements": [issue_row, result_row] + extra_inventory, "hasMore": False}).encode()
+        return b"%PDF-fixture"
+
+    monkeypatch.setattr(source, "_fetch", fetch)
+    monkeypatch.setattr(source, "_issuance_document_text", lambda _data: body)
+    found = source._load_in_process(["301661"], target_date="2026-12-03", include_issuance=True)
+    assert set(found) == {"301661"}
+    assert found["301661"]["not_listed_through"] == "2026-12-03"
+    assert len(found["301661"]["listing_notice_absence"]["announcements"]) == 2
+
+    extra_inventory.append(dict(
+        secCode="301661", secName="猎奇智能", orgId="9900063694", announcementTime=1796144400000,
+        announcementTitle="首次公开发行股票并在创业板上市之上市公告书提示性公告",
+        announcementId="1225709999", adjunctUrl="finalpage/2026-12-02/1225709999.PDF",
+    ))
+    assert source._load_in_process(["301661"], target_date="2026-12-03", include_issuance=True) == {}

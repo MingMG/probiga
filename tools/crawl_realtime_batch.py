@@ -166,24 +166,23 @@ def is_trading_time(engine, now: datetime | None = None) -> bool:
 
 
 def _latest_stock_universe_count(engine) -> int:
-    queries = [
-        """
-        SELECT COUNT(DISTINCT stock_code)
-        FROM sm_stock_kline
-        WHERE trade_date = (
-            SELECT MAX(trade_date)
-            FROM sm_stock_kline
-            WHERE k_type = 1
-        )
-          AND k_type = 1
-        """,
-        "SELECT COUNT(*) FROM si_all_code WHERE stock_code REGEXP '^(0|3|6)'",
-    ]
     with engine.connect() as conn:
-        for sql in queries:
-            count = int(conn.execute(text(sql)).scalar() or 0)
+        latest_date = conn.execute(text("SELECT MAX(trade_date) FROM sm_stock_kline")).scalar()
+        if latest_date is not None:
+            count = int(conn.execute(text("""
+                SELECT COUNT(DISTINCT stock_code)
+                FROM sm_stock_kline
+                WHERE trade_date = :d
+                  AND k_type = 1
+                  AND adjust_type = 0
+            """), {"d": latest_date}).scalar() or 0)
             if count > 0:
                 return count
+        count = int(conn.execute(text(
+            "SELECT COUNT(*) FROM si_all_code WHERE stock_code REGEXP '^(0|3|6)'"
+        )).scalar() or 0)
+        if count > 0:
+            return count
     return 0
 
 

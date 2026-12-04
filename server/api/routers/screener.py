@@ -474,12 +474,28 @@ def _engine_rows(sql: str, params: dict[str, Any] | None = None, context: str = 
     return read_sql_rows(get_engine(), sql, params or {}, context=context, stringify_datetime=True)
 
 
+_SCREENER_STATUS_CACHE: dict[tuple[int, int, int], tuple[float, dict[str, Any]]] = {}
+_SCREENER_STATUS_CACHE_TTL_SECONDS = 30.0
+
+
 def _latest_date(table: str, requested: str = "", column: str = "trade_date") -> str:
     requested = _clean_date(requested)
-    where = f" WHERE `{column}` <= :d" if requested else ""
     params = {"d": requested} if requested else {}
+    if table == "si_notice_eastmoney" and column == "notice_date":
+        # Hit idx_notice_validated_date(association_validated, notice_date) instead of full-scanning ~8M rows.
+        and_where = " AND `notice_date` <= :d" if requested else ""
+        sql = (
+            "SELECT MAX(d) AS value FROM ("
+            f"SELECT MAX(`notice_date`) AS d FROM `si_notice_eastmoney` WHERE association_validated = 1{and_where} "
+            "UNION ALL "
+            f"SELECT MAX(`notice_date`) AS d FROM `si_notice_eastmoney` WHERE association_validated = 0{and_where}"
+            ") t"
+        )
+    else:
+        where = f" WHERE `{column}` <= :d" if requested else ""
+        sql = f"SELECT MAX(`{column}`) AS value FROM `{table}`{where}"
     rows = _engine_rows(
-        f"SELECT MAX(`{column}`) AS value FROM `{table}`{where}",
+        sql,
         params,
         context=f"screener_latest_{table}",
     )
@@ -528,6 +544,16 @@ def _freshness_state(latest: str, expected: date) -> dict[str, Any]:
 
 
 def _runtime_status(now: datetime | None = None) -> dict[str, Any]:
+    cache_key: tuple[int, int, int] | None = None
+    if now is None:
+        try:
+            cache_key = (id(get_engine()), id(_safe_runtime_latest_date), id(_engine_rows))
+        except Exception:
+            cache_key = None
+        if cache_key is not None:
+            cached = _SCREENER_STATUS_CACHE.get(cache_key)
+            if cached is not None and (datetime.now().timestamp() - cached[0]) < _SCREENER_STATUS_CACHE_TTL_SECONDS:
+                return dict(cached[1])
     expected = _expected_completed_session(now)
     dates = {
         source: _safe_runtime_latest_date(source)
@@ -557,7 +583,7 @@ def _runtime_status(now: datetime | None = None) -> dict[str, Any]:
         status = "ok"
         gate = "RESEARCH_WATCH_ONLY"
         message = "选股与推荐证据均已到最近完整交易日；结果仍只允许研究观察。"
-    return {
+    result = {
         "status": status,
         "selection_ready": selection_ready,
         "recommendation_ready": recommendation_ready,
@@ -569,6 +595,9 @@ def _runtime_status(now: datetime | None = None) -> dict[str, Any]:
         "gate": gate,
         "message": message,
     }
+    if cache_key is not None:
+        _SCREENER_STATUS_CACHE[cache_key] = (datetime.now().timestamp(), dict(result))
+    return result
 
 
 def _ensure_tables() -> None:

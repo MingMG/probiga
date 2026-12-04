@@ -499,3 +499,24 @@ def test_history_ui_pages_every_ledger_without_hidden_slices():
     assert "metricEvidence.slice(0, 30)" not in source
     assert "adapterRunReceipts.slice(0, 30)" not in source
     assert "runs.slice(0, 20)" not in source
+
+
+def test_audit_history_excludes_replay_blobs_by_default_and_uses_deferred_join(monkeypatch):
+    seen_sql = []
+
+    def read(sql, params=None):
+        seen_sql.append(sql)
+        if sql.startswith("SELECT (SELECT COUNT(*)"):
+            return [{"total_count": 1, "high_timestamp": HISTORY_TIME, "high_id": f"{1:032x}"}]
+        return [_audit_row(1)]
+
+    monkeypatch.setattr(governance, "_table_exists", lambda _table: True)
+    monkeypatch.setattr(governance, "_db_read", read)
+    page = governance.governance_history_section_page("audit", limit=50)
+    assert len(page["rows"]) == 1
+    assert any("entity_type IN ('STRATEGY','COMBINATION','SYSTEM')" in sql for sql in seen_sql)
+    assert any(") picked JOIN " in sql and "SELECT audit_id" in sql for sql in seen_sql)
+
+    seen_sql.clear()
+    governance.governance_history_section_page("audit", limit=50, entity_type="STRATEGY")
+    assert all("entity_type IN ('STRATEGY','COMBINATION','SYSTEM')" not in sql for sql in seen_sql)

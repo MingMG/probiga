@@ -2515,6 +2515,7 @@ class TradingV3Repository:
                         {"run_uid": run_uid},
                     ).mappings().all()
                 ]
+                # canonical_forecast_ledger() sorts deterministically in Python; avoid a multi-MB SQL filesort.
                 forecasts = [
                     dict(row)
                     for row in connection.execute(
@@ -2523,8 +2524,6 @@ class TradingV3Repository:
                             SELECT {FORECAST_LEDGER_SQL_COLUMNS}
                             FROM st_alpha_forecast_v3
                             WHERE run_uid = :run_uid
-                            ORDER BY rank_no, stock_code, strategy_key,
-                                     forecast_id
                             """
                         ),
                         {"run_uid": run_uid},
@@ -2534,8 +2533,6 @@ class TradingV3Repository:
                     text(
                         """
                         SELECT
-                            (SELECT COUNT(*) FROM st_alpha_forecast_v3
-                             WHERE run_uid = :run_uid) AS forecast_count,
                             (SELECT COUNT(*) FROM st_theme_signal_v3
                              WHERE run_uid = :run_uid) AS theme_signal_count,
                             (SELECT COUNT(*) FROM st_trade_hypothesis_v3
@@ -2562,8 +2559,6 @@ class TradingV3Repository:
                 len(targets) == int(integrity.get("target_count") or 0),
                 len(targets) == int(run.get("target_count") or 0),
                 bool(counts),
-                int((counts or {}).get("forecast_count") or 0)
-                == forecast_count,
                 int((counts or {}).get("theme_signal_count") or 0)
                 == int(
                     integrity.get("persisted_theme_signal_count") or 0

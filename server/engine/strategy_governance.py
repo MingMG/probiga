@@ -29164,6 +29164,10 @@ def governance_history_section_page(
             params["history_entity_type"] = normalized_type
         elif fixed_entity_type != normalized_type:
             clauses.append("1=0")
+    elif normalized_section == "audit" and entity_type_column:
+        # Restrict governance audit reads to governance entity types via idx_strategy_governance_audit_entity,
+        # skipping multi-GB internal replay/task artifact rows stored in the same append-only table.
+        clauses.append(f"{entity_type_column} IN ('STRATEGY','COMBINATION','SYSTEM')")
     if normalized_key:
         if not entity_key_column:
             raise ValueError("该治理历史分区不支持对象代码筛选")
@@ -29255,12 +29259,24 @@ def governance_history_section_page(
         })
     where = " WHERE " + " AND ".join(page_clauses) if page_clauses else ""
     page_params["fetch_limit"] = page_limit + 1
-    rows = _db_read(
-        f"SELECT {spec['select']} FROM {spec['table']}{where} "
-        f"ORDER BY {timestamp_column} DESC, {id_column} DESC "
-        "LIMIT :fetch_limit",
-        page_params,
-    )
+    if normalized_section == "audit":
+        # Pick top IDs from the covering entity/created_at index before fetching multi-MB payload_json blobs.
+        select_cols = ", ".join(f"a.{col.strip()}" for col in spec["select"].split(","))
+        rows = _db_read(
+            f"SELECT {select_cols} FROM ("
+            f"SELECT {id_column}, {timestamp_column} FROM {spec['table']}{where} "
+            f"ORDER BY {timestamp_column} DESC, {id_column} DESC LIMIT :fetch_limit"
+            f") picked JOIN {spec['table']} a ON a.{id_column}=picked.{id_column} "
+            f"ORDER BY a.{timestamp_column} DESC, a.{id_column} DESC",
+            page_params,
+        )
+    else:
+        rows = _db_read(
+            f"SELECT {spec['select']} FROM {spec['table']}{where} "
+            f"ORDER BY {timestamp_column} DESC, {id_column} DESC "
+            "LIMIT :fetch_limit",
+            page_params,
+        )
     has_more = len(rows) > page_limit
     rows = rows[:page_limit]
     for row in rows:

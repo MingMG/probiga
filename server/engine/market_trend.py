@@ -414,6 +414,7 @@ def build_market_trend(
     daily_closed: bool = True,
     next_trade_date: str | date | None = None,
     index_names: dict[str, str] | None = None,
+    requested_session_closed: bool = True,
 ) -> dict[str, Any]:
     """Build reproducible daily/weekly/monthly index trend states."""
     requested = _as_date(requested_date) or date.today()
@@ -438,7 +439,13 @@ def build_market_trend(
         if overall_latest is not None and cutoff < overall_latest:
             source_status = "stale"
         elif next_trade is not None:
-            source_status = "fresh" if next_trade > requested else "stale"
+            # During an unclosed trading session, the immediately preceding closed session
+            # has next_trade == requested and is still the freshest possible daily close.
+            source_status = (
+                "fresh"
+                if (next_trade > requested or (not requested_session_closed and next_trade == requested))
+                else "stale"
+            )
         else:
             source_status = "fresh" if gap_days <= 3 else "stale"
         index_daily_closed = daily_closed and (

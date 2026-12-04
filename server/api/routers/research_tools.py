@@ -43,14 +43,17 @@ def _scope(day, deadline, count=40):
     if date.fromisoformat(day).isoformat() != day:
         raise ValueError("invalid research date")
     now = datetime.now(SHANGHAI)
-    if day > now.date().isoformat() or (day == now.date().isoformat() and now.hour < 15):
+    today = now.date().isoformat()
+    if day > today:
         raise ValueError("所选交易日尚未收盘")
-    rows = _read(get_engine, """
+    unclosed_today = day == today and now.hour < 15
+    op = "<" if unclosed_today else "<="
+    rows = _read(get_engine, f"""
         SELECT /*+ MAX_EXECUTION_TIME(2000) */ trade_date FROM si_trade_calendar
-        WHERE trade_status=1 AND trade_date<=:day ORDER BY trade_date DESC LIMIT :count
+        WHERE trade_status=1 AND trade_date{op}:day ORDER BY trade_date DESC LIMIT :count
     """, {"day": day, "count": count}, deadline=deadline, limit=count, stage="research-calendar")
     sessions = sorted({str(row["trade_date"])[:10] for row in rows})
-    if not sessions or sessions[-1] != day:
+    if not sessions or (not unclosed_today and sessions[-1] != day):
         raise ValueError("所选日期不是已发布的交易日")
     return now.replace(tzinfo=None), sessions
 
@@ -76,10 +79,13 @@ def _membership(day, deadline):
     return run, [row for row in members if row["industry_type"] in L1_INDUSTRY_TYPES]
 
 
-def _envelope(day, now):
-    return {"trade_date": day, "known_at": datetime.now(SHANGHAI).isoformat(timespec="seconds"),
-            "input_cutoff_at":now.replace(tzinfo=SHANGHAI).isoformat(timespec="seconds"),
-            "evidence_mode": "CURRENT_OBSERVATION", "status": "available"}
+def _envelope(day, now, *, requested_date=None):
+    payload = {"trade_date": day, "known_at": datetime.now(SHANGHAI).isoformat(timespec="seconds"),
+               "input_cutoff_at": now.replace(tzinfo=SHANGHAI).isoformat(timespec="seconds"),
+               "evidence_mode": "CURRENT_OBSERVATION", "status": "available"}
+    if requested_date and requested_date != day:
+        payload["requested_date"] = requested_date
+    return payload
 
 
 def _combine_complete(left, right):
@@ -171,7 +177,9 @@ def _native_partitions(start, end, now, deadline):
 
 def build_seat_observation(day, *, sessions=5, horizon=1, seat=""):
     deadline = monotonic() + 25
+    requested_day = day
     now, calendar = _scope(day, deadline, sessions + 11)
+    day = calendar[-1]
     window = calendar[-sessions:]
     raw = _read(get_engine, """
         SELECT /*+ MAX_EXECUTION_TIME(3000) */ trade_date,stock_code,operate_name,
@@ -244,7 +252,7 @@ def build_seat_observation(day, *, sessions=5, horizon=1, seat=""):
     subjects = {(row["trade_date"], row["stock_code"]) for row in selected_rows if row["buy_amount"] > 0}
     overlap = Counter(row["seat"] for row in disclosures if row["seat"] != selected and row["buy_amount"] > 0
                       and (row["trade_date"], row["stock_code"]) in subjects)
-    return {**_envelope(day, now), "status": "available" if raw else "unavailable",
+    return {**_envelope(day, now, requested_date=requested_day), "status": "available" if raw else "unavailable",
             "selected_seat": selected, "seats": options, "sessions": window,
             "horizon": horizon, "raw_disclosure_count": len(raw), "deduplicated_count": len(disclosures),
             "buy_amount": sum(row["buy_amount"] for row in selected_rows),
@@ -261,7 +269,9 @@ def build_seat_observation(day, *, sessions=5, horizon=1, seat=""):
 
 def build_period_drawdowns(day, *, start, tmt=False):
     deadline = monotonic() + 110
+    requested_day = day
     now, calendar = _scope(day, deadline, 260)
+    day = calendar[-1]
     start = date.fromisoformat(start).isoformat()
     window = [value for value in calendar if value >= start]
     if start > day or not window or (date.fromisoformat(day) - date.fromisoformat(start)).days > 365:
@@ -313,7 +323,7 @@ def build_period_drawdowns(day, *, start, tmt=False):
                "drawdown_pct": (float(row["peak"]) - float(row["last_close"])) / float(row["peak"]) * 100,
                "industry": membership.get(row["stock_code"])} for row in ranked if row["last_close"] is not None]
     output.sort(key=lambda row: (-row["drawdown_pct"], row["stock_code"]))
-    return {**_envelope(day, now), "status":"available" if complete_sample else "unavailable",
+    return {**_envelope(day, now, requested_date=requested_day), "status":"available" if complete_sample else "unavailable",
             "start_date": start, "session_count": len(window), "tmt": tmt, "native_partitions":native_evidence,
             "complete_sample_count": complete_sample, "liquidity_top_count": min(100, complete_sample), "rows": output,
             "method": "完整窗口样本按区间成交额取前100，再按当日QMT一级行业筛选TMT；(区间最高价－所选收盘价)/区间最高价。",
@@ -438,7 +448,9 @@ def _load_breadth_closes(calendar: list[str], now: datetime, deadline: float, *,
 
 def build_industry_breadth(day, *, period=30, days=25):
     deadline = monotonic() + 110
+    requested_day = day
     now, calendar = _scope(day, deadline, period + days - 1)
+    day = calendar[-1]
     if len(calendar) < period:
         raise ValueError("均线所需交易日历不完整")
     n_sessions = len(calendar)
@@ -534,7 +546,7 @@ def build_industry_breadth(day, *, period=30, days=25):
         })
     rows.sort(key=lambda row: (row["breadth_pct"] is None, -(row["breadth_pct"] or 0), row["industry_code"]))
     return {
-        **_envelope(day, now),
+        **_envelope(day, now, requested_date=requested_day),
         "period": period, "days": len(matrix), "requested_days": days,
         "sample_count": latest_row["sample_count"], "above_count": latest_row["above_count"],
         "breadth_pct": latest_row["breadth_pct"],

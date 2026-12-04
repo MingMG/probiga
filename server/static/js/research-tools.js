@@ -121,7 +121,7 @@
         let latest = null, sequence = 0, timer = null;
         function current() {return container.dataset.rtGeneration===generation && (!options.isActive || options.isActive());}
         function shell(body, busy=false) {
-            container.innerHTML='<div class="research-tools"><header><div><h2>'+titles[kind]+'</h2><p>'+(kind==='futures'||kind==='global'&&state.mode==='latest'?'当前观察 · 不按全局历史日期回放':'观察日期 '+escape(date)+' · 公开数据研究')+'</p></div><button type="button" data-rt-refresh'+(busy?' disabled':'')+'>刷新</button></header>'+
+            container.innerHTML='<div class="research-tools"><header><div><h2>'+titles[kind]+'</h2><p>'+(kind==='futures'||kind==='global'&&state.mode==='latest'?'当前观察 · 不按全局历史日期回放':'观察日期 '+escape((latest && latest.trade_date) || date)+' · 公开数据研究')+'</p></div><button type="button" data-rt-refresh'+(busy?' disabled':'')+'>刷新</button></header>'+
                 '<form class="rt-controls">'+controls(kind,state,latest)+'</form>'+body+'</div>';
         }
         async function refresh() {
@@ -135,7 +135,7 @@
             try {
                 const data = await options.request('/api/research/'+path+'?'+query,kind==='drawdowns'||kind==='breadth'?115000:30000,{cache:'no-store'});
                 if (!current() || request!==sequence) return;
-                if (kind!=='futures' && data.trade_date!==date) throw new Error('返回的数据日期与所选日期不一致');
+                if (kind!=='futures' && data.trade_date!==date && !(data.requested_date===date && data.trade_date < date)) throw new Error('返回的数据日期与所选日期不一致');
                 if (data.status==='unavailable') throw new Error('所选范围尚未取得可核验的公开记录');
                 latest=data;
                 if (kind==='seats') state.seat=data.selected_seat;

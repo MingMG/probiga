@@ -396,8 +396,15 @@ def build_market_outlook(
     trade_date: str = "",
 ) -> dict[str, Any]:
     with engine.connect() as connection:
+        now_sh = datetime.now(PRODUCTION_TIMEZONE)
         requested = str(trade_date or "").strip()[:10]
-        target = requested or authoritative_closed_trade_date(connection, now=datetime.now(PRODUCTION_TIMEZONE))
+        closed = authoritative_closed_trade_date(connection, now=now_sh)
+        if not requested:
+            target = closed
+        elif requested == now_sh.date().isoformat() and closed and requested > closed:
+            target = closed
+        else:
+            target = requested
         if not target:
             return {
                 "status": "DATA_BLOCKED",

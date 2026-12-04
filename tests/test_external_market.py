@@ -489,3 +489,10 @@ def test_fifteen_available_quotes_do_not_disable_missing_instrument_recovery(mon
     snapshot = external.fetch_external_market_snapshot(AS_OF)
     assert len(calls) == 26
     assert snapshot["available_count"] == 41 and snapshot["acquisition_status"] == "COMPLETE"
+
+
+def test_twse_uses_nested_trade_price_when_top_level_z_is_dash() -> None:
+    payload = _twse_payload(z="-", t="11:15:55", trade={"z": "2285.0000", "t": "11:15:50", "v": 1})
+    item = external._parse_twse_quote(payload, captured_at=AS_OF)
+    assert item["price"] == 2285.0
+    assert item["market_time"] == "2026-09-11 11:15:50"
