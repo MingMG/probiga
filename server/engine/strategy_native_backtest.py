@@ -116,7 +116,7 @@ def _part(state,kind,day,value):
 
 
 def _start(connection,strategies,days,published,source_hash,*,frozen=None,
-           allocation_policy=None,execution_end_date=None):
+           allocation_policy=None,execution_end_date=None,existing_runs=None):
     from server.trading_v3.config import load_v3_config
     from server.common.strategy_daily_input_window import V3_DAILY_INPUT_SESSIONS
     from server.engine.strategy_rule_replay import ACCOUNT
@@ -128,7 +128,8 @@ def _start(connection,strategies,days,published,source_hash,*,frozen=None,
             or [(item['strategy_key'],item['current_version'],item['version_hash']) for item in frozen['strategies']]!=versions):
         raise ValueError('冻结回测输入与目标策略及来源身份不一致')
     if frozen is None:
-        frozen=next((run for run in read_runs(connection,limit=32) if run['source_hash']==source_hash and run['sessions']==days
+        runs = read_runs(connection,limit=32) if existing_runs is None else existing_runs
+        frozen=next((run for run in runs if run['source_hash']==source_hash and run['sessions']==days
             and [(item['strategy_key'],item['current_version'],item['version_hash']) for item in run['strategies']]==versions),None)
     clock=str(now_shanghai())
     requested=frozen['requested_at'] if frozen else clock
@@ -779,18 +780,22 @@ def submit_native_experiments(engine):
         clock=now_shanghai()
         day=_published_daily_trade_date(connection,authoritative_closed_trade_date(connection,now=clock),clock=clock)
         strategies=_strategies(connection);days,published,source_hash=_inventory(connection,day)
+        existing=read_runs(connection,limit=32)
         submitted=[]
         for family in ('immutable_manifest','immutable_v3_sleeve'):
             group=[item for item in strategies if item['source_kind']==family]
             if group:
                 policies=('FIXED_SHADOW','ADAPTIVE_REGIME') if family=='immutable_v3_sleeve' else ('FIXED_SHADOW',)
                 for policy in policies:
-                    submitted.append(enqueue(connection,_start(connection,group,days,published,source_hash,
-                        allocation_policy=policy)))
+                    state=_start(connection,group,days,published,source_hash,
+                        allocation_policy=policy,existing_runs=existing)
+                    submitted.append(enqueue(connection,state))
+                    if not any(run['run_id']==state['run_id'] for run in existing):
+                        existing.insert(0,state)
     from server.engine.native_opening_research import OPENING_STRATEGIES, enqueue_opening
     if any(item['strategy_key'] in {k for k, _, _ in OPENING_STRATEGIES} for item in strategies):
         with engine.begin() as connection:
-            submitted.extend(enqueue_opening(connection, strategies, days))
+            submitted.extend(enqueue_opening(connection, strategies, days, existing_runs=existing))
     return {'status':'COMPLETE','jobs':submitted,'business_started':False}
 
 

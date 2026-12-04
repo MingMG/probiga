@@ -662,3 +662,42 @@ def test_enqueue_opening_requeues_after_daily_price_receipt_publication(monkeypa
     assert len(captured_hashes) == 2 and captured_hashes[0] != captured_hashes[1]
     assert first[0]['job_id'] != second[0]['job_id']
     engine.dispose()
+
+
+def test_submit_native_experiments_reuses_single_read_runs_scan(monkeypatch):
+    from contextlib import contextmanager
+    from server.engine import native_opening_research as opening
+    from server.engine import native_research_jobs as jobs
+    from server.common import authoritative_market_clock as clock
+
+    class DummyEngine:
+        @contextmanager
+        def begin(self):
+            yield object()
+
+    read_calls = []
+    monkeypatch.setattr(clock, 'authoritative_closed_trade_date', lambda _c, **_kw: '2026-12-04')
+    monkeypatch.setattr(native, '_published_daily_trade_date', lambda _c, day, **_kw: day)
+    monkeypatch.setattr(native, '_strategies', lambda _c: [
+        {'strategy_key': 'short_term', 'source_kind': 'immutable_manifest', 'current_version': 'v1', 'version_hash': 'a' * 64},
+        {'strategy_key': 'trend', 'source_kind': 'immutable_v3_sleeve', 'current_version': 'v1', 'version_hash': 'b' * 64},
+    ])
+    monkeypatch.setattr(native, '_inventory', lambda _c, _d: (['2026-12-04'], {}, 'c' * 64))
+    monkeypatch.setattr(native, 'read_runs', lambda _c, limit=32: (read_calls.append(limit) or []))
+    seen_existing = []
+    monkeypatch.setattr(
+        native, '_start',
+        lambda _c, g, _d, _p, _h, allocation_policy=None, existing_runs=None, **_kw: (
+            seen_existing.append(existing_runs) or {'run_id': f"{g[0]['strategy_key']}-{allocation_policy}"}
+        ),
+    )
+    monkeypatch.setattr(jobs, 'enqueue', lambda _c, state, **_kw: {'job_id': state['run_id'], 'status': 'PENDING'})
+    monkeypatch.setattr(
+        opening, 'enqueue_opening',
+        lambda _c, _s, _d, existing_runs=None: (seen_existing.append(existing_runs) or [{'job_id': 'open-1', 'status': 'PENDING'}]),
+    )
+
+    out = native.submit_native_experiments(DummyEngine())
+    assert out['status'] == 'COMPLETE' and len(out['jobs']) == 4
+    assert read_calls == [32]
+    assert all(item is seen_existing[0] for item in seen_existing) and len(seen_existing[0]) == 3
