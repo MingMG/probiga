@@ -2484,7 +2484,7 @@ tr:hover { background: #f8f9fb; }
   line-height: 1.35;
 }
 .battle-pool-scroll {
-  max-height: 290px;
+  max-height: 245px;
   overflow-y: auto;
   padding-right: 6px;
   scrollbar-width: thin;
@@ -2496,9 +2496,23 @@ tr:hover { background: #f8f9fb; }
   scrollbar-width: thin;
 }
 .battle-pool-divider {
-  margin-top: auto;
-  padding-top: 8px;
-  border-top: 1px dashed #e2e8f0;
+  margin-top: 14px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  border-top: 3px solid #64748b;
+}
+.battle-pool-rule {
+  margin: -4px 0 8px;
+  font-size: 12px;
+  color: #64748b;
+}
+.battle-pool-notice {
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #475569;
 }
 .battle-panel-subhead {
   display: flex;

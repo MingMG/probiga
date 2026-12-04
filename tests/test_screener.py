@@ -529,7 +529,8 @@ def test_intraday_battle_embeds_divergence_support_panel():
     assert "triggerBattleDivergenceScreen" in script
     assert "trackBattleStock" in script
     assert "推荐跟踪账本（有头有尾）" in script
-    assert "分歧承接（防追高）候选" in script
+    assert "盘中机会（不追高）" in script
+    assert "我的策略票池" in script
 
 
 def test_divergence_live_endpoint_uses_auction_threshold_and_filters_chase(monkeypatch):
@@ -849,3 +850,4 @@ def test_battle_compact_layout_places_overview_left1_and_pool_right1():
     assert i_top < i_sim < i_pool < i_scroll < i_track < i_risk < i_sector < i_inflow
     assert ".battle-topbar" in css and ".battle-metric-strip" in css
     assert ".battle-pool-scroll" in css and "overflow-y: auto" in css
+    assert "border-top: 3px solid" in css and "今日均价" in js and "旧批次观察" in js
