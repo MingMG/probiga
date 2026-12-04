@@ -776,3 +776,56 @@ def test_mirror_sim_challenge_ledger_persists_and_marks_to_market(monkeypatch):
         user_saved = client.get("/api/screener/saved").json()
         assert user_saved["total"] == 0
     engine.dispose()
+
+
+def test_battle_mirror_sim_prioritized_and_retained_across_refresh_timeouts():
+    import re
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    js = (Path(__file__).resolve().parents[1] / "server" / "static" / "js" / "app.js").read_text(encoding="utf-8")
+    m_all = re.search(r"function fetchBattle\(silent\).*?Promise\.all\(\[(.*?)\]\)", js, re.S)
+    assert m_all, "fetchBattle Promise.all block not found"
+    calls = [line.strip() for line in m_all.group(1).splitlines() if "fetch" in line]
+    mirror_idx = next(i for i, c in enumerate(calls) if "/api/screener/mirror-sim" in c)
+    monitor_idx = next(i for i, c in enumerate(calls) if "/api/monitor/data" in c)
+    rec_idx = next(i for i, c in enumerate(calls) if "/recommended-stocks" in c)
+    # Must dispatch in the first HTTP/1.1 6-connection wave ahead of slow endpoints.
+    assert mirror_idx < 3
+    assert mirror_idx < monitor_idx
+    assert mirror_idx < rec_idx
+    m_to = re.search(r"/api/screener/mirror-sim['\"],\s*(\d+)", calls[mirror_idx])
+    assert m_to and int(m_to.group(1)) >= 10000
+    assert "lastMirrorSim" in js and "battleFetchInFlight" in js
+
+    node = shutil.which("node")
+    if node:
+        m_fn = re.search(r"(function renderMirrorSimPanel\(simResp\) \{.*?\n        \})", js, re.S)
+        assert m_fn, "renderMirrorSimPanel function not found"
+        harness = f"""
+        function numberValue(v, f) {{ var n = Number(v); return isNaN(n) ? (f || 0) : n; }}
+        function escHtml(s) {{ return String(s == null ? '' : s); }}
+        function fmt(v, d) {{ return Number(v || 0).toFixed(d || 2); }}
+        function pct(v) {{ return Number(v || 0).toFixed(2) + '%'; }}
+        function shortText(v) {{ return String(v || ''); }}
+        function stockInline(c, n) {{ return n || c; }}
+        function actionPill(t) {{ return '[' + t + ']'; }}
+        {m_fn.group(1)}
+        const emptyHtml = renderMirrorSimPanel({{ status: 'empty', data: null }});
+        const timeoutHtml = renderMirrorSimPanel({{}});
+        const staleHtml = renderMirrorSimPanel({{
+            status: 'ok', _stale: true,
+            data: {{ started_at: '2026-12-04 13:35', original_principal: 201079.7, total_nav: 174726.37,
+                     cash: 61282.37, market_value: 113444, vs_start: -343.93, vs_start_pct: -0.2,
+                     vs_principal: -26353.33, vs_principal_pct: -13.11, breakeven_gap: 26353.33,
+                     positions: [{{ stock_code: '300133', stock_name: '华策影视', shares: 9400, cost_price: 9.713, current_price: 7.91, market_value: 74354, pnl_amount: -16948.2, pnl_pct: -18.56 }}],
+                     trades: [] }}
+        }});
+        if (emptyHtml !== '') process.exit(11);
+        if (!timeoutHtml.includes('retryBattleMirrorSim')) process.exit(12);
+        if (!staleHtml.includes('华策影视') || !staleHtml.includes('沿用上次快照')) process.exit(13);
+        console.log('OK');
+        """
+        res = subprocess.run([node, "-e", harness], capture_output=True, text=True, check=False)
+        assert res.returncode == 0, f"node harness failed ({res.returncode}): {res.stderr}"

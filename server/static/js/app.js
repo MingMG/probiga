@@ -3506,6 +3506,10 @@
         var requestSeq = intradayBattleRequestSeq;
         var lastHtml = '';
         var portfolioLivePending = false;
+        var battleFetchInFlight = false;
+        var lastMirrorSim = null;
+        var lastTrackLedger = null;
+        var lastDivergenceLive = null;
         c.innerHTML = '<div class="loading">正在加载盘中作战台...</div>';
 
         function jsonList(value) {
@@ -3690,13 +3694,17 @@
         }
         function renderMirrorSimPanel(simResp) {
             var d = simResp && simResp.status === 'ok' ? simResp.data : null;
-            if (!d) return '';
+            if (!d) {
+                if (simResp && simResp.status === 'empty') return '';
+                return '<div class="battle-panel battle-panel-wide"><div class="battle-panel-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span>实盘镜像模拟挑战（对赌回本） ' + actionPill('纯模拟 · 隔离实盘', 'watch') + '</span><button class="sc-secondary" style="padding:3px 10px;font-size:12px" onclick="window.retryBattleMirrorSim()">立即重试</button></div><div class="battle-empty">模拟挑战账本本次加载超时，下次自动刷新将补回，也可点右侧「立即重试」。</div></div>';
+            }
             var vsStart = numberValue(d.vs_start, 0);
             var vsPrincipal = numberValue(d.vs_principal, 0);
             var positions = Array.isArray(d.positions) ? d.positions : [];
             var trades = Array.isArray(d.trades) ? d.trades : [];
+            var staleBadge = simResp._stale ? ' ' + actionPill('沿用上次快照', 'watch') : '';
             var h = '<div class="battle-panel battle-panel-wide">';
-            h += '<div class="battle-panel-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap"><span>实盘镜像模拟挑战（对赌回本） ' + actionPill('纯模拟 · 隔离实盘', 'watch') + '</span><span style="font-size:12px;font-weight:400">起步 ' + escHtml(d.started_at || '-') + ' · 本金 ' + escHtml(fmt(d.original_principal, 2)) + ' → 现总资产 <strong>' + escHtml(fmt(d.total_nav, 2)) + '</strong> · 可用现金 <strong>' + escHtml(fmt(d.cash, 2)) + '</strong></span></div>';
+            h += '<div class="battle-panel-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap"><span>实盘镜像模拟挑战（对赌回本） ' + actionPill('纯模拟 · 隔离实盘', 'watch') + staleBadge + '</span><span style="font-size:12px;font-weight:400">起步 ' + escHtml(d.started_at || '-') + ' · 本金 ' + escHtml(fmt(d.original_principal, 2)) + ' → 现总资产 <strong>' + escHtml(fmt(d.total_nav, 2)) + '</strong> · 可用现金 <strong>' + escHtml(fmt(d.cash, 2)) + '</strong></span></div>';
             h += '<div class="battle-check-grid" style="margin:6px 0 10px">';
             h += '<div><strong>接手后净变动：</strong><span class="' + (vsStart >= 0 ? 'battle-up' : 'battle-down') + '">' + (vsStart >= 0 ? '+' : '') + escHtml(fmt(vsStart, 2)) + ' (' + pct(d.vs_start_pct || 0) + ')</span></div>';
             h += '<div><strong>相对原投入盈亏：</strong><span class="' + (vsPrincipal >= 0 ? 'battle-up' : 'battle-down') + '">' + (vsPrincipal >= 0 ? '+' : '') + escHtml(fmt(vsPrincipal, 2)) + ' (' + pct(d.vs_principal_pct || 0) + ')</span></div>';
@@ -3933,27 +3941,57 @@
             html += '</section></div>';
             return html;
         }
+        window.retryBattleMirrorSim = function () {
+            fetchBattle(false);
+        };
         function fetchBattle(silent) {
+            if (silent && battleFetchInFlight) return Promise.resolve();
+            battleFetchInFlight = true;
             if (!silent && !lastHtml) c.innerHTML = '<div class="loading">正在加载盘中作战台...</div>';
             return fetchJsonWithTimeout('/market-clock', 3000)
                 .then(function (clock) {
                     applyMarketClock(clock);
                     var activeDate = (clock && clock.ui_trade_date) || d;
                     var recDate = (clock && clock.recommendation_trade_date) || activeDate;
+                    // Dispatch lightweight top panels first so HTTP/1.1 6-connection browsers
+                    // never starve them behind slow /monitor/data or /recommended-stocks queries.
                     return Promise.all([
-                        fetchRawJsonWithTimeout('/api/monitor/data?date=' + encodeURIComponent(activeDate), 7000).catch(function () { return {}; }),
-                        fetchJsonWithTimeout('/sector-rotation?trade_date=' + encodeURIComponent(activeDate) + '&days=10', 7000).catch(function () { return {}; }),
-                        fetchRawJsonWithTimeout('/api/sector/movement?group_by=all', 7000).catch(function () { return {}; }),
-                        fetchJsonWithTimeout('/recommended-stocks?trade_date=' + encodeURIComponent(recDate), 7000).catch(function () { return {}; }),
-                        fetchRawJsonWithTimeout('/api/portfolio/list', 5000).catch(function () { return {}; }),
+                        fetchRawJsonWithTimeout('/api/screener/mirror-sim', 12000).catch(function () { return {}; }),
+                        fetchRawJsonWithTimeout('/api/screener/divergence-live?limit=8', 12000).catch(function () { return {}; }),
+                        fetchRawJsonWithTimeout('/api/screener/track-ledger?limit=20', 12000).catch(function () { return {}; }),
+                        fetchRawJsonWithTimeout('/api/health/qmt-bridge', 8000).catch(function () { return {}; }),
+                        fetchRawJsonWithTimeout('/api/screener/history?preset=divergence_support&limit=10', 10000).catch(function () { return {}; }),
+                        fetchJsonWithTimeout('/sector-rotation?trade_date=' + encodeURIComponent(activeDate) + '&days=10', 8000).catch(function () { return {}; }),
                         fetchRawJsonWithTimeout('/api/v3/stock-pool?trade_date=' + encodeURIComponent(recDate), 12000).catch(function () { return {}; }),
-                        fetchRawJsonWithTimeout('/api/health/qmt-bridge', 5000).catch(function () { return {}; }),
-                        fetchRawJsonWithTimeout('/api/screener/history?preset=divergence_support&limit=10', 7000).catch(function () { return {}; }),
-                        fetchRawJsonWithTimeout('/api/screener/divergence-live?limit=8', 5000).catch(function () { return {}; }),
-                        fetchRawJsonWithTimeout('/api/screener/track-ledger?limit=20', 5000).catch(function () { return {}; }),
-                        fetchRawJsonWithTimeout('/api/screener/mirror-sim', 5000).catch(function () { return {}; })
+                        fetchRawJsonWithTimeout('/api/sector/movement?group_by=all', 10000).catch(function () { return {}; }),
+                        fetchRawJsonWithTimeout('/api/portfolio/list', 10000).catch(function () { return {}; }),
+                        fetchRawJsonWithTimeout('/api/monitor/data?date=' + encodeURIComponent(activeDate), 10000).catch(function () { return {}; }),
+                        fetchJsonWithTimeout('/recommended-stocks?trade_date=' + encodeURIComponent(recDate), 7000).catch(function () { return {}; })
                     ]).then(function (results) {
-                        var strategyEnvelope = results[5] || {};
+                        var mirrorSimRaw = results[0] || {};
+                        var mirrorSimResolved = mirrorSimRaw;
+                        if (mirrorSimRaw && mirrorSimRaw.status === 'ok' && mirrorSimRaw.data) {
+                            lastMirrorSim = mirrorSimRaw;
+                        } else if (mirrorSimRaw && mirrorSimRaw.status === 'empty') {
+                            lastMirrorSim = mirrorSimRaw;
+                        } else if (lastMirrorSim) {
+                            mirrorSimResolved = Object.assign({}, lastMirrorSim, { _stale: true });
+                        }
+                        var divLiveRaw = results[1] || {};
+                        var divLiveResolved = divLiveRaw;
+                        if (divLiveRaw && Array.isArray(divLiveRaw.data) && divLiveRaw.data.length) {
+                            lastDivergenceLive = divLiveRaw;
+                        } else if (lastDivergenceLive && !divLiveRaw.freshness) {
+                            divLiveResolved = lastDivergenceLive;
+                        }
+                        var trackRaw = results[2] || {};
+                        var trackResolved = trackRaw;
+                        if (trackRaw && trackRaw.status === 'ok' && Array.isArray(trackRaw.data)) {
+                            lastTrackLedger = trackRaw;
+                        } else if (lastTrackLedger) {
+                            trackResolved = lastTrackLedger;
+                        }
+                        var strategyEnvelope = results[6] || {};
                         var strategyPool = strategyEnvelope.data || strategyEnvelope || {};
                         var poolTruth = candidateCenterStockPoolTruth(strategyPool, recDate, recDate);
                         var v3Candidates = (Array.isArray(strategyPool.items) ? strategyPool.items : []).filter(function (row) {
@@ -3985,11 +4023,11 @@
                         });
                         return {
                             clock: clock || {},
-                            monitor: results[0] || {},
-                            rotation: results[1] || {},
-                            movement: results[2] || {},
-                            rec: results[3] || {},
-                            portfolio: results[4] || {},
+                            monitor: results[9] || {},
+                            rotation: results[5] || {},
+                            movement: results[7] || {},
+                            rec: results[10] || {},
+                            portfolio: results[8] || {},
                             candidates: {
                                 data: v3Candidates,
                                 formal_current: poolTruth.ready,
@@ -4000,15 +4038,16 @@
                                 run_uid: strategyPool.run_uid || '',
                                 date: strategyPool.trade_date || recDate
                             },
-                            qmt: results[6] || {},
-                            divergence: results[7] || {},
-                            divergenceLive: results[8] || {},
-                            trackLedger: results[9] || {},
-                            mirrorSim: results[10] || {},
+                            qmt: results[3] || {},
+                            divergence: results[4] || {},
+                            divergenceLive: divLiveResolved,
+                            trackLedger: trackResolved,
+                            mirrorSim: mirrorSimResolved,
                         };
                     });
                 })
                 .then(function (data) {
+                    battleFetchInFlight = false;
                     if (requestSeq !== intradayBattleRequestSeq) return;
                     lastHtml = renderBattle(data);
                     c.innerHTML = lastHtml;
@@ -4030,6 +4069,7 @@
                     }
                 })
                 .catch(function (e) {
+                    battleFetchInFlight = false;
                     if (requestSeq !== intradayBattleRequestSeq) return;
                     if (!lastHtml) {
                         c.innerHTML = '<div class="loading" style="color:#e74c3c">盘中作战台加载失败: ' + escHtml(e.message || '网络错误') + '</div>';
