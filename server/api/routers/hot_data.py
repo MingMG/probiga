@@ -1524,7 +1524,7 @@ def _market_clock_latest_data_date(today: str) -> str:
                               WHERE k_type = 1 ORDER BY trade_date DESC LIMIT 1), '1000-01-01'),
                     COALESCE((SELECT MAX(trade_date) FROM sm_stock_snapshot), '1000-01-01'),
                     COALESCE((SELECT MAX(snapshot_date) FROM st_hot_rank_fused), '1000-01-01'),
-                    COALESCE((SELECT MAX(trade_date) FROM sm_stock_capital_flow_daily), '1000-01-01')
+                    COALESCE((SELECT MAX(md) FROM (SELECT MAX(trade_date) AS md FROM sm_stock_capital_flow_daily GROUP BY stock_code) _scfd), '1000-01-01')
                 ) AS d
                 """
             )
@@ -3134,15 +3134,28 @@ def _latest_date(table: str, col: str = "trade_date") -> str:
     cached = _cache_get(cache_key, ttl_seconds=300)
     if cached is not None:
         return cached
-    try:
-        rows = _read_sql(f"SELECT MAX({quote_identifier(col)}) AS md FROM {quote_identifier(table)}", {})
-        if rows and rows[0].get("md"):
-            result = str(rows[0]["md"])
-            _cache_set(cache_key, result)
-            return result
-    except Exception as exc:
-        logger.debug("failed to enrich live rank short names: %s", exc)
-    return date.today().isoformat()
+    with _market_sentiment_key_lock(cache_key):
+        cached = _cache_get(cache_key, ttl_seconds=300)
+        if cached is not None:
+            return cached
+        try:
+            if table == "sm_stock_capital_flow_daily" and col == "trade_date":
+                # Loose index scan on uk_sm_stock_flow_business(stock_code, trade_date) avoids full-table scan.
+                sql = (
+                    "SELECT MAX(md) AS md FROM ("
+                    "SELECT MAX(`trade_date`) AS md FROM `sm_stock_capital_flow_daily` GROUP BY `stock_code`"
+                    ") t"
+                )
+            else:
+                sql = f"SELECT MAX({quote_identifier(col)}) AS md FROM {quote_identifier(table)}"
+            rows = _read_sql(sql, {})
+            if rows and rows[0].get("md"):
+                result = str(rows[0]["md"])
+                _cache_set(cache_key, result)
+                return result
+        except Exception as exc:
+            logger.debug("failed to enrich live rank short names: %s", exc)
+        return date.today().isoformat()
 
 
 def _latest_date_not_after(table: str, requested: str, col: str = "trade_date") -> str:
@@ -3887,13 +3900,7 @@ k.stock_code REGEXP '^(0|60)' AND k.short_name NOT LIKE '%ST%'
 
 
 def _latest_date_inline(table: str, col: str = "trade_date") -> str:
-    try:
-        rows = _read_sql(f"SELECT MAX({quote_identifier(col)}) AS md FROM {quote_identifier(table)}", {})
-        if rows and rows[0].get("md"):
-            return str(rows[0]["md"])
-    except Exception as exc:
-        _record_fallback('_latest_date_inline:2722', exc)
-    return date.today().isoformat()
+    return _latest_date(table, col)
 
 
 @router.get("/hot-data/stock-minute")
