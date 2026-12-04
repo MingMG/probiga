@@ -76,9 +76,17 @@ def enqueue_opening(connection, strategies, days, *, strategy_keys=None):
     members = connection.execute(text("""SELECT snapshot_date,industry_hash,captured_at,quality_status
         FROM qmt_membership_snapshot_run WHERE source='gj_big_qmt_inner' AND snapshot_date BETWEEN :start AND :end
         ORDER BY snapshot_date"""), {'start': days[0], 'end': days[-1]}).mappings()
-    source_hash = canonical_sha256({'opening_publications': published, 'membership': [
-        {k: str(v) for k, v in row.items()} for row in members if str(row['snapshot_date'])[:10] in published
-    ]})
+    from server.common.qmt_datadir_result import RECEIPT_TABLE
+    from server.engine.autonomous_strategy_research import now_shanghai
+    price_receipts = connection.execute(text(f"""SELECT trade_date,run_id,content_sha256,finished_at
+        FROM {RECEIPT_TABLE} WHERE dataset='stock_daily' AND status='COMPLETE'
+        AND trade_date BETWEEN :start AND :end AND finished_at<=:clock ORDER BY trade_date"""),
+        {'start': days[0], 'end': days[-1], 'clock': now_shanghai()}).mappings()
+    source_hash = canonical_sha256({
+        'opening_publications': published,
+        'membership': [{k: str(v) for k, v in row.items()} for row in members if str(row['snapshot_date'])[:10] in published],
+        'price_receipts': [{k: str(v) for k, v in row.items()} for row in price_receipts],
+    })
     queued = []
     for key in targets:
         state = _start(connection, [opening_strategy(strategies, key)], days, published, source_hash)
