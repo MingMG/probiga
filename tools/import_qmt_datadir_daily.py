@@ -95,6 +95,8 @@ DATASET = "stock_daily"
 SOURCE = "qmt_datadir"
 TARGET_TABLE = "sm_stock_kline"
 RECEIPT_TABLE = "qmt_datadir_import_partition"
+# Keep multi-row sm_stock_kline inserts well under MySQL's 300s read_timeout when cold unique-key pages contend with post-close jobs.
+PUBLISH_INSERT_CHUNK_SIZE = 50
 
 
 def _build_sha() -> str:
@@ -933,8 +935,8 @@ def _publish(
             insert_stage = (
                 f"INSERT INTO `{temp_table}` ({columns}) VALUES "
             )
-            for offset in range(0, len(payload), 500):
-                chunk = payload[offset:offset + 500]
+            for offset in range(0, len(payload), PUBLISH_INSERT_CHUNK_SIZE):
+                chunk = payload[offset:offset + PUBLISH_INSERT_CHUNK_SIZE]
                 statement = insert_stage + ",".join(
                     [row_template] * len(chunk)
                 )
@@ -1022,8 +1024,8 @@ def _publish(
             insert_payload = [row for row in payload if row[0] not in existing_codes]
             insert_target = f"INSERT INTO `{TARGET_TABLE}` ({columns}) VALUES "
             inserted_count = 0
-            for offset in range(0, len(insert_payload), 500):
-                chunk = insert_payload[offset:offset + 500]
+            for offset in range(0, len(insert_payload), PUBLISH_INSERT_CHUNK_SIZE):
+                chunk = insert_payload[offset:offset + PUBLISH_INSERT_CHUNK_SIZE]
                 statement = insert_target + ",".join([row_template] * len(chunk))
                 result = connection.exec_driver_sql(
                     statement,
