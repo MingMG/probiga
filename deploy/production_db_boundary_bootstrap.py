@@ -226,7 +226,7 @@ def _parse_option(payload: bytes, expected_user: str) -> None:
     if (
         values["protocol"].casefold() != "tcp"
         or values["host"] != "127.0.0.1"
-        or values["port"] != "13306"
+        or values["port"] != "3306"
         or values["user"] != expected_user
         or PASSWORD.fullmatch(values["password"]) is None
     ):

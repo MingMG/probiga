@@ -20,7 +20,7 @@ SPEC.loader.exec_module(bootstrap)
 
 def option(user: str, password: str = "A" * 64) -> bytes:
     return (
-        "[client]\nprotocol=tcp\nhost=127.0.0.1\nport=13306\n"
+        "[client]\nprotocol=tcp\nhost=127.0.0.1\nport=3306\n"
         f"user={user}\npassword={password}\n"
     ).encode()
 
@@ -35,7 +35,7 @@ def test_strict_option_contract_accepts_only_expected_shape(user: str) -> None:
     with pytest.raises(bootstrap.BoundaryError):
         bootstrap._parse_option(option(user, "short"), user)
     with pytest.raises(bootstrap.BoundaryError):
-        bootstrap._parse_option(option(user).replace(b"13306", b"3306"), user)
+        bootstrap._parse_option(option(user).replace(b"3306", b"13306"), user)
 
 
 def test_env_update_is_unique_and_fail_closed() -> None:
