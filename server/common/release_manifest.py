@@ -291,17 +291,12 @@ def register_runtime_release_manifest(
     manifest: Mapping[str, object],
 ) -> dict[str, str]:
     normalized = validate_release_manifest(manifest)
-    expected_registered = {
-        key: normalized[key]
-        for key in (
-            "release_id",
-            "source_tree_hash",
-            "migration_version",
-            "built_at",
-            "artifact_hash",
-            "manifest_sha256",
-        )
-    }
+    stable_fields = (
+        "release_id",
+        "source_tree_hash",
+        "migration_version",
+        "artifact_hash",
+    )
     select_stmt = text(f"""
         SELECT release_id, source_tree_hash, migration_version, built_at,
                artifact_hash, manifest_sha256
@@ -311,8 +306,9 @@ def register_runtime_release_manifest(
     row = None
     # Both probiga.service and probiga-scheduler.service register the new release
     # concurrently at cutover; check existing first, use INSERT IGNORE to avoid
-    # secondary unique-key ON DUPLICATE KEY UPDATE InnoDB deadlocks, and retry
-    # bounded transient DB errors.
+    # secondary unique-key ON DUPLICATE KEY UPDATE InnoDB deadlocks, read back in
+    # a fresh connection after commit so REPEATABLE READ never observes an empty
+    # pre-commit snapshot, and retry bounded transient DB errors.
     for attempt in range(5):
         params = {**normalized, "registered_at": datetime.now()}
         try:
@@ -344,11 +340,15 @@ def register_runtime_release_manifest(
                              :artifact_hash, :manifest_sha256, :registered_at)
                     """)
                 connection.execute(statement, params)
+            with engine.connect() as connection:
                 row = connection.execute(
                     select_stmt,
                     {"release_id": normalized["release_id"]},
                 ).mappings().first()
-            break
+            if row is not None:
+                break
+            if attempt < 4:
+                time.sleep(0.25 * (attempt + 1))
         except (OperationalError, IntegrityError) as exc:
             last_exc = exc
             if attempt >= 4:
@@ -357,7 +357,13 @@ def register_runtime_release_manifest(
     if row is None and last_exc is not None:
         raise last_exc
     registered = {key: str(value) for key, value in dict(row or {}).items()}
-    if registered != expected_registered:
+    try:
+        validated_registered = validate_release_manifest(
+            {"schema": MANIFEST_SCHEMA, **registered}
+        )
+    except ReleaseManifestError as exc:
+        raise ReleaseManifestError("database release manifest identity differs") from exc
+    if any(validated_registered[field] != normalized[field] for field in stable_fields):
         raise ReleaseManifestError("database release manifest identity differs")
     return normalized
 
