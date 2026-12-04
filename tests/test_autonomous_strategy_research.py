@@ -594,3 +594,33 @@ def test_generated_hypothesis_retains_frozen_paper_and_rejects_invented_citation
     output['proposals'][0]['source_candidate_ids'] = ['b'*64]
     with pytest.raises(ValueError, match='未冻结'):
         research.generate_proposals(packet, engine=None, request_id='test')
+
+
+def test_mysql_audit_state_and_retry_reads_force_entity_index():
+    from types import SimpleNamespace
+    from server.engine import strategy_native_control as control
+
+    seen = []
+
+    class FakeResult:
+        def mappings(self):
+            return self
+
+        def all(self):
+            return []
+
+        def __iter__(self):
+            return iter([])
+
+    class FakeMySQLConn:
+        dialect = SimpleNamespace(name='mysql')
+
+        def execute(self, stmt, params=None):
+            seen.append(str(stmt))
+            return FakeResult()
+
+    conn = FakeMySQLConn()
+    assert research._read_states(conn) == []
+    assert control.read_requests(conn) == []
+    assert len(seen) == 2
+    assert all(sql.count('FORCE INDEX (idx_strategy_governance_audit_entity)') == 2 for sql in seen)

@@ -582,3 +582,49 @@ def test_fast_plan_throttles_checkpoints_and_flushes_at_phase_transition(tmp_pat
     # 10 blocked PLAN days + transitions must not write 2x checkpoints per day.
     assert len(saves) <= 8
     engine.dispose()
+
+
+def test_inventory_uses_covering_and_decision_indexes_on_mysql(monkeypatch):
+    from types import SimpleNamespace
+    from server.engine import autonomous_strategy_research as research
+
+    monkeypatch.setattr(research, '_historical_inventory', lambda _c, _s: (['2026-12-04'], {}))
+    seen = []
+
+    class FakeResult:
+        def __init__(self, value=None):
+            self._value = value
+
+        def mappings(self):
+            return self
+
+        def first(self):
+            return self._value
+
+        def scalar(self):
+            return self._value
+
+        def __iter__(self):
+            return iter(self._value or [])
+
+    class FakeMySQLConn:
+        dialect = SimpleNamespace(name='mysql')
+
+        def execute(self, stmt, params=None):
+            sql = str(stmt)
+            seen.append((sql, dict(params or {})))
+            if 'MIN(stock_code)' in sql:
+                return FakeResult('000001')
+            if 'FROM st_pit_source_coverage' in sql:
+                return FakeResult({'coverage_id': 'c' * 64, 'known_at': '2026-12-04 19:10:43'})
+            return FakeResult([])
+
+    days, published, digest = native._inventory(FakeMySQLConn(), '2026-12-04')
+    assert days == ['2026-12-04'] and published == {} and len(digest) == 64
+    cov_queries = [(sql, p) for sql, p in seen if 'FROM st_pit_source_coverage' in sql]
+    assert len(cov_queries) == 2
+    fin_sql, fin_p = cov_queries[0]
+    ev_sql, ev_p = cov_queries[1]
+    assert fin_p['kind'] == 'finance' and 'FORCE INDEX (idx_pit_coverage_source_known_batch)' in fin_sql
+    assert "watermark_kind='CAPTURED_AT'" in fin_sql
+    assert ev_p['kind'] == 'event' and 'FORCE INDEX (idx_pit_coverage_decision)' in ev_sql
