@@ -628,3 +628,54 @@ def test_fresh_day_daily_publish_skips_temp_table_and_left_join(monkeypatch, tmp
     assert any("INSERT INTO `sm_stock_kline`" in s for s in executed)
     assert not any("CREATE TEMPORARY TABLE" in s for s in executed)
     assert not any("LEFT JOIN `sm_stock_kline`" in s for s in executed)
+
+
+def test_daily_publish_chunks_target_inserts_within_socket_timeout_budget(monkeypatch, tmp_path):
+    insert_batch_sizes = []
+
+    class _Result:
+        def __init__(self, rows=(), rowcount=0):
+            self._rows = rows
+            self.rowcount = rowcount
+
+        def all(self):
+            return list(self._rows)
+
+    class _Conn:
+        def execute(self, _stmt, _params=None):
+            return _Result()
+
+        def exec_driver_sql(self, sql, params=None):
+            if sql.startswith("INSERT INTO `sm_stock_kline`"):
+                rows_in_chunk = len(params) // 24
+                insert_batch_sizes.append(rows_in_chunk)
+                return _Result(rowcount=rows_in_chunk)
+            return _Result()
+
+    monkeypatch.setattr(daily_import, "_daily_transaction", lambda _eng: nullcontext(_Conn()))
+    monkeypatch.setattr(
+        daily_import,
+        "_completion_fingerprint",
+        lambda _conn, **_kw: {"row_count": 120, "code_count": 120, "row_hash": "a" * 64},
+    )
+    monkeypatch.setattr(daily_import, "insert_manifest", lambda _conn, _manifest: None)
+    monkeypatch.setattr(daily_import, "load_daily_manifest", lambda *_a, **_kw: {"manifest_hash": "c" * 64})
+
+    rows = [
+        (f"{600000 + i:06d}", 0, SESSION, Decimal("10"), Decimal("10.1"), Decimal("10.2"), Decimal("9.9"), 100, Decimal("1000"), Decimal("10"), Decimal("0.1"), Decimal("1.0"))
+        for i in range(120)
+    ]
+    daily_import._publish(
+        object(),
+        session=SESSION,
+        rows=rows,
+        covered_codes={r[0] for r in rows},
+        short_names={r[0]: f"股票{i}" for i, r in enumerate(rows)},
+        run_id="run2",
+        source_root=tmp_path,
+        content_sha256="b" * 64,
+        eligible_code_count=120,
+        coverage_manifest={"manifest_hash": "c" * 64, "entities": []},
+    )
+    assert insert_batch_sizes == [50, 50, 20]
+    assert max(insert_batch_sizes) == daily_import.PUBLISH_INSERT_CHUNK_SIZE
