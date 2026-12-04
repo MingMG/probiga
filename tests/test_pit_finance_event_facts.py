@@ -2800,7 +2800,7 @@ def test_finance_seal_lookup_avoids_other_sources_under_read_budget():
     queries = []
 
     def bounded_lookup(connection, _cursor, sql, params, _context, _many):
-        if "SELECT coverage_id, scope_hash, revision_no" not in sql:
+        if "SELECT coverage_id, window_end, known_at" not in sql:
             return
         queries.append(sql)
         driver = connection.connection.driver_connection
@@ -2816,7 +2816,7 @@ def test_finance_seal_lookup_avoids_other_sources_under_read_budget():
 
     class IndexedConnection(original_connect):
         def execute(self, statement, params):
-            if hasattr(statement, "text") and "SELECT coverage_id, scope_hash, revision_no" in statement.text:
+            if hasattr(statement, "text") and "SELECT coverage_id, window_end, known_at" in statement.text:
                 statement = text(statement.text.replace(" FORCE INDEX (", " INDEXED BY ").replace(
                     ") WHERE", " WHERE"))
             return super().execute(statement, params)
@@ -2960,7 +2960,7 @@ def test_finance_seal_read_error_reports_only_stage_and_numeric_errno():
     engine, kwargs = _sealed_common_cutoff_case()
 
     def fail(_connection, _cursor, statement, parameters, _context, _many):
-        if "SELECT coverage_id, scope_hash, revision_no" in statement:
+        if "SELECT coverage_id, window_end, known_at" in statement:
             raise OperationalError(statement, parameters, Exception(2013, "secret connection details"))
 
     event.listen(engine, "before_cursor_execute", fail)
@@ -4203,3 +4203,37 @@ def test_finance_source_validation_resumes_durable_chunks_after_step_deadline(mo
     finally:
         event.remove(engine, 'before_cursor_execute', source_boundary)
         engine.dispose()
+
+
+def test_finance_baseline_skips_payload_read_when_expected_as_of_date_differs():
+    engine, kwargs = _multi_seal_common_cutoff_case()
+    # Record the latest seal's as_of_date, then guard payload_json with a view.
+    baseline = pit_module.load_latest_finance_atomic_batch_baseline(
+        engine, decision_at=kwargs["decision_at"],
+    )
+    actual_day = baseline["as_of_date"]
+    payload_reads = []
+    with engine.begin() as c:
+        physical = SOURCE_COVERAGE_TABLE + "_physical_fast"
+        columns = [r[1] for r in c.exec_driver_sql(f"PRAGMA table_info({SOURCE_COVERAGE_TABLE})")]
+        c.exec_driver_sql(f"ALTER TABLE {SOURCE_COVERAGE_TABLE} RENAME TO {physical}")
+
+        def track_payload(coverage_id, payload):
+            payload_reads.append(coverage_id)
+            return payload
+
+        c.connection.driver_connection.create_function("track_payload", 2, track_payload)
+        projected = ["track_payload(coverage_id,payload_json) AS payload_json"
+                     if name == "payload_json" else name for name in columns]
+        c.exec_driver_sql(f"CREATE VIEW {SOURCE_COVERAGE_TABLE} AS SELECT {','.join(projected)} FROM {physical}")
+    mismatch = pit_module.load_latest_finance_atomic_batch_baseline(
+        engine, decision_at=kwargs["decision_at"], expected_as_of_date="2026-01-02",
+    )
+    assert mismatch == {"as_of_date": actual_day}
+    assert payload_reads == []
+    matched = pit_module.load_latest_finance_atomic_batch_baseline(
+        engine, decision_at=kwargs["decision_at"], expected_as_of_date=actual_day,
+    )
+    assert matched == baseline
+    assert len(payload_reads) >= 1
+    engine.dispose()

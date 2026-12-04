@@ -17,7 +17,9 @@ def plan_v3_day(connection, state, day):
         return {'status': 'BLOCKED', 'reason': '缺少精确日期证券身份和行业快照', 'identity': proof}
     known, target = datetime.fromisoformat(state['requested_at']), date.fromisoformat(day)
     observation = min(known, datetime.combine(target, datetime.max.time()))
-    baseline = load_latest_finance_atomic_batch_baseline(connection.engine, decision_at=observation)
+    baseline = load_latest_finance_atomic_batch_baseline(
+        connection.engine, decision_at=observation, expected_as_of_date=day,
+    )
     if baseline.get('as_of_date') != day:
         return {'status': 'BLOCKED', 'reason': 'PIT_HISTORICAL_FINANCE_BATCH_NOT_FOUND',
                 'identity': proof, 'finance_observation_at': str(observation), 'latest_finance_date': baseline.get('as_of_date')}

@@ -104,3 +104,46 @@ def test_audit_head_budget_allows_15s_under_contention(monkeypatch):
     monkeypatch.setattr(strategy_audit_heads, 'time', SimpleNamespace(monotonic=lambda: 100.0))
     assert strategy_audit_heads._budget(130.0) == 15000
     assert strategy_audit_heads._budget(102.5) == 2500
+
+
+def test_mysql_recent_heads_uses_single_covering_group_by_and_exact_ties(journal):
+    records = []
+    start = datetime(2026, 11, 20)
+    for number in range(40):
+        key = format(number, '064x')
+        for sequence in range(3):
+            records.append({'entity': 'NATIVE_REPLAY', 'key': key,
+                'at': str(start + timedelta(days=number % 5, seconds=sequence // 2)),
+                'action': f'CHECKPOINT_{sequence:08d}', 'id': f'{number:04d}-{sequence}'})
+    with journal.begin() as connection:
+        connection.execute(text('''INSERT INTO st_strategy_governance_audit VALUES (:id,:entity,:key,:at,:action)'''), records)
+    expected = {}
+    for row in records:
+        if row['key'] not in expected or (row['at'], row['action'], row['id']) > (
+                expected[row['key']]['at'], expected[row['key']]['action'], expected[row['key']]['id']):
+            expected[row['key']] = row
+    ordered = sorted(expected.values(), key=lambda row: (row['at'], row['key']), reverse=True)[:8]
+    statements = []
+
+    class MysqlConnection:
+        dialect = SimpleNamespace(name='mysql')
+
+        def __init__(self, inner):
+            self.inner = inner
+
+        def execute(self, statement, params=None):
+            sql = statement.text
+            statements.append(sql)
+            rewritten = sql.replace(' FORCE INDEX (idx_strategy_governance_audit_entity)', '')
+            if ' UNION ALL ' in rewritten:
+                rewritten = ' UNION ALL '.join(
+                    'SELECT * FROM ' + part for part in rewritten.split(' UNION ALL ')
+                )
+            return self.inner.execute(text(rewritten), params or {})
+
+    with journal.connect() as inner:
+        actual = recent_heads(MysqlConnection(inner), 'NATIVE_REPLAY', 8)
+    assert len(statements) == 2
+    assert 'GROUP BY entity_key' in statements[0] and 'DISTINCT' not in statements[0]
+    assert [(row['entity_key'], row['latest_at'], row['action'], row['audit_id']) for row in actual] == [
+        (row['key'], row['at'], row['action'], row['id']) for row in ordered]

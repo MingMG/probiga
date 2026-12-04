@@ -5189,6 +5189,56 @@ def _read_indexed_event_coverage_rows(
     )
 
 
+def _latest_finance_atomic_seal_key(
+    connection,
+    *,
+    decision: datetime,
+    seal_coverage_id: str = "",
+) -> dict[str, Any] | None:
+    """Resolve latest atomic finance seal via covering index before touching LOBs."""
+    mysql = connection.dialect.name == "mysql"
+    index_hint = (
+        " FORCE INDEX (idx_pit_coverage_source_known_batch)"
+        if mysql
+        else ""
+    )
+    params = {
+        "seal_code": FINANCE_ATOMIC_BATCH_CODE,
+        "seal_source": FINANCE_ATOMIC_BATCH_SOURCE,
+        "decision_at": decision,
+        "seal_id": seal_coverage_id,
+    }
+    rows = connection.execute(
+        text(
+            f"SELECT coverage_id, window_end, known_at "
+            f"FROM {SOURCE_COVERAGE_TABLE}{index_hint} "
+            "WHERE fact_kind='finance' AND source=:seal_source "
+            "AND watermark_kind='CAPTURED_AT' AND known_at<=:decision_at "
+            "AND stock_code=:seal_code AND received_at<=:decision_at "
+            "AND (:seal_id='' OR coverage_id=:seal_id) "
+            "ORDER BY known_at DESC LIMIT 2"
+        ),
+        params,
+    ).mappings().all()
+    if not rows:
+        return None
+    if len(rows) > 1 and rows[0]["known_at"] == rows[1]["known_at"]:
+        tied = connection.execute(
+            text(
+                f"SELECT coverage_id, window_end, known_at "
+                f"FROM {SOURCE_COVERAGE_TABLE}{index_hint} "
+                "WHERE fact_kind='finance' AND source=:seal_source "
+                "AND watermark_kind='CAPTURED_AT' AND known_at=:tied_known_at "
+                "AND stock_code=:seal_code AND received_at<=:decision_at "
+                "AND (:seal_id='' OR coverage_id=:seal_id) "
+                "ORDER BY revision_no DESC LIMIT 1"
+            ),
+            {**params, "tied_known_at": rows[0]["known_at"]},
+        ).mappings().first()
+        return dict(tied) if tied is not None else None
+    return dict(rows[0])
+
+
 def _load_latest_finance_atomic_seal_evidence(
     engine: Engine,
     *,
@@ -5212,20 +5262,6 @@ def _load_latest_finance_atomic_seal_evidence(
         # Earlier full-catalog payloads are immutable and were checked when
         # appended. Recheck their links, then load only this snapshot and its
         # explicit parent. Full-history payload auditing remains a separate job.
-        index_hint = (
-            " FORCE INDEX (idx_pit_coverage_source_known_batch)"
-            if connection.dialect.name == "mysql"
-            else ""
-        )
-        key_statement = text(
-            f"SELECT coverage_id, scope_hash, revision_no "
-            f"FROM {SOURCE_COVERAGE_TABLE}{index_hint} "
-            "WHERE fact_kind='finance' AND stock_code=:seal_code "
-            "AND source=:seal_source AND known_at<=:decision_at "
-            "AND received_at<=:decision_at "
-            "AND (:seal_id='' OR coverage_id=:seal_id) "
-            "ORDER BY known_at DESC, revision_no DESC LIMIT 1"
-        )
         mysql = connection.dialect.name == "mysql"
         payload_statement = text(
             f"SELECT {_coverage_payload_columns(mysql)} FROM {SOURCE_COVERAGE_TABLE} "
@@ -5234,12 +5270,11 @@ def _load_latest_finance_atomic_seal_evidence(
 
         with connection.begin():
             try:
-                key_row = connection.execute(key_statement, {
-                    "seal_code": FINANCE_ATOMIC_BATCH_CODE,
-                    "seal_source": FINANCE_ATOMIC_BATCH_SOURCE,
-                    "decision_at": decision,
-                    "seal_id": seal_coverage_id,
-                }).mappings().first()
+                key_row = _latest_finance_atomic_seal_key(
+                    connection,
+                    decision=decision,
+                    seal_coverage_id=seal_coverage_id,
+                )
                 if key_row is None:
                     if seal_coverage_id:
                         raise ValueError("requested finance atomic seal is unavailable at decision time")
@@ -5413,8 +5448,24 @@ def load_latest_finance_atomic_batch_baseline(
     engine: Engine,
     *,
     decision_at: datetime | str,
+    expected_as_of_date: date | str | None = None,
 ) -> dict[str, Any]:
     """Return the latest self-hashed member baseline without a market rescan."""
+
+    if expected_as_of_date is not None:
+        expected_iso = _date_value(expected_as_of_date, required=True).isoformat()
+        decision = normalize_decision_at(decision_at)
+        try:
+            with engine.connect() as connection:
+                key_row = _latest_finance_atomic_seal_key(connection, decision=decision)
+        except OperationalError as exc:
+            exc._pit_read_stage = "finance_seal_history"
+            raise
+        if key_row is None:
+            return {}
+        window_end = str(key_row.get("window_end") or "")[:10]
+        if window_end != expected_iso:
+            return {"as_of_date": window_end}
 
     row, evidence, member_map, _ = _load_latest_finance_atomic_seal_evidence(
         engine,
