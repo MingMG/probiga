@@ -2376,13 +2376,12 @@ tr:hover { background: #f8f9fb; }
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px;
-  align-items: start;
+  align-items: stretch;
 }
-.battle-grid-3 {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 14px;
-  align-items: start;
+.battle-grid-2 > .battle-panel {
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
 }
 .battle-panel {
   align-self: start;
@@ -2398,75 +2397,107 @@ tr:hover { background: #f8f9fb; }
 .battle-panel-full {
   grid-column: 1 / -1;
 }
-.battle-overview-card {
+.battle-topbar {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #fff;
+  border: 1px solid #e5e7eb;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, .04);
 }
-.battle-hero-compact {
-  padding: 12px 14px;
-  gap: 10px;
-  align-items: flex-start;
-  flex-direction: column;
+.battle-hero-slim {
+  padding: 8px 14px;
+  border-radius: 8px;
+  gap: 12px;
+  align-items: center;
   box-shadow: none;
 }
-.battle-hero-compact-head {
-  width: 100%;
+.battle-hero-slim-main {
   display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
+  align-items: baseline;
+  gap: 10px;
   flex-wrap: wrap;
+  min-width: 0;
+  flex: 1;
 }
-.battle-hero-compact h2 {
-  margin: 2px 0 0;
-  font-size: 19px;
+.battle-hero-slim h2 {
+  margin: 0;
+  font-size: 16px;
   line-height: 1.2;
+  white-space: nowrap;
 }
-.battle-hero-compact p {
+.battle-hero-slim p {
+  margin: 0;
   font-size: 12px;
-  line-height: 1.45;
+  line-height: 1.4;
+  max-width: none;
 }
-.battle-hero-compact .battle-hero-meta {
-  gap: 5px;
+.battle-hero-slim .battle-hero-meta {
+  gap: 6px;
+  flex-shrink: 0;
 }
-.battle-hero-compact .battle-hero-meta span {
-  padding: 2px 7px;
+.battle-hero-slim .battle-hero-meta span {
+  padding: 2px 8px;
   font-size: 11px;
 }
-.battle-metric-grid-compact {
+.battle-metric-strip {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 8px;
 }
-.battle-metric-grid-compact .battle-metric {
+.battle-metric-strip .battle-metric {
   min-height: 0;
-  padding: 8px 10px;
+  padding: 6px 10px;
   border-radius: 8px;
   box-shadow: none;
 }
-.battle-metric-grid-compact .battle-metric-label {
+.battle-metric-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 6px;
+}
+.battle-metric-strip .battle-metric-label {
   font-size: 11px;
+  white-space: nowrap;
 }
-.battle-metric-grid-compact .battle-metric-value {
-  margin-top: 3px;
-  font-size: 18px;
+.battle-metric-strip .battle-metric-value {
+  margin-top: 0;
+  font-size: 16px;
+  line-height: 1.15;
 }
-.battle-metric-grid-compact .battle-metric-note {
-  margin-top: 3px;
+.battle-metric-strip .battle-metric-note {
+  margin-top: 2px;
   min-height: 0;
   font-size: 10px;
   line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
-.battle-overview-card .sc-freshness {
+.battle-topbar .sc-freshness {
   margin: 0;
-  padding: 8px 10px;
+  padding: 5px 10px;
   font-size: 11px;
-  line-height: 1.45;
+  line-height: 1.35;
+}
+.battle-pool-scroll {
+  max-height: 290px;
+  overflow-y: auto;
+  padding-right: 6px;
+  scrollbar-width: thin;
+}
+.battle-list-scroll {
+  max-height: 300px;
+  overflow-y: auto;
+  padding-right: 6px;
+  scrollbar-width: thin;
 }
 .battle-pool-divider {
-  margin-top: 12px;
-  padding-top: 10px;
+  margin-top: auto;
+  padding-top: 8px;
   border-top: 1px dashed #e2e8f0;
 }
 .battle-panel-subhead {
@@ -2474,8 +2505,7 @@ tr:hover { background: #f8f9fb; }
   justify-content: space-between;
   align-items: center;
   gap: 8px;
-  margin-bottom: 6px;
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 800;
   color: #334155;
 }
@@ -2887,11 +2917,10 @@ tr:hover { background: #f8f9fb; }
   .battle-metric-grid,
   .battle-grid,
   .battle-grid-2,
-  .battle-grid-3,
   .battle-check-grid {
     grid-template-columns: 1fr;
   }
-  .battle-metric-grid-compact {
+  .battle-metric-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .hunter-grid,
