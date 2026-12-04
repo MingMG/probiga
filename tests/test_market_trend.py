@@ -414,3 +414,34 @@ def test_strategy_center_reuses_daily_market_record_for_original_trend(monkeypat
     assert changed_write["input_hash"] != first_hash
     input_payload = __import__("json").loads(changed_write["input_json"])
     assert input_payload["long_term_market_trend_hash"]
+
+
+def test_intraday_unclosed_requested_date_treats_previous_closed_bar_as_fresh():
+    rows = [
+        row
+        for code in DEFAULT_INDEX_NAMES
+        for row in _business_rows([3000 + index for index in range(100)], code=code)
+    ]
+    cutoff = rows[-1]["trade_date"]
+    next_day = date.fromisoformat(cutoff) + timedelta(days=1)
+    while next_day.weekday() >= 5:
+        next_day += timedelta(days=1)
+    requested = next_day.isoformat()
+
+    intraday = build_market_trend(
+        rows,
+        requested_date=requested,
+        next_trade_date=requested,
+        requested_session_closed=False,
+    )
+    assert intraday["status"] == "ok"
+    assert all(item["source_status"] == "fresh" for item in intraday["indices"])
+
+    closed = build_market_trend(
+        rows,
+        requested_date=requested,
+        next_trade_date=requested,
+        requested_session_closed=True,
+    )
+    assert closed["status"] == "partial"
+    assert all(item["source_status"] == "stale" for item in closed["indices"])

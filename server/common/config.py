@@ -31,8 +31,8 @@ class Settings(BaseSettings):
     api_qmt_live_runtime_enabled: bool = False
     api_scheduler_max_concurrent_tasks: int = 2
     api_scheduler_poll_seconds: int = 60
-    api_mysql_pool_size: int = 3
-    api_mysql_max_overflow: int = 1
+    api_mysql_pool_size: int = 8
+    api_mysql_max_overflow: int = 4
     api_mysql_pool_recycle: int = 1800
     mysql_socket_timeout_seconds: int = 300
     api_slow_request_ms: int = 1500
@@ -184,8 +184,8 @@ def get_api_mysql_pool_config() -> dict[str, int]:
     """Return small-server-friendly pool settings for the FastAPI process."""
     settings = get_settings()
     return {
-        "pool_size": _bounded_int(settings.api_mysql_pool_size, default=3, minimum=1),
-        "max_overflow": _bounded_int(settings.api_mysql_max_overflow, default=1, minimum=0),
+        "pool_size": _bounded_int(settings.api_mysql_pool_size, default=8, minimum=1),
+        "max_overflow": _bounded_int(settings.api_mysql_max_overflow, default=4, minimum=0),
         "pool_recycle": _bounded_int(settings.api_mysql_pool_recycle, default=1800, minimum=300),
     }
 

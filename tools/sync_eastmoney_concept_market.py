@@ -381,8 +381,9 @@ class EastmoneyConceptProvider:
         return self._request_json(
             DIRECTORY_URLS,
             {
-                "fid": "f3",
-                "po": "1",
+                # Sort by stable concept code (f12) instead of live change_pct (f3) so pagination never drifts.
+                "fid": "f12",
+                "po": "0",
                 "pz": page_size,
                 "pn": page,
                 "np": "1",

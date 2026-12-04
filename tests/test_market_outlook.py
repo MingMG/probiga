@@ -191,3 +191,22 @@ def test_market_outlook_does_not_publish_stock_plans_with_ambiguous_pool_identit
     payload = build_market_outlook(engine, trade_date="2026-10-23")
     assert payload["status"] == "READY" and payload["scenarios"]
     assert payload["stocks"] == [] and payload["pool"]["status"] == "BLOCKED"
+
+
+def test_market_outlook_clamps_unclosed_intraday_today_to_latest_closed_session(tmp_path, monkeypatch):
+    from datetime import datetime
+    from server.api.routers import market_outlook as outlook_mod
+
+    engine = _database(tmp_path)
+    intraday_now = datetime(2026, 10, 26, 11, 20, tzinfo=outlook_mod.PRODUCTION_TIMEZONE)
+
+    class _FakeDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return intraday_now if tz is not None else intraday_now.replace(tzinfo=None)
+
+    monkeypatch.setattr(outlook_mod, "datetime", _FakeDateTime)
+    payload = build_market_outlook(engine, trade_date="2026-10-26")
+    assert payload["status"] == "READY"
+    assert payload["trade_date"] == "2026-10-23"
+    assert payload["next_trade_date"] == "2026-10-26"

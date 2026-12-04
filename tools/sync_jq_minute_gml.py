@@ -173,22 +173,21 @@ def _read_codes(
         raw_codes = [str(row[0]).zfill(6) for row in rows]
     else:
         with engine.connect() as conn:
+            latest_date = conn.execute(text("SELECT MAX(trade_date) FROM sm_stock_kline")).scalar()
             rows = conn.execute(
                 text(
                     """
                     SELECT DISTINCT stock_code
                     FROM sm_stock_kline
-                    WHERE trade_date = (
-                        SELECT MAX(trade_date)
-                        FROM sm_stock_kline
-                        WHERE k_type = 1
-                    )
+                    WHERE trade_date = :d
                       AND k_type = 1
+                      AND adjust_type = 0
                       AND stock_code REGEXP '^(0|2|3|6|9)'
                     ORDER BY stock_code
                     """
-                )
-            ).fetchall()
+                ),
+                {"d": latest_date},
+            ).fetchall() if latest_date is not None else []
         raw_codes = [str(row[0]).zfill(6) for row in rows]
         if not raw_codes:
             return _read_codes(engine, universe="si-all", codes="", limit=limit, include_bj=include_bj)

@@ -648,6 +648,36 @@ class DataQualityCheckTest(unittest.TestCase):
         self.assertIn("JOIN (", sqls[0])
         self.assertIn("SELECT batch_id", sqls[0])
 
+    def test_latest_day_count_for_index_minute_uses_indexed_fast_path(self):
+        from sqlalchemy import create_engine, text
+
+        eng = create_engine("sqlite:///:memory:")
+        with eng.begin() as conn:
+            conn.exec_driver_sql("CREATE TABLE sm_index_current (index_code TEXT)")
+            conn.exec_driver_sql(
+                "CREATE TABLE sm_index_minute (index_code TEXT, trade_time TEXT, trade_date TEXT)"
+            )
+            conn.execute(
+                text("INSERT INTO sm_index_current VALUES (:c)"),
+                [{"c": "000001"}, {"c": "399001"}],
+            )
+            conn.execute(
+                text("INSERT INTO sm_index_minute VALUES (:c, :t, :d)"),
+                [
+                    {"c": "000001", "t": "2026-12-02 15:00:00", "d": "2026-12-02"},
+                    {"c": "000001", "t": "2026-12-03 14:59:00", "d": "2026-12-03"},
+                    {"c": "000001", "t": "2026-12-03 15:00:00", "d": "2026-12-03"},
+                    {"c": "399001", "t": "2026-12-03 15:00:00", "d": "2026-12-03"},
+                ],
+            )
+        with patch("tools.data_quality_check.get_kline_engine", return_value=eng):
+            res = data_quality_check._latest_day_count(
+                eng, table="sm_index_minute", date_column="trade_date", entity_column="index_code"
+            )
+        self.assertEqual(res["latest_date"], "2026-12-03")
+        self.assertEqual(res["entity_count"], 2)
+        self.assertEqual(res["row_count"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

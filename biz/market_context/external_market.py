@@ -294,10 +294,18 @@ def _parse_twse_quote(payload: dict[str, Any], *, captured_at: datetime) -> dict
     row = rows[0]
     if row.get("c") != "2330" or row.get("ch") != "2330.tw" or row.get("ex") != "tse":
         raise ValueError("TWSE quote identity differs from tse_2330.tw")
-    price, previous = _number(row.get("z")), _number(row.get("y"))
+    trade_obj = row.get("trade") if isinstance(row.get("trade"), dict) else {}
+    price = _number(row.get("z"))
+    trade_time_str = row.get("t")
+    if price is None or price <= 0:
+        # Between 5-second match ticks TWSE sets top-level z="-" and places the latest actual trade in row["trade"].
+        price = _number(trade_obj.get("z"))
+        if price is not None and price > 0 and trade_obj.get("t"):
+            trade_time_str = trade_obj.get("t")
+    previous = _number(row.get("y"))
     if price is None or price <= 0 or previous is None or previous <= 0:
         raise ValueError("TWSE quote lacks finite positive price or previous close")
-    traded_at = datetime.strptime(f"{row.get('d')} {row.get('t')}", "%Y%m%d %H:%M:%S")
+    traded_at = datetime.strptime(f"{row.get('d')} {trade_time_str}", "%Y%m%d %H:%M:%S")
     market_time = _quote_time(traded_at.replace(tzinfo=SHANGHAI).timestamp(), captured_at=captured_at)
     update_millis = _number(row.get("tlong"))
     updated_at = _quote_time(update_millis / 1000 if update_millis else None, captured_at=captured_at)

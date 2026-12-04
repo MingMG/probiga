@@ -676,3 +676,17 @@ def test_concept_provider_uses_verified_edge_with_bounded_curl(monkeypatch):
     )
     assert command[command.index("--max-time") + 1] == "20"
     assert kwargs["timeout"] == 22
+
+
+def test_concept_directory_page_uses_stable_code_sort_order(monkeypatch):
+    captured = {}
+
+    def fake_request(self, url, params):
+        captured["url"] = url
+        captured["params"] = dict(params)
+        return {"data": {"total": 0, "diff": []}}
+
+    monkeypatch.setattr(market.EastmoneyConceptProvider, "_request_json", fake_request)
+    market.EastmoneyConceptProvider().fetch_directory_page(1, 100)
+    assert captured["params"]["fid"] == "f12"
+    assert captured["params"]["po"] == "0"

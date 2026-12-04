@@ -7,7 +7,7 @@ an inclusive pre-listing period when the daily coverage manifest requests it.
 from __future__ import annotations
 
 from collections import Counter
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time as dt_time, timedelta
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -32,6 +32,9 @@ MAX_CODES = 40
 MAX_QUERY_PAGES = 4
 MAX_DOCUMENTS_PER_CODE = 2
 MAX_DOCUMENT_BYTES = 8 * 1024 * 1024
+MAX_POST_ISSUANCE_DAYS = 30
+_LISTING_DISQUALIFIER = re.compile(r"上市公告书|上市提示性公告|上市交易|上市首日")
+_ABSENCE_KEYS = frozenset({"org_id", "column", "window_start", "window_end", "announcements", "announcements_sha256"})
 _CODE = re.compile(r"(?:证券|股票)\s*代码\s*[:：]\s*([0-9]{6})(?![0-9])")
 _DATE = r"([12][0-9]{3})年([0-9]{1,2})月([0-9]{1,2})日"
 _LISTING = re.compile(
@@ -109,6 +112,67 @@ def _issuance_through(source_text: str, *, stock_code: str) -> str:
     return max(milestones).isoformat()
 
 
+def _absence_digest(items: list[dict[str, str]]) -> str:
+    encoded = json.dumps(items, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return sha256(encoded).hexdigest()
+
+
+def _validate_listing_notice_absence(
+    absence: Any,
+    *,
+    stock_code: str,
+    publication_date: str,
+    announcement_id: str,
+    base_through: str,
+    not_listed_through: str,
+    target_date: str,
+    captured_sh: datetime,
+) -> None:
+    if not isinstance(absence, Mapping) or set(absence.keys()) != _ABSENCE_KEYS:
+        raise ValueError("post-issuance listing absence shape differs")
+    org_id = str(absence.get("org_id") or "")
+    expected_column = "sse" if stock_code.startswith("6") else "szse"
+    window_start = str(absence.get("window_start") or "")
+    window_end = str(absence.get("window_end") or "")
+    items = absence.get("announcements")
+    max_end = (date.fromisoformat(base_through) + timedelta(days=MAX_POST_ISSUANCE_DAYS)).isoformat()
+    if (not _ORG_ID.fullmatch(org_id)
+            or absence.get("column") != expected_column
+            or window_start != publication_date
+            or window_end != not_listed_through
+            or not (base_through < window_end <= max_end)
+            or target_date > window_end
+            or not isinstance(items, list)
+            or not (1 <= len(items) <= MAX_QUERY_PAGES * 30)):
+        raise ValueError("post-issuance listing absence bounds differ")
+    close_cutoff = datetime.combine(
+        date.fromisoformat(window_end), dt_time(15, 0), tzinfo=ZoneInfo("Asia/Shanghai")
+    )
+    if captured_sh < close_cutoff:
+        raise ValueError("post-issuance listing absence was captured before target session close")
+    normalized: list[dict[str, str]] = []
+    anchor_found = False
+    for entry in items:
+        if not isinstance(entry, Mapping) or set(entry.keys()) != {"announcement_id", "publication_date", "title"}:
+            raise ValueError("post-issuance announcement entry shape differs")
+        eid = str(entry.get("announcement_id") or "").strip()
+        epd = str(entry.get("publication_date") or "").strip()
+        title = str(entry.get("title") or "").strip()
+        if not eid or not title or len(title) > 300:
+            raise ValueError("post-issuance announcement entry invalid")
+        date.fromisoformat(epd)
+        if not (window_start <= epd <= window_end):
+            raise ValueError("post-issuance announcement date outside window")
+        compact_title = re.sub(r"\s+", "", title)
+        if _LISTING_DISQUALIFIER.search(compact_title) or _LISTING_TITLE.search(compact_title):
+            raise ValueError("listing disclosure present in post-issuance inventory")
+        if eid == announcement_id and epd == publication_date:
+            anchor_found = True
+        normalized.append({"announcement_id": eid, "publication_date": epd, "title": title})
+    if not anchor_found or absence.get("announcements_sha256") != _absence_digest(normalized):
+        raise ValueError("post-issuance listing absence anchor or seal differs")
+
+
 def _issuance_document_text(raw: bytes) -> str:
     # Offering notices may append thousands of pages of allocation tables.
     # Only their opening terms can establish the issuer, subscription and payment.
@@ -158,12 +222,27 @@ def validate_official_listing_evidence(value: Mapping[str, Any], *, stock_code: 
     if result["schema"] == ISSUANCE_SCHEMA:
         through = _issuance_through(text, stock_code=stock_code)
         captured = datetime.fromisoformat(str(result.get("captured_at") or ""))
-        if (captured.tzinfo is None or captured.utcoffset() is None
-                or captured.astimezone(ZoneInfo("Asia/Shanghai")).date().isoformat() < match.group(1)
-                or "listing_date" in result or result.get("not_listed_through") != through
-                or through < target_date
+        if captured.tzinfo is None or captured.utcoffset() is None:
+            raise ValueError("target date is outside the proven IPO issuance period")
+        captured_sh = captured.astimezone(ZoneInfo("Asia/Shanghai"))
+        if (captured_sh.date().isoformat() < match.group(1)
+                or "listing_date" in result
                 or parsed.netloc != "static.cninfo.com.cn"
                 or result.get("announcement_id") != parsed.path.rsplit("/", 1)[1].split(".")[0]):
+            raise ValueError("target date is outside the proven IPO issuance period")
+        if "listing_notice_absence" in result:
+            _validate_listing_notice_absence(
+                result["listing_notice_absence"],
+                stock_code=stock_code,
+                publication_date=match.group(1),
+                announcement_id=str(result["announcement_id"]),
+                base_through=through,
+                not_listed_through=str(result.get("not_listed_through") or ""),
+                target_date=target_date,
+                captured_sh=captured_sh,
+            )
+            return result
+        if result.get("not_listed_through") != through or through < target_date:
             raise ValueError("target date is outside the proven IPO issuance period")
         return result
     listing = listing_date_from_text(text, stock_code=stock_code)
@@ -207,6 +286,68 @@ def _json(raw: bytes, stage: str):
         return json.loads(raw)
     except (ValueError, UnicodeError):
         raise OfficialListingEvidenceError(stage, "invalid_json") from None
+
+
+def _fetch_listing_notice_absence(
+    session,
+    *,
+    code: str,
+    org_id: str,
+    column: str,
+    pub_date: str,
+    target_date: str,
+    issuance_announcement_id: str,
+    deadline: float,
+) -> dict[str, Any] | None:
+    """Confirm via CNINFO's unfiltered issuer inventory that no listing notice exists through target_date."""
+    announcements = []
+    for page in range(1, MAX_QUERY_PAGES + 1):
+        stage = "post_issuance_inventory"
+        fields = {
+            "pageNum": str(page), "pageSize": "30", "column": column, "tabName": "fulltext",
+            "stock": f"{code},{org_id}", "seDate": f"{pub_date}~{target_date}",
+            "sortName": "time", "sortType": "desc", "isHLtitle": "false",
+        }
+        payload = _json(_fetch(session, "POST", BASE + "/new/hisAnnouncement/query",
+                               deadline=deadline, stage=stage, cap=2 * 1024 * 1024, data=fields), stage)
+        if not isinstance(payload, dict) or not isinstance(payload.get("announcements") or [], list):
+            raise OfficialListingEvidenceError(stage, "inventory_shape_differs")
+        announcements.extend(payload.get("announcements") or [])
+        if not payload.get("hasMore"):
+            break
+    else:
+        return None
+    seen: dict[tuple[str, str, str], dict[str, str]] = {}
+    for row in announcements:
+        if not isinstance(row, dict) or row.get("secCode") != code or str(row.get("orgId")) != str(org_id):
+            continue
+        adjunct = str(row.get("adjunctUrl") or "")
+        doc_match = _DOCUMENT.fullmatch("/" + adjunct)
+        if doc_match is None:
+            continue
+        row_pub = doc_match.group(1)
+        if not (pub_date <= row_pub <= target_date):
+            continue
+        eid = str(row.get("announcementId") or "").strip()
+        title = str(row.get("announcementTitle") or "").strip()
+        if not eid or not title or len(title) > 300:
+            continue
+        compact_title = re.sub(r"\s+", "", title)
+        if _LISTING_DISQUALIFIER.search(compact_title) or _LISTING_TITLE.search(compact_title):
+            return None
+        key = (row_pub, eid, title)
+        seen[key] = {"announcement_id": eid, "publication_date": row_pub, "title": title}
+    items = [seen[key] for key in sorted(seen)]
+    if not any(item["announcement_id"] == issuance_announcement_id and item["publication_date"] == pub_date for item in items):
+        return None
+    return {
+        "org_id": str(org_id),
+        "column": column,
+        "window_start": pub_date,
+        "window_end": target_date,
+        "announcements": items,
+        "announcements_sha256": _absence_digest(items),
+    }
 
 
 def _load_in_process(codes: list[str], *, target_date: str,
@@ -262,7 +403,7 @@ def _load_in_process(codes: list[str], *, target_date: str,
                 announcements = []
                 for page in range(1, MAX_QUERY_PAGES + 1):
                     stage = "announcement_inventory"
-                    lookback = 14 if issuance else 45
+                    lookback = 30 if issuance else 45
                     fields = {"pageNum": str(page), "pageSize": "30", "column": column, "tabName": "fulltext",
                               "stock": scoped, "seDate": f"{target-timedelta(days=lookback)}~{target}"}
                     if market != "bj" or issuance:
@@ -300,8 +441,30 @@ def _load_in_process(codes: list[str], *, target_date: str,
                                 source_text = _issuance_document_text(raw)
                                 through = _issuance_through(source_text, stock_code=code)
                                 if through < target_date:
-                                    continue
-                                identity = dict(schema=ISSUANCE_SCHEMA, not_listed_through=through)
+                                    max_end = (date.fromisoformat(through) + timedelta(days=MAX_POST_ISSUANCE_DAYS)).isoformat()
+                                    now_sh = datetime.now(ZoneInfo("Asia/Shanghai")).replace(microsecond=0)
+                                    close_cutoff = datetime.combine(target, dt_time(15, 0), tzinfo=ZoneInfo("Asia/Shanghai"))
+                                    if target_date > max_end or identities is None or now_sh < close_cutoff:
+                                        continue
+                                    absence = _fetch_listing_notice_absence(
+                                        session,
+                                        code=code,
+                                        org_id=str(identities[code]["orgId"]),
+                                        column=column,
+                                        pub_date=match.group(1),
+                                        target_date=target_date,
+                                        issuance_announcement_id=str(row.get("announcementId") or ""),
+                                        deadline=deadline,
+                                    )
+                                    if absence is None:
+                                        continue
+                                    identity = dict(
+                                        schema=ISSUANCE_SCHEMA,
+                                        not_listed_through=target_date,
+                                        listing_notice_absence=absence,
+                                    )
+                                else:
+                                    identity = dict(schema=ISSUANCE_SCHEMA, not_listed_through=through)
                             else:
                                 source_text = extract_document_text(raw)
                                 listing = listing_date_from_text(source_text, stock_code=code)

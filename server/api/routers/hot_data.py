@@ -463,7 +463,18 @@ def _market_trend_result_uncached(normalized_date: str, cache_key: str) -> dict:
     today_text = now_dt.date().isoformat()
     daily_closed = bool(latest_date and latest_date < today_text)
     daily_close_basis = "latest_index_date_before_today" if daily_closed else ""
-    if latest_date == today_text:
+    requested_session_closed = True
+    if normalized_date == today_text:
+        expected_trade_date = _market_clock_trade_date_from_calendar(today_text)
+        phase, _phase_label, _is_intraday = _market_phase(
+            now_dt,
+            expected_trade_date == today_text,
+        )
+        requested_session_closed = phase == "postmarket"
+        if latest_date == today_text:
+            daily_closed = requested_session_closed
+            daily_close_basis = f"market_clock:{phase}"
+    elif latest_date == today_text:
         expected_trade_date = _market_clock_trade_date_from_calendar(today_text)
         phase, _phase_label, _is_intraday = _market_phase(
             now_dt,
@@ -481,6 +492,7 @@ def _market_trend_result_uncached(normalized_date: str, cache_key: str) -> dict:
         generated_at=datetime.now(),
         daily_closed=daily_closed,
         next_trade_date=next_trade_date,
+        requested_session_closed=requested_session_closed,
     )
     result["source"]["calendar_table"] = "si_trade_calendar"
     result["source"]["next_effective_trade_date"] = next_trade_date
@@ -2124,6 +2136,78 @@ def _capital_flow_daily_time(trade_date: str) -> str:
     return f"{trade_date} 15:00:00"
 
 
+def _capital_flow_intraday_min_rows(
+    trade_date: str,
+    sort: str,
+    top: int,
+    stock_code: str = "",
+) -> tuple[list[dict], str]:
+    """Read the latest intraday minute capital-flow snapshot persisted by the fast collector."""
+    order = "DESC" if sort != "asc" else "ASC"
+    day_start = f"{trade_date} 09:00:00"
+    day_end = f"{trade_date} 15:30:00"
+    latest_rows = _read_sql(
+        """
+        SELECT MAX(t) AS latest_time FROM (
+            SELECT MAX(trade_time) AS t FROM sm_stock_capital_flow_min
+            WHERE stock_code = '000001' AND trade_time BETWEEN :s AND :e
+            UNION ALL
+            SELECT MAX(trade_time) AS t FROM sm_stock_capital_flow_min
+            WHERE stock_code = '600519' AND trade_time BETWEEN :s AND :e
+            UNION ALL
+            SELECT MAX(trade_time) AS t FROM sm_stock_capital_flow_min
+            WHERE stock_code = '300750' AND trade_time BETWEEN :s AND :e
+        ) m
+        """,
+        {"s": day_start, "e": day_end},
+    )
+    latest_time = str((latest_rows[0] if latest_rows else {}).get("latest_time") or "")[:19]
+    if not latest_time:
+        return [], ""
+    params: dict[str, Any] = {"d": trade_date, "t": latest_time}
+    where = "trade_date = :d AND trade_time = :t"
+    code_kw = stock_code.strip()
+    if code_kw:
+        where += " AND stock_code LIKE :c"
+        params["c"] = f"%{code_kw}%"
+    limit_sql = f" LIMIT {int(top)}" if top > 0 else ""
+    rows = _read_sql(
+        f"""
+        SELECT stock_code, trade_date, trade_time,
+               main_net_inflow, max_net_inflow, lg_net_inflow,
+               mid_net_inflow, sm_net_inflow, data_source
+        FROM sm_stock_capital_flow_min
+        WHERE {where}
+        ORDER BY main_net_inflow {order}
+        {limit_sql}
+        """,
+        params,
+    )
+    if not rows:
+        return [], ""
+    codes = sorted({str(r.get("stock_code") or "").strip() for r in rows if str(r.get("stock_code") or "").strip()})
+    placeholders, code_params = _sql_in_params(codes, "rtflow_code_")
+    name_rows = _read_sql(
+        f"SELECT stock_code, short_name FROM si_all_code WHERE stock_code IN ({placeholders})",
+        code_params,
+    )
+    quote_rows = _read_sql(
+        f"SELECT stock_code, short_name, price, change_pct, amount FROM sm_stock_current WHERE stock_code IN ({placeholders})",
+        code_params,
+    )
+    names = {str(r.get("stock_code") or "").strip(): r.get("short_name") or "" for r in name_rows}
+    quotes = {str(r.get("stock_code") or "").strip(): r for r in quote_rows}
+    for row in rows:
+        code = str(row.get("stock_code") or "").strip()
+        q = quotes.get(code, {})
+        row["short_name"] = q.get("short_name") or names.get(code, "")
+        row["price"] = q.get("price")
+        row["change_pct"] = q.get("change_pct")
+        row["amount"] = q.get("amount")
+        row["source"] = row.get("data_source") or "intraday_flow_min"
+    return rows, latest_time
+
+
 @router.get("/hot-data/capital-flow")
 def capital_flow(
     trade_date: str = Query(default_factory=lambda: date.today().isoformat()),
@@ -2134,13 +2218,31 @@ def capital_flow(
     try:
         mode = _portfolio_market_mode()
         live_error = ""
-        if mode == "intraday":
+        today_str = date.today().isoformat()
+        if mode == "intraday" and (not trade_date or str(trade_date)[:10] == today_str):
+            try:
+                db_rows, db_time = _capital_flow_intraday_min_rows(today_str, sort, top, stock_code)
+                if db_rows:
+                    return {
+                        "date": today_str,
+                        "data": db_rows,
+                        "total": len(db_rows),
+                        "sort": sort,
+                        "top": top,
+                        "mode": "intraday",
+                        "mode_label": "盘中实时",
+                        "source": "intraday_flow_min",
+                        "snapshot_at": db_time,
+                        "data_time": db_time,
+                    }
+            except Exception as e:
+                live_error = str(e)[:200]
             try:
                 rows = _fetch_live_capital_flow_rank(sort, top, stock_code)
                 if rows:
                     snapshot_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                     return {
-                        "date": date.today().isoformat(),
+                        "date": today_str,
                         "data": rows,
                         "total": len(rows),
                         "sort": sort,

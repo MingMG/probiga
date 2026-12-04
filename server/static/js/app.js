@@ -369,7 +369,7 @@
                 return clock;
             })
             .catch(function () {
-                return fetchJsonWithTimeout('/latest-trade-date', 3000).then(function (res) {
+                return fetchJsonWithTimeout('/latest-trade-date', 8000).then(function (res) {
                     var fallback = { phase_label: '未知', ui_trade_date: res.latest_date || localDateString(new Date()), latest_data_date: res.latest_date || '' };
                     applyMarketClock(fallback);
                     return fallback;
@@ -386,7 +386,7 @@
             return Promise.resolve(MARKET_CLOCK);
         }
         var wasTrading = isTradingTime();
-        window._marketClockRefreshInFlight = fetchJsonWithTimeout('/market-clock', 3000)
+        window._marketClockRefreshInFlight = fetchJsonWithTimeout('/market-clock', 8000)
             .then(function(clock) {
                 MARKET_CLOCK = clock || null;
                 MARKET_CLOCK_REFRESHED_AT = Date.now();
@@ -7300,13 +7300,16 @@
             return loadBroadEtfFlowPage(d, c);
         },
         'seat-observation': function (d,c) {
-            return window.ResearchTools.load('seats',d,c,{request:fetchRawJsonWithTimeout,stock:window.openStockDetail,isActive:function(){return activeTabId()==='seat-observation';}});
+            var target = tradingModuleDateMode(d) === 'DEFAULT' ? (recommendationDateValue() || d) : d;
+            return window.ResearchTools.load('seats',target,c,{request:fetchRawJsonWithTimeout,stock:window.openStockDetail,isActive:function(){return activeTabId()==='seat-observation';}});
         },
         'period-drawdowns': function (d,c) {
-            return window.ResearchTools.load('drawdowns',d,c,{request:fetchRawJsonWithTimeout,stock:window.openStockDetail,isActive:function(){return activeTabId()==='period-drawdowns';}});
+            var target = tradingModuleDateMode(d) === 'DEFAULT' ? (recommendationDateValue() || d) : d;
+            return window.ResearchTools.load('drawdowns',target,c,{request:fetchRawJsonWithTimeout,stock:window.openStockDetail,isActive:function(){return activeTabId()==='period-drawdowns';}});
         },
         'industry-breadth': function (d,c) {
-            return window.ResearchTools.load('breadth',d,c,{request:fetchRawJsonWithTimeout,stock:window.openStockDetail,isActive:function(){return activeTabId()==='industry-breadth';}});
+            var target = tradingModuleDateMode(d) === 'DEFAULT' ? (recommendationDateValue() || d) : d;
+            return window.ResearchTools.load('breadth',target,c,{request:fetchRawJsonWithTimeout,stock:window.openStockDetail,isActive:function(){return activeTabId()==='industry-breadth';}});
         },
         'macro-release': function (d,c) {
             return window.ResearchTools.load('macro',d,c,{request:fetchRawJsonWithTimeout,isActive:function(){return activeTabId()==='macro-release';}});
@@ -7349,7 +7352,8 @@
             loadRecommendedPage(d || currentDateValue(), c);
         },
         'market-outlook': function (d, c) {
-            return window.MarketOutlook.load(d || recommendationDateValue() || currentDateValue(), c);
+            var target = tradingModuleDateMode(d) === 'DEFAULT' ? '' : d;
+            return window.MarketOutlook.load(target, c);
         },
         'market-stage': function (d, c) {
             var target = tradingModuleDateMode(d) === 'DEFAULT' ? '' : d;

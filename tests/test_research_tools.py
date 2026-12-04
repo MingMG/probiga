@@ -313,3 +313,45 @@ const request=async url=>{
 '''.replace("PATH",json.dumps(str(path)))
     result=subprocess.run([node,"-e",body],capture_output=True,text=True,encoding="utf-8",timeout=10)
     assert result.returncode == 0,result.stdout+result.stderr
+
+
+def test_intraday_today_resolves_to_previous_closed_session_and_ui_accepts_it(database, monkeypatch):
+    engine, days = database
+    intraday_day = "2026-11-19"
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO si_trade_calendar VALUES (:day,1)"), {"day": intraday_day})
+        conn.execute(text("INSERT INTO st_a_list_info VALUES (:day,:code,:seat,:buy,0,:reason)"), [
+            {"day": DAY, "code": "000001", "seat": "公开营业部", "buy": 50, "reason": "涨幅榜"},
+        ])
+        quote(conn, "000001", DAY, 100)
+
+    class _FakeDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            base = datetime(2026, 11, 19, 11, 0, tzinfo=tools.SHANGHAI)
+            return base.astimezone(tz) if tz is not None else base.replace(tzinfo=None)
+
+    monkeypatch.setattr(tools, "datetime", _FakeDateTime)
+    result = tools.build_seat_observation(intraday_day)
+    assert result["status"] == "available"
+    assert result["trade_date"] == DAY
+    assert result["requested_date"] == intraday_day
+
+    node = shutil.which("node")
+    if node:
+        path = Path(__file__).resolve().parents[1] / "server/static/js/research-tools.js"
+        body = r'''
+const assert=require('node:assert/strict');
+const tools=require(PATH), container={dataset:{},innerHTML:''};
+const request=async()=>({trade_date:'2026-11-18',requested_date:'2026-11-19',status:'available',
+ known_at:'2026-11-19 11:00:00',selected_seat:'S',seats:[{seat:'S',buy_amount:1}],
+ security_count:1,buy_amount:1,sell_amount:0,mature_count:0,positive_ratio_pct:null,
+ mean_change_pct:null,median_change_pct:null,distribution:[],co_disclosures:[],rows:[]});
+(async()=>{
+ await tools.load('seats','2026-11-19',container,{request});
+ assert.match(container.innerHTML,/观察日期 2026-11-18/);
+ assert.ok(!container.innerHTML.includes('rt-error'));
+})().catch(error=>{console.error(error);process.exitCode=1;});
+'''.replace("PATH", json.dumps(str(path)))
+        proc = subprocess.run([node, "-e", body], capture_output=True, text=True, encoding="utf-8", timeout=10)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
