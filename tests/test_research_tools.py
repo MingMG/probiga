@@ -441,3 +441,50 @@ def test_capital_flow_daily_latest_date_uses_loose_index_scan_and_cache(monkeypa
     assert hot_data._latest_date_inline("sm_stock_capital_flow_daily", "trade_date") == "2026-12-03"
     assert len(hd_sql) == 1
     assert "GROUP BY `stock_code`" in hd_sql[0]
+
+
+def test_post_close_capital_flow_prefers_indexed_minute_snapshot_and_avoids_redundant_daily_scans(monkeypatch):
+    from server.api.routers import hot_data
+
+    ram_cache: dict[str, object] = {}
+    monkeypatch.setattr(hot_data, "_cache_get", lambda k, ttl_seconds=0: ram_cache.get(k))
+    monkeypatch.setattr(hot_data, "_cache_set", lambda k, v: ram_cache.__setitem__(k, v))
+    monkeypatch.setattr(hot_data, "_portfolio_market_mode", lambda: "post_close")
+    monkeypatch.setattr(hot_data, "_portfolio_close_trade_date", lambda: "2026-12-04")
+    monkeypatch.setattr(hot_data, "_latest_date", lambda table, col="trade_date": "2026-12-02")
+
+    min_calls: list[str] = []
+    monkeypatch.setattr(
+        hot_data,
+        "_capital_flow_intraday_min_rows",
+        lambda td, sort, top, stock_code="": (
+            min_calls.append(td),
+            ([{"stock_code": "000001", "main_net_inflow": 123.0}], "2026-12-04 15:00:00"),
+        )[1],
+    )
+    res1 = hot_data.capital_flow(trade_date="2026-12-04", sort="desc", top=50, stock_code="")
+    res2 = hot_data.capital_flow(trade_date="2026-12-04", sort="desc", top=50, stock_code="")
+    assert res1["date"] == "2026-12-04"
+    assert res1["source"] == "intraday_flow_min"
+    assert res2 == res1
+    assert len(min_calls) == 1
+
+    # When minute snapshot is empty, daily fallback skips empty target scan + _fallback_date + _capital_flow_daily_time.
+    ram_cache.clear()
+    monkeypatch.setattr(hot_data, "_capital_flow_intraday_min_rows", lambda *a, **kw: ([], ""))
+    monkeypatch.setattr(hot_data, "_fallback_date", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not call _fallback_date")))
+    monkeypatch.setattr(hot_data, "_capital_flow_daily_time", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not call _capital_flow_daily_time")))
+    seen_daily_dates: list[str] = []
+
+    def fake_read_sql(sql, params=None):
+        if "FROM sm_stock_capital_flow_daily" in sql:
+            seen_daily_dates.append(str((params or {}).get("d")))
+            return [{"stock_code": "000001", "trade_date": "2026-12-02", "main_net_inflow": 50.0, "etl_sync_at": "2026-12-02 18:01:00"}]
+        return []
+
+    monkeypatch.setattr(hot_data, "_read_sql", fake_read_sql)
+    res3 = hot_data.capital_flow(trade_date="2026-12-04", sort="desc", top=50, stock_code="")
+    assert res3["date"] == "2026-12-02"
+    assert res3["fallback"] is True
+    assert res3["data_time"] == "2026-12-02 18:01:00"
+    assert seen_daily_dates == ["2026-12-02"]
