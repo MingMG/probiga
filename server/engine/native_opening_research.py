@@ -56,7 +56,7 @@ def select_before_open(days, rows):
     return {day: item[1] for day, item in selected.items()}
 
 
-def enqueue_opening(connection, strategies, days, *, strategy_keys=None):
+def enqueue_opening(connection, strategies, days, *, strategy_keys=None, existing_runs=None):
     from server.engine.native_research_jobs import enqueue
     from server.engine.strategy_native_backtest import _start
     available = {item['strategy_key'] for item in strategies if item.get('source_kind') == 'immutable_manifest'}
@@ -89,6 +89,9 @@ def enqueue_opening(connection, strategies, days, *, strategy_keys=None):
     })
     queued = []
     for key in targets:
-        state = _start(connection, [opening_strategy(strategies, key)], days, published, source_hash)
+        kwargs = {'existing_runs': existing_runs} if existing_runs is not None else {}
+        state = _start(connection, [opening_strategy(strategies, key)], days, published, source_hash, **kwargs)
         queued.append(enqueue(connection, state, requested_by=f"{key.replace('_', '-')}-opening-research"))
+        if existing_runs is not None and not any(run['run_id'] == state['run_id'] for run in existing_runs):
+            existing_runs.insert(0, state)
     return queued

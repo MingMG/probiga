@@ -124,8 +124,8 @@ def load_sealed_finance_facts(
             keys=special_ids, stage="finance-sealed-special-coverage",
         )
         ordinary_ids = sorted(by_coverage_id.keys() - special_ids)
-        for offset in range(0, len(ordinary_ids), 15):
-            ids = ordinary_ids[offset:offset + 15]
+        for offset in range(0, len(ordinary_ids), 20):
+            ids = ordinary_ids[offset:offset + 20]
             rows = read_rows(
                 connection,
                 "coverage_id,scope_hash,stock_code,fact_kind,source,coverage_status,result_count,"
@@ -413,13 +413,49 @@ def load_sealed_finance_facts(
             reasons[code] = ""
         return ordinary_bindings
 
-    def load_checkpointed_chunk(connection, chunk):
+    def _read_many_cached(generation: str, keys: list[str]) -> dict[str, Any]:
+        if not keys:
+            return {}
+        from server.common.formal_analysis_prefetch import read_prefetched_checkpoint
+
+        bind = getattr(formal_store, "_bind", None)
+        found: dict[str, Any] = {}
+        missing: list[str] = []
+        for k in keys:
+            hit = read_prefetched_checkpoint(bind, generation, "finance_issuer_facts", k) if bind is not None else None
+            if hit is not None:
+                found[k] = hit
+            else:
+                missing.append(k)
+        if missing:
+            found.update(formal_store.get_many(generation, "finance_issuer_facts", missing))
+        return found
+
+    pending_formal: dict[str, Any] = {}
+    pending_baseline: dict[str, Any] = {}
+
+    def _flush_checkpoints() -> None:
         if formal_store is None:
-            load_chunk(connection, chunk)
             return
+        from server.common.formal_analysis_store import FormalAnalysisConflict
+
+        if pending_formal:
+            batch = dict(pending_formal)
+            pending_formal.clear()
+            formal_store.put_many(formal_generation_sha256, "finance_issuer_facts", batch)
+        if pending_baseline:
+            batch = dict(pending_baseline)
+            pending_baseline.clear()
+            try:
+                formal_store.put_many(baseline_generation, "finance_issuer_facts", batch)
+            except FormalAnalysisConflict:
+                for bkey, bstate in batch.items():
+                    formal_store.get_or_put(baseline_generation, "finance_issuer_facts", bkey, bstate)
+
+    def _chunk_keys(chunk):
         active_codes = [code for code in chunk if code not in selection.exclusions]
         if not active_codes:
-            return
+            return active_codes, None, None
         key = pit.canonical_hash({
             "schema": "probiga.sealed-finance-factor-chunk.v1",
             "seal_id": selection.seal_id,
@@ -429,7 +465,14 @@ def load_sealed_finance_facts(
             "as_of_date": target.isoformat(),
             "codes": active_codes,
         })
-        state = formal_store.get(formal_generation_sha256, "finance_issuer_facts", key)
+        return active_codes, key, pit.canonical_hash({"codes": chunk})
+
+    def load_checkpointed_chunk(connection, chunk, active_codes, key, baseline_key, state, retained):
+        if formal_store is None:
+            load_chunk(connection, chunk)
+            return
+        if not active_codes:
+            return
         destinations = {
             "facts": facts, "coverage": coverage, "statuses": statuses, "reasons": reasons,
         }
@@ -455,8 +498,6 @@ def load_sealed_finance_facts(
             for field, destination in destinations.items():
                 destination.update(delta[field])
             return
-        baseline_key = pit.canonical_hash({"codes": chunk})
-        retained = formal_store.get(baseline_generation, "finance_issuer_facts", baseline_key)
         retained_bindings = retained_facts = None
         if retained is not None:
             prior_cutoff, prior_decision = pit._fact_and_decision_times(
@@ -485,16 +526,16 @@ def load_sealed_finance_facts(
             field: {code: values[code] for code in active_codes if code in values}
             for field, values in destinations.items()
         }
-        state = {
+        new_state = {
             "decision_at": pit._dt_text(decision), "fact_cutoff_at": pit._dt_text(fact_cutoff),
             "ordinary_bindings": ordinary_bindings,
             "ordered_json": json.dumps(delta, ensure_ascii=False, separators=(",", ":"), allow_nan=False),
         }
-        formal_store.put(formal_generation_sha256, "finance_issuer_facts", key, state)
+        pending_formal[key] = new_state
         if retained is None and ordinary_bindings:
             # The baseline and first slot link the same content-addressed
             # artifact. A concurrent first writer is safe to retain.
-            formal_store.get_or_put(baseline_generation, "finance_issuer_facts", baseline_key, state)
+            pending_baseline[baseline_key] = new_state
 
     for code in requested:
         if code in selection.exclusions:
@@ -510,13 +551,43 @@ def load_sealed_finance_facts(
                     "REPEATABLE READ", "SERIALIZABLE",
                 }:
                     raise ValueError("PIT_SEALED_FINANCE_REQUIRES_REPEATABLE_READ")
-            batch_size = pit.FINANCE_ATOMIC_BATCH_QUERY_CODE_LIMIT
+            configured = max(1, int(pit.FINANCE_ATOMIC_BATCH_QUERY_CODE_LIMIT))
+            # Preserve narrow test batch limits (<10) while using the 40-code
+            # finance revision batch size in production to cut round-trips 4x.
+            batch_size = configured if configured < 10 else max(configured, int(pit.FINANCE_REVISION_MYSQL_CODE_LIMIT))
+            chunks = [
+                (offset, requested[offset:offset + batch_size])
+                for offset in range(0, len(requested), batch_size)
+            ]
+            window_size = 8
             with connection.begin():
-                for offset in range(0, len(requested), batch_size):
-                    chunk = requested[offset:offset + batch_size]
-                    load_checkpointed_chunk(connection, chunk)
-                    if read_progress is not None:
-                        read_progress(offset + len(chunk), len(requested))
+                if formal_store is None:
+                    for offset, chunk in chunks:
+                        load_chunk(connection, chunk)
+                        if read_progress is not None:
+                            read_progress(offset + len(chunk), len(requested))
+                else:
+                    for start in range(0, len(chunks), window_size):
+                        window = [(offset, chunk, *_chunk_keys(chunk)) for offset, chunk in chunks[start:start + window_size]]
+                        saved = _read_many_cached(
+                            formal_generation_sha256, [key for _, _, _, key, _ in window if key is not None],
+                        )
+                        missing_baseline_keys = [
+                            bkey for _, _, _, key, bkey in window
+                            if key is not None and key not in saved and bkey is not None
+                        ]
+                        baselines = _read_many_cached(baseline_generation, missing_baseline_keys)
+                        try:
+                            for offset, chunk, active_codes, key, bkey in window:
+                                load_checkpointed_chunk(
+                                    connection, chunk, active_codes, key, bkey,
+                                    saved.get(key) if key is not None else None,
+                                    baselines.get(bkey) if bkey is not None else None,
+                                )
+                                if read_progress is not None:
+                                    read_progress(offset + len(chunk), len(requested))
+                        finally:
+                            _flush_checkpoints()
 
     manifest = {
         "schema": "probiga.pit-finance-selection.v1", "fact_cutoff_at": pit._dt_text(fact_cutoff),
