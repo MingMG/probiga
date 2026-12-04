@@ -884,49 +884,62 @@ def _publish(
                                                                     prior_manifest_hash="", corrections=corrections)
             repair_codes = missing | {row["stock_code"] for row in corrections}
             payload = [row for row in payload if row[0] in repair_codes]
-        connection.exec_driver_sql(
-            f"""
-            CREATE TEMPORARY TABLE `{temp_table}` (
-              stock_code VARCHAR(16) NOT NULL,
-              short_name VARCHAR(64) NULL,
-              trade_time DATETIME NOT NULL,
-              trade_date DATE NOT NULL,
-              k_type INT NOT NULL,
-              adjust_type INT NOT NULL,
-              `open` DECIMAL(50,6) NULL,
-              `close` DECIMAL(50,6) NULL,
-              high DECIMAL(50,6) NULL,
-              low DECIMAL(50,6) NULL,
-              volume DECIMAL(50,6) NULL,
-              amount DECIMAL(50,6) NULL,
-              `change` DECIMAL(50,6) NULL,
-              change_pct DECIMAL(50,6) NULL,
-              pre_close DECIMAL(50,6) NULL,
-              etl_sync_at DATETIME NOT NULL,
-              qmt_code VARCHAR(32) NULL,
-              data_source VARCHAR(32) NOT NULL,
-              source_time DATETIME NULL,
-              received_at DATETIME NOT NULL,
-              batch_id VARCHAR(64) NOT NULL,
-              data_version VARCHAR(64) NOT NULL,
-              quality_status VARCHAR(32) NOT NULL,
-              permission_status VARCHAR(32) NOT NULL
-            ) ENGINE=InnoDB
-            """
-        )
-        insert_stage = (
-            f"INSERT INTO `{temp_table}` ({columns}) VALUES "
-        )
-        for offset in range(0, len(payload), 500):
-            chunk = payload[offset:offset + 500]
-            statement = insert_stage + ",".join(
-                [row_template] * len(chunk)
-            )
-            connection.exec_driver_sql(
-                statement,
-                tuple(value for row in chunk for value in row),
-            )
         amount_repairs = [row for row in corrections if row.get("kind") != POST_CLOSE_KIND] if repair else []
+        close_repairs = [row for row in corrections if row.get("kind") == POST_CLOSE_KIND] if repair else []
+        existing_codes = {
+            str(row[0])
+            for row in connection.execute(
+                text(
+                    f"SELECT stock_code FROM `{TARGET_TABLE}` "
+                    "WHERE trade_date=:d AND k_type=1 AND adjust_type=0"
+                ),
+                {"d": session},
+            ).all()
+        }
+        needs_temp_table = bool(existing_codes or amount_repairs or close_repairs or native_public)
+        if needs_temp_table:
+            connection.exec_driver_sql(
+                f"""
+                CREATE TEMPORARY TABLE `{temp_table}` (
+                  stock_code VARCHAR(16) NOT NULL,
+                  short_name VARCHAR(64) NULL,
+                  trade_time DATETIME NOT NULL,
+                  trade_date DATE NOT NULL,
+                  k_type INT NOT NULL,
+                  adjust_type INT NOT NULL,
+                  `open` DECIMAL(50,6) NULL,
+                  `close` DECIMAL(50,6) NULL,
+                  high DECIMAL(50,6) NULL,
+                  low DECIMAL(50,6) NULL,
+                  volume DECIMAL(50,6) NULL,
+                  amount DECIMAL(50,6) NULL,
+                  `change` DECIMAL(50,6) NULL,
+                  change_pct DECIMAL(50,6) NULL,
+                  pre_close DECIMAL(50,6) NULL,
+                  etl_sync_at DATETIME NOT NULL,
+                  qmt_code VARCHAR(32) NULL,
+                  data_source VARCHAR(32) NOT NULL,
+                  source_time DATETIME NULL,
+                  received_at DATETIME NOT NULL,
+                  batch_id VARCHAR(64) NOT NULL,
+                  data_version VARCHAR(64) NOT NULL,
+                  quality_status VARCHAR(32) NOT NULL,
+                  permission_status VARCHAR(32) NOT NULL
+                ) ENGINE=InnoDB
+                """
+            )
+            insert_stage = (
+                f"INSERT INTO `{temp_table}` ({columns}) VALUES "
+            )
+            for offset in range(0, len(payload), 500):
+                chunk = payload[offset:offset + 500]
+                statement = insert_stage + ",".join(
+                    [row_template] * len(chunk)
+                )
+                connection.exec_driver_sql(
+                    statement,
+                    tuple(value for row in chunk for value in row),
+                )
         if amount_repairs:
             updated = connection.execute(text(f"""
                 UPDATE `{TARGET_TABLE}` AS target
@@ -940,7 +953,6 @@ def _publish(
             """), {"day": session, "source": SOURCE, "word": NATIVE_AMOUNT_WORD})
             if updated.rowcount != len(amount_repairs):
                 raise ValueError("native daily amount correction write count differs")
-        close_repairs = [row for row in corrections if row.get("kind") == POST_CLOSE_KIND] if repair else []
         for revision in close_repairs:
             updated = connection.execute(text(f"""
                 UPDATE `{TARGET_TABLE}` AS target
@@ -958,7 +970,7 @@ def _publish(
             )}})
             if updated.rowcount != 1:
                 raise ValueError("BSE post-close revision write count differs")
-        if not repair or native_public:
+        if (not repair and existing_codes) or native_public:
             predecessor_guard = (
                 "AND target.data_source=:prior_source AND target.quality_status=:prior_quality "
                 "AND target.permission_status='SUPPORTED'"
@@ -1004,22 +1016,21 @@ def _publish(
             if native_public and updated.rowcount != 1:
                 raise ValueError("native public replacement write count differs")
         if not native_public:
-            inserted = connection.exec_driver_sql(
-                f"""
-                INSERT INTO `{TARGET_TABLE}` ({columns})
-                SELECT {stage_columns}
-                FROM `{temp_table}` AS stage
-                LEFT JOIN `{TARGET_TABLE}` AS target
-                  ON target.stock_code=stage.stock_code
-                 AND target.trade_date=stage.trade_date
-                 AND target.k_type=stage.k_type
-                 AND target.adjust_type=stage.adjust_type
-                WHERE target.id IS NULL
-                """
-            )
-            if repair and inserted.rowcount != len(missing):
+            # Direct chunked INSERT avoids a single-statement LEFT JOIN over 92M+ rows that triggers read_timeout.
+            insert_payload = [row for row in payload if row[0] not in existing_codes]
+            insert_target = f"INSERT INTO `{TARGET_TABLE}` ({columns}) VALUES "
+            inserted_count = 0
+            for offset in range(0, len(insert_payload), 500):
+                chunk = insert_payload[offset:offset + 500]
+                statement = insert_target + ",".join([row_template] * len(chunk))
+                result = connection.exec_driver_sql(
+                    statement,
+                    tuple(value for row in chunk for value in row),
+                )
+                inserted_count += int(result.rowcount or 0)
+            if repair and inserted_count != len(missing):
                 raise ValueError("historical daily missing row insert count differs")
-        if not repair:
+        if not repair and existing_codes:
             connection.execute(
                 text(
                 f"""

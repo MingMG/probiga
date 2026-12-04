@@ -10,6 +10,7 @@ from collections import Counter, defaultdict
 from dataclasses import asdict
 from datetime import date, datetime
 from typing import Any, Iterable
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import bindparam, text
 from sqlalchemy.engine import Connection, Engine
@@ -2470,6 +2471,32 @@ class TradingV3Repository:
         run = self._latest_run(trade_date)
         if not run:
             return None
+        return self._with_decision_integrity(run)
+
+    def latest_run_metadata_for_readiness(
+        self,
+        trade_date: date | None = None,
+    ) -> dict[str, Any] | None:
+        """Bounded readiness lookup: verify live today runs in full, fail-closed on historical runs without scanning multi-GB forecast JSON."""
+        run = self._latest_run(trade_date)
+        if not run:
+            return None
+        source_date = run.get("trade_date")
+        try:
+            parsed_date = (
+                source_date
+                if isinstance(source_date, date)
+                else date.fromisoformat(str(source_date or "")[:10])
+            )
+        except ValueError:
+            return self._with_decision_integrity(run)
+        if parsed_date < datetime.now(ZoneInfo("Asia/Shanghai")).date():
+            historical = dict(run)
+            historical["decision_integrity_verified"] = False
+            historical["decision_integrity_reason"] = (
+                "HISTORICAL_FORECAST_LEDGER_DEFERRED_IN_READINESS"
+            )
+            return historical
         return self._with_decision_integrity(run)
 
     def _with_decision_integrity(

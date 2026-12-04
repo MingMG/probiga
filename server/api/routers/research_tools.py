@@ -118,10 +118,11 @@ def _native_partition_candidates(start, end, now, deadline):
         params = {"day":day,"now":now}
         quality = _quality(params)
         ordinary = _read(get_kline_engine, f"""
-            SELECT /*+ MAX_EXECUTION_TIME(2000) */ COUNT(*) AS n FROM sm_stock_kline
+            SELECT /*+ INDEX(sm_stock_kline idx_date_ktype) MAX_EXECUTION_TIME(5000) */ 1 AS n FROM sm_stock_kline
             WHERE trade_date=:day AND k_type=1 AND adjust_type=0 AND etl_sync_at<=:now AND {quality}
+            LIMIT 1
         """, params,deadline=deadline,limit=1,stage="native-research-source-selection")
-        if ordinary[0]["n"]:
+        if ordinary:
             continue
         native_days[day] = candidate["manifest_hash"]
     return native_days
@@ -276,37 +277,82 @@ def build_period_drawdowns(day, *, start, tmt=False):
     window = [value for value in calendar if value >= start]
     if start > day or not window or (date.fromisoformat(day) - date.fromisoformat(start)).days > 365:
         raise ValueError("区间必须位于所选日之前的一年内")
+    from server.api.routers.hot_data import _cache_get, _cache_set
+
     native_days = _native_partition_candidates(window[0], day, now, deadline)
     native_evidence = {}
     native_store = FormalAnalysisStore(get_engine()) if native_days else None
-    aggregate = None
-    # Twenty-session scans exceeded the live query budget; five sessions keep
-    # each native-data partition bounded without one request per security.
-    for offset in range(0, len(window), 5):
-        batch = window[offset:offset+5]
-        ordinary_days = [session for session in batch if session not in native_days]
-        clause, params = _bindings(ordinary_days, "day")
-        params.update(day=day, now=now, count=len(ordinary_days))
+    is_mysql = getattr(get_kline_engine().dialect, "name", "") == "mysql"
+    today_str = now.date().isoformat()
+    by_day: dict[str, dict[str, dict]] = {}
+    ordinary_missing: list[str] = []
+    for session in window:
+        if session in native_days:
+            continue
+        if is_mysql and session < today_str:
+            cached = _cache_get(f"research-drawdown-day:{session}", ttl_seconds=86400)
+            if cached is not None:
+                by_day[session] = cached
+                continue
+        ordinary_missing.append(session)
+    # 2-day batches on idx_date_ktype stay well within cold InnoDB budgets and cache each closed day for 24h.
+    for offset in range(0, len(ordinary_missing), 2):
+        batch = ordinary_missing[offset:offset + 2]
+        clause, params = _bindings(batch, "day")
+        params.update(now=now)
         quality = _quality(params)
         part = _read(get_kline_engine, f"""
-            SELECT /*+ INDEX(sm_stock_kline idx_date_ktype) MAX_EXECUTION_TIME(4000) */ stock_code,
-                   MAX(CASE WHEN trade_date=:day THEN short_name END) AS short_name,
-                   MAX(high) AS peak,SUM(amount) AS period_amount,
-                   MAX(CASE WHEN trade_date=:day THEN close END) AS last_close,COUNT(*) AS observations
+            SELECT /*+ INDEX(sm_stock_kline idx_date_ktype) MAX_EXECUTION_TIME(15000) */
+                   trade_date, stock_code, short_name, high, close, amount
             FROM sm_stock_kline WHERE trade_date IN ({clause}) AND k_type=1 AND adjust_type=0
               AND etl_sync_at<=:now AND close>0 AND high>=close AND amount>=0 AND {quality}
-            GROUP BY stock_code HAVING COUNT(*)=:count AND COUNT(DISTINCT trade_date)=:count LIMIT 7001
-        """, params, deadline=deadline, limit=7000, stage=f"period-drawdown-batch:{offset//5+1}") if ordinary_days else []
-        current = {row["stock_code"]: row for row in part}
-        if not ordinary_days:
-            current = None
+            LIMIT 16001
+        """, params, deadline=deadline, limit=16000, stage=f"period-drawdown-batch:{batch[0]}")
+        batch_days: dict[str, dict[str, dict]] = {session: {} for session in batch}
+        batch_dups: dict[str, set[str]] = {session: set() for session in batch}
+        for row in part:
+            session = str(row["trade_date"])[:10]
+            if session not in batch_days:
+                continue
+            code = row["stock_code"]
+            if code in batch_dups[session]:
+                continue
+            if code in batch_days[session]:
+                batch_dups[session].add(code)
+                batch_days[session].pop(code, None)
+            else:
+                batch_days[session][code] = {
+                    "stock_code": code,
+                    "short_name": row["short_name"],
+                    "peak": float(row["high"]),
+                    "period_amount": float(row["amount"]),
+                    "close": float(row["close"]),
+                }
         for session in batch:
-            if session in native_days:
-                native_part, ev = _load_native_partition(
-                    session, native_days[session], end=day, now=now, deadline=deadline, store=native_store,
-                )
-                native_evidence[session] = ev
-                current = _combine_complete(current, native_part)
+            by_day[session] = batch_days[session]
+            if is_mysql and session < today_str and batch_days[session]:
+                _cache_set(f"research-drawdown-day:{session}", batch_days[session])
+    aggregate = None
+    for session in window:
+        if session in native_days:
+            native_part, ev = _load_native_partition(
+                session, native_days[session], end=day, now=now, deadline=deadline, store=native_store,
+            )
+            native_evidence[session] = ev
+            current = native_part
+        else:
+            raw_day = by_day.get(session) or {}
+            current = {
+                code: {
+                    "stock_code": code,
+                    "short_name": row["short_name"] if session == day else None,
+                    "peak": row["peak"],
+                    "period_amount": row["period_amount"],
+                    "last_close": row["close"] if session == day else None,
+                    "observations": 1,
+                }
+                for code, row in raw_day.items()
+            }
         # Intersect complete partitions; missing bars never become zero returns.
         aggregate = _combine_complete(aggregate, current)
     rows = sorted((aggregate or {}).values(), key=lambda row: (-row["period_amount"], row["stock_code"]))
@@ -389,20 +435,20 @@ def _load_breadth_closes(calendar: list[str], now: datetime, deadline: float, *,
                 continue
         missing_days.append(session)
 
-    # Sequential 2-day batches on idx_date_ktype take ~0.7s warm and ~4.5s cold;
-    # 15s MAX_EXECUTION_TIME lets cold historical pages finish and immediately caches each day.
-    for offset in range(0, len(missing_days), 2):
-        batch = missing_days[offset:offset + 2]
+    # Sequential 1-day batches on idx_date_ktype stay well within cold InnoDB budgets
+    # and immediately cache each closed historical day for 24 hours.
+    for offset in range(0, len(missing_days), 1):
+        batch = missing_days[offset:offset + 1]
         clause, params = _bindings(batch, "day")
         params.update(now=now)
         quality = _quality(params)
         quotes = _read(get_kline_engine, f"""
-            SELECT /*+ INDEX(sm_stock_kline idx_date_ktype) MAX_EXECUTION_TIME(15000) */
+            SELECT /*+ INDEX(sm_stock_kline idx_date_ktype) MAX_EXECUTION_TIME(20000) */
                    trade_date, stock_code, close
             FROM sm_stock_kline WHERE trade_date IN ({clause}) AND k_type=1 AND adjust_type=0
               AND etl_sync_at<=:now AND close>0 AND {quality}
-            LIMIT 16001
-        """, params, deadline=deadline, limit=16000, stage=f"industry-breadth-batch:{batch[0]}")
+            LIMIT 8001
+        """, params, deadline=deadline, limit=8000, stage=f"industry-breadth-batch:{batch[0]}")
         batch_closes: dict[str, dict[str, float]] = {session: {} for session in batch}
         batch_dups: dict[str, set[str]] = {session: set() for session in batch}
         for row in quotes:
