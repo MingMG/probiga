@@ -581,3 +581,50 @@ def test_new_day_publication_uses_stage_stock_ranges_without_full_run_rescans():
         assert connection.execute(text("SELECT price FROM sm_stock_minute WHERE trade_date='2026-10-30'")).scalar() == "3"
         assert connection.execute(text("SELECT price FROM sm_stock_minute WHERE data_source='old'")).scalar() == "2"
     engine.dispose()
+
+
+def test_fresh_day_daily_publish_skips_temp_table_and_left_join(monkeypatch, tmp_path):
+    executed = []
+
+    class _Result:
+        def __init__(self, rows=(), rowcount=0):
+            self._rows = rows
+            self.rowcount = rowcount
+
+        def all(self):
+            return list(self._rows)
+
+    class _Conn:
+        def execute(self, stmt, params=None):
+            executed.append(str(stmt))
+            return _Result()
+
+        def exec_driver_sql(self, sql, params=None):
+            executed.append(str(sql))
+            return _Result(rowcount=1)
+
+    monkeypatch.setattr(daily_import, "_daily_transaction", lambda _eng: nullcontext(_Conn()))
+    monkeypatch.setattr(
+        daily_import,
+        "_completion_fingerprint",
+        lambda _conn, **_kw: {"row_count": 1, "code_count": 1, "row_hash": "a" * 64},
+    )
+    monkeypatch.setattr(daily_import, "insert_manifest", lambda _conn, _manifest: None)
+    monkeypatch.setattr(daily_import, "load_daily_manifest", lambda *_a, **_kw: {"manifest_hash": "c" * 64})
+
+    row = ("600000", 0, SESSION, Decimal("10"), Decimal("10.1"), Decimal("10.2"), Decimal("9.9"), 100, Decimal("1000"), Decimal("10"), Decimal("0.1"), Decimal("1.0"))
+    daily_import._publish(
+        object(),
+        session=SESSION,
+        rows=[row],
+        covered_codes={"600000"},
+        short_names={"600000": "浦发银行"},
+        run_id="run1",
+        source_root=tmp_path,
+        content_sha256="b" * 64,
+        eligible_code_count=1,
+        coverage_manifest={"manifest_hash": "c" * 64, "entities": []},
+    )
+    assert any("INSERT INTO `sm_stock_kline`" in s for s in executed)
+    assert not any("CREATE TEMPORARY TABLE" in s for s in executed)
+    assert not any("LEFT JOIN `sm_stock_kline`" in s for s in executed)
