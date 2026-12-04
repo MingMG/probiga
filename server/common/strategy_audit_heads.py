@@ -29,18 +29,6 @@ def latest_head(connection, entity, key, *, locking=False, latest_at=None, deadl
 
 def recent_heads(connection, entity, limit, *, deadline=None):
     deadline = time.monotonic() + 30 if deadline is None else deadline
-    keys = []
-    cursor = ''
-    while True:
-        page = list(connection.execute(text(f'''SELECT /*+ MAX_EXECUTION_TIME({_budget(deadline)}) */ DISTINCT entity_key
-            FROM st_strategy_governance_audit WHERE entity_type=:entity AND entity_key>:cursor
-            ORDER BY entity_key LIMIT 256'''), {'entity': entity, 'cursor': cursor}).scalars())
-        if not page:
-            break
-        keys.extend(page)
-        cursor = page[-1]
-        if len(page) < 256:
-            break
     def batch(rows, sequence=False):
         # Eight constant seeks avoid the measured optimizer blow-up of wider UNIONs.
         parameters = {'entity': entity}
@@ -59,10 +47,31 @@ def recent_heads(connection, entity, limit, *, deadline=None):
                 ORDER BY {order} LIMIT 1'''
             queries.append('(' + query + ')' if connection.dialect.name == 'mysql' else 'SELECT * FROM (' + query + ')')
         return [dict(row) for row in connection.execute(text(' UNION ALL '.join(queries)), parameters).mappings()]
-    times = [row for offset in range(0, len(keys), 8) for row in batch(keys[offset:offset + 8])]
-    if len(times) != len(keys):
-        raise ValueError('STRATEGY_AUDIT_HEAD_COVERAGE_DIFFERS')
-    chosen = sorted(times, key=lambda row: (row['latest_at'], row['entity_key']), reverse=True)[:limit]
+    if connection.dialect.name == 'mysql':
+        # Covering index GROUP BY replaces 20+ round trips on 35 GB audit tables.
+        chosen = [dict(row) for row in connection.execute(text(f'''SELECT /*+ MAX_EXECUTION_TIME({_budget(deadline)}) */
+            entity_key,MAX(created_at) AS latest_at
+            FROM st_strategy_governance_audit FORCE INDEX (idx_strategy_governance_audit_entity)
+            WHERE entity_type=:entity GROUP BY entity_key
+            ORDER BY latest_at DESC,entity_key DESC LIMIT :limit'''),
+            {'entity': entity, 'limit': int(limit)}).mappings()]
+    else:
+        keys = []
+        cursor = ''
+        while True:
+            page = list(connection.execute(text(f'''SELECT /*+ MAX_EXECUTION_TIME({_budget(deadline)}) */ DISTINCT entity_key
+                FROM st_strategy_governance_audit WHERE entity_type=:entity AND entity_key>:cursor
+                ORDER BY entity_key LIMIT 256'''), {'entity': entity, 'cursor': cursor}).scalars())
+            if not page:
+                break
+            keys.extend(page)
+            cursor = page[-1]
+            if len(page) < 256:
+                break
+        times = [row for offset in range(0, len(keys), 8) for row in batch(keys[offset:offset + 8])]
+        if len(times) != len(keys):
+            raise ValueError('STRATEGY_AUDIT_HEAD_COVERAGE_DIFFERS')
+        chosen = sorted(times, key=lambda row: (row['latest_at'], row['entity_key']), reverse=True)[:limit]
     result = [row for offset in range(0, len(chosen), 8) for row in batch(chosen[offset:offset + 8], sequence=True)]
     if len(result) != len(chosen):
         raise ValueError('STRATEGY_AUDIT_HEAD_COVERAGE_DIFFERS')

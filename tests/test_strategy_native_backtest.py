@@ -476,3 +476,109 @@ def test_manifest_plan_arms_prepare_budget_and_yields_after_one_published_day(tm
         assert prepared == ['2026-11-12', '2026-11-13', '2026-11-16']
         assert budgets == [1, 2]
         assert state['cursor'] == 3 and state['plan_summary']['2026-11-16']['status'] == 'COMPLETE'
+
+
+def test_published_daily_trade_date_caps_to_available_daily_receipt():
+    engine = create_engine('sqlite://')
+    with engine.begin() as conn:
+        conn.execute(text(
+            'CREATE TABLE qmt_datadir_import_partition '
+            '(dataset TEXT, status TEXT, trade_date TEXT, finished_at TEXT)'
+        ))
+        conn.execute(text(
+            'CREATE TABLE qmt_kline_attestation_run '
+            '(provider TEXT, status TEXT, start_date TEXT, end_date TEXT, finished_at TEXT)'
+        ))
+        conn.execute(text(
+            "INSERT INTO qmt_datadir_import_partition VALUES "
+            "('stock_daily','COMPLETE','2026-12-03','2026-12-04 01:30:00'),"
+            "('stock_daily','COMPLETE','2026-12-04','2026-12-05 01:38:18')"
+        ))
+    with engine.connect() as conn:
+        # Before 2026-12-04 daily bars publish, cap at 2026-12-03 instead of failing hours later.
+        assert native._published_daily_trade_date(
+            conn, '2026-12-04', clock=datetime(2026, 12, 4, 18, 36, 48),
+        ) == '2026-12-03'
+        assert native._published_daily_trade_date(
+            conn, '2026-12-04', clock=datetime(2026, 12, 5, 1, 0, 0),
+        ) == '2026-12-03'
+        assert native._published_daily_trade_date(
+            conn, '2026-12-04', clock=datetime(2026, 12, 5, 1, 40, 0),
+        ) == '2026-12-04'
+    engine.dispose()
+
+
+def test_prepare_bar_reuses_immutable_handoff_across_distinct_cutoffs(tmp_path, monkeypatch):
+    from server.common.formal_analysis_store import FormalAnalysisStore
+    from server.db.formal_analysis_schema import privileged_migrate_formal_analysis_schema
+    from server.engine import native_research_dataset as storage
+    from server.engine import strategy_price_backtest as price
+
+    engine = create_engine('sqlite://')
+    privileged_migrate_formal_analysis_schema(engine)
+    store = FormalAnalysisStore(engine)
+    dataset = storage.PreparedDataset(tmp_path / 'ds')
+    proof = {'run_id': 'qdd_1', 'truth_hash': 'h' * 64, 'attested_row_count': 1, 'catalog_batch_id': 'cat1'}
+    scope = {'catalog': 'cat1', 'excluded_codes': [], 'stock_count': 1, 'stock_set_hash': 's' * 64}
+    monkeypatch.setattr(price, '_source_scope', lambda *_a, **_k: scope)
+    reads = []
+
+    def read_bars(_conn, days, _inputs, _cutoff):
+        reads.append(list(days))
+        return [{'stock_code': '000001', 'trade_date': days[0], 'open': 10.0, 'high': 10.2,
+                 'low': 9.9, 'close': 10.1, 'pre_close': 10.0, 'volume': 1000, 'amount': 10000.0}]
+
+    monkeypatch.setattr(native, '_read_bars', read_bars)
+
+    def make_state(run_id, cutoff):
+        return {
+            'run_id': run_id, 'price_cutoff': cutoff, 'producer_identity': {'p': '1'},
+            'input_index': {'2026-12-04': {'sessions': ['2026-12-04'], 'proofs': {'2026-12-04': proof}}},
+            'prepared_references': {}, 'bars': {}, 'reused_input_sessions': 0,
+        }
+
+    first = make_state('1' * 64, '2026-12-05 01:40:00')
+    second = make_state('2' * 64, '2026-12-05 02:15:30')
+    with engine.connect() as conn:
+        native._prepare_bar(conn, first, {'pid': 1}, dataset, store, '2026-12-04')
+        native._prepare_bar(conn, second, {'pid': 1}, dataset, store, '2026-12-04')
+    assert reads == [['2026-12-04']]
+    assert first['reused_input_sessions'] == 0 and second['reused_input_sessions'] == 1
+    assert second['bars']['2026-12-04']['tree'] == first['bars']['2026-12-04']['tree']
+    engine.dispose()
+
+
+def test_fast_plan_throttles_checkpoints_and_flushes_at_phase_transition(tmp_path, monkeypatch):
+    from server.db.formal_analysis_schema import privileged_migrate_formal_analysis_schema
+    from server.engine import native_original_prepare, native_research_dataset
+
+    engine = create_engine('sqlite://')
+    privileged_migrate_formal_analysis_schema(engine)
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE st_job_v2 (job_type TEXT, status TEXT, result_ref TEXT)"))
+    Dataset = native_research_dataset.PreparedDataset
+    monkeypatch.setattr(native_research_dataset, 'PreparedDataset', lambda *a, **kw: Dataset(tmp_path / 'ds'))
+    saves = []
+    monkeypatch.setattr(native, '_save', lambda c, s, o, **kw: saves.append((s['phase'], s['cursor'])))
+    monkeypatch.setattr(native_original_prepare, 'prepare_original_day',
+                        lambda _c, _s, _d: {'status': 'BLOCKED', 'reason': '无批次', 'signals': {}})
+    days = [f'2026-11-{d:02d}' for d in range(10, 20)]
+    state = {
+        'run_id': 'f' * 64, 'phase': 'PLAN', 'cursor': 0, 'completed_units': 1, 'total_units': len(days) + 1,
+        'input_index': {}, 'prepared_references': {}, 'plans': {}, 'signal_parts': {}, 'base_data_by_day': {},
+        'plan_summary': {}, 'reports': {}, 'sessions': days, 'calendar': days, 'execution_end_date': days[-1],
+        'input_sessions': days, 'published': {}, 'account': {}, 'allocation_policy': 'FIXED_SHADOW',
+        'price_cutoff': '2026-12-05 02:00:00', 'requested_at': '2026-12-05 02:00:00', 'contract': 'c',
+        'strategies': [{'strategy_key': 'short_term', 'source_kind': 'immutable_manifest',
+                        'current_version': 'v1', 'version_hash': 'a' * 64,
+                        'parameters': {'shadow_execution_policy': deepcopy(SHADOW_EXECUTION_POLICY)}}],
+        'proposals': [{'strategy_key': 'short_term', 'version': 'v1', 'rule_hash': 'a' * 64,
+                       'name': '短线', 'validation': {'status': 'RUNNING'}}],
+        'bars': {}, 'day_inputs': {}, 'feature_windows': {},
+    }
+    with engine.connect() as conn:
+        native._step(conn, state, {'pid': 1})
+    assert state['phase'] == 'FINISHED'
+    # 10 blocked PLAN days + transitions must not write 2x checkpoints per day.
+    assert len(saves) <= 8
+    engine.dispose()

@@ -27,11 +27,11 @@ class NativeStepDeadline(BaseException):
     """Source adapters must not convert the job deadline into a data gap."""
 
 
-def read_runs(connection, run_id=None):
+def read_runs(connection, run_id=None, *, limit=8):
     from server.engine.strategy_governance import _digest
     from server.common.strategy_audit_heads import latest_head, recent_heads
     head = latest_head(connection, ENTITY, run_id) if run_id is not None else None
-    heads = ([head] if head else []) if run_id is not None else recent_heads(connection, ENTITY, 8)
+    heads = ([head] if head else []) if run_id is not None else recent_heads(connection, ENTITY, limit)
     records=[]
     for head in heads:
         records.extend(connection.execute(text("""SELECT /*+ MAX_EXECUTION_TIME(4000) */ payload_json,audit_hash,after_json
@@ -122,7 +122,7 @@ def _start(connection,strategies,days,published,source_hash,*,frozen=None,
             or [(item['strategy_key'],item['current_version'],item['version_hash']) for item in frozen['strategies']]!=versions):
         raise ValueError('冻结回测输入与目标策略及来源身份不一致')
     if frozen is None:
-        frozen=next((run for run in read_runs(connection) if run['source_hash']==source_hash and run['sessions']==days
+        frozen=next((run for run in read_runs(connection,limit=32) if run['source_hash']==source_hash and run['sessions']==days
             and [(item['strategy_key'],item['current_version'],item['version_hash']) for item in run['strategies']]==versions),None)
     clock=str(now_shanghai())
     requested=frozen['requested_at'] if frozen else clock
@@ -242,9 +242,13 @@ def _save(connection,state,owner,events=(),*,yield_job=False):
     checkpoint(connection,state,owner,events,yield_job=yield_job)
 
 
-def _begin_unit(connection,state,owner,name):
+def _mark_unit(state,name):
     state.update(current_unit=name,unit_started_at=str(now_shanghai()))
     _progress(state)
+
+
+def _begin_unit(connection,state,owner,name):
+    _mark_unit(state,name)
     _save(connection,state,owner)
 
 
@@ -292,8 +296,10 @@ def _prepare_bar(connection,state,owner,dataset,store,day):
     proof=next(part['proofs'][day] for part in inputs.values() if day in part['proofs'])
     with connection.engine.begin() as source:
         scope=_source_scope(source,proof,day,state['price_cutoff'])
+    # Proof and scope are already verified against state['price_cutoff'] above
+    # and uniquely identify this day's immutable bar payload across experiments.
     generation=canonical_sha256({'schema':'probiga.native-prepared-daily-bars.v1','day':day,
-        'cutoff':state['price_cutoff'],'proof':proof,'scope':scope})
+        'proof':proof,'scope':scope})
     retained=store.get(generation,'native_bar_handoff','complete')
     if retained is None:
         raw=_read_bars(connection,[day],inputs,state['price_cutoff'])
@@ -497,9 +503,12 @@ def _step(connection,state,owner,*,prepare_budget=None):
     if len(active)>2000:raise RuntimeError('PREPARE_ACTIVE_EXPERIMENT_LIMIT_EXCEEDED')
     dataset.reconcile_pins(active)
     dataset.pin(state['run_id'],state['prepared_references'].values())
-    deadline=time.monotonic()+100
+    deadline=time.monotonic()+240
+    last_checkpoint=time.monotonic()
+    dirty=False
     while time.monotonic()<deadline and state['phase']!='FINISHED':
         before=state['completed_units']
+        phase_before=state['phase']
         failed_reconciliation = None
         published_manifest = False
         if state['phase']=='PLAN':
@@ -507,14 +516,19 @@ def _step(connection,state,owner,*,prepare_budget=None):
                 _finish_plan(state)
             else:
                 day=state['sessions'][state['cursor']]
-                _begin_unit(connection,state,owner,'PLAN '+day)
                 if state['strategies'][0]['source_kind']=='immutable_manifest':
                     published_manifest=bool(state['published'].get(day))
-                    if published_manifest and prepare_budget is not None:
-                        prepare_budget()
+                    if published_manifest:
+                        _begin_unit(connection,state,owner,'PLAN '+day)
+                        if prepare_budget is not None:
+                            prepare_budget()
+                    else:
+                        _mark_unit(state,'PLAN '+day)
                     from server.engine.native_original_prepare import prepare_original_day
                     value=prepare_original_day(connection,state,day)
-                else:value=plan_v3_day(connection,state,day)
+                else:
+                    _mark_unit(state,'PLAN '+day)
+                    value=plan_v3_day(connection,state,day)
                 state['plans'][day]=_put(dataset,store,state,'plan:'+day,value)
                 if state['strategies'][0]['source_kind']=='immutable_manifest':
                     if value['status']!='COMPLETE':state['signal_parts'][day]=state['plans'][day]
@@ -528,7 +542,7 @@ def _step(connection,state,owner,*,prepare_budget=None):
             if state['cursor']>=len(state['data_sessions']):state.update(phase='PREPARE_DAYS',cursor=0)
             else:
                 day=state['data_sessions'][state['cursor']]
-                _begin_unit(connection,state,owner,'PREPARE bars '+day)
+                _mark_unit(state,'PREPARE bars '+day)
                 _prepare_bar(connection,state,owner,dataset,store,day)
                 state['cursor']+=1;state['completed_units']+=1
         elif state['phase']=='PREPARE_DAYS':
@@ -567,7 +581,7 @@ def _step(connection,state,owner,*,prepare_budget=None):
             if state['cursor']>=len(days):state.update(phase='REPLAY',cursor=0)
             else:
                 day=days[state['cursor']]
-                _begin_unit(connection,state,owner,'SIGNAL '+day)
+                _mark_unit(state,'SIGNAL '+day)
                 started = time.perf_counter()
                 _prepare_trees(dataset,store,state['plans'][day])
                 plan=dataset.get_tree(state['plans'][day])
@@ -601,9 +615,16 @@ def _step(connection,state,owner,*,prepare_budget=None):
                         *(state['bars'][target]['tree'] for target in state['execution_input_sessions']))
                 _report_one(state,dataset,store=store)
         else:raise ValueError('unknown native stage: '+state['phase'])
-        if state['completed_units']>before:state['last_progress_at']=str(now_shanghai())
+        phase_changed=state['phase']!=phase_before
+        if state['completed_units']>before or phase_changed:
+            state['last_progress_at']=str(now_shanghai())
+            dirty=True
         _progress(state)
-        _save(connection,state,owner)
+        immediate=(state['phase']=='FINISHED' or phase_changed or published_manifest
+            or failed_reconciliation or phase_before in ('FEATURES','REPLAY'))
+        if immediate or (dirty and time.monotonic()-last_checkpoint>=20):
+            _save(connection,state,owner)
+            dirty=False;last_checkpoint=time.monotonic()
         if failed_reconciliation:
             key, checks = failed_reconciliation
             logger.error("Native replay reconciliation blocked publication: run=%s strategy=%s checks=%s",
@@ -728,12 +749,29 @@ def _reconcile_report(state,dataset,store):
         return key, sorted({row['check'] for row in receipt['differences']})
 
 
+def _published_daily_trade_date(connection, day, *, clock):
+    """Avoid freezing an unpublished closed session that will fail in PREPARE_BARS."""
+    from server.common.qmt_datadir_result import RECEIPT_TABLE
+    candidates = []
+    for sql in (
+        f"SELECT MAX(trade_date) FROM {RECEIPT_TABLE} WHERE dataset='stock_daily' "
+        "AND status='COMPLETE' AND trade_date<=:day AND finished_at<=:clock",
+        "SELECT MAX(CASE WHEN end_date>:day THEN :day ELSE end_date END) FROM qmt_kline_attestation_run "
+        "WHERE provider='gj_big_qmt_inner' AND status='COMPLETED' AND start_date<=:day AND finished_at<=:clock",
+    ):
+        value = connection.execute(text(sql), {'day': day, 'clock': clock}).scalar()
+        if value is not None:
+            candidates.append(str(value)[:10])
+    return min(day, max(candidates)) if candidates else day
+
+
 def submit_native_experiments(engine):
     """Plan immutable typed jobs; this entry point never executes a replay."""
     from server.common.authoritative_market_clock import authoritative_closed_trade_date
     from server.engine.native_research_jobs import enqueue
     with engine.begin() as connection:
-        day=authoritative_closed_trade_date(connection,now=now_shanghai())
+        clock=now_shanghai()
+        day=_published_daily_trade_date(connection,authoritative_closed_trade_date(connection,now=clock),clock=clock)
         strategies=_strategies(connection);days,published,source_hash=_inventory(connection,day)
         submitted=[]
         for family in ('immutable_manifest','immutable_v3_sleeve'):
