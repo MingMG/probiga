@@ -394,9 +394,10 @@ class Services:
                 if scheduler_pid is not None and health.get("standalone_scheduler", {}).get("pid") != scheduler_pid:
                     raise ActivationError("scheduler_instance_differs")
                 break
-            except (OSError, ValueError, ActivationError):
+            except (OSError, ValueError, ActivationError) as exc:
                 if attempt + 1 >= attempts:
-                    raise ActivationError("runtime_health_failed") from None
+                    detail = str(getattr(exc, "code", "") or exc).strip().replace("\n", " ")[:120]
+                    raise ActivationError(f"runtime_health_failed:{type(exc).__name__}:{detail}") from None
                 time.sleep(health_interval)
         self.verify_static(manifest)
 

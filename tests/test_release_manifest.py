@@ -156,3 +156,80 @@ def test_register_runtime_release_manifest_retries_transient_deadlock(monkeypatc
     registered = release_manifest.register_runtime_release_manifest(_ProxyEngine(), payload)
     assert registered == payload
     assert attempts["begin"] == 2
+
+
+def test_register_runtime_release_manifest_allows_rebuilt_same_release_with_newer_built_at():
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    release_manifest.privileged_migrate_release_manifest_schema(engine)
+    first_build = _manifest()
+    rebuilt_same_sha = release_manifest.build_release_manifest(
+        release_id=BUILD_SHA,
+        source_tree_hash=TREE_SHA,
+        migration_version="c" * 64,
+        built_at="2026-09-02T02:03:04Z",
+        artifact_components={
+            "release_id": BUILD_SHA,
+            "tree": TREE_SHA,
+            "wheel": "d" * 64,
+        },
+    )
+    assert first_build["manifest_sha256"] != rebuilt_same_sha["manifest_sha256"]
+
+    assert release_manifest.register_runtime_release_manifest(engine, first_build) == first_build
+    assert (
+        release_manifest.register_runtime_release_manifest(engine, rebuilt_same_sha)
+        == rebuilt_same_sha
+    )
+
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                f"UPDATE {release_manifest.REGISTRY_TABLE} "
+                "SET manifest_sha256=:manifest_sha256 WHERE release_id=:release_id"
+            ),
+            {"manifest_sha256": "0" * 64, "release_id": BUILD_SHA},
+        )
+    with pytest.raises(
+        release_manifest.ReleaseManifestError,
+        match="database release manifest identity differs",
+    ):
+        release_manifest.register_runtime_release_manifest(engine, rebuilt_same_sha)
+
+
+def test_register_runtime_release_manifest_retries_empty_post_insert_read(monkeypatch):
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    release_manifest.privileged_migrate_release_manifest_schema(engine)
+    payload = _manifest()
+    reads = {"count": 0}
+    real_connect = engine.connect
+
+    class _EmptyResult:
+        def mappings(self):
+            return self
+
+        def first(self):
+            return None
+
+    class _EmptyConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, *_args, **_kwargs):
+            return _EmptyResult()
+
+    class _SnapshotLagEngine:
+        def connect(self):
+            reads["count"] += 1
+            if reads["count"] <= 2:
+                return _EmptyConn()
+            return real_connect()
+
+        def begin(self):
+            return engine.begin()
+
+    monkeypatch.setattr(release_manifest.time, "sleep", lambda _s: None)
+    assert release_manifest.register_runtime_release_manifest(_SnapshotLagEngine(), payload) == payload
+    assert reads["count"] == 3
