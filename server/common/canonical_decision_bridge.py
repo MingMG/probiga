@@ -33,7 +33,97 @@ _SNAPSHOT_CACHE_LOCK = Lock()
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _RUN_UID_RE = re.compile(r"^[0-9a-f]{32}$")
 _BUILD_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_STOCK_CODE_RE = re.compile(r"^[0-9]{6}$")
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
+_STOCK_NAME_CACHE: dict[str, str] = {}
+_STOCK_NAME_CACHE_LOCK = Lock()
+
+
+def _needs_stock_name(code: str, name: Any) -> bool:
+    text_name = str(name or "").strip()
+    return not text_name or text_name == code or bool(_STOCK_CODE_RE.fullmatch(text_name))
+
+
+def _lookup_stock_names(codes: set[str]) -> dict[str, str]:
+    wanted = sorted(c for c in codes if _STOCK_CODE_RE.fullmatch(c))
+    if not wanted:
+        return {}
+    found: dict[str, str] = {}
+    missing: list[str] = []
+    with _STOCK_NAME_CACHE_LOCK:
+        for code in wanted:
+            cached = _STOCK_NAME_CACHE.get(code)
+            if cached:
+                found[code] = cached
+            else:
+                missing.append(code)
+    if not missing:
+        return found
+    try:
+        from sqlalchemy import text as sql_text
+        from server.api.routers._engine import get_engine
+
+        with get_engine().connect() as conn:
+            for table in ("si_all_code", "sm_stock_current"):
+                still = [c for c in missing if c not in found]
+                if not still:
+                    break
+                params = {f"sc_{i}": code for i, code in enumerate(still)}
+                placeholders = ",".join(f":sc_{i}" for i in range(len(still)))
+                try:
+                    rows = conn.execute(
+                        sql_text(f"SELECT stock_code, short_name FROM {table} WHERE stock_code IN ({placeholders})"),
+                        params,
+                    ).mappings().all()
+                except Exception:
+                    continue
+                for row in rows:
+                    code = str(row.get("stock_code") or "").strip().zfill(6)
+                    name = str(row.get("short_name") or "").strip()
+                    if code and name and not _needs_stock_name(code, name):
+                        found[code] = name
+    except Exception:
+        return found
+    if found:
+        with _STOCK_NAME_CACHE_LOCK:
+            if len(_STOCK_NAME_CACHE) > 8000:
+                _STOCK_NAME_CACHE.clear()
+            for code, name in found.items():
+                _STOCK_NAME_CACHE[code] = name
+    return found
+
+
+def _enrich_missing_stock_names(
+    targets: list[dict[str, Any]],
+    pool_items: list[dict[str, Any]],
+) -> None:
+    missing_codes: set[str] = set()
+    for row in targets:
+        code = str(row.get("stock_code") or "").strip().zfill(6)
+        if code and (_needs_stock_name(code, row.get("short_name")) or _needs_stock_name(code, row.get("stock_name"))):
+            missing_codes.add(code)
+    for item in pool_items:
+        code = str(item.get("stock_code") or "").strip().zfill(6)
+        if code and _needs_stock_name(code, item.get("stock_name")):
+            missing_codes.add(code)
+    if not missing_codes:
+        return
+    names = _lookup_stock_names(missing_codes)
+    if not names:
+        return
+    for row in targets:
+        code = str(row.get("stock_code") or "").strip().zfill(6)
+        name = names.get(code)
+        if name:
+            if _needs_stock_name(code, row.get("short_name")):
+                row["short_name"] = name
+            if _needs_stock_name(code, row.get("stock_name")):
+                row["stock_name"] = name
+    for item in pool_items:
+        code = str(item.get("stock_code") or "").strip().zfill(6)
+        name = names.get(code)
+        if name and _needs_stock_name(code, item.get("stock_name")):
+            item["stock_name"] = name
 
 
 def _day(value: Any) -> str:
@@ -448,6 +538,7 @@ def canonical_governance_decision(
     plan = dict(snapshot.get("paper_execution_plan") or {})
     targets = _target_rows(snapshot)
     pool_items = _pool_items(snapshot, targets)
+    _enrich_missing_stock_names(targets, pool_items)
     pool_items, daily_change = enrich_candidate_dynamics(pool_items)
     strategy_execution = _strategy_execution_projection(snapshot, pool_items)
     summary = dict(snapshot.get("summary") or {})

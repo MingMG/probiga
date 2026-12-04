@@ -318,3 +318,34 @@ def test_v3_context_uses_canonical_batch_when_legacy_run_is_missing(
     assert response["status"] == "ok"
     assert response["data"] == canonical["context"]
     assert calls == [(date(2026, 8, 28), {"latest_as_of": True})]
+
+
+def test_canonical_bridge_enriches_code_only_stock_names(monkeypatch):
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.pool import StaticPool
+    from server.api.routers import _engine as router_engine
+
+    engine = create_engine("sqlite+pysqlite://", poolclass=StaticPool)
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE si_all_code (stock_code TEXT, short_name TEXT)"))
+        conn.execute(text("CREATE TABLE sm_stock_current (stock_code TEXT, short_name TEXT)"))
+        conn.execute(text("INSERT INTO si_all_code VALUES ('000895', '双汇发展')"))
+        conn.execute(text("INSERT INTO sm_stock_current VALUES ('001872', '招商港口')"))
+
+    bridge._SNAPSHOT_CACHE.clear()
+    bridge._STOCK_NAME_CACHE.clear()
+    snapshot = _snapshot()
+    snapshot["pools"]["observation"] = [
+        {"stock_code": "000895", "strategies": ["auto_b34cfcefc4e4464b2bed99e7"]},
+        {"stock_code": "001872", "stock_name": "001872", "strategies": ["auto_b34cfcefc4e4464b2bed99e7"]},
+    ]
+    monkeypatch.setattr(
+        bridge, "load_canonical_governance_snapshot", lambda **_kwargs: snapshot
+    )
+    monkeypatch.setattr(router_engine, "get_engine", lambda: engine)
+
+    projected = bridge.canonical_governance_decision("2026-08-28")
+    assert projected is not None
+    by_code = {row["stock_code"]: row["stock_name"] for row in projected["pool"]["items"]}
+    assert by_code == {"000895": "双汇发展", "001872": "招商港口"}
+    engine.dispose()

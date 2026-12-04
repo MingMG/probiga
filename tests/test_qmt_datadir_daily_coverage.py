@@ -305,6 +305,45 @@ def test_first_exact_daily_manifest_covers_catalog_expiry_using_official_delisti
         coverage.validate_manifest(proof, catalog=catalog, calendar=calendar)
 
 
+def test_sse_forced_delisting_decision_proves_delisted_when_catalog_expire_date_is_null():
+    code = "688121"
+    day = "2026-12-04"
+    catalog, calendar = authorities()
+    catalog.eligible_codes = lambda d: sorted([TRADED, code])
+    catalog.members = ({"stock_code": code, "expire_date": None},)
+    calendar.sessions_between = lambda a, b: [day] if a == b == day else []
+    source_text = (
+        "证券代码：688121 证券简称：*ST 卓然 关于收到股票终止上市决定的公告 "
+        "终止上市暨摘牌日为 2026 年 12 月 4 日。公司股票将于 2026 年 12 月 4 日终止上市暨摘牌。"
+    )
+    document = {
+        "source_url": "https://static.cninfo.com.cn/finalpage/2026-11-28/1225693063.PDF",
+        "observed_at": "2026-12-04T21:39:00+08:00",
+        "source_text": source_text,
+        "source_text_sha256": hashlib.sha256(source_text.encode()).hexdigest(),
+        "official_document_sha256": "a" * 64,
+        "announcement_id": "1225693063",
+        "announcement_time_ms": int(datetime(2026, 11, 28, 0, tzinfo=coverage.CHINA).timestamp() * 1000),
+        "source_row_sha256": "c" * 64,
+    }
+    traded_bar = {**bar(), "trade_date": day}
+    proof = coverage.build_manifest(
+        catalog=catalog,
+        calendar=calendar,
+        day=day,
+        rows=[traded_bar],
+        run_id="qdd-688121",
+        captured_at=datetime(2026, 12, 4, 21, 40),
+        daily_delisting_documents={code: [document]},
+    )
+    assert proof["status"] == "EXACT"
+    assert [(row["stock_code"], row["classification"]) for row in proof["entities"]] == [
+        (TRADED, "TRADED"),
+        (code, "DELISTED"),
+    ]
+    assert coverage.validate_manifest(proof, catalog=catalog, calendar=calendar) == proof
+
+
 def test_historical_october_daily_append_replays_only_after_durable_completion(monkeypatch):
     from server.common import qmt_daily_market_truth
     from tools.crawl_minute_kline import verified_no_trade_codes
