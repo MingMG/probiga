@@ -81,6 +81,9 @@
             document.body.classList.toggle('market-home-active', ACTIVE_TAB === 'workbench');
             document.body.classList.toggle('date-control-hidden', !!DATE_INDEPENDENT_TABS[ACTIVE_TAB]);
         }
+        if (window.ProBigAUiShell && typeof window.ProBigAUiShell.syncActiveTab === 'function') {
+            window.ProBigAUiShell.syncActiveTab(ACTIVE_TAB, (sidebarRouteByTab && sidebarRouteByTab[ACTIVE_TAB]) || ACTIVE_TAB);
+        }
     }
     function activeTabId() {
         if (ACTIVE_TAB) return ACTIVE_TAB;
@@ -443,7 +446,9 @@
 
     function stickyTopPx() {
         var h = document.querySelector('.header');
-        return Math.ceil(h ? h.getBoundingClientRect().height : 0) + 'px';
+        var sub = document.body && document.body.classList.contains('ui-shell-modern') ? el('modernSubTabs') : null;
+        var subH = sub && sub.offsetParent !== null ? sub.getBoundingClientRect().height : 0;
+        return Math.ceil((h ? h.getBoundingClientRect().height : 0) + subH) + 'px';
     }
 
     function initPagedSticky(tableId) {
@@ -574,6 +579,7 @@
             }
             if (tc) tc.classList.add('active');
             el('pageTitle').textContent = (typeof PAGE_TITLES !== 'undefined' && PAGE_TITLES[tabId]) || tabId;
+            if (window.ProBigAUiShell && typeof window.ProBigAUiShell.refreshTitle === 'function') window.ProBigAUiShell.refreshTitle(tabId);
             if (tabId === 'alist-detail' || tabId === 'concept-detail' || tabId === 'minute-chart') return;
             loadTab(tabId);
         } catch (e) {
@@ -14126,6 +14132,7 @@
             }
             if (tc) tc.classList.add('active');
             el('pageTitle').textContent = (typeof PAGE_TITLES !== 'undefined' && PAGE_TITLES[savedTab]) || savedTab;
+            if (window.ProBigAUiShell && typeof window.ProBigAUiShell.refreshTitle === 'function') window.ProBigAUiShell.refreshTitle(savedTab);
             loadTab(savedTab);
             return true;
         }
