@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from datetime import date, datetime
+import hashlib
+import math
 from statistics import mean, median
 from time import monotonic
 import json
@@ -16,7 +18,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from server.api.routers._engine import get_engine
 from server.api.routers.market_home import SHANGHAI, _daily_source_valid, VERIFIED_DAILY
 from server.common.kline_data import get_kline_engine
-from server.common.formal_analysis_store import FormalAnalysisStore
+from server.common.formal_analysis_store import FormalAnalysisStore, FormalAnalysisStoreError
 from server.common.qmt_attestation_contract import canonical_digest
 from server.common.qmt_datadir_daily_coverage import (
     MANIFEST_TABLE, NATIVE_EVIDENCE_DATASET, load_daily_native_evidence, load_daily_manifest_completion,
@@ -268,6 +270,129 @@ def build_seat_observation(day, *, sessions=5, horizon=1, seat=""):
             "identity_basis": "仅为公开营业部名称；不推断操盘者身份，共同上榜不证明联动交易，价格变化不代表真实账户收益。"}
 
 
+_RESEARCH_DAILY_GEN = hashlib.sha256(b"research-daily-kline-v1").hexdigest()
+_RESEARCH_DAILY_STAGE = "research_daily_kline_v1"
+_RESEARCH_STORE_BATCH = 32
+
+
+def _research_day_fingerprints(sessions: list[str], deadline: float) -> dict[str, str]:
+    if not sessions:
+        return {}
+    try:
+        rows = _read(get_kline_engine, """
+            SELECT /*+ INDEX(sm_stock_kline idx_date_ktype) MAX_EXECUTION_TIME(10000) */
+                   trade_date, COUNT(*) AS cnt, MIN(id) AS min_id, MAX(id) AS max_id
+            FROM sm_stock_kline
+            WHERE trade_date BETWEEN :start AND :end AND k_type=1 AND adjust_type=0
+            GROUP BY trade_date
+        """, {"start": sessions[0], "end": sessions[-1]}, deadline=deadline, limit=len(sessions) + 16,
+            stage="research-daily-fingerprint")
+    except (SQLAlchemyError, TimeoutError, ValueError):
+        return {}
+    wanted = set(sessions)
+    keys: dict[str, str] = {}
+    for row in rows:
+        day = str(row["trade_date"])[:10]
+        cnt = int(row["cnt"] or 0)
+        min_id, max_id = row.get("min_id"), row.get("max_id")
+        if day in wanted and cnt > 0 and min_id is not None and max_id is not None:
+            keys[day] = f"{day}:{cnt}:{int(min_id)}:{int(max_id)}"
+    return keys
+
+
+def _load_research_daily_kline(
+    sessions: list[str],
+    now: datetime,
+    deadline: float,
+    *,
+    use_cache: bool,
+    stage_prefix: str,
+) -> dict[str, dict[str, list]]:
+    """Load verified daily bars keyed by session -> stock_code -> [short_name, high, close, amount].
+
+    Closed historical days reuse in-process RAM cache and persistent content-addressed
+    FormalAnalysisStore entries keyed by the covering-index (cnt, min_id, max_id) fingerprint,
+    so both period-drawdowns and industry-breadth share snapshots across API restarts.
+    """
+    from server.api.routers.hot_data import _cache_get, _cache_set
+
+    today_str = now.date().isoformat()
+    by_day: dict[str, dict[str, list]] = {}
+    missing: list[str] = []
+    for session in sessions:
+        if use_cache and session < today_str:
+            cached = _cache_get(f"research-daily-day:{session}", ttl_seconds=86400)
+            if cached is not None:
+                by_day[session] = cached
+                continue
+        missing.append(session)
+
+    store: FormalAnalysisStore | None = None
+    unit_keys: dict[str, str] = {}
+    closed_missing = [session for session in missing if use_cache and session < today_str]
+    if closed_missing:
+        unit_keys = _research_day_fingerprints(closed_missing, deadline)
+        if unit_keys:
+            store = FormalAnalysisStore(get_engine())
+            key_to_session = {unit_key: session for session, unit_key in unit_keys.items()}
+            ordered_keys = [unit_keys[s] for s in closed_missing if s in unit_keys]
+            loaded: dict[str, object] = {}
+            try:
+                for offset in range(0, len(ordered_keys), _RESEARCH_STORE_BATCH):
+                    chunk = ordered_keys[offset:offset + _RESEARCH_STORE_BATCH]
+                    loaded.update(store.get_many(_RESEARCH_DAILY_GEN, _RESEARCH_DAILY_STAGE, chunk))
+            except (FormalAnalysisStoreError, SQLAlchemyError, ValueError):
+                loaded = {}
+            for unit_key, payload in loaded.items():
+                session = key_to_session.get(unit_key)
+                if session and isinstance(payload, dict):
+                    by_day[session] = payload
+                    _cache_set(f"research-daily-day:{session}", payload)
+            missing = [session for session in missing if session not in by_day]
+
+    for session in missing:
+        clause, params = _bindings([session], "day")
+        params.update(now=now)
+        quality = _quality(params)
+        quotes = _read(get_kline_engine, f"""
+            SELECT /*+ INDEX(sm_stock_kline idx_date_ktype) MAX_EXECUTION_TIME(20000) */
+                   trade_date, stock_code, short_name, high, close, amount
+            FROM sm_stock_kline WHERE trade_date IN ({clause}) AND k_type=1 AND adjust_type=0
+              AND etl_sync_at<=:now AND close>0 AND {quality}
+            LIMIT 8001
+        """, params, deadline=deadline, limit=8000, stage=f"{stage_prefix}:{session}")
+        day_rows: dict[str, list] = {}
+        day_dups: set[str] = set()
+        for row in quotes:
+            if str(row["trade_date"])[:10] != session:
+                continue
+            code = str(row["stock_code"])
+            if code in day_dups:
+                continue
+            if code in day_rows:
+                day_dups.add(code)
+                day_rows.pop(code, None)
+                continue
+            close = float(row["close"])
+            if not math.isfinite(close) or close <= 0:
+                continue
+            raw_high = row.get("high")
+            high = float(raw_high) if raw_high is not None and math.isfinite(float(raw_high)) else None
+            raw_amt = row.get("amount")
+            amount = float(raw_amt) if raw_amt is not None and math.isfinite(float(raw_amt)) else None
+            short_name = str(row["short_name"]) if row.get("short_name") is not None else None
+            day_rows[code] = [short_name, high, close, amount]
+        by_day[session] = day_rows
+        if use_cache and session < today_str and day_rows:
+            _cache_set(f"research-daily-day:{session}", day_rows)
+            if store is not None and session in unit_keys:
+                try:
+                    store.get_or_put(_RESEARCH_DAILY_GEN, _RESEARCH_DAILY_STAGE, unit_keys[session], day_rows)
+                except (FormalAnalysisStoreError, SQLAlchemyError, ValueError):
+                    pass
+    return by_day
+
+
 def build_period_drawdowns(day, *, start, tmt=False):
     deadline = monotonic() + 110
     requested_day = day
@@ -277,61 +402,15 @@ def build_period_drawdowns(day, *, start, tmt=False):
     window = [value for value in calendar if value >= start]
     if start > day or not window or (date.fromisoformat(day) - date.fromisoformat(start)).days > 365:
         raise ValueError("区间必须位于所选日之前的一年内")
-    from server.api.routers.hot_data import _cache_get, _cache_set
 
     native_days = _native_partition_candidates(window[0], day, now, deadline)
     native_evidence = {}
     native_store = FormalAnalysisStore(get_engine()) if native_days else None
     is_mysql = getattr(get_kline_engine().dialect, "name", "") == "mysql"
-    today_str = now.date().isoformat()
-    by_day: dict[str, dict[str, dict]] = {}
-    ordinary_missing: list[str] = []
-    for session in window:
-        if session in native_days:
-            continue
-        if is_mysql and session < today_str:
-            cached = _cache_get(f"research-drawdown-day:{session}", ttl_seconds=86400)
-            if cached is not None:
-                by_day[session] = cached
-                continue
-        ordinary_missing.append(session)
-    # 2-day batches on idx_date_ktype stay well within cold InnoDB budgets and cache each closed day for 24h.
-    for offset in range(0, len(ordinary_missing), 2):
-        batch = ordinary_missing[offset:offset + 2]
-        clause, params = _bindings(batch, "day")
-        params.update(now=now)
-        quality = _quality(params)
-        part = _read(get_kline_engine, f"""
-            SELECT /*+ INDEX(sm_stock_kline idx_date_ktype) MAX_EXECUTION_TIME(15000) */
-                   trade_date, stock_code, short_name, high, close, amount
-            FROM sm_stock_kline WHERE trade_date IN ({clause}) AND k_type=1 AND adjust_type=0
-              AND etl_sync_at<=:now AND close>0 AND high>=close AND amount>=0 AND {quality}
-            LIMIT 16001
-        """, params, deadline=deadline, limit=16000, stage=f"period-drawdown-batch:{batch[0]}")
-        batch_days: dict[str, dict[str, dict]] = {session: {} for session in batch}
-        batch_dups: dict[str, set[str]] = {session: set() for session in batch}
-        for row in part:
-            session = str(row["trade_date"])[:10]
-            if session not in batch_days:
-                continue
-            code = row["stock_code"]
-            if code in batch_dups[session]:
-                continue
-            if code in batch_days[session]:
-                batch_dups[session].add(code)
-                batch_days[session].pop(code, None)
-            else:
-                batch_days[session][code] = {
-                    "stock_code": code,
-                    "short_name": row["short_name"],
-                    "peak": float(row["high"]),
-                    "period_amount": float(row["amount"]),
-                    "close": float(row["close"]),
-                }
-        for session in batch:
-            by_day[session] = batch_days[session]
-            if is_mysql and session < today_str and batch_days[session]:
-                _cache_set(f"research-drawdown-day:{session}", batch_days[session])
+    ordinary_sessions = [session for session in window if session not in native_days]
+    by_day = _load_research_daily_kline(
+        ordinary_sessions, now, deadline, use_cache=is_mysql, stage_prefix="period-drawdown-batch",
+    )
     aggregate = None
     for session in window:
         if session in native_days:
@@ -345,13 +424,15 @@ def build_period_drawdowns(day, *, start, tmt=False):
             current = {
                 code: {
                     "stock_code": code,
-                    "short_name": row["short_name"] if session == day else None,
-                    "peak": row["peak"],
-                    "period_amount": row["period_amount"],
-                    "last_close": row["close"] if session == day else None,
+                    "short_name": vals[0] if session == day else None,
+                    "peak": float(vals[1]),
+                    "period_amount": float(vals[3]),
+                    "last_close": float(vals[2]) if session == day else None,
                     "observations": 1,
                 }
-                for code, row in raw_day.items()
+                for code, vals in raw_day.items()
+                if vals[1] is not None and float(vals[1]) >= float(vals[2])
+                and vals[3] is not None and float(vals[3]) >= 0
             }
         # Intersect complete partitions; missing bars never become zero returns.
         aggregate = _combine_complete(aggregate, current)
@@ -422,56 +503,20 @@ def _order_breadth_columns(industry_members):
 
 
 def _load_breadth_closes(calendar: list[str], now: datetime, deadline: float, *, use_cache: bool) -> tuple[dict[str, dict[str, float]], dict[str, dict]]:
-    from server.api.routers.hot_data import _cache_get, _cache_set
+    from server.api.routers.hot_data import _cache_set
 
     today_str = now.date().isoformat()
-    by_day: dict[str, dict[str, float]] = {}
-    missing_days: list[str] = []
-    for session in calendar:
-        if use_cache and session < today_str:
-            cached = _cache_get(f"research-breadth-day:{session}", ttl_seconds=86400)
-            if cached is not None:
-                by_day[session] = cached
-                continue
-        missing_days.append(session)
-
-    # Sequential 1-day batches on idx_date_ktype stay well within cold InnoDB budgets
-    # and immediately cache each closed historical day for 24 hours.
-    for offset in range(0, len(missing_days), 1):
-        batch = missing_days[offset:offset + 1]
-        clause, params = _bindings(batch, "day")
-        params.update(now=now)
-        quality = _quality(params)
-        quotes = _read(get_kline_engine, f"""
-            SELECT /*+ INDEX(sm_stock_kline idx_date_ktype) MAX_EXECUTION_TIME(20000) */
-                   trade_date, stock_code, close
-            FROM sm_stock_kline WHERE trade_date IN ({clause}) AND k_type=1 AND adjust_type=0
-              AND etl_sync_at<=:now AND close>0 AND {quality}
-            LIMIT 8001
-        """, params, deadline=deadline, limit=8000, stage=f"industry-breadth-batch:{batch[0]}")
-        batch_closes: dict[str, dict[str, float]] = {session: {} for session in batch}
-        batch_dups: dict[str, set[str]] = {session: set() for session in batch}
-        for row in quotes:
-            session = str(row["trade_date"])[:10]
-            if session not in batch_closes:
-                continue
-            code = row["stock_code"]
-            if code in batch_dups[session]:
-                continue
-            if code in batch_closes[session]:
-                batch_dups[session].add(code)
-                batch_closes[session].pop(code, None)
-            else:
-                batch_closes[session][code] = float(row["close"])
-        for session in batch:
-            closes = batch_closes[session]
-            by_day[session] = closes
-            if use_cache and session < today_str and closes:
-                _cache_set(f"research-breadth-day:{session}", closes)
+    raw_days = _load_research_daily_kline(
+        calendar, now, deadline, use_cache=use_cache, stage_prefix="industry-breadth-batch",
+    )
+    by_day: dict[str, dict[str, float]] = {
+        session: {code: float(vals[2]) for code, vals in (raw_days.get(session) or {}).items()}
+        for session in calendar
+    }
 
     # Reuse certified native daily archive partitions for historical dates where
     # sm_stock_kline has no ordinary verified rows (same contract as period-drawdowns).
-    empty_days = [session for session in missing_days if not by_day.get(session)]
+    empty_days = [session for session in calendar if not by_day.get(session)]
     native_evidence: dict[str, dict] = {}
     if empty_days:
         native_days = _native_partition_candidates(empty_days[0], empty_days[-1], now, deadline)
@@ -488,7 +533,10 @@ def _load_breadth_closes(calendar: list[str], now: datetime, deadline: float, *,
                 by_day[session] = closes
                 native_evidence[session] = ev
                 if use_cache and session < today_str:
-                    _cache_set(f"research-breadth-day:{session}", closes)
+                    _cache_set(
+                        f"research-daily-day:{session}",
+                        {code: [None, float(row["peak"]), float(row["close"]), float(row["period_amount"])] for code, row in part.items() if float(row["close"]) > 0},
+                    )
     return by_day, native_evidence
 
 

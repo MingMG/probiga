@@ -355,3 +355,89 @@ const request=async()=>({trade_date:'2026-11-18',requested_date:'2026-11-19',sta
 '''.replace("PATH", json.dumps(str(path)))
         proc = subprocess.run([node, "-e", body], capture_output=True, text=True, encoding="utf-8", timeout=10)
         assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_research_daily_kline_persists_in_formal_store_and_invalidates_on_fingerprint_change(monkeypatch):
+    engine = create_engine("sqlite://")
+    privileged_migrate_formal_analysis_schema(engine)
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "CREATE TABLE sm_stock_kline (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "stock_code TEXT,short_name TEXT,trade_date TEXT,close REAL,high REAL,amount REAL,"
+            "data_source TEXT,quality_status TEXT,permission_status TEXT,k_type INT,adjust_type INT,etl_sync_at TEXT)"
+        )
+        conn.execute(
+            text(
+                "INSERT INTO sm_stock_kline (stock_code,short_name,trade_date,close,high,amount,"
+                "data_source,quality_status,permission_status,k_type,adjust_type,etl_sync_at) "
+                "VALUES ('000001','平安银行','2026-11-18',10.0,11.0,1000,'qmt_datadir','VERIFIED','SUPPORTED',1,0,'2026-11-18 16:00:00')"
+            )
+        )
+    monkeypatch.setattr(tools, "get_engine", lambda: engine)
+    monkeypatch.setattr(tools, "get_kline_engine", lambda: engine)
+    from server.api.routers import hot_data
+    ram_cache: dict[str, object] = {}
+    monkeypatch.setattr(hot_data, "_cache_get", lambda k, ttl_seconds=0: ram_cache.get(k))
+    monkeypatch.setattr(hot_data, "_cache_set", lambda k, v: ram_cache.__setitem__(k, v))
+
+    now = datetime(2026, 11, 19, 10, 0)
+    kline_reads: list[str] = []
+
+    def track(_conn, _cursor, sql, _params, _ctx, _many):
+        if "FROM sm_stock_kline WHERE trade_date IN" in sql:
+            kline_reads.append(sql)
+
+    event.listen(engine, "before_cursor_execute", track)
+
+    # First call populates FormalAnalysisStore + RAM cache.
+    first = tools._load_research_daily_kline(["2026-11-18"], now, tools.monotonic() + 30, use_cache=True, stage_prefix="test")
+    assert first["2026-11-18"]["000001"] == ["平安银行", 11.0, 10.0, 1000.0]
+    assert len(kline_reads) == 1
+
+    # Simulate process restart (RAM cache cleared): FormalAnalysisStore serves the day with zero kline row reads.
+    ram_cache.clear()
+    second = tools._load_research_daily_kline(["2026-11-18"], now, tools.monotonic() + 30, use_cache=True, stage_prefix="test")
+    assert second["2026-11-18"]["000001"] == ["平安银行", 11.0, 10.0, 1000.0]
+    assert len(kline_reads) == 1
+
+    # Insert a new row for the same day -> covering fingerprint changes -> automatic cache miss & reload.
+    ram_cache.clear()
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO sm_stock_kline (stock_code,short_name,trade_date,close,high,amount,"
+                "data_source,quality_status,permission_status,k_type,adjust_type,etl_sync_at) "
+                "VALUES ('000002','万科A','2026-11-18',8.0,8.5,500,'qmt_datadir','VERIFIED','SUPPORTED',1,0,'2026-11-18 16:00:00')"
+            )
+        )
+    third = tools._load_research_daily_kline(["2026-11-18"], now, tools.monotonic() + 30, use_cache=True, stage_prefix="test")
+    assert set(third["2026-11-18"]) == {"000001", "000002"}
+    assert len(kline_reads) == 2
+    engine.dispose()
+
+
+def test_capital_flow_daily_latest_date_uses_loose_index_scan_and_cache(monkeypatch):
+    from server.api.routers import hot_data, screener
+
+    seen_sql: list[str] = []
+    monkeypatch.setattr(
+        screener,
+        "_engine_rows",
+        lambda sql, params=None, context="": (seen_sql.append(sql), [{"value": "2026-12-03"}])[1],
+    )
+    assert screener._latest_date("sm_stock_capital_flow_daily", column="trade_date") == "2026-12-03"
+    assert "GROUP BY `stock_code`" in seen_sql[-1]
+
+    ram_cache: dict[str, object] = {}
+    hd_sql: list[str] = []
+    monkeypatch.setattr(hot_data, "_cache_get", lambda k, ttl_seconds=0: ram_cache.get(k))
+    monkeypatch.setattr(hot_data, "_cache_set", lambda k, v: ram_cache.__setitem__(k, v))
+    monkeypatch.setattr(
+        hot_data,
+        "_read_sql",
+        lambda sql, params=None: (hd_sql.append(sql), [{"md": "2026-12-03"}])[1],
+    )
+    assert hot_data._latest_date_inline("sm_stock_capital_flow_daily", "trade_date") == "2026-12-03"
+    assert hot_data._latest_date_inline("sm_stock_capital_flow_daily", "trade_date") == "2026-12-03"
+    assert len(hd_sql) == 1
+    assert "GROUP BY `stock_code`" in hd_sql[0]

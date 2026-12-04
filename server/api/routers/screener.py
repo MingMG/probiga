@@ -493,6 +493,14 @@ def _latest_date(table: str, requested: str = "", column: str = "trade_date") ->
             f"SELECT MAX(`notice_date`) AS d FROM `si_notice_eastmoney` WHERE association_validated = 0{and_where}"
             ") t"
         )
+    elif table == "sm_stock_capital_flow_daily" and column == "trade_date":
+        # Loose index scan on uk_sm_stock_flow_business(stock_code, trade_date) avoids full-table scan.
+        where = " WHERE `trade_date` <= :d" if requested else ""
+        sql = (
+            "SELECT MAX(d) AS value FROM ("
+            f"SELECT MAX(`trade_date`) AS d FROM `sm_stock_capital_flow_daily`{where} GROUP BY `stock_code`"
+            ") t"
+        )
     else:
         where = f" WHERE `{column}` <= :d" if requested else ""
         sql = f"SELECT MAX(`{column}`) AS value FROM `{table}`{where}"
