@@ -623,4 +623,6 @@ def test_mysql_audit_state_and_retry_reads_force_entity_index():
     assert research._read_states(conn) == []
     assert control.read_requests(conn) == []
     assert len(seen) == 2
-    assert all(sql.count('FORCE INDEX (idx_strategy_governance_audit_entity)') == 2 for sql in seen)
+    assert 'FORCE INDEX (idx_strategy_governance_audit_entity)' in seen[0]
+    assert 'GROUP BY entity_key' in seen[0] and 'MAX(action)' not in seen[0]
+    assert seen[1].count('FORCE INDEX (idx_strategy_governance_audit_entity)') == 2

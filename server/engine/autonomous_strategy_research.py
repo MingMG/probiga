@@ -47,16 +47,15 @@ def _json(value):
 
 def _read_states(connection, limit=12, run_id=None):
     from server.engine.strategy_governance import _digest
-    hint = " FORCE INDEX (idx_strategy_governance_audit_entity)" if connection.dialect.name == "mysql" else ""
-    records = connection.execute(text(f"""
-        SELECT /*+ MAX_EXECUTION_TIME(4000) */ a.payload_json,a.audit_hash,a.after_json
-        FROM st_strategy_governance_audit a{hint} JOIN (
-            SELECT entity_key,MAX(action) AS last_action FROM st_strategy_governance_audit{hint}
-            WHERE entity_type=:entity GROUP BY entity_key
-        ) last ON last.entity_key=a.entity_key AND last.last_action=a.action
-        WHERE a.entity_type=:entity AND (:run_id IS NULL OR a.entity_key=:run_id)
-        ORDER BY a.created_at DESC,a.audit_id DESC LIMIT :limit
-    """), {"entity": ENTITY, "limit": limit, "run_id": run_id}).mappings().all()
+    from server.common.strategy_audit_heads import latest_head, recent_heads
+    head = latest_head(connection, ENTITY, run_id) if run_id is not None else None
+    heads = ([head] if head else []) if run_id is not None else recent_heads(connection, ENTITY, limit)
+    records = []
+    for item in heads:
+        records.extend(connection.execute(text("""
+            SELECT /*+ MAX_EXECUTION_TIME(10000) */ payload_json,audit_hash,after_json
+            FROM st_strategy_governance_audit WHERE audit_id=:id
+        """), {"id": item["audit_id"]}).mappings().all())
     states = []
     for record in records:
         payload = json.loads(str(record["payload_json"]))

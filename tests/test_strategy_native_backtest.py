@@ -628,3 +628,37 @@ def test_inventory_uses_covering_and_decision_indexes_on_mysql(monkeypatch):
     assert fin_p['kind'] == 'finance' and 'FORCE INDEX (idx_pit_coverage_source_known_batch)' in fin_sql
     assert "watermark_kind='CAPTURED_AT'" in fin_sql
     assert ev_p['kind'] == 'event' and 'FORCE INDEX (idx_pit_coverage_decision)' in ev_sql
+
+
+def test_enqueue_opening_requeues_after_daily_price_receipt_publication(monkeypatch):
+    from server.common.qmt_datadir_result import RECEIPT_TABLE
+    from server.engine import native_opening_research as opening
+    from server.engine import native_research_jobs as jobs
+
+    engine = create_engine('sqlite://')
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE st_daily_delivery_session (session_uid TEXT, trade_date TEXT)"))
+        conn.execute(text("CREATE TABLE st_daily_stage_attempt (id INT, session_uid TEXT, stage_name TEXT, status TEXT, finished_at TEXT, output_dataset_id TEXT, checkpoint_json TEXT)"))
+        conn.execute(text("CREATE TABLE qmt_membership_snapshot_run (source TEXT, snapshot_date TEXT, industry_hash TEXT, captured_at TEXT, quality_status TEXT)"))
+        conn.execute(text(f"CREATE TABLE {RECEIPT_TABLE} (dataset TEXT, status TEXT, trade_date TEXT, run_id TEXT, content_sha256 TEXT, finished_at TEXT)"))
+
+    captured_hashes = []
+    monkeypatch.setattr(native, '_start', lambda _c, _g, _d, _p, source_hash, **kw: (captured_hashes.append(source_hash) or {'run_id': source_hash}))
+    monkeypatch.setattr(jobs, 'enqueue', lambda _c, state, **kw: {'job_id': state['run_id'], 'status': 'PENDING'})
+    strategies = [{
+        'strategy_key': 'short_term', 'strategy_name': '短线', 'current_version': 'v1',
+        'version_hash': 'a' * 64, 'source_kind': 'immutable_manifest', 'evaluator_type': 'manifest',
+        'evaluator_config': {'score_field': 'short_term_score'},
+        'parameters': {'shadow_execution_policy': deepcopy(SHADOW_EXECUTION_POLICY)},
+    }]
+    days = ['2026-12-03', '2026-12-04']
+    with engine.begin() as conn:
+        conn.connection.driver_connection.create_function('JSON_UNQUOTE', 1, lambda value: value)
+        first = opening.enqueue_opening(conn, strategies, days, strategy_keys=['short_term'])
+        conn.execute(text(
+            f"INSERT INTO {RECEIPT_TABLE} VALUES ('stock_daily','COMPLETE','2026-12-04','run1','{'b'*64}','2026-12-05 01:38:18')"
+        ))
+        second = opening.enqueue_opening(conn, strategies, days, strategy_keys=['short_term'])
+    assert len(captured_hashes) == 2 and captured_hashes[0] != captured_hashes[1]
+    assert first[0]['job_id'] != second[0]['job_id']
+    engine.dispose()
