@@ -1,0 +1,533 @@
+/* Unified shell mode controller (Modern 8-workspace shell <-> Classic 14-group shell).
+ * Keeps A股大看板 (workbench) and 盘中资金轮动 (intraday-flow) pinned and intact,
+ * shares 100% of underlying tab containers, switchTab(), and API loaders with zero duplication.
+ */
+(function (root) {
+    'use strict';
+
+    var STORAGE_KEY = 'probiga_ui_shell_mode_v1';
+    var PRESERVED_TABS = {
+        workbench: true,
+        'intraday-flow': true
+    };
+
+    var PINNED_ITEMS = [
+        { id: 'workbench', label: 'A股大看板', badge: '保留' },
+        { id: 'intraday-flow', label: '盘中资金轮动', badge: '保留' }
+    ];
+
+    var WORKSPACES = [
+        {
+            id: 'cockpit',
+            label: '今日驾驶舱',
+            icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="5" rx="2"/><rect x="13" y="10" width="8" height="11" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/></svg>',
+            items: [
+                { id: 'workbench', label: 'A股大看板', keep: true, keywords: '首页 总览 看板 日历 更新时间流' },
+                { id: 'intraday-flow', label: '盘中资金轮动', keep: true, keywords: '资金 分时 板块 轮动 脉冲 接力' },
+                { id: 'early-briefing', label: '盘前早报', keywords: '早报 盘前 计划' },
+                { id: 'trading-day', label: '今日看盘', keywords: '看盘 阶段 观察' },
+                { id: 'command', label: '智能决策', keywords: '决策 指挥' },
+                { id: 'review', label: '每日复盘', keywords: '复盘 盘后' },
+                { id: 'market-outlook', label: '明日推演', keywords: '推演 次日 预判' },
+                { id: 'weekly-strategy', label: '周度策略', keywords: '周报 周策略' }
+            ]
+        },
+        {
+            id: 'intraday',
+            label: '盘中监控',
+            icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>',
+            items: [
+                { id: 'monitor', label: '盘中监控详情', keywords: '监控 市场监控 涨跌分布' },
+                { id: 'market-radar', label: '异动雷达', keywords: '雷达 盘中异动 拉升' },
+                { id: 'intraday-alert', label: '盘中播报', keywords: '播报 实时盯盘 预警' },
+                { id: 'trading-v3-intraday', label: '盘中应急', tradingView: 'intraday', keywords: '红线 应急 退出 v3' },
+                { id: 'intraday-battle', label: '盘中作战', keywords: '作战 实盘盯盘' },
+                { id: 'hunter', label: '狩猎场', keywords: '狩猎 机会' }
+            ]
+        },
+        {
+            id: 'market',
+            label: '大盘与板块',
+            icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 0 0 18M12 3a14 14 0 0 1 0 18"/></svg>',
+            items: [
+                { id: 'market-context', label: '市场环境', keywords: '广度 指数 环境' },
+                { id: 'market-stage', label: '大盘走势阶段', keywords: '日周月 走势 阶段' },
+                { id: 'sentiment', label: '市场情绪与风格', keywords: '情绪 连板 风格 涨跌停' },
+                { id: 'sector', label: '板块分析', keywords: '板块 异动 热度 轮动 sector-movement sector-rotation sector-heat' },
+                { id: 'concept', label: '概念与行业', keywords: '概念 行业 题材 concept3 concept5 industry3 industry5' },
+                { id: 'industry-breadth', label: '行业均线宽度', keywords: '均线 宽度 20日 30日' },
+                { id: 'period-drawdowns', label: '区间高点回撤', keywords: '回撤 高点 TMT' },
+                { id: 'macro-release', label: '宏观经济原表', keywords: '宏观 统计局 CPI PMI' },
+                { id: 'global-context', label: '外围与大类资产', keywords: '外围 美股 商品 汇率 ETF' },
+                { id: 'global-futures', label: '全球期货监测', keywords: '期货 CFD 纳指 黄金 原油' }
+            ]
+        },
+        {
+            id: 'flow',
+            label: '资金与个股',
+            icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 19V9M10 19V5M16 19v-7M22 19v-10"/></svg>',
+            items: [
+                { id: 'capital', label: '个股资金', keywords: '资金流 主力净流入 capital-rt' },
+                { id: 'broad-etf-flow', label: '宽基 ETF 资金', keywords: '宽基 ETF 申赎 份额 机构' },
+                { id: 'mainforce', label: '主力行为', keywords: '主力 行为 建仓 出货' },
+                { id: 'alist', label: '龙虎榜', keywords: '龙虎榜 席位 游资' },
+                { id: 'seat-observation', label: '公开席位观察', keywords: '席位 观察 营业部' },
+                { id: 'fused', label: '个股热榜', keywords: '热榜 人气 东财 同花顺 雪球 新浪 ths east xq sina' },
+                { id: 'strong', label: '强势股', keywords: '强势 连板 多日 multi3 multi5' },
+                { id: 'stock-list', label: '全市场股票', keywords: '全市场 股票列表 查股' }
+            ]
+        },
+        {
+            id: 'strategy',
+            label: '选股与策略',
+            icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2l3 7h7l-5.5 4.2L18.5 21 12 16.5 5.5 21l2-7.8L2 9h7z"/></svg>',
+            items: [
+                { id: 'daily-pool', label: '每日研究票池', keywords: '票池 候选 今日票池' },
+                { id: 'trading-v3-overview', label: '今日策略', tradingView: 'overview', keywords: '策略总览 决策 v3' },
+                { id: 'trading-v3-candidates', label: '策略选股结果', tradingView: 'candidates', keywords: '选股结果 策略池 候选 v3' },
+                { id: 'recommended', label: 'AI 研究建议', keywords: 'AI推荐 建议 买入' },
+                { id: 'screen', label: '条件选股', keywords: '条件 筛选 选股器' },
+                { id: 'jq-picks', label: '聚宽策略', keywords: '聚宽 joinquant' },
+                { id: 'strategy-center', label: '策略研究与竞技', keywords: '竞技 策略中心 排名' },
+                { id: 'strategy-backtest', label: '策略回测', keywords: '回测 验证 validation' },
+                { id: 'trading-v3-hypotheses', label: '连续跟踪', tradingView: 'hypotheses', keywords: '假设 跟踪 复盘 v3' },
+                { id: 'quant-workbench', label: '量化工作台', keywords: '量化 能力 证据' }
+            ]
+        },
+        {
+            id: 'portfolio',
+            label: '持仓与模拟盘',
+            icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="6" width="18" height="14" rx="2"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M15 13h3"/></svg>',
+            items: [
+                { id: 'portfolio', label: '自选股', keywords: '自选 真实持仓 盈亏 加减仓' },
+                { id: 'trading-v3-positions', label: '我的持仓', tradingView: 'positions', keywords: '持仓 模拟持仓 订单 v3' },
+                { id: 'trading', label: '交易与复盘总览', keywords: '模拟交易账本 账本 复盘总览' },
+                { id: 'qmt-strategy-results', label: 'QMT每日模拟', keywords: 'QMT 每日模拟 执行' },
+                { id: 'sim-trade', label: '旧模拟盘', keywords: '旧模拟 归档 可操作' }
+            ]
+        },
+        {
+            id: 'intel',
+            label: '资讯与AI',
+            icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 5h16v11H8l-4 4V5z"/></svg>',
+            items: [
+                { id: 'news', label: '财经快讯', keywords: '快讯 新闻 财联社' },
+                { id: 'notice', label: '个股公告', keywords: '公告 披露 业绩' },
+                { id: 'research-radar', label: '研报雷达', keywords: '研报 券商 题材雷达' },
+                { id: 'commentary', label: '股评监控', keywords: '股评 观点 舆情' },
+                { id: 'ai-stock', label: '股票问答', keywords: 'AI 个股问答 诊断' },
+                { id: 'ai-general', label: '通用问答', keywords: 'AI 通用助手 对话' }
+            ]
+        },
+        {
+            id: 'ops',
+            label: '系统运维',
+            icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>',
+            items: [
+                { id: 'datasource', label: '数据获取监控', keywords: '数据源 监控 采集 覆盖率' },
+                { id: 'scheduler', label: '调度管理', keywords: '调度 定时任务 cron' },
+                { id: 'engineering-acceptance', label: '工程验收', keywords: '验收 发布 版本 部署' }
+            ]
+        }
+    ];
+
+    var workspaceByTab = Object.create(null);
+    var itemByTab = Object.create(null);
+    WORKSPACES.forEach(function (ws) {
+        ws.items.forEach(function (it) {
+            workspaceByTab[it.id] = ws;
+            itemByTab[it.id] = it;
+        });
+    });
+
+    var currentMode = 'modern';
+    var activeTabId = 'workbench';
+    var activeCanonicalId = 'workbench';
+    var cmdSelectedIndex = 0;
+    var cmdVisibleItems = [];
+    var booted = false;
+
+    function esc(value) {
+        return String(value == null ? '' : value)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
+    function normalizeMode(raw) {
+        var s = String(raw || '').trim().toLowerCase();
+        if (s === 'classic' || s === 'old' || s === 'legacy') return 'classic';
+        if (s === 'modern' || s === 'new' || s === 'v2') return 'modern';
+        return '';
+    }
+
+    function readStorageMode() {
+        try {
+            if (typeof localStorage !== 'undefined' && localStorage) {
+                return normalizeMode(localStorage.getItem(STORAGE_KEY));
+            }
+        } catch (e) {}
+        return '';
+    }
+
+    function writeStorageMode(mode) {
+        try {
+            if (typeof localStorage !== 'undefined' && localStorage) {
+                localStorage.setItem(STORAGE_KEY, mode);
+            }
+        } catch (e) {}
+    }
+
+    function resolveInitialMode(searchStr) {
+        try {
+            var q = searchStr != null ? searchStr : (typeof window !== 'undefined' && window.location ? window.location.search : '');
+            var params = new URLSearchParams(q || '');
+            var fromUrl = normalizeMode(params.get('ui'));
+            if (fromUrl) {
+                writeStorageMode(fromUrl);
+                return fromUrl;
+            }
+        } catch (e) {}
+        return readStorageMode() || 'modern';
+    }
+
+    function findWorkspaceForTab(tabId) {
+        var key = String(tabId || 'workbench');
+        return workspaceByTab[key] || WORKSPACES[0];
+    }
+
+    function cleanDisplayTitle(tabId, rawTitle) {
+        var item = itemByTab[tabId] || itemByTab[activeCanonicalId];
+        if (item && item.label) return item.label;
+        var text = String(rawTitle || tabId || '').trim();
+        return text.replace(/^[^\u4e00-\u9fa5A-Za-z0-9]+/, '').trim() || text;
+    }
+
+    function refreshTitle(tabId) {
+        if (typeof document === 'undefined') return;
+        var titleEl = document.getElementById('pageTitle');
+        if (!titleEl) return;
+        var id = String(tabId || activeTabId || 'workbench');
+        var raw = (typeof root !== 'undefined' && root.PAGE_TITLES && root.PAGE_TITLES[id]) || id;
+        titleEl.textContent = currentMode === 'modern' ? cleanDisplayTitle(id, raw) : raw;
+    }
+
+    function updateToggleButton() {
+        if (typeof document === 'undefined') return;
+        var btn = document.getElementById('uiShellToggleBtn');
+        if (!btn) return;
+        var isModern = currentMode === 'modern';
+        btn.setAttribute('aria-pressed', isModern ? 'true' : 'false');
+        btn.setAttribute('title', isModern ? '当前为新版布局，点击切回旧版整体页面' : '当前为旧版整体页面，点击切换新版布局');
+        btn.innerHTML =
+            '<span class="ui-shell-toggle-dot" aria-hidden="true"></span>' +
+            '<span class="ui-shell-toggle-tag">' + (isModern ? '新版' : '旧版') + '</span>' +
+            '<span>' + (isModern ? '切回旧版' : '体验新版') + '</span>';
+    }
+
+    function activateTab(tabId) {
+        var item = itemByTab[tabId];
+        if (item && item.tradingView && typeof root.openTradingModule === 'function') {
+            root.openTradingModule(item.id);
+            return;
+        }
+        if (typeof root.switchTab === 'function') {
+            root.switchTab(tabId);
+        }
+    }
+
+    function renderModernRail() {
+        if (typeof document === 'undefined') return;
+        var rail = document.getElementById('modernRail');
+        if (!rail) return;
+        var activeWs = findWorkspaceForTab(activeCanonicalId);
+        var html = '' +
+            '<div class="modern-rail-head">' +
+                '<button type="button" class="modern-brand" onclick="ProBigAUiShell.navigate(\'workbench\')" aria-label="返回A股大看板">' +
+                    '<span class="modern-brand-mark">PB</span>' +
+                    '<span class="modern-brand-text"><strong>ProBigA</strong><span>投研与模拟工作台</span></span>' +
+                '</button>' +
+            '</div>' +
+            '<div class="modern-rail-search">' +
+                '<button type="button" class="modern-rail-search-btn" onclick="ProBigAUiShell.openCommandPalette()">' +
+                    '<span>搜代码或任意功能…</span><kbd>⌘K</kbd>' +
+                '</button>' +
+            '</div>' +
+            '<div class="modern-rail-scroll">' +
+                '<div class="modern-rail-section-label">置顶保留</div>' +
+                '<div class="modern-pin-list">';
+        PINNED_ITEMS.forEach(function (pin) {
+            var isCurrent = activeCanonicalId === pin.id;
+            html += '<button type="button" class="modern-pin-btn' + (isCurrent ? ' active' : '') + '" data-modern-pin="' + esc(pin.id) + '" onclick="ProBigAUiShell.navigate(\'' + esc(pin.id) + '\')">' +
+                '<span>' + esc(pin.label) + '</span>' +
+                '<span class="modern-pin-badge">' + esc(pin.badge) + '</span>' +
+                '</button>';
+        });
+        html += '</div><div class="modern-rail-section-label">工作区</div><div class="modern-ws-list">';
+        WORKSPACES.forEach(function (ws) {
+            var isWsActive = activeWs && activeWs.id === ws.id;
+            var targetTab = ws.items[0] ? ws.items[0].id : 'workbench';
+            html += '<button type="button" class="modern-ws-btn' + (isWsActive ? ' active' : '') + '" data-modern-ws="' + esc(ws.id) + '" aria-current="' + (isWsActive ? 'true' : 'false') + '" onclick="ProBigAUiShell.openWorkspace(\'' + esc(ws.id) + '\',\'' + esc(targetTab) + '\')">' +
+                ws.icon +
+                '<span>' + esc(ws.label) + '</span>' +
+                '<span class="modern-ws-count">' + ws.items.length + '</span>' +
+                '</button>';
+        });
+        html += '</div></div>' +
+            '<div class="modern-rail-foot">' +
+                '<div class="modern-safety-pill">' +
+                    '<span class="modern-safety-dot" aria-hidden="true"></span>' +
+                    '<div><strong>实盘自动下单已锁定</strong><span>研究与模拟盘 · 单人模式</span></div>' +
+                '</div>' +
+            '</div>';
+        rail.innerHTML = html;
+    }
+
+    function renderModernSubTabs() {
+        if (typeof document === 'undefined') return;
+        var bar = document.getElementById('modernSubTabs');
+        if (!bar) return;
+        var activeWs = findWorkspaceForTab(activeCanonicalId);
+        var html = '<span class="modern-subtab-ws">' + esc(activeWs.label) + '</span><div class="modern-subtab-list" role="tablist">';
+        activeWs.items.forEach(function (item) {
+            var isCurrent = item.id === activeCanonicalId;
+            html += '<button type="button" role="tab" aria-selected="' + (isCurrent ? 'true' : 'false') + '" class="modern-subtab-btn' + (isCurrent ? ' active' : '') + '" data-modern-subtab="' + esc(item.id) + '" onclick="ProBigAUiShell.navigate(\'' + esc(item.id) + '\')">' +
+                '<span>' + esc(item.label) + '</span>' +
+                (item.keep ? '<span class="modern-subtab-keep">保留</span>' : '') +
+                '</button>';
+        });
+        html += '</div>';
+        bar.innerHTML = html;
+    }
+
+    function filterCommandItems(rawQuery) {
+        var q = String(rawQuery || '').trim().toLowerCase();
+        var items = [];
+        if (/^\d{6}$/.test(q)) {
+            items.push({
+                kind: 'stock',
+                code: q,
+                label: '查看个股详情：' + q,
+                meta: '个股直达 · 回车打开'
+            });
+        }
+        WORKSPACES.forEach(function (ws) {
+            ws.items.forEach(function (it) {
+                var hay = [it.label, ws.label, it.id, it.keywords || ''].join(' ').toLowerCase();
+                if (!q || q.split(/\s+/).every(function (tok) { return hay.indexOf(tok) !== -1; })) {
+                    items.push({
+                        kind: 'tab',
+                        id: it.id,
+                        label: it.label,
+                        meta: ws.label + (PRESERVED_TABS[it.id] ? ' · 保留原页' : '')
+                    });
+                }
+            });
+        });
+        return items.slice(0, 20);
+    }
+
+    function renderCommandResults() {
+        if (typeof document === 'undefined') return;
+        var listEl = document.getElementById('modernCmdList');
+        var inputEl = document.getElementById('modernCmdInput');
+        if (!listEl) return;
+        var q = inputEl ? inputEl.value : '';
+        cmdVisibleItems = filterCommandItems(q);
+        if (cmdSelectedIndex >= cmdVisibleItems.length) cmdSelectedIndex = 0;
+        if (!cmdVisibleItems.length) {
+            listEl.innerHTML = '<div class="modern-cmd-empty">未找到匹配的股票代码或功能页面</div>';
+            return;
+        }
+        listEl.innerHTML = cmdVisibleItems.map(function (entry, idx) {
+            return '<button type="button" class="modern-cmd-item' + (idx === cmdSelectedIndex ? ' selected' : '') + '" data-cmd-idx="' + idx + '" onclick="ProBigAUiShell.runCommandItem(' + idx + ')">' +
+                '<span>' + esc(entry.label) + '</span>' +
+                '<span class="modern-cmd-meta">' + esc(entry.meta) + '</span>' +
+                '</button>';
+        }).join('');
+    }
+
+    function openCommandPalette() {
+        if (typeof document === 'undefined') return;
+        if (currentMode !== 'modern') setMode('modern');
+        var backdrop = document.getElementById('modernCommandPalette');
+        var input = document.getElementById('modernCmdInput');
+        if (!backdrop) return;
+        cmdSelectedIndex = 0;
+        backdrop.classList.add('open');
+        backdrop.setAttribute('aria-hidden', 'false');
+        if (input) {
+            input.value = '';
+            renderCommandResults();
+            setTimeout(function () { input.focus(); }, 10);
+        }
+    }
+
+    function closeCommandPalette() {
+        if (typeof document === 'undefined') return;
+        var backdrop = document.getElementById('modernCommandPalette');
+        if (!backdrop) return;
+        backdrop.classList.remove('open');
+        backdrop.setAttribute('aria-hidden', 'true');
+    }
+
+    function runCommandItem(index) {
+        var entry = cmdVisibleItems[index];
+        if (!entry) return;
+        closeCommandPalette();
+        if (entry.kind === 'stock' && typeof root.openStockDetail === 'function') {
+            root.openStockDetail(entry.code);
+            return;
+        }
+        if (entry.kind === 'tab') {
+            activateTab(entry.id);
+        }
+    }
+
+    function onCommandKeydown(event) {
+        if (!event) return;
+        if (event.key === 'Escape') {
+            event.preventDefault();
+            closeCommandPalette();
+            return;
+        }
+        if (event.key === 'ArrowDown') {
+            event.preventDefault();
+            if (cmdVisibleItems.length) {
+                cmdSelectedIndex = (cmdSelectedIndex + 1) % cmdVisibleItems.length;
+                renderCommandResults();
+            }
+            return;
+        }
+        if (event.key === 'ArrowUp') {
+            event.preventDefault();
+            if (cmdVisibleItems.length) {
+                cmdSelectedIndex = (cmdSelectedIndex - 1 + cmdVisibleItems.length) % cmdVisibleItems.length;
+                renderCommandResults();
+            }
+            return;
+        }
+        if (event.key === 'Enter') {
+            event.preventDefault();
+            runCommandItem(cmdSelectedIndex);
+        }
+    }
+
+    function applyModeDom() {
+        if (typeof document === 'undefined') return;
+        var isModern = currentMode === 'modern';
+        if (document.documentElement) {
+            document.documentElement.setAttribute('data-ui-shell', currentMode);
+        }
+        if (document.body) {
+            document.body.classList.toggle('ui-shell-modern', isModern);
+            document.body.setAttribute('data-ui-shell', currentMode);
+        }
+        updateToggleButton();
+        if (isModern) {
+            renderModernRail();
+            renderModernSubTabs();
+        }
+        refreshTitle(activeTabId);
+        if (typeof window !== 'undefined' && typeof Event === 'function') {
+            try { window.dispatchEvent(new Event('resize')); } catch (e) {}
+        }
+    }
+
+    function setMode(mode, options) {
+        var next = normalizeMode(mode) || 'modern';
+        currentMode = next;
+        if (!options || options.persist !== false) {
+            writeStorageMode(next);
+        }
+        applyModeDom();
+        return currentMode;
+    }
+
+    function toggleMode() {
+        return setMode(currentMode === 'modern' ? 'classic' : 'modern');
+    }
+
+    function syncActiveTab(tabId, canonicalId) {
+        activeTabId = String(tabId || activeTabId || 'workbench');
+        activeCanonicalId = String(canonicalId || tabId || activeCanonicalId || 'workbench');
+        if (currentMode === 'modern') {
+            renderModernRail();
+            renderModernSubTabs();
+        }
+        refreshTitle(activeTabId);
+    }
+
+    function openWorkspace(wsId, fallbackTab) {
+        var ws = WORKSPACES.find(function (w) { return w.id === wsId; }) || WORKSPACES[0];
+        var nextTab = (ws && ws.items && ws.items[0] && ws.items[0].id) || fallbackTab || 'workbench';
+        if (ws && ws.items.some(function (it) { return it.id === activeCanonicalId; })) {
+            return;
+        }
+        activateTab(nextTab);
+    }
+
+    function bindGlobalShortcuts() {
+        if (booted || typeof document === 'undefined') return;
+        booted = true;
+        document.addEventListener('keydown', function (event) {
+            if ((event.metaKey || event.ctrlKey) && String(event.key || '').toLowerCase() === 'k') {
+                if (currentMode === 'modern') {
+                    event.preventDefault();
+                    openCommandPalette();
+                }
+            } else if (event.key === 'Escape') {
+                var backdrop = document.getElementById('modernCommandPalette');
+                if (backdrop && backdrop.classList.contains('open')) {
+                    closeCommandPalette();
+                }
+            }
+        });
+    }
+
+    function init() {
+        currentMode = resolveInitialMode();
+        applyModeDom();
+        bindGlobalShortcuts();
+    }
+
+    var api = {
+        STORAGE_KEY: STORAGE_KEY,
+        PINNED_ITEMS: PINNED_ITEMS,
+        WORKSPACES: WORKSPACES,
+        getMode: function () { return currentMode; },
+        resolveInitialMode: resolveInitialMode,
+        findWorkspaceForTab: findWorkspaceForTab,
+        cleanDisplayTitle: cleanDisplayTitle,
+        filterCommandItems: filterCommandItems,
+        setMode: setMode,
+        toggleMode: toggleMode,
+        syncActiveTab: syncActiveTab,
+        refreshTitle: refreshTitle,
+        navigate: activateTab,
+        openWorkspace: openWorkspace,
+        openCommandPalette: openCommandPalette,
+        closeCommandPalette: closeCommandPalette,
+        renderCommandResults: renderCommandResults,
+        runCommandItem: runCommandItem,
+        onCommandKeydown: onCommandKeydown,
+        init: init
+    };
+
+    if (typeof module !== 'undefined' && module.exports) {
+        module.exports = api;
+    }
+    if (root) {
+        root.ProBigAUiShell = api;
+        root.toggleUiShellMode = toggleMode;
+    }
+    if (typeof document !== 'undefined') {
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', init);
+        } else {
+            init();
+        }
+    }
+})(typeof window !== 'undefined' ? window : globalThis);

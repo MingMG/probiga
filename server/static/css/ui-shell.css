@@ -1,0 +1,786 @@
+/* ProBigA unified shell switcher:
+ * - Classic mode (body:not(.ui-shell-modern)): preserves the legacy UI pixel-for-pixel,
+ *   adding only the compact top-right switcher button (#uiShellToggleBtn).
+ * - Modern mode (body.ui-shell-modern): 8 clean workspaces + contextual level-2 sub-tab bar
+ *   + command palette + slide-over stock detail drawer, while keeping A股大看板 (workbench)
+ *   and 盘中资金轮动 (intraday-flow) visually intact.
+ */
+
+/* ===== Always-available top-right switcher button (Classic + Modern) ===== */
+.ui-shell-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 11px;
+  border-radius: 999px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #1e293b;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background .15s ease, border-color .15s ease, color .15s ease, box-shadow .15s ease;
+}
+.ui-shell-toggle:hover {
+  background: #eff6ff;
+  border-color: #2563eb;
+  color: #1d4ed8;
+}
+.ui-shell-toggle-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #2563eb;
+  flex-shrink: 0;
+}
+.ui-shell-toggle-tag {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  color: #475569;
+}
+body.ui-shell-modern .ui-shell-toggle {
+  background: #eff6ff;
+  border-color: #bfdbfe;
+  color: #1d4ed8;
+}
+body.ui-shell-modern .ui-shell-toggle:hover {
+  background: #dbeafe;
+  border-color: #60a5fa;
+}
+body.ui-shell-modern .ui-shell-toggle-tag {
+  background: #2563eb;
+  color: #ffffff;
+}
+body.market-home-active .ui-shell-toggle {
+  background: #1a212d;
+  border-color: #364154;
+  color: #e6ecf6;
+}
+body.market-home-active .ui-shell-toggle:hover {
+  background: #232d3d;
+  border-color: #d6bd85;
+  color: #f6e7c1;
+}
+body.market-home-active .ui-shell-toggle-dot {
+  background: #d6bd85;
+}
+body.market-home-active .ui-shell-toggle-tag {
+  background: rgba(214, 189, 133, 0.18);
+  color: #e9d29c;
+}
+
+body.ai-workspace-active .header .ui-shell-toggle {
+  margin-left: auto;
+}
+body.ui-shell-modern.ai-workspace-active .ai-embedded-frame {
+  height: calc(100vh - 140px);
+}
+
+/* Hide modern-only chrome completely when Classic mode is active */
+.modern-rail,
+.modern-subtabs,
+.modern-cmd-trigger,
+.modern-cmd-backdrop {
+  display: none;
+}
+
+/* ===== Modern Shell Layout (scoped strictly to body.ui-shell-modern) ===== */
+body.ui-shell-modern {
+  --ms-rail-w: 224px;
+  --ms-header-h: 56px;
+  --ms-subbar-h: 44px;
+  --ms-canvas: #f4f6fa;
+  --ms-card: #ffffff;
+  --ms-border: #e5eaf2;
+  --ms-ink: #0f172a;
+  --ms-muted: #64748b;
+  --ms-accent: #2563eb;
+  --ms-accent-soft: #eff6ff;
+  background: var(--ms-canvas);
+  color: var(--ms-ink);
+}
+
+body.ui-shell-modern #sidebar {
+  display: none !important;
+}
+
+body.ui-shell-modern .main-content {
+  margin-left: var(--ms-rail-w);
+}
+
+/* ---- Modern Left Rail ---- */
+body.ui-shell-modern .modern-rail {
+  display: flex;
+  flex-direction: column;
+  width: var(--ms-rail-w);
+  position: fixed;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  z-index: 120;
+  background: #0d1320;
+  color: #cbd5e1;
+  border-right: 1px solid #1e293b;
+  user-select: none;
+}
+
+.modern-rail-head {
+  height: var(--ms-header-h, 56px);
+  padding: 0 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+  flex-shrink: 0;
+}
+.modern-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-decoration: none;
+  color: inherit;
+  cursor: pointer;
+  background: none;
+  border: 0;
+  padding: 0;
+  text-align: left;
+}
+.modern-brand-mark {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: linear-gradient(135deg, #2563eb 0%, #38bdf8 100%);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.modern-brand-text strong {
+  display: block;
+  font-size: 15px;
+  font-weight: 700;
+  color: #f8fafc;
+  letter-spacing: 0.3px;
+  line-height: 1.15;
+}
+.modern-brand-text span {
+  display: block;
+  font-size: 11px;
+  color: #94a3b8;
+  margin-top: 2px;
+}
+
+.modern-rail-search {
+  padding: 12px 12px 8px;
+  flex-shrink: 0;
+}
+.modern-rail-search-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  background: rgba(255, 255, 255, 0.04);
+  color: #94a3b8;
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color .15s, background .15s, color .15s;
+}
+.modern-rail-search-btn:hover {
+  border-color: rgba(56, 189, 248, 0.5);
+  background: rgba(255, 255, 255, 0.08);
+  color: #e2e8f0;
+}
+.modern-rail-search-btn kbd {
+  margin-left: auto;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 10px;
+  color: #94a3b8;
+}
+
+.modern-rail-scroll {
+  flex: 1;
+  overflow-y: auto;
+  padding: 4px 10px 12px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.28) transparent;
+}
+
+.modern-rail-section-label {
+  padding: 10px 10px 6px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: #64748b;
+  text-transform: uppercase;
+}
+
+.modern-pin-list {
+  display: grid;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+.modern-pin-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(214, 189, 133, 0.22);
+  background: rgba(214, 189, 133, 0.07);
+  color: #e2e8f0;
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  transition: background .15s, border-color .15s, color .15s;
+}
+.modern-pin-btn:hover {
+  background: rgba(214, 189, 133, 0.14);
+  border-color: rgba(214, 189, 133, 0.45);
+  color: #ffffff;
+}
+.modern-pin-btn.active {
+  background: rgba(214, 189, 133, 0.2);
+  border-color: #d6bd85;
+  color: #fef3c7;
+}
+.modern-pin-badge {
+  margin-left: auto;
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(214, 189, 133, 0.18);
+  color: #e6cc92;
+  font-weight: 600;
+}
+
+.modern-ws-list {
+  display: grid;
+  gap: 3px;
+}
+.modern-ws-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #cbd5e1;
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  position: relative;
+  transition: background .15s, color .15s, border-color .15s;
+}
+.modern-ws-btn svg {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  opacity: 0.78;
+}
+.modern-ws-btn:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: #ffffff;
+}
+.modern-ws-btn.active {
+  background: rgba(37, 99, 235, 0.22);
+  border-color: rgba(96, 165, 250, 0.34);
+  color: #ffffff;
+  font-weight: 600;
+}
+.modern-ws-btn.active svg {
+  opacity: 1;
+  color: #60a5fa;
+}
+.modern-ws-count {
+  margin-left: auto;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: #64748b;
+}
+.modern-ws-btn.active .modern-ws-count {
+  color: #93c5fd;
+}
+
+.modern-rail-foot {
+  padding: 10px 12px 12px;
+  border-top: 1px solid rgba(148, 163, 184, 0.14);
+  flex-shrink: 0;
+}
+.modern-safety-pill {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.7);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+}
+.modern-safety-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #10b981;
+  flex-shrink: 0;
+}
+.modern-safety-pill strong {
+  display: block;
+  font-size: 11.5px;
+  color: #e2e8f0;
+  line-height: 1.2;
+}
+.modern-safety-pill span {
+  display: block;
+  font-size: 10.5px;
+  color: #94a3b8;
+  margin-top: 2px;
+}
+
+/* ---- Modern Header ---- */
+body.ui-shell-modern .main-content > .header {
+  min-height: var(--ms-header-h);
+  padding: 10px 22px;
+  gap: 12px;
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(8px);
+  border-bottom: 1px solid var(--ms-border);
+  box-shadow: none;
+  flex-wrap: nowrap;
+}
+body.ui-shell-modern .header h1 {
+  font-size: 15.5px;
+  font-weight: 700;
+  color: var(--ms-ink);
+  letter-spacing: -0.01em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+body.ui-shell-modern .header .global-stock-search {
+  width: 210px;
+  border: 1px solid #dbe2ee;
+  background: #f8fafc;
+  border-radius: 8px;
+}
+body.ui-shell-modern .header .global-stock-search input {
+  font-size: 12.5px;
+  padding: 6px 10px;
+}
+body.ui-shell-modern .header .date-control {
+  padding: 3px 9px;
+  border: 1px solid #dbe2ee;
+  border-radius: 8px;
+  background: #f8fafc;
+  color: #475569;
+}
+body.ui-shell-modern .header .date-input {
+  border: 0;
+  background: transparent;
+  padding: 3px 2px;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  color: #0f172a;
+}
+body.ui-shell-modern .header .btn-refresh {
+  padding: 6px 13px;
+  border-radius: 8px;
+  background: var(--ms-accent);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+body.ui-shell-modern .header .btn-refresh:hover {
+  background: #1d4ed8;
+}
+body.ui-shell-modern .header .status-text {
+  margin-left: 0;
+  max-width: 190px;
+  font-size: 11.5px;
+  color: #64748b;
+}
+
+/* Push right-side controls cleanly to the right even when date picker hides */
+body.ui-shell-modern .header .date-control {
+  margin-left: auto;
+}
+body.ui-shell-modern.date-control-hidden .header .btn-refresh,
+body.ui-shell-modern.ai-workspace-active .header .ui-shell-toggle {
+  margin-left: auto;
+}
+
+/* ---- Modern Contextual Level-2 Sub-Tab Bar ---- */
+body.ui-shell-modern .modern-subtabs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--ms-subbar-h);
+  padding: 6px 22px;
+  background: #ffffff;
+  border-bottom: 1px solid var(--ms-border);
+  position: sticky;
+  top: var(--ms-header-h);
+  z-index: 48;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+body.ui-shell-modern .modern-subtabs::-webkit-scrollbar {
+  display: none;
+}
+.modern-subtab-ws {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #64748b;
+  padding-right: 10px;
+  margin-right: 2px;
+  border-right: 1px solid #e2e8f0;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.modern-subtab-list {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1;
+  min-width: 0;
+}
+.modern-subtab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #475569;
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background .14s, color .14s, border-color .14s;
+}
+.modern-subtab-btn:hover {
+  background: #f1f5f9;
+  color: #0f172a;
+}
+.modern-subtab-btn.active {
+  background: #eff6ff;
+  border-color: #bfdbfe;
+  color: #1d4ed8;
+  font-weight: 600;
+}
+.modern-subtab-keep {
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(217, 119, 6, 0.14);
+  color: #b45309;
+  font-weight: 700;
+}
+
+/* ---- Dark Theme Harmonization for Preserved A股大看板 (workbench) ---- */
+body.ui-shell-modern.market-home-active {
+  background: #0b0e12;
+}
+body.ui-shell-modern.market-home-active .main-content > .header {
+  background: rgba(17, 22, 30, 0.96);
+  border-bottom-color: #252c38;
+}
+body.ui-shell-modern.market-home-active .header h1 {
+  color: #edf1f8;
+}
+body.ui-shell-modern.market-home-active .header .status-text {
+  color: #a5b0c2;
+}
+body.ui-shell-modern.market-home-active .header .global-stock-search {
+  background: #191f29;
+  border-color: #313b4a;
+}
+body.ui-shell-modern.market-home-active .header .global-stock-search input {
+  color: #edf1f8;
+}
+body.ui-shell-modern.market-home-active .header .date-control {
+  background: #191f29;
+  border-color: #313b4a;
+  color: #a5b0c2;
+}
+body.ui-shell-modern.market-home-active .header .date-input {
+  color: #edf1f8;
+}
+body.ui-shell-modern.market-home-active .modern-subtabs {
+  background: #11161e;
+  border-bottom-color: #252c38;
+}
+body.ui-shell-modern.market-home-active .modern-subtab-ws {
+  color: #94a3b8;
+  border-right-color: #283140;
+}
+body.ui-shell-modern.market-home-active .modern-subtab-btn {
+  color: #a8b3c4;
+}
+body.ui-shell-modern.market-home-active .modern-subtab-btn:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: #f1f5f9;
+}
+body.ui-shell-modern.market-home-active .modern-subtab-btn.active {
+  background: rgba(214, 189, 133, 0.15);
+  border-color: rgba(214, 189, 133, 0.55);
+  color: #f3dc9f;
+}
+body.ui-shell-modern.market-home-active .modern-subtab-keep {
+  background: rgba(214, 189, 133, 0.2);
+  color: #edd59a;
+}
+body.ui-shell-modern.market-home-active .modern-rail {
+  background: #0c1017;
+  border-right-color: #222936;
+}
+body.ui-shell-modern.market-home-active .modern-ws-btn.active {
+  background: rgba(214, 189, 133, 0.14);
+  border-color: rgba(214, 189, 133, 0.35);
+  color: #f6e7c1;
+}
+body.ui-shell-modern.market-home-active .modern-ws-btn.active svg,
+body.ui-shell-modern.market-home-active .modern-ws-btn.active .modern-ws-count {
+  color: #d6bd85;
+}
+
+/* ---- Modern Workspace Visual Polish (for non-workbench pages; keeps intraday-flow intact) ---- */
+body.ui-shell-modern:not(.market-home-active) .main-content > .content {
+  padding: 18px 22px 36px;
+}
+body.ui-shell-modern:not(.market-home-active) .stat-card {
+  border: 1px solid var(--ms-border);
+  border-radius: 12px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  font-variant-numeric: tabular-nums;
+}
+body.ui-shell-modern:not(.market-home-active) .table-wrap,
+body.ui-shell-modern:not(.market-home-active) .paged-head-wrap {
+  border: 1px solid var(--ms-border);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+body.ui-shell-modern:not(.market-home-active) .table-wrap {
+  border-radius: 12px;
+}
+body.ui-shell-modern:not(.market-home-active) .paged-head-wrap {
+  border-radius: 12px 12px 0 0;
+  border-bottom: 0;
+}
+body.ui-shell-modern:not(.market-home-active) .paged-table-wrap {
+  border-radius: 0 0 12px 12px;
+}
+body.ui-shell-modern:not(.market-home-active) .paged-sticky-panel {
+  background: var(--ms-canvas);
+  box-shadow: 0 8px 14px rgba(244, 246, 250, 0.96);
+}
+body.ui-shell-modern:not(.market-home-active) table {
+  font-variant-numeric: tabular-nums;
+}
+body.ui-shell-modern:not(.market-home-active) th {
+  background: #f8fafc;
+  color: #475569;
+  border-bottom: 1px solid #e2e8f0;
+  font-weight: 600;
+}
+body.ui-shell-modern:not(.market-home-active) td {
+  border-bottom-color: #f1f5f9;
+}
+body.ui-shell-modern:not(.market-home-active) tr:hover {
+  background: #f8fbff;
+}
+body.ui-shell-modern:not(.market-home-active) .trade-module-head {
+  border-radius: 12px;
+  border: 1px solid var(--ms-border);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+body.ui-shell-modern:not(.market-home-active) .trade-full-frame {
+  border-radius: 12px;
+  border: 1px solid var(--ms-border);
+}
+
+/* ---- Modern Slide-Over Stock Detail Drawer (zero JS risk, same #stockDetailModal) ---- */
+body.ui-shell-modern #stockDetailModal.show {
+  align-items: stretch;
+  justify-content: flex-end;
+  padding: 0;
+  background: rgba(15, 23, 42, 0.45);
+  backdrop-filter: blur(2px);
+}
+body.ui-shell-modern #stockDetailModal .modal-box {
+  width: min(780px, 95vw);
+  max-width: 780px !important;
+  height: 100vh;
+  max-height: 100vh;
+  border-radius: 0;
+  border-left: 1px solid rgba(148, 163, 184, 0.22);
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+}
+body.ui-shell-modern #stockDetailModal .modal-body {
+  flex: 1;
+  max-height: none !important;
+  overflow-y: auto;
+}
+
+/* ---- Command Palette (⌘K) ---- */
+body.ui-shell-modern .modern-cmd-backdrop.open {
+  display: flex;
+  position: fixed;
+  inset: 0;
+  z-index: 600;
+  background: rgba(15, 23, 42, 0.56);
+  backdrop-filter: blur(3px);
+  align-items: flex-start;
+  justify-content: center;
+  padding: 10vh 16px 24px;
+}
+.modern-cmd-dialog {
+  width: min(620px, 100%);
+  max-height: 72vh;
+  background: #ffffff;
+  color: #0f172a;
+  border: 1px solid #dbe2ee;
+  border-radius: 14px;
+  box-shadow: 0 24px 60px rgba(15, 23, 42, 0.28);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+body.market-home-active .modern-cmd-dialog {
+  background: #131923;
+  color: #edf1f8;
+  border-color: #2d3748;
+}
+.modern-cmd-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid #e2e8f0;
+}
+body.market-home-active .modern-cmd-head {
+  border-bottom-color: #263041;
+}
+.modern-cmd-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 14px;
+  outline: none;
+}
+.modern-cmd-esc {
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid #cbd5e1;
+  background: transparent;
+  color: #64748b;
+  font-size: 11px;
+  cursor: pointer;
+}
+body.market-home-active .modern-cmd-esc {
+  border-color: #364154;
+  color: #94a3b8;
+}
+.modern-cmd-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px;
+  display: grid;
+  gap: 2px;
+}
+.modern-cmd-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.modern-cmd-item:hover,
+.modern-cmd-item.selected {
+  background: #eff6ff;
+  color: #1d4ed8;
+}
+body.market-home-active .modern-cmd-item:hover,
+body.market-home-active .modern-cmd-item.selected {
+  background: rgba(214, 189, 133, 0.16);
+  color: #f6e7c1;
+}
+.modern-cmd-meta {
+  font-size: 11.5px;
+  color: #64748b;
+  white-space: nowrap;
+}
+body.market-home-active .modern-cmd-meta {
+  color: #94a3b8;
+}
+.modern-cmd-empty {
+  padding: 24px 12px;
+  text-align: center;
+  font-size: 12.5px;
+  color: #64748b;
+}
+
+/* ---- Responsive Behavior for Modern Mode ---- */
+@media (max-width: 1100px) {
+  body.ui-shell-modern .header .status-text {
+    display: none;
+  }
+  body.ui-shell-modern .header .global-stock-search {
+    width: 165px;
+  }
+}
+@media (max-width: 768px) {
+  body.ui-shell-modern .main-content {
+    margin-left: 0;
+  }
+  body.ui-shell-modern .modern-rail {
+    transform: translateX(-100%);
+    transition: transform .18s ease;
+  }
+  body.ui-shell-modern.navigation-open .modern-rail {
+    transform: translateX(0);
+    box-shadow: 10px 0 32px rgba(15, 23, 42, 0.35);
+  }
+  body.ui-shell-modern .main-content > .header {
+    flex-wrap: wrap;
+    padding: 8px 12px;
+  }
+  body.ui-shell-modern .modern-subtabs {
+    top: 0;
+    position: relative;
+    padding: 6px 12px;
+  }
+  body.ui-shell-modern:not(.market-home-active) .main-content > .content {
+    padding: 12px;
+  }
+}

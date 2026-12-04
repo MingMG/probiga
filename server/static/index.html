@@ -14,13 +14,16 @@
 <link rel="stylesheet" href="/static/css/data-monitor.css?v=1">
 <link rel="stylesheet" href="/static/css/qmt-strategy-results.css?v=1">
 <link rel="stylesheet" href="/static/css/project-workflow.css?v=1">
+<link rel="stylesheet" href="/static/css/ui-shell.css?v=20261204a">
 <script src="/static/js/vendor/chart.umd.min.js?v=4.4.0" defer></script>
 <script src="/static/js/auth.js?v=3"></script>
 </head>
 <body>
+<script>(function(){try{var p=new URLSearchParams(location.search||'').get('ui');var m=(p==='classic'||p==='old'||p==='legacy')?'classic':(p==='modern'||p==='new'||p==='v2')?'modern':(localStorage.getItem('probiga_ui_shell_mode_v1')||'modern');if(m!=='classic')document.body.classList.add('ui-shell-modern');document.body.setAttribute('data-ui-shell',m==='classic'?'classic':'modern');}catch(e){document.body.classList.add('ui-shell-modern');}})();</script>
 
 <a class="skip-content" href="#contentArea">跳到主要内容</a>
 <aside class="sidebar" id="sidebar" aria-label="主要导航"><div class="sidebar-logo">Pro<span>Big</span>A</div></aside>
+<aside class="modern-rail" id="modernRail" aria-label="新版工作区导航"></aside>
 
 <div class="main-content">
   <header class="header">
@@ -30,7 +33,9 @@
     <label class="date-control"><span>观察日期</span><input type="date" id="datePicker" class="date-input" onchange="onDecisionDateChange()" aria-label="页面请求日期"></label>
     <button class="btn-refresh" onclick="refreshAll()">刷新</button>
     <span class="status-text" id="statusText" role="status" aria-live="polite">正在核验交易日期</span>
+    <button type="button" id="uiShellToggleBtn" class="ui-shell-toggle" onclick="toggleUiShellMode()" aria-pressed="true" title="切换新版或旧版整体页面"><span class="ui-shell-toggle-dot" aria-hidden="true"></span><span class="ui-shell-toggle-tag">新版</span><span>切回旧版</span></button>
   </header>
+  <nav class="modern-subtabs" id="modernSubTabs" aria-label="当前工作区子页面"></nav>
 
   <main class="content" id="contentArea" tabindex="-1">
     <div id="tab-intraday-flow" class="tab-content"><div class="loading">正在读取盘中资金轮动…</div></div>
@@ -202,6 +207,16 @@
   </div>
 </div>
 
+<div class="modern-cmd-backdrop" id="modernCommandPalette" aria-hidden="true" onclick="if(event.target===this)ProBigAUiShell.closeCommandPalette()">
+  <div class="modern-cmd-dialog" role="dialog" aria-modal="true" aria-label="快速跳转股票或功能">
+    <div class="modern-cmd-head">
+      <input id="modernCmdInput" class="modern-cmd-input" type="search" placeholder="输入 6 位股票代码 或 任意功能名（如：大看板、盘中资金、龙虎榜、自选…）" autocomplete="off" oninput="ProBigAUiShell.renderCommandResults()" onkeydown="ProBigAUiShell.onCommandKeydown(event)">
+      <button type="button" class="modern-cmd-esc" onclick="ProBigAUiShell.closeCommandPalette()">ESC</button>
+    </div>
+    <div class="modern-cmd-list" id="modernCmdList"></div>
+  </div>
+</div>
+
 <script>
 var API_BASE = '/api/hot-data';
 var PAGE_TITLES = {
@@ -262,6 +277,7 @@ var PAGE_TITLES = {
     <script src="/static/js/weekly-strategy.js?v=1"></script>
     <script src="/static/js/research-tools.js?v=18b48e52dfe96c26"></script>
     <script src="/static/js/quant-strategy-workspace.js?v=4a35578884b1d48d"></script>
-    <script src="/static/js/app.js?v=28bd5fedf9f7d124"></script>
+    <script src="/static/js/ui-shell.js?v=20261204a"></script>
+    <script src="/static/js/app.js?v=20261204a"></script>
 </body>
 </html>

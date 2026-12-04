@@ -1,0 +1,165 @@
+"""Regression tests for the Modern/Classic UI shell switcher and preserved pages."""
+
+from pathlib import Path
+import shutil
+import subprocess
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+INDEX_HTML = ROOT / "server/static/index.html"
+APP_JS = ROOT / "server/static/js/app.js"
+UI_SHELL_JS = ROOT / "server/static/js/ui-shell.js"
+UI_SHELL_CSS = ROOT / "server/static/css/ui-shell.css"
+
+
+def test_index_wires_ui_shell_assets_toggle_and_preserves_target_pages():
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    css = UI_SHELL_CSS.read_text(encoding="utf-8")
+
+    assert '/static/css/ui-shell.css?v=' in html
+    assert '/static/js/ui-shell.js?v=' in html
+    assert 'id="uiShellToggleBtn"' in html
+    assert 'id="modernRail"' in html
+    assert 'id="modernSubTabs"' in html
+    assert 'id="modernCommandPalette"' in html
+    assert 'id="tab-workbench" class="tab-content active"' in html
+    assert 'id="tab-intraday-flow" class="tab-content"' in html
+    assert 'id="btnLayoutToggle"' not in html
+
+    header = html.split('<header class="header">', 1)[1].split("</header>", 1)[0]
+    assert 'id="uiShellToggleBtn"' in header
+    assert header.rfind('id="uiShellToggleBtn"') > header.rfind('id="statusText"')
+    assert "body.ui-shell-modern.market-home-active" in css
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js unavailable")
+def test_ui_shell_covers_all_app_nav_items_and_switches_modes_cleanly():
+    app_src = APP_JS.read_text(encoding="utf-8")
+    nav_block = "var APP_NAV = [" + app_src.split("var APP_NAV = [", 1)[1].split("var sidebarRouteByTab", 1)[0]
+
+    harness = (
+        "const assert = require('node:assert/strict');\n"
+        + nav_block
+        + "\nconst shell = require("
+        + repr(str(UI_SHELL_JS))
+        + ");\n"
+        + r"""
+const navIds = APP_NAV.flatMap(g => g.items.map(it => it.id));
+const wsIds = shell.WORKSPACES.flatMap(w => w.items.map(it => it.id));
+assert.equal(new Set(wsIds).size, wsIds.length, 'duplicate tab id in WORKSPACES');
+assert.deepEqual([...wsIds].sort(), [...navIds].sort(), 'WORKSPACES must cover 100% of APP_NAV');
+
+assert.deepEqual(
+  shell.PINNED_ITEMS.map(item => item.id),
+  ['workbench', 'intraday-flow'],
+  'A股大看板 and 盘中资金轮动 must remain pinned'
+);
+assert.equal(shell.WORKSPACES[0].items[0].id, 'workbench');
+assert.equal(shell.WORKSPACES[0].items[1].id, 'intraday-flow');
+assert.equal(shell.WORKSPACES[0].items[0].keep, true);
+assert.equal(shell.WORKSPACES[0].items[1].keep, true);
+
+// Command palette search: 6-digit code + legacy Chinese feature names
+const stockHits = shell.filterCommandItems('002371');
+assert.equal(stockHits[0].kind, 'stock');
+assert.equal(stockHits[0].code, '002371');
+
+const flowHits = shell.filterCommandItems('盘中资金');
+assert.ok(flowHits.some(x => x.id === 'intraday-flow'));
+
+const boardHits = shell.filterCommandItems('大看板');
+assert.ok(boardHits.some(x => x.id === 'workbench'));
+
+const hunterHits = shell.filterCommandItems('狩猎场');
+assert.ok(hunterHits.some(x => x.id === 'hunter'));
+
+// DOM toggle roundtrip (modern <-> classic) + persistence + title normalization
+const storage = new Map();
+const classes = new Set();
+const attrs = {};
+const nodes = {
+  uiShellToggleBtn: {
+    innerHTML: '', attrs: {},
+    setAttribute(k, v) { this.attrs[k] = v; },
+    getAttribute(k) { return this.attrs[k]; },
+  },
+  modernRail: { innerHTML: '' },
+  modernSubTabs: { innerHTML: '' },
+  pageTitle: { textContent: '' },
+};
+let resizeEvents = 0;
+global.localStorage = {
+  getItem: k => (storage.has(k) ? storage.get(k) : null),
+  setItem: (k, v) => storage.set(k, String(v)),
+};
+global.document = {
+  readyState: 'complete',
+  documentElement: { setAttribute(k, v) { attrs['html:' + k] = v; } },
+  body: {
+    classList: {
+      toggle(c, force) { if (force) classes.add(c); else classes.delete(c); },
+      contains(c) { return classes.has(c); },
+    },
+    setAttribute(k, v) { attrs['body:' + k] = v; },
+  },
+  getElementById: id => nodes[id] || null,
+  addEventListener() {},
+};
+global.PAGE_TITLES = {
+  workbench: 'A股大看板',
+  'intraday-flow': '🌊 盘中资金轮动',
+};
+global.window = {
+  location: { search: '' },
+  PAGE_TITLES: global.PAGE_TITLES,
+  dispatchEvent() { resizeEvents++; },
+};
+global.Event = function (type) { this.type = type; };
+
+// Reload module with mocked DOM/window
+delete require.cache[require.resolve("""
+        + repr(str(UI_SHELL_JS))
+        + r""")]
+const live = require("""
+        + repr(str(UI_SHELL_JS))
+        + r""");
+
+assert.equal(live.getMode(), 'modern');
+assert.equal(classes.has('ui-shell-modern'), true);
+assert.match(nodes.uiShellToggleBtn.innerHTML, /切回旧版/);
+assert.match(nodes.modernRail.innerHTML, /A股大看板/);
+assert.match(nodes.modernRail.innerHTML, /盘中资金轮动/);
+assert.match(nodes.modernSubTabs.innerHTML, /盘中资金轮动/);
+
+live.syncActiveTab('intraday-flow', 'intraday-flow');
+assert.equal(nodes.pageTitle.textContent, '盘中资金轮动', 'modern title strips emoji prefix');
+
+live.toggleMode();
+assert.equal(live.getMode(), 'classic');
+assert.equal(storage.get(live.STORAGE_KEY), 'classic');
+assert.equal(classes.has('ui-shell-modern'), false);
+assert.match(nodes.uiShellToggleBtn.innerHTML, /体验新版/);
+assert.equal(nodes.pageTitle.textContent, '🌊 盘中资金轮动', 'classic title stays exact');
+
+live.toggleMode();
+assert.equal(live.getMode(), 'modern');
+assert.equal(storage.get(live.STORAGE_KEY), 'modern');
+assert.equal(classes.has('ui-shell-modern'), true);
+assert.ok(resizeEvents >= 2);
+
+assert.equal(live.resolveInitialMode('?ui=classic'), 'classic');
+assert.equal(live.resolveInitialMode('?ui=modern'), 'modern');
+"""
+    )
+
+    result = subprocess.run(
+        [shutil.which("node") or "node", "-"],
+        input=harness,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
