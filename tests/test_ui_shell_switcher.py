@@ -32,6 +32,9 @@ def test_index_wires_ui_shell_assets_toggle_and_preserves_target_pages():
     assert 'id="uiShellToggleBtn"' in header
     assert header.rfind('id="uiShellToggleBtn"') > header.rfind('id="statusText"')
     assert "body.ui-shell-modern.market-home-active" in css
+    assert "body.ui-shell-modern:not(.market-home-active) .trade-module-page" in css
+    assert "body.ui-shell-modern:not(.market-home-active) .trade-full-frame" in css
+    assert 'data-module-page="v2"' in css
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js unavailable")

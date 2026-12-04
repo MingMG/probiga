@@ -73,6 +73,8 @@ from server.api.routers.holding_strategy import (
     build_daily_market_holding_context,
     build_watchlist_holding_strategy,
     evaluate_watchlist_holding_exit_at_cutoff,
+    load_watchlist_holding_event_batch,
+    prefetch_same_session_quotes,
     summarize_watchlist_holding_strategies,
 )
 
@@ -8984,7 +8986,7 @@ def portfolio_holding_strategy(
         decision_run,
         target_day.isoformat(),
     )
-    holdings = []
+    eligible_rows = []
     for row in snapshot_rows:
         shares = int(row.get("shares") or 0)
         if shares <= 0:
@@ -8993,7 +8995,30 @@ def portfolio_holding_strategy(
         if position_date and position_date > target_day.isoformat():
             continue
         code = str(row.get("stock_code") or "").strip().zfill(6)
-        row = {**row, "is_holding": True}
+        eligible_rows.append((code, {**row, "is_holding": True}))
+
+    eligible_codes = [code for code, _ in eligible_rows]
+    event_batch = None
+    event_batch_error = None
+    if eligible_codes and hasattr(strategy_engine, "connect"):
+        event_batch, event_batch_error = load_watchlist_holding_event_batch(
+            strategy_engine,
+            stock_codes=eligible_codes,
+            trade_date=target_day.isoformat(),
+            knowledge_cutoff=cutoff,
+        )
+    prefetched_quotes = {}
+    quote_reader = holding_quote_engine or holding_price_engine
+    if eligible_codes and hasattr(quote_reader, "connect"):
+        prefetched_quotes = prefetch_same_session_quotes(
+            quote_reader,
+            stock_codes=eligible_codes,
+            trade_date=target_day.isoformat(),
+            knowledge_cutoff=cutoff,
+        )
+
+    holdings = []
+    for code, row in eligible_rows:
         row_quote_date = str(
             row.get("quote_trade_date")
             or row.get("snapshot_at")
@@ -9004,6 +9029,13 @@ def portfolio_holding_strategy(
             if not historical and row_quote_date == target_day.isoformat()
             else None
         )
+        extra_kwargs = {}
+        if event_batch is not None:
+            extra_kwargs["event_batch"] = event_batch
+        if event_batch_error is not None:
+            extra_kwargs["event_batch_error"] = event_batch_error
+        if code in prefetched_quotes:
+            extra_kwargs["prefetched_quote_pair"] = prefetched_quotes[code]
         try:
             decision = evaluate_watchlist_holding_exit_at_cutoff(
                 strategy_engine,
@@ -9015,6 +9047,7 @@ def portfolio_holding_strategy(
                 market_context=market_context,
                 price_engine=holding_price_engine,
                 quote_engine=holding_quote_engine,
+                **extra_kwargs,
             )
         except Exception as error:
             logger.warning(

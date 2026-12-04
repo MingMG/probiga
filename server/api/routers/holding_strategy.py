@@ -7,11 +7,16 @@ import hashlib
 import json
 import math
 import re
+import threading
+import weakref
+from collections import OrderedDict
+from contextlib import nullcontext
 from datetime import date, datetime, timedelta, timezone
-from typing import Any
+from time import monotonic
+from typing import Any, Iterable
 
-from sqlalchemy import text
-from sqlalchemy.engine import Engine
+from sqlalchemy import bindparam, text
+from sqlalchemy.engine import Connection, Engine
 
 from server.common.pit_facts import PIT_AVAILABLE, load_event_facts
 from server.engine.event_risk_engine import EventRiskEngine
@@ -22,6 +27,13 @@ _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _SHANGHAI_TZ = timezone(timedelta(hours=8))
 _TRUSTED_RUN_STATUSES = {"COMPLETED"}
 _DEFENSIVE_REGIMES = {"RISK_OFF", "PANIC_RECOVERY"}
+_TABLE_COLUMNS_CACHE_TTL_SECONDS = 300.0
+_TABLE_COLUMNS_CACHE_MAX_ENTRIES = 128
+_TABLE_COLUMNS_CACHE: OrderedDict[
+    tuple[int, str], tuple[float, Any, frozenset[str]]
+] = OrderedDict()
+_TABLE_COLUMNS_CACHE_LOCK = threading.Lock()
+_RECENT_DAILY_LOOKBACK_DAYS = 100
 
 
 def _number(value: Any) -> float | None:
@@ -156,7 +168,46 @@ def build_daily_market_holding_context(
     }
 
 
+def _parse_timestamp(value: Any) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return (
+            value.astimezone(_SHANGHAI_TZ).replace(tzinfo=None)
+            if value.tzinfo is not None
+            else value
+        )
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(_SHANGHAI_TZ).replace(tzinfo=None)
+    return parsed
+
+
+def _clear_table_columns_cache() -> None:
+    with _TABLE_COLUMNS_CACHE_LOCK:
+        _TABLE_COLUMNS_CACHE.clear()
+
+
 def _table_columns(engine: Engine, table_name: str) -> set[str]:
+    key = (id(engine), table_name)
+    now = monotonic()
+    with _TABLE_COLUMNS_CACHE_LOCK:
+        cached = _TABLE_COLUMNS_CACHE.get(key)
+        if cached is not None:
+            cached_at, engine_ref, columns = cached
+            if (
+                now - cached_at < _TABLE_COLUMNS_CACHE_TTL_SECONDS
+                and engine_ref() is engine
+            ):
+                _TABLE_COLUMNS_CACHE.move_to_end(key)
+                return set(columns)
+            _TABLE_COLUMNS_CACHE.pop(key, None)
     with engine.connect() as connection:
         rows = connection.execute(
             text(
@@ -168,15 +219,42 @@ def _table_columns(engine: Engine, table_name: str) -> set[str]:
             ),
             {"table_name": table_name},
         ).fetchall()
-    return {str(row[0]) for row in rows}
+    result = frozenset(str(row[0]) for row in rows)
+    try:
+        engine_ref = weakref.ref(engine)
+    except TypeError:
+        engine_ref = None
+    if engine_ref is not None:
+        with _TABLE_COLUMNS_CACHE_LOCK:
+            _TABLE_COLUMNS_CACHE[key] = (monotonic(), engine_ref, result)
+            _TABLE_COLUMNS_CACHE.move_to_end(key)
+            while len(_TABLE_COLUMNS_CACHE) > _TABLE_COLUMNS_CACHE_MAX_ENTRIES:
+                _TABLE_COLUMNS_CACHE.popitem(last=False)
+    return set(result)
 
 
-def _acquisition_clause(columns: set[str]) -> tuple[str, str]:
-    timestamps = [
+def _acquisition_columns(columns: set[str]) -> list[str]:
+    return [
         column
         for column in ("updated_at", "created_at", "etl_sync_at", "received_at")
         if column in columns
     ]
+
+
+def _effective_acquisition_timestamp(
+    row: dict[str, Any],
+    acquisition_columns: list[str],
+) -> datetime | None:
+    timestamps = [
+        parsed
+        for column in acquisition_columns
+        if (parsed := _parse_timestamp(row.get(column))) is not None
+    ]
+    return max(timestamps) if timestamps else None
+
+
+def _acquisition_clause(columns: set[str]) -> tuple[str, str]:
+    timestamps = _acquisition_columns(columns)
     if not timestamps:
         return "", ""
     coalesced = ", ".join(
@@ -196,6 +274,7 @@ def _latest_pit_row(
     trade_date: str,
     cutoff: datetime,
     fields: tuple[str, ...],
+    connection: Connection | None = None,
 ) -> tuple[dict[str, Any], str]:
     try:
         columns = _table_columns(engine, table_name)
@@ -204,14 +283,27 @@ def _latest_pit_row(
         cutoff_clause, acquisition_order = _acquisition_clause(columns)
         if not cutoff_clause:
             return {}, f"{table_name} has no acquisition timestamp"
+        acquisition_cols = _acquisition_columns(columns)
         selected = [
             column
             for column in dict.fromkeys(("stock_code", date_column, *fields))
             if column in columns
         ]
-        select_sql = ", ".join(f"`{column}`" for column in selected)
-        with engine.connect() as connection:
-            row = connection.execute(
+        query_columns = list(dict.fromkeys((*selected, *acquisition_cols)))
+        select_sql = ", ".join(f"`{column}`" for column in query_columns)
+        params = {
+            "stock_code": stock_code,
+            "trade_date": trade_date,
+            "knowledge_cutoff": cutoff,
+        }
+        # Order solely by date_column DESC first so MySQL uses a backward index
+        # scan on UNIQUE(stock_code, date_column) instead of filesorting history.
+        with (
+            nullcontext(connection)
+            if connection is not None
+            else engine.connect()
+        ) as active_conn:
+            candidates = active_conn.execute(
                 text(
                     f"""
                     SELECT {select_sql}
@@ -219,21 +311,54 @@ def _latest_pit_row(
                     WHERE stock_code = :stock_code
                       AND `{date_column}` <= :trade_date
                       AND {cutoff_clause}
-                    ORDER BY `{date_column}` DESC, {acquisition_order} DESC
-                    LIMIT 1
+                    ORDER BY `{date_column}` DESC
+                    LIMIT 5
                     """
                 ),
-                {
-                    "stock_code": stock_code,
-                    "trade_date": trade_date,
-                    "knowledge_cutoff": cutoff,
-                },
-            ).mappings().first()
+                params,
+            ).mappings().all()
+            if not candidates:
+                row = None
+            else:
+                max_date = str(candidates[0].get(date_column) or "")[:10]
+                if (
+                    len(candidates) == 5
+                    and str(candidates[-1].get(date_column) or "")[:10] == max_date
+                ):
+                    exact = active_conn.execute(
+                        text(
+                            f"""
+                            SELECT {', '.join(f'`{column}`' for column in selected)}
+                            FROM `{table_name}`
+                            WHERE stock_code = :stock_code
+                              AND `{date_column}` <= :trade_date
+                              AND {cutoff_clause}
+                            ORDER BY `{date_column}` DESC, {acquisition_order} DESC
+                            LIMIT 1
+                            """
+                        ),
+                        params,
+                    ).mappings().first()
+                    row = dict(exact) if exact is not None else None
+                else:
+                    tied = [
+                        dict(item)
+                        for item in candidates
+                        if str(item.get(date_column) or "")[:10] == max_date
+                    ]
+                    best = max(
+                        tied,
+                        key=lambda item: (
+                            _effective_acquisition_timestamp(item, acquisition_cols)
+                            or datetime.min
+                        ),
+                    )
+                    row = {column: best.get(column) for column in selected}
     except Exception as error:
         return {}, str(error)
     if row is None:
         return {}, f"no cutoff-eligible {table_name} row"
-    return dict(row), ""
+    return row, ""
 
 
 def _same_session_quote(
@@ -319,6 +444,119 @@ def _same_session_quote(
     return dict(row), ""
 
 
+_DEFAULT_SAME_SESSION_QUOTE = _same_session_quote
+
+
+def prefetch_same_session_quotes(
+    engine: Engine,
+    *,
+    stock_codes: Iterable[str],
+    trade_date: str,
+    knowledge_cutoff: str | datetime,
+) -> dict[str, tuple[dict[str, Any], dict[str, Any], str]]:
+    """Read both cutoff-eligible and late-arriving quotes in one indexed query."""
+    codes = sorted({
+        str(code or "").strip().zfill(6)
+        for code in stock_codes
+        if _STOCK_CODE_RE.fullmatch(str(code or "").strip().zfill(6))
+    })
+    if not codes:
+        return {}
+    cutoff = _cutoff_datetime(knowledge_cutoff)
+    try:
+        columns = _table_columns(engine, "sm_stock_current")
+        if not {"stock_code", "price"}.issubset(columns):
+            msg = "sm_stock_current is missing required fields"
+            return {code: ({}, {}, msg) for code in codes}
+        observed_columns = [
+            column
+            for column in ("source_time", "snapshot_at")
+            if column in columns
+        ]
+        if not observed_columns:
+            msg = "sm_stock_current has no observation timestamp"
+            return {code: ({}, {}, msg) for code in codes}
+        acquisition_cols = _acquisition_columns(columns)
+        if not acquisition_cols:
+            msg = "sm_stock_current has no acquisition timestamp"
+            return {code: ({}, {}, msg) for code in codes}
+        selected = [
+            column
+            for column in (
+                "stock_code",
+                "price",
+                "snapshot_at",
+                "source_time",
+                "data_source",
+                "quality_status",
+                "permission_status",
+            )
+            if column in columns
+        ]
+        query_columns = list(dict.fromkeys((*selected, *acquisition_cols)))
+        statement = text(
+            f"""
+            SELECT {', '.join(f'`{column}`' for column in query_columns)}
+            FROM sm_stock_current
+            WHERE stock_code IN :codes
+              AND price > 0
+            """
+        ).bindparams(bindparam("codes", expanding=True))
+        with engine.connect() as connection:
+            raw_rows = connection.execute(
+                statement,
+                {"codes": codes},
+            ).mappings().all()
+    except Exception as error:
+        msg = str(error)
+        return {code: ({}, {}, msg) for code in codes}
+
+    eligible_by_code: dict[str, list[tuple[tuple[datetime, datetime], dict[str, Any]]]] = {}
+    late_by_code: dict[str, list[tuple[tuple[datetime, datetime], dict[str, Any]]]] = {}
+    for raw in raw_rows:
+        row = dict(raw)
+        code = str(row.get("stock_code") or "").strip().zfill(6)
+        if not code:
+            continue
+        if "quality_status" in columns and str(
+            row.get("quality_status") or "VALIDATED"
+        ).upper() in {"INVALID", "BLOCKED", "REJECTED"}:
+            continue
+        if "permission_status" in columns and str(
+            row.get("permission_status") or "SUPPORTED"
+        ).upper() in {"UNSUPPORTED", "BLOCKED", "REJECTED"}:
+            continue
+        observed_raw = None
+        for col in observed_columns:
+            if row.get(col) is not None:
+                observed_raw = row.get(col)
+                break
+        observed_dt = _parse_timestamp(observed_raw)
+        if observed_dt is None:
+            continue
+        if observed_dt.date().isoformat() != trade_date or observed_dt > cutoff:
+            continue
+        acq_dt = _effective_acquisition_timestamp(row, acquisition_cols)
+        projected = {column: row.get(column) for column in selected}
+        projected["observed_at"] = observed_raw
+        sort_key = (observed_dt, acq_dt or datetime.min)
+        late_by_code.setdefault(code, []).append((sort_key, projected))
+        if acq_dt is not None and acq_dt <= cutoff:
+            eligible_by_code.setdefault(code, []).append((sort_key, projected))
+
+    result: dict[str, tuple[dict[str, Any], dict[str, Any], str]] = {}
+    for code in codes:
+        eligible = eligible_by_code.get(code)
+        if eligible:
+            best_quote = max(eligible, key=lambda item: item[0])[1]
+            result[code] = (best_quote, {}, "")
+        else:
+            late_rows = late_by_code.get(code)
+            best_late = max(late_rows, key=lambda item: item[0])[1] if late_rows else {}
+            result[code] = ({}, best_late, "no cutoff-eligible same-session quote")
+    return result
+
+
 def _daily_price_context(
     engine: Engine,
     *,
@@ -327,27 +565,48 @@ def _daily_price_context(
     cutoff: datetime,
     current_price: float | None,
     quote_engine: Engine | None = None,
+    prefetched_quote_pair: tuple[dict[str, Any], dict[str, Any], str] | None = None,
 ) -> tuple[dict[str, Any], str]:
     quote_reader = quote_engine or engine
-    quote, quote_error = _same_session_quote(
-        quote_reader,
-        stock_code=stock_code,
-        trade_date=trade_date,
-        cutoff=cutoff,
-    )
-    late_quote = {}
-    if not quote:
-        late_quote, _ = _same_session_quote(
+    if prefetched_quote_pair is not None:
+        quote, late_quote, quote_error = prefetched_quote_pair
+    elif _same_session_quote is _DEFAULT_SAME_SESSION_QUOTE:
+        quote, late_quote, quote_error = prefetch_same_session_quotes(
+            quote_reader,
+            stock_codes=[stock_code],
+            trade_date=trade_date,
+            knowledge_cutoff=cutoff,
+        ).get(stock_code, ({}, {}, "no cutoff-eligible same-session quote"))
+    else:
+        quote, quote_error = _same_session_quote(
             quote_reader,
             stock_code=stock_code,
             trade_date=trade_date,
             cutoff=cutoff,
-            allow_late_arrival=True,
         )
+        late_quote = {}
+        if not quote:
+            late_quote, _ = _same_session_quote(
+                quote_reader,
+                stock_code=stock_code,
+                trade_date=trade_date,
+                cutoff=cutoff,
+                allow_late_arrival=True,
+            )
     rows = []
     daily_table = ""
     table_errors = []
     required = {"stock_code", "trade_date", "close"}
+    target_day = date.fromisoformat(trade_date)
+    recent_start = (target_day - timedelta(days=_RECENT_DAILY_LOOKBACK_DAYS)).isoformat()
+    recent_trade_time_start = datetime.combine(
+        target_day - timedelta(days=_RECENT_DAILY_LOOKBACK_DAYS + 1),
+        datetime.min.time(),
+    )
+    recent_trade_time_end = datetime.combine(
+        target_day + timedelta(days=2),
+        datetime.min.time(),
+    )
     for table_name in ("qmt_local_stock_kline", "sm_stock_kline"):
         try:
             columns = _table_columns(engine, table_name)
@@ -378,23 +637,55 @@ def _daily_price_context(
                     "UPPER(COALESCE(permission_status, 'SUPPORTED')) "
                     "NOT IN ('UNSUPPORTED', 'BLOCKED', 'REJECTED')"
                 )
+            base_params = {
+                "stock_code": stock_code,
+                "trade_date": trade_date,
+                "knowledge_cutoff": cutoff,
+            }
+            recent_filters = [*filters, "trade_date >= :recent_start"]
+            recent_params: dict[str, Any] = {
+                **base_params,
+                "recent_start": recent_start,
+            }
+            if table_name == "qmt_local_stock_kline" and "trade_time" in columns:
+                # Hit idx_qmt_local_kline_code_time(stock_code, trade_time)
+                # instead of reading years of history per holding.
+                recent_filters.append("trade_time >= :recent_trade_time_start")
+                recent_filters.append("trade_time < :recent_trade_time_end")
+                recent_params["recent_trade_time_start"] = recent_trade_time_start
+                recent_params["recent_trade_time_end"] = recent_trade_time_end
             with engine.connect() as connection:
                 candidate_rows = connection.execute(
                     text(
                         f"""
                         SELECT trade_date, close
                         FROM `{table_name}`
-                        WHERE {' AND '.join(filters)}
+                        WHERE {' AND '.join(recent_filters)}
                         ORDER BY trade_date DESC, {acquisition_order} DESC
                         LIMIT 40
                         """
                     ),
-                    {
-                        "stock_code": stock_code,
-                        "trade_date": trade_date,
-                        "knowledge_cutoff": cutoff,
-                    },
+                    recent_params,
                 ).mappings().all()
+                distinct_recent = {
+                    str(row.get("trade_date") or "")[:10]
+                    for row in candidate_rows
+                    if _number(row.get("close")) is not None
+                    and str(row.get("trade_date") or "")[:10]
+                }
+                if len(distinct_recent) < 20:
+                    candidate_rows = connection.execute(
+                        text(
+                            f"""
+                            SELECT trade_date, close
+                            FROM `{table_name}`
+                            WHERE {' AND '.join(filters)}
+                            ORDER BY trade_date DESC, {acquisition_order} DESC
+                            LIMIT 40
+                            """
+                        ),
+                        base_params,
+                    ).mappings().all()
             if candidate_rows:
                 rows = candidate_rows
                 daily_table = table_name
@@ -477,12 +768,46 @@ def _daily_price_context(
     }, quote_error if price_trade_date != trade_date else ""
 
 
+def load_watchlist_holding_event_batch(
+    engine: Engine,
+    *,
+    stock_codes: Iterable[str],
+    trade_date: str,
+    knowledge_cutoff: str | datetime,
+) -> tuple[Any | None, Exception | None]:
+    """Load PIT event facts for all evaluated holdings in a single DB batch."""
+    codes = sorted({
+        str(code or "").strip().zfill(6)
+        for code in stock_codes
+        if _STOCK_CODE_RE.fullmatch(str(code or "").strip().zfill(6))
+    })
+    if not codes:
+        return None, None
+    cutoff = _cutoff_datetime(knowledge_cutoff)
+    start = min(date.fromisoformat(str(trade_date)[:10]), cutoff.date()) - timedelta(days=3)
+    try:
+        batch = load_event_facts(
+            engine,
+            codes=codes,
+            decision_at=cutoff,
+            fact_cutoff_at=cutoff,
+            start_date=start,
+            end_date=cutoff.date(),
+            require_qmt_complete_batch=False,
+        )
+        return batch, None
+    except Exception as exc:
+        return None, exc
+
+
 def _current_event_risk_overlay(
     engine: Engine,
     *,
     stock_code: str,
     trade_date: str,
     cutoff: datetime,
+    event_batch: Any | None = None,
+    event_batch_error: Exception | None = None,
 ) -> dict[str, Any]:
     """Read the latest authoritative PIT event facts at the decision cutoff."""
 
@@ -491,14 +816,20 @@ def _current_event_risk_overlay(
         cutoff.date(),
     ) - timedelta(days=3)
     try:
-        batch = load_event_facts(
-            engine,
-            codes=[stock_code],
-            decision_at=cutoff,
-            fact_cutoff_at=cutoff,
-            start_date=start,
-            end_date=cutoff.date(),
-            require_qmt_complete_batch=False,
+        if event_batch_error is not None:
+            raise event_batch_error
+        batch = (
+            event_batch
+            if event_batch is not None
+            else load_event_facts(
+                engine,
+                codes=[stock_code],
+                decision_at=cutoff,
+                fact_cutoff_at=cutoff,
+                start_date=start,
+                end_date=cutoff.date(),
+                require_qmt_complete_batch=False,
+            )
         )
         status = batch.status_for(stock_code)
         facts = list(batch.facts.get(stock_code) or [])
@@ -553,6 +884,9 @@ def evaluate_watchlist_holding_exit_at_cutoff(
     market_context: dict[str, Any] | None = None,
     price_engine: Engine | None = None,
     quote_engine: Engine | None = None,
+    event_batch: Any | None = None,
+    event_batch_error: Exception | None = None,
+    prefetched_quote_pair: tuple[dict[str, Any], dict[str, Any], str] | None = None,
 ) -> dict[str, Any]:
     """Evaluate one holding using only records acquired by ``knowledge_cutoff``."""
     code = str(stock_code or "").strip().zfill(6)
@@ -607,19 +941,31 @@ def evaluate_watchlist_holding_exit_at_cutoff(
             "model_version",
         ),
     )
+    price_kwargs: dict[str, Any] = {
+        "stock_code": code,
+        "trade_date": target_date,
+        "cutoff": cutoff,
+        "current_price": current_price,
+        "quote_engine": quote_engine,
+    }
+    if prefetched_quote_pair is not None:
+        price_kwargs["prefetched_quote_pair"] = prefetched_quote_pair
     price, price_error = _daily_price_context(
         price_engine or engine,
-        stock_code=code,
-        trade_date=target_date,
-        cutoff=cutoff,
-        current_price=current_price,
-        quote_engine=quote_engine,
+        **price_kwargs,
     )
+    overlay_kwargs: dict[str, Any] = {
+        "stock_code": code,
+        "trade_date": target_date,
+        "cutoff": cutoff,
+    }
+    if event_batch is not None:
+        overlay_kwargs["event_batch"] = event_batch
+    if event_batch_error is not None:
+        overlay_kwargs["event_batch_error"] = event_batch_error
     event_overlay = _current_event_risk_overlay(
         engine,
-        stock_code=code,
-        trade_date=target_date,
-        cutoff=cutoff,
+        **overlay_kwargs,
     )
 
     signals = {
