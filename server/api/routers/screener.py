@@ -206,6 +206,8 @@ VERSION_MATRIX: tuple[dict[str, Any], ...] = (
 )
 
 _A_SHARE_CODE_RE = re.compile(r"^(?:00|30|60|68|92)[0-9]{4}$")
+_SECURITY_CODE_RE = re.compile(r"^(?:00|15|16|30|51|56|58|60|68|92)[0-9]{4}$")
+_MIRROR_SIM_KEY = "__mirror_sim_challenge__"
 _ACTIONABLE_SIGNAL_STATUSES = frozenset({"CONFIRM", "BUY_READY"})
 _FULL_MARKET_SCAN_LIMIT = 6000
 _CORRELATION_CANDIDATE_LIMIT = 800
@@ -1814,7 +1816,8 @@ def screener_saved():
     try:
         _ensure_tables()
         rows = _engine_rows(
-            "SELECT id, name, definition_json, created_at, updated_at FROM st_screener_saved ORDER BY updated_at DESC",
+            "SELECT id, name, definition_json, created_at, updated_at FROM st_screener_saved WHERE name != :sim_key ORDER BY updated_at DESC",
+            {"sim_key": _MIRROR_SIM_KEY},
             context="screener_saved_list",
         )
         for row in rows:
@@ -2267,7 +2270,7 @@ class TrackLedgerCloseRequest(BaseModel):
 
 def _latest_prices_for_codes(codes: list[str]) -> dict[str, dict[str, Any]]:
     """Fetch freshest available price per stock from sm_stock_current then sm_stock_kline."""
-    clean = [str(c).strip().zfill(6) for c in codes if _A_SHARE_CODE_RE.fullmatch(str(c).strip().zfill(6))]
+    clean = [str(c).strip().zfill(6) for c in codes if _SECURITY_CODE_RE.fullmatch(str(c).strip().zfill(6))]
     if not clean:
         return {}
     params = {f"tc_{i}": code for i, code in enumerate(clean)}
@@ -2517,3 +2520,118 @@ def screener_track_ledger_close(stock_code: str, request: TrackLedgerCloseReques
             {"id": row["id"], "payload_json": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))},
         )
     return {"status": "ok", "stock_code": code, "exit_price": payload["exit_price"], "exit_return_pct": exit_return}
+
+
+class MirrorSimPayload(BaseModel):
+    started_at: str = Field(default="")
+    original_principal: float = Field(..., gt=0)
+    starting_nav: float = Field(..., gt=0)
+    cash: float = Field(default=0.0, ge=0)
+    positions: list[dict[str, Any]] = Field(default_factory=list)
+    trades: list[dict[str, Any]] = Field(default_factory=list)
+    note: str = Field(default="", max_length=500)
+
+
+@router.get("/screener/mirror-sim")
+def screener_mirror_sim_get():
+    """Return live-marked mirrored paper-trading challenge ledger (strictly paper-only)."""
+    try:
+        _ensure_tables()
+        rows = _engine_rows(
+            "SELECT definition_json, updated_at FROM st_screener_saved WHERE name = :k LIMIT 1",
+            {"k": _MIRROR_SIM_KEY},
+            context="screener_mirror_sim_read",
+        )
+        if not rows:
+            return {"status": "empty", "data": None}
+        state = _json_dict(rows[0].get("definition_json"))
+        raw_positions = [dict(p) for p in (state.get("positions") or []) if int(p.get("shares") or 0) > 0]
+        codes = [str(p.get("stock_code") or "").zfill(6) for p in raw_positions]
+        live_map = _latest_prices_for_codes(codes)
+        market_value = 0.0
+        enriched_positions: list[dict[str, Any]] = []
+        for pos in raw_positions:
+            code = str(pos.get("stock_code") or "").zfill(6)
+            shares = int(pos.get("shares") or 0)
+            cost = _number(pos.get("cost_price"), 0.0) or 0.0
+            live = live_map.get(code) or {}
+            cur_price = _number(live.get("price"))
+            price_as_of = str(live.get("as_of") or "")
+            price_source = str(live.get("source") or "")
+            if cur_price is None:
+                cur_price = _number(pos.get("fallback_price")) or cost
+                price_as_of = str(pos.get("fallback_as_of") or "")
+                price_source = "fallback"
+            mv = round(cur_price * shares, 2)
+            market_value += mv
+            pnl_amt = round((cur_price - cost) * shares, 2) if cost > 0 else 0.0
+            pnl_pct = round((cur_price - cost) / cost * 100.0, 2) if cost > 0 else None
+            enriched_positions.append({
+                "stock_code": code,
+                "stock_name": str(pos.get("stock_name") or code),
+                "shares": shares,
+                "cost_price": round(cost, 3),
+                "current_price": round(cur_price, 3),
+                "market_value": mv,
+                "pnl_amount": pnl_amt,
+                "pnl_pct": pnl_pct,
+                "rule": str(pos.get("rule") or ""),
+                "price_as_of": price_as_of,
+                "price_source": price_source,
+            })
+        cash = round(_number(state.get("cash"), 0.0) or 0.0, 2)
+        total_nav = round(cash + market_value, 2)
+        principal = round(_number(state.get("original_principal"), 0.0) or 0.0, 2)
+        starting_nav = round(_number(state.get("starting_nav"), total_nav) or total_nav, 2)
+        vs_principal = round(total_nav - principal, 2)
+        vs_principal_pct = round(vs_principal / principal * 100.0, 2) if principal > 0 else None
+        vs_start = round(total_nav - starting_nav, 2)
+        vs_start_pct = round(vs_start / starting_nav * 100.0, 2) if starting_nav > 0 else None
+        return {
+            "status": "ok",
+            "paper_only": True,
+            "data": {
+                "started_at": str(state.get("started_at") or ""),
+                "updated_at": str(rows[0].get("updated_at") or ""),
+                "original_principal": principal,
+                "starting_nav": starting_nav,
+                "cash": cash,
+                "market_value": round(market_value, 2),
+                "total_nav": total_nav,
+                "vs_principal": vs_principal,
+                "vs_principal_pct": vs_principal_pct,
+                "vs_start": vs_start,
+                "vs_start_pct": vs_start_pct,
+                "breakeven_gap": round(max(0.0, principal - total_nav), 2),
+                "note": str(state.get("note") or ""),
+                "positions": enriched_positions,
+                "trades": list(state.get("trades") or []),
+            },
+        }
+    except Exception as exc:
+        logger.warning("mirror sim ledger unavailable: %s", exc)
+        return {"status": "degraded", "data": None, "error": str(exc)}
+
+
+@router.post("/screener/mirror-sim")
+def screener_mirror_sim_save(request: MirrorSimPayload):
+    """Persist updated mirrored paper-trading challenge state (paper-only, never submits orders)."""
+    _ensure_tables()
+    payload = request.model_dump() if hasattr(request, "model_dump") else request.dict()
+    definition_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    with get_engine().begin() as conn:
+        existing = conn.execute(
+            text("SELECT id FROM st_screener_saved WHERE name = :k LIMIT 1"),
+            {"k": _MIRROR_SIM_KEY},
+        ).scalar()
+        if existing is not None:
+            conn.execute(
+                text("UPDATE st_screener_saved SET definition_json = :d, updated_at = CURRENT_TIMESTAMP WHERE id = :id"),
+                {"id": existing, "d": definition_json},
+            )
+        else:
+            conn.execute(
+                text("INSERT INTO st_screener_saved (name, definition_json) VALUES (:k, :d)"),
+                {"k": _MIRROR_SIM_KEY, "d": definition_json},
+            )
+    return screener_mirror_sim_get()
