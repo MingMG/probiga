@@ -94,10 +94,11 @@ def test_enabled_restore_recovers_dropped_connection_with_real_policy_readback(
     assert _rows(engine) == [{**row, "enabled": 1} for row in before]
 
 
-def test_enabled_restore_stops_after_two_transport_failures(engine, tmp_path, monkeypatch):
+def test_enabled_restore_stops_after_bounded_transport_failures(engine, tmp_path, monkeypatch):
     old = _snapshot(engine, tmp_path, enabled=1)
     before = _rows(engine)
     attempts = []
+    sleeps = []
 
     @contextmanager
     def disconnected_begin():
@@ -106,11 +107,43 @@ def test_enabled_restore_stops_after_two_transport_failures(engine, tmp_path, mo
         yield
 
     monkeypatch.setattr(engine, "begin", disconnected_begin)
-    monkeypatch.setattr(announcement.time, "sleep", lambda _: None)
+    monkeypatch.setattr(announcement.time, "sleep", sleeps.append)
     with pytest.raises(OperationalError):
         announcement._restore_enabled_policy(engine, old)
-    assert len(attempts) == 2
+    assert len(attempts) == len(announcement._RESTORE_RECONNECT_DELAYS) + 1
+    assert sleeps == list(announcement._RESTORE_RECONNECT_DELAYS)
     assert _rows(engine) == before
+
+
+def test_enabled_restore_recovers_across_multi_second_tunnel_reconnect(engine, tmp_path, monkeypatch):
+    old = _snapshot(engine, tmp_path, enabled=1)
+    with engine.begin() as connection:
+        connection.execute(text("UPDATE st_scheduled_tasks SET enabled=0"))
+    before = _rows(engine)
+    begin = engine.begin
+    errors = [
+        OperationalError(None, None, pymysql.err.OperationalError(2013, "lost connection")),
+        OperationalError(None, None, pymysql.err.OperationalError(2003, "connection refused")),
+        OperationalError(None, None, pymysql.err.OperationalError(2003, "connection refused")),
+    ]
+    attempts = []
+    sleeps = []
+
+    @contextmanager
+    def flaky_tunnel_begin():
+        attempts.append(1)
+        if errors:
+            raise errors.pop(0)
+        with begin() as connection:
+            yield connection
+
+    monkeypatch.setattr(engine, "begin", flaky_tunnel_begin)
+    monkeypatch.setattr(announcement.time, "sleep", sleeps.append)
+    result = announcement._restore_enabled_policy(engine, old)
+    assert result["restored_row_count"] == 6
+    assert len(attempts) == 4
+    assert sleeps == list(announcement._RESTORE_RECONNECT_DELAYS[:3])
+    assert _rows(engine) == [{**row, "enabled": 1} for row in before]
 
 
 @pytest.mark.parametrize("old_enabled", [0, 1])

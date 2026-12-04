@@ -311,22 +311,30 @@ def _restore_snapshot(engine, path: Path) -> dict[str, Any]:
     }
 
 
+_RESTORE_RECONNECT_DELAYS = (0.5, 1.0, 2.0, 4.0, 5.0)
+
+
 def _restore_enabled_policy(engine, path: Path) -> dict[str, Any]:
     # Read stdin/file once before retry so a reconnect never re-reads EOF.
     snapshot = _read_snapshot(path)
     # Restoring exact sealed bits is idempotent, including an unknown commit.
-    # A dropped connection must not strand the whole release after cutover.
-    for attempt in range(2):
+    # Span typical 2-5s reverse-tunnel reconnects so a brief blip never strands cutover.
+    total_attempts = len(_RESTORE_RECONNECT_DELAYS) + 1
+    for attempt in range(total_attempts):
         try:
             return _restore_enabled_policy_transaction(engine, snapshot)
         except DBAPIError as exc:
             args = getattr(exc.orig, "args", ())
             errno = args[0] if args and type(args[0]) is int else None
-            if errno not in {2003, 2006, 2013, 2055} or attempt == 1:
+            if errno not in {2003, 2006, 2013, 2055} or attempt == total_attempts - 1:
                 raise
             engine.dispose()
-            print(f"QMT enabled policy reconnect attempt=2/2 errno={errno}", file=sys.stderr, flush=True)
-            time.sleep(0.5)
+            print(
+                f"QMT enabled policy reconnect attempt={attempt + 2}/{total_attempts} errno={errno}",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(_RESTORE_RECONNECT_DELAYS[attempt])
 
 
 def _restore_enabled_policy_transaction(engine, path: Path | dict[str, Any]) -> dict[str, Any]:
