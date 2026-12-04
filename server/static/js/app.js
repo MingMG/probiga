@@ -3688,6 +3688,42 @@
                 '</div>';
             }).join('');
         }
+        function renderMirrorSimPanel(simResp) {
+            var d = simResp && simResp.status === 'ok' ? simResp.data : null;
+            if (!d) return '';
+            var vsStart = numberValue(d.vs_start, 0);
+            var vsPrincipal = numberValue(d.vs_principal, 0);
+            var positions = Array.isArray(d.positions) ? d.positions : [];
+            var trades = Array.isArray(d.trades) ? d.trades : [];
+            var h = '<div class="battle-panel battle-panel-wide">';
+            h += '<div class="battle-panel-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap"><span>实盘镜像模拟挑战（对赌回本） ' + actionPill('纯模拟 · 隔离实盘', 'watch') + '</span><span style="font-size:12px;font-weight:400">起步 ' + escHtml(d.started_at || '-') + ' · 本金 ' + escHtml(fmt(d.original_principal, 2)) + ' → 现总资产 <strong>' + escHtml(fmt(d.total_nav, 2)) + '</strong> · 可用现金 <strong>' + escHtml(fmt(d.cash, 2)) + '</strong></span></div>';
+            h += '<div class="battle-check-grid" style="margin:6px 0 10px">';
+            h += '<div><strong>接手后净变动：</strong><span class="' + (vsStart >= 0 ? 'battle-up' : 'battle-down') + '">' + (vsStart >= 0 ? '+' : '') + escHtml(fmt(vsStart, 2)) + ' (' + pct(d.vs_start_pct || 0) + ')</span></div>';
+            h += '<div><strong>相对原投入盈亏：</strong><span class="' + (vsPrincipal >= 0 ? 'battle-up' : 'battle-down') + '">' + (vsPrincipal >= 0 ? '+' : '') + escHtml(fmt(vsPrincipal, 2)) + ' (' + pct(d.vs_principal_pct || 0) + ')</span></div>';
+            h += '<div><strong>距回本差额：</strong>' + (Number(d.breakeven_gap || 0) > 0 ? escHtml(fmt(d.breakeven_gap, 2)) + ' 元' : '<span class="battle-up">已回本盈利</span>') + '</div>';
+            h += '<div><strong>模拟仓位占比：</strong>' + escHtml(fmt(d.total_nav > 0 ? (d.market_value / d.total_nav * 100) : 0, 1)) + '%（现金 ' + escHtml(fmt(d.cash, 0)) + ' 元）</div>';
+            h += '</div>';
+            h += positions.map(function (p) {
+                var pnl = numberValue(p.pnl_pct, 0);
+                return '<div class="battle-stock-row">' +
+                    '<div class="battle-stock-main"><div class="battle-row-title">' + stockInline(p.stock_code, p.stock_name) + ' <span class="battle-code">' + escHtml(p.stock_code) + ' · ' + Number(p.shares || 0) + ' 股</span></div>' +
+                    '<div class="battle-row-sub">成本 ' + escHtml(fmt(p.cost_price, 3)) + ' → 现价 ' + escHtml(fmt(p.current_price, 3)) + ' · 市值 ' + escHtml(fmt(p.market_value, 0)) + ' 元' + (p.price_as_of ? ' · ' + escHtml(p.price_as_of) : '') + '</div>' +
+                    (p.rule ? '<div class="battle-row-sub">' + escHtml(shortText(p.rule, 96)) + '</div>' : '') + '</div>' +
+                    '<div class="battle-stock-side"><div class="' + (pnl >= 0 ? 'battle-up' : 'battle-down') + '">' + pct(pnl) + '</div>' +
+                    '<div class="' + (Number(p.pnl_amount || 0) >= 0 ? 'battle-up' : 'battle-down') + '">' + (Number(p.pnl_amount || 0) >= 0 ? '+' : '') + escHtml(fmt(p.pnl_amount || 0, 0)) + '</div></div>' +
+                '</div>';
+            }).join('');
+            if (trades.length) {
+                h += '<details style="margin-top:8px"><summary style="cursor:pointer;font-size:12px;opacity:0.85">查看模拟交割流水（共 ' + trades.length + ' 笔）</summary>';
+                h += trades.slice().reverse().map(function (t) {
+                    var isSell = String(t.side || '').toUpperCase() === 'SELL';
+                    return '<div class="battle-row-sub" style="padding:5px 0;border-bottom:1px solid rgba(255,255,255,0.06)"><strong>' + escHtml(t.time || '') + '</strong> · ' + actionPill(isSell ? '卖出' : '买入', isSell ? 'risk' : 'buy') + ' ' + escHtml(t.stock_name || t.stock_code) + '(' + escHtml(t.stock_code) + ') ' + Number(t.shares || 0) + ' 股 @ ' + escHtml(fmt(t.price, 3)) + '（税费 ' + escHtml(fmt(t.fee || 0, 2)) + '）· ' + escHtml(t.reason || '') + '</div>';
+                }).join('');
+                h += '</details>';
+            }
+            h += '</div>';
+            return h;
+        }
         function renderTrackLedgerRows(ledger) {
             var rows = (ledger && Array.isArray(ledger.data)) ? ledger.data.slice(0, 10) : [];
             if (!rows.length) {
@@ -3764,6 +3800,7 @@
             var divergence = data.divergence || {};
             var divergenceLive = data.divergenceLive || {};
             var trackLedger = data.trackLedger || {};
+            var mirrorSim = data.mirrorSim || {};
             var trackSummary = trackLedger.summary || {};
             var divergenceLiveMode = (divergenceLive.freshness === 'live' || divergenceLive.freshness === 'session_snapshot' || divergenceLive.freshness === 'latest_close_snapshot') && Array.isArray(divergenceLive.data) && divergenceLive.data.length > 0 ? divergenceLive.freshness : '';
             var divergenceRows = divergenceLiveMode ? divergenceLive.data : (Array.isArray(divergence.data) ? divergence.data : []);
@@ -3855,6 +3892,7 @@
             html += '<div class="sc-freshness ' + (formalPoolCurrent ? 'ok' : 'error') + '"><strong>' + (formalPoolCurrent ? 'VERIFIED COMPLETED / 当前策略选股结果（咨询只读）' : 'RESEARCH_ONLY / 正式策略池不可执行') + '</strong><span>请求日 ' + escHtml(candidates.requested_date || '-') + ' · 决策日 ' + escHtml(candidates.decision_date || '-') + ' · 数据日 ' + escHtml(candidates.data_date || '-') + ' · run_uid ' + escHtml(String(candidates.run_uid || '-').slice(0, 12)) + (formalPoolCurrent ? '；选股身份、日期与完整性已通过，V3 仍为 ADVISORY_ONLY，模拟和真实下单权限都不由此接口授予。' : '；' + escHtml(candidates.blocking_reason || '旧日期、未验证或研究只读候选已隔离。')) + '</span></div>';
 
             html += '<section class="battle-grid">';
+            html += renderMirrorSimPanel(mirrorSim);
             html += '<div class="battle-panel battle-panel-wide"><div class="battle-panel-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span>分歧承接（防追高）候选 ' + (divergenceLiveMode === 'live' ? actionPill('实时', 'buy') : (divergenceLiveMode === 'session_snapshot' ? actionPill('当日快照', 'watch') : (divergenceLiveMode === 'latest_close_snapshot' ? actionPill('最新收盘快照', 'watch') : actionPill('盘前备选', 'watch')))) + '</span><span><button id="battleDivergenceRunBtn" class="sc-secondary" style="padding:3px 10px;font-size:12px" onclick="window.triggerBattleDivergenceScreen()">立即刷新筛选</button> <a href="javascript:void(0)" style="font-size:12px;margin-left:6px" onclick="switchTab(\'screen\')">调参数 ↗</a></span></div>';
             html += renderDivergenceRows(divergenceRows, divergenceLiveMode);
             html += '<div class="battle-mini-meta">' + (divergenceLiveMode ? ((divergenceLiveMode === 'live' ? '实时快照 ' : (divergenceLiveMode === 'session_snapshot' ? '当日最新快照 ' : '最新交易日收盘快照 ')) + escHtml(divergenceDate) + ' · 非688 · 股价≤60元 · 涨幅 -2%~7% · 成交额≥' + escHtml(fmtMoney(Number(divergenceLive.min_amount || 0))) + ' · 低吸/止损按黄线自动计算') : ('盘前备选 · 主力净流入≥1000万 · 涨幅 -2%~7% · 换手≥3% · 9:25 自动切实时' + (divergenceDate ? ' · 数据日 ' + escHtml(divergenceDate) : ''))) + '</div></div>';
@@ -3912,7 +3950,8 @@
                         fetchRawJsonWithTimeout('/api/health/qmt-bridge', 5000).catch(function () { return {}; }),
                         fetchRawJsonWithTimeout('/api/screener/history?preset=divergence_support&limit=10', 7000).catch(function () { return {}; }),
                         fetchRawJsonWithTimeout('/api/screener/divergence-live?limit=8', 5000).catch(function () { return {}; }),
-                        fetchRawJsonWithTimeout('/api/screener/track-ledger?limit=20', 5000).catch(function () { return {}; })
+                        fetchRawJsonWithTimeout('/api/screener/track-ledger?limit=20', 5000).catch(function () { return {}; }),
+                        fetchRawJsonWithTimeout('/api/screener/mirror-sim', 5000).catch(function () { return {}; })
                     ]).then(function (results) {
                         var strategyEnvelope = results[5] || {};
                         var strategyPool = strategyEnvelope.data || strategyEnvelope || {};
@@ -3965,6 +4004,7 @@
                             divergence: results[7] || {},
                             divergenceLive: results[8] || {},
                             trackLedger: results[9] || {},
+                            mirrorSim: results[10] || {},
                         };
                     });
                 })

@@ -524,6 +524,8 @@ def test_intraday_battle_embeds_divergence_support_panel():
     assert "/api/screener/history?preset=divergence_support&limit=10" in script
     assert "/api/screener/divergence-live?limit=8" in script
     assert "/api/screener/track-ledger?limit=20" in script
+    assert "/api/screener/mirror-sim" in script
+    assert "实盘镜像模拟挑战（对赌回本）" in script
     assert "triggerBattleDivergenceScreen" in script
     assert "trackBattleStock" in script
     assert "推荐跟踪账本（有头有尾）" in script
@@ -724,3 +726,53 @@ def test_sector_movement_prefers_fresher_stock_current_over_stale_rt_snapshot(mo
     res = hot_data.sector_movement(group_by="all")
     assert res["snapshot_time"] == "2026-12-02 15:00:00"
     assert res["industry_sectors"][0]["name"] == "半导体"
+
+
+def test_mirror_sim_challenge_ledger_persists_and_marks_to_market(monkeypatch):
+    engine = create_engine("sqlite+pysqlite://", poolclass=StaticPool,
+                           connect_args={"check_same_thread": False})
+    with engine.begin() as conn:
+        conn.execute(text("""
+            CREATE TABLE st_screener_saved (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, definition_json TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """))
+
+    def query(sql, params=None, context=""):
+        with engine.connect() as conn:
+            return [dict(row) for row in conn.execute(text(sql), params or {}).mappings()]
+
+    monkeypatch.setattr(screener, "_ensure_tables", lambda: None)
+    monkeypatch.setattr(screener, "get_engine", lambda: engine)
+    monkeypatch.setattr(screener, "_engine_rows", query)
+    monkeypatch.setattr(
+        screener,
+        "_latest_prices_for_codes",
+        lambda codes: {
+            "300115": {"price": 26.50, "as_of": "2026-12-04 14:00:00", "source": "sm_stock_current"},
+            "300133": {"price": 8.10, "as_of": "2026-12-04 14:00:00", "source": "sm_stock_current"},
+        },
+    )
+
+    with _client() as client:
+        saved = client.post("/api/screener/mirror-sim", json={
+            "started_at": "2026-12-04 13:35",
+            "original_principal": 201079.70,
+            "starting_nav": 175070.30,
+            "cash": 61282.37,
+            "positions": [
+                {"stock_code": "300115", "stock_name": "长盈精密", "shares": 1500, "cost_price": 28.553},
+                {"stock_code": "300133", "stock_name": "华策影视", "shares": 9400, "cost_price": 9.713},
+            ],
+            "trades": [
+                {"time": "2026-12-04 13:35", "side": "SELL", "stock_code": "300115", "stock_name": "长盈精密", "shares": 2000, "price": 25.95, "fee": 38.93, "reason": "止损减仓"},
+            ],
+        }).json()
+        assert saved["status"] == "ok"
+        assert saved["paper_only"] is True
+        assert saved["data"]["total_nav"] == round(61282.37 + 1500 * 26.5 + 9400 * 8.1, 2)
+        assert saved["data"]["vs_start"] > 0
+        user_saved = client.get("/api/screener/saved").json()
+        assert user_saved["total"] == 0
+    engine.dispose()
