@@ -482,7 +482,9 @@ def _coverage_manifest(engine, *, session, harvested, run_id, historical_documen
         unresolved = []
     if unresolved:
         expirations = sorted(set(unresolved).intersection(
-            str(member["stock_code"]) for member in catalog.members if member.get("expire_date") == day
+            str(member["stock_code"])
+            for member in catalog.members
+            if member.get("expire_date") in (None, "", day)
         ))
         try:
             for offset in range(0, len(expirations), 20):

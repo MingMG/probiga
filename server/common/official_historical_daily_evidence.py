@@ -49,7 +49,8 @@ _FULL_DAY_SUSPEND = re.compile(
     + r"(?:开市(?:时)?起)?(?:全天停牌|停牌全天|停牌(?:一天|1天|一日)(?![半0-9]))"
 )
 _SAME_DAY_RESUME = re.compile(r"(?:将于|自|于)" + _DAY + _WEEKDAY + r"(?:开市)?(?:起)?(?:复牌|恢复交易)")
-_DELIST = re.compile(r"摘牌日期[:：]" + _DAY)
+_DELIST = re.compile(r"(?:摘牌日期[:：]|终止上市暨摘牌日(?:期)?(?:为|[:：]))" + _DAY)
+_DELIST_ON_DAY = re.compile(r"(?:公司)?股票(?:将)?于" + _DAY + r"终止上市暨摘牌")
 _SERIES = re.compile(r"于(\d{4}年\d{1,2}月\d{1,2}日(?:、(?:\d{4}年)?\d{1,2}月\d{1,2}日){1,15})连续停牌")
 _RECEIVED = re.compile(r"于" + _DAY + r"收到(?:了)?上海证券交易所[^。]{1,180}终止上市[^。]{0,20}事先告知书")
 
@@ -124,7 +125,11 @@ def _classification(texts: list[tuple[date, str]], target: date) -> str:
     if target in all_resumes:
         raise ValueError("official evidence shows trading resumed on target session")
     paired_delisting_halt = _paired_delisting_halt(texts, target, all_resumes)
-    if any(target in _dates(_DELIST, body) and "股票终止上市暨摘牌" in body for _, body in texts):
+    if any(
+        target in (_dates(_DELIST, body) | _dates(_DELIST_ON_DAY, body))
+        and ("股票终止上市暨摘牌" in body or "终止上市暨摘牌" in body)
+        for _, body in texts
+    ):
         return "DELISTED"
     if paired_delisting_halt:
         return "NO_TRADE"
@@ -295,7 +300,11 @@ def _read_daily_documents(codes: list[str], target_date: str, timeout_seconds: f
                 inventory = provider.fetch(stock_code=code, qmt_code=f"{code}.{market}",
                                            requested_start_time=start, requested_end_time=end)
                 if delisting:
-                    matches = [row for row in inventory.rows if "终止上市" in row["title"] and "摘牌" in row["title"]]
+                    matches = [
+                        row for row in inventory.rows
+                        if "终止上市" in row["title"]
+                        and any(term in row["title"] for term in ("摘牌", "终止上市决定"))
+                    ]
                 else:
                     # CNINFO can shorten a risk-warning removal title by omitting
                     # the halt. Only the indexed PDF can prove a full-day halt.

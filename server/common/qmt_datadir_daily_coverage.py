@@ -243,7 +243,9 @@ def _validate_native_public_replacement(manifest: Mapping[str, Any], *, catalog=
 def _delisting_evidence(catalog, documents: list[dict], *, code: str, day: str, cutoff: datetime) -> dict:
     expiry_dates = {str(member.get("expire_date") or "") for member in catalog.members
                     if member["stock_code"] == code}
-    if expiry_dates != {day}:
+    # Allow an unpopulated QMT expire_date ("") when an official dated issuer PDF
+    # proves exact delisting on `day`, while still rejecting any conflicting expiry date.
+    if not expiry_dates or not expiry_dates <= {"", day}:
         raise ValueError("daily delisting differs from catalog expiry: " + code)
     return official_daily_delisting_evidence(documents, stock_code=code, day=day, cutoff=cutoff)
 
