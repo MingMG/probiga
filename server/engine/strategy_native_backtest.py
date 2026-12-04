@@ -70,14 +70,20 @@ def _inventory(c,day):
     seals={}
     anchor=c.execute(text("""SELECT /*+ MAX_EXECUTION_TIME(4000) */ MIN(stock_code)
         FROM qmt_industry_member_snapshot WHERE snapshot_date=:d AND source='gj_big_qmt_inner'"""),{'d':day}).scalar()
-    for kind,extra in [('finance',"AND stock_code='000000' AND source='probiga.finance.atomic_batch'"),('event','')]:
+    mysql=c.dialect.name=='mysql'
+    for kind,hint,extra in [
+        ('finance',' FORCE INDEX (idx_pit_coverage_source_known_batch)' if mysql else '',
+         ("AND source='probiga.finance.atomic_batch' AND watermark_kind='CAPTURED_AT' AND stock_code='000000'"
+          if mysql else "AND source='probiga.finance.atomic_batch' AND stock_code='000000'")),
+        ('event',' FORCE INDEX (idx_pit_coverage_decision)' if mysql else '',
+         "AND stock_code=:anchor AND source IN ('qmt.announcement','cninfo.announcement','eastmoney.notice')"),
+    ]:
         if kind=='event' and not anchor:
             seals[kind]=None
             continue
         # An atomic announcement publication updates every member together.
         # This anchor only invalidates caches; the full batch is verified at use.
-        if kind=='event':extra="AND stock_code=:anchor AND source IN ('qmt.announcement','cninfo.announcement','eastmoney.notice')"
-        row=c.execute(text("SELECT /*+ MAX_EXECUTION_TIME(4000) */ coverage_id,known_at FROM st_pit_source_coverage "
+        row=c.execute(text(f"SELECT /*+ MAX_EXECUTION_TIME(4000) */ coverage_id,known_at FROM st_pit_source_coverage{hint} "
             "WHERE fact_kind=:kind AND coverage_status='COMPLETE' "+extra+
             " ORDER BY known_at DESC,coverage_id DESC LIMIT 1"),{'kind':kind,'anchor':anchor}).mappings().first()
         seals[kind]=dict(row) if row else None

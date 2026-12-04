@@ -27,9 +27,10 @@ def _experiment_strategies(connection, state):
 
 
 def read_requests(c,request_uid=None):
-    rows=c.execute(text("""SELECT /*+ MAX_EXECUTION_TIME(4000) */ a.payload_json,a.after_json,a.audit_hash
-        FROM st_strategy_governance_audit a JOIN (SELECT entity_key,MAX(action) last_action
-        FROM st_strategy_governance_audit WHERE entity_type=:entity GROUP BY entity_key) x
+    hint=' FORCE INDEX (idx_strategy_governance_audit_entity)' if c.dialect.name=='mysql' else ''
+    rows=c.execute(text(f"""SELECT /*+ MAX_EXECUTION_TIME(4000) */ a.payload_json,a.after_json,a.audit_hash
+        FROM st_strategy_governance_audit a{hint} JOIN (SELECT entity_key,MAX(action) last_action
+        FROM st_strategy_governance_audit{hint} WHERE entity_type=:entity GROUP BY entity_key) x
         ON x.entity_key=a.entity_key AND x.last_action=a.action
         WHERE a.entity_type=:entity AND (:uid IS NULL OR a.entity_key=:uid)
         ORDER BY a.created_at,a.audit_id LIMIT 16"""),{'entity':ENTITY,'uid':request_uid}).mappings()

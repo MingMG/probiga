@@ -47,10 +47,11 @@ def _json(value):
 
 def _read_states(connection, limit=12, run_id=None):
     from server.engine.strategy_governance import _digest
-    records = connection.execute(text("""
+    hint = " FORCE INDEX (idx_strategy_governance_audit_entity)" if connection.dialect.name == "mysql" else ""
+    records = connection.execute(text(f"""
         SELECT /*+ MAX_EXECUTION_TIME(4000) */ a.payload_json,a.audit_hash,a.after_json
-        FROM st_strategy_governance_audit a JOIN (
-            SELECT entity_key,MAX(action) AS last_action FROM st_strategy_governance_audit
+        FROM st_strategy_governance_audit a{hint} JOIN (
+            SELECT entity_key,MAX(action) AS last_action FROM st_strategy_governance_audit{hint}
             WHERE entity_type=:entity GROUP BY entity_key
         ) last ON last.entity_key=a.entity_key AND last.last_action=a.action
         WHERE a.entity_type=:entity AND (:run_id IS NULL OR a.entity_key=:run_id)
