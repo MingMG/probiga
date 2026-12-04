@@ -1596,7 +1596,7 @@ def _research_object_list(value: Any, field: str) -> list[dict[str, Any]]:
     return rows
 
 
-_READINESS_SNAPSHOT = ReadinessSnapshot()
+_READINESS_SNAPSHOT = ReadinessSnapshot(ttl_seconds=60.0)
 
 
 def _load_readiness_snapshot():
@@ -1606,7 +1606,7 @@ def _load_readiness_snapshot():
     result = subprocess.run(
         [sys.executable, "-B", str(probe)], cwd=probe.parent.parent,
         capture_output=True, text=True, encoding="utf-8", errors="replace",
-        timeout=90, check=True,
+        timeout=30, check=True,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     return json.loads(result.stdout.strip().splitlines()[-1])
@@ -1760,10 +1760,9 @@ def readiness():
         and all(guards.values())
         and (compatible or discovery_ready)
     )
-    latest_run_reader = getattr(
-        repository,
-        "latest_run_metadata",
-        None,
+    latest_run_reader = (
+        getattr(repository, "latest_run_metadata_for_readiness", None)
+        or getattr(repository, "latest_run_metadata", None)
     )
     latest_run_error = ""
     latest_run = None

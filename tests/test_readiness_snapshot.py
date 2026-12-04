@@ -79,3 +79,26 @@ def test_http_readiness_uses_killable_probe_and_never_promotes_pending(monkeypat
     assert response["data"]["paper_ready"] is False
     assert response["data"]["real_trading_enabled"] is False
     assert response["data"]["blocks"] == ["READINESS_CHECK_RUNNING"]
+
+
+def test_readiness_defers_historical_forecast_ledger_scan_and_verifies_today():
+    from datetime import date, datetime, timedelta
+    from zoneinfo import ZoneInfo
+    from server.trading_v3.repository import TradingV3Repository
+
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    yesterday = today - timedelta(days=1)
+    repo = TradingV3Repository.__new__(TradingV3Repository)
+    verified = []
+    repo._with_decision_integrity = lambda run: (verified.append(run["run_uid"]), {**run, "decision_integrity_verified": True})[1]
+
+    repo._latest_run = lambda _d=None: {"run_uid": "hist-1", "trade_date": yesterday}
+    hist = repo.latest_run_metadata_for_readiness()
+    assert hist["decision_integrity_verified"] is False
+    assert hist["decision_integrity_reason"] == "HISTORICAL_FORECAST_LEDGER_DEFERRED_IN_READINESS"
+    assert verified == []
+
+    repo._latest_run = lambda _d=None: {"run_uid": "live-1", "trade_date": today}
+    live = repo.latest_run_metadata_for_readiness()
+    assert live["decision_integrity_verified"] is True
+    assert verified == ["live-1"]
