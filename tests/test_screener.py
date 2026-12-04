@@ -829,3 +829,20 @@ def test_battle_mirror_sim_prioritized_and_retained_across_refresh_timeouts():
         """
         res = subprocess.run([node, "-e", harness], capture_output=True, text=True, check=False)
         assert res.returncode == 0, f"node harness failed ({res.returncode}): {res.stderr}"
+
+
+def test_battle_compact_layout_places_overview_left1_and_pool_right1():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    js = (root / "server" / "static" / "js" / "app.js").read_text(encoding="utf-8")
+    css = (root / "server" / "static" / "css" / "style.css").read_text(encoding="utf-8")
+
+    i_ov = js.index("battle-overview-card")
+    i_pool = js.index("battle-pool-card")
+    i_sim = js.index("renderMirrorSimPanel(mirrorSim)")
+    i_track = js.index("推荐跟踪账本（有头有尾）")
+    i_row3 = js.index('<section class="battle-grid-3">')
+    assert i_ov < i_pool < i_sim < i_track < i_row3
+    assert ".battle-grid-2" in css and ".battle-grid-3" in css
+    assert ".battle-hero-compact" in css and ".battle-metric-grid-compact" in css
