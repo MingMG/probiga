@@ -349,3 +349,40 @@ def test_canonical_bridge_enriches_code_only_stock_names(monkeypatch):
     by_code = {row["stock_code"]: row["stock_name"] for row in projected["pool"]["items"]}
     assert by_code == {"000895": "双汇发展", "001872": "招商港口"}
     engine.dispose()
+
+
+def test_canonical_governance_decision_caches_projection_and_isolates_copies(monkeypatch):
+    bridge._SNAPSHOT_CACHE.clear()
+    snapshot = _snapshot()
+    snapshot["pools"]["observation"] = [{
+        "stock_code": "000002",
+        "stock_name": "万科A",
+        "strategies": ["theme_diffusion"],
+        "dominant_strategy": "theme_diffusion",
+        "opportunity_score": 0.65,
+    }]
+    enrich_calls = []
+    real_enrich = bridge.enrich_candidate_dynamics
+
+    def tracked_enrich(items, **kwargs):
+        enrich_calls.append(len(list(items)))
+        return real_enrich(items, **kwargs)
+
+    monkeypatch.setattr(
+        bridge, "load_canonical_governance_snapshot", lambda **_kwargs: snapshot
+    )
+    monkeypatch.setattr(bridge, "enrich_candidate_dynamics", tracked_enrich)
+
+    first = bridge.canonical_governance_decision("2026-08-28")
+    assert first is not None
+    first["run"]["dominant_regime"] = "MUTATED_BY_CALLER"
+
+    second = bridge.canonical_governance_decision("2026-08-28")
+    assert second is not None
+    assert second["run"]["dominant_regime"] == "risk_declining"
+    assert len(enrich_calls) == 1
+
+    bridge._SNAPSHOT_CACHE.clear()
+    third = bridge.canonical_governance_decision("2026-08-28")
+    assert third is not None
+    assert len(enrich_calls) == 2

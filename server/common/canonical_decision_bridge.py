@@ -8,6 +8,7 @@ strategy or grants order authority.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
@@ -27,7 +28,7 @@ from server.trading_v3.candidate_dynamics import enrich_candidate_dynamics
 _SNAPSHOT_CACHE_SECONDS = 30.0
 _SNAPSHOT_CACHE_MAX_ENTRIES = 64
 _SNAPSHOT_CACHE: OrderedDict[
-    tuple[int, str], tuple[float, dict[str, Any] | None]
+    tuple[Any, ...], tuple[float, dict[str, Any] | None]
 ] = OrderedDict()
 _SNAPSHOT_CACHE_LOCK = Lock()
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -523,6 +524,22 @@ def canonical_governance_decision(
     """Return V3-shaped, read-only projections for one canonical batch."""
 
     requested_day = _day(trade_date)
+    projection_key = (
+        "projection",
+        id(load_canonical_governance_snapshot),
+        id(enrich_candidate_dynamics),
+        requested_day,
+        bool(latest_as_of),
+    )
+    now = monotonic()
+    with _SNAPSHOT_CACHE_LOCK:
+        cached_projection = _SNAPSHOT_CACHE.get(projection_key)
+        if (
+            cached_projection is not None
+            and now - cached_projection[0] < _SNAPSHOT_CACHE_SECONDS
+        ):
+            _SNAPSHOT_CACHE.move_to_end(projection_key)
+            return copy.deepcopy(cached_projection[1])
     snapshot = _canonical_snapshot(trade_date)
     is_as_of_fallback = False
     if snapshot is None and latest_as_of and requested_day:
@@ -733,7 +750,7 @@ def canonical_governance_decision(
         "automatic_real_order_submission": False,
         "real_order_authority": False,
     }
-    return {
+    projected = {
         "snapshot": snapshot,
         "context": context,
         "run": run,
@@ -741,6 +758,12 @@ def canonical_governance_decision(
         "targets": targets,
         "lineage": lineage,
     }
+    with _SNAPSHOT_CACHE_LOCK:
+        _SNAPSHOT_CACHE[projection_key] = (monotonic(), copy.deepcopy(projected))
+        _SNAPSHOT_CACHE.move_to_end(projection_key)
+        while len(_SNAPSHOT_CACHE) > _SNAPSHOT_CACHE_MAX_ENTRIES:
+            _SNAPSHOT_CACHE.popitem(last=False)
+    return projected
 
 
 def canonical_governance_decision_for_run(
