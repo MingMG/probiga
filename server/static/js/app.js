@@ -3623,21 +3623,31 @@
         }
         function renderCandidateRows(rows, emptyText) {
             rows = (rows || []).slice(0, 8);
-            if (!rows.length) return '<div class="battle-empty">' + escHtml(emptyText || '暂无模拟动作') + '</div>';
+            if (!rows.length) return '<div class="battle-empty">' + escHtml(emptyText || '今日暂无入选标的') + '</div>';
             return rows.map(function (r) {
                 var formalPoolCurrent = r.formal_pool_current === true;
                 var paperExecutionReady = r.paper_execution_ready === true && String(r.execution_authority || '').toUpperCase() === 'V2_GATED';
                 var action = paperExecutionReady ? String(r.action || '').toUpperCase() : 'WAIT';
                 var tone = action === 'BUY_READY' ? 'buy' : (action === 'SELL_ALERT' ? 'risk' : 'watch');
+                var displayName = String(r.short_name || '').trim();
+                var codeStr = String(r.stock_code || '').trim();
+                var codeBadge = (displayName && displayName !== codeStr) ? ' <span class="battle-code">' + escHtml(codeStr) + '</span>' : '';
+                var rawStrat = String(r.preferred_strategy_name || localizeMachineText(r.primary_strategy) || '').trim();
+                var stratLabel = /^auto_[0-9a-f]{8,}$/i.test(rawStrat) ? '量化多因子策略' : (rawStrat || '量化策略');
                 var entry = paperExecutionReady && numberValue(r.entry_price_low, 0) > 0 && numberValue(r.entry_price_high, 0) > 0
                     ? fmtPrice(r.entry_price_low) + '-' + fmtPrice(r.entry_price_high)
-                    : '咨询只读';
+                    : '暂不提供';
+                var scoreVal = rowScore(r);
+                var pillLabel = paperExecutionReady ? (r.action_label || action) : (formalPoolCurrent ? '策略参考' : '旧批次观察');
+                var subLine = paperExecutionReady
+                    ? ('入场 ' + escHtml(entry) + ' ｜ 止损 ' + escHtml(fmtPrice(r.stop_loss_price || r.trend_stop_price)) + ' ｜ ' + escHtml(stratLabel))
+                    : ('买点/止损：暂不提供（' + (formalPoolCurrent ? '仅作参考' : '旧批次观察') + ' · ' + escHtml(stratLabel) + '）');
                 return '<div class="battle-stock-row">' +
-                    '<div class="battle-stock-main"><div class="battle-row-title">' + stockInline(r.stock_code, r.short_name) + ' <span class="battle-code">' + escHtml(r.stock_code || '') + '</span></div>' +
-                    '<div class="battle-row-sub">入场 ' + escHtml(entry) + ' · 止损 ' + escHtml(paperExecutionReady ? fmtPrice(r.stop_loss_price || r.trend_stop_price) : '咨询只读') + ' · ' + escHtml(r.preferred_strategy_name || localizeMachineText(r.primary_strategy) || '-') + '</div>' +
-                    '<div class="battle-row-sub">' + escHtml(shortText(localizeMachineText(r.action_reason), 100)) + '</div></div>' +
-                    '<div class="battle-stock-side"><div class="battle-score">' + fmt(rowScore(r), 0) + '</div>' +
-                    '<div>' + actionPill(paperExecutionReady ? (r.action_label || action) : (formalPoolCurrent ? 'ADVISORY_ONLY' : 'RESEARCH_ONLY'), tone) + '</div></div>' +
+                    '<div class="battle-stock-main"><div class="battle-row-title">' + stockInline(r.stock_code, r.short_name) + codeBadge + '</div>' +
+                    '<div class="battle-row-sub">' + subLine + '</div>' +
+                    '<div class="battle-row-sub">' + escHtml(shortText(localizeMachineText(r.action_reason), 90)) + '</div></div>' +
+                    '<div class="battle-stock-side">' + (scoreVal > 0 ? '<div class="battle-score">' + fmt(scoreVal, 0) + '</div>' : '') +
+                    '<div>' + actionPill(pillLabel, tone) + '</div></div>' +
                     '</div>';
             }).join('');
         }
@@ -3664,7 +3674,7 @@
         function renderDivergenceRows(rows, isLive) {
             rows = (rows || []).slice(0, 8);
             if (!rows.length) {
-                return '<div class="battle-empty">暂无分歧承接结果；9:25 竞价及盘中会自动切实时快照，也可点「立即刷新筛选」跑盘前备选。</div>';
+                return '<div class="battle-empty">暂无盘中机会；9:25 开盘竞价及盘中会自动切实时扫描，也可点右上角「刷新」。</div>';
             }
             return rows.map(function (r) {
                 var chg = numberValue(r.change_pct, 0);
@@ -3674,11 +3684,10 @@
                     var zoneText = r.buy_zone_low != null && r.buy_zone_high != null ? (fmtPrice(r.buy_zone_low) + '~' + fmtPrice(r.buy_zone_high)) : '-';
                     var stopText = r.stop_loss_price != null ? fmtPrice(r.stop_loss_price) : '-';
                     return '<div class="battle-stock-row">' +
-                        '<div class="battle-stock-main"><div class="battle-row-title">' + stockInline(r.stock_code, r.stock_name || r.short_name) + ' <span class="battle-code">' + escHtml(r.stock_code || '') + '</span></div>' +
-                        '<div class="battle-row-sub">现价 ' + escHtml(fmtPrice(r.price)) + ' · 黄线 ' + escHtml(vwapText) + ' · 低吸 ' + escHtml(zoneText) + ' · 止损 ' + escHtml(stopText) + '</div>' +
-                        '<div class="battle-row-sub">成交额 ' + escHtml(fmtMoney(amt)) + ' · 非688 · ≤60元</div></div>' +
+                        '<div class="battle-stock-main"><div class="battle-row-title">' + stockInline(r.stock_code, r.stock_name || r.short_name) + ' <span class="battle-code">' + escHtml(r.stock_code || '') + ' · 成交 ' + escHtml(fmtMoney(amt)) + '</span></div>' +
+                        '<div class="battle-row-sub">现价 ' + escHtml(fmtPrice(r.price)) + ' ｜ 今日均价 ' + escHtml(vwapText) + ' ｜ 参考低吸 ' + escHtml(zoneText) + ' ｜ 止损位 ' + escHtml(stopText) + '</div></div>' +
                         '<div class="battle-stock-side"><div class="' + (chg >= 0 ? 'battle-up' : 'battle-down') + '">' + pct(chg) + '</div>' +
-                        '<div>' + actionPill(isLive === 'live' ? '实时' : (isLive === 'session_snapshot' ? '当日快照' : '收盘快照'), isLive === 'live' ? 'buy' : 'watch') + ' <button class="sc-secondary" style="padding:1px 6px;font-size:11px;margin-left:4px" onclick="window.trackBattleStock(\'' + escAttr(r.stock_code) + '\',\'' + escAttr(r.stock_name || r.short_name || '') + '\',' + Number(r.price || 0) + ',' + Number(r.stop_loss_price || 0) + ',\'' + escAttr(zoneText) + '\')">+跟踪</button></div></div>' +
+                        '<div><button class="sc-secondary" style="padding:2px 8px;font-size:11px" onclick="window.trackBattleStock(\'' + escAttr(r.stock_code) + '\',\'' + escAttr(r.stock_name || r.short_name || '') + '\',' + Number(r.price || 0) + ',' + Number(r.stop_loss_price || 0) + ',\'' + escAttr(zoneText) + '\')">+跟踪</button></div></div>' +
                     '</div>';
                 }
                 var turn = numberValue(r.turnover_ratio != null ? r.turnover_ratio : r.turnover_rate, 0);
@@ -3686,7 +3695,7 @@
                 var score = numberValue(r.score != null ? r.score : rowScore(r), 0);
                 return '<div class="battle-stock-row">' +
                     '<div class="battle-stock-main"><div class="battle-row-title">' + stockInline(r.stock_code, r.stock_name || r.short_name) + ' <span class="battle-code">' + escHtml(r.stock_code || '') + '</span></div>' +
-                    '<div class="battle-row-sub">主力 ' + escHtml(fmtMoney(flow)) + ' · 换手 ' + escHtml(fmt(turn, 1)) + '% · ' + escHtml(shortText((r.matched_conditions || []).join(' / ') || r.primary_concept || '分歧承接', 72)) + '</div></div>' +
+                    '<div class="battle-row-sub">主力 ' + escHtml(fmtMoney(flow)) + ' ｜ 换手 ' + escHtml(fmt(turn, 1)) + '% ｜ ' + escHtml(shortText((r.matched_conditions || []).join(' / ') || r.primary_concept || '分歧承接', 72)) + '</div></div>' +
                     '<div class="battle-stock-side"><div class="' + (chg >= 0 ? 'battle-up' : 'battle-down') + '">' + pct(chg) + '</div>' +
                     '<div class="battle-score">' + fmt(score, 0) + '</div></div>' +
                 '</div>';
@@ -3900,15 +3909,27 @@
             html += '<div class="sc-freshness ' + (formalPoolCurrent ? 'ok' : 'error') + '"><strong>' + (formalPoolCurrent ? 'VERIFIED COMPLETED / 当前策略选股结果（咨询只读）' : 'RESEARCH_ONLY / 正式策略池不可执行') + '</strong><span>请求日 ' + escHtml(candidates.requested_date || '-') + ' · 决策日 ' + escHtml(candidates.decision_date || '-') + ' · 数据日 ' + escHtml(candidates.data_date || '-') + ' · run_uid ' + escHtml(String(candidates.run_uid || '-').slice(0, 12)) + (formalPoolCurrent ? '；选股身份、日期与完整性已通过，V3 仍为 ADVISORY_ONLY，模拟和真实下单权限都不由此接口授予。' : '；' + escHtml(candidates.blocking_reason || '旧日期、未验证或研究只读候选已隔离。')) + '</span></div>';
             html += '</section>';
 
-            // Row 1 (2-col): Left-1 mirror-sim challenge, Right-1 scrollable stock pool
+            // Row 1 (2-col): Left-1 mirror-sim challenge, Right-1 scrollable intraday opportunities + clearly separated strategy pool
             var strategyPoolRows = buyCandidates.concat(sellCandidates).concat(waitCandidates).slice(0, 6);
+            var oppPill = divergenceLiveMode === 'live' ? actionPill('盘中实时', 'buy') : (divergenceLiveMode === 'session_snapshot' ? actionPill('今日收盘快照', 'watch') : (divergenceLiveMode === 'latest_close_snapshot' ? actionPill('最新收盘快照', 'watch') : actionPill('盘前备选', 'watch')));
+            var oppRule = divergenceLiveMode
+                ? ('规则：只看能买的 00/60/300 · ≤60元 · 涨幅 -2%~7% · 成交≥' + escHtml(fmtMoney(Number(divergenceLive.min_amount || 0))) + '（回踩今日均价再看 · ' + escHtml(divergenceDate) + '）')
+                : ('规则：盘前备选 · 主力净流入≥1000万 · 涨幅 -2%~7% · 换手≥3%（9:25 自动切实时' + (divergenceDate ? ' · ' + escHtml(divergenceDate) : '') + '）');
             html += '<section class="battle-grid-2">';
             html += renderMirrorSimPanel(mirrorSim);
-            html += '<div class="battle-panel battle-pool-card"><div class="battle-panel-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap"><span>票池 · 分歧承接（防追高）候选 ' + (divergenceLiveMode === 'live' ? actionPill('实时', 'buy') : (divergenceLiveMode === 'session_snapshot' ? actionPill('当日快照', 'watch') : (divergenceLiveMode === 'latest_close_snapshot' ? actionPill('最新收盘快照', 'watch') : actionPill('盘前备选', 'watch')))) + '</span><span><button id="battleDivergenceRunBtn" class="sc-secondary" style="padding:3px 10px;font-size:12px" onclick="window.triggerBattleDivergenceScreen()">立即刷新筛选</button> <a href="javascript:void(0)" style="font-size:12px;margin-left:6px" onclick="switchTab(\'screen\')">调参数 ↗</a></span></div>';
+            html += '<div class="battle-panel battle-pool-card"><div class="battle-panel-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap"><span>盘中机会（不追高） ' + oppPill + '</span><span><button id="battleDivergenceRunBtn" class="sc-secondary" style="padding:3px 10px;font-size:12px" onclick="window.triggerBattleDivergenceScreen()">刷新</button> <a href="javascript:void(0)" style="font-size:12px;margin-left:6px" onclick="switchTab(\'screen\')">改筛选条件 ↗</a></span></div>';
+            html += '<div class="battle-pool-rule">' + oppRule + '</div>';
             html += '<div class="battle-pool-scroll">' + renderDivergenceRows(divergenceRows, divergenceLiveMode) + '</div>';
-            html += '<div class="battle-mini-meta">' + (divergenceLiveMode ? ((divergenceLiveMode === 'live' ? '实时快照 ' : (divergenceLiveMode === 'session_snapshot' ? '当日最新快照 ' : '最新交易日收盘快照 ')) + escHtml(divergenceDate) + ' · 非688 · 股价≤60元 · 涨幅 -2%~7% · 成交额≥' + escHtml(fmtMoney(Number(divergenceLive.min_amount || 0))) + ' · 低吸/止损按黄线自动计算') : ('盘前备选 · 主力净流入≥1000万 · 涨幅 -2%~7% · 换手≥3% · 9:25 自动切实时' + (divergenceDate ? ' · 数据日 ' + escHtml(divergenceDate) : ''))) + '</div>';
-            html += '<div class="battle-pool-divider"><div class="battle-panel-subhead"><span>当前策略选股结果（咨询只读）' + (strategyPoolRows.length ? '' : '：暂无模拟动作') + '</span><a href="/?tab=trading" style="font-size:12px;font-weight:400">策略入选与执行账本 ↗</a></div>';
-            if (strategyPoolRows.length) html += '<div class="battle-list-scroll" style="max-height:140px;margin-top:4px">' + renderCandidateRows(strategyPoolRows, '暂无模拟动作') + '</div>';
+            html += '<div class="battle-pool-divider"><div class="battle-panel-subhead"><span>我的策略票池 ' + (formalPoolCurrent ? actionPill('已出最新 · 仅作参考', 'buy') : actionPill('仅看旧批次 · 暂不出买点', 'watch')) + '</span><a href="/?tab=trading" style="font-size:12px;font-weight:400">去策略页看明细 ↗</a></div>';
+            if (formalPoolCurrent) {
+                html += '<div class="battle-list-scroll" style="max-height:150px;margin-top:6px">' + renderCandidateRows(strategyPoolRows, '今日暂无入选标的') + '</div>';
+            } else {
+                var lastBatchDate = candidates.decision_date || candidates.data_date || '上一批次';
+                html += '<div class="battle-pool-notice">最新正式策略只跑到 <strong>' + escHtml(lastBatchDate) + '</strong>，今日新批次未产出，防误判已暂停给出买点。</div>';
+                if (strategyPoolRows.length) {
+                    html += '<details style="margin-top:6px"><summary style="cursor:pointer;font-size:12px;color:#2563eb">展开查看旧批次观察标的（共 ' + strategyPoolRows.length + ' 只）</summary><div class="battle-list-scroll" style="max-height:150px;margin-top:4px">' + renderCandidateRows(strategyPoolRows, '暂无旧批次标的') + '</div></details>';
+                }
+            }
             html += '</div></div>';
             html += '</section>';
 
