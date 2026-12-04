@@ -2372,6 +2372,18 @@ tr:hover { background: #f8f9fb; }
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 14px;
 }
+.battle-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  align-items: start;
+}
+.battle-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+  align-items: start;
+}
 .battle-panel {
   align-self: start;
   padding: 15px 16px;
@@ -2382,6 +2394,90 @@ tr:hover { background: #f8f9fb; }
 }
 .battle-panel-wide {
   grid-column: span 2;
+}
+.battle-panel-full {
+  grid-column: 1 / -1;
+}
+.battle-overview-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.battle-hero-compact {
+  padding: 12px 14px;
+  gap: 10px;
+  align-items: flex-start;
+  flex-direction: column;
+  box-shadow: none;
+}
+.battle-hero-compact-head {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.battle-hero-compact h2 {
+  margin: 2px 0 0;
+  font-size: 19px;
+  line-height: 1.2;
+}
+.battle-hero-compact p {
+  font-size: 12px;
+  line-height: 1.45;
+}
+.battle-hero-compact .battle-hero-meta {
+  gap: 5px;
+}
+.battle-hero-compact .battle-hero-meta span {
+  padding: 2px 7px;
+  font-size: 11px;
+}
+.battle-metric-grid-compact {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.battle-metric-grid-compact .battle-metric {
+  min-height: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  box-shadow: none;
+}
+.battle-metric-grid-compact .battle-metric-label {
+  font-size: 11px;
+}
+.battle-metric-grid-compact .battle-metric-value {
+  margin-top: 3px;
+  font-size: 18px;
+}
+.battle-metric-grid-compact .battle-metric-note {
+  margin-top: 3px;
+  min-height: 0;
+  font-size: 10px;
+  line-height: 1.3;
+}
+.battle-overview-card .sc-freshness {
+  margin: 0;
+  padding: 8px 10px;
+  font-size: 11px;
+  line-height: 1.45;
+}
+.battle-pool-divider {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px dashed #e2e8f0;
+}
+.battle-panel-subhead {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 13px;
+  font-weight: 800;
+  color: #334155;
 }
 .battle-panel-title {
   margin-bottom: 11px;
@@ -2790,8 +2886,13 @@ tr:hover { background: #f8f9fb; }
   .command-grid,
   .battle-metric-grid,
   .battle-grid,
+  .battle-grid-2,
+  .battle-grid-3,
   .battle-check-grid {
     grid-template-columns: 1fr;
+  }
+  .battle-metric-grid-compact {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .hunter-grid,
   .hunter-metric-grid {

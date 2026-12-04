@@ -3696,14 +3696,14 @@
             var d = simResp && simResp.status === 'ok' ? simResp.data : null;
             if (!d) {
                 if (simResp && simResp.status === 'empty') return '';
-                return '<div class="battle-panel battle-panel-wide"><div class="battle-panel-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span>实盘镜像模拟挑战（对赌回本） ' + actionPill('纯模拟 · 隔离实盘', 'watch') + '</span><button class="sc-secondary" style="padding:3px 10px;font-size:12px" onclick="window.retryBattleMirrorSim()">立即重试</button></div><div class="battle-empty">模拟挑战账本本次加载超时，下次自动刷新将补回，也可点右侧「立即重试」。</div></div>';
+                return '<div class="battle-panel"><div class="battle-panel-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span>实盘镜像模拟挑战（对赌回本） ' + actionPill('纯模拟 · 隔离实盘', 'watch') + '</span><button class="sc-secondary" style="padding:3px 10px;font-size:12px" onclick="window.retryBattleMirrorSim()">立即重试</button></div><div class="battle-empty">模拟挑战账本本次加载超时，下次自动刷新将补回，也可点右侧「立即重试」。</div></div>';
             }
             var vsStart = numberValue(d.vs_start, 0);
             var vsPrincipal = numberValue(d.vs_principal, 0);
             var positions = Array.isArray(d.positions) ? d.positions : [];
             var trades = Array.isArray(d.trades) ? d.trades : [];
             var staleBadge = simResp._stale ? ' ' + actionPill('沿用上次快照', 'watch') : '';
-            var h = '<div class="battle-panel battle-panel-wide">';
+            var h = '<div class="battle-panel">';
             h += '<div class="battle-panel-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap"><span>实盘镜像模拟挑战（对赌回本） ' + actionPill('纯模拟 · 隔离实盘', 'watch') + staleBadge + '</span><span style="font-size:12px;font-weight:400">起步 ' + escHtml(d.started_at || '-') + ' · 本金 ' + escHtml(fmt(d.original_principal, 2)) + ' → 现总资产 <strong>' + escHtml(fmt(d.total_nav, 2)) + '</strong> · 可用现金 <strong>' + escHtml(fmt(d.cash, 2)) + '</strong></span></div>';
             h += '<div class="battle-check-grid" style="margin:6px 0 10px">';
             h += '<div><strong>接手后净变动：</strong><span class="' + (vsStart >= 0 ? 'battle-up' : 'battle-down') + '">' + (vsStart >= 0 ? '+' : '') + escHtml(fmt(vsStart, 2)) + ' (' + pct(d.vs_start_pct || 0) + ')</span></div>';
@@ -3882,63 +3882,70 @@
 
             var html = '';
             html += '<div class="battle-shell">';
-            html += '<section class="battle-hero ' + actionTone + '">';
-            html += '<div><div class="battle-eyebrow">ProBigA Intraday</div><h2>盘中作战台</h2>';
-            html += '<p>当前动作：<strong>' + escHtml(actionTitle) + '</strong>。' + escHtml(actionText) + '</p></div>';
-            html += '<div class="battle-hero-meta"><span>' + escHtml(clock.phase_label || '-') + '</span><span>' + escHtml(clock.server_time || localDateTimeString(new Date())) + '</span><span>推荐日 ' + escHtml(clock.recommendation_trade_date || candidates.date || '-') + '</span></div>';
-            html += '</section>';
 
-            html += '<section class="battle-metric-grid">';
+            // Row 1: Left-1 compact overview (shrunk hero + 3x2 KPIs + freshness), Right-1 stock pool
+            html += '<section class="battle-grid-2">';
+            html += '<div class="battle-panel battle-overview-card">';
+            html += '<div class="battle-hero battle-hero-compact ' + actionTone + '">';
+            html += '<div class="battle-hero-compact-head"><div><div class="battle-eyebrow">ProBigA Intraday</div><h2>盘中作战台</h2></div>';
+            html += '<div class="battle-hero-meta"><span>' + escHtml(clock.phase_label || '-') + '</span><span>' + escHtml(clock.server_time || localDateTimeString(new Date())) + '</span><span>推荐日 ' + escHtml(clock.recommendation_trade_date || candidates.date || '-') + '</span></div></div>';
+            html += '<p>当前动作：<strong>' + escHtml(actionTitle) + '</strong>。' + escHtml(actionText) + '</p>';
+            html += '</div>';
+            html += '<div class="battle-metric-grid-compact">';
             html += metric('市场热度', monitor.market_heat != null ? fmt(monitor.market_heat, 0) : '-', monitor.heat_status || '-', marketHeat >= 650 ? 'buy' : (marketHeat < 350 ? 'risk' : 'watch'));
             html += metric('红盘率', (upCount + downCount > 0 ? fmt(redRatio, 1) + '%' : '-'), '涨 ' + (upCount || 0) + ' / 跌 ' + (downCount || 0), redRatio >= 55 ? 'buy' : (redRatio < 35 ? 'risk' : 'watch'));
             html += metric('行情口径', quoteTotal ? quoteUsable + '/' + quoteTotal : (monitor.is_realtime ? '市场实时' : '-'), '收盘 ' + closedQuotes + ' / 滞后 ' + staleQuotes + ' / 缺失 ' + missingQuotes, quoteUsable > 0 || monitor.is_realtime ? 'buy' : 'watch');
             html += metric('当前选股', String(formalPoolCurrent ? candidateRows.length : 0), formalPoolCurrent ? '执行就绪 ' + buyCandidates.length + ' / 咨询只读 ' + (candidateRows.length - buyCandidates.length) : '历史研究 ' + candidateRows.length + ' / 正式池 0', buyCandidates.length ? 'buy' : formalPoolCurrent ? 'watch' : 'risk');
             html += metric('持仓风险', String(holdingRisks.length), '持仓 ' + holdingRows.length + ' 只', holdingRisks.length ? 'risk' : 'buy');
             html += metric('国金QMT状态', qmt.status || 'unknown', ((qmt.stock_current || {}).latest_snapshot_at || '') + '', qmtOk ? 'buy' : 'risk');
-            html += '</section>';
-
+            html += '</div>';
             html += '<div class="sc-freshness ' + (formalPoolCurrent ? 'ok' : 'error') + '"><strong>' + (formalPoolCurrent ? 'VERIFIED COMPLETED / 当前策略选股结果（咨询只读）' : 'RESEARCH_ONLY / 正式策略池不可执行') + '</strong><span>请求日 ' + escHtml(candidates.requested_date || '-') + ' · 决策日 ' + escHtml(candidates.decision_date || '-') + ' · 数据日 ' + escHtml(candidates.data_date || '-') + ' · run_uid ' + escHtml(String(candidates.run_uid || '-').slice(0, 12)) + (formalPoolCurrent ? '；选股身份、日期与完整性已通过，V3 仍为 ADVISORY_ONLY，模拟和真实下单权限都不由此接口授予。' : '；' + escHtml(candidates.blocking_reason || '旧日期、未验证或研究只读候选已隔离。')) + '</span></div>';
-
-            html += '<section class="battle-grid">';
-            html += renderMirrorSimPanel(mirrorSim);
-            html += '<div class="battle-panel battle-panel-wide"><div class="battle-panel-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span>分歧承接（防追高）候选 ' + (divergenceLiveMode === 'live' ? actionPill('实时', 'buy') : (divergenceLiveMode === 'session_snapshot' ? actionPill('当日快照', 'watch') : (divergenceLiveMode === 'latest_close_snapshot' ? actionPill('最新收盘快照', 'watch') : actionPill('盘前备选', 'watch')))) + '</span><span><button id="battleDivergenceRunBtn" class="sc-secondary" style="padding:3px 10px;font-size:12px" onclick="window.triggerBattleDivergenceScreen()">立即刷新筛选</button> <a href="javascript:void(0)" style="font-size:12px;margin-left:6px" onclick="switchTab(\'screen\')">调参数 ↗</a></span></div>';
-            html += renderDivergenceRows(divergenceRows, divergenceLiveMode);
-            html += '<div class="battle-mini-meta">' + (divergenceLiveMode ? ((divergenceLiveMode === 'live' ? '实时快照 ' : (divergenceLiveMode === 'session_snapshot' ? '当日最新快照 ' : '最新交易日收盘快照 ')) + escHtml(divergenceDate) + ' · 非688 · 股价≤60元 · 涨幅 -2%~7% · 成交额≥' + escHtml(fmtMoney(Number(divergenceLive.min_amount || 0))) + ' · 低吸/止损按黄线自动计算') : ('盘前备选 · 主力净流入≥1000万 · 涨幅 -2%~7% · 换手≥3% · 9:25 自动切实时' + (divergenceDate ? ' · 数据日 ' + escHtml(divergenceDate) : ''))) + '</div></div>';
-
-            var trackMeta = '跟踪中 ' + Number(trackSummary.active_count || 0) + ' · 已结案 ' + Number(trackSummary.closed_count || 0) + (trackSummary.win_rate_pct != null ? (' · 胜率 ' + fmt(trackSummary.win_rate_pct, 1) + '%') : '') + (trackSummary.avg_return_pct != null ? (' · 均收益 ' + pct(trackSummary.avg_return_pct)) : '');
-            html += '<div class="battle-panel battle-panel-wide"><div class="battle-panel-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span>推荐跟踪账本（有头有尾）</span><span style="font-size:12px;font-weight:400;opacity:0.8">' + escHtml(trackMeta) + '</span></div>';
-            html += renderTrackLedgerRows(trackLedger);
             html += '</div>';
 
+            html += '<div class="battle-panel battle-pool-card"><div class="battle-panel-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap"><span>票池 · 分歧承接（防追高）候选 ' + (divergenceLiveMode === 'live' ? actionPill('实时', 'buy') : (divergenceLiveMode === 'session_snapshot' ? actionPill('当日快照', 'watch') : (divergenceLiveMode === 'latest_close_snapshot' ? actionPill('最新收盘快照', 'watch') : actionPill('盘前备选', 'watch')))) + '</span><span><button id="battleDivergenceRunBtn" class="sc-secondary" style="padding:3px 10px;font-size:12px" onclick="window.triggerBattleDivergenceScreen()">立即刷新筛选</button> <a href="javascript:void(0)" style="font-size:12px;margin-left:6px" onclick="switchTab(\'screen\')">调参数 ↗</a></span></div>';
+            html += renderDivergenceRows(divergenceRows, divergenceLiveMode);
+            html += '<div class="battle-mini-meta">' + (divergenceLiveMode ? ((divergenceLiveMode === 'live' ? '实时快照 ' : (divergenceLiveMode === 'session_snapshot' ? '当日最新快照 ' : '最新交易日收盘快照 ')) + escHtml(divergenceDate) + ' · 非688 · 股价≤60元 · 涨幅 -2%~7% · 成交额≥' + escHtml(fmtMoney(Number(divergenceLive.min_amount || 0))) + ' · 低吸/止损按黄线自动计算') : ('盘前备选 · 主力净流入≥1000万 · 涨幅 -2%~7% · 换手≥3% · 9:25 自动切实时' + (divergenceDate ? ' · 数据日 ' + escHtml(divergenceDate) : ''))) + '</div>';
+            html += '<div class="battle-pool-divider"><div class="battle-panel-subhead"><span>当前策略选股结果（咨询只读）</span><a href="/?tab=trading" style="font-size:12px;font-weight:400">策略入选与执行账本 ↗</a></div>';
+            html += renderCandidateRows(buyCandidates.concat(sellCandidates).concat(waitCandidates).slice(0, 6), '暂无模拟动作');
+            html += '</div></div>';
+            html += '</section>';
+
+            // Row 2: Left-2 live mirror-sim challenge, Right-2 recommendation track ledger
+            var trackMeta = '跟踪中 ' + Number(trackSummary.active_count || 0) + ' · 已结案 ' + Number(trackSummary.closed_count || 0) + (trackSummary.win_rate_pct != null ? (' · 胜率 ' + fmt(trackSummary.win_rate_pct, 1) + '%') : '') + (trackSummary.avg_return_pct != null ? (' · 均收益 ' + pct(trackSummary.avg_return_pct)) : '');
+            html += '<section class="battle-grid-2">';
+            html += renderMirrorSimPanel(mirrorSim);
+            html += '<div class="battle-panel"><div class="battle-panel-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap"><span>推荐跟踪账本（有头有尾）</span><span style="font-size:12px;font-weight:400;opacity:0.8">' + escHtml(trackMeta) + '</span></div>';
+            html += renderTrackLedgerRows(trackLedger);
+            html += '</div>';
+            html += '</section>';
+
+            // Row 3: 3-column balanced row (holdings risk | leading sectors | capital inflow)
+            html += '<section class="battle-grid-3">';
+            html += '<div class="battle-panel"><div class="battle-panel-title" style="display:flex;justify-content:space-between;align-items:center"><span>持仓风险</span><a href="javascript:void(0)" style="font-size:12px;font-weight:400" onclick="switchTab(\'portfolio\')">自选股全页 ↗</a></div>';
+            html += renderHoldingRows(holdingRisks, '暂无持仓风险提醒');
+            html += '</div>';
             html += '<div class="battle-panel"><div class="battle-panel-title" style="display:flex;justify-content:space-between;align-items:center"><span>主线进攻方向</span><span style="font-size:11px;font-weight:400;opacity:0.75">' + escHtml(movement.snapshot_time || '-') + '</span></div>';
             html += renderSectorRows(risingSectors, '暂无明显拉升行业');
             html += '</div>';
             html += '<div class="battle-panel"><div class="battle-panel-title">资金流入板块</div>';
             html += renderRotationRows(fundIn, 'main_net_inflow', '暂无资金流入方向');
             html += '</div>';
+            html += '</section>';
 
-            html += '<div class="battle-panel"><div class="battle-panel-title">持仓风险</div>';
-            html += renderHoldingRows(holdingRisks, '暂无持仓风险提醒');
-            html += '<div class="battle-mini-meta"><a href="javascript:void(0)" onclick="switchTab(\'portfolio\')">查看自选股全页</a></div>';
-            html += '</div>';
-            html += '<div class="battle-panel"><div class="battle-panel-title">当前策略选股结果（咨询只读）</div>';
-            html += renderCandidateRows(buyCandidates.concat(sellCandidates).concat(waitCandidates).slice(0, 8), '暂无模拟动作');
-            html += '<div class="battle-mini-meta"><a href="/?tab=trading">查看策略入选、证据与独立执行账本</a></div>';
-            html += '</div>';
-
-            html += '<details class="battle-panel battle-panel-wide"><summary class="battle-panel-title" style="cursor:pointer">更多参考（退潮与流出板块、执行明细、历史旧推荐）</summary>';
+            // Row 4: Full-width collapsible secondary reference
+            html += '<details class="battle-panel"><summary class="battle-panel-title" style="cursor:pointer;margin-bottom:0">更多参考（退潮与流出板块、执行明细、历史旧推荐）</summary>';
             html += '<div class="battle-check-grid" style="margin-top:10px">';
             html += '<div><strong>市场：</strong>热度 ' + escHtml(fmt(marketHeat, 0)) + '，红盘率 ' + escHtml(fmt(redRatio, 1)) + '%，' + escHtml(monitor.is_realtime ? '使用实时快照' : '使用日线/缓存') + '</div>';
             html += '<div><strong>板块：</strong>拉升行业 ' + risingSectors.length + ' 个，跳水行业 ' + fallingSectors.length + ' 个，概念拉升 ' + conceptSurge.length + ' 个</div>';
             html += '<div><strong>个股：</strong>当前策略选股 ' + (formalPoolCurrent ? candidateRows.length : 0) + ' 只，执行账本就绪 ' + buyCandidates.length + ' 只，旧推荐研究观察 ' + topRecConfirm.length + ' 只</div>';
             html += '<div><strong>持仓：</strong>风险/减仓提醒 ' + holdingRisks.length + ' 只，今日盈亏 ' + escHtml(fmtMoney(Number((portfolio.summary || {}).today_hold_profit || 0))) + '</div>';
             html += '</div><div class="battle-mini-meta">页面自动刷新；离开本页会停止刷新。市场数据日 ' + escHtml(monitor.trade_date || clock.ui_trade_date || '-') + ' / 快照 ' + escHtml(movement.snapshot_time || '-') + '</div>';
-            html += '<div class="battle-grid" style="margin-top:12px">';
+            html += '<div class="battle-grid-2" style="margin-top:12px">';
             html += '<div class="battle-panel"><div class="battle-panel-title">退潮方向</div>' + renderSectorRows(fallingSectors, '暂无明显跳水行业') + '</div>';
             html += '<div class="battle-panel"><div class="battle-panel-title">资金流出板块</div>' + renderRotationRows(fundOut, 'main_net_inflow', '暂无资金流出方向') + '</div>';
-            html += '<div class="battle-panel battle-panel-wide"><div class="battle-panel-title">历史/旧推荐研究数据（不可执行）</div>' + renderPickRows(topRecConfirm, '暂无旧推荐研究记录') + '</div>';
+            html += '<div class="battle-panel battle-panel-full"><div class="battle-panel-title">历史/旧推荐研究数据（不可执行）</div>' + renderPickRows(topRecConfirm, '暂无旧推荐研究记录') + '</div>';
             html += '</div></details>';
-            html += '</section></div>';
+            html += '</div>';
             return html;
         }
         window.retryBattleMirrorSim = function () {
