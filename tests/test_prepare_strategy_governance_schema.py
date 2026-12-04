@@ -584,21 +584,21 @@ def test_option_file_parser_accepts_only_exact_tcp_credential_shape(
 @pytest.mark.parametrize(
     "body",
     (
-        "[mysql]\nprotocol=tcp\nhost=127.0.0.1\nport=13306\n"
-        "user=probiga_trigger_admin\npassword=" + "A" * 64,
-        "[client]\nprotocol=tcp\nhost=127.0.0.1\nport=13306\n"
-        "user=probiga_trigger_admin\npassword=" + "A" * 64 + "\nssl-mode=REQUIRED",
-        "[client]\nprotocol=socket\nhost=127.0.0.1\nport=13306\n"
-        "user=probiga_trigger_admin\npassword=" + "A" * 64,
-        "[client]\nprotocol=tcp\nhost=db.internal\nport=13306\n"
+        "[mysql]\nprotocol=tcp\nhost=127.0.0.1\nport=3306\n"
         "user=probiga_trigger_admin\npassword=" + "A" * 64,
         "[client]\nprotocol=tcp\nhost=127.0.0.1\nport=3306\n"
+        "user=probiga_trigger_admin\npassword=" + "A" * 64 + "\nssl-mode=REQUIRED",
+        "[client]\nprotocol=socket\nhost=127.0.0.1\nport=3306\n"
+        "user=probiga_trigger_admin\npassword=" + "A" * 64,
+        "[client]\nprotocol=tcp\nhost=db.internal\nport=3306\n"
         "user=probiga_trigger_admin\npassword=" + "A" * 64,
         "[client]\nprotocol=tcp\nhost=127.0.0.1\nport=13306\n"
+        "user=probiga_trigger_admin\npassword=" + "A" * 64,
+        "[client]\nprotocol=tcp\nhost=127.0.0.1\nport=3306\n"
         "user=root\npassword=" + "A" * 64,
-        "[client]\nprotocol=tcp\nhost=127.0.0.1\nport=13306\n"
+        "[client]\nprotocol=tcp\nhost=127.0.0.1\nport=3306\n"
         "user=probiga_trigger_admin\npassword=short",
-        "[client]\nprotocol=tcp\nhost=127.0.0.1\nport=13306\n"
+        "[client]\nprotocol=tcp\nhost=127.0.0.1\nport=3306\n"
         "user=probiga_trigger_admin\npassword=" + "A" * 47 + "!",
     ),
 )

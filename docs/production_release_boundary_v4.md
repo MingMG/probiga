@@ -141,7 +141,7 @@ The stage directory must be a real `probiga-deploy:probiga-deploy` directory at
 `0700`. Both entries must be regular, single-link, `probiga-deploy`-owned `0600`
 files no larger than 4 KiB, and there may be no third entry. Each file has one
 strict `[client]` section containing only `protocol=tcp`,
-`host=127.0.0.1`, `port=13306`, its expected user, and a 48--160 character
+`host=127.0.0.1`, `port=3306`, its expected user, and a 48--160 character
 base64url password. Passwords must never be placed in a command line, environment
 variable, ticket, log, or deployment receipt.
 
