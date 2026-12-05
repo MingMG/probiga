@@ -770,3 +770,35 @@ def test_persisted_compact_snapshot_rejects_wrong_bound_run_uid(monkeypatch):
 
 def test_market_states_are_the_four_user_facing_states():
     assert set(MARKET_STATES) == {"trend_bullish", "high_range", "risk_declining", "extreme_event"}
+
+
+def test_strategy_center_overview_snapshot_cache_reuses_stamped_ok_and_invalidates(monkeypatch):
+    calls = []
+    stamp_holder = [("2026-12-04", 376, 7052, "2026-11-21", "2026-09-09")]
+
+    def fake_build(trade_date="", limit=200):
+        calls.append((trade_date, limit))
+        return {"status": "ok", "trade_date": trade_date or "2026-12-04", "call": len(calls), "candidates": []}
+
+    strategy_center_router._invalidate_snapshot_cache()
+    monkeypatch.setattr(strategy_center_router, "build_strategy_center_snapshot", fake_build)
+    monkeypatch.setattr(strategy_center_router, "_DEFAULT_BUILD_STRATEGY_CENTER_SNAPSHOT", fake_build)
+    monkeypatch.setattr(strategy_center_router, "_snapshot_cache_stamp", lambda: stamp_holder[0])
+
+    first = strategy_center_router._cached_strategy_center_snapshot("2026-12-04", 250)
+    second = strategy_center_router._cached_strategy_center_snapshot("2026-12-04", 250)
+    assert first["call"] == 1 and second["call"] == 1 and len(calls) == 1
+    second["candidates"].append({"stock_code": "000001"})
+    third = strategy_center_router._cached_strategy_center_snapshot("2026-12-04", 250)
+    assert third["candidates"] == []
+
+    # Stamp advance (e.g. scheduler wrote a new stage attempt) forces a fresh snapshot.
+    stamp_holder[0] = ("2026-12-04", 377, 7053, "2026-11-21", "2026-09-09")
+    fourth = strategy_center_router._cached_strategy_center_snapshot("2026-12-04", 250)
+    assert fourth["call"] == 2 and len(calls) == 2
+
+    # Explicit write-path invalidation clears cached entries immediately.
+    strategy_center_router._invalidate_snapshot_cache()
+    fifth = strategy_center_router._cached_strategy_center_snapshot("2026-12-04", 250)
+    assert fifth["call"] == 3 and len(calls) == 3
+    strategy_center_router._invalidate_snapshot_cache()

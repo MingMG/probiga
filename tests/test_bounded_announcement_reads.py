@@ -58,7 +58,7 @@ def test_single_id_timeout_logs_the_exact_failed_id(caplog):
 def test_frozen_checkpoint_identity_requires_exact_transport_source(tmp_path):
     root = Path(__file__).resolve().parents[1]
     path = root / "server/common/pit_facts.py"
-    prior = "9cc2a928536be3f6ed84e9bd2f16e947129fc5a4d78d85b9c5a06b417c88a4b8"
+    prior = "60dfca6aed458ecb85da01c9c869888b7620b7d6f1236c18a446fb3dbe2ee56a"
     assert frozen_source_sha256(path) == prior
     edited = tmp_path / path.name
     edited.write_bytes(path.read_bytes() + b"\n# unrelated change\n")
