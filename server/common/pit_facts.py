@@ -5926,6 +5926,8 @@ def _read_historical_chain_metadata(
     received: datetime, deadline: float, offset: int, frontier: datetime | None = None,
     metadata_store=None, metadata_progress=None,
 ) -> list[dict[str, Any]]:
+    from collections import OrderedDict
+    import threading
     from server.common.qmt_announcement_pit import (
         _live_announcement_read_hint, VALIDATION_READ_BATCH_SIZE,
     )
@@ -5933,42 +5935,95 @@ def _read_historical_chain_metadata(
 
     mysql = connection.dialect.name == "mysql"
     directory: dict[str, tuple[str, datetime]] = {}
-    metadata_cutoff = max(received, frontier or received)
-    # Join from the bounded code list so MySQL makes covering index seeks.
-    # In production the alternative range plan timed out on the same codes.
+    rev_groups: dict[int, list[str]] = {}
+    # Chain verification only needs revisions through `received`; later revisions
+    # up to `frontier` are checked by `_read_historical_later_scopes` via the
+    # covering envelope index without pulling 15+ GB clustered rows.
     if mysql:
         statement = text(
-            "SELECT c.coverage_id,c.stock_code,c.known_at FROM JSON_TABLE("
-            ":codes, '$[*]' COLUMNS (stock_code VARCHAR(6) CHARACTER SET utf8mb4 "
-            "COLLATE utf8mb4_bin PATH '$')) AS wanted STRAIGHT_JOIN "
-            f"{SOURCE_COVERAGE_TABLE} AS c FORCE INDEX (idx_pit_coverage_decision) "
-            "ON c.fact_kind='event' AND c.stock_code=wanted.stock_code "
-            "AND c.known_at<=:received LIMIT :limit"
-        )
+            f"SELECT coverage_id,stock_code,known_at,revision_no FROM {SOURCE_COVERAGE_TABLE} "
+            "FORCE INDEX (idx_pit_coverage_scope_rev_envelope) "
+            "WHERE scope_hash IN :scopes AND fact_kind='event' AND source=:source "
+            "AND known_at<=:received AND received_at<=:received LIMIT :limit"
+        ).bindparams(bindparam("scopes", expanding=True))
+        for start in range(0, len(scopes), VALIDATION_READ_BATCH_SIZE):
+            stage = f"signed-historical-directory:{offset}:{start}"
+            group = scopes[start:start + VALIDATION_READ_BATCH_SIZE]
+            rows = _read_historical_directory_rows(connection, statement, {
+                "scopes": group, "source": source, "received": received,
+                "limit": 200001 - len(directory),
+            }, fields=('coverage_id', 'stock_code', 'known_at', 'revision_no'), deadline=deadline, stage=stage)
+            for identifier, code, known, revision in rows:
+                if identifier in directory:
+                    raise ValueError("historical announcement directory has duplicate identities")
+                directory[identifier] = (code, _row_datetime(known))
+                rev_groups.setdefault(int(revision), []).append(identifier)
+            if len(directory) > 200000:
+                raise ValueError("historical announcement chain directory exceeds 200000 records")
     else:
         statement = text(
             f"SELECT coverage_id,stock_code,known_at FROM {SOURCE_COVERAGE_TABLE} "
             "WHERE fact_kind='event' AND stock_code IN :codes AND known_at<=:received LIMIT :limit"
         ).bindparams(bindparam("codes", expanding=True))
-    batch_size = 10 if mysql else VALIDATION_READ_BATCH_SIZE
-    for start in range(0, len(codes), batch_size):
-        stage = f"signed-historical-directory:{offset}:{start}"
-        batch = codes[start:start + batch_size]
-        rows = _read_historical_directory_rows(connection, statement, {
-            "codes": json.dumps(batch) if mysql else batch, "received": metadata_cutoff,
-            "limit": 200001 - len(directory),
-        }, fields=('coverage_id','stock_code','known_at'), deadline=deadline, stage=stage)
-        for identifier, code, known in rows:
-            if identifier in directory:
-                raise ValueError("historical announcement directory has duplicate identities")
-            directory[identifier] = (code, _row_datetime(known))
-        if len(directory) > 200000:
-            raise ValueError("historical announcement chain directory exceeds 200000 records")
+        for start in range(0, len(codes), VALIDATION_READ_BATCH_SIZE):
+            stage = f"signed-historical-directory:{offset}:{start}"
+            batch = codes[start:start + VALIDATION_READ_BATCH_SIZE]
+            rows = _read_historical_directory_rows(connection, statement, {
+                "codes": batch, "received": received,
+                "limit": 200001 - len(directory),
+            }, fields=('coverage_id', 'stock_code', 'known_at'), deadline=deadline, stage=stage)
+            for identifier, code, known in rows:
+                if identifier in directory:
+                    raise ValueError("historical announcement directory has duplicate identities")
+                directory[identifier] = (code, _row_datetime(known))
+            if len(directory) > 200000:
+                raise ValueError("historical announcement chain directory exceeds 200000 records")
 
     selected = []
     scope_set = set(scopes)
-    rows = _read_historical_metadata_rows(connection, sorted(directory), deadline=deadline,
-        stage=f"signed-historical-rows:{offset}", metadata_store=metadata_store, metadata_progress=metadata_progress)
+    if mysql:
+        row_cache = getattr(_read_historical_chain_metadata, "_row_cache", None)
+        cache_lock = getattr(_read_historical_chain_metadata, "_row_cache_lock", None)
+        if row_cache is None or cache_lock is None:
+            row_cache = OrderedDict()
+            cache_lock = threading.Lock()
+            _read_historical_chain_metadata._row_cache = row_cache
+            _read_historical_chain_metadata._row_cache_lock = cache_lock
+        rows = []
+        for revision in sorted(rev_groups):
+            rev_ids = sorted(rev_groups[revision])
+            with cache_lock:
+                cached = [row_cache.get(cid) for cid in rev_ids]
+                if all(item is not None for item in cached):
+                    for cid in rev_ids:
+                        row_cache.move_to_end(cid)
+                    rows.extend(dict(item) for item in cached)
+                    continue
+            fetched = _read_historical_metadata_rows(
+                connection, rev_ids, deadline=deadline,
+                stage=f"signed-historical-rows:{offset}:r{revision}",
+                metadata_store=metadata_store, metadata_progress=metadata_progress,
+            )
+            with cache_lock:
+                for item in fetched:
+                    cid = item["coverage_id"]
+                    if (
+                        item.get("fact_kind") == "event"
+                        and _HASH_RE.fullmatch(str(item.get("coverage_fingerprint_hash") or ""))
+                        and cid == canonical_hash({
+                            "schema": "probiga.pit-source-coverage-id.v1",
+                            "scope_hash": item["scope_hash"],
+                            "coverage_fingerprint_hash": item["coverage_fingerprint_hash"],
+                        })
+                    ):
+                        row_cache[cid] = dict(item)
+                        row_cache.move_to_end(cid)
+                while len(row_cache) > 65536:
+                    row_cache.popitem(last=False)
+            rows.extend(fetched)
+    else:
+        rows = _read_historical_metadata_rows(connection, sorted(directory), deadline=deadline,
+            stage=f"signed-historical-rows:{offset}", metadata_store=metadata_store, metadata_progress=metadata_progress)
     for row in rows:
         if row["fact_kind"] != "event" or directory[row["coverage_id"]] != (row["stock_code"], row["known_at"]):
             raise ValueError("historical announcement chain directory identity differs")
@@ -5990,8 +6045,32 @@ def _read_historical_later_scopes(
     from server.common.historical_announcement_read import _read_historical_directory_rows
 
     mysql = connection.dialect.name == 'mysql'
-    index = ' FORCE INDEX (uk_pit_coverage_scope_revision)' if mysql else ''
     scopes = sorted(selected_revisions)
+    if mysql:
+        later = set()
+        inspected = 0
+        for start in range(0, len(scopes), VALIDATION_READ_BATCH_SIZE):
+            group = scopes[start:start + VALIDATION_READ_BATCH_SIZE]
+            stage = f'signed-historical-head-directory:{offset}:{start}'
+            statement = text(
+                f"SELECT scope_hash,revision_no FROM {SOURCE_COVERAGE_TABLE} "
+                "FORCE INDEX (idx_pit_coverage_scope_rev_envelope) "
+                "WHERE scope_hash IN :scopes AND revision_no>:revision "
+                "AND fact_kind='event' AND source=:source "
+                "AND known_at<=:frontier AND received_at<=:frontier LIMIT :limit"
+            ).bindparams(bindparam('scopes', expanding=True))
+            rows = _read_historical_directory_rows(connection, statement, {
+                'scopes': group, 'revision': min(selected_revisions[s] for s in group),
+                'source': source, 'frontier': frontier, 'limit': 200001 - inspected,
+            }, fields=('scope_hash', 'revision_no'), deadline=deadline, stage=stage)
+            inspected += len(rows)
+            if inspected > 200000:
+                raise ValueError('historical announcement head directory exceeds 200000 records')
+            for scope, revision in rows:
+                if revision > selected_revisions[scope]:
+                    later.add(scope)
+        return later
+    index = ''
     directory = {}
     inspected = 0
     for start in range(0, len(scopes), VALIDATION_READ_BATCH_SIZE):

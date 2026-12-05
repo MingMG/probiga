@@ -228,8 +228,18 @@ def native_trial_candidate_batch(
     elif source_kind == "immutable_v3_sleeve":
         source_key = ("v3", strategy["evaluator_config"]["model_version"], target, cutoff)
         if source_key not in cache:
-            cache[source_key] = _v3_source(connection, strategy, target, **cutoff_options)
-        source = cache[source_key]
+            try:
+                cache[source_key] = (True, _v3_source(connection, strategy, target, **cutoff_options))
+            except ValueError as exc:
+                cache[source_key] = (False, str(exc))
+                raise
+        cached_entry = cache[source_key]
+        if isinstance(cached_entry, tuple) and len(cached_entry) == 2 and type(cached_entry[0]) is bool:
+            if not cached_entry[0]:
+                raise ValueError(cached_entry[1])
+            source = cached_entry[1]
+        else:
+            source = cached_entry
         market_route = _v3_market_route(strategy, source["run"])
         if source_provenance is not None:
             source_provenance.update(

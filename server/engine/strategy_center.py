@@ -4062,6 +4062,63 @@ def _dynamic_execution_signals(
     )
     if persist_receipts and governance_connection is None:
         raise RuntimeError("持久化动态适配器回执缺少治理事务连接")
+    if (
+        not persist_receipts
+        and decision_known_at is None
+        and analysis_run_uid is None
+        and ("analysis", trade_date, None, None) not in native_source_cache
+        and any(
+            str(item.get("source_kind") or "") == "immutable_manifest"
+            and item.get("enabled") is True
+            and str(item.get("current_status") or "") not in {"RETIRED", "SUSPENDED"}
+            and (item.get("execution_adapter") or {}).get("executable") is True
+            for item in registry
+        )
+    ):
+        # Reuse the already-verified immutable durable score snapshot across
+        # read-only overview requests after verifying the latest live DB receipt.
+        from collections import OrderedDict
+        import threading
+        from server.common.analysis_pool_receipt import decode_score_snapshot
+        from server.common.daily_delivery_control import load_published_analysis_receipt
+
+        analysis_cache = getattr(_dynamic_execution_signals, "_analysis_cache", None)
+        analysis_lock = getattr(_dynamic_execution_signals, "_analysis_cache_lock", None)
+        if analysis_cache is None or analysis_lock is None:
+            analysis_cache = OrderedDict()
+            analysis_lock = threading.Lock()
+            _dynamic_execution_signals._analysis_cache = analysis_cache
+            _dynamic_execution_signals._analysis_cache_lock = analysis_lock
+        try:
+            with get_engine().connect() as preview_connection:
+                if preview_connection.dialect.name == "mysql":
+                    receipt = load_published_analysis_receipt(preview_connection, trade_date)
+                    score_meta = receipt.get("score_snapshot") or {}
+                    payload_sha = str(score_meta.get("payload_sha256") or "").lower()
+                    cache_key = (
+                        trade_date,
+                        str(receipt.get("run_uid") or "").lower(),
+                        payload_sha,
+                        str(receipt.get("receipt_id") or "").lower(),
+                    )
+                    if re.fullmatch(r"[0-9a-f]{64}", payload_sha):
+                        with analysis_lock:
+                            cached_pair = analysis_cache.get(cache_key)
+                            if cached_pair is not None:
+                                analysis_cache.move_to_end(cache_key)
+                        if cached_pair is None:
+                            decoded = decode_score_snapshot(
+                                receipt["score_snapshot"], trade_date=trade_date, engine=preview_connection,
+                            )
+                            cached_pair = (receipt, decoded)
+                            with analysis_lock:
+                                analysis_cache[cache_key] = cached_pair
+                                analysis_cache.move_to_end(cache_key)
+                                while len(analysis_cache) > 4:
+                                    analysis_cache.popitem(last=False)
+                        native_source_cache[("analysis", trade_date, None, None)] = cached_pair
+        except Exception:
+            pass
     for strategy in registry:
         source_kind = str(strategy.get("source_kind") or "")
         if source_kind not in {"runtime_registry", "immutable_manifest", "immutable_v3_sleeve"}:
