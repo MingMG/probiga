@@ -166,3 +166,113 @@ def test_requires_published_score_from_current_linux_or_direct_parent(rerun):
     with pytest.raises(RuntimeError, match="receipt seal differs"):
         runtime._daily_result_recovery_target(engine, now=NOW)
     assert reads == []
+
+
+def test_reopens_prior_linux_build_analysis_fast_block_through_running_and_published(tmp_path, monkeypatch):
+    engine = create_engine(f"sqlite:///{tmp_path / 'analysis-block-recovery.db'}")
+    control.privileged_migrate_daily_delivery_schema(engine)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("CREATE TABLE si_trade_calendar (trade_date TEXT, trade_status INT)")
+        conn.execute(text("INSERT INTO si_trade_calendar VALUES (:date, 1)"), {"date": DAY})
+        conn.exec_driver_sql("""
+            CREATE TABLE st_scheduled_task_history (
+                run_uid TEXT PRIMARY KEY, task_type TEXT, status TEXT, finished_at TEXT, exit_code INT,
+                build_sha TEXT, scheduler_instance_id TEXT, output TEXT)
+        """)
+        conn.exec_driver_sql("""
+            CREATE TABLE st_recommended_run_history (
+                run_uid TEXT PRIMARY KEY, scheduler_job_id TEXT, trade_date TEXT,
+                status TEXT, published_at TEXT, canonical_pool_sha256 TEXT)
+        """)
+
+    session = {"trade_date": DAY, "release_id": CONTRACT, "strategy_release_id": STRATEGY}
+    wall_clock = [OLD_START]
+    monkeypatch.setattr(control, "_control_now", lambda: wall_clock[0])
+    monkeypatch.setenv("PROBIGA_DEPLOYMENT_MODE", "development")
+    control.start_daily_stage_attempt(engine, **session, scheduler_run_uid=OLD_UID,
+                                      stage_name="analysis_fast", lease_owner="old-owner")
+    with engine.begin() as conn:
+        control.finish_daily_stage_attempt(
+            conn, scheduler_run_uid=OLD_UID, status="blocked",
+            error_code="FORMAL_SCORE_INPUTS_INCOMPLETE", now=OLD_FINISH,
+        )
+        control.persist_terminal_delivery_receipt(
+            conn, now=OLD_FINISH,
+            receipt=control.build_terminal_delivery_receipt(
+                session=control.ensure_daily_delivery_session(conn, **session),
+                scheduler_run_uid=OLD_UID, stage_name="analysis_fast", status="BLOCKED",
+                strategy_release_id=STRATEGY, retryable=False, error_code="FORMAL_SCORE_INPUTS_INCOMPLETE",
+            ),
+        )
+        conn.execute(text("""
+            INSERT INTO st_scheduled_task_history
+            VALUES (:uid,'analysis_fast','blocked','2026-11-15 21:46:09',2,:build,'old-owner','')
+        """), {"uid": OLD_UID, "build": CONTRACT})
+
+    live = {"scope": "LINUX", "linux_build_sha": PUBLISHER, "contract_build_sha": CONTRACT,
+            "parent_linux_build_sha": CONTRACT}
+    monkeypatch.setattr(runtime, "authoritative_closed_trade_date", lambda *_a, **_k: DAY)
+    monkeypatch.setattr(runtime, "_scheduler_build_commit_sha", lambda: live["linux_build_sha"])
+    monkeypatch.setattr(runtime, "runtime_contract_build_sha", lambda **_: CONTRACT)
+    monkeypatch.setattr(runtime, "_daily_delivery_requires_production_runtime", lambda: True)
+    monkeypatch.setattr(runtime, "_scheduler_executor_role", lambda _: runtime.SCHEDULER_OWNER_LINUX)
+    monkeypatch.setattr(runtime, "strategy_release_identity", lambda: STRATEGY)
+    monkeypatch.setattr(component_release, "load_runtime_component_release", lambda: live)
+    monkeypatch.setattr(recovery, "_compatible_recovery_builds",
+                        lambda conn, active: {active["linux_build_sha"], CONTRACT, PUBLISHER})
+
+    # 1. Newer Linux build reopens prior build's non-retryable analysis_fast block.
+    assert runtime._daily_result_recovery_target(engine, now=NOW) == DAY
+
+    # Same build that produced the block stays suppressed (no infinite retry).
+    live_same = {**live, "linux_build_sha": CONTRACT}
+    monkeypatch.setattr(component_release, "load_runtime_component_release", lambda: live_same)
+    monkeypatch.setattr(runtime, "_scheduler_build_commit_sha", lambda: CONTRACT)
+    assert runtime._daily_result_recovery_target(engine, now=NOW) is None
+    monkeypatch.setattr(component_release, "load_runtime_component_release", lambda: live)
+    monkeypatch.setattr(runtime, "_scheduler_build_commit_sha", lambda: PUBLISHER)
+
+    # 2. While new build's fenced analysis_fast attempt is RUNNING, session flips RUNNING and stays valid.
+    wall_clock[0] = NEW_START
+    control.start_daily_stage_attempt(engine, **session, scheduler_run_uid=NEW_UID,
+                                      stage_name="analysis_fast", lease_owner="new-owner", lease_seconds=900)
+    with engine.begin() as conn:
+        conn.execute(text("""
+            INSERT INTO st_scheduled_task_history
+            VALUES (:uid,'analysis_fast','running',NULL,NULL,:build,'new-owner','')
+        """), {"uid": NEW_UID, "build": PUBLISHER})
+    assert runtime._daily_result_recovery_target(engine, now=NOW) == DAY
+
+    # 3. After new build publishes verified formal scores, governance is allowed to proceed.
+    receipt = scored_publication(trade_date=DAY, run_uid=NEW_UID, build_sha=PUBLISHER)
+    receipt = {**receipt, "published_at": "2026-11-15T22:38:29"}
+    receipt = {**receipt, "receipt_id": control.canonical_sha256(
+        {key: value for key, value in receipt.items() if key != "receipt_id"}
+    )}
+    work = {**receipt, "schema": FORMAL_SCORE_WORK_SCHEMA}
+    audit_output = json.dumps({
+        "replay_output": json.dumps(work) + "\n" + json.dumps(control.analysis_publication_reference(receipt)),
+    })
+    with engine.begin() as conn:
+        control.finish_daily_stage_attempt(
+            conn, scheduler_run_uid=NEW_UID, status="success", output_dataset_id=NEW_UID, now=NEW_FINISH,
+        )
+        conn.execute(text("""
+            UPDATE st_scheduled_task_history
+            SET status='success', finished_at='2026-11-15 22:38:29', exit_code=0, output=:output
+            WHERE run_uid=:uid
+        """), {"uid": NEW_UID, "output": audit_output})
+        conn.execute(text("""
+            INSERT INTO st_recommended_run_history
+            VALUES (:uid,:uid,:date,'done',:stamp,:pool)
+        """), {"uid": NEW_UID, "date": DAY, "stamp": receipt["published_at"], "pool": receipt["canonical_pool_sha256"]})
+    monkeypatch.setattr(recovery, "load_published_analysis_receipt", lambda *_a, **_k: receipt)
+    assert runtime._daily_result_recovery_target(engine, now=NOW) == DAY
+
+    # Tampered canonical pool still fails closed.
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE st_recommended_run_history SET canonical_pool_sha256=:bad WHERE run_uid=:uid"),
+                     {"bad": "5" * 64, "uid": NEW_UID})
+    with pytest.raises((RuntimeError, FormalScoreContractError), match="seal differs|completed publication differs"):
+        runtime._daily_result_recovery_target(engine, now=NOW)
+    engine.dispose()
