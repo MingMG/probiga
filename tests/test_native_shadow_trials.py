@@ -283,3 +283,25 @@ def test_historical_contract_does_not_follow_future_global_policy(monkeypatch):
     assert replay == contract
     assert shadow_initial_stop(replay, 10) == 9.2
     assert shadow_exit_reason(replay, holding_sessions=4, session_low=None, protective_stop=9.2) == "SHADOW_MAXIMUM_HOLDING_SESSIONS"
+
+
+def test_v3_sleeve_source_failure_is_cached_within_shared_source_cache(monkeypatch):
+    sleeves = sorted(load_v3_config()["sleeves"])[:3]
+    calls = []
+
+    def missing_v3(_conn, strategy, target, **kwargs):
+        calls.append((strategy["strategy_key"], target))
+        raise ValueError("SHADOW_V3_COMPLETED_SOURCE_MISSING")
+
+    monkeypatch.setattr(native, "_v3_source", missing_v3)
+    shared_cache = {}
+    for key in sleeves:
+        with pytest.raises(ValueError, match="SHADOW_V3_COMPLETED_SOURCE_MISSING"):
+            native.native_trial_candidate_batch(
+                None,
+                _strategy(key),
+                {"trade_date": "2026-12-04", "market": {"market_state": "extreme_event"},
+                 "recommendation_rows": (), "configs": {}, "metrics": {}},
+                source_cache=shared_cache,
+            )
+    assert len(calls) == 1

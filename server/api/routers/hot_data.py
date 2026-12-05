@@ -12200,6 +12200,34 @@ def _recommended_stocks_v2(
                             rows, publication_contract = _query_publication(
                                 trade_date, publication_connection
                             )
+    def _cached_theme_coverage(target_rows: list[dict], target_day: str) -> dict:
+        import copy as _copy
+        import hashlib as _hashlib
+
+        pub_uid = str((publication_contract or {}).get("publisher_run_uid") or "")
+        row_sig = ",".join(str(r.get("stock_code") or "") for r in target_rows)
+        sig_hash = _hashlib.sha256(row_sig.encode("utf-8")).hexdigest()[:16]
+        cache_key = f"recommended_stocks_theme:{target_day}:{pub_uid}:{sig_hash}"
+        ttl = 120 if target_day == date.today().isoformat() else 600
+        cached = _cache_get(cache_key, ttl_seconds=ttl)
+        if isinstance(cached, dict) and "payload" in cached:
+            for row, themes in zip(target_rows, cached.get("row_themes") or ()):
+                row["research_themes"] = _copy.deepcopy(themes)
+            return _copy.deepcopy(cached["payload"])
+        result = _recommendation_theme_coverage(target_rows, target_day)
+        if (
+            isinstance(result, dict)
+            and result.get("theme_radar_version")
+            and not (result.get("theme_coverage") or {}).get("error")
+        ):
+            _cache_set(cache_key, {
+                "payload": _copy.deepcopy(result),
+                "row_themes": [
+                    _copy.deepcopy(r.get("research_themes", [])) for r in target_rows
+                ],
+            })
+        return result
+
     if not rows:
         publication_status = str((publication_contract or {}).get("publication_status") or "")
         payload = {
@@ -12218,7 +12246,7 @@ def _recommended_stocks_v2(
             ),
         }
         payload.update(
-            _recommendation_theme_coverage(
+            _cached_theme_coverage(
                 [],
                 requested_trade_date or trade_date or date.today().isoformat(),
             )
@@ -12327,7 +12355,7 @@ def _recommended_stocks_v2(
     else:
         runtime_event_overlay = _overlay_current_recommendation_event_risk(rows)
 
-    theme_payload = _recommendation_theme_coverage(
+    theme_payload = _cached_theme_coverage(
         rows,
         requested_trade_date or trade_date or date.today().isoformat(),
     )

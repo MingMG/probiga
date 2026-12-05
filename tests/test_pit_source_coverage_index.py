@@ -341,3 +341,94 @@ def test_interrupted_index_owner_must_exit_before_another_migration(statement):
         connection.exec_driver_sql("INSERT INTO owned_processes VALUES ('ALTER TABLE probiga.st_quote_event_v2 ADD INDEX idx_quote_event_v2_time_quality (quote_at)',175677,1564,'altering table','Query')")
     _assert_pit_index_ddl_terminal(engine)
     engine.dispose()
+
+
+def test_mysql_historical_later_scopes_uses_covering_envelope_index_without_primary_reads(monkeypatch):
+    from datetime import datetime
+    import time
+    from server.common import historical_announcement_read as har
+
+    scope_a = "a" * 64
+    scope_b = "b" * 64
+    captured = []
+
+    def fake_dir(connection, statement, parameters, *, fields, deadline, stage):
+        captured.append((str(statement), dict(parameters), fields))
+        return [(scope_a, 4), (scope_b, 2)]
+
+    monkeypatch.setattr(har, "_read_historical_directory_rows", fake_dir)
+    monkeypatch.setattr(
+        pit_facts,
+        "_read_historical_metadata_rows",
+        lambda *args, **kwargs: pytest.fail("MySQL covering envelope index must not read PRIMARY rows"),
+    )
+    fake_conn = SimpleNamespace(dialect=SimpleNamespace(name="mysql"))
+    later = pit_facts._read_historical_later_scopes(
+        fake_conn,
+        selected_revisions={scope_a: 3, scope_b: 2},
+        source="cninfo.announcement",
+        frontier=datetime(2026, 12, 5, 22, 0, 0),
+        deadline=time.monotonic() + 60,
+        offset=0,
+    )
+    assert later == {scope_a}
+    assert len(captured) == 1
+    assert "FORCE INDEX (idx_pit_coverage_scope_rev_envelope)" in captured[0][0]
+    assert captured[0][2] == ("scope_hash", "revision_no")
+
+
+def test_mysql_historical_chain_metadata_caches_verified_rows_by_revision(monkeypatch):
+    from datetime import datetime
+    import time
+    from server.common import historical_announcement_read as har
+
+    scope_a = "1" * 64
+    fingerprint = "2" * 64
+    cid = pit_facts.canonical_hash({
+        "schema": "probiga.pit-source-coverage-id.v1",
+        "scope_hash": scope_a,
+        "coverage_fingerprint_hash": fingerprint,
+    })
+    known = datetime(2026, 9, 7, 19, 0, 0)
+    meta_calls = []
+
+    def fake_dir(connection, statement, parameters, *, fields, deadline, stage):
+        assert "FORCE INDEX (idx_pit_coverage_scope_rev_envelope)" in str(statement)
+        assert parameters["received"] == known
+        assert fields == ("coverage_id", "stock_code", "known_at", "revision_no")
+        return [(cid, "000001", "2026-09-07 19:00:00", 1)]
+
+    def fake_meta(connection, identifiers, **kwargs):
+        meta_calls.append(list(identifiers))
+        return [{
+            "coverage_id": cid,
+            "scope_hash": scope_a,
+            "stock_code": "000001",
+            "revision_no": 1,
+            "supersedes_coverage_id": None,
+            "known_at": known,
+            "received_at": known,
+            "covered_through_at": known,
+            "coverage_status": "COMPLETE",
+            "coverage_fingerprint_hash": fingerprint,
+            "fact_kind": "event",
+            "source": "cninfo.announcement",
+        }]
+
+    monkeypatch.setattr(har, "_read_historical_directory_rows", fake_dir)
+    monkeypatch.setattr(pit_facts, "_read_historical_metadata_rows", fake_meta)
+    if hasattr(pit_facts._read_historical_chain_metadata, "_row_cache"):
+        pit_facts._read_historical_chain_metadata._row_cache.clear()
+    fake_conn = SimpleNamespace(dialect=SimpleNamespace(name="mysql"))
+    first = pit_facts._read_historical_chain_metadata(
+        fake_conn, codes=["000001"], scopes=[scope_a], source="cninfo.announcement",
+        received=known, frontier=datetime(2026, 12, 5, 22, 0, 0),
+        deadline=time.monotonic() + 60, offset=0,
+    )
+    second = pit_facts._read_historical_chain_metadata(
+        fake_conn, codes=["000001"], scopes=[scope_a], source="cninfo.announcement",
+        received=known, frontier=datetime(2026, 12, 5, 22, 0, 0),
+        deadline=time.monotonic() + 60, offset=0,
+    )
+    assert meta_calls == [[cid]]
+    assert first == second and len(first) == 1 and first[0]["coverage_id"] == cid
