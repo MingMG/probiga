@@ -594,6 +594,84 @@ def test_generated_hypothesis_retains_frozen_paper_and_rejects_invented_citation
     output['proposals'][0]['source_candidate_ids'] = ['b'*64]
     with pytest.raises(ValueError, match='未冻结'):
         research.generate_proposals(packet, engine=None, request_id='test')
+    output['proposals'][0]['source_candidate_ids'] = [paper['candidate_id'], paper['candidate_id']]
+    with pytest.raises(ValueError, match='重复引用'):
+        research.generate_proposals(packet, engine=None, request_id='test')
+
+
+def test_proposal_schema_excludes_openai_unsupported_unique_items():
+    def walk(node):
+        if isinstance(node, dict):
+            assert 'uniqueItems' not in node
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+    walk(research.proposal_schema())
+
+
+def test_failed_generate_rearms_once_on_schema_change_with_fresh_request_id(ledger, monkeypatch):
+    old_req = '48300e71-e360-5736-bac1-4cdc9862b379'
+    now = research.now_shanghai()
+    state = {'schema': research.SCHEMA, 'run_id': 'a' * 64, 'trade_date': '2026-12-04',
+             'analysis_run_uid': 'b' * 32, 'analysis_payload_hash': 'c' * 64,
+             'decision_known_at': now.isoformat(sep=' '), 'created_at': now.isoformat(sep=' '),
+             'updated_at': now.isoformat(sep=' '), 'deadline_at': (now + timedelta(hours=24)).isoformat(sep=' '),
+             'stage': 'GENERATE', 'status': 'FAILED', 'step_status': 'FAILED',
+             'provider_attempted': True, 'provider_request_id': old_req, 'proposals': [],
+             'research_candidates': [], 'completed_units': 0, 'total_units': 1}
+    with ledger.connect() as c:
+        c.connection.driver_connection.create_function('GET_LOCK', 2, lambda *_: 1)
+        c.connection.driver_connection.create_function('RELEASE_LOCK', 1, lambda *_: 1)
+        c.execute(text('CREATE TABLE si_trade_calendar(trade_date TEXT,trade_status INT)'))
+        research._checkpoint(c, state, research._owner(c))
+    monkeypatch.setattr(research, 'authoritative_closed_trade_date', lambda *_a, **_k: '2026-12-04')
+    monkeypatch.setattr(research, 'load_published_analysis_receipt', lambda *_a, **_k: {
+        'run_uid': 'b' * 32, 'score_snapshot': {'payload_sha256': 'c' * 64}})
+    seen = []
+
+    def fail_once(conn, current, owner):
+        seen.append((current['provider_request_id'], current['provider_attempted'], current.get('proposal_schema_sha256')))
+        raise RuntimeError('simulated second failure under updated schema')
+
+    monkeypatch.setattr(research, '_step', fail_once)
+    first = research.research_tick(ledger)
+    assert first['status'] == 'FAILED'
+    assert len(seen) == 1
+    new_req, attempted, schema_sha = seen[0]
+    assert new_req != old_req and attempted is False and len(schema_sha) == 64
+    second = research.research_tick(ledger)
+    assert second['status'] == 'FAILED' and second.get('reused') is True
+    assert len(seen) == 1
+
+
+def test_price_signals_phase_checkpoints_before_step_deadline(ledger, rule, monkeypatch):
+    from server.engine import strategy_price_backtest as price
+    import pandas as pd
+    dates = [d.date().isoformat() for d in pd.bdate_range('2026-06-01', periods=24)]
+    raw = [{'stock_code': '000001', 'trade_date': day, 'open': 10, 'pre_close': 10, 'close': 10.1,
+            'high': 10.2, 'low': 9.9, 'amount': 1e8, 'volume': 1e7} for day in dates]
+    monkeypatch.setattr(price, '_input_parts', lambda *_: {})
+    monkeypatch.setattr(price, '_partitions', lambda *_: {})
+    monkeypatch.setattr(price, '_read_bars', lambda *_: raw)
+    ticks = iter([0.0, 200.0])
+    monkeypatch.setattr(price.time, 'monotonic', lambda: next(ticks, 200.0))
+    monkeypatch.setattr(price, '_identity_rows', lambda *_: ({}, {'status': 'UNAVAILABLE'}))
+    proposal = {'strategy_key': 'test1', 'version': 'v1', 'name': 'fixture', 'rule': rule,
+                'rule_hash': '1' * 64, 'validation': {'status': 'NOT_STARTED'}, 'registration': {'status': 'COMPLETE'}}
+    campaign = {'run_id': 'a' * 64, 'rule_hash': 'b' * 64, 'contract': 'c' * 64, 'phase': 'SIGNALS',
+                'status': 'RUNNING', 'cursor': 0, 'sessions': dates[20:], 'input_sessions': dates,
+                'warmup_count': 20, 'knowledge_cutoff': '2026-12-05 18:00:00', 'requested_at': '2026-12-05 18:00:00',
+                'groups': [], 'completed_units': 0, 'total_units': 52}
+    state = {'proposal_generated_at': '2026-12-05 18:00:00'}
+    with ledger.connect() as c:
+        updated, events = price.advance_replay(c, state, [proposal], campaign)
+    assert updated['phase'] == 'SIGNALS'
+    assert updated['cursor'] == 1
+    assert updated['completed_units'] == 1
+    assert updated['current_unit'] == '历史选股 ' + dates[20]
+    assert len(events) == 1
 
 
 def test_mysql_audit_state_and_retry_reads_force_entity_index():

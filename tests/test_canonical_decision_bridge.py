@@ -386,3 +386,35 @@ def test_canonical_governance_decision_caches_projection_and_isolates_copies(mon
     third = bridge.canonical_governance_decision("2026-08-28")
     assert third is not None
     assert len(enrich_calls) == 2
+
+
+def test_canonical_governance_row_preserves_db_timestamps_for_bridge(monkeypatch):
+    from datetime import datetime
+    import hashlib
+    import json
+    from server.engine import strategy_governance as gov
+
+    raw_result = {
+        "run_uid": "a" * 32,
+        "trade_date": "2026-12-04",
+        "input_hash": "1" * 64,
+        "decision_hash": "2" * 64,
+        "is_canonical": True,
+        "result_mode": "CANONICAL_PERSISTED",
+        "summary": {},
+        "pools": {"observation": [], "confirmation": [], "tradable": []},
+    }
+    raw_json = json.dumps(raw_result)
+    monkeypatch.setattr(gov, "_validate_canonical_governance_result", lambda _r: None)
+    loaded = gov._canonical_governance_result_from_row({
+        "run_uid": "a" * 32,
+        "trade_date": "2026-12-04",
+        "input_hash": "1" * 64,
+        "decision_hash": "2" * 64,
+        "result_json": raw_json,
+        "result_hash": hashlib.sha256(raw_json.encode("utf-8")).hexdigest(),
+        "created_at": datetime(2026, 12, 5, 18, 16, 11),
+        "finished_at": datetime(2026, 12, 5, 18, 16, 12),
+    })
+    assert loaded["created_at"] == "2026-12-05 18:16:11"
+    assert loaded["finished_at"] == "2026-12-05 18:16:12"

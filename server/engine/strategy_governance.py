@@ -27622,8 +27622,18 @@ def _canonical_governance_result_from_row(
         result.get("decision_contract_version")
         == STATISTICAL_DECISION_CONTRACT
     )
+    timestamps: dict[str, str] = {}
+    for field in ("created_at", "finished_at"):
+        raw_ts = row.get(field)
+        if raw_ts is not None and not result.get(field):
+            timestamps[field] = (
+                raw_ts.isoformat(sep=" ")
+                if isinstance(raw_ts, datetime)
+                else str(raw_ts)
+            )
     return {
         **result,
+        **timestamps,
         "canonical_result_hash": expected_hash,
         "result_mode": "CANONICAL_PERSISTED",
         "is_canonical": True,
@@ -27648,7 +27658,7 @@ def load_canonical_governance_snapshot(
         params["trade_date"] = requested
     rows = _db_read(
         "SELECT run_uid, trade_date, input_hash, decision_hash, result_json, "
-        "result_hash FROM st_strategy_governance_run "
+        "result_hash, created_at, finished_at FROM st_strategy_governance_run "
         "WHERE status='COMPLETED' AND is_canonical=1 "
         f"{where} ORDER BY trade_date DESC, run_revision DESC, created_at DESC "
         "LIMIT 2",

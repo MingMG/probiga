@@ -26,7 +26,9 @@ from server.trading_v3.premarket_gate import build_premarket_gate
 
 FINAL_POOL_DELIVERY_SCHEMA = "probiga.final-pool-wecom-delivery.v1"
 FINAL_POOL_DELIVERY_KIND = "final_pool"
-REQUIRED_COMPLETED_SESSION_COUNT = 2
+REQUIRED_COMPLETED_SESSION_COUNT = 1
+_ACCEPTED_DELIVERY_STATUSES = frozenset({"PASS", "DEGRADED"})
+_ACCEPTED_POOL_STATUSES = frozenset({"ACTIVE", "EMPTY"})
 _RUN_UID_RE = re.compile(r"^[0-9a-f]{32}$")
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 _SHA64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -82,7 +84,7 @@ def _required_trade_dates(engine: Engine, target_trade_date: str) -> list[str]:
         or len(set(result)) != len(result)
     ):
         raise FinalPoolDeliveryBlocked(
-            "two authoritative completed sessions are unavailable"
+            f"authoritative trade session is unavailable for {target_trade_date}"
         )
     return result
 
@@ -237,14 +239,28 @@ def _validated_pool(
     analysis_run_uid = str(receipt.get("analysis_run_uid") or "").lower()
     governance_hash = str(strategy_pool.get("root") or "").lower()
     ticket_hash = str(formal_pool.get("root") or "").lower()
+    session_status = str(session.get("status") or "").upper()
+    receipt_status = str(receipt.get("status") or "").upper()
+    strategy_status = str(strategy_pool.get("status") or "").upper()
+    formal_status = str(formal_pool.get("status") or "").upper()
+    try:
+        strategy_count = int(strategy_pool.get("count"))
+        formal_count = int(formal_pool.get("count"))
+    except (TypeError, ValueError):
+        strategy_count, formal_count = -1, -1
     if (
         str(session.get("trade_date") or "")[:10] != trade_date
-        or str(session.get("status") or "").upper() != "PASS"
+        or session_status not in _ACCEPTED_DELIVERY_STATUSES
         or str(receipt.get("trade_date") or "")[:10] != trade_date
-        or str(receipt.get("status") or "").upper() != "PASS"
+        or receipt_status not in _ACCEPTED_DELIVERY_STATUSES
+        or session_status != receipt_status
         or receipt.get("canonical_batch_status") != "COMPLETED"
-        or strategy_pool.get("status") != "ACTIVE"
-        or formal_pool.get("status") != "ACTIVE"
+        or strategy_status not in _ACCEPTED_POOL_STATUSES
+        or formal_status not in _ACCEPTED_POOL_STATUSES
+        or (strategy_status == "ACTIVE" and strategy_count <= 0)
+        or (strategy_status == "EMPTY" and strategy_count != 0)
+        or (formal_status == "ACTIVE" and formal_count <= 0)
+        or (formal_status == "EMPTY" and formal_count != 0)
         or receipt.get("api_checks") != {
             "strategy_pool": "PASS", "formal_pool": "PASS",
         }
@@ -291,6 +307,11 @@ def _validated_pool(
         dict(item) for item in (pool.get("items") or [])
         if isinstance(item, Mapping) and item.get("is_strategy_candidate") is True
     ]
+    items_match = (
+        bool(items)
+        if strategy_status == "ACTIVE"
+        else (not items and context.get("decision_status") == "EMPTY")
+    )
     if (
         run.get("status") != "COMPLETED"
         or context.get("run_status") != "COMPLETED"
@@ -307,7 +328,7 @@ def _validated_pool(
         != governance_hash
         or not evidence_as_of
         or not knowledge_cutoff_at
-        or not items
+        or not items_match
     ):
         raise FinalPoolDeliveryBlocked(
             f"canonical governance pool is empty, incomplete, or drifted for {trade_date}"
@@ -397,16 +418,32 @@ def _validated_pool(
 
     ticket = ticket_loader(trade_date, analysis_run_uid, build_sha, ticket_hash)
     ticket_rows = ticket.get("data") if isinstance(ticket, Mapping) else None
+    raw_ticket_total = ticket.get("total") if isinstance(ticket, Mapping) else None
+    try:
+        ticket_total = int(raw_ticket_total) if raw_ticket_total is not None else -1
+    except (TypeError, ValueError):
+        ticket_total = -1
+    ticket_count_ok = (
+        isinstance(ticket_rows, list)
+        and ticket_total == len(ticket_rows)
+        and (
+            (formal_status == "ACTIVE" and len(ticket_rows) == formal_count > 0)
+            or (
+                formal_status == "EMPTY"
+                and len(ticket_rows) == 0
+                and str(ticket.get("publication_status") or "").upper()
+                == "VERIFIED_EMPTY"
+            )
+        )
+    )
     if (
-        not isinstance(ticket_rows, list)
-        or not ticket_rows
+        not ticket_count_ok
         or ticket.get("identity_verified") is not True
         or ticket.get("data_status") != "READY"
         or str(ticket.get("date") or "")[:10] != trade_date
         or str(ticket.get("run_uid") or "").lower() != analysis_run_uid
         or str(ticket.get("build_sha") or "").lower() != build_sha
         or str(ticket.get("canonical_pool_sha256") or "").lower() != ticket_hash
-        or int(ticket.get("total") or -1) != len(ticket_rows)
     ):
         raise FinalPoolDeliveryBlocked(
             f"exact ticket-pool API identity is empty or drifted for {trade_date}"
@@ -444,6 +481,8 @@ def _validated_pool(
         "schema": FINAL_POOL_DELIVERY_SCHEMA,
         "trade_date": trade_date,
         "execution_session_date": execution_session,
+        "delivery_status": receipt_status,
+        "pool_status": strategy_status,
         "governance_run_uid": governance_run_uid,
         "analysis_run_uid": analysis_run_uid,
         "build_sha": build_sha,
@@ -466,12 +505,18 @@ def _validated_pool(
         "automatic_real_order_submission": False,
         "real_order_authority": False,
     }
+    degradations = [
+        dict(entry) for entry in (receipt.get("degradations") or [])
+        if isinstance(entry, Mapping)
+    ]
     return {
         "identity": identity,
         "pool": pool,
+        "run": run,
         "items": items,
         "gate": gate,
         "ticket_total": len(ticket_rows),
+        "degradations": degradations,
     }
 
 
@@ -529,9 +574,33 @@ def build_final_pool_markdown(prepared: Mapping[str, Any]) -> str:
             else "> 证据模式=目标日实时/既有PIT（非历史重建）  "
         ),
         f"> 盘后候选={len(items)}；精确出票={prepared.get('ticket_total')}；"
+        f"交付状态={_display(identity.get('delivery_status'))}；"
         f"竞价状态={_display(gate.get('status'))}；"
         "automatic_substitution=false",
     ]
+    degradations = [
+        dict(entry) for entry in (prepared.get("degradations") or [])
+        if isinstance(entry, Mapping)
+    ]
+    if degradations:
+        summary = "；".join(
+            f"{_display(entry.get('reason_code'))}({entry.get('count', 0)})"
+            for entry in degradations[:5]
+        )
+        lines.append(f"> ⚠️ 降级说明：{summary}")
+    if not items:
+        run_info = dict(prepared.get("run") or {})
+        regime = (
+            run_info.get("dominant_regime")
+            or (run_info.get("regime") or {}).get("dominant_state")
+        )
+        risk_cap = run_info.get("risk_asset_cap")
+        lines.extend([
+            "",
+            "### 📭 今日已验证空仓（0 只候选）",
+            f"- 市场状态：dominant_regime={_display(regime)}；risk_asset_cap={_display(risk_cap)}",
+            f"- 说明：盘后策略票池（{len(items)} 只）与精确出票池（{prepared.get('ticket_total')} 只）均已通过完整性校验；今日策略池无新增买入候选。",
+        ])
     for item in items:
         code = str(item.get("stock_code") or "").zfill(6)
         action = dict(item.get("action_plan") or {})

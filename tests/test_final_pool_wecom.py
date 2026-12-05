@@ -187,7 +187,7 @@ def test_final_pool_uses_attested_actual_producer_build_after_linux_release(monk
         )
 
 
-def test_two_exact_sessions_are_validated_before_complete_pool_delivery():
+def test_target_session_is_validated_and_delivered_without_prior_day_blocker():
     engine = _engine()
     calls = []
 
@@ -201,11 +201,16 @@ def test_two_exact_sessions_are_validated_before_complete_pool_delivery():
             content_sha256=str(len(calls)) * 64,
         )
 
+    def receipt_loader(_engine, *, trade_date: str):
+        if trade_date == "2026-09-01":
+            return {"session": {"trade_date": trade_date, "status": "RUNNING"}, "receipt": None}
+        return _receipt(trade_date)
+
     result = sender.send_final_pool_batch(
         engine,
         target_trade_date="2026-09-02",
         now=datetime(2026, 9, 4, 1, 0),
-        receipt_loader=lambda _engine, *, trade_date: _receipt(trade_date),
+        receipt_loader=receipt_loader,
         canonical_loader=_canonical,
         ticket_loader=_ticket,
         gate_loader=_gate,
@@ -214,25 +219,27 @@ def test_two_exact_sessions_are_validated_before_complete_pool_delivery():
     )
 
     assert result["status"] == "SUCCEEDED"
-    assert result["covered_trade_dates"] == ["2026-09-01", "2026-09-02"]
-    assert result["delivery_count"] == 2
-    assert len(calls) == 2
+    assert result["covered_trade_dates"] == ["2026-09-02"]
+    assert result["delivery_count"] == 1
+    assert len(calls) == 1
     content, kwargs = calls[0]
     for required in (
         "盘后 #1", "竞价 #1", "dynamic_role=LEADER", "theme=银行",
         "buy_range=10.1~10.3", "reference=10.2", "protective_stop=9.8",
         "valid_until=2026-09-03 09:25:59", "gate=CONFIRMED",
-        "action=BUY_CANDIDATE", "quote_at=2026-09-02 09:25:30",
+        "action=BUY_CANDIDATE", "quote_at=2026-09-03 09:25:30",
         "alternative_set=[000002 万科A(OTHER_SCENARIO)]",
         "automatic_substitution=false",
     ):
         assert required in content
     identity = kwargs["audit_identity"]
-    assert identity["governance_run_uid"] == "a" * 32
-    assert identity["analysis_run_uid"] == "d" * 32
+    assert identity["governance_run_uid"] == "b" * 32
+    assert identity["analysis_run_uid"] == "e" * 32
     assert identity["build_sha"] == "c" * 40
     assert identity["canonical_pool_sha256"] == "9" * 64
     assert identity["gate_hash"] == "8" * 64
+    assert identity["delivery_status"] == "PASS"
+    assert identity["pool_status"] == "ACTIVE"
     assert kwargs["idempotency_key"]
 
 
@@ -277,7 +284,7 @@ def test_sender_batch_replay_is_idempotent_across_calls(monkeypatch):
     first = sender.send_final_pool_batch(engine, **kwargs)
     second = sender.send_final_pool_batch(engine, **kwargs)
 
-    assert len(outbound) == 2
+    assert len(outbound) == 1
     assert [item["delivery_id"] for item in first["deliveries"]] == [
         item["delivery_id"] for item in second["deliveries"]
     ]
@@ -287,7 +294,7 @@ def test_sender_batch_replay_is_idempotent_across_calls(monkeypatch):
         assert connection.execute(text(
             "SELECT COUNT(*) FROM sys_wecom_delivery_receipt "
             "WHERE delivery_kind='final_pool' AND status='SUCCEEDED'"
-        )).scalar_one() == 2
+        )).scalar_one() == 1
 
 
 def test_reconstructed_pool_is_explicitly_marked_and_bound_to_receipt():
@@ -316,7 +323,7 @@ def test_reconstructed_pool_is_explicitly_marked_and_bound_to_receipt():
         webhook_url="https://example.invalid/webhook",
     )
 
-    assert len(calls) == 2
+    assert len(calls) == 1
     assert all("历史重建证据，不代表目标日实时产出" in call[0] for call in calls)
     assert all(
         delivery["retrospective_reconstruction"] is True
@@ -422,3 +429,92 @@ def test_empty_or_unfinished_canonical_pool_never_sends(mode):
             webhook_url="https://example.invalid/webhook",
         )
     assert calls == []
+
+
+def test_degraded_verified_empty_defensive_pool_delivers_cleanly_and_checks_ticket_status():
+    engine = _engine()
+    calls = []
+
+    def degraded_empty_receipt(_engine, *, trade_date: str):
+        rec = _receipt(trade_date)
+        rec["session"]["status"] = "DEGRADED"
+        rec["receipt"]["status"] = "DEGRADED"
+        rec["receipt"]["strategy_pool"] = {"status": "EMPTY", "count": 0, "root": "f" * 64}
+        rec["receipt"]["formal_pool"] = {"status": "EMPTY", "count": 0, "root": "9" * 64}
+        rec["receipt"]["degradations"] = [{"reason_code": "STOCK_FINANCE_DATA_EXCLUDED", "count": 1}]
+        return rec
+
+    def empty_canonical(day: str):
+        payload = _canonical(day)
+        payload["context"]["decision_status"] = "EMPTY"
+        payload["run"]["dominant_regime"] = "extreme_event"
+        payload["run"]["risk_asset_cap"] = 0.0
+        payload["pool"]["items"] = []
+        return payload
+
+    def empty_ticket(day: str, run_uid: str, build_sha: str, pool_hash: str):
+        return {
+            "date": day,
+            "data": [],
+            "total": 0,
+            "identity_verified": True,
+            "data_status": "READY",
+            "publication_status": "VERIFIED_EMPTY",
+            "run_uid": run_uid,
+            "build_sha": build_sha,
+            "canonical_pool_sha256": pool_hash,
+        }
+
+    def empty_gate(_engine, pool, *, execution_session: str, now: datetime):
+        gate = _gate(_engine, pool, execution_session=execution_session, now=now)
+        gate["assessments"] = []
+        return gate
+
+    def deliver(_url, content, **kwargs):
+        calls.append((content, kwargs))
+        return DeliveryResult(
+            delivery_id="delivery-empty-1",
+            success=True,
+            segment_count=1,
+            delivered_count=1,
+            content_sha256="5" * 64,
+        )
+
+    result = sender.send_final_pool_batch(
+        engine,
+        target_trade_date="2026-09-02",
+        now=datetime(2026, 9, 4, 1, 0),
+        receipt_loader=degraded_empty_receipt,
+        canonical_loader=empty_canonical,
+        ticket_loader=empty_ticket,
+        gate_loader=empty_gate,
+        delivery_fn=deliver,
+        webhook_url="https://example.invalid/webhook",
+    )
+    assert result["status"] == "SUCCEEDED"
+    assert result["delivery_count"] == 1
+    assert result["deliveries"][0]["delivery_status"] == "DEGRADED"
+    assert result["deliveries"][0]["pool_status"] == "EMPTY"
+    content = calls[0][0]
+    assert "交付状态=DEGRADED" in content
+    assert "STOCK_FINANCE_DATA_EXCLUDED(1)" in content
+    assert "今日已验证空仓（0 只候选）" in content
+    assert "dominant_regime=extreme_event" in content
+
+    def unverified_empty_ticket(day: str, run_uid: str, build_sha: str, pool_hash: str):
+        payload = empty_ticket(day, run_uid, build_sha, pool_hash)
+        payload["publication_status"] = "UNAVAILABLE"
+        return payload
+
+    with pytest.raises(sender.FinalPoolDeliveryBlocked):
+        sender.send_final_pool_batch(
+            engine,
+            target_trade_date="2026-09-02",
+            now=datetime(2026, 9, 4, 1, 0),
+            receipt_loader=degraded_empty_receipt,
+            canonical_loader=empty_canonical,
+            ticket_loader=unverified_empty_ticket,
+            gate_loader=empty_gate,
+            delivery_fn=deliver,
+            webhook_url="https://example.invalid/webhook",
+        )
