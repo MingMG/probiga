@@ -3953,7 +3953,7 @@ shift
             },
             "scheduler_task_history_physical_schema": {
                 "table": "st_scheduled_task_history",
-                "required_index_count": 3,
+                "required_index_count": 6,
                 "physical_contract_verified": True,
                 "runtime_ddl_required": False,
                 "read_only": True,

@@ -14,6 +14,9 @@ def _index_shapes():
         (True, ("id",)),
         (True, ("run_uid",)),
         (False, ("task_id", "run_at")),
+        (False, ("status", "id", "run_uid")),
+        (False, ("scheduler_instance_id", "status")),
+        (False, ("run_at",)),
     }
 
 
@@ -140,7 +143,66 @@ def test_privileged_history_migration_upgrades_legacy_shape() -> None:
     assert any("MODIFY COLUMN RUN_UID" in sql for sql in statements)
     assert any("ADD UNIQUE INDEX" in sql for sql in statements)
     assert any("ADD INDEX" in sql and "`TASK_ID`, `RUN_AT`" in sql for sql in statements)
+    assert any("ADD INDEX" in sql and "`STATUS`, `ID`, `RUN_UID`" in sql for sql in statements)
+    assert any("ADD INDEX" in sql and "`SCHEDULER_INSTANCE_ID`, `STATUS`" in sql for sql in statements)
+    assert any("ADD INDEX" in sql and "`RUN_AT`" in sql for sql in statements)
     assert "run_uid" in result["added_columns"]
+
+
+def test_privileged_history_migration_adds_covering_indexes_in_single_alter() -> None:
+    engine = MagicMock()
+    connection = engine.begin.return_value.__enter__.return_value
+    connection.execute.return_value.first.return_value = None
+    legacy_three_indexes = {
+        (True, ("id",)),
+        (True, ("run_uid",)),
+        (False, ("task_id", "run_at")),
+    }
+    with patch.object(
+        history_schema,
+        "_columns",
+        return_value=set(history_schema.REQUIRED_COLUMNS),
+    ), patch.object(
+        history_schema,
+        "_audit_column_contract",
+        return_value={
+            "run_uid": {"is_nullable": "NO", "default": None},
+            "trigger_source": {"is_nullable": "NO", "default": "scheduled"},
+        },
+    ), patch.object(
+        history_schema,
+        "_index_inventory",
+        return_value=(
+            legacy_three_indexes,
+            {"PRIMARY", "uk_scheduled_task_history_run_uid", "idx_scheduled_task_history_task_run"},
+        ),
+    ), patch.object(
+        history_schema,
+        "validate_scheduler_task_history_schema",
+        return_value={
+            "table": history_schema.TABLE_NAME,
+            "required_index_count": 6,
+            "physical_contract_verified": True,
+            "runtime_ddl_required": False,
+            "read_only": True,
+        },
+    ):
+        result = history_schema.migrate_scheduler_task_history(engine)
+
+    alter_statements = [
+        str(call.args[0])
+        for call in connection.execute.call_args_list
+        if "ALTER TABLE" in str(call.args[0]).upper()
+    ]
+    assert len(alter_statements) == 1
+    assert "`idx_scheduled_task_history_status_id` (`status`, `id`, `run_uid`)" in alter_statements[0]
+    assert "`idx_scheduled_task_history_instance_status` (`scheduler_instance_id`, `status`)" in alter_statements[0]
+    assert "`idx_scheduled_task_history_run_at` (`run_at`)" in alter_statements[0]
+    assert result["added_indexes"] == [
+        "idx_scheduled_task_history_instance_status",
+        "idx_scheduled_task_history_run_at",
+        "idx_scheduled_task_history_status_id",
+    ]
 
 
 def test_runtime_account_cannot_invoke_privileged_history_migration() -> None:

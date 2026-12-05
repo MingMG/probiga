@@ -527,7 +527,7 @@ def _resume_payload() -> dict[str, Any]:
             "scheduler_task_history_schema": {
                 "table": "st_scheduled_task_history",
                 "status": "ok",
-                "required_index_count": 3,
+                "required_index_count": 6,
                 "physical_contract_verified": True,
                 "runtime_ddl_required": False,
                 "runtime_validation": {
@@ -536,7 +536,7 @@ def _resume_payload() -> dict[str, Any]:
             },
             "scheduler_task_history_runtime_schema": {
                 "table": "st_scheduled_task_history",
-                "required_index_count": 3,
+                "required_index_count": 6,
                 "physical_contract_verified": True,
                 "runtime_ddl_required": False,
                 "read_only": True,
@@ -622,7 +622,7 @@ def _preflight_payload() -> dict[str, Any]:
                 "status": "READY",
                 "runtime_ddl_required": False,
                 "read_only": True,
-                "required_index_count": 3,
+                "required_index_count": 6,
                 "physical_contract_verified": True,
             },
             "runtime_schema_bundle": _runtime_bundle_preflight(),
