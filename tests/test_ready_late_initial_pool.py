@@ -656,4 +656,44 @@ def test_signed_live_cninfo_date_only_event_allows_capture_over_30_minutes_befor
         signed_event_received_at=batch_received,
     )
     assert early is None and early_reason == "PIT_EVENT_LIVE_CAPTURE_WINDOW_EXCEEDED"
+
+    # Also verify the full load_event_facts path with _SignedLiveEventSelection.
+    from types import MappingProxyType
+    source_rows = [{"stock_code": "000008", "event_key": "cninfo:live-000008-20261204"}]
+    cov = pit_facts.append_source_coverage(
+        engine, fact_kind="event", stock_code="000008",
+        window_start=date(2026, 11, 4), window_end=date(2026, 12, 4),
+        known_at=batch_received, received_at=batch_received, covered_through_at=batch_received,
+        watermark_kind="CAPTURED_AT",
+        watermark_evidence={"provider": pit_facts.CNINFO_EVENT_SOURCE},
+        source_rows=source_rows,
+        fact_bindings=[{"revision_id": rev.revision_id, "content_hash": rev.content_hash}],
+        source=pit_facts.CNINFO_EVENT_SOURCE, batch_id="cninfo-ann-20261204T183125-test",
+    )
+    with engine.connect() as conn:
+        cov_row = dict(conn.execute(text("SELECT * FROM st_pit_source_coverage WHERE coverage_id=:id"), {"id": cov.coverage_id}).mappings().one())
+    live_sel = pit_facts._SignedLiveEventSelection(
+        engine=engine, decision_at=decision, window_start=date(2026, 11, 4), window_end=date(2026, 12, 4),
+        batch=MappingProxyType({
+            "batch_id": "cninfo-ann-20261204T183125-test",
+            "batch_root_hash": "a" * 64,
+            "source": pit_facts.CNINFO_EVENT_SOURCE,
+            "mode": "validate-existing-complete-batch",
+            "fact_cutoff_at": query_started.isoformat(),
+            "received_at": batch_received.isoformat(),
+            "window_start": "2026-11-04",
+            "window_end": "2026-12-04",
+        }),
+        members=MappingProxyType({"000008": (MappingProxyType(cov_row), True)}),
+        completion_at=batch_received + timedelta(minutes=5),
+        bindings=MappingProxyType({"000008": (MappingProxyType({"revision_id": rev.revision_id, "content_hash": rev.content_hash}),)}),
+    )
+    loaded = pit_facts.load_event_facts(
+        engine, codes=["000008"], decision_at=decision, fact_cutoff_at=query_started,
+        start_date=date(2026, 11, 4), end_date=date(2026, 12, 4), require_qmt_complete_batch=True,
+        historical_selection=pit_facts.HistoricalEventRead(selection=live_sel, fact_cutoff_at=query_started),
+    )
+    assert loaded.status_for("000008") == pit_facts.PIT_AVAILABLE
+    assert len(loaded.facts["000008"]) == 1
+    assert loaded.facts["000008"][0]["event_revision_id"] == rev.revision_id
     engine.dispose()

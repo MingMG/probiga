@@ -7905,6 +7905,14 @@ def load_event_facts(
                 if stage is not None and not received <= _row_datetime(stage["completed_at"]) <= decision:
                     raise ValueError("signed historical announcement completion frontier differs")
                 signed_event_received_at = received
+            elif (
+                isinstance(selection, _SignedLiveEventSelection)
+                and event_batch.get("source") == CNINFO_EVENT_SOURCE
+            ):
+                received = _row_datetime(event_batch.get("received_at"))
+                if not fact_cutoff <= received <= selection.completion_at <= decision:
+                    raise ValueError("signed live announcement knowledge frontier differs")
+                signed_event_received_at = received
             rows, bound_ids = _query_bound_event_revisions(engine, selection, bound_bindings)
         else:
             rows = _query_revisions(
