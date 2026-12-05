@@ -6682,6 +6682,56 @@ def test_daily_recovery_nonretryable_receipt_rejects_running_session_status():
         )
 
 
+def test_daily_recovery_accepts_preserved_degraded_receipt_with_newer_latest_generation():
+    preserved = _blocked_daily_session_row("2026-09-03", "b" * 40)
+    payload = json.loads(str(preserved["receipt_json"]))
+    payload.pop("receipt_sha256")
+    payload.update({
+        "status": "DEGRADED",
+        "retryable": False,
+        "blocking_stage": None,
+        "error_code": None,
+        "error_detail": None,
+        "degradations": [{"reason_code": "STOCK_FINANCE_DATA_EXCLUDED", "count": 1}],
+        "generation": 4,
+    })
+    source_receipt = {
+        key: value for key, value in payload.items()
+        if key not in {"generation", "receipt_uid"}
+    }
+    receipt_uid = scheduler_runtime.canonical_sha256({
+        "session_uid": preserved["session_uid"],
+        "generation": 4,
+        "scheduler_run_uid": payload["scheduler_run_uid"],
+        "receipt_sha256": scheduler_runtime.canonical_sha256(source_receipt),
+    })
+    payload["receipt_uid"] = receipt_uid
+    final_sha = scheduler_runtime.canonical_sha256(payload)
+    preserved.update({
+        "status": "DEGRADED",
+        "latest_generation": 5,
+        "canonical_receipt_uid": receipt_uid,
+        "stored_receipt_uid": receipt_uid,
+        "receipt_generation": 4,
+        "stored_receipt_status": "DEGRADED",
+        "stored_retryable": 0,
+        "receipt_json": json.dumps({**payload, "receipt_sha256": final_sha}),
+        "stored_receipt_sha256": final_sha,
+    })
+    validated = scheduler_runtime._validated_daily_recovery_session(preserved)
+    assert validated["status"] == "DEGRADED"
+    assert scheduler_runtime._select_daily_result_recovery_target(
+        ["2026-09-01", "2026-09-02", "2026-09-03"],
+        latest_target="2026-09-03",
+        current_build_sha="b" * 40,
+        session_rows=[preserved],
+    ) == "2026-09-03"
+
+    regressed = {**preserved, "latest_generation": 3}
+    with pytest.raises(RuntimeError, match="receipt seal"):
+        scheduler_runtime._validated_daily_recovery_session(regressed)
+
+
 def test_daily_recovery_receipt_rejects_hash_valid_trade_date_suffix():
     drifted = _blocked_daily_session_row("2026-09-03", "b" * 40)
     payload = json.loads(str(drifted["receipt_json"]))
