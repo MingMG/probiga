@@ -216,6 +216,7 @@ _CONTRACT_PYTHON_FILES = (
     "server/common/scheduler_args.py",
     "server/common/scheduler_runtime_health.py",
     "server/common/scheduler_script_policy.py",
+    "server/common/scheduler_task_history_schema.py",
     "server/common/scheduler_task_retirement.py",
     "server/common/scheduler_tasks.py",
     "server/common/scheduler_validation.py",
