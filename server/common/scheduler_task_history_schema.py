@@ -58,7 +58,19 @@ _REQUIRED_INDEX_SHAPES = {
     (True, ("id",)),
     (True, ("run_uid",)),
     (False, ("task_id", "run_at")),
+    (False, ("status", "id", "run_uid")),
+    (False, ("scheduler_instance_id", "status")),
+    (False, ("run_at",)),
 }
+_REQUIRED_SECONDARY_INDEXES = (
+    ("idx_scheduled_task_history_task_run", ("task_id", "run_at")),
+    ("idx_scheduled_task_history_status_id", ("status", "id", "run_uid")),
+    (
+        "idx_scheduled_task_history_instance_status",
+        ("scheduler_instance_id", "status"),
+    ),
+    ("idx_scheduled_task_history_run_at", ("run_at",)),
+)
 
 
 def scheduler_task_history_trigger_ddl_statements() -> tuple[str, ...]:
@@ -198,10 +210,7 @@ def validate_scheduler_task_history_schema(engine) -> dict[str, Any]:
         shape
         for shape in _REQUIRED_INDEX_SHAPES
         if shape not in index_shapes
-        and not (
-            shape == (False, ("task_id", "run_at"))
-            and (True, ("task_id", "run_at")) in index_shapes
-        )
+        and not (shape[0] is False and (True, shape[1]) in index_shapes)
     )
     if missing_columns or missing_indexes:
         raise RuntimeError(
@@ -238,7 +247,10 @@ def migrate_scheduler_task_history(engine) -> dict[str, Any]:
                 "build_sha CHAR(40) NULL, "
                 "trigger_source VARCHAR(32) NOT NULL DEFAULT 'scheduled', "
                 "UNIQUE KEY uk_scheduled_task_history_run_uid (run_uid), "
-                "KEY idx_scheduled_task_history_task_run (task_id, run_at)"
+                "KEY idx_scheduled_task_history_task_run (task_id, run_at), "
+                "KEY idx_scheduled_task_history_status_id (status, id, run_uid), "
+                "KEY idx_scheduled_task_history_instance_status (scheduler_instance_id, status), "
+                "KEY idx_scheduled_task_history_run_at (run_at)"
                 ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 "
                 "COLLATE=utf8mb4_unicode_ci"
             )
@@ -332,24 +344,25 @@ def migrate_scheduler_task_history(engine) -> dict[str, Any]:
                 )
             )
             added_indexes.append(name)
-        if not any(
-            shape in index_shapes
-            for shape in (
-                (False, ("task_id", "run_at")),
-                (True, ("task_id", "run_at")),
-            )
-        ):
-            name = _available_index_name(
-                used_names,
-                "idx_scheduled_task_history_task_run",
-            )
+        secondary_clauses: list[str] = []
+        for preferred_name, columns in _REQUIRED_SECONDARY_INDEXES:
+            if any(
+                shape in index_shapes
+                for shape in ((False, columns), (True, columns))
+            ):
+                continue
+            name = _available_index_name(used_names, preferred_name)
+            cols_sql = ", ".join(f"`{col}`" for col in columns)
+            secondary_clauses.append(f"ADD INDEX `{name}` ({cols_sql})")
+            added_indexes.append(name)
+        if secondary_clauses:
+            # Combine all missing secondary indexes into one table scan.
             connection.execute(
                 text(
-                    f"ALTER TABLE {TABLE_NAME} ADD INDEX "
-                    f"`{name}` (`task_id`, `run_at`)"
+                    f"ALTER TABLE {TABLE_NAME} "
+                    + ", ".join(secondary_clauses)
                 )
             )
-            added_indexes.append(name)
 
     validated = validate_scheduler_task_history_schema(engine)
     return {

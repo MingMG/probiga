@@ -4447,7 +4447,7 @@ valid = valid and (
     and isinstance(scheduler_task_history_detail, dict)
     and scheduler_task_history_detail.get("table")
     == "st_scheduled_task_history"
-    and scheduler_task_history_detail.get("required_index_count") == 3
+    and scheduler_task_history_detail.get("required_index_count") == 6
     and scheduler_task_history_detail.get("physical_contract_verified") is True
     and scheduler_task_history_detail.get("runtime_ddl_required") is False
     and scheduler_task_history_detail.get("read_only") is True
@@ -8713,7 +8713,7 @@ scheduler_history_exact = (
     isinstance(scheduler_history, dict)
     and scheduler_history.get("table") == "st_scheduled_task_history"
     and scheduler_history.get("status") == "ok"
-    and scheduler_history.get("required_index_count") == 3
+    and scheduler_history.get("required_index_count") == 6
     and scheduler_history.get("physical_contract_verified") is True
     and scheduler_history.get("runtime_ddl_required") is False
     and isinstance(scheduler_history.get("runtime_validation"), dict)
@@ -8723,7 +8723,7 @@ scheduler_history_exact = (
     and isinstance(scheduler_history_runtime, dict)
     and scheduler_history_runtime.get("table")
     == "st_scheduled_task_history"
-    and scheduler_history_runtime.get("required_index_count") == 3
+    and scheduler_history_runtime.get("required_index_count") == 6
     and scheduler_history_runtime.get("physical_contract_verified") is True
     and scheduler_history_runtime.get("runtime_ddl_required") is False
     and scheduler_history_runtime.get("read_only") is True
@@ -9153,7 +9153,7 @@ scheduler_history_exact = (
     and (
         scheduler_history.get("status") == "MIGRATION_REQUIRED"
         or (
-            scheduler_history.get("required_index_count") == 3
+            scheduler_history.get("required_index_count") == 6
             and scheduler_history.get("physical_contract_verified") is True
         )
     )
