@@ -406,3 +406,57 @@ def test_historical_identity_bounded_primary_reads_and_verified_reuse():
             driver.set_progress_handler(None, 0)
             event.remove(c, 'before_cursor_execute', budget)
     engine.dispose()
+
+
+def test_retained_qmt_datadir_native_evidence_reads_sm_stock_kline_and_excludes_suspended(monkeypatch):
+    from types import SimpleNamespace
+    from server.common import qmt_datadir_daily_coverage, verified_daily_market_truth as truth_mod
+    from server.db.formal_analysis_schema import privileged_migrate_formal_analysis_schema
+    from server.engine import strategy_price_backtest as price
+
+    engine = create_engine('sqlite://')
+    privileged_migrate_formal_analysis_schema(engine)
+    day = '2026-09-28'
+    cutoff = '2026-12-05 14:49:03'
+    manifest_hash = 'a' * 64
+    catalog = SimpleNamespace(
+        batch_id='cat-0928', manifest_hash='c' * 64, member_set_hash='d' * 64,
+        eligible_codes=lambda _day: ['000001', '000002', '000016'],
+    )
+    manifest = {
+        'run_id': 'qdd_0928', 'manifest_hash': manifest_hash, 'trade_date': day,
+        'captured_at': '2026-11-19 09:14:35',
+        'catalog_batch_id': 'cat-0928', 'catalog_manifest_hash': 'c' * 64,
+        'entities': [
+            {'stock_code': '000001', 'classification': 'TRADED', 'evidence': {
+                'stock_code': '000001', 'trade_date': day, 'open': '10', 'high': '11', 'low': '9',
+                'close': '10.5', 'pre_close': '10', 'volume': '1000', 'amount': '10500',
+            }},
+            {'stock_code': '000002', 'classification': 'TRADED', 'evidence': {
+                'stock_code': '000002', 'trade_date': day, 'open': '20', 'high': '21', 'low': '19',
+                'close': '20.5', 'pre_close': '20', 'volume': '2000', 'amount': '41000',
+            }},
+            {'stock_code': '000016', 'classification': 'SUSPENDED', 'evidence': {}},
+        ],
+    }
+    receipt = {
+        'dataset': 'stock_daily_native_evidence', 'trade_date': day, 'status': 'COMPLETE',
+        'run_id': 'qdd_0928', 'row_count': 2, 'code_count': 2, 'finished_at': '2026-11-19 09:18:02',
+        'detail': {'row_hash': 'b' * 64, 'coverage': 1.0, 'full_market_manifest_hash': manifest_hash},
+    }
+    monkeypatch.setattr(truth_mod, 'load_stock_catalog', lambda *_a, **_k: catalog)
+    monkeypatch.setattr(qmt_datadir_daily_coverage, 'load_daily_manifest', lambda *_a, **_k: None)
+    monkeypatch.setattr(qmt_datadir_daily_coverage, 'load_daily_native_evidence', lambda *_a, **_k: (manifest, receipt))
+    with engine.begin() as c:
+        c.execute(text('CREATE TABLE qmt_kline_attestation_run(run_id TEXT,provider TEXT,status TEXT,start_date TEXT,end_date TEXT,finished_at TEXT,target_rows INT,matched_rows INT,missing_qmt_rows INT,mismatched_rows INT,tolerance_json TEXT)'))
+        c.execute(text('CREATE TABLE qmt_stock_catalog_member(batch_id TEXT,stock_code TEXT,instrument_type TEXT,list_date TEXT,expire_date TEXT)'))
+        for code in ('000001', '000002', '000016'):
+            c.execute(text("INSERT INTO qmt_stock_catalog_member VALUES('cat-0928',:code,'STOCK','2020-01-01',NULL)"), {'code': code})
+        c.execute(text('CREATE TABLE sm_stock_kline(id INTEGER PRIMARY KEY,stock_code TEXT,trade_date TEXT,k_type INT,adjust_type INT,received_at TEXT,open REAL,high REAL,low REAL,close REAL,pre_close REAL,volume REAL,amount REAL)'))
+        for code in ('000001', '000002'):
+            c.execute(text("INSERT INTO sm_stock_kline(stock_code,trade_date,k_type,adjust_type,received_at,open,high,low,close,pre_close,volume,amount) VALUES(:code,:day,1,0,'2026-11-19 09:15:00',10,11,9,10.5,10,1000,10500)"), {'code': code, 'day': day})
+        part = price._validate_group(c, {'sessions': [day], 'sources': {day: 'QMT_RETAINED'}}, cutoff)
+        assert part['proofs'][day]['provider'] == 'qmt_datadir'
+        rows = price._read_bars(c, [day], {day: part}, cutoff)
+        assert [r['stock_code'] for r in rows] == ['000001', '000002']
+    engine.dispose()

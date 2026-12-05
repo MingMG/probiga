@@ -2610,13 +2610,20 @@ def _latest_revision_for_fact_cutoff(
                 fact_cutoff_at=fact_cutoff_at, decision_at=decision_at, known_at=known,
             )
             or (
-                # A signed CNINFO day-end reconstruction proves the provider's
-                # date and the actual knowledge time, without inventing a time.
+                # A signed CNINFO day-end reconstruction or same-day live capture
+                # proves the provider's date and actual knowledge time without inventing a clock.
                 fact_kind == "event"
                 and row.get("source") == CNINFO_EVENT_SOURCE
                 and signed_event_received_at is not None
-                and datetime.combine(source_date, datetime.max.time()) <= fact_cutoff_at
                 and known <= signed_event_received_at <= decision_at
+                and (
+                    datetime.combine(source_date, datetime.max.time()) <= fact_cutoff_at
+                    or (
+                        fact_cutoff_at <= known
+                        and source_date == fact_cutoff_at.date()
+                        and signed_event_received_at - fact_cutoff_at <= timedelta(hours=3)
+                    )
+                )
             )
         ):
             reason = f"PIT_{fact_kind.upper()}_LIVE_CAPTURE_WINDOW_EXCEEDED"

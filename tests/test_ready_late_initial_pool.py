@@ -621,3 +621,39 @@ def test_signed_cninfo_reconstruction_is_usable_only_after_actual_completion(
     not_head = read_facts(replace(event_reads[0], selection=selected))
     assert not_head.status_for("600000") == pit_facts.PIT_NO_ROWS
     assert "600000" not in not_head.coverage_by_code
+
+
+def test_signed_live_cninfo_date_only_event_allows_capture_over_30_minutes_before_decision():
+    from sqlalchemy import create_engine, text
+
+    engine = create_engine("sqlite://")
+    pit_facts.ensure_pit_fact_schema(engine)
+    query_started = datetime(2026, 12, 4, 18, 31, 25, 736135)
+    batch_received = datetime(2026, 12, 4, 19, 10, 43, 712298)
+    decision = datetime(2026, 12, 5, 12, 38, 52)
+    rev = pit_facts.append_event_revision(
+        engine,
+        {"stock_code": "000008", "event_key": "cninfo:live-000008-20261204",
+         "event_date": "2026-12-04", "published_at": None, "source_published_text": "2026-12-04",
+         "title": "Same-day CNINFO live notice"},
+        known_at=batch_received, received_at=batch_received,
+        source=pit_facts.CNINFO_EVENT_SOURCE, batch_id="cninfo-ann-20261204T183125-test",
+    )
+    with engine.connect() as conn:
+        row = dict(conn.execute(text("SELECT * FROM st_pit_event_revision WHERE revision_id=:id"), {"id": rev.revision_id}).mappings().one())
+    selected, reason = pit_facts._latest_revision_for_fact_cutoff(
+        [row], fact_kind="event", fact_cutoff_at=query_started, decision_at=decision,
+        signed_event_received_at=batch_received,
+    )
+    assert selected is not None and selected["revision_id"] == rev.revision_id and reason == ""
+    blocked, blocked_reason = pit_facts._latest_revision_for_fact_cutoff(
+        [row], fact_kind="event", fact_cutoff_at=datetime(2026, 12, 4, 10, 0, 0), decision_at=decision,
+        signed_event_received_at=batch_received,
+    )
+    assert blocked is None and blocked_reason == "PIT_EVENT_LIVE_CAPTURE_WINDOW_EXCEEDED"
+    early, early_reason = pit_facts._latest_revision_for_fact_cutoff(
+        [row], fact_kind="event", fact_cutoff_at=query_started, decision_at=datetime(2026, 12, 4, 18, 50, 0),
+        signed_event_received_at=batch_received,
+    )
+    assert early is None and early_reason == "PIT_EVENT_LIVE_CAPTURE_WINDOW_EXCEEDED"
+    engine.dispose()

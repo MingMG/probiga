@@ -315,3 +315,58 @@ def test_later_finance_slot_materializes_only_changed_report_binding(tmp_path):
         """), {"id": new_member["coverage_id"], "tampered": "a" * 64})
     with pytest.raises(ValueError, match="FACT_SET_DIFFERS"):
         load_sealed_finance_facts(engine, **second_slot, formal_store=store, formal_generation_sha256="4" * 64)
+
+
+def test_sealed_finance_read_batches_checkpoint_io_and_flushes_on_mid_window_error(tmp_path, monkeypatch):
+    engine = _engine()
+    _install_finance_test_catalog(engine)
+    _install_prior_finance_coverage(engine)
+    target = date(2026, 8, 30)
+    cutoff = datetime(2026, 8, 30, 1, 30)
+    decision = datetime(2026, 8, 30, 1, 45)
+    codes = ["000001", "002731"]
+    seal = pit.append_finance_atomic_batch_seal(engine, as_of_date=target, completed_known_at=cutoff)
+    verified = pit.load_finance_atomic_batch_seal(
+        engine, codes=codes, decision_at=decision, as_of_date=target, seal_coverage_id=seal["seal_coverage_id"],
+    )
+    selection = pit.SealedFinanceInputs(
+        engine=engine, decision_at=decision, fact_cutoff_at=cutoff, as_of_date=target,
+        seal_id=verified["seal_coverage_id"], batch_root_sha256=verified["batch_root_sha256"],
+        members=verified["members"], exclusions={},
+    )
+    store = _formal_store(tmp_path)
+    monkeypatch.setattr(pit, "FINANCE_ATOMIC_BATCH_QUERY_CODE_LIMIT", 1)
+
+    calls = {"get_many": 0, "put_many": 0}
+    orig_get_many = store.get_many
+    orig_put_many = store.put_many
+    monkeypatch.setattr(store, "get_many", lambda *a, **kw: (calls.__setitem__("get_many", calls["get_many"] + 1) or orig_get_many(*a, **kw)))
+    monkeypatch.setattr(store, "put_many", lambda *a, **kw: (calls.__setitem__("put_many", calls["put_many"] + 1) or orig_put_many(*a, **kw)))
+
+    gen = "5" * 64
+    res = load_sealed_finance_facts(
+        engine, selection=selection, codes=codes, decision_at=decision, fact_cutoff_at=cutoff,
+        as_of_date=target, formal_store=store, formal_generation_sha256=gen,
+    )
+    assert len(res.status_by_code) == 2
+    assert calls["get_many"] == 2 and calls["put_many"] <= 2  # 2 chunks batched in 1 window
+
+    gen_err = "6" * 64
+    seen = []
+
+    def fail_second(_connection, _cursor, statement, parameters, _context, _many):
+        if "coverage_id IN" in statement and verified["members"]["002731"]["coverage_id"] in parameters:
+            seen.append(1)
+            raise RuntimeError("injected mid-window failure")
+
+    event.listen(engine, "before_cursor_execute", fail_second)
+    try:
+        with pytest.raises(RuntimeError, match="PIT_SEALED_FINANCE_READ_FAILED"):
+            load_sealed_finance_facts(
+                engine, selection=selection, codes=codes, decision_at=decision, fact_cutoff_at=cutoff,
+                as_of_date=target, formal_store=store, formal_generation_sha256=gen_err,
+            )
+    finally:
+        event.remove(engine, "before_cursor_execute", fail_second)
+    assert seen and len(store.list_members(gen_err, "finance_issuer_facts")) == 1
+    engine.dispose()

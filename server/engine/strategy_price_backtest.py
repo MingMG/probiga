@@ -146,6 +146,21 @@ def _source_scope(connection, truth, day, cutoff):
     base = {"catalog": truth["catalog_batch_id"], "excluded_codes": [],
             "stock_count": int(truth.get("attested_row_count", truth.get("row_count", 0))),
             "stock_set_hash": truth.get("code_set_hash")}
+    if truth.get("provider") == "qmt_datadir" and not truth.get("calendar_batch_id"):
+        from server.common.qmt_datadir_daily_coverage import load_daily_native_evidence
+        evidence = load_daily_native_evidence(connection, day, decision_known_at=cutoff)
+        if evidence is None:
+            raise ValueError(day + " 的原生留存日线清单不存在")
+        manifest, _receipt = evidence
+        if (manifest.get("run_id") != truth.get("run_id")
+                or manifest.get("catalog_batch_id") != truth.get("catalog_batch_id")
+                or manifest.get("catalog_manifest_hash") != truth.get("catalog_manifest_hash")):
+            raise ValueError(day + " 的原生留存日线证明身份不一致")
+        entities = manifest.get("entities") or []
+        traded = sorted(str(item["stock_code"])[:6].zfill(6) for item in entities if item.get("classification") == "TRADED")
+        excluded = sorted(str(item["stock_code"])[:6].zfill(6) for item in entities if item.get("classification") != "TRADED")
+        return {"catalog": truth["catalog_batch_id"], "excluded_codes": excluded,
+                "stock_count": len(traded), "stock_set_hash": canonical_sha256(traded)}
     if truth.get("provider") != "qmt_retained_history":
         return base
     from server.common.formal_analysis_store import FormalAnalysisStore
@@ -215,10 +230,12 @@ def _validate_group(connection, group, cutoff):
 
 def _frozen_native_bars(connection, proofs, cutoff):
     from server.common.qmt_attestation_contract import canonical_digest
-    from server.common.qmt_datadir_daily_coverage import MANIFEST_TABLE, PROVIDER, SCHEMA, _stamp
+    from server.common.qmt_datadir_daily_coverage import MANIFEST_TABLE, PROVIDER, SCHEMA, _stamp, load_daily_native_evidence
     rows = []
-    hashes = {proof['truth_hash']: day for day, proof in proofs.items()}
-    if len(hashes) != len(proofs):
+    manifest_proofs = {day: proof for day, proof in proofs.items() if proof.get('calendar_batch_id') and proof.get('calendar_manifest_hash')}
+    evidence_proofs = {day: proof for day, proof in proofs.items() if day not in manifest_proofs}
+    hashes = {proof['truth_hash']: day for day, proof in manifest_proofs.items()}
+    if len(hashes) != len(manifest_proofs):
         raise ValueError('冻结日线清单身份重复')
     identities = sorted(hashes)
     seen = set()
@@ -239,7 +256,7 @@ def _frozen_native_bars(connection, proofs, cutoff):
             manifest = json.loads(record['manifest_json'])
             identity = manifest.pop('manifest_hash', None)
             day = hashes[record['manifest_hash']]
-            proof = proofs[day]
+            proof = manifest_proofs[day]
             if (identity != record['manifest_hash'] or canonical_digest(manifest) != identity
                     or manifest.get('schema') != SCHEMA or record['schema_version'] != SCHEMA
                     or manifest.get('provider') != PROVIDER or record['provider'] != PROVIDER
@@ -262,6 +279,26 @@ def _frozen_native_bars(connection, proofs, cutoff):
                     bar = entity['evidence']
                     rows.append({'stock_code': bar['stock_code'], 'trade_date': day,
                                  **{key: float(bar[key]) for key in BAR_COLUMNS[2:]}})
+    for day, proof in sorted(evidence_proofs.items()):
+        evidence = load_daily_native_evidence(connection, day, decision_known_at=cutoff)
+        if evidence is None:
+            raise ValueError(day + ' 的原生留存日线清单不存在')
+        manifest, receipt = evidence
+        if (manifest.get('trade_date') != day or manifest.get('run_id') != proof['run_id']
+                or manifest.get('catalog_batch_id') != proof['catalog_batch_id']
+                or manifest.get('catalog_manifest_hash') != proof['catalog_manifest_hash']
+                or _stamp(manifest['captured_at']) > _stamp(cutoff)
+                or _stamp(receipt['finished_at']) > _stamp(cutoff)
+                or _stamp(proof['run_finished_at']) > _stamp(cutoff)):
+            raise ValueError(day + ' 的原生留存日线内容、来源或可用时间与已验证输入不一致')
+        if day in seen:
+            raise ValueError('冻结日线清单重复')
+        seen.add(day)
+        for entity in manifest['entities']:
+            if entity['classification'] == 'TRADED':
+                bar = entity['evidence']
+                rows.append({'stock_code': bar['stock_code'], 'trade_date': day,
+                             **{key: float(bar[key]) for key in BAR_COLUMNS[2:]}})
     if seen != set(proofs):
         raise ValueError('已验证的冻结日线清单不存在')
     return rows
