@@ -2,9 +2,13 @@
 """Research-only strategy center API."""
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
+import threading
+import time
+from collections import OrderedDict
 from typing import Any
 import uuid
 
@@ -12,6 +16,9 @@ from fastapi import APIRouter, Body, Path, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import text
+
+from server.api.routers._engine import get_engine
 
 from server.engine.strategy_center import (
     MARKET_STATES,
@@ -78,6 +85,66 @@ from server.common.strategy_governance_mode import (
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+_DEFAULT_BUILD_STRATEGY_CENTER_SNAPSHOT = build_strategy_center_snapshot
+_SNAPSHOT_CACHE: OrderedDict[tuple[Any, ...], tuple[float, dict[str, Any]]] = OrderedDict()
+_SNAPSHOT_CACHE_LOCK = threading.Lock()
+_SNAPSHOT_CACHE_TTL_SECONDS = 60.0
+_SNAPSHOT_CACHE_MAX_ENTRIES = 16
+
+
+def _invalidate_snapshot_cache() -> None:
+    with _SNAPSHOT_CACHE_LOCK:
+        _SNAPSHOT_CACHE.clear()
+
+
+def _snapshot_cache_stamp() -> tuple[Any, ...] | None:
+    try:
+        with get_engine().connect() as connection:
+            if connection.dialect.name != "mysql":
+                return None
+            row = connection.execute(text(
+                "SELECT /*+ MAX_EXECUTION_TIME(2000) */ "
+                "(SELECT MAX(pick_date) FROM st_recommended_stocks) AS max_pick, "
+                "(SELECT MAX(id) FROM st_recommended_run_history) AS max_run_hist, "
+                "(SELECT MAX(id) FROM st_daily_stage_attempt) AS max_stage, "
+                "(SELECT MAX(updated_at) FROM st_strategy_registry) AS max_reg, "
+                "(SELECT MAX(updated_at) FROM st_strategy_center_config) AS max_cfg"
+            )).mappings().first()
+            if not row:
+                return None
+            return (
+                str(row.get("max_pick") or ""),
+                row.get("max_run_hist"),
+                row.get("max_stage"),
+                str(row.get("max_reg") or ""),
+                str(row.get("max_cfg") or ""),
+            )
+    except Exception:
+        return None
+
+
+def _cached_strategy_center_snapshot(trade_date: str = "", limit: int = 200) -> dict[str, Any]:
+    if build_strategy_center_snapshot is not _DEFAULT_BUILD_STRATEGY_CENTER_SNAPSHOT:
+        return build_strategy_center_snapshot(trade_date, limit)
+    stamp = _snapshot_cache_stamp()
+    if stamp is None:
+        return build_strategy_center_snapshot(trade_date, limit)
+    key = (str(trade_date or "").strip(), int(limit), stamp)
+    now = time.monotonic()
+    with _SNAPSHOT_CACHE_LOCK:
+        cached = _SNAPSHOT_CACHE.get(key)
+        if cached is not None and (now - cached[0]) <= _SNAPSHOT_CACHE_TTL_SECONDS:
+            _SNAPSHOT_CACHE.move_to_end(key)
+            return copy.deepcopy(cached[1])
+    snapshot = build_strategy_center_snapshot(trade_date, limit)
+    if isinstance(snapshot, dict) and snapshot.get("status") == "ok":
+        with _SNAPSHOT_CACHE_LOCK:
+            _SNAPSHOT_CACHE[key] = (time.monotonic(), copy.deepcopy(snapshot))
+            _SNAPSHOT_CACHE.move_to_end(key)
+            while len(_SNAPSHOT_CACHE) > _SNAPSHOT_CACHE_MAX_ENTRIES:
+                _SNAPSHOT_CACHE.popitem(last=False)
+    return snapshot
 
 
 def _safe_exception_log(operation: str, exc: BaseException) -> str:
@@ -745,7 +812,7 @@ def strategy_center_overview(
 ):
     try:
         return _research_only_snapshot(
-            build_strategy_center_snapshot(trade_date, limit)
+            _cached_strategy_center_snapshot(trade_date, limit)
         )
     except Exception as exc:
         return _degraded(exc, trade_date, operation="overview")
@@ -1316,12 +1383,14 @@ def strategy_center_governance_history_section_page(
 def strategy_center_register_strategy(payload: StrategyRegistrationRequest, request: Request):
     try:
         data = payload.model_dump()
+        registered = register_new_strategy(
+            data,
+            operator=_request_admin_actor(request, "策略或版本注册"),
+        )
+        _invalidate_snapshot_cache()
         return {
             "status": "ok",
-            "strategy": register_new_strategy(
-                data,
-                operator=_request_admin_actor(request, "策略或版本注册"),
-            ),
+            "strategy": registered,
             "automatic_real_order_submission": False,
             "real_order_authority": False,
         }
@@ -1464,13 +1533,15 @@ def strategy_center_promote_challenger(
     challenger_id: str = Path(..., min_length=32, max_length=32),
 ):
     try:
+        promoted = promote_strategy_challenger(
+            challenger_id,
+            operator=_request_admin_actor(request, "晋级挑战者版本"),
+            reason=payload.reason,
+        )
+        _invalidate_snapshot_cache()
         return {
             "status": "ok",
-            **promote_strategy_challenger(
-                challenger_id,
-                operator=_request_admin_actor(request, "晋级挑战者版本"),
-                reason=payload.reason,
-            ),
+            **promoted,
             "automatic_real_order_submission": False,
             "real_order_authority": False,
         }
@@ -1517,15 +1588,17 @@ def strategy_center_transition_lifecycle(
     strategy_key: str = Path(..., min_length=3, max_length=80),
 ):
     try:
+        transitioned = transition_lifecycle(
+            strategy_key,
+            payload.next_status,
+            reason=payload.reason,
+            operator=_request_admin_actor(request, "策略生命周期变更"),
+            evidence=payload.evidence,
+        )
+        _invalidate_snapshot_cache()
         return {
             "status": "ok",
-            "transition": transition_lifecycle(
-                strategy_key,
-                payload.next_status,
-                reason=payload.reason,
-                operator=_request_admin_actor(request, "策略生命周期变更"),
-                evidence=payload.evidence,
-            ),
+            "transition": transitioned,
             "automatic_real_order_submission": False,
             "real_order_authority": False,
         }
@@ -1714,6 +1787,7 @@ def strategy_center_run_governance(
             allow_revision=True,
             governance_runner=governance_snapshot,
         )
+        _invalidate_snapshot_cache()
         return _governance_orchestration_response(result)
     except PermissionError as exc:
         return _governance_api_error(403, "strategy_admin_required", str(exc))
@@ -1800,7 +1874,7 @@ def strategy_center_qmt_kline_attestation(
 @router.get("/strategy-center/strategies")
 def strategy_center_strategies(trade_date: str = Query(default="")):
     try:
-        snapshot = build_strategy_center_snapshot(trade_date, limit=500)
+        snapshot = _cached_strategy_center_snapshot(trade_date, limit=500)
         return {"status": snapshot.get("status"), "trade_date": snapshot.get("trade_date"), "market_state": snapshot.get("market_state"), "strategies": snapshot.get("strategies", []), "disclaimer": snapshot.get("disclaimer")}
     except Exception as exc:
         return _degraded(exc, trade_date, operation="strategies")
@@ -1814,11 +1888,13 @@ def strategy_center_toggle(
 ):
     try:
         operator = _request_admin_actor(request, "策略启停")
-        return {"status": "ok", **toggle_strategy_enabled(
+        toggled = toggle_strategy_enabled(
             strategy_key, payload.enabled,
             reason=payload.reason,
             operator=operator,
-        )}
+        )
+        _invalidate_snapshot_cache()
+        return {"status": "ok", **toggled}
     except PermissionError as exc:
         return _governance_api_error(403, "strategy_admin_required", str(exc))
     except ValueError as exc:
@@ -1869,7 +1945,7 @@ def strategy_center_candidates(
                     },
                 )
         else:
-            snapshot = build_strategy_center_snapshot(trade_date, limit)
+            snapshot = _cached_strategy_center_snapshot(trade_date, limit)
         category_keys = {item["key"] for item in STRATEGY_CATALOG if not category or item["category"] == category}
         rows = []
         for row in snapshot.get("candidates", []):
@@ -1932,7 +2008,7 @@ def strategy_center_stock(
     trade_date: str = Query(default=""),
 ):
     try:
-        snapshot = build_strategy_center_snapshot(trade_date, limit=500)
+        snapshot = _cached_strategy_center_snapshot(trade_date, limit=500)
         code = str(stock_code).strip().zfill(6)
         rows = [
             _research_only_candidate(row)
@@ -1955,7 +2031,7 @@ def strategy_center_compare(
     strategies: str = Query(default=""),
 ):
     try:
-        snapshot = build_strategy_center_snapshot(trade_date, limit=500)
+        snapshot = _cached_strategy_center_snapshot(trade_date, limit=500)
         selected = {item.strip() for item in str(strategies or "").split(",") if item.strip()}
         data = [item for item in snapshot.get("strategies", []) if not selected or item.get("key") in selected]
         return {"status": snapshot.get("status"), "trade_date": snapshot.get("trade_date"), "market_state": snapshot.get("market_state"), "data": data, "disclaimer": snapshot.get("disclaimer")}
@@ -1968,7 +2044,7 @@ def strategy_center_compare(
 @router.get("/strategy-center/conflicts")
 def strategy_center_conflicts(trade_date: str = Query(default=""), limit: int = Query(default=100, ge=1, le=500)):
     try:
-        snapshot = build_strategy_center_snapshot(trade_date, limit)
+        snapshot = _cached_strategy_center_snapshot(trade_date, limit)
         return {"status": snapshot.get("status"), "trade_date": snapshot.get("trade_date"), "market_state": snapshot.get("market_state"), "total": len(snapshot.get("conflicts", [])), "data": snapshot.get("conflicts", []), "disclaimer": snapshot.get("disclaimer")}
     except Exception as exc:
         return _safe_read_degraded(

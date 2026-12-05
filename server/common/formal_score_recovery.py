@@ -63,6 +63,7 @@ _PERMITTED_VALIDATION_FILES = frozenset({
     "server/engine/native_research_prepare.py",
     # Only dated replay sets event_trade_date and calls this reader.
     "server/common/historical_announcement_read.py",
+    "server/common/formal_source_identity.py",
     "server/static/js/trading-v3.js",
     "server/static/trading-v3.html",
     "tools/run_strategy_governance_daily.py",
@@ -81,6 +82,7 @@ _PERMITTED_VALIDATION_FILES = frozenset({
     "server/api/main.py",
     "server/api/routers/market_home.py",
     "server/api/routers/research_futures.py",
+    "server/api/routers/strategy_center.py",
     "server/static/js/research-tools.js",
     "server/static/js/market-home.js",
     "server/static/css/research-tools.css",
