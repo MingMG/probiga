@@ -1044,3 +1044,127 @@ def test_frozen_pool_revision_requires_the_current_initial_receipt():
     assert selected["session"]["status"] == current["status"] == "DEGRADED"
     assert current["generation"] == initial["generation"] + 1
     assert current["frozen_pool_decision"]["parent_receipt_uid"] == initial["receipt_uid"]
+
+
+def test_initial_frozen_receipt_promotes_only_for_compatible_newer_linux_build(monkeypatch):
+    from server.common.authoritative_market_clock import PRODUCTION_TIMEZONE, StrategyPoolDecisionSlot
+    import server.common.component_release_attestation as attestation
+
+    engine = _engine()
+    target = "2026-09-02"
+    old_build = "1" * 40
+    new_build = "2" * 40
+    third_build = "3" * 40
+    bad_build = "4" * 40
+    monkeypatch.setenv("PROBIGA_DEPLOYMENT_MODE", "production")
+
+    def fake_attestation(_conn, linux_build_sha: str) -> dict[str, str]:
+        return {
+            "scope": "LINUX",
+            "linux_build_sha": linux_build_sha,
+            "windows_build_sha": BUILD_SHA,
+            "contract_build_sha": BUILD_SHA if linux_build_sha != bad_build else bad_build,
+            "contract_sha256": "c" * 64,
+        }
+
+    def fake_compatible(_conn, producer_build_sha: str, current_linux_build_sha: str) -> dict[str, str]:
+        if bad_build in {producer_build_sha, current_linux_build_sha}:
+            raise RuntimeError("component producer contract differs")
+        return fake_attestation(_conn, producer_build_sha)
+
+    monkeypatch.setattr(control, "load_component_attestation", fake_attestation)
+    monkeypatch.setattr(attestation, "require_compatible_component_build", fake_compatible)
+
+    def make_draft(run_uid: str, *, build_sha: str, status: str = "DEGRADED", analysis_uid: str):
+        attempt = control.start_daily_stage_attempt(
+            engine,
+            scheduler_run_uid=run_uid,
+            stage_name="strategy_governance_daily",
+            trade_date=target,
+            release_id=BUILD_SHA,
+            strategy_release_id=STRATEGY_RELEASE_ID,
+            lease_owner="linux-100",
+        )
+        evidence = _stage_evidence(run_uid, stage="strategy_governance_daily", target=target)
+        evidence.pop("evidence_sha256")
+        evidence["build_sha"] = build_sha
+        evidence["contract_release_id"] = BUILD_SHA
+        evidence["evidence_sha256"] = control.canonical_sha256(evidence)
+        _finish_success_with_evidence(engine, attempt, evidence)
+        with engine.begin() as connection:
+            session = control.ensure_daily_delivery_session(
+                connection, trade_date=target, release_id=BUILD_SHA,
+                strategy_release_id=STRATEGY_RELEASE_ID,
+            )
+            return control.build_terminal_delivery_receipt(
+                session=session, scheduler_run_uid=run_uid,
+                stage_name="strategy_governance_daily", status=status,
+                strategy_release_id=STRATEGY_RELEASE_ID,
+                legacy_receipt=_legacy_delivery(analysis_uid),
+                degradations=[{"code": "SHADOW_DEFERRED"}] if status == "DEGRADED" else None,
+            )
+
+    def bind(receipt, phase: str, cutoff: str, parent: str = ""):
+        scheduled = datetime.fromisoformat(cutoff).replace(tzinfo=PRODUCTION_TIMEZONE)
+        return control.bind_frozen_pool_decision(
+            receipt,
+            slot=StrategyPoolDecisionSlot(
+                phase, target, "2026-09-03", scheduled, scheduled + timedelta(minutes=5),
+            ),
+            score_snapshot={
+                "trade_date": target,
+                "payload_sha256": receipt["score_snapshot_id"],
+                "decision_at": cutoff,
+                "input_decision_at": cutoff,
+            },
+            parent_receipt_uid=parent,
+            diff_sha256="d" * 64 if parent else "",
+        )
+
+    first = bind(make_draft("1" * 32, build_sha=old_build, analysis_uid="6" * 32), "INITIAL", "2026-09-02T22:20:00")
+    with engine.begin() as connection:
+        initial = control.persist_terminal_delivery_receipt(connection, receipt=first)
+
+    # Same build cannot publish a duplicate INITIAL receipt.
+    same_build_dup = bind(make_draft("2" * 32, build_sha=old_build, analysis_uid="7" * 32), "INITIAL", "2026-09-02T22:25:00")
+    with pytest.raises(RuntimeError, match="initial frozen pool already has a canonical receipt"):
+        with engine.begin() as connection:
+            control.persist_terminal_delivery_receipt(connection, receipt=same_build_dup)
+
+    # Incompatible component build cannot supersede INITIAL.
+    monkeypatch.setattr(control, "load_component_attestation", lambda _c, b: {
+        "scope": "LINUX", "linux_build_sha": b, "windows_build_sha": BUILD_SHA,
+        "contract_build_sha": BUILD_SHA, "contract_sha256": "c" * 64,
+    })
+    bad_draft = bind(make_draft("3" * 32, build_sha=bad_build, analysis_uid="8" * 32), "INITIAL", "2026-09-02T22:26:00")
+    with pytest.raises(RuntimeError, match="initial frozen pool already has a canonical receipt"):
+        with engine.begin() as connection:
+            control.persist_terminal_delivery_receipt(connection, receipt=bad_draft)
+    monkeypatch.setattr(control, "load_component_attestation", fake_attestation)
+
+    # Compatible newer Linux build under the same contract release promotes cleanly.
+    newer = bind(make_draft("4" * 32, build_sha=new_build, analysis_uid="9" * 32), "INITIAL", "2026-09-02T22:30:00")
+    with engine.begin() as connection:
+        promoted = control.persist_terminal_delivery_receipt(connection, receipt=newer)
+        stored_initial = connection.execute(
+            text(f"SELECT receipt_json FROM {control.RECEIPT_TABLE} WHERE receipt_uid=:uid"),
+            {"uid": initial["receipt_uid"]},
+        ).scalar_one()
+    assert json.loads(stored_initial) == initial
+    assert promoted["generation"] == initial["generation"] + 1
+    selected = control.read_daily_delivery(engine, trade_date=target, release_id=BUILD_SHA)
+    assert selected["receipt"] == promoted
+    assert selected["session"]["canonical_receipt_uid"] == promoted["receipt_uid"]
+
+    # Once PREMARKET_REVISION exists, even a newer compatible Linux build cannot overwrite it with INITIAL.
+    premarket = bind(
+        make_draft("5" * 32, build_sha=new_build, status="PASS", analysis_uid="a" * 32),
+        "PREMARKET_REVISION", "2026-09-03T08:30:00", promoted["receipt_uid"],
+    )
+    with engine.begin() as connection:
+        revised = control.persist_terminal_delivery_receipt(connection, receipt=premarket)
+    late_initial = bind(make_draft("6" * 32, build_sha=third_build, analysis_uid="b" * 32), "INITIAL", "2026-09-03T08:35:00")
+    with pytest.raises(RuntimeError, match="initial frozen pool already has a canonical receipt"):
+        with engine.begin() as connection:
+            control.persist_terminal_delivery_receipt(connection, receipt=late_initial)
+    assert control.read_daily_delivery(engine, trade_date=target, release_id=BUILD_SHA)["receipt"] == revised

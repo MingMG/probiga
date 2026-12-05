@@ -2251,7 +2251,8 @@ def persist_terminal_delivery_receipt(
     attempt = _one_mapping(
         connection.execute(
             text(
-                f"SELECT session_uid, status FROM {ATTEMPT_TABLE} "
+                f"SELECT session_uid, scheduler_run_uid, stage_name, status, "
+                f"input_root_sha256, checkpoint_json FROM {ATTEMPT_TABLE} "
                 "WHERE scheduler_run_uid=:scheduler_run_uid"
             ),
             {"scheduler_run_uid": scheduler_run_uid},
@@ -2308,7 +2309,62 @@ def persist_terminal_delivery_receipt(
         current_receipt_uid = str(session.get("canonical_receipt_uid") or "")
         if phase == "INITIAL":
             if current_receipt_uid and session.get("status") in {"PASS", "DEGRADED"}:
-                raise RuntimeError("initial frozen pool already has a canonical receipt")
+                prior_receipt = _read_sealed_canonical_delivery(connection, session)
+                prior_decision = (
+                    validate_frozen_pool_decision(
+                        prior_receipt.get("frozen_pool_decision"), trade_date=payload["trade_date"],
+                    )
+                    if prior_receipt is not None
+                    and prior_receipt.get("status") in {"PASS", "DEGRADED"}
+                    and prior_receipt.get("frozen_pool_decision") is not None
+                    else None
+                )
+                prior_attempt = (
+                    _one_mapping(
+                        connection.execute(
+                            text(
+                                f"SELECT session_uid, scheduler_run_uid, stage_name, status, "
+                                f"input_root_sha256, checkpoint_json FROM {ATTEMPT_TABLE} "
+                                "WHERE scheduler_run_uid=:scheduler_run_uid"
+                            ),
+                            {"scheduler_run_uid": str(prior_receipt.get("scheduler_run_uid") or "").lower()},
+                        )
+                    )
+                    if prior_decision is not None
+                    else None
+                )
+                try:
+                    if (
+                        prior_decision is None
+                        or prior_decision.get("phase") != "INITIAL"
+                        or prior_decision.get("execution_session_date") != frozen_decision.get("execution_session_date")
+                        or str(prior_decision.get("cutoff_at") or "") > str(frozen_decision.get("cutoff_at") or "")
+                        or prior_attempt is None
+                        or str(prior_attempt.get("session_uid") or "") != session_uid
+                        or str(prior_attempt.get("stage_name") or "") != str(attempt.get("stage_name") or "")
+                        or str(prior_attempt.get("status") or "") not in {"SUCCESS", "DEGRADED"}
+                    ):
+                        raise DailyDeliveryFenceLost("prior initial receipt cannot be superseded")
+                    stage_name = str(attempt.get("stage_name") or "")
+                    prior_cp = _validated_completed_stage_checkpoint(
+                        prior_attempt, session=session, stage_name=stage_name, engine=connection,
+                    )
+                    current_cp = _validated_completed_stage_checkpoint(
+                        attempt, session=session, stage_name=stage_name, engine=connection,
+                    )
+                    prior_build = str(prior_cp.get("build_sha") or "").lower()
+                    current_build = str(current_cp.get("build_sha") or "").lower()
+                    if prior_build == current_build:
+                        raise DailyDeliveryFenceLost("same build initial receipt already exists")
+                    if os.environ.get("PROBIGA_DEPLOYMENT_MODE", "").strip().lower() == "production":
+                        from server.common.component_release_attestation import require_compatible_component_build
+
+                        component = require_compatible_component_build(connection, prior_build, current_build)
+                        if component["contract_build_sha"] != str(session.get("release_id") or "").lower():
+                            raise DailyDeliveryFenceLost("component contract differs")
+                except (DailyDeliveryFenceLost, RuntimeError, TypeError, ValueError) as exc:
+                    raise RuntimeError("initial frozen pool already has a canonical receipt") from exc
+                promote_revision = True
         elif phase == "PREMARKET_REVISION":
             if not current_receipt_uid or current_receipt_uid != frozen_decision.get("parent_receipt_uid"):
                 raise RuntimeError("frozen pool revision parent changed before publication")
