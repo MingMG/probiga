@@ -477,3 +477,38 @@ def test_stop_resets_failed_unit_when_main_pid_is_zero():
 
     StopTimeoutServices().stop(["probiga.service"])
     assert ("reset-failed", "probiga.service") in calls
+
+
+def test_static_market_stream_proxy_without_api_location_is_validated_and_preserved(fixture):
+    fs, services, sources = fixture
+    static_nginx = (
+        b"server {\n"
+        b"    listen 127.0.0.1:80;\n"
+        b"    location = /api/monitor/stream {\n"
+        b"        proxy_pass http://127.0.0.1:8000;\n"
+        b"        proxy_set_header Host $host;\n"
+        b"        proxy_http_version 1.1;\n"
+        b"        proxy_set_header Upgrade $http_upgrade;\n"
+        b'        proxy_set_header Connection "upgrade";\n'
+        b"        proxy_read_timeout 75s;\n"
+        b"        proxy_send_timeout 15s;\n"
+        b"        proxy_buffering off;\n"
+        b"    }\n"
+        b"    location / {\n"
+        b"        proxy_pass http://127.0.0.1:8000;\n"
+        b"    }\n"
+        b"}\n"
+    )
+    assert activation.websocket_proxy_config(static_nginx) == static_nginx
+    fs.write(activation.NGINX_CONFIG, static_nginx, 0o644)
+    assert activation.Activation(fs, services).activate(NEW, OLD, sources) == "DEPLOYED"
+    assert fs.read(activation.NGINX_CONFIG) == static_nginx
+
+    for bad in (
+        static_nginx.replace(b"proxy_buffering off;\n", b""),
+        static_nginx.replace(b"http://127.0.0.1:8000;", b"http://127.0.0.1:9000;", 1),
+        static_nginx.replace(b"location = /api/monitor/stream", b"location /api/monitor/stream"),
+        static_nginx.replace(b"location / {", b"location /api/ {\n        proxy_pass http://127.0.0.1:8000;\n    }\n    location / {"),
+    ):
+        with pytest.raises(activation.ActivationError, match="unmanaged_market_stream_proxy"):
+            activation.websocket_proxy_config(bad)

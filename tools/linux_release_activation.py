@@ -57,9 +57,29 @@ def websocket_proxy_config(data):
     value = data.decode("utf-8")
     marker = r"(?ms)^[ \t]*# BEGIN PROBIGA MARKET STREAM\n.*?^[ \t]*# END PROBIGA MARKET STREAM\n"
     value, removed = re.subn(marker, "", value)
+    locations = list(re.finditer(r"(?ms)^(?P<i>[ \t]*)location /api/\s*\{(?P<body>.*?)^(?P=i)\}", value))
+    if removed == 0 and not locations and not re.search(r"location\s+=?\s*/api/\s*\{", value):
+        streams = list(re.finditer(
+            r"(?ms)^(?P<i>[ \t]*)location\s+=\s+/api/monitor/stream\s*\{(?P<body>.*?)^(?P=i)\}",
+            value,
+        ))
+        if (len(streams) == 1
+                and len(re.findall(r"location\s+=?\s*/api/monitor/stream\b", value)) == 1):
+            stream_body = streams[0]["body"]
+            required = (
+                r"(?m)^[ \t]*proxy_pass\s+http://127\.0\.0\.1:8000\s*;",
+                r"(?m)^[ \t]*proxy_http_version\s+1\.1\s*;",
+                r"(?mi)^[ \t]*proxy_set_header\s+Upgrade\s+\$http_upgrade\s*;",
+                r"(?mi)^[ \t]*proxy_set_header\s+Connection\s+\"upgrade\"\s*;",
+                r"(?m)^[ \t]*proxy_read_timeout\s+75s\s*;",
+                r"(?m)^[ \t]*proxy_send_timeout\s+15s\s*;",
+                r"(?m)^[ \t]*proxy_buffering\s+off\s*;",
+            )
+            if (len(re.findall(r"(?m)^[ \t]*proxy_pass\b", stream_body)) == 1
+                    and all(re.search(pattern, stream_body) for pattern in required)):
+                return data
     if removed > 1 or re.search(r"location\s+=?\s*/api/monitor/stream\b", value):
         raise ActivationError("unmanaged_market_stream_proxy")
-    locations = list(re.finditer(r"(?ms)^(?P<i>[ \t]*)location /api/\s*\{(?P<body>.*?)^(?P=i)\}", value))
     if len(locations) != 1:
         raise ActivationError("api_proxy_location_identity_differs")
     match = locations[0]
