@@ -17,6 +17,7 @@ if str(ROOT) not in sys.path:
 from biz.analysis.final_pool_wecom import (  # noqa: E402
     FINAL_POOL_DELIVERY_SCHEMA,
     FinalPoolDeliveryBlocked,
+    REQUIRED_COMPLETED_SESSION_COUNT,
     send_final_pool_batch,
 )
 
@@ -119,13 +120,13 @@ def validate_cli_result(payload: object, return_code: int) -> str:
     try:
         exact_deliveries = bool(
             isinstance(covered, list)
-            and len(covered) == 2
+            and len(covered) == REQUIRED_COMPLETED_SESSION_COUNT
             and all(isinstance(value, str) for value in covered)
             and covered == sorted(set(covered))
             and all(re.fullmatch(r"\d{4}-\d{2}-\d{2}", value) for value in covered)
             and target == covered[-1]
             and isinstance(deliveries, list)
-            and len(deliveries) == 2
+            and len(deliveries) == REQUIRED_COMPLETED_SESSION_COUNT
             and all(isinstance(item, dict) for item in deliveries)
             and [str(item.get("trade_date") or "") for item in deliveries]
             == covered
@@ -157,7 +158,7 @@ def validate_cli_result(payload: object, return_code: int) -> str:
         and payload.get("automatic_substitution") is False
         and payload.get("automatic_real_order_submission") is False
         and payload.get("real_order_authority") is False
-        and int(payload.get("delivery_count") or 0) == 2
+        and int(payload.get("delivery_count") or 0) == REQUIRED_COMPLETED_SESSION_COUNT
         and exact_deliveries
     ):
         return "completed"

@@ -251,7 +251,7 @@ def proposal_schema():
     proposal = {"type": "object", "additionalProperties": False,
                 "properties": {**{key: {"type": "string", "minLength": 1, "maxLength": size}
                                    for key, size in (("name", 60), ("thesis", 600), ("applicability", 400), ("invalidations", 400))},
-                               "source_candidate_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 5, "uniqueItems": True},
+                               "source_candidate_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 5},
                                "rule": {"type": "object", "additionalProperties": False, "properties": fields, "required": list(fields)}},
                 "required": ["name", "thesis", "applicability", "invalidations", "source_candidate_ids", "rule"]}
     return {"type": "object", "additionalProperties": False,
@@ -291,7 +291,10 @@ def generate_proposals(packet, *, engine, request_id):
     proposals = []
     sources = {row["candidate_id"]: row for row in packet.get("research_candidates", [])}
     for proposed in result["proposals"]:
-        if any(key not in sources for key in proposed["source_candidate_ids"]):
+        source_ids = proposed["source_candidate_ids"]
+        if len(set(source_ids)) != len(source_ids):
+            raise ValueError("研究假设重复引用论文来源")
+        if any(key not in sources for key in source_ids):
             raise ValueError("研究假设引用了未冻结的论文来源")
         rule = validate_rule(proposed["rule"], packet["feature_catalog"])
         identity = canonical_sha256(rule)
@@ -563,6 +566,23 @@ def research_tick(engine):
                     for p in price_proposals:
                         p["validation"] = {"status": "NOT_STARTED"}
                     _checkpoint(connection, state, owner)
+            schema_sha256 = canonical_sha256(proposal_schema())
+            if (state and state["status"] == "FAILED" and state["stage"] == "GENERATE"
+                    and not state.get("proposals")
+                    and state.get("proposal_schema_sha256") != schema_sha256):
+                prior_requests = list(state.get("previous_provider_request_ids") or [])
+                if state.get("provider_request_id") and state["provider_request_id"] not in prior_requests:
+                    prior_requests.append(state["provider_request_id"])
+                state.update(
+                    status="NOT_STARTED", step_status="NOT_STARTED", provider_attempted=False,
+                    provider_request_id=str(uuid5(NAMESPACE_URL, f"probiga:autonomous-strategy:{state['run_id']}:{schema_sha256}")),
+                    proposal_schema_sha256=schema_sha256, previous_provider_request_ids=prior_requests[-8:],
+                    retryable=False, retry_count=0, error_type=None, error_errno=None,
+                    reason="研究输出Schema已更新，使用新的请求身份重新生成研究假设",
+                    deadline_at=(now_shanghai() + timedelta(hours=24)).isoformat(sep=" "),
+                )
+                state.pop("provider_failure_receipt", None)
+                _checkpoint(connection, state, owner)
             if (state and state["status"] == "FAILED" and not state.get("retryable")
                     and _arm_database_retry(state, failed_at=state["updated_at"])):
                 _checkpoint(connection, state, owner)
@@ -578,6 +598,7 @@ def research_tick(engine):
                     "analysis_payload_hash": root, "decision_known_at": clock, "created_at": clock,
                     "status": "NOT_STARTED", "stage": "GENERATE", "step_status": "NOT_STARTED", "proposals": [],
                     "provider_request_id": str(uuid5(NAMESPACE_URL, "probiga:autonomous-strategy:" + run_id)),
+                    "proposal_schema_sha256": schema_sha256,
                     "deadline_at": (now_shanghai() + timedelta(hours=24)).isoformat(sep=" "),
                     "completed_units": 0, "total_units": 1, "external_observations": _external_context(connection, clock),
                     "research_candidates": literature,

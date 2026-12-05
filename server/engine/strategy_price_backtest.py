@@ -605,7 +605,10 @@ def advance_replay(connection, state, proposals, campaign, *, checkpoint=None):
         start_index = campaign["input_sessions"].index(days[0]) - campaign["warmup_count"]
         raw = _read_bars(connection, campaign["input_sessions"][start_index:end_index + 1], inputs, campaign["knowledge_cutoff"])
         frame = technical_history(raw)
+        processed = 0
         for day in days:
+            if processed and time.monotonic() >= deadline:
+                break
             identities, proof = _identity_rows(connection, day)
             data = frame.loc[frame.trade_date == day].to_dict("records")
             rows, market = feature_frame([{**r, **identities.get(r["stock_code"], {})} for r in data], day)
@@ -619,8 +622,9 @@ def advance_replay(connection, state, proposals, campaign, *, checkpoint=None):
             signals[day] = emit("S", day, {"signals_by_rule": selected, "market": market,
                 "identity_proof": proof, "source_rows": len(rows), "technical_formula": campaign["contract"]})
             campaign["completed_units"] += 1
-        campaign["cursor"] += len(days)
-        campaign["current_unit"] = "历史选股 " + days[-1]
+            processed += 1
+        campaign["cursor"] += processed
+        campaign["current_unit"] = "历史选股 " + days[processed - 1]
         if campaign["cursor"] >= len(campaign["sessions"]):
             campaign.update(phase="PRICES", cursor=0)
     elif phase == "PRICES":
