@@ -1492,7 +1492,11 @@ def _validated_daily_recovery_session(raw_row: dict) -> dict[str, object]:
         or bool(stored_retryable) is not retryable
         or generation < 1
         or stored_generation != generation
-        or latest_generation != generation
+        or (
+            latest_generation < generation
+            if receipt_status in {"PASS", "DEGRADED"}
+            else latest_generation != generation
+        )
         or re.fullmatch(r"[0-9a-f]{32,64}", scheduler_run_uid) is None
         or str(
             row.get("receipt_scheduler_run_uid") or ""
@@ -9124,7 +9128,7 @@ def _completed_governance_payload(output: object) -> dict[str, object]:
 def _load_local_delivery_api(
     path: str,
     *,
-    timeout_seconds: int = 8,
+    timeout_seconds: int = 20,
     max_bytes: int = 4 * 1024 * 1024,
 ) -> dict:
     normalized_path = "/" + str(path or "").lstrip("/")
