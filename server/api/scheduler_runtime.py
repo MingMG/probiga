@@ -1681,7 +1681,7 @@ def _daily_result_recovery_target(
         return select(session_rows)
     reopening = [
         row for row in session_rows
-        if row["status"] == "RUNNING" and row["stored_receipt_status"] == "BLOCKED"
+        if row["status"] in {"RUNNING", "BLOCKED"} and row["stored_receipt_status"] == "BLOCKED"
         and row["stored_retryable"] == 0
     ]
     if not reopening:
@@ -1706,10 +1706,92 @@ def _daily_result_recovery_target(
     historical = {**row, "status": "BLOCKED"}
     _validated_daily_recovery_session(historical)
     receipt = json.loads(row["receipt_json"])
+    if row["strategy_release_id"] != strategy_release_identity():
+        return select(session_rows)
+
     if (
-        receipt["error_code"] != "GOVERNANCE_PROGRAM_ERROR"
+        receipt["terminal_stage"] == "analysis_fast"
+        and receipt["blocking_stage"] == "analysis_fast"
+    ):
+        with engine.connect() as connection:
+            prior = connection.execute(text("""
+                SELECT /*+ MAX_EXECUTION_TIME(3000) */
+                    prior.fencing_token AS prior_fencing_token,
+                    prior.finished_at AS prior_stage_finished_at,
+                    old.finished_at AS prior_audit_finished_at,
+                    old.build_sha AS prior_build
+                FROM st_daily_stage_attempt AS prior
+                JOIN st_scheduled_task_history AS old ON old.run_uid=prior.scheduler_run_uid
+                WHERE prior.session_uid=:session_uid AND prior.scheduler_run_uid=:blocked_run_uid
+                    AND prior.stage_name='analysis_fast' AND prior.shard_id='main'
+                    AND prior.status='BLOCKED'
+                    AND old.task_type='analysis_fast' AND old.status='blocked'
+                    AND prior.lease_owner<>'' AND prior.lease_owner=old.scheduler_instance_id
+                LIMIT 1
+            """), {"session_uid": row["session_uid"], "blocked_run_uid": receipt["scheduler_run_uid"]}).mappings().first()
+            if prior is None:
+                return select(session_rows)
+            prior_build = str(prior["prior_build"] or "").lower()
+            if prior_build == build_sha:
+                return select(session_rows)
+            builds = _compatible_recovery_builds(connection, runtime)
+            if not {prior_build, build_sha} <= builds:
+                return select(session_rows)
+            if row["status"] == "BLOCKED":
+                select(session_rows)
+                return latest_target
+            successor = connection.execute(text("""
+                SELECT /*+ MAX_EXECUTION_TIME(3000) */ a.scheduler_run_uid AS run_uid,
+                    a.status AS stage_status, a.started_at AS stage_started_at, a.finished_at AS stage_finished_at,
+                    a.output_dataset_id, h.status AS audit_status, h.finished_at, h.exit_code, h.build_sha, h.task_type,
+                    a.lease_owner, h.scheduler_instance_id, SUBSTR(h.output, 1, 60000) AS output,
+                    r.trade_date AS score_trade_date, r.status AS score_status, r.published_at, r.canonical_pool_sha256
+                FROM st_daily_stage_attempt AS a
+                LEFT JOIN st_scheduled_task_history AS h ON h.run_uid=a.scheduler_run_uid
+                LEFT JOIN st_recommended_run_history AS r ON r.run_uid=h.run_uid AND r.scheduler_job_id=h.run_uid
+                WHERE a.session_uid=:session_uid AND a.fencing_token>:prior_fencing_token
+                    AND a.stage_name='analysis_fast' AND a.shard_id='main'
+                    AND a.status IN ('RUNNING', 'SUCCESS')
+                ORDER BY a.fencing_token DESC LIMIT 1
+            """), {"session_uid": row["session_uid"], "prior_fencing_token": prior["prior_fencing_token"]}).mappings().first()
+        if successor is None:
+            return select(session_rows)
+        prior_finished = _coerce_datetime(prior["prior_audit_finished_at"])
+        prior_stage_finished = _coerce_datetime(prior["prior_stage_finished_at"])
+        score_started = _coerce_datetime(successor["stage_started_at"])
+        succ_build = str(successor["build_sha"] or "").lower()
+        allowed_publishers = {build_sha, runtime["parent_linux_build_sha"]}
+        if (
+            succ_build == prior_build or succ_build not in builds
+            or not successor["lease_owner"] or successor["lease_owner"] != successor["scheduler_instance_id"]
+            or prior_finished is None or prior_stage_finished is None or score_started is None
+            or not prior_finished <= prior_stage_finished < score_started <= current
+        ):
+            return select(session_rows)
+        if successor["stage_status"] == "RUNNING":
+            if (
+                succ_build != build_sha
+                or successor["task_type"] != "analysis_fast"
+                or successor["audit_status"] != "running"
+            ):
+                return select(session_rows)
+            select([historical if other is row else other for other in session_rows])
+            return latest_target
+        if not _published_terminal(successor, allowed_publishers, latest_target):
+            return select(session_rows)
+        work = _single_nested_machine_payload(successor["output"], schema=FORMAL_SCORE_WORK_SCHEMA)
+        if work is None:
+            return select(session_rows)
+        _verify_terminal_publication(
+            engine, successor, work, trade_date=latest_target, consumer_started_at=current,
+        )
+        select([historical if other is row else other for other in session_rows])
+        return latest_target
+
+    if (
+        row["status"] != "RUNNING"
+        or receipt["error_code"] != "GOVERNANCE_PROGRAM_ERROR"
         or receipt["terminal_stage"] != "PROGRAM"
-        or row["strategy_release_id"] != strategy_release_identity()
     ):
         return select(session_rows)
 
