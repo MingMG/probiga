@@ -2319,6 +2319,11 @@ def capital_flow(
         return {"date": trade_date, "data": [], "total": 0, "error": str(e)}
 
 
+def _day_time_bounds(day_text: str) -> tuple[str, str]:
+    day = date.fromisoformat(str(day_text)[:10])
+    return f"{day.isoformat()} 00:00:00", f"{(day + timedelta(days=1)).isoformat()} 00:00:00"
+
+
 @router.get("/hot-data/capital-flow-realtime")
 def capital_flow_realtime(stock_code: str = Query()):
     try:
@@ -2328,16 +2333,20 @@ def capital_flow_realtime(stock_code: str = Query()):
         if _is_monitor_trading_time():
             qmt_refresh = _portfolio_refresh_qmt_min_flow([code], force=True)
         try:
+            today_text = datetime.now().strftime("%Y-%m-%d")
+            day_start, day_end = _day_time_bounds(today_text)
             qmt_rows = _read_sql(
                 """
                 SELECT stock_code, trade_time, main_net_inflow, max_net_inflow,
                        lg_net_inflow, mid_net_inflow, sm_net_inflow, data_source, source_time
                 FROM sm_stock_capital_flow_min
                 WHERE stock_code = :code
-                  AND trade_date = CURDATE()
+                  AND trade_date = :trade_date
+                  AND trade_time >= :day_start
+                  AND trade_time < :day_end
                 ORDER BY trade_time
                 """,
-                {"code": code},
+                {"code": code, "trade_date": today_text, "day_start": day_start, "day_end": day_end},
             )
         except Exception:
             qmt_rows = []
@@ -7452,9 +7461,12 @@ def _portfolio_min_flow_summary(
         trade_date
         or (date.today().isoformat() if mode == "intraday" else _portfolio_close_trade_date())
     )[:10]
+    day_start, day_end = _day_time_bounds(target_date)
     placeholders = ", ".join([f":code_{idx}" for idx, _ in enumerate(clean)])
     params = {f"code_{idx}": code for idx, code in enumerate(clean)}
     params["flow_date"] = target_date
+    params["flow_day_start"] = day_start
+    params["flow_day_end"] = day_end
     rows = _read_sql(
         f"""
         SELECT stock_code, trade_time, main_net_inflow, max_net_inflow,
@@ -7462,6 +7474,8 @@ def _portfolio_min_flow_summary(
         FROM sm_stock_capital_flow_min
         WHERE stock_code IN ({placeholders})
           AND trade_date = :flow_date
+          AND trade_time >= :flow_day_start
+          AND trade_time < :flow_day_end
         ORDER BY stock_code, trade_time
         """,
         params,

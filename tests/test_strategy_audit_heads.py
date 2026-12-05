@@ -145,5 +145,6 @@ def test_mysql_recent_heads_uses_single_covering_group_by_and_exact_ties(journal
         actual = recent_heads(MysqlConnection(inner), 'NATIVE_REPLAY', 8)
     assert len(statements) == 2
     assert 'GROUP BY entity_key' in statements[0] and 'DISTINCT' not in statements[0]
+    assert 'ORDER BY' not in statements[0] and 'LIMIT' not in statements[0]
     assert [(row['entity_key'], row['latest_at'], row['action'], row['audit_id']) for row in actual] == [
         (row['key'], row['at'], row['action'], row['id']) for row in ordered]

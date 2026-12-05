@@ -332,3 +332,78 @@ def test_context_retry_keeps_completed_days_and_source_references(queue, monkeyp
             assert saved[key]==state[key]
         assert saved['job_id']==state['job_id']
         assert connection.execute(text('SELECT COUNT(*) FROM st_job_v2')).scalar()==1
+
+
+def test_cross_host_orphan_reclaim_requires_terminal_history_and_stale_remote_heartbeat(queue, monkeypatch):
+    state, _owner = start(queue)
+    remote_host = 'retired-aliyun-host'
+    remote_instance = remote_host + '-3143535'
+    remote_uid = '9' * 32
+    base_now = jobs.now_shanghai()
+    later = base_now + timedelta(minutes=20)
+    with queue.begin() as connection:
+        connection.execute(text('''CREATE TABLE st_scheduler_runtime (
+            instance_id TEXT PRIMARY KEY, mode TEXT, host_name TEXT, pid INTEGER,
+            heartbeat_at TEXT, poll_seconds INTEGER)'''))
+        connection.execute(text('''INSERT INTO st_scheduled_task_history VALUES (
+            :run_uid,70,'Worker','trading_v2_job_worker',:run_at,'running',:host,:inst,
+            :sha,'scheduled',:out,NULL)'''), {
+            'run_uid': remote_uid, 'run_at': str(base_now), 'host': remote_host,
+            'inst': remote_instance, 'sha': 'a' * 40,
+            'out': encode({'run_uid': remote_uid, 'task_id': 70, 'task_name': 'Worker',
+                           'task_type': 'trading_v2_job_worker', 'run_at': str(base_now),
+                           'host_name': remote_host, 'scheduler_instance_id': remote_instance,
+                           'build_sha': 'a' * 40, 'trigger_source': 'scheduled'}, base_now),
+        })
+        # Reassign the job & checkpoint head to the retired remote host.
+        remote_state = deepcopy(state)
+        remote_state.update(
+            owner={'scheduler_run_uid': remote_uid, 'host': remote_host, 'pid': 3149029, 'pid_birth': '46111735'},
+            owner_lease_until=str(base_now + timedelta(minutes=15)),
+            checkpoint_sequence=state['checkpoint_sequence'] + 1,
+        )
+        native._append_state(connection, remote_state)
+        connection.execute(text('UPDATE st_job_v2 SET scheduler_run_uid=:uid WHERE job_id=:id'),
+                           {'uid': remote_uid, 'id': state['job_id']})
+        # Fresh local worker run_uid ready to claim.
+        local_uid = '7' * 32
+        local_identity = {'run_uid': local_uid, 'task_id': 70, 'task_name': 'Worker',
+                          'task_type': 'trading_v2_job_worker', 'run_at': str(later),
+                          'host_name': socket.gethostname(), 'scheduler_instance_id': socket.gethostname() + '-999',
+                          'build_sha': 'a' * 40, 'trigger_source': 'scheduled'}
+        connection.execute(text('''INSERT INTO st_scheduled_task_history VALUES (
+            :run_uid,:task_id,:task_name,:task_type,:run_at,'running',:host_name,:scheduler_instance_id,
+            :build_sha,:trigger_source,:output,NULL)'''), {**local_identity, 'output': encode(local_identity, later)})
+    monkeypatch.setenv('PROBIGA_SCHEDULER_HISTORY_RUN_UID', local_uid)
+    monkeypatch.setattr(jobs, 'now_shanghai', lambda: later)
+
+    # 1. History still running -> blocked even after lease expiry.
+    with queue.connect() as connection:
+        assert jobs.claim(connection) is None
+
+    # 2. History terminal, but remote host has no runtime telemetry row -> fail closed.
+    with queue.begin() as connection:
+        connection.execute(text("UPDATE st_scheduled_task_history SET status='failed', finished_at=:fin WHERE run_uid=:uid"),
+                           {'fin': str(base_now + timedelta(minutes=1)), 'uid': remote_uid})
+    with queue.connect() as connection:
+        assert jobs.claim(connection) is None
+
+    # 3. Remote host heartbeat still fresh -> still blocked.
+    with queue.begin() as connection:
+        connection.execute(text('''INSERT INTO st_scheduler_runtime VALUES (
+            :inst,'standalone',:host,3143535,:hb,60)'''),
+            {'inst': remote_instance, 'host': remote_host, 'hb': str(later - timedelta(seconds=30))})
+    with queue.connect() as connection:
+        assert jobs.claim(connection) is None
+
+    # 4. Remote host heartbeat stale (> 180s) + terminal history + expired lease -> cleanly reclaimed!
+    with queue.begin() as connection:
+        connection.execute(text('UPDATE st_scheduler_runtime SET heartbeat_at=:hb WHERE instance_id=:inst'),
+                           {'hb': str(later - timedelta(minutes=10)), 'inst': remote_instance})
+    with queue.connect() as connection:
+        reclaimed, new_owner = jobs.claim(connection)
+        assert reclaimed['run_id'] == state['run_id']
+        assert reclaimed['attempt'] == 2
+        assert new_owner['scheduler_run_uid'] == local_uid
+        assert new_owner['host'] == socket.gethostname()
+        assert reclaimed['requested_at'] == state['requested_at']

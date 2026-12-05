@@ -86,12 +86,14 @@ def request_retry(engine,result_id,request_uid):
                     native._append_state(connection,state)
                     queued={'job_id':state['job_id'],'result_ref':state['run_id'],'status':'PENDING'}
                 else:
-                    from server.engine.native_research_jobs import _absent
+                    from server.engine.native_research_jobs import _owner_absent
                     previous=state.get('owner') or state.get('last_owner')
                     if previous:
-                        history=connection.execute(text('SELECT status FROM st_scheduled_task_history WHERE run_uid=:uid'),
-                            {'uid':previous['scheduler_run_uid']}).scalar()
-                        if history in (None,'running') or not _absent(previous):
+                        history=connection.execute(
+                            text('SELECT status,host_name,scheduler_instance_id,finished_at FROM st_scheduled_task_history WHERE run_uid=:uid'),
+                            {'uid':previous['scheduler_run_uid']},
+                        ).mappings().one_or_none()
+                        if history is None or history['status']=='running' or not _owner_absent(connection,previous,dict(history)):
                             raise ValueError('旧回测进程尚未证明退出，保持原断点')
                     strategies=_experiment_strategies(connection,state)
                     if [(s['strategy_key'],s['version_hash']) for s in strategies]!=[(s['strategy_key'],s['version_hash']) for s in state['strategies']]:

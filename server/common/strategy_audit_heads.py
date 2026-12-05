@@ -48,13 +48,13 @@ def recent_heads(connection, entity, limit, *, deadline=None):
             queries.append('(' + query + ')' if connection.dialect.name == 'mysql' else 'SELECT * FROM (' + query + ')')
         return [dict(row) for row in connection.execute(text(' UNION ALL '.join(queries)), parameters).mappings()]
     if connection.dialect.name == 'mysql':
-        # Covering index GROUP BY replaces 20+ round trips on 35 GB audit tables.
-        chosen = [dict(row) for row in connection.execute(text(f'''SELECT /*+ MAX_EXECUTION_TIME({_budget(deadline)}) */
+        # Covering index GROUP BY avoids temp-table filesort on 35 GB audit tables.
+        times = [dict(row) for row in connection.execute(text(f'''SELECT /*+ MAX_EXECUTION_TIME({_budget(deadline)}) */
             entity_key,MAX(created_at) AS latest_at
             FROM st_strategy_governance_audit FORCE INDEX (idx_strategy_governance_audit_entity)
-            WHERE entity_type=:entity GROUP BY entity_key
-            ORDER BY latest_at DESC,entity_key DESC LIMIT :limit'''),
-            {'entity': entity, 'limit': int(limit)}).mappings()]
+            WHERE entity_type=:entity GROUP BY entity_key'''),
+            {'entity': entity}).mappings()]
+        chosen = sorted(times, key=lambda row: (row['latest_at'], row['entity_key']), reverse=True)[:int(limit)]
     else:
         keys = []
         cursor = ''
