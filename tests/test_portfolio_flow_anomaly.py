@@ -348,3 +348,31 @@ def test_portfolio_uses_provider_time_not_fresh_collection_time(monkeypatch):
     assert result["000001"]["flow_status"] == "stale"
     assert result["000001"]["flow_5m"] is None
     assert "000002" not in result
+
+
+def test_portfolio_min_flow_and_realtime_bound_trade_time_to_target_day(monkeypatch):
+    captured: list[tuple[str, dict]] = []
+
+    def fake_read(sql, params=None):
+        captured.append((sql, dict(params or {})))
+        return []
+
+    monkeypatch.setattr(hot_data, "_read_sql", fake_read)
+    monkeypatch.setattr(hot_data, "_is_monitor_trading_time", lambda: False)
+
+    hot_data._portfolio_min_flow_summary(["000001"], trade_date="2026-12-04", market_mode="post_close")
+    hot_data.capital_flow_realtime("000001")
+
+    assert len(captured) >= 2
+    summary_sql, summary_params = captured[0]
+    assert "trade_time >= :flow_day_start" in summary_sql
+    assert "trade_time < :flow_day_end" in summary_sql
+    assert summary_params["flow_day_start"] == "2026-12-04 00:00:00"
+    assert summary_params["flow_day_end"] == "2026-12-05 00:00:00"
+
+    rt_sql, rt_params = captured[1]
+    assert "trade_time >= :day_start" in rt_sql
+    assert "trade_time < :day_end" in rt_sql
+    assert "CURDATE()" not in rt_sql
+    assert rt_params["day_start"].endswith(" 00:00:00")
+    assert rt_params["day_end"].endswith(" 00:00:00")

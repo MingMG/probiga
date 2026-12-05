@@ -1857,14 +1857,22 @@ def _load_kline_features_from_snapshot(
                     & ~cached["stock_code"].isin(repaired_codes)
                 ].copy()
                 frames.append(cached)
+                target_day = target_date.isoformat()
+                target_join, target_bindings = daily_input_catalog_join({
+                    "sessions": [target_day],
+                    "catalog_batches_by_session": {
+                        target_day: daily_window["catalog_batches_by_session"][target_day],
+                    },
+                })
+                target_sql = chunk_sql.replace(catalog_join, target_join, 1)
                 frames.append(_read_kline_feature_frame(
                     engine,
-                    chunk_sql,
+                    target_sql,
                     params={
                         "chunk_start_date": target_date,
                         "chunk_end_date": target_date,
                         "decision_known_at": decision_cutoff,
-                        **catalog_params,
+                        **target_bindings,
                     },
                     trade_date=trade_date,
                     stage="rolling_target_day",
@@ -1918,19 +1926,16 @@ def _load_kline_features_from_snapshot(
                 kline_feature_chunk_count=len(date_chunks),
             )
             def read_chunk() -> pd.DataFrame:
-                statement = chunk_sql
-                bindings = catalog_params
-                if formal_store is not None:
-                    # Each query only joins the attested catalogs for dates it reads.
-                    scope = {
-                        "sessions": date_chunk,
-                        "catalog_batches_by_session": {
-                            day: daily_window["catalog_batches_by_session"][day]
-                            for day in date_chunk
-                        },
-                    }
-                    segment_join, bindings = daily_input_catalog_join(scope)
-                    statement = chunk_sql.replace(catalog_join, segment_join, 1)
+                # Each query only joins the attested catalogs for dates it reads.
+                scope = {
+                    "sessions": date_chunk,
+                    "catalog_batches_by_session": {
+                        day: daily_window["catalog_batches_by_session"][day]
+                        for day in date_chunk
+                    },
+                }
+                segment_join, bindings = daily_input_catalog_join(scope)
+                statement = chunk_sql.replace(catalog_join, segment_join, 1)
                 return _read_kline_feature_frame(
                     engine,
                     statement,

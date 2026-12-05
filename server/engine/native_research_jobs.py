@@ -149,6 +149,66 @@ def _absent(previous):
     return False
 
 
+def _parse_timestamp(value):
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=None)
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value)[:19])
+    except ValueError:
+        return None
+
+
+def _remote_owner_absent(connection, previous, history):
+    host = str(previous.get('host') or '').strip()
+    if not host or host == socket.gethostname() or not history:
+        return False
+    if str(history.get('status') or '') == 'running' or history.get('finished_at') is None:
+        return False
+    if str(history.get('host_name') or '').strip() != host:
+        return False
+    instance_id = str(history.get('scheduler_instance_id') or '').strip()
+    if not instance_id:
+        return False
+    try:
+        rows = [
+            dict(row)
+            for row in connection.execute(
+                text(
+                    'SELECT instance_id, host_name, heartbeat_at, poll_seconds '
+                    'FROM st_scheduler_runtime '
+                    'WHERE host_name=:host OR instance_id=:instance_id'
+                ),
+                {'host': host, 'instance_id': instance_id},
+            ).mappings()
+        ]
+    except Exception:
+        return False
+    if not any(str(row.get('instance_id') or '').strip() == instance_id for row in rows):
+        return False
+    now = now_shanghai().replace(tzinfo=None)
+    for row in rows:
+        heartbeat = _parse_timestamp(row.get('heartbeat_at'))
+        if heartbeat is None or heartbeat > now:
+            return False
+        try:
+            poll_seconds = max(15, int(row.get('poll_seconds') or 60))
+        except (TypeError, ValueError):
+            return False
+        if (now - heartbeat).total_seconds() <= max(180, 2 * poll_seconds):
+            return False
+    return True
+
+
+def _owner_absent(connection, previous, history=None):
+    if not previous:
+        return False
+    if previous.get('host') == socket.gethostname():
+        return _absent(previous)
+    return _remote_owner_absent(connection, previous, history)
+
+
 def _reclaimable(connection, job, state):
     previous = state.get('owner') or {}
     if previous.get('scheduler_run_uid') != job['scheduler_run_uid']:
@@ -159,7 +219,7 @@ def _reclaimable(connection, job, state):
         return False
     lease = read_lease(dict(history)) if history['status'] == 'running' else None
     until = lease['lease_until'] if lease else datetime.fromisoformat(state['owner_lease_until'])
-    return until < now_shanghai() and _absent(previous)
+    return until < now_shanghai() and _owner_absent(connection, previous, dict(history))
 
 
 def claim(connection, *, deadline=None):
