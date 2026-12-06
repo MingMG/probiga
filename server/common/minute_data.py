@@ -248,3 +248,74 @@ def get_max_stock_minute_price(stock_code: str, start_date: str, before_date: st
         {"c": code, "s": start_date[:10], "e": before_date[:10]},
     )
     return float((rows[0] if rows else {}).get("max_price") or 0)
+
+
+def get_batch_stock_minute_prices(
+    stock_codes: list[str],
+    trade_date: str,
+) -> dict[str, list[dict[str, Any]]]:
+    """Read ordered intraday minute bars for up to 80 stocks on one trade date."""
+    clean_codes = []
+    seen = set()
+    for raw in stock_codes or []:
+        code = str(raw or "").strip().split(".")[0].zfill(6)
+        if code.isdigit() and len(code) == 6 and code not in seen:
+            seen.add(code)
+            clean_codes.append(code)
+        if len(clean_codes) >= 80:
+            break
+    day_str = str(trade_date or "").strip()[:10]
+    if not clean_codes or not day_str:
+        return {}
+    table = get_minute_stock_table()
+    quoted = quote_identifier(table)
+    price_col = "close" if _table_kind(table) == "ohlc" else "price"
+    params: dict[str, Any] = {
+        "t0": f"{day_str} 09:30:00",
+        "t1": f"{day_str} 15:05:00",
+    }
+    ph_list: list[str] = []
+    for idx, code in enumerate(clean_codes):
+        key = f"sc_{idx}"
+        params[key] = code
+        ph_list.append(f":{key}")
+    placeholders = ",".join(ph_list)
+
+    # Query via idx_sm_code_time (stock_code, trade_time) so MySQL touches only the requested codes on that day.
+    rows = _read_rows(
+        f"""
+        SELECT stock_code, trade_time, data_source, {price_col} AS price
+        FROM {quoted}
+        WHERE stock_code IN ({placeholders})
+          AND trade_time >= :t0
+          AND trade_time <= :t1
+          AND {price_col} IS NOT NULL
+          AND {price_col} > 0
+        ORDER BY stock_code ASC, trade_time ASC
+        """,
+        params,
+    )
+    by_code_source: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    for row in rows:
+        code = str(row.get("stock_code") or "").strip().zfill(6)
+        if not code:
+            continue
+        src = str(row.get("data_source") or "").strip() or "_default"
+        by_code_source.setdefault(code, {}).setdefault(src, []).append(row)
+
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for code, src_map in by_code_source.items():
+        if "qmt_datadir" in src_map:
+            chosen = src_map["qmt_datadir"]
+        else:
+            chosen = max(src_map.values(), key=len)
+        seen_times: set[str] = set()
+        deduped: list[dict[str, Any]] = []
+        for r in chosen:
+            tm = str(r.get("trade_time") or "")
+            if tm and tm not in seen_times:
+                seen_times.add(tm)
+                deduped.append(r)
+        if deduped:
+            grouped[code] = deduped
+    return grouped

@@ -418,6 +418,192 @@ class TradingV2ReadRepository:
             )
         )
 
+    def _fallback_intraday_projection(
+        self,
+        *,
+        limit: int = 200,
+    ) -> dict[str, Any] | None:
+        """Build read-only intraday observation from live/latest full-market quotes when V2 state is empty."""
+        try:
+            from server.common.current_data import get_current_engine
+            from server.common.sql_reader import read_sql_rows
+
+            cur_eng = get_current_engine()
+            agg_rows = read_sql_rows(
+                cur_eng,
+                """
+                SELECT COUNT(*) AS observed_count,
+                       SUM(CASE WHEN change_pct > 0 THEN 1 ELSE 0 END) AS up_cnt,
+                       AVG(change_pct) AS avg_chg,
+                       MAX(snapshot_at) AS observed_at,
+                       MAX(data_source) AS source_provider
+                FROM sm_stock_current
+                WHERE price > 0
+                """,
+                context="v2_intraday_fallback_agg",
+                stringify_datetime=True,
+            )
+        except Exception:
+            return None
+        agg = agg_rows[0] if agg_rows else None
+        if not agg or not int(agg.get("observed_count") or 0) or not agg.get("observed_at"):
+            return None
+        observed_count = int(agg.get("observed_count") or 0)
+        up_cnt = int(agg.get("up_cnt") or 0)
+        avg_chg = float(agg.get("avg_chg") or 0.0)
+        observed_at = str(agg.get("observed_at") or "")[:19]
+        source_provider = str(agg.get("source_provider") or "gj_big_qmt_inner")
+        expected_count = observed_count
+        coverage = 1.0
+        if observed_count < 4500:
+            try:
+                rec = self._one(
+                    """
+                    SELECT expected_count, observed_count, coverage, source_provider
+                    FROM st_qmt_realtime_sync_receipt_v2
+                    ORDER BY id DESC LIMIT 1
+                    """
+                )
+                if rec:
+                    expected_count = int(rec.get("expected_count") or observed_count)
+                    if rec.get("coverage") is not None:
+                        coverage = float(rec["coverage"])
+                    if rec.get("source_provider"):
+                        source_provider = str(rec["source_provider"])
+            except Exception:
+                pass
+
+        breadth_pct = round(up_cnt / max(observed_count, 1) * 100.0, 1)
+        market_label = (
+            "冰点防守（涨少跌多）"
+            if breadth_pct < 25
+            else "偏弱震荡"
+            if breadth_pct < 45
+            else "结构轮动"
+            if breadth_pct < 65
+            else "强势普涨"
+        )
+        state = {
+            "state_id": "live-quote-projection",
+            "observed_at": observed_at,
+            "state": market_label,
+            "source_provider": source_provider,
+            "coverage": coverage,
+            "observed_count": observed_count,
+            "expected_count": expected_count,
+            "positive_breadth_pct": breadth_pct,
+            "actionable": False,
+            "quality_status": "PASS" if coverage >= 0.9 else "WARN",
+            "evidence": [
+                f"全市场有效行情 {observed_count} 只，上涨 {up_cnt} 只（红盘率 {breadth_pct:.1f}%）",
+                f"行情快照时间 {observed_at}（来源：{source_provider}）",
+                "本页为只读应急盯盘视图，模拟与实盘均不自动下单",
+            ],
+        }
+
+        decisions: list[dict[str, Any]] = []
+        seen_codes: set[str] = set()
+        # 1) User holdings first (emergency risk check)
+        try:
+            port_rows = self._all(
+                "SELECT stock_code, short_name, cost_price, shares FROM st_user_portfolio WHERE shares > 0 ORDER BY id"
+            )
+            if port_rows:
+                codes = [str(r.get("stock_code") or "").zfill(6) for r in port_rows if r.get("stock_code")]
+                if codes:
+                    ph = ",".join(f":pc_{i}" for i in range(len(codes)))
+                    params = {f"pc_{i}": c for i, c in enumerate(codes)}
+                    qrows = read_sql_rows(
+                        cur_eng,
+                        f"SELECT stock_code, short_name, price, change_pct, amount, snapshot_at FROM sm_stock_current WHERE stock_code IN ({ph})",
+                        params,
+                        context="v2_intraday_fallback_port_quotes",
+                        stringify_datetime=True,
+                    )
+                    qmap = {str(r["stock_code"]).zfill(6): r for r in qrows}
+                    for pr in port_rows:
+                        code = str(pr.get("stock_code") or "").zfill(6)
+                        if not code or code in seen_codes:
+                            continue
+                        seen_codes.add(code)
+                        q = qmap.get(code) or {}
+                        cur_px = float(q.get("price") or 0)
+                        cost_px = float(pr.get("cost_price") or 0)
+                        day_chg = q.get("change_pct")
+                        pnl_pct = ((cur_px - cost_px) / cost_px * 100.0) if (cur_px > 0 and cost_px > 0) else None
+                        is_risk = (pnl_pct is not None and pnl_pct <= -5.0) or (day_chg is not None and float(day_chg) <= -4.0)
+                        decisions.append({
+                            "stock_code": code,
+                            "short_name": str(q.get("short_name") or pr.get("short_name") or code),
+                            "theme_name": "我的持仓",
+                            "role": "持仓预警" if is_risk else "持仓跟踪",
+                            "action": "RISK_ALERT" if is_risk else "HOLD_WATCH",
+                            "current_price": cur_px if cur_px > 0 else None,
+                            "current_return_pct": float(day_chg) if day_chg is not None else None,
+                            "relative_strength_pct": round(float(day_chg) - avg_chg, 2) if day_chg is not None else None,
+                            "intraday_amount_ratio": None,
+                            "theme_positive_breadth_pct": breadth_pct,
+                            "raw_score": round(pnl_pct, 2) if pnl_pct is not None else None,
+                            "risk_reward_ratio": None,
+                            "reason_code": (
+                                f"持仓 {int(pr.get('shares') or 0)} 股 · 成本 {cost_px:.3f} · 浮亏 {pnl_pct:.1f}%，注意风控止损"
+                                if pnl_pct is not None and pnl_pct < 0
+                                else f"持仓 {int(pr.get('shares') or 0)} 股 · 成本 {cost_px:.3f}，继续跟踪"
+                            ),
+                            "observed_at": str(q.get("snapshot_at") or observed_at)[:19],
+                        })
+        except Exception:
+            pass
+
+        # 2) Top active intraday A-share movers (watch-only)
+        try:
+            rem_limit = max(1, min(14, int(limit) - len(decisions)))
+            mrows = read_sql_rows(
+                cur_eng,
+                """
+                SELECT stock_code, short_name, price, change_pct, amount, snapshot_at
+                FROM sm_stock_current
+                WHERE price > 0
+                  AND stock_code REGEXP '^(00|30|60)[0-9]{4}$'
+                  AND amount >= 50000000
+                  AND change_pct BETWEEN -5.0 AND 10.5
+                ORDER BY amount DESC
+                LIMIT :lim
+                """,
+                {"lim": rem_limit + len(seen_codes)},
+                context="v2_intraday_fallback_movers",
+                stringify_datetime=True,
+            )
+            for mr in mrows:
+                code = str(mr.get("stock_code") or "").zfill(6)
+                if not code or code in seen_codes:
+                    continue
+                seen_codes.add(code)
+                chg = float(mr.get("change_pct") or 0)
+                amt_yi = float(mr.get("amount") or 0) / 1e8
+                decisions.append({
+                    "stock_code": code,
+                    "short_name": str(mr.get("short_name") or code),
+                    "theme_name": "全市场活跃",
+                    "role": "强于大盘" if chg > avg_chg + 2.0 else "盘中观察",
+                    "action": "OBSERVE_ONLY",
+                    "current_price": float(mr.get("price") or 0),
+                    "current_return_pct": round(chg, 2),
+                    "relative_strength_pct": round(chg - avg_chg, 2),
+                    "intraday_amount_ratio": None,
+                    "theme_positive_breadth_pct": breadth_pct,
+                    "raw_score": None,
+                    "risk_reward_ratio": None,
+                    "reason_code": f"成交 {amt_yi:.1f}亿 · 相对全市场均值 {chg - avg_chg:+.2f}%（只读观察）",
+                    "observed_at": str(mr.get("snapshot_at") or observed_at)[:19],
+                })
+                if len(decisions) >= int(limit):
+                    break
+        except Exception:
+            pass
+
+        return {"state": state, "decisions": decisions}
+
     def intraday_summary(
         self,
         *,
@@ -432,20 +618,24 @@ class TradingV2ReadRepository:
             LIMIT 1
             """
         )
+        fallback = None
         if not state:
-            return {
-                "status": "waiting_first_tick",
-                "market_state": None,
-                "current_realtime_state": {
-                    "status": "UNAVAILABLE",
-                    "actionable": False,
-                    "reason": "尚未收到当前交易时段的实时快照",
-                    "snapshot": None,
-                },
-                "latest_historical_snapshot": None,
-                "decisions": [],
-                "automatic_real_order_submission": False,
-            }
+            fallback = self._fallback_intraday_projection(limit=limit)
+            if not fallback:
+                return {
+                    "status": "waiting_first_tick",
+                    "market_state": None,
+                    "current_realtime_state": {
+                        "status": "UNAVAILABLE",
+                        "actionable": False,
+                        "reason": "尚未收到当前交易时段的实时快照",
+                        "snapshot": None,
+                    },
+                    "latest_historical_snapshot": None,
+                    "decisions": [],
+                    "automatic_real_order_submission": False,
+                }
+            state = fallback["state"]
         now = datetime.now()
         observed_at = state.get("observed_at")
         try:
@@ -502,32 +692,35 @@ class TradingV2ReadRepository:
                 """,
                 {"observed_at": observed_at},
             )
-        decisions = self._enrich_security_rows(
-            self._all(
-                """
-                SELECT *
-                FROM st_intraday_activation_v2
-                WHERE account_id = :account_id
-                  AND state_id = :state_id
-                ORDER BY
-                    CASE status
-                        WHEN 'ORDER_CREATED' THEN 0
-                        WHEN 'ACTIVATABLE' THEN 1
-                        WHEN 'RISK_REJECTED' THEN 2
-                        ELSE 3
-                    END,
-                    raw_score DESC,
-                    relative_strength_pct DESC,
-                    stock_code
-                LIMIT :limit
-                """,
-                {
-                    "account_id": account_id,
-                    "state_id": state["state_id"],
-                    "limit": int(limit),
-                },
+        if fallback is not None:
+            decisions = fallback["decisions"]
+        else:
+            decisions = self._enrich_security_rows(
+                self._all(
+                    """
+                    SELECT *
+                    FROM st_intraday_activation_v2
+                    WHERE account_id = :account_id
+                      AND state_id = :state_id
+                    ORDER BY
+                        CASE status
+                            WHEN 'ORDER_CREATED' THEN 0
+                            WHEN 'ACTIVATABLE' THEN 1
+                            WHEN 'RISK_REJECTED' THEN 2
+                            ELSE 3
+                        END,
+                        raw_score DESC,
+                        relative_strength_pct DESC,
+                        stock_code
+                    LIMIT :limit
+                    """,
+                    {
+                        "account_id": account_id,
+                        "state_id": state["state_id"],
+                        "limit": int(limit),
+                    },
+                )
             )
-        )
         return {
             "status": (
                 "historical"

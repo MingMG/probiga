@@ -484,6 +484,35 @@
         return sign + metric(value, '元');
     }
 
+    const sparkCache = new Map();
+    const sparkPending = new Set();
+
+    function sparkSvgInner(item, code) {
+        const samples = rows(item?.points).map(number).filter(v => v !== null);
+        if (samples.length < 2) return '';
+        const pre = number(item?.pre_close);
+        const lo = pre && item?.kind === 'intraday' ? Math.min(pre, ...samples) : Math.min(...samples);
+        const hi = pre && item?.kind === 'intraday' ? Math.max(pre, ...samples) : Math.max(...samples);
+        const span = hi - lo;
+        const pts = samples.map((v, i) =>
+            `${(i * 100 / (samples.length - 1)).toFixed(1)},${(span > 1e-9 ? 18 - 16 * (v - lo) / span : 10).toFixed(1)}`
+        ).join(' ');
+        const base = pre && item?.kind === 'intraday'
+            ? `<line x1="0" y1="${(span > 1e-9 ? 18 - 16 * (pre - lo) / span : 10).toFixed(1)}" x2="100" y2="${(span > 1e-9 ? 18 - 16 * (pre - lo) / span : 10).toFixed(1)}"></line>`
+            : '';
+        return `<svg viewBox="0 0 100 20" preserveAspectRatio="none" aria-hidden="true">${base}<polyline points="${pts}"></polyline></svg>`;
+    }
+
+    function rowSparkSlot(code, tradeDate) {
+        const norm = String(code || '').trim();
+        if (!/^\d{6}$/.test(norm)) return '<span></span>';
+        const td = day(tradeDate) || '';
+        const cached = sparkCache.get(`${td}|${norm}`);
+        const cls = cached ? tone(cached.change_pct) : 'mh-neutral';
+        const inner = cached ? sparkSvgInner(cached, norm) : '';
+        return `<span class="mh-row-spark ${cls}" data-mh-spark="${escape(norm)}" data-mh-spark-date="${escape(td)}">${inner}</span>`;
+    }
+
     function heatSeries(values, label) {
         const samples = rows(values);
         if (samples.length < 2 || samples.length > 60) return '';
@@ -597,8 +626,9 @@
             '<div class="mh-list">' + display.map((item, i) => {
                 const source = key === 'turnover' ? item.turnover_rate_source || item.source : item.source;
                 const value = field === 'change_pct' ? signed(item[field]) : unit === '亿' ? amount(item[field]) : metric(item[field], unit);
-                return `<div class="mh-row" data-mh-key="stock:${escape(item.stock_code)}"><span class="mh-muted">${i + 1}</span>` +
+                return `<div class="mh-row mh-row-with-spark" data-mh-key="stock:${escape(item.stock_code)}"><span class="mh-muted">${i + 1}</span>` +
                     `<span>${stock(item.stock_code, item.short_name)}<small class="mh-meta">${escape(item.stock_code)}${source ? ' · ' + escape(source) : ''}</small></span>` +
+                    `${rowSparkSlot(item.stock_code, snapshot?.trade_date || item.trade_date)}` +
                     `<span>${value}</span></div>`;
             }).join('') + '</div>' :
             empty(noMatches ? (key === 'gainers' ? '当日样本无上涨标的' : '当日样本无下跌标的') : '缺少所选交易日可核验的排名') + link('stock-list', '查看全市场股票'));
@@ -614,7 +644,8 @@
             stat('日内高点回落超过7%', metric(data.count, '只', 0)) + '</div>' +
             `<p class="mh-meta">${escape(data.formula)} · ${escape(samples)}</p>` +
             (rows(data.rows).length ? '<div class="mh-list">' + rows(data.rows).map(row =>
-                `<div class="mh-row"><span>${stock(row.stock_code, row.short_name)}<small class="mh-meta">最高 ${metric(row.high)} → 收盘 ${metric(row.price)}</small></span>` +
+                `<div class="mh-row mh-row-with-spark" data-mh-key="drawdown:${escape(row.stock_code)}"><span>${stock(row.stock_code, row.short_name)}<small class="mh-meta">最高 ${metric(row.high)} → 收盘 ${metric(row.price)}</small></span>` +
+                `${rowSparkSlot(row.stock_code, snapshot?.trade_date)}` +
                 `<span class="mh-down">-${metric(row.drawdown_pct, '%')}</span></div>`).join('') + '</div>' :
                 '<p class="mh-meta">有效样本中没有超过阈值的股票</p>'));
     }
@@ -686,6 +717,37 @@
             if (session.serverTime) value.server_time = new Date(session.serverTime.value+performance.now()-session.serverTime.at).toISOString();
             return value;
         }
+        function hydrateRowSparks() {
+            if (typeof root.fetch !== 'function') return;
+            const slots = [...container.querySelectorAll('[data-mh-spark]')];
+            if (!slots.length) return;
+            const td = slots.find(el => day(el.dataset.mhSparkDate))?.dataset.mhSparkDate || requested;
+            const missing = [];
+            for (const slot of slots) {
+                const code = slot.dataset.mhSpark;
+                const key = `${td}|${code}`;
+                if (sparkCache.has(key) || sparkPending.has(key)) continue;
+                missing.push(code);
+            }
+            const unique = [...new Set(missing)].slice(0, 60);
+            if (!unique.length) return;
+            for (const code of unique) sparkPending.add(`${td}|${code}`);
+            root.fetch(`/api/hot-data/stock-sparklines?codes=${encodeURIComponent(unique.join(','))}&trade_date=${encodeURIComponent(td)}`, {cache: 'no-store'})
+                .then(res => res.ok ? res.json() : null)
+                .then(payload => {
+                    const items = payload?.items || {};
+                    for (const code of unique) sparkCache.set(`${td}|${code}`, items[code] || null);
+                    if (!current()) return;
+                    for (const slot of container.querySelectorAll('[data-mh-spark]')) {
+                        const item = sparkCache.get(`${td}|${slot.dataset.mhSpark}`);
+                        if (!item) continue;
+                        slot.className = `mh-row-spark ${tone(item.change_pct)}`;
+                        slot.innerHTML = sparkSvgInner(item, slot.dataset.mhSpark);
+                    }
+                })
+                .catch(() => {})
+                .finally(() => { for (const code of unique) sparkPending.delete(`${td}|${code}`); });
+        }
         function paint() {
             if (!current()) return;
             if (session.pointer) {session.needsPaint=true;return;}
@@ -693,6 +755,7 @@
             const next = container.cloneNode(false);
             next.innerHTML = render(session.state,requested,renderClock(),session.modes);
             patchNode(container,next);
+            hydrateRowSparks();
             if (focused?.isConnected && document.activeElement !== focused) focused.focus?.({preventScroll:true});
             session.needsPaint=false;
         }

@@ -2195,14 +2195,20 @@ def _divergence_live_snapshot(
         if vwap <= 0 or abs(vwap - price) / price > 0.25:
             vwap = round(price, 2)
         stop_ratio = 0.95 if code.startswith(("300", "301", "688")) else 0.96
+        zone_low = round(vwap * 0.995, 2)
+        zone_high = round(vwap * 1.01, 2)
+        vs_vwap_pct = round((price - vwap) / vwap * 100.0, 2) if vwap > 0 else 0.0
+        zone_status = "IN_ZONE" if zone_low <= price <= zone_high else ("BELOW_ZONE" if price < zone_low else "ABOVE_ZONE")
         items.append(
             {
                 "stock_code": code,
                 "stock_name": name,
                 "price": round(price, 2),
                 "vwap": vwap,
-                "buy_zone_low": round(vwap * 0.995, 2),
-                "buy_zone_high": round(vwap * 1.01, 2),
+                "buy_zone_low": zone_low,
+                "buy_zone_high": zone_high,
+                "price_vs_vwap_pct": vs_vwap_pct,
+                "buy_zone_status": zone_status,
                 "stop_loss_price": round(vwap * stop_ratio, 2),
                 "change_pct": round(change, 2),
                 "amount": amount,
@@ -2396,6 +2402,7 @@ def screener_track_ledger(limit: int = Query(default=30, ge=1, le=100)):
                 "track_state": track_state,
                 "entry_price": entry_price,
                 "current_price": cur_price,
+                "change_pct": _number((live_map.get(code) or {}).get("change_pct")) if status == "ACTIVE" else None,
                 "return_pct": ret_pct,
                 "stop_loss_price": stop_loss,
                 "take_profit_price": take_profit,
@@ -2580,6 +2587,7 @@ def screener_mirror_sim_get():
                 "shares": shares,
                 "cost_price": round(cost, 3),
                 "current_price": round(cur_price, 3),
+                "change_pct": _number(live.get("change_pct")),
                 "market_value": mv,
                 "pnl_amount": pnl_amt,
                 "pnl_pct": pnl_pct,

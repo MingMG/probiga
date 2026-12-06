@@ -558,7 +558,8 @@ class MarketRadarEngine:
         weights = [1.0, 0.8, 0.6, 0.4, 0.2]
         bid_value = sum(price_i * vol_i * weights[idx] for idx, (price_i, vol_i) in enumerate(zip(bid_price, bid_vol)))
         ask_value = sum(price_i * vol_i * weights[idx] for idx, (price_i, vol_i) in enumerate(zip(ask_price, ask_vol)))
-        pressure = ((bid_value - ask_value) / (bid_value + ask_value) * 100.0) if bid_value + ask_value > 0 else 0.0
+        has_five_level = bool(bid_value + ask_value > 0)
+        pressure = ((bid_value - ask_value) / (bid_value + ask_value) * 100.0) if has_five_level else 0.0
         snapshot_dt = _qmt_timestamp(row.get("snapshot_at") or row.get("timetag"), now)
         previous = self._previous.get(code)
         amount = _float(row.get("amount"))
@@ -569,13 +570,13 @@ class MarketRadarEngine:
             elapsed = (snapshot_dt - previous_dt).total_seconds() if isinstance(previous_dt, datetime) else 0
             previous_amount = _float(previous.get("amount"))
             previous_price = _float(previous.get("price"))
-            if 0 <= elapsed <= 180:
+            if 0 < elapsed <= 180:
                 amount_delta = amount - previous_amount if amount >= previous_amount else amount
                 price_speed = price - previous_price
         stale = int((now - snapshot_dt).total_seconds() > 180)
         return {
             "stock_code": code,
-            "short_name": self._names.get(code, _text(row.get("short_name"))),
+            "short_name": self._names.get(code) or _text(row.get("short_name")),
             "snapshot_at": _dt_string(snapshot_dt),
             "snapshot_dt": snapshot_dt,
             "qmt_timetag": _text(row.get("timetag") or row.get("snapshot_at")),
@@ -589,12 +590,13 @@ class MarketRadarEngine:
             "five_bid_value": bid_value,
             "five_ask_value": ask_value,
             "five_pressure": _clamp(pressure),
+            "has_five_level": has_five_level,
             "bid_price": bid_price,
             "bid_vol": bid_vol,
             "ask_price": ask_price,
             "ask_vol": ask_vol,
             "stale": stale,
-            "data_source": "qmt_full_tick_5level",
+            "data_source": _text(row.get("_db_source")) or "qmt_full_tick_5level",
         }
 
     def _score_stocks(self, quotes: list[dict[str, Any]]) -> None:
@@ -603,28 +605,36 @@ class MarketRadarEngine:
         money_z = _robust_z([math.log1p(max(0.0, item["amount_delta"])) for item in quotes])
         price_z = _robust_z([item["change_pct"] for item in quotes])
         speed_z = _robust_z([item["price_speed"] for item in quotes])
+        any_pressure = any(item.get("has_five_level") for item in quotes)
         for idx, item in enumerate(quotes):
             item["amount_score"] = _clamp(money_z[idx] / 3.0 * 100.0)
             item["price_score"] = _clamp(price_z[idx] / 3.0 * 100.0)
             item["pressure_score"] = _clamp(item["five_pressure"])
             speed_score = _clamp(speed_z[idx] / 3.0 * 100.0)
-            score = (
-                0.35 * item["amount_score"]
-                + 0.35 * item["price_score"]
-                + 0.20 * item["pressure_score"]
-                + 0.10 * speed_score
-            )
+            if any_pressure:
+                score = (
+                    0.35 * item["amount_score"]
+                    + 0.35 * item["price_score"]
+                    + 0.20 * item["pressure_score"]
+                    + 0.10 * speed_score
+                )
+            else:
+                # DB quote snapshots do not carry five-level depth; reweight active flow + price.
+                score = (
+                    0.35 * item["amount_score"]
+                    + 0.55 * item["price_score"]
+                    + 0.10 * speed_score
+                )
             item["score"] = round(_clamp(score), 2)
-            item["direction"] = "UP" if item["score"] >= 20 else "DOWN" if item["score"] <= -20 else "NEUTRAL"
+            chg = item["change_pct"]
+            item["direction"] = "UP" if (item["score"] >= 15 and chg > 0) else "DOWN" if (item["score"] <= -15 and chg < 0) else "NEUTRAL"
             tags: list[str] = []
             if abs(item["amount_score"]) >= 55:
-                tags.append("成交额异常")
+                tags.append("放量活跃")
             if abs(item["price_score"]) >= 55:
-                tags.append("价格偏离")
+                tags.append("涨幅领先" if chg > 0 else "跌幅居前")
             if abs(item["pressure_score"]) >= 35:
                 tags.append("五档买压" if item["pressure_score"] > 0 else "五档卖压")
-            if item["stale"]:
-                tags.append("快照滞后")
             item["signal_tags"] = tags
 
     @staticmethod
@@ -647,31 +657,40 @@ class MarketRadarEngine:
             members = [by_code[code] for code in sector["members"] if code in by_code]
             if len(members) < int(self.config.get("min_sector_members") or 5):
                 continue
-            positive = sorted((item for item in members if item["score"] > 0), key=lambda x: x["score"], reverse=True)
-            negative = sorted((item for item in members if item["score"] < 0), key=lambda x: x["score"])
+            rising = sorted((item for item in members if item["change_pct"] > 0), key=lambda x: (x["change_pct"], x["score"]), reverse=True)
+            falling = sorted((item for item in members if item["change_pct"] < 0), key=lambda x: (x["change_pct"], x["score"]))
             avg_change = sum(item["change_pct"] for item in members) / len(members)
-            breadth = (len(positive) - len(negative)) / len(members) * 100.0
+            breadth = len(rising) / len(members) * 100.0
             avg_score = sum(item["score"] for item in members) / len(members)
-            score = _clamp(0.70 * avg_score + 0.30 * breadth)
-            direction = "UP" if score >= 20 and breadth >= 10 else "DOWN" if score <= -20 and breadth <= -10 else "NEUTRAL"
+            score = _clamp(0.70 * avg_score + 0.30 * ((breadth - 50.0) * 2.0))
+            direction = (
+                "UP"
+                if (avg_change > 0 and breadth >= 50.0 and score >= 10.0)
+                else "DOWN"
+                if (avg_change < 0 and breadth <= 50.0 and score <= -10.0)
+                else "NEUTRAL"
+            )
             active = sorted(members, key=lambda x: x["amount_delta"], reverse=True)
             core_candidates = [item for item in active if item["direction"] == direction]
             core = core_candidates[0] if core_candidates else (active[0] if active else None)
-            leaders_source = positive if direction == "UP" else negative if direction == "DOWN" else sorted(members, key=lambda x: abs(x["score"]), reverse=True)
+            leaders_source = rising if direction == "UP" else falling if direction == "DOWN" else sorted(members, key=lambda x: abs(x["change_pct"]), reverse=True)
             dragons = [self._role_row(item, f"龙{idx + 1}", idx + 1) for idx, item in enumerate(leaders_source[:3])]
             dragon_codes = {item["stock_code"] for item in leaders_source[:3]}
             followers_source = [item for item in leaders_source[3:] if item["stock_code"] not in dragon_codes][:8]
             followers = [self._role_row(item, "跟涨" if direction == "UP" else "跟跌", idx + 4) for idx, item in enumerate(followers_source)]
             core_row = self._role_row(core, "板块中军", 0) if core else None
+            member_dates = [item["snapshot_dt"] for item in members if isinstance(item.get("snapshot_dt"), datetime)]
+            sector_dt = max(member_dates) if member_dates else now
+            sector_source = next((item.get("data_source") for item in members if item.get("data_source")), "qmt_full_tick_5level")
             result.append(
                 {
                     "sector_code": sector["sector_code"],
                     "sector_name": sector["sector_name"],
                     "sector_type": sector["sector_type"],
-                    "snapshot_at": _dt_string(now),
+                    "snapshot_at": _dt_string(sector_dt),
                     "member_count": len(members),
-                    "positive_count": len(positive),
-                    "negative_count": len(negative),
+                    "positive_count": len(rising),
+                    "negative_count": len(falling),
                     "breadth_pct": round(breadth, 2),
                     "avg_change_pct": round(avg_change, 2),
                     "amount_delta": round(sum(item["amount_delta"] for item in members), 2),
@@ -680,7 +699,7 @@ class MarketRadarEngine:
                     "dragons": dragons,
                     "core": core_row,
                     "followers": followers,
-                    "data_source": "qmt_full_tick_5level+local_membership",
+                    "data_source": f"{sector_source}+local_membership",
                     "industry_evidence_status": "DATA_BLOCKED",
                     "industry_evidence_reason": (
                         "PIT_EXACT_DATE_OR_VALID_INTERVAL_INDUSTRY_REQUIRED"
@@ -794,9 +813,15 @@ class MarketRadarEngine:
             stock_sql = text(_upsert_sql(STOCK_TABLE, stock_columns, "stock_code"))
             for offset in range(0, len(stock_rows), 1000):
                 conn.execute(stock_sql, stock_rows[offset : offset + 1000])
+            if stock_rows:
+                min_stock_at = min(item["snapshot_at"] for item in stock_rows)
+                conn.execute(text(f"DELETE FROM {STOCK_TABLE} WHERE snapshot_at < :min_at"), {"min_at": min_stock_at})
             sector_sql = text(_upsert_sql(SECTOR_TABLE, sector_columns, "sector_code"))
             for offset in range(0, len(sector_rows), 500):
                 conn.execute(sector_sql, sector_rows[offset : offset + 500])
+            if sector_rows:
+                min_sector_at = min(item["snapshot_at"] for item in sector_rows)
+                conn.execute(text(f"DELETE FROM {SECTOR_TABLE} WHERE snapshot_at < :min_at"), {"min_at": min_sector_at})
             if events:
                 event_sql = text(
                     f"""INSERT INTO {EVENT_TABLE}
@@ -828,6 +853,65 @@ class MarketRadarEngine:
         except Exception as exc:
             logger.warning("market radar alert failed: %s", exc)
 
+    def _load_db_quotes(self) -> tuple[list[dict[str, Any]], str]:
+        """Load the freshest verified full-market quotes from MySQL without polling QMT directly."""
+        if self.engine is None:
+            return [], ""
+        cur_rows: list[dict[str, Any]] = []
+        kline_date = ""
+        try:
+            cur_rows = _read_rows(
+                self.engine,
+                """
+                SELECT stock_code, short_name, price, change_pct, volume, amount, snapshot_at
+                FROM sm_stock_current
+                WHERE price > 0 AND change_pct IS NOT NULL
+                """,
+                context="market_radar_db_current",
+            )
+        except Exception as exc:
+            logger.debug("market radar sm_stock_current read failed: %s", exc)
+        try:
+            kd = _read_rows(
+                self.engine,
+                "SELECT MAX(trade_date) AS td FROM sm_market_overview_daily WHERE total >= 3000",
+                context="market_radar_db_kline_date",
+            )
+            kline_date = str((kd[0] if kd else {}).get("td") or "")[:10]
+        except Exception:
+            kline_date = ""
+        cur_date = ""
+        if cur_rows:
+            stamps = [str(r.get("snapshot_at") or "")[:10] for r in cur_rows if r.get("snapshot_at")]
+            cur_date = max(stamps) if stamps else ""
+        if len(cur_rows) >= 1000 and (not kline_date or cur_date >= kline_date):
+            for row in cur_rows:
+                row["_db_source"] = "sm_stock_current"
+            return cur_rows, "sm_stock_current"
+        if kline_date:
+            try:
+                krows = _read_rows(
+                    self.engine,
+                    """
+                    SELECT k.stock_code,
+                           COALESCE(NULLIF(k.short_name, ''), c.short_name, k.stock_code) AS short_name,
+                           k.close AS price, k.pre_close, k.change_pct, k.volume, k.amount,
+                           CONCAT(CAST(k.trade_date AS CHAR), ' 15:00:00') AS snapshot_at
+                    FROM sm_stock_kline k
+                    LEFT JOIN si_all_code c ON c.stock_code = k.stock_code
+                    WHERE k.trade_date = :td AND k.k_type = 1 AND k.adjust_type = 0 AND k.close > 0
+                    """,
+                    {"td": kline_date},
+                    context="market_radar_db_kline",
+                )
+                if krows:
+                    for row in krows:
+                        row["_db_source"] = "sm_stock_kline"
+                    return krows, "sm_stock_kline"
+            except Exception as exc:
+                logger.debug("market radar sm_stock_kline read failed: %s", exc)
+        return [], ""
+
     def scan_once(self) -> dict[str, Any]:
         with self._lock:
             now = datetime.now()
@@ -847,12 +931,15 @@ class MarketRadarEngine:
                 }
                 self.last_result = result
                 return result
-            raw = bridge.current(
-                codes,
-                batch_size=int(self.config.get("batch_size") or 500),
-                timeout=int(self.config.get("qmt_timeout") or 120),
-            )
-            records = raw.to_dict(orient="records") if raw is not None and not raw.empty else []
+            records, source_label = self._load_db_quotes()
+            if not records:
+                raw = bridge.current(
+                    codes,
+                    batch_size=int(self.config.get("batch_size") or 500),
+                    timeout=int(self.config.get("qmt_timeout") or 120),
+                )
+                records = raw.to_dict(orient="records") if raw is not None and not raw.empty else []
+                source_label = "qmt_full_tick_5level"
             quotes = [item for row in records if (item := self._normalize_quote(row, now)) is not None]
             self._score_stocks(quotes)
             sectors = self._build_sectors(quotes, now)
@@ -862,9 +949,10 @@ class MarketRadarEngine:
                 self._previous[item["stock_code"]] = {
                     "price": item["price"], "amount": item["amount"], "snapshot_at": item["snapshot_dt"],
                 }
+            latest_quote_at = max((item["snapshot_at"] for item in quotes), default=_dt_string(now))
             result = {
-                "status": "ok", "phase": phase, "snapshot_at": _dt_string(now), "quote_rows": len(quotes),
-                "sector_rows": len(sectors), "event_rows": len(events), "data_source": "qmt_full_tick_5level",
+                "status": "ok", "phase": phase, "snapshot_at": latest_quote_at, "quote_rows": len(quotes),
+                "sector_rows": len(sectors), "event_rows": len(events), "data_source": source_label or "qmt_full_tick_5level",
                 "l2_available": False,
                 "decision_scope": "RESEARCH_DISPLAY_ONLY",
                 "actionable_output_allowed": False,
@@ -875,7 +963,7 @@ class MarketRadarEngine:
                 "membership_evidence_status": "LEGACY_UNVERIFIED",
                 "funding_eligible": False,
                 "order_authority": False,
-                "method": "成交额增量/横截面异常 + 涨跌强度 + QMT五档压力 + 板块宽度",
+                "method": "全市场涨跌与成交强度 + 真实板块上涨占比",
                 "events": [
                     {"event_type": event["event_type"], "direction": event["direction"], "stock_code": event["stock_code"],
                      "sector_name": event["sector_name"], "score": event["score"], "detail": event["detail"]}

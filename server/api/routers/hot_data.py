@@ -28,6 +28,7 @@ from server.api.scheduler_runtime import (
 from server.common.current_data import get_current_engine, should_use_current_engine
 from server.common.kline_data import get_kline_engine, should_use_kline_engine
 from server.common.minute_data import (
+    get_batch_stock_minute_prices,
     get_minute_engine,
     get_stock_minute_prices,
     minute_source_info,
@@ -3978,6 +3979,458 @@ def stock_minute(stock_code: str = Query(), trade_date: str = Query(default_fact
         return {"stock_code": stock_code, "date": trade_date, "data": [], "total": 0, "source": source}
     except Exception as e:
         return {"stock_code": stock_code, "date": trade_date, "data": [], "total": 0, "error": str(e)}
+
+
+_SPARKLINE_INDEX_SH = {"000001", "000016", "000300", "000680", "000688", "000852", "000905"}
+_SPARKLINE_INDEX_SZ = {"399001", "399006", "399303"}
+
+
+def _downsample_sparkline_rows(rows: list[dict], max_points: int = 40) -> tuple[list[float], list[str]]:
+    cleaned: list[tuple[float, str]] = []
+    for row in rows or []:
+        try:
+            price = float(row.get("price"))
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(price) or price <= 0:
+            continue
+        ts = str(row.get("trade_time") or "")
+        hhmm = ts[11:16] if len(ts) >= 16 else ts[:10]
+        cleaned.append((round(price, 3), hhmm))
+    if not cleaned:
+        return [], []
+    if len(cleaned) <= max_points:
+        return [p for p, _ in cleaned], [t for _, t in cleaned]
+    step = (len(cleaned) - 1) / (max_points - 1)
+    idxs = sorted({0, len(cleaned) - 1, *(int(round(i * step)) for i in range(max_points))})
+    # Keep intraday extreme inflection points so sparkline shape stays truthful.
+    min_i = min(range(len(cleaned)), key=lambda i: cleaned[i][0])
+    max_i = max(range(len(cleaned)), key=lambda i: cleaned[i][0])
+    idxs = sorted(set(idxs) | {min_i, max_i})
+    return [cleaned[i][0] for i in idxs], [cleaned[i][1] for i in idxs]
+
+
+def _eastmoney_secid(raw_key: str) -> tuple[str, str]:
+    key = str(raw_key or "").strip().upper()
+    if "." in key:
+        code, suffix = key.split(".", 1)
+        code = code.zfill(6)
+        return ("1" if suffix == "SH" else "0") + "." + code, key
+    code = key.zfill(6)
+    sec_prefix = "1" if code.startswith(("5", "6", "9")) else "0"
+    return f"{sec_prefix}.{code}", code
+
+
+def _fetch_eastmoney_trends(raw_key: str, target_date: str) -> dict | None:
+    import requests as _requests
+    secid, _ = _eastmoney_secid(raw_key)
+    try:
+        resp = _requests.get(
+            "https://push2.eastmoney.com/api/qt/stock/trends2/get",
+            params={
+                "fields1": "f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13",
+                "fields2": "f51,f52,f53,f54,f55,f56,f57,f58",
+                "ut": "fa5fd1943c7b386f172d6893dbfba10b",
+                "ndays": "1",
+                "iscr": "1",
+                "iscca": "0",
+                "secid": secid,
+            },
+            timeout=2.5,
+        )
+        data = (resp.json() or {}).get("data") or {}
+        trends = data.get("trends") or []
+        pre_close = float(data.get("preClose") or 0)
+        if not trends:
+            return None
+        parsed_rows: list[dict] = []
+        trend_date = ""
+        for item in trends:
+            parts = str(item).split(",")
+            if len(parts) < 3:
+                continue
+            ts = parts[0].strip()
+            if not trend_date and len(ts) >= 10:
+                trend_date = ts[:10]
+            try:
+                close_px = float(parts[2])
+            except (TypeError, ValueError):
+                continue
+            if close_px > 0:
+                parsed_rows.append({"trade_time": ts, "price": close_px})
+        if not parsed_rows:
+            return None
+        if target_date and trend_date and trend_date != target_date:
+            return None
+        points, times = _downsample_sparkline_rows(parsed_rows)
+        if not points:
+            return None
+        last_px = points[-1]
+        base_px = pre_close if pre_close > 0 else points[0]
+        chg_pct = round((last_px - base_px) / base_px * 100.0, 2) if base_px > 0 else None
+        return {
+            "kind": "intraday",
+            "trade_date": trend_date or target_date,
+            "pre_close": round(base_px, 3) if base_px > 0 else None,
+            "open": points[0],
+            "high": max(points),
+            "low": min(points),
+            "last": last_px,
+            "change_pct": chg_pct,
+            "points": points,
+            "times": times,
+            "source": "eastmoney_trends",
+        }
+    except Exception:
+        return None
+
+
+def _resolve_sparkline_trade_date(requested: str) -> str:
+    req = str(requested or "").strip()[:10]
+    latest_cur = ""
+    latest_kline = ""
+    try:
+        rows = _read_sql("SELECT MAX(snapshot_at) AS sa FROM sm_stock_current WHERE price > 0")
+        latest_cur = str((rows[0] if rows else {}).get("sa") or "")[:10]
+    except Exception:
+        pass
+    try:
+        rows = _read_sql("SELECT MAX(trade_date) AS td FROM sm_market_overview_daily WHERE total >= 3000")
+        latest_kline = str((rows[0] if rows else {}).get("td") or "")[:10]
+    except Exception:
+        pass
+    latest_avail = max((d for d in (latest_cur, latest_kline) if d), default="")
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", req):
+        if not latest_avail or req <= latest_avail:
+            try:
+                has_day = _read_sql(
+                    "SELECT trade_date FROM sm_market_overview_daily WHERE trade_date <= :d AND total >= 3000 ORDER BY trade_date DESC LIMIT 1",
+                    {"d": req},
+                )
+                if has_day and has_day[0].get("trade_date"):
+                    resolved = str(has_day[0]["trade_date"])[:10]
+                    if latest_cur == req:
+                        return req
+                    return resolved
+            except Exception:
+                pass
+            return req
+    return latest_avail or date.today().isoformat()
+
+
+@router.get("/hot-data/stock-sparklines")
+def stock_sparklines(
+    codes: str = Query(default=""),
+    trade_date: str = Query(default=""),
+):
+    """Return compact intraday line-chart series for a batch of stock/ETF/index keys."""
+    raw_keys: list[str] = []
+    seen: set[str] = set()
+    for part in str(codes or "").split(","):
+        cleaned = part.strip().upper()
+        if not cleaned:
+            continue
+        if re.fullmatch(r"\d{1,6}\.(SH|SZ)", cleaned):
+            c, ex = cleaned.split(".", 1)
+            norm = f"{c.zfill(6)}.{ex}"
+        elif re.fullmatch(r"\d{1,6}", cleaned):
+            norm = cleaned.zfill(6)
+        else:
+            continue
+        if norm not in seen:
+            seen.add(norm)
+            raw_keys.append(norm)
+        if len(raw_keys) >= 80:
+            break
+    if not raw_keys:
+        return {"trade_date": str(trade_date or "")[:10], "items": {}}
+
+    resolved_date = _resolve_sparkline_trade_date(trade_date)
+    cache_key = f"stock_sparklines:{resolved_date}:{','.join(sorted(raw_keys))}"
+    ttl = 20 if _is_monitor_trading_time() and resolved_date == date.today().isoformat() else 300
+    cached = _cache_get(cache_key, ttl_seconds=ttl)
+    if cached is not None:
+        return cached
+
+    items: dict[str, dict] = {}
+    stock_keys = [k for k in raw_keys if "." not in k]
+    index_keys = [k for k in raw_keys if "." in k]
+
+    # 1. Load reference close/pre_close from sm_stock_kline and sm_stock_current
+    ref_map: dict[str, dict] = {}
+    if stock_keys:
+        ph, p_params = _sql_in_params(stock_keys, "sp")
+        p_params["td"] = resolved_date
+        try:
+            krows = read_sql_rows(
+                get_kline_engine(),
+                f"""
+                SELECT stock_code, close, pre_close, change_pct
+                FROM sm_stock_kline
+                WHERE trade_date = :td AND k_type = 1 AND adjust_type = 0
+                  AND stock_code IN ({ph})
+                """,
+                p_params,
+                context="sparkline_kline_ref",
+            )
+            for r in krows:
+                sc = str(r.get("stock_code") or "").zfill(6)
+                ref_map[sc] = dict(r)
+        except Exception:
+            pass
+        try:
+            crows = _read_sql(
+                f"SELECT stock_code, price, change_pct, snapshot_at FROM sm_stock_current WHERE price > 0 AND stock_code IN ({ph})",
+                {k: v for k, v in p_params.items() if k != "td"},
+            )
+            for r in crows:
+                sc = str(r.get("stock_code") or "").zfill(6)
+                snap_d = str(r.get("snapshot_at") or "")[:10]
+                if snap_d == resolved_date or sc not in ref_map:
+                    cur = ref_map.setdefault(sc, {})
+                    px = float(r.get("price") or 0)
+                    chg = r.get("change_pct")
+                    cur["live_price"] = px
+                    if chg is not None:
+                        cur["live_change_pct"] = float(chg)
+                        if not cur.get("pre_close") and float(chg) > -99:
+                            cur["pre_close"] = round(px / (1.0 + float(chg) / 100.0), 3)
+        except Exception:
+            pass
+
+    # 2. Query sm_stock_minute in batch for stock codes
+    if stock_keys:
+        try:
+            grouped = get_batch_stock_minute_prices(stock_keys, resolved_date)
+        except Exception:
+            grouped = {}
+        for sc, rows in grouped.items():
+            points, times = _downsample_sparkline_rows(rows)
+            if len(points) < 2:
+                continue
+            ref = ref_map.get(sc) or {}
+            pre_close = ref.get("pre_close")
+            if not pre_close or float(pre_close) <= 0:
+                chg_ref = ref.get("change_pct") or ref.get("live_change_pct")
+                last_ref = ref.get("live_price") or ref.get("close") or points[-1]
+                if chg_ref is not None and float(chg_ref) > -99:
+                    pre_close = round(float(last_ref) / (1.0 + float(chg_ref) / 100.0), 3)
+                else:
+                    pre_close = points[0]
+            pre_f = float(pre_close)
+            last_f = float(ref.get("live_price") or points[-1])
+            chg_f = round((last_f - pre_f) / pre_f * 100.0, 2) if pre_f > 0 else None
+            items[sc] = {
+                "kind": "intraday",
+                "trade_date": resolved_date,
+                "pre_close": round(pre_f, 3),
+                "open": points[0],
+                "high": max(points),
+                "low": min(points),
+                "last": round(last_f, 3),
+                "change_pct": chg_f,
+                "points": points,
+                "times": times,
+                "source": "sm_stock_minute",
+            }
+
+    # 3. Query sm_index_minute for explicit index keys
+    if index_keys:
+        idx_codes = [k.split(".", 1)[0] for k in index_keys]
+        ph, idx_params = _sql_in_params(idx_codes, "ix")
+        idx_params["t0"] = f"{resolved_date} 09:30:00"
+        idx_params["t1"] = f"{resolved_date} 15:05:00"
+        try:
+            irows = read_sql_rows(
+                get_minute_engine(),
+                f"""
+                SELECT index_code, trade_time, close AS price
+                FROM sm_index_minute
+                WHERE index_code IN ({ph})
+                  AND trade_time >= :t0 AND trade_time <= :t1
+                  AND close > 0
+                ORDER BY index_code ASC, trade_time ASC
+                """,
+                idx_params,
+                context="sparkline_index_minute",
+                stringify_datetime=True,
+            )
+            by_idx: dict[str, list[dict]] = {}
+            for r in irows:
+                by_idx.setdefault(str(r.get("index_code") or "").zfill(6), []).append(r)
+            for key in index_keys:
+                ic = key.split(".", 1)[0]
+                pts, tms = _downsample_sparkline_rows(by_idx.get(ic) or [])
+                if len(pts) >= 2:
+                    items[key] = {
+                        "kind": "intraday",
+                        "trade_date": resolved_date,
+                        "pre_close": pts[0],
+                        "open": pts[0],
+                        "high": max(pts),
+                        "low": min(pts),
+                        "last": pts[-1],
+                        "change_pct": round((pts[-1] - pts[0]) / pts[0] * 100.0, 2) if pts[0] > 0 else None,
+                        "points": pts,
+                        "times": tms,
+                        "source": "sm_index_minute",
+                    }
+        except Exception:
+            pass
+
+    # 4. Concurrent bounded Eastmoney intraday fallback for live session / ETFs / indices missing DB minute bars
+    missing_keys = [k for k in raw_keys if k not in items][:24]
+    if missing_keys:
+        from concurrent.futures import ThreadPoolExecutor
+
+        try:
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                fetched = list(pool.map(lambda k: (k, _fetch_eastmoney_trends(k, resolved_date)), missing_keys))
+            for key, series in fetched:
+                if series:
+                    items[key] = series
+        except Exception:
+            pass
+
+    # 5. Final 10-day close fallback for any stock still missing intraday points
+    still_missing_stocks = [k for k in stock_keys if k not in items]
+    if still_missing_stocks:
+        ph, f_params = _sql_in_params(still_missing_stocks, "sf")
+        f_params["td"] = resolved_date
+        f_params["td_start"] = (datetime.strptime(resolved_date, "%Y-%m-%d").date() - timedelta(days=25)).isoformat()
+        try:
+            frows = read_sql_rows(
+                get_kline_engine(),
+                f"""
+                SELECT stock_code, trade_date AS trade_time, close AS price, pre_close
+                FROM sm_stock_kline
+                WHERE k_type = 1 AND adjust_type = 0
+                  AND stock_code IN ({ph})
+                  AND trade_date BETWEEN :td_start AND :td
+                  AND close > 0
+                ORDER BY stock_code ASC, trade_date ASC
+                """,
+                f_params,
+                context="sparkline_daily_fallback",
+                stringify_datetime=True,
+            )
+            by_code: dict[str, list[dict]] = {}
+            for r in frows:
+                by_code.setdefault(str(r.get("stock_code") or "").zfill(6), []).append(r)
+            for sc, rows in by_code.items():
+                tail = rows[-10:]
+                pts, tms = _downsample_sparkline_rows(tail, max_points=10)
+                if len(pts) >= 2:
+                    base_px = float(tail[-1].get("pre_close") or pts[0])
+                    items[sc] = {
+                        "kind": "daily_10d",
+                        "trade_date": resolved_date,
+                        "pre_close": round(base_px, 3) if base_px > 0 else pts[0],
+                        "open": pts[0],
+                        "high": max(pts),
+                        "low": min(pts),
+                        "last": pts[-1],
+                        "change_pct": round((pts[-1] - base_px) / base_px * 100.0, 2) if base_px > 0 else None,
+                        "points": pts,
+                        "times": tms,
+                        "source": "sm_stock_kline_10d",
+                    }
+        except Exception:
+            pass
+
+    payload = {"trade_date": resolved_date, "items": items}
+    _cache_set(cache_key, payload)
+    return payload
+
+
+@router.get("/hot-data/hunter-watch")
+def hunter_watch(trade_date: str = Query(default=""), limit: int = Query(default=12, ge=1, le=30)):
+    """Return run summary, latest non-empty pick date, and research-only top scored stocks for Hunter empty state."""
+    target = str(trade_date or "").strip()[:10]
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", target):
+        try:
+            r = _read_sql("SELECT MAX(trade_date) AS td FROM st_recommended_run_history WHERE status='done'")
+            target = str((r[0] if r else {}).get("td") or date.today().isoformat())[:10]
+        except Exception:
+            target = date.today().isoformat()
+    run_summary = {}
+    try:
+        rrows = _read_sql(
+            """
+            SELECT trade_date, status, done_count, total, passed, market_mood_score, message, published_at
+            FROM st_recommended_run_history
+            WHERE trade_date = :td
+            ORDER BY id DESC LIMIT 1
+            """,
+            {"td": target},
+        )
+        if rrows:
+            run_summary = _json_safe_value(rrows[0])
+    except Exception:
+        pass
+    latest_nonempty_date = ""
+    try:
+        lrows = _read_sql(
+            "SELECT MAX(trade_date) AS pd FROM st_recommended_run_history WHERE status='done' AND passed > 0"
+        )
+        latest_nonempty_date = str((lrows[0] if lrows else {}).get("pd") or "")[:10]
+    except Exception:
+        pass
+    research_rows: list[dict] = []
+    try:
+        arows = _read_sql(
+            """
+            SELECT a.stock_code,
+                   COALESCE(NULLIF(a.stock_name, ''), c.short_name, a.stock_code) AS short_name,
+                   a.short_term_score, a.capital_score, a.technical_score, a.event_risk_level,
+                   a.recommend_status, a.chase_risk_status, a.recommend_reason
+            FROM stock_analysis_result a
+            LEFT JOIN si_all_code c ON c.stock_code = a.stock_code
+            WHERE a.analysis_date = :td
+              AND a.stock_code REGEXP '^(00|30|60)[0-9]{4}$'
+            ORDER BY (a.recommend_status = 'ALLOW') DESC, a.short_term_score DESC
+            LIMIT :lim
+            """,
+            {"td": target, "lim": int(limit)},
+        )
+        codes = [str(r.get("stock_code") or "").zfill(6) for r in arows if r.get("stock_code")]
+        kline_map: dict[str, dict] = {}
+        if codes:
+            ph, k_params = _sql_in_params(codes, "hw")
+            k_params["td"] = target
+            try:
+                krows = read_sql_rows(
+                    get_kline_engine(),
+                    f"""
+                    SELECT stock_code, close AS price, change_pct, amount
+                    FROM sm_stock_kline
+                    WHERE trade_date = :td AND k_type = 1 AND adjust_type = 0
+                      AND stock_code IN ({ph})
+                    """,
+                    k_params,
+                    context="hunter_watch_kline",
+                )
+                for kr in krows:
+                    kline_map[str(kr.get("stock_code") or "").zfill(6)] = dict(kr)
+            except Exception:
+                pass
+        for r in arows:
+            row = _json_safe_value(r)
+            sc = str(row.get("stock_code") or "").zfill(6)
+            kr = kline_map.get(sc) or {}
+            row["price"] = _json_safe_value(kr.get("price"))
+            row["change_pct"] = _json_safe_value(kr.get("change_pct"))
+            row["amount"] = _json_safe_value(kr.get("amount"))
+            research_rows.append(row)
+    except Exception:
+        pass
+    return {
+        "trade_date": target,
+        "research_only": True,
+        "run_summary": run_summary,
+        "latest_nonempty_date": latest_nonempty_date,
+        "research_candidates": research_rows,
+    }
 
 
 # ═══════════════════════════════════════════
