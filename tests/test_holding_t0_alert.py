@@ -828,3 +828,40 @@ def test_holding_fast_quotes_and_10s_wecom_dedup(monkeypatch):
     finally:
         fast_mon.reset_fast_monitor_memory()
         eng.dispose()
+
+
+def test_monitor_loop_imports_engines_and_runs_bounded_cycle(monkeypatch, tmp_path):
+    import sys
+    import types
+    from datetime import datetime
+    from server.api.routers import _engine as api_engine
+    from server.common import holding_fast_monitor as fast_mon
+    from server.common import kline_data
+
+    fake_fcntl = types.SimpleNamespace(LOCK_EX=2, LOCK_NB=4, flock=lambda _fd, _flags: None)
+    monkeypatch.setitem(sys.modules, "fcntl", fake_fcntl)
+    monkeypatch.setenv("PROBIGA_JOB_LOG_ROOT", str(tmp_path))
+
+    sentinel_main = object()
+    sentinel_kline = object()
+    monkeypatch.setattr(api_engine, "get_engine", lambda: sentinel_main)
+    monkeypatch.setattr(kline_data, "get_kline_engine", lambda: sentinel_kline)
+    monkeypatch.setattr("biz.intraday_alert.core.china_now", lambda: datetime(2026, 12, 4, 10, 15, 0))
+    monkeypatch.setattr(fast_mon, "_is_trade_day_cached", lambda _eng, _d: True)
+
+    seen_calls: list[tuple[object, object, str]] = []
+
+    def _fake_cycle(main_eng, kline_eng, *, now=None, mode="live", **_kw):
+        seen_calls.append((main_eng, kline_eng, mode))
+        fast_mon._STOP_EVENT.set()
+        return {"status": "ok"}
+
+    monkeypatch.setattr(fast_mon, "run_holding_fast_cycle", _fake_cycle)
+    fast_mon._STOP_EVENT.clear()
+    try:
+        fast_mon._monitor_loop()
+    finally:
+        fast_mon._STOP_EVENT.clear()
+
+    assert seen_calls == [(sentinel_main, sentinel_kline, "live")]
+    assert (tmp_path / "holding-fast-monitor.lock").exists()
