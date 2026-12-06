@@ -254,6 +254,34 @@ assert.match(html, /data-mh-spark="300133"/);
 assert.match(html, /data-mh-spark="159915"/);
 assert.match(html, /data-ai-float="1"/);
 assert.match(html, /问预期/);
+assert.ok(html.indexOf('持仓风险') < html.indexOf('我的策略票池'), '持仓风险 must appear left/before 我的策略票池');
+assert.match(html, /盘后\/盘前预演/);
+assert.match(html, /建议「先卖做T」/);
+assert.match(html, /quote\.eastmoney\.com\/sz300133\.html/);
+assert.match(html, /quote\.eastmoney\.com\/sz159915\.html/);
+
+const liveMarket = { ...market, freshness_status: 'realtime' };
+const liveSnapshot = {
+    status: 'partial', trade_date: date, as_of: date + 'T10:15:00+08:00', as_of_basis: 'qmt_snapshot',
+    indices: [
+        { index_code: '000001.SH', trade_date: date, price: 3618.69, change_pct: -1.24 },
+        { index_code: '399006.SZ', trade_date: date, price: 2354.09, change_pct: -4.48 }
+    ],
+    limit_ladder: {
+        trade_date: date, source: '东财涨停池', scope: '东财收录样本',
+        rows: [{ streak: 3, count: 1, stocks: ['华映科技'] }],
+        streak_members: { '3': [{ stock_code: '000536', short_name: '华映科技' }] }
+    }
+};
+const liveHtml = page.render({ market: liveMarket, snapshot: liveSnapshot, strategyPool, portfolio }, date, { is_intraday: true }, {}, { onlyOverview: true });
+assert.match(liveHtml, /盘中实时预警/);
+assert.match(liveHtml, /上证 -1\.24%/);
+assert.match(liveHtml, /创业板 -4\.48%/);
+assert.match(liveHtml, /data-mh-spark="000001\.SH"/);
+assert.match(liveHtml, /data-mh-spark="399006\.SZ"/);
+assert.match(liveHtml, /data-mh-stock="000536"/);
+assert.match(liveHtml, /data-mh-spark="000536"/);
+assert.match(liveHtml, /quote\.eastmoney\.com\/sz000536\.html/);
 """)
 
 

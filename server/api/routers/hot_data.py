@@ -4403,6 +4403,60 @@ def stock_sparklines(
             except Exception:
                 pass
 
+    # 5b. Final 10-day close fallback for any index still missing intraday points
+    still_missing_indices = [k for k in index_keys if k not in items]
+    if still_missing_indices:
+        idx_codes = [k.split(".", 1)[0] for k in still_missing_indices]
+        iph, i_params = _sql_in_params(idx_codes, "sfi")
+        i_params["td"] = resolved_date
+        i_params["td_start"] = (datetime.strptime(resolved_date, "%Y-%m-%d").date() - timedelta(days=25)).isoformat()
+        try:
+            ifrows = read_sql_rows(
+                get_kline_engine(),
+                f"""
+                SELECT index_code, trade_date AS trade_time, close AS price, change_pct
+                FROM sm_index_kline
+                WHERE k_type = 1
+                  AND index_code IN ({iph})
+                  AND trade_date BETWEEN :td_start AND :td
+                  AND close > 0
+                ORDER BY index_code ASC, trade_date ASC
+                """,
+                i_params,
+                context="sparkline_index_daily_fallback",
+                stringify_datetime=True,
+            )
+            by_idx_daily: dict[str, list[dict]] = {}
+            for r in ifrows:
+                by_idx_daily.setdefault(str(r.get("index_code") or "").zfill(6), []).append(r)
+            for key in still_missing_indices:
+                ic = key.split(".", 1)[0]
+                tail = (by_idx_daily.get(ic) or [])[-10:]
+                pts, tms = _downsample_sparkline_rows(tail, max_points=10)
+                if len(pts) >= 2:
+                    chg = tail[-1].get("change_pct")
+                    base_px = pts[-2]
+                    if chg is not None and abs(1.0 + float(chg) / 100.0) > 1e-6:
+                        base_px = round(pts[-1] / (1.0 + float(chg) / 100.0), 3)
+                    chg_f = round(float(chg), 2) if chg is not None else (
+                        round((pts[-1] - base_px) / base_px * 100.0, 2) if base_px > 0 else None
+                    )
+                    items[key] = {
+                        "kind": "daily_10d",
+                        "trade_date": resolved_date,
+                        "pre_close": round(base_px, 3) if base_px > 0 else pts[0],
+                        "open": pts[0],
+                        "high": max(pts),
+                        "low": min(pts),
+                        "last": pts[-1],
+                        "change_pct": chg_f,
+                        "points": pts,
+                        "times": tms,
+                        "source": "sm_index_kline_10d",
+                    }
+        except Exception:
+            pass
+
     payload = {"trade_date": resolved_date, "items": items}
     _cache_set(cache_key, payload)
     return payload

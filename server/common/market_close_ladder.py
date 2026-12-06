@@ -263,8 +263,10 @@ def load_market_close_ladder(target: date, *, quotes: list[dict], now: datetime)
     if _qmt_close_hash(target, pool, quotes) != record["qmt_close_sha256"]:
         raise MarketCloseLadderBlocked("close-pool current QMT price identity differs")
     by_streak = defaultdict(list)
+    by_streak_members = defaultdict(list)
     for row in pool:
         by_streak[row["streak"]].append(row["short_name"])
+        by_streak_members[row["streak"]].append({"stock_code": row["stock_code"], "short_name": row["short_name"]})
     additional, receipts = {}, {}
     for kind in ("limit_down", "opened_limit_up"):
         retained = _load_record(target, now, kind)
@@ -285,5 +287,6 @@ def load_market_close_ladder(target: date, *, quotes: list[dict], now: datetime)
             "source": SOURCE, "scope": "东财收录样本", "receipt_sha256": record["receipt_sha256"],
             "count": len(pool), "limit_up_count": len(pool), "max_streak": max(by_streak, default=None),
             **additional, "seal_rate_pct": seal_rate, "pool_receipts": receipts,
+            "streak_members": {str(streak): items for streak, items in sorted(by_streak_members.items(), reverse=True)},
             "rows": [{"streak": streak, "count": len(names), "stocks": names}
                      for streak, names in sorted(by_streak.items(), reverse=True)]}

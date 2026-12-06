@@ -45,8 +45,10 @@ def capture_live_ladder(selected: str, *, now: datetime, deadline: float) -> dic
     if not pools:
         raise RuntimeError("all live limit pool sources unavailable")
     by_streak = defaultdict(list)
+    by_streak_members = defaultdict(list)
     for row in pools.get("limit_up", []):
         by_streak[row["streak"]].append(row["short_name"])
+        by_streak_members[row["streak"]].append({"stock_code": row["stock_code"], "short_name": row["short_name"]})
     up = len(pools["limit_up"]) if "limit_up" in pools else None
     opened = len(pools["opened_limit_up"]) if "opened_limit_up" in pools else None
     disjoint = not ({row["stock_code"] for row in pools.get("limit_up", [])}
@@ -58,5 +60,6 @@ def capture_live_ladder(selected: str, *, now: datetime, deadline: float) -> dic
             "limit_down_count": len(pools["limit_down"]) if "limit_down" in pools else None,
             "opened_limit_up_count": opened, "max_streak": max(by_streak, default=0) if up is not None else None,
             "seal_rate_pct": seal_rate, "pool_receipts": receipts, "source_errors": errors,
+            "streak_members": {str(streak): items for streak, items in sorted(by_streak_members.items(), reverse=True)},
             "rows": [{"streak": streak, "count": len(names), "stocks": names}
                      for streak, names in sorted(by_streak.items(), reverse=True)], "_evidence": evidence}

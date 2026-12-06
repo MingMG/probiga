@@ -271,3 +271,18 @@ def test_live_boards_are_validated_at_capture_time_after_history_reads(tmp_path,
     result = market_home.build_sector_heatmap(now.date(), now=now)
     assert result['concept']['change']['status'] == 'available'
     assert result['concept']['change']['rows'][0]['name'] == '计算机'
+
+
+def test_concept_change_uses_five_day_curve_when_minute_bars_are_unavailable(heatmap_db):
+    with heatmap_db.begin() as connection:
+        previous = 100
+        for day, close in zip(SESSIONS, [104, 108, 106, 110, 115]):
+            _quote(connection, "BK0222", day, previous, close)
+            previous = close
+    publish_concept_names(DAY, [_identity("BK0222", "五日概念样本")])
+    payload = market_home.build_sector_heatmap(date.fromisoformat(DAY), now=NOW)
+    row = payload["concept"]["change"]["rows"][0]
+    assert row["code"] == "BK0222"
+    assert row["series_label"] == "近 5 个交易日"
+    assert len(row["series"]) == 6
+    assert row["series"][-1] == pytest.approx(15.0)

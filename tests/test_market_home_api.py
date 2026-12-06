@@ -788,3 +788,60 @@ def test_board_limit_events_keep_actual_type_and_publication_time(market_db):
         "available_at": "2026-11-06T15:00:05+08:00", "data_source": "gj_big_qmt_inner",
         "detail_json": {"short_name": "样本股"},
     }]
+
+
+def test_sector_members_resolves_industry_and_concept_with_quotes(market_db, monkeypatch):
+    with market_db.begin() as connection:
+        for ddl in (
+            "CREATE TABLE si_all_code (stock_code TEXT, short_name TEXT)",
+            "CREATE TABLE qmt_industry_member_snapshot (snapshot_date TEXT, source TEXT, industry_code TEXT, "
+            "industry_name TEXT, industry_type TEXT, stock_code TEXT, short_name TEXT, quality_status TEXT, captured_at TEXT)",
+            "CREATE TABLE si_stock_plate_east (stock_code TEXT, plate_type TEXT, plate_name TEXT)",
+            "CREATE TABLE si_industry_sw (stock_code TEXT, industry_type TEXT, industry_name TEXT)",
+            "CREATE TABLE si_concept_constituent_east (concept_code TEXT, stock_code TEXT, short_name TEXT)",
+            "CREATE TABLE qmt_concept_member_snapshot (snapshot_date TEXT, source TEXT, concept_code TEXT, "
+            "concept_name TEXT, stock_code TEXT, short_name TEXT, quality_status TEXT, captured_at TEXT)",
+            "CREATE TABLE si_stock_concept_east (stock_code TEXT, name TEXT)",
+            "CREATE TABLE si_concept_code_ths (index_code TEXT, name TEXT)",
+            "CREATE TABLE si_concept_constituent_ths (query_key TEXT, query_type TEXT, stock_code TEXT, short_name TEXT)",
+        ):
+            connection.execute(text(ddl))
+        connection.execute(text("INSERT INTO sm_stock_kline (stock_code, short_name, trade_date, close, pre_close, amount, k_type, adjust_type) VALUES "
+                                "('601398','工商银行','2026-11-06',6.5,6.2,500000000,1,0), "
+                                "('688709','成都华微','2026-11-06',25.0,21.0,300000000,1,0)"))
+        connection.execute(text("INSERT INTO qmt_industry_member_snapshot VALUES "
+                                "('2026-11-06','gj_big_qmt_inner','SW1银行','银行','申万一级','601398','工商银行','QMT_VALIDATED','2026-11-06 15:55:00')"))
+        connection.execute(text("INSERT INTO si_concept_code_ths VALUES ('885730','量子科技')"))
+        connection.execute(text("INSERT INTO si_concept_constituent_ths VALUES ('885730','index_code','688709','成都华微')"))
+    monkeypatch.setattr(market_home, "get_engine", lambda: market_db)
+    monkeypatch.setattr(market_home, "get_kline_engine", lambda: market_db)
+    monkeypatch.setattr(market_home, "get_current_engine", lambda: market_db)
+
+    ind_res = market_home.monitor_sector_members(kind="industry", code="银行", name="银行", requested="2026-11-06", limit=20)
+    assert ind_res["membership_source"] == "qmt_industry_member_snapshot"
+    assert ind_res["members"][0]["stock_code"] == "601398"
+    assert ind_res["members"][0]["change_pct"] == pytest.approx(4.84)
+
+    con_res = market_home.monitor_sector_members(kind="concept", code="BK9999", name="量子科技", requested="2026-11-06", limit=20)
+    assert con_res["membership_source"] == "si_concept_constituent_ths"
+    assert con_res["members"][0]["stock_code"] == "688709"
+    assert con_res["members"][0]["change_pct"] == pytest.approx(19.05)
+
+
+def test_stock_sparklines_falls_back_to_ten_day_index_kline(market_db, monkeypatch):
+    with market_db.begin() as connection:
+        connection.execute(text("INSERT INTO sm_index_kline (index_code, trade_date, trade_time, close, change_pct, k_type) VALUES "
+                                "('000001','2026-11-05','2026-11-05 15:00:00',3664.0,-0.2,1),"
+                                "('000001','2026-11-06','2026-11-06 15:00:00',3618.69,-1.24,1)"))
+    monkeypatch.setattr(hot_data, "_resolve_sparkline_trade_date", lambda *_: "2026-11-06")
+    monkeypatch.setattr(hot_data, "_cache_get", lambda *_, **__: None)
+    monkeypatch.setattr(hot_data, "_cache_set", lambda *_, **__: None)
+    monkeypatch.setattr(hot_data, "get_kline_engine", lambda: market_db)
+    monkeypatch.setattr(hot_data, "get_minute_engine", lambda: market_db)
+    monkeypatch.setattr(hot_data, "_fetch_eastmoney_trends", lambda *_, **__: None)
+    res = hot_data.stock_sparklines(codes="000001.SH", trade_date="2026-11-06")
+    item = res["items"]["000001.SH"]
+    assert item["source"] == "sm_index_kline_10d"
+    assert item["kind"] == "daily_10d"
+    assert item["points"] == [3664.0, 3618.69]
+    assert item["change_pct"] == pytest.approx(-1.24)

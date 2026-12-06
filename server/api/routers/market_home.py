@@ -993,15 +993,72 @@ def _historical_board(requested: str) -> dict:
             _board_inflight.pop(key, None)
 
 
+def _attach_limit_ladder_members(selected: date, ladder: dict | None, *, now: datetime) -> None:
+    """Attach verified streak_members onto a limit_ladder dict when missing (e.g. older stored snapshot)."""
+    if not isinstance(ladder, dict) or ladder.get("streak_members") or not isinstance(ladder.get("rows"), list):
+        return
+    from server.common.market_close_ladder import _load_record
+    try:
+        loaded = _load_record(selected, now)
+    except Exception:
+        loaded = None
+    if loaded is not None:
+        _record, pool = loaded
+        by_streak: dict[str, list[dict]] = defaultdict(list)
+        for row in pool:
+            code = str(row.get("stock_code") or "").strip()
+            name = str(row.get("short_name") or "").strip()
+            streak = row.get("streak")
+            if code and streak is not None:
+                by_streak[str(streak)].append({"stock_code": code, "short_name": name or code})
+        if by_streak:
+            ladder["streak_members"] = dict(by_streak)
+            return
+    names = sorted({str(name).strip() for item in ladder["rows"] for name in (item.get("stocks") or []) if str(name).strip()})
+    if not names:
+        return
+    try:
+        bindings = {f"nm_{i}": n for i, n in enumerate(names[:120])}
+        ph = ", ".join(f":{k}" for k in bindings)
+        rows = _read(get_engine(), f"""
+            SELECT /*+ MAX_EXECUTION_TIME(1500) */ stock_code, short_name
+            FROM si_all_code WHERE short_name IN ({ph}) LIMIT 200
+        """, bindings, deadline=monotonic() + 2)
+    except Exception:
+        rows = []
+    name_map: dict[str, str] = {}
+    ambiguous: set[str] = set()
+    for row in rows:
+        nm = str(row.get("short_name") or "").strip()
+        sc = str(row.get("stock_code") or "").strip()
+        if nm in name_map and name_map[nm] != sc:
+            ambiguous.add(nm)
+        elif nm and re.fullmatch(r"[0-9]{6}", sc):
+            name_map[nm] = sc
+    by_streak = {}
+    for item in ladder["rows"]:
+        streak = item.get("streak")
+        items = [{"stock_code": name_map[n], "short_name": n}
+                 for n in (item.get("stocks") or [])
+                 if n in name_map and n not in ambiguous]
+        if items and streak is not None:
+            by_streak[str(streak)] = items
+    if by_streak:
+        ladder["streak_members"] = by_streak
+
+
 @router.get("/monitor/board")
 def market_board(requested: str = Query(alias="date", pattern=r"^\d{4}-\d{2}-\d{2}$")) -> dict:
     selected = _selected_day(requested)
     now = datetime.now(SHANGHAI).replace(tzinfo=None)
     stored = dashboard_store.board(requested, now=now)
     if stored is not None:
+        _attach_limit_ladder_members(selected, stored.get("limit_ladder"), now=now)
         return stored
     if selected < now.date():
-        return _historical_board(requested)
+        result = _historical_board(requested)
+        _attach_limit_ladder_members(selected, result.get("limit_ladder"), now=now)
+        return result
     raise HTTPException(status_code=503, detail="dashboard market snapshot not published")
 
 
@@ -1069,8 +1126,7 @@ def _sector_changes(rows: list[dict], names: dict[str, str], sessions: list[str]
         if series:
             curve = {"series": series, "series_label": "近 5 个交易日"}
             five_day.append({**identity, "value": series[-1], **curve})
-            if not native:
-                today.update(curve)
+            today.update(curve)
     basis = "连续 5 个交易日收盘价" if native else "连续 5 个交易日复合涨幅"
     return _sector_rank(daily, source), _sector_rank(five_day, f"{source} · {basis}")
 
@@ -1355,7 +1411,124 @@ def build_sector_heatmap(day: date, *, now: datetime) -> dict:
         for row in metric["rows"]:
             row["source"] = "东财历史日资金流"
     _concept_minute_curves(concept["change"], closes, selected, now, deadline)
+    _attach_heatmap_flow_curves(result, sessions, now, deadline)
     return result
+
+
+def _attach_heatmap_flow_curves(result: dict, sessions: list[str], now: datetime, deadline: float) -> None:
+    """Attach real 5-session flow series (or matching 5-day price curve when flow history has <2 sessions)."""
+    if not sessions:
+        return
+    c_rows = (result.get("concept") or {}).get("net_inflow", {}).get("rows") or []
+    c_codes = [str(r.get("code") or "") for r in c_rows if re.fullmatch(r"BK[0-9]{4,8}", str(r.get("code") or ""))]
+    c_series: dict[str, list[float]] = {}
+    if c_codes and len(sessions) >= 2:
+        binds = {f"c_{i}": code for i, code in enumerate(c_codes[:24])}
+        sbinds = {f"s_{i}": f"{s} 00:00:00" for i, s in enumerate(sessions)}
+        ph = ", ".join(f":{k}" for k in binds)
+        sph = ", ".join(f":{k}" for k in sbinds)
+        rows = _sector_read(get_engine, f"""
+            SELECT /*+ MAX_EXECUTION_TIME(1400) */ index_code AS code, snapshot_at, MAX(main_net_inflow) AS val
+            FROM sm_concept_capital_flow_east
+            WHERE days_type=1 AND index_code IN ({ph}) AND snapshot_at IN ({sph}) AND etl_sync_at <= :now
+            GROUP BY index_code, snapshot_at HAVING COUNT(*)=1 LIMIT :limit
+        """, {**binds, **sbinds, "now": now}, deadline=deadline, limit=len(c_codes[:24]) * len(sessions),
+            stage="concept flow curves")
+        by_code: dict[str, dict[str, float]] = defaultdict(dict)
+        for r in rows:
+            val = _number(r.get("val"))
+            if val is not None:
+                by_code[str(r["code"])][str(r["snapshot_at"])[:10]] = val
+        for code, dated in by_code.items():
+            pts = [dated[s] for s in sessions if s in dated]
+            if len(pts) >= 2:
+                c_series[code] = pts
+    five_map: dict[str, tuple[list[float], str]] = {}
+    for section in ("concept", "industry"):
+        for r in ((result.get(section) or {}).get("five_day_return") or {}).get("rows") or []:
+            if isinstance(r.get("series"), list) and len(r["series"]) >= 2:
+                label = str(r.get("series_label") or "近 5 个交易日")
+                for key in (str(r.get("code") or ""), str(r.get("name") or "")):
+                    if key:
+                        five_map[f"{section}:{key}"] = (r["series"], label)
+    for row in c_rows:
+        if isinstance(row.get("series"), list) and len(row["series"]) >= 2:
+            continue
+        code = str(row.get("code") or "")
+        if code in c_series:
+            row["series"] = c_series[code]
+            row["series_label"] = "近5日主力净流入"
+        elif f"concept:{code}" in five_map:
+            row["series"], row["series_label"] = five_map[f"concept:{code}"]
+    i_rows = (result.get("industry") or {}).get("net_inflow", {}).get("rows") or []
+    if i_rows and len(sessions) >= 2:
+        i_hist: dict[str, list[float]] = defaultdict(list)
+        for sess in sessions:
+            for fr in _read_sector_store(read_industry_flow, sess, now):
+                val = _number(fr.get("main_net_inflow"))
+                if val is not None:
+                    i_hist[str(fr.get("index_code") or "")].append(val)
+        for row in i_rows:
+            if isinstance(row.get("series"), list) and len(row["series"]) >= 2:
+                continue
+            pts = i_hist.get(str(row.get("code") or "")) or []
+            if len(pts) >= 2:
+                row["series"] = pts
+                row["series_label"] = "近5日主力净流入"
+            elif f"industry:{row.get('name')}" in five_map:
+                row["series"], row["series_label"] = five_map[f"industry:{row.get('name')}"]
+
+
+def _backfill_stored_heatmap_series(stored: dict, selected: str, *, now: datetime) -> None:
+    """Populate missing concept.change / net_inflow curves on previously persisted snapshots."""
+    if not isinstance(stored, dict):
+        return
+    c_change_rows = ((stored.get("concept") or {}).get("change") or {}).get("rows") or []
+    need_c_change = bool(c_change_rows) and not any(isinstance(r.get("series"), list) and len(r["series"]) >= 2 for r in c_change_rows)
+    need_flow = any(
+        bool(rows_list) and not any(isinstance(r.get("series"), list) and len(r["series"]) >= 2 for r in rows_list)
+        for rows_list in (
+            ((stored.get("concept") or {}).get("net_inflow") or {}).get("rows") or [],
+            ((stored.get("industry") or {}).get("net_inflow") or {}).get("rows") or [],
+        )
+    )
+    if not (need_c_change or need_flow):
+        return
+    deadline = monotonic() + 4
+    sessions = _sector_read(get_engine, """
+        SELECT /*+ MAX_EXECUTION_TIME(1000) */ trade_date FROM si_trade_calendar
+        WHERE trade_status=1 AND trade_date <= :selected ORDER BY trade_date DESC LIMIT :session_limit
+    """, {"selected": selected, "session_limit": _HEATMAP_SESSIONS}, deadline=deadline, limit=_HEATMAP_SESSIONS,
+        stage="stored heatmap sessions")
+    sessions = [str(row["trade_date"])[:10] for row in reversed(sessions)]
+    if len(sessions) < 2:
+        return
+    if need_c_change:
+        codes = [str(r.get("code") or "") for r in c_change_rows if re.fullmatch(r"BK[0-9]{4,8}", str(r.get("code") or ""))]
+        if codes:
+            binds = {f"cc_{i}": code for i, code in enumerate(codes[:24])}
+            ph = ", ".join(f":{k}" for k in binds)
+            krows = _sector_read(get_kline_engine, f"""
+                SELECT /*+ MAX_EXECUTION_TIME(1500) */ index_code AS code, trade_date AS session, trade_time, close, `change`
+                FROM sm_concept_east_kline
+                WHERE k_type=1 AND index_code IN ({ph}) AND trade_date BETWEEN :start AND :selected AND etl_sync_at <= :now
+                LIMIT :limit
+            """, {**binds, "start": sessions[0], "selected": selected, "now": now}, deadline=deadline,
+                limit=len(codes[:24]) * len(sessions) * 2, stage="stored concept change curves")
+            krows = [r for r in krows if _clock(r["trade_time"]) == _clock(r["session"])]
+            by_code: dict[str, dict[str, dict]] = defaultdict(dict)
+            for r in krows:
+                by_code[str(r["code"])][str(r["session"])[:10]] = r
+            for row in c_change_rows:
+                if isinstance(row.get("series"), list) and len(row["series"]) >= 2:
+                    continue
+                window = [by_code[str(row.get("code") or "")].get(s) for s in sessions]
+                if len(window) == len(sessions) and all(w is not None for w in window):
+                    series = _native_close_series(window)
+                    if len(series) >= 2:
+                        row["series"] = series
+                        row["series_label"] = "近 5 个交易日"
+    _attach_heatmap_flow_curves(stored, sessions, now, deadline)
 
 
 @router.get("/monitor/sector-heatmap")
@@ -1364,6 +1537,7 @@ def sector_heatmap(requested: str = Query(alias="date", pattern=r"^\d{4}-\d{2}-\
     now = datetime.now(SHANGHAI).replace(tzinfo=None)
     stored = dashboard_store.heatmap(requested, now=now)
     if stored is not None:
+        _backfill_stored_heatmap_series(stored, requested, now=now)
         return stored
     if selected_day < now.date():
         return build_sector_heatmap(selected_day, now=now)
@@ -1904,3 +2078,182 @@ def sector_intraday_rotation(
         extra=extra,
         now=now,
     )
+
+
+def _lookup_sector_members(kind: str, code: str, name: str, selected: str, *, now: datetime, limit: int) -> tuple[list[dict], str]:
+    """Resolve board constituent codes & names from verified catalog/snapshot tables without fabricating."""
+    deadline = monotonic() + 4
+    board_code = str(code or "").strip()[:80]
+    board_name = str(name or board_code or "").strip()[:120]
+    stripped = re.sub(r"(?:概念|_含一字|_含昨日涨停)$", "", board_name).strip() or board_name
+    candidates = [x for x in dict.fromkeys([board_name, stripped, board_code]) if x]
+    c_binds = {f"n_{i}": val for i, val in enumerate(candidates)}
+    c_ph = ", ".join(f":{k}" for k in c_binds)
+
+    if kind == "industry":
+        sw_candidates = [f"SW1{v}" if not v.startswith("SW1") else v for v in candidates]
+        sw_binds = {f"sw_{i}": val for i, val in enumerate(sw_candidates)}
+        sw_ph = ", ".join(f":{k}" for k in sw_binds)
+        rows = _sector_read(get_engine, f"""
+            SELECT /*+ MAX_EXECUTION_TIME(1800) */ stock_code, MAX(short_name) AS short_name
+            FROM qmt_industry_member_snapshot
+            WHERE snapshot_date = (
+                SELECT MAX(snapshot_date) FROM qmt_industry_member_snapshot
+                WHERE snapshot_date <= :selected AND (industry_name IN ({c_ph}) OR industry_code IN ({sw_ph}))
+            )
+              AND (industry_name IN ({c_ph}) OR industry_code IN ({sw_ph}))
+            GROUP BY stock_code LIMIT :limit
+        """, {**c_binds, **sw_binds, "selected": selected}, deadline=deadline, limit=3000, stage="qmt industry members")
+        if rows:
+            return rows, "qmt_industry_member_snapshot"
+        rows = _sector_read(get_engine, f"""
+            SELECT /*+ MAX_EXECUTION_TIME(1500) */ sp.stock_code, COALESCE(MAX(ac.short_name), sp.stock_code) AS short_name
+            FROM si_stock_plate_east sp
+            LEFT JOIN si_all_code ac ON ac.stock_code = sp.stock_code
+            WHERE sp.plate_type = '行业' AND sp.plate_name IN ({c_ph})
+            GROUP BY sp.stock_code LIMIT :limit
+        """, c_binds, deadline=deadline, limit=3000, stage="east plate industry members")
+        if rows:
+            return rows, "si_stock_plate_east"
+        rows = _sector_read(get_engine, f"""
+            SELECT /*+ MAX_EXECUTION_TIME(1500) */ sw.stock_code, COALESCE(MAX(ac.short_name), sw.stock_code) AS short_name
+            FROM si_industry_sw sw
+            LEFT JOIN si_all_code ac ON ac.stock_code = sw.stock_code
+            WHERE sw.industry_type = '申万一级' AND sw.industry_name IN ({c_ph})
+            GROUP BY sw.stock_code LIMIT :limit
+        """, c_binds, deadline=deadline, limit=3000, stage="sw industry members")
+        return rows, ("si_industry_sw" if rows else "unavailable")
+
+    for table, col, label in (
+        ("si_concept_constituent_east", "concept_code", "si_concept_constituent_east"),
+    ):
+        rows = _sector_read(get_engine, f"""
+            SELECT /*+ MAX_EXECUTION_TIME(1500) */ stock_code, MAX(short_name) AS short_name
+            FROM {table} WHERE {col} IN ({c_ph})
+            GROUP BY stock_code LIMIT :limit
+        """, c_binds, deadline=deadline, limit=3000, stage=label)
+        if rows:
+            return rows, label
+
+    rows = _sector_read(get_engine, f"""
+        SELECT /*+ MAX_EXECUTION_TIME(1800) */ stock_code, MAX(short_name) AS short_name
+        FROM qmt_concept_member_snapshot
+        WHERE snapshot_date = (
+            SELECT MAX(snapshot_date) FROM qmt_concept_member_snapshot
+            WHERE snapshot_date <= :selected AND (concept_name IN ({c_ph}) OR concept_code IN ({c_ph}))
+        )
+          AND (concept_name IN ({c_ph}) OR concept_code IN ({c_ph}))
+        GROUP BY stock_code LIMIT :limit
+    """, {**c_binds, "selected": selected}, deadline=deadline, limit=3000, stage="qmt concept members")
+    if rows:
+        return rows, "qmt_concept_member_snapshot"
+
+    rows = _sector_read(get_engine, f"""
+        SELECT /*+ MAX_EXECUTION_TIME(1500) */ ce.stock_code, COALESCE(MAX(ac.short_name), ce.stock_code) AS short_name
+        FROM si_stock_concept_east ce
+        LEFT JOIN si_all_code ac ON ac.stock_code = ce.stock_code
+        WHERE ce.name IN ({c_ph})
+        GROUP BY ce.stock_code LIMIT :limit
+    """, c_binds, deadline=deadline, limit=3000, stage="east stock concept members")
+    if rows:
+        return rows, "si_stock_concept_east"
+
+    rows = _sector_read(get_engine, f"""
+        SELECT /*+ MAX_EXECUTION_TIME(1500) */ sp.stock_code, COALESCE(MAX(ac.short_name), sp.stock_code) AS short_name
+        FROM si_stock_plate_east sp
+        LEFT JOIN si_all_code ac ON ac.stock_code = sp.stock_code
+        WHERE sp.plate_type = '概念' AND sp.plate_name IN ({c_ph})
+        GROUP BY sp.stock_code LIMIT :limit
+    """, c_binds, deadline=deadline, limit=3000, stage="east plate concept members")
+    if rows:
+        return rows, "si_stock_plate_east"
+
+    rows = _sector_read(get_engine, f"""
+        SELECT /*+ MAX_EXECUTION_TIME(1500) */ ct.stock_code, MAX(ct.short_name) AS short_name
+        FROM si_concept_constituent_ths ct
+        JOIN si_concept_code_ths cc ON ct.query_key = cc.index_code AND ct.query_type = 'index_code'
+        WHERE cc.name IN ({c_ph})
+        GROUP BY ct.stock_code LIMIT :limit
+    """, c_binds, deadline=deadline, limit=3000, stage="ths concept members")
+    return rows, ("si_concept_constituent_ths" if rows else "unavailable")
+
+
+@router.get("/monitor/sector-members")
+def monitor_sector_members(
+    kind: str = Query(pattern=r"^(concept|industry)$"),
+    code: str = Query(default="", max_length=80),
+    name: str = Query(default="", max_length=120),
+    requested: str = Query(alias="date", pattern=r"^\d{4}-\d{2}-\d{2}$"),
+    limit: int = Query(default=30, ge=1, le=80),
+) -> dict:
+    selected_day = _selected_day(requested)
+    now = datetime.now(SHANGHAI).replace(tzinfo=None)
+    raw_members, source = _lookup_sector_members(kind, code, name, requested, now=now, limit=limit)
+    members_map: dict[str, dict] = {}
+    for row in raw_members:
+        sc = str(row.get("stock_code") or "").strip().zfill(6)
+        if not re.fullmatch(r"[0-9]{6}", sc):
+            continue
+        sn = str(row.get("short_name") or sc).strip()
+        members_map[sc] = {"stock_code": sc, "short_name": sn or sc, "price": None, "change_pct": None, "amount": None}
+
+    codes_list = sorted(members_map.keys())
+    if codes_list:
+        binds = {f"ms_{i}": sc for i, sc in enumerate(codes_list[:2000])}
+        ph = ", ".join(f":{k}" for k in binds)
+        krows = _sector_read(get_kline_engine, f"""
+            SELECT /*+ MAX_EXECUTION_TIME(2500) INDEX(sm_stock_kline idx_date_ktype) */ stock_code,
+                   close AS price, pre_close, amount
+            FROM sm_stock_kline
+            WHERE trade_date = :selected AND k_type = 1 AND adjust_type = 0 AND stock_code IN ({ph})
+            LIMIT :limit
+        """, {**binds, "selected": requested}, deadline=monotonic() + 4, limit=2500, stage="sector member kline")
+        for r in krows:
+            sc = str(r.get("stock_code") or "").zfill(6)
+            if sc not in members_map:
+                continue
+            px = _number(r.get("price"))
+            pre = _number(r.get("pre_close"))
+            chg = round((px - pre) / pre * 100.0, 2) if (px is not None and pre is not None and pre > 0) else None
+            members_map[sc]["price"] = px
+            members_map[sc]["change_pct"] = chg
+            members_map[sc]["amount"] = _number(r.get("amount"))
+        if selected_day == now.date() and (_live_session(now) or time(11, 30) < now.time() < time(13)):
+            try:
+                crows = read_sql_rows(
+                    get_current_engine(),
+                    f"""
+                    SELECT /*+ MAX_EXECUTION_TIME(1500) */ stock_code, price, change_pct, amount
+                    FROM sm_stock_current
+                    WHERE stock_code IN ({ph}) AND snapshot_at >= :selected AND snapshot_at < :tomorrow AND price > 0
+                    """,
+                    {**binds, "selected": requested, "tomorrow": (selected_day + timedelta(days=1)).isoformat()},
+                    context="sector_members_live",
+                )
+                for r in crows:
+                    sc = str(r.get("stock_code") or "").zfill(6)
+                    if sc in members_map:
+                        members_map[sc]["price"] = _number(r.get("price"))
+                        members_map[sc]["change_pct"] = _number(r.get("change_pct"))
+                        members_map[sc]["amount"] = _number(r.get("amount"))
+            except Exception:
+                pass
+
+    ordered = sorted(
+        members_map.values(),
+        key=lambda item: (
+            item["change_pct"] is None,
+            -(item["change_pct"] if item["change_pct"] is not None else 0.0),
+            -(item["amount"] if item["amount"] is not None else 0.0),
+            item["stock_code"],
+        ),
+    )
+    return {
+        "kind": kind,
+        "code": code,
+        "name": name or code,
+        "trade_date": requested,
+        "membership_source": source,
+        "total": len(ordered),
+        "members": ordered[:limit],
+    }
