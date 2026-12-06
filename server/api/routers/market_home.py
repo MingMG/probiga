@@ -92,6 +92,8 @@ _HEATMAP_CONCEPT_FLOW_SOURCE = "东财概念主力净流入"
 _HEATMAP_INDUSTRY_FLOW_SOURCE = "东财一级行业主力净流入"
 _cache: OrderedDict[str, tuple[float, dict]] = OrderedDict()
 _board_member_cache: OrderedDict[str, tuple[float, list[dict]]] = OrderedDict()
+_ladder_member_cache: OrderedDict[str, tuple[float, dict]] = OrderedDict()
+_heatmap_series_cache: OrderedDict[str, tuple[float, dict]] = OrderedDict()
 _cache_lock = Lock()
 _board_inflight: dict[str, Future] = {}
 
@@ -998,6 +1000,14 @@ def _attach_limit_ladder_members(selected: date, ladder: dict | None, *, now: da
     """Attach verified streak_members onto a limit_ladder dict when missing (e.g. older stored snapshot)."""
     if not isinstance(ladder, dict) or ladder.get("streak_members") or not isinstance(ladder.get("rows"), list):
         return
+    cache_key = f"{selected.isoformat()}|{ladder.get('count')}|{ladder.get('max_streak')}|{len(ladder.get('rows') or [])}"
+    now_mono = monotonic()
+    with _cache_lock:
+        hit = _ladder_member_cache.get(cache_key)
+        if hit and now_mono - hit[0] < 120:
+            _ladder_member_cache.move_to_end(cache_key)
+            ladder["streak_members"] = hit[1]
+            return
     from server.common.market_close_ladder import _load_record
     try:
         loaded = _load_record(selected, now)
@@ -1013,7 +1023,13 @@ def _attach_limit_ladder_members(selected: date, ladder: dict | None, *, now: da
             if code and streak is not None:
                 by_streak[str(streak)].append({"stock_code": code, "short_name": name or code})
         if by_streak:
-            ladder["streak_members"] = dict(by_streak)
+            result_map = dict(by_streak)
+            with _cache_lock:
+                _ladder_member_cache[cache_key] = (monotonic(), result_map)
+                _ladder_member_cache.move_to_end(cache_key)
+                while len(_ladder_member_cache) > 32:
+                    _ladder_member_cache.popitem(last=False)
+            ladder["streak_members"] = result_map
             return
     names = sorted({str(name).strip() for item in ladder["rows"] for name in (item.get("stocks") or []) if str(name).strip()})
     if not names:
@@ -1045,6 +1061,11 @@ def _attach_limit_ladder_members(selected: date, ladder: dict | None, *, now: da
         if items and streak is not None:
             by_streak[str(streak)] = items
     if by_streak:
+        with _cache_lock:
+            _ladder_member_cache[cache_key] = (monotonic(), by_streak)
+            _ladder_member_cache.move_to_end(cache_key)
+            while len(_ladder_member_cache) > 32:
+                _ladder_member_cache.popitem(last=False)
         ladder["streak_members"] = by_streak
 
 
@@ -1495,6 +1516,24 @@ def _backfill_stored_heatmap_series(stored: dict, selected: str, *, now: datetim
     )
     if not (need_c_change or need_flow):
         return
+    c_flow_rows = ((stored.get("concept") or {}).get("net_inflow") or {}).get("rows") or []
+    i_flow_rows = ((stored.get("industry") or {}).get("net_inflow") or {}).get("rows") or []
+    cache_key = f"{selected}|{len(c_change_rows)}|{len(c_flow_rows)}|{len(i_flow_rows)}|{c_change_rows[0].get('code') if c_change_rows else ''}"
+    now_mono = monotonic()
+    with _cache_lock:
+        cached_curves = _heatmap_series_cache.get(cache_key)
+        if cached_curves and now_mono - cached_curves[0] < 120:
+            _heatmap_series_cache.move_to_end(cache_key)
+            curve_map = cached_curves[1]
+            for section in ("concept", "industry"):
+                for mode in ("change", "net_inflow"):
+                    for row in ((stored.get(section) or {}).get(mode) or {}).get("rows") or []:
+                        if isinstance(row.get("series"), list) and len(row["series"]) >= 2:
+                            continue
+                        k = f"{section}:{mode}:{row.get('code') or ''}:{row.get('name') or ''}"
+                        if k in curve_map:
+                            row["series"], row["series_label"] = curve_map[k]
+            return
     deadline = monotonic() + 4
     sessions = _sector_read(get_engine, """
         SELECT /*+ MAX_EXECUTION_TIME(1000) */ trade_date FROM si_trade_calendar
@@ -1560,6 +1599,19 @@ def _backfill_stored_heatmap_series(stored: dict, selected: str, *, now: datetim
                     s_pts.append(round((g - 1) * 100.0, 8))
                 row["series"] = s_pts
                 row["series_label"] = "近 5 个交易日"
+    populated: dict[str, tuple[list[float], str]] = {}
+    for section in ("concept", "industry"):
+        for mode in ("change", "net_inflow"):
+            for row in ((stored.get(section) or {}).get(mode) or {}).get("rows") or []:
+                if isinstance(row.get("series"), list) and len(row["series"]) >= 2:
+                    k = f"{section}:{mode}:{row.get('code') or ''}:{row.get('name') or ''}"
+                    populated[k] = (list(row["series"]), str(row.get("series_label") or "近 5 个交易日"))
+    if populated:
+        with _cache_lock:
+            _heatmap_series_cache[cache_key] = (monotonic(), populated)
+            _heatmap_series_cache.move_to_end(cache_key)
+            while len(_heatmap_series_cache) > 24:
+                _heatmap_series_cache.popitem(last=False)
 
 
 @router.get("/monitor/sector-heatmap")

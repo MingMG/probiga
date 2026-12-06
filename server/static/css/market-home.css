@@ -398,20 +398,20 @@ body.market-home-active .main-content > .content {
 }
 
 .market-home .mh-desk-scroll {
-    max-height: 235px;
+    max-height: 185px;
     overflow-y: auto;
     overscroll-behavior-y: contain;
     scrollbar-gutter: stable;
 }
 
 .market-home .mh-risk-callout {
-    margin-bottom: 6px;
-    padding: 6px 8px;
+    margin-bottom: 4px;
+    padding: 4px 8px;
     border-radius: 6px;
     border: 1px solid rgba(255, 179, 92, 0.35);
     background: rgba(255, 179, 92, 0.08);
     display: grid;
-    gap: 4px;
+    gap: 3px;
 }
 
 .market-home .mh-risk-callout.mh-risk-callout-urgent {
@@ -876,8 +876,8 @@ body.market-home-active .main-content > .content {
     display: flex;
     align-items: baseline;
     justify-content: space-between;
-    gap: 5px 8px;
-    padding: 5px 0;
+    gap: 4px 8px;
+    padding: 4px 0;
     border-bottom: 1px solid var(--mh-line);
 }
 
