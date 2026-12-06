@@ -479,3 +479,35 @@ def test_stream_bundle_enriches_stored_ladder_members_and_heatmap_series(snapsho
     data, _ = stream.bundle(DAY)
     assert data['snapshot']['limit_ladder']['streak_members'] == {'2': [{'stock_code': '000001', 'short_name': '样本甲'}]}
     assert data['heatmap']['concept']['change']['rows'][0]['series'] == [0.0, 1.2]
+    assert 'portfolio_alerts' not in data
+
+
+def test_stream_bundle_includes_fresh_fast_portfolio_alerts_and_skips_stale(snapshots):
+    from datetime import timedelta
+    from server.api import market_dashboard_stream as stream
+    from server.common import holding_fast_monitor as fast_mon
+
+    fast_mon.reset_fast_monitor_memory()
+    try:
+        fast_mon._LATEST_SNAPSHOT = {
+            "trade_date": DAY,
+            "captured_at": NOW.replace(tzinfo=None),
+            "quotes": {},
+            "bars": {},
+            "component": {
+                "requested_date": DAY,
+                "trade_date": DAY,
+                "version": "fast-v1",
+                "observation": {"source_at": store.iso(NOW), "state": "fresh", "cycle_seconds": 10},
+                "portfolio": {"holdingCount": 1, "data": [], "risks": []},
+            },
+        }
+        data, _ = stream.bundle(DAY)
+        assert data["portfolio_alerts"]["version"] == "fast-v1"
+
+        orig_clock = store.clock
+        store.clock = lambda value=None: orig_clock(value or (NOW + timedelta(seconds=31)))
+        stale_data, _ = stream.bundle(DAY)
+        assert "portfolio_alerts" not in stale_data
+    finally:
+        fast_mon.reset_fast_monitor_memory()

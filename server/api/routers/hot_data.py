@@ -8690,6 +8690,16 @@ def _build_portfolio_snapshot(*, force_live: bool = False) -> dict:
     except Exception:
         live_quotes = {}
         closed_quotes = {}
+    fast_overlay = None
+    if portfolio_mode == "intraday":
+        try:
+            from server.common.holding_fast_monitor import get_fast_portfolio_overlay
+
+            fast_overlay = get_fast_portfolio_overlay(quote_trade_date)
+            if fast_overlay:
+                live_quotes = {**live_quotes, **(fast_overlay.get("quotes") or {})}
+        except Exception:
+            fast_overlay = None
     # Minute-flow refresh is a provider call plus a write/delete cycle.  It is
     # intentionally excluded from the read path; the scheduler/capital-flow
     # endpoint owns that refresh and this page only reads persisted rows.
@@ -8800,6 +8810,13 @@ def _build_portfolio_snapshot(*, force_live: bool = False) -> dict:
             logger.warning("holding intraday bar/news load failed: %s", exc)
             holding_intraday_bars = {}
             holding_news_map = {}
+        if fast_overlay and isinstance(fast_overlay.get("bars"), dict):
+            for _fc, _fb in fast_overlay["bars"].items():
+                if not isinstance(_fb, dict) or not _fb.get("bars"):
+                    continue
+                _prev_bar = holding_intraday_bars.get(_fc)
+                if not _prev_bar or str(_fb.get("latest_time") or "") >= str(_prev_bar.get("latest_time") or ""):
+                    holding_intraday_bars[_fc] = _fb
 
     total_hold_profit = 0.0
     today_hold_profit = 0.0

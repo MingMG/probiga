@@ -17,6 +17,58 @@ from server.common.holding_t0_alert import (
 )
 
 
+def _sqlite_upsert_state(connection, td, st):
+    import json as _json
+    connection.execute(
+        text(
+            """
+            INSERT INTO st_intraday_alert_state (
+                trade_date, event_key, cycle, event_type, subject_code,
+                subject_name, direction, state, severity, hit_count, miss_count,
+                first_seen_at, last_seen_at, last_sent_state, last_sent_at,
+                cooldown_until, evidence_hash, evidence_json, updated_at
+            ) VALUES (
+                :trade_date, :event_key, :cycle, :event_type, :subject_code,
+                :subject_name, :direction, :state, :severity, :hit_count, :miss_count,
+                :first_seen_at, :last_seen_at, :last_sent_state, :last_sent_at,
+                :cooldown_until, :evidence_hash, :evidence_json, :updated_at
+            )
+            ON CONFLICT(trade_date, event_key) DO UPDATE SET
+                cycle=excluded.cycle, event_type=excluded.event_type,
+                subject_code=excluded.subject_code, subject_name=excluded.subject_name,
+                direction=excluded.direction, state=excluded.state,
+                severity=excluded.severity, hit_count=excluded.hit_count,
+                miss_count=excluded.miss_count, first_seen_at=excluded.first_seen_at,
+                last_seen_at=excluded.last_seen_at, last_sent_state=excluded.last_sent_state,
+                last_sent_at=excluded.last_sent_at, cooldown_until=excluded.cooldown_until,
+                evidence_hash=excluded.evidence_hash, evidence_json=excluded.evidence_json,
+                updated_at=excluded.updated_at
+            """
+        ),
+        {
+            "trade_date": td.isoformat() if hasattr(td, "isoformat") else str(td),
+            "event_key": st["event_key"],
+            "cycle": int(st.get("cycle") or 1),
+            "event_type": st.get("event_type"),
+            "subject_code": st.get("subject_code"),
+            "subject_name": st.get("subject_name"),
+            "direction": st.get("direction"),
+            "state": st.get("state"),
+            "severity": int(st.get("severity") or 0),
+            "hit_count": int(st.get("hit_count") or 0),
+            "miss_count": int(st.get("miss_count") or 0),
+            "first_seen_at": str(st.get("first_seen_at") or ""),
+            "last_seen_at": str(st.get("last_seen_at") or ""),
+            "last_sent_state": st.get("last_sent_state"),
+            "last_sent_at": str(st.get("last_sent_at")) if st.get("last_sent_at") else None,
+            "cooldown_until": str(st.get("cooldown_until")) if st.get("cooldown_until") else None,
+            "evidence_hash": "h",
+            "evidence_json": _json.dumps(st.get("evidence") or {}, ensure_ascii=False),
+            "updated_at": str(st.get("updated_at") or ""),
+        },
+    )
+
+
 def _sqlite_engine():
     return create_engine(
         "sqlite+pysqlite:///:memory:",
@@ -243,57 +295,7 @@ def test_scan_holding_t0_pullback_alerts_cooldown_escalation_and_failure_safety(
             )
         )
 
-    def _sqlite_upsert(connection, td, st):
-        connection.execute(
-            text(
-                """
-                INSERT INTO st_intraday_alert_state (
-                    trade_date, event_key, cycle, event_type, subject_code,
-                    subject_name, direction, state, severity, hit_count, miss_count,
-                    first_seen_at, last_seen_at, last_sent_state, last_sent_at,
-                    cooldown_until, evidence_hash, evidence_json, updated_at
-                ) VALUES (
-                    :trade_date, :event_key, :cycle, :event_type, :subject_code,
-                    :subject_name, :direction, :state, :severity, :hit_count, :miss_count,
-                    :first_seen_at, :last_seen_at, :last_sent_state, :last_sent_at,
-                    :cooldown_until, :evidence_hash, :evidence_json, :updated_at
-                )
-                ON CONFLICT(trade_date, event_key) DO UPDATE SET
-                    cycle=excluded.cycle, event_type=excluded.event_type,
-                    subject_code=excluded.subject_code, subject_name=excluded.subject_name,
-                    direction=excluded.direction, state=excluded.state,
-                    severity=excluded.severity, hit_count=excluded.hit_count,
-                    miss_count=excluded.miss_count, first_seen_at=excluded.first_seen_at,
-                    last_seen_at=excluded.last_seen_at, last_sent_state=excluded.last_sent_state,
-                    last_sent_at=excluded.last_sent_at, cooldown_until=excluded.cooldown_until,
-                    evidence_hash=excluded.evidence_hash, evidence_json=excluded.evidence_json,
-                    updated_at=excluded.updated_at
-                """
-            ),
-            {
-                "trade_date": td.isoformat() if hasattr(td, "isoformat") else str(td),
-                "event_key": st["event_key"],
-                "cycle": int(st.get("cycle") or 1),
-                "event_type": st.get("event_type"),
-                "subject_code": st.get("subject_code"),
-                "subject_name": st.get("subject_name"),
-                "direction": st.get("direction"),
-                "state": st.get("state"),
-                "severity": int(st.get("severity") or 0),
-                "hit_count": int(st.get("hit_count") or 0),
-                "miss_count": int(st.get("miss_count") or 0),
-                "first_seen_at": str(st.get("first_seen_at") or ""),
-                "last_seen_at": str(st.get("last_seen_at") or ""),
-                "last_sent_state": st.get("last_sent_state"),
-                "last_sent_at": str(st.get("last_sent_at")) if st.get("last_sent_at") else None,
-                "cooldown_until": str(st.get("cooldown_until")) if st.get("cooldown_until") else None,
-                "evidence_hash": "h",
-                "evidence_json": json.dumps(st.get("evidence") or {}, ensure_ascii=False),
-                "updated_at": str(st.get("updated_at") or ""),
-            },
-        )
-
-    monkeypatch.setattr(alert_core, "_upsert_state", _sqlite_upsert)
+    monkeypatch.setattr(alert_core, "_upsert_state", _sqlite_upsert_state)
 
     sent_batches: list[str] = []
 
@@ -639,4 +641,190 @@ def test_causal_trigger_timeline_price_ranges_buyback_and_direct_news(monkeypatc
             alert_core.run_intraday_scan(eng, eng, mode="shadow", now=datetime(2026, 12, 4, 10, 0))
         assert called == ["ran"]
     finally:
+        eng.dispose()
+
+
+def test_holding_fast_quotes_and_10s_wecom_dedup(monkeypatch):
+    from datetime import datetime, timedelta
+    from biz.intraday_alert import core as alert_core
+    from server.common import holding_fast_monitor as fast_mon
+    from server.trading_v2 import public_quote_failover as pqf
+
+    class _FakeResp:
+        def __init__(self, payload_text: str):
+            self.text = payload_text
+            self._payload_text = payload_text
+            self.encoding = "utf-8"
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            import json as _json
+            return _json.loads(self._payload_text)
+
+    def _fake_get(url, **kwargs):
+        if "qt.gtimg.cn" in url:
+            fields = ["0"] * 55
+            fields[1] = "华策影视"
+            fields[2] = "300133"
+            fields[3] = "7.80"
+            fields[4] = "8.28"
+            fields[5] = "8.28"
+            fields[30] = "20261204101500"
+            fields[31] = "-0.48"
+            fields[32] = "-5.80"
+            fields[33] = "8.50"
+            fields[34] = "7.79"
+            fields[36] = "10000"
+            fields[37] = "812.9"
+            fields[51] = "8.129"
+            return _FakeResp('v_sz300133="' + "~".join(fields) + '";')
+        return _FakeResp(
+            '{"data":{"diff":[{"f12":"159915","f14":"创业板ETF","f2":2.37,"f3":-4.40,"f18":2.479,"f17":2.495,"f15":2.519,"f16":2.368,"f5":1000,"f6":2436000}]}}'
+        )
+
+    monkeypatch.setattr(pqf, "_get", _fake_get)
+    quotes = fast_mon.fetch_holding_fast_quotes(["300133", "159915"])
+    assert quotes["300133"]["vwap"] == pytest.approx(8.129)
+    assert quotes["300133"]["open"] == pytest.approx(8.28)
+    assert quotes["300133"]["high"] == pytest.approx(8.50)
+    assert quotes["300133"]["provider"] == "tencent_10s"
+    assert quotes["159915"]["price"] == pytest.approx(2.37)
+    assert quotes["159915"]["provider"] == "eastmoney_10s"
+
+    fast_mon.reset_fast_monitor_memory()
+    eng = _sqlite_engine()
+    try:
+        with eng.begin() as conn:
+            conn.exec_driver_sql(
+                "CREATE TABLE st_intraday_alert_state ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, trade_date TEXT, event_key TEXT, "
+                "cycle INT, event_type TEXT, subject_code TEXT, subject_name TEXT, direction TEXT, "
+                "state TEXT, severity INT, hit_count INT, miss_count INT, "
+                "first_seen_at TEXT, last_seen_at TEXT, last_sent_state TEXT, last_sent_at TEXT, "
+                "cooldown_until TEXT, evidence_hash TEXT, evidence_json TEXT, updated_at TEXT, "
+                "UNIQUE(trade_date, event_key))"
+            )
+            conn.exec_driver_sql(
+                "CREATE TABLE st_user_portfolio ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, stock_code TEXT, short_name TEXT, "
+                "cost_price REAL, shares INT, position_date TEXT)"
+            )
+            conn.exec_driver_sql(
+                "CREATE TABLE st_portfolio_trans_log ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, stock_code TEXT, trans_type TEXT, "
+                "price REAL, shares INT, source TEXT, trans_date TEXT)"
+            )
+            conn.exec_driver_sql(
+                "CREATE TABLE sm_stock_minute ("
+                "stock_code TEXT, trade_time TEXT, price REAL, avg_price REAL, volume REAL, amount REAL)"
+            )
+            conn.exec_driver_sql(
+                "CREATE TABLE sm_stock_snapshot (stock_code TEXT, industry TEXT)"
+            )
+            conn.exec_driver_sql(
+                "INSERT INTO st_user_portfolio (stock_code, short_name, cost_price, shares, position_date) "
+                "VALUES ('300133', '华策影视', 9.935, 8300, '2026-12-01')"
+            )
+            conn.exec_driver_sql("INSERT INTO sm_stock_snapshot VALUES ('300133', '影视院线')")
+            for hhmm, px in (("09:30", 8.28), ("09:31", 8.50), ("09:35", 8.30)):
+                conn.exec_driver_sql(
+                    "INSERT INTO sm_stock_minute VALUES ('300133', ?, ?, 8.32, 1000, 8300)",
+                    (f"2026-12-04 {hhmm}:00", px),
+                )
+
+        monkeypatch.setattr(alert_core, "_upsert_state", _sqlite_upsert_state)
+        sent_payloads: list[str] = []
+        monkeypatch.setattr("biz.intraday_alert.core.get_wecom_webhook", lambda *_a, **_k: "https://qyapi.weixin.qq.com/mock")
+        monkeypatch.setattr("biz.intraday_alert.core.deliver_markdown", lambda _wh, body, **_k: sent_payloads.append(body) or True)
+
+        t0 = datetime(2026, 12, 4, 10, 15, 0)
+        r1 = fast_mon.run_holding_fast_cycle(
+            eng,
+            eng,
+            now=t0,
+            mode="live",
+            quote_fetcher=lambda _codes: {
+                "300133": {
+                    "price": 8.30, "pre_close": 8.28, "open": 8.28, "high": 8.50, "low": 8.28,
+                    "vwap": 8.36, "change_pct": 0.24, "amount": 50_000_000, "volume": 6_000_000,
+                    "source_time": t0, "provider": "tencent_10s",
+                }
+            },
+        )
+        assert r1["triggered"] == 1
+        assert r1["delivered"] == 1
+        assert len(sent_payloads) == 1
+        assert "华策影视（300133）" in sent_payloads[0]
+
+        # 10 seconds later at same severity (WATCH): cooldown prevents duplicate WeCom push.
+        t1 = t0 + timedelta(seconds=10)
+        r2 = fast_mon.run_holding_fast_cycle(
+            eng,
+            eng,
+            now=t1,
+            mode="live",
+            quote_fetcher=lambda _codes: {
+                "300133": {
+                    "price": 8.29, "pre_close": 8.28, "open": 8.28, "high": 8.50, "low": 8.28,
+                    "vwap": 8.35, "change_pct": 0.12, "amount": 52_000_000, "volume": 6_200_000,
+                    "source_time": t1, "provider": "tencent_10s",
+                }
+            },
+        )
+        assert r2["delivered"] == 0
+        assert len(sent_payloads) == 1
+
+        # 1-minute scheduler path shares st_intraday_alert_state lock/cooldown (no duplicate).
+        with eng.begin() as conn:
+            conn.exec_driver_sql(
+                "CREATE TABLE st_public_quote_current_v2 ("
+                "stock_code TEXT, trade_date TEXT, quality_status TEXT, source_count INT, "
+                "price REAL, pre_close REAL, volume REAL, amount REAL, quote_at TEXT)"
+            )
+            conn.exec_driver_sql(
+                "CREATE TABLE st_portfolio_public_quote_v1 ("
+                "stock_code TEXT, trade_date TEXT, quality_status TEXT, source_count INT, "
+                "price REAL, pre_close REAL, volume REAL, amount REAL, quote_at TEXT)"
+            )
+            conn.exec_driver_sql(
+                "INSERT INTO st_public_quote_current_v2 VALUES "
+                "('300133', '2026-12-04', 'PASS', 2, 8.29, 8.28, 6200000, 51770000, '2026-12-04 10:15:10')"
+            )
+        r_1m = scan_holding_t0_pullback_alerts(eng, eng, mode="live", now=t1 + timedelta(seconds=5))
+        assert r_1m["delivered"] == 0
+        assert len(sent_payloads) == 1
+
+        # Strong severity escalation still dispatches WeCom immediately.
+        t2 = t0 + timedelta(seconds=20)
+        r3 = fast_mon.run_holding_fast_cycle(
+            eng,
+            eng,
+            now=t2,
+            mode="live",
+            quote_fetcher=lambda _codes: {
+                "300133": {
+                    "price": 7.75, "pre_close": 8.28, "open": 8.28, "high": 8.50, "low": 7.75,
+                    "vwap": 8.12, "change_pct": -6.40, "amount": 60_000_000, "volume": 7_300_000,
+                    "source_time": t2, "provider": "tencent_10s",
+                }
+            },
+        )
+        assert r3["delivered"] == 1
+        assert len(sent_payloads) == 2
+
+        comp = fast_mon.get_fast_portfolio_component("2026-12-04", now=t2 + timedelta(seconds=5))
+        assert comp is not None
+        assert comp["portfolio"]["fast_cycle_seconds"] == 10
+        assert comp["portfolio"]["risks"][0]["cur_price"] == pytest.approx(7.75)
+        ov = fast_mon.get_fast_portfolio_overlay("2026-12-04", now=t2 + timedelta(seconds=5))
+        assert ov is not None
+        assert ov["quotes"]["300133"]["source"] == "tencent_10s"
+
+        # Expires after >30 seconds.
+        assert fast_mon.get_fast_portfolio_component("2026-12-04", now=t2 + timedelta(seconds=31)) is None
+        assert fast_mon.get_fast_portfolio_overlay("2026-12-04", now=t2 + timedelta(seconds=31)) is None
+    finally:
+        fast_mon.reset_fast_monitor_memory()
         eng.dispose()
