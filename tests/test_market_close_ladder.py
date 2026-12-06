@@ -76,6 +76,10 @@ def test_capture_is_exact_immutable_and_uses_actual_availability(source, monkeyp
     assert result["limit_up_count"] == 2 and result["max_streak"] == 2
     assert result["rows"] == [{"streak": 2, "count": 1, "stocks": ["样本甲"]},
                               {"streak": 1, "count": 1, "stocks": ["样本乙"]}]
+    assert result["streak_members"] == {
+        "2": [{"stock_code": "000001", "short_name": "样本甲"}],
+        "1": [{"stock_code": "000002", "short_name": "样本乙"}],
+    }
     with pytest.raises(ladder.MarketCloseLadderBlocked, match="availability"):
         ladder.load_market_close_ladder(DAY, quotes=quotes, now=datetime(2026, 11, 6, 21))
     quotes[0]["price"] += 0.01

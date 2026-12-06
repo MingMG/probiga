@@ -155,6 +155,23 @@
             : escape(name || code || '—');
     }
 
+    function eastmoneyExchangePrefix(code) {
+        const c = String(code || '').trim().split('.')[0];
+        if (/^(?:92|4|8)/.test(c)) return 'bj';
+        if (/^[569]/.test(c)) return 'sh';
+        return 'sz';
+    }
+
+    function eastmoneyStockUrl(code) {
+        const c = String(code || '').trim().split('.')[0];
+        return /^\d{6}$/.test(c) ? `https://quote.eastmoney.com/${eastmoneyExchangePrefix(c)}${c}.html#fullScreenChart` : '';
+    }
+
+    function eastmoneyLinkHtml(code, label = '东财 ↗') {
+        const url = eastmoneyStockUrl(code);
+        return url ? `<a class="mh-em-link" href="${escape(url)}" target="_blank" rel="noopener noreferrer">${escape(label)}</a>` : '';
+    }
+
     function panel(title, meta, body, span = 'mh-quarter') {
         return `<section class="mh-panel ${span}${String(meta).includes('mh-observation-expired') ? ' mh-panel-stale' : ''}" data-mh-key="panel:${escape(title)}"><header class="mh-panel-head"><h3>${title}</h3><span class="mh-meta">${meta}</span></header>${body}</section>`;
     }
@@ -202,11 +219,16 @@
         if (!meta) return '';
         const {state,age,source,fixed} = observationState(meta,clock);
         const names = {fresh:'新近观测',delayed:'数据延迟',expired:'已过期，保留参考',retained:'上次观测',paused:'午间暂停',closed:'收盘观测',reference:'历史参照'};
+        const shortNames = {fresh:'新近',delayed:'延迟',expired:'过期',retained:'上次',paused:'午休',closed:'收盘',reference:'历史'};
         const basis = meta.age_basis === 'observation' ? '观察采样时间' : meta.age_basis === 'received' ? '接收时间' : '数据时间';
-        const text = (names[state] || '观测状态待核验') + (source ? ` · ${basis} ${source.replace('T',' ').slice(0,19)}` : '') +
+        const stamp = source ? source.replace('T',' ').slice(0,19) : '';
+        const text = (names[state] || '观测状态待核验') + (stamp ? ` · ${basis} ${stamp}` : '') +
             (!fixed && Number.isFinite(age) ? ` · ${age}秒前` : '') + (meta.age_basis === 'received' ? ' · 源端更新时间未提供' : '') +
             (meta.last_error ? ' · 本次采集失败' : '');
-        return `<small class="mh-observation mh-observation-${escape(state)}">${escape(text)}</small>`;
+        const compactStamp = stamp ? (fixed ? stamp.slice(5, 16) : stamp.slice(11, 19)) : '';
+        const compactText = (shortNames[state] || '观测') + (compactStamp ? ` ${compactStamp}` : '') +
+            (!fixed && Number.isFinite(age) ? ` · ${age}s` : '') + (meta.last_error ? ' · 失败' : '');
+        return `<small class="mh-observation mh-observation-${escape(state)}" title="${escape(text)}"><span class="mh-obs-short">${escape(compactText)}</span><span class="mh-sr-only">${escape(text)}</span></small>`;
     }
 
     function nodeKey(node) {
@@ -374,9 +396,11 @@
     function renderIndexStrip(requested, market, trend, snapshot, clock) {
         return '<div class="mh-tape">' + indices.map(([code, name]) => {
             const row = freshestIndex(code, requested, market, trend, snapshot);
+            const stampText = row ? indexStamp(row) + ' · ' + (row.source || '来源待核验') : '';
             const foot = row
-                ? `<span>${code}</span><span title="${escape(indexStamp(row) + ' · ' + (row.source || '来源待核验'))}">${escape(day(row.trade_date))}${row.evidence_mode === 'LIVE_OBSERVATION' ? ' ' + escape(indexStamp(row).slice(11, 19)) : ''}${row.retained_observation ? ' · 上次观测' : day(row.trade_date) < requested ? ' · 历史' : ''}</span>`
-                : `<span>${code}</span><span>行情待核验</span>`;
+                ? `<div class="mh-index-spark-row">${rowSparkSlot(code, row.trade_date || requested, row.change_pct)}</div>` +
+                  `<div class="mh-index-sub"><span>${code}</span><span title="${escape(stampText)}">${escape(day(row.trade_date))}${row.evidence_mode === 'LIVE_OBSERVATION' ? ' ' + escape(indexStamp(row).slice(11, 19)) : ''}${row.retained_observation ? ' · 上次观测' : day(row.trade_date) < requested ? ' · 历史' : ''}</span></div>`
+                : `<div class="mh-index-sub"><span>${code}</span><span>行情待核验</span></div>`;
             return tile(name, `<span class="mh-tile-change">${signed(row?.change_pct)}</span><span class="${tone(row?.change_pct)}">${metric(row?.price)}</span>`, foot+observationBadge(row?.observation,clock), 'mh-index-tile');
         }).join('') + '</div>';
     }
@@ -468,11 +492,31 @@
         const ladder = exact
             ? rows(notes.rows).filter(item => Number.isInteger(item.streak) && item.streak > 0 && Number.isInteger(item.count) && item.count > 0)
             : [];
+        const streakMembers = notes.streak_members && typeof notes.streak_members === 'object' ? notes.streak_members : {};
         const max = Math.max(1, ...ladder.map(item => item.count));
         const meta = exact ? [notes.trade_date, notes.scope, notes.source].filter(Boolean).map(escape).join(' · ')+observationBadge(notes.observation,clock) : snapshotMeta(snapshot,clock);
         const captured = exact && notes.available_at ? `证据可用 ${escape(notes.available_at)} · ` : '';
-        return panel('涨停梯队', meta, (ladder.length ? '<div class="mh-list">' + ladder.slice(0, 8).map(item =>
-            `<div class="mh-row"><b>${item.streak}板</b><span class="mh-breadth-bar" aria-hidden="true"><span class="mh-breadth-part mh-up" style="width:${100 * item.count / max}%"></span></span><span>${item.count}只</span></div>`).join('') + '</div>' :
+        const tradeDate = day(notes.trade_date) || day(snapshot?.trade_date) || '';
+        const listHtml = ladder.slice(0, 8).map((item, idx) => {
+            const rawMembers = rows(streakMembers[String(item.streak)]);
+            const fallbackNames = !rawMembers.length ? rows(item.stocks).map(name => ({stock_code: '', short_name: name})) : [];
+            const members = rawMembers.length ? rawMembers : fallbackNames;
+            const memberListHtml = members.length ? '<div class="mh-ladder-members">' + members.slice(0, 24).map(m => {
+                const mc = String(m.stock_code || '').trim();
+                const mn = String(m.short_name || mc).trim();
+                if (!/^\d{6}$/.test(mc)) return `<span class="mh-ladder-chip">${escape(mn)}</span>`;
+                return `<div class="mh-ladder-stock" data-mh-key="ladder:${escape(mc)}">` +
+                    `${stock(mc, mn)}${rowSparkSlot(mc, tradeDate)}${eastmoneyLinkHtml(mc)}` +
+                    `</div>`;
+            }).join('') + '</div>' : '';
+            const memberBlock = members.length
+                ? (item.streak >= 2 && members.length <= 8
+                    ? memberListHtml
+                    : `<details class="mh-ladder-details"${idx === 0 && members.length <= 10 ? ' open' : ''}><summary>查看 ${item.streak}板 个股（${members.length} 只 · 折线/东财）</summary>${memberListHtml}</details>`)
+                : '';
+            return `<div class="mh-ladder-group"><div class="mh-row"><b>${item.streak}板</b><span class="mh-breadth-bar" aria-hidden="true"><span class="mh-breadth-part mh-up" style="width:${100 * item.count / max}%"></span></span><span>${item.count}只</span></div>${memberBlock}</div>`;
+        }).join('');
+        return panel('涨停梯队', meta, (ladder.length ? '<div class="mh-list">' + listHtml + '</div>' :
             empty(exact && notes.count === 0 ? '东财收录样本为 0 只' : '暂无可核验的连续涨停梯队')) + `<p class="mh-meta">${captured}封板率 ${metric(ladder.length ? notes.seal_rate_pct : null, '%', 1)} · ${link('intraday-alert', '查看盘中播报')}</p>`);
     }
 
@@ -504,12 +548,12 @@
         return `<svg viewBox="0 0 100 20" preserveAspectRatio="none" aria-hidden="true">${base}<polyline points="${pts}"></polyline></svg>`;
     }
 
-    function rowSparkSlot(code, tradeDate) {
-        const norm = String(code || '').trim();
-        if (!/^\d{6}$/.test(norm)) return '<span></span>';
+    function rowSparkSlot(code, tradeDate, changePct = null) {
+        const norm = String(code || '').trim().toUpperCase();
+        if (!/^\d{6}(?:\.(?:SH|SZ))?$/.test(norm)) return '<span></span>';
         const td = day(tradeDate) || '';
         const cached = sparkCache.get(`${td}|${norm}`);
-        const cls = cached ? tone(cached.change_pct) : 'mh-neutral';
+        const cls = cached ? tone(changePct !== null && changePct !== undefined ? changePct : cached.change_pct) : (changePct !== null && changePct !== undefined ? tone(changePct) : 'mh-neutral');
         const inner = cached ? sparkSvgInner(cached, norm) : '';
         return `<span class="mh-row-spark ${cls}" data-mh-spark="${escape(norm)}" data-mh-spark-date="${escape(td)}">${inner}</span>`;
     }
@@ -544,39 +588,77 @@
             const value = number(item.value) || 0;
             const fill = max && value !== 0 ? Math.round(12 + 26 * (Math.abs(value) / max)) : 0;
             const source = escape(item.source || '来源待核验');
-            return `<li class="mh-heat-cell ${tone(value)}" style="--mh-heat-fill:${fill}%"><button type="button" class="mh-link mh-heat-name" data-mh-board="${kind}" data-mh-board-code="${escape(item.code)}">${escape(item.name)}</button>` +
+            return `<li class="mh-heat-cell ${tone(value)}" style="--mh-heat-fill:${fill}%"><button type="button" class="mh-link mh-heat-name" data-mh-board-name="${escape(item.name)}" title="点击查看 ${escape(item.name)} 成分股与折线" data-mh-board="${kind}" data-mh-board-code="${escape(item.code)}">${escape(item.name)} <span class="mh-heat-arrow" aria-hidden="true">›</span></button>` +
                 `<strong>${heatValue(value, mode)}</strong>${heatSeries(item.series, item.series_label)}<small class="mh-heat-source">${source}</small></li>`;
         }).join('') + '</ul>' : empty(payload === undefined && requested ? '正在加载板块热力图…' : `所选交易日暂无可核验的${label}数据`);
         const stamp = metricResult?.as_of ? ` · 数据时间 ${metricResult.as_of}` : '';
         const noteText = (metricResult?.retained_observation ? '上次观测 · ' : '') + (metricResult?.note || '');
-        const note = noteText || stamp ? `<p class="mh-meta mh-heat-note">${escape(noteText + stamp)}</p>` : '';
+        const note = noteText || stamp ? `<p class="mh-meta mh-heat-note">${escape(noteText + stamp)} · 点击板块看个股/东财</p>` : '';
         return panel(title, escape(exact ? requested : '证据待核验')+observationBadge(metricResult?.observation,clock), controls +
             `<div id="mh-heatmap-${kind}">${plot}${note}</div>` +
             (kind === 'concept' ? link('concept', '查看概念详情', mode === 'five_day_return' ? 'c5' : 'c0') :
                 link('sector', '查看行业热度矩阵', 'heat')), 'mh-third');
     }
 
-    function openBoardDetail(container, payload, tradeDate, kind, mode, code) {
+    function openBoardDetail(container, payload, tradeDate, kind, mode, code, boardName = '', helpers = {}) {
         if (payload?.trade_date !== tradeDate || payload?.requested_date !== tradeDate) return;
-        const item = rows(payload[kind]?.[mode]?.rows).find(row => String(row.code) === code);
+        const item = rows(payload[kind]?.[mode]?.rows).find(row => String(row.code) === code || (boardName && String(row.name) === boardName));
         if (!item) return;
-        const sameBoard = heatModes.flatMap(([metric, title]) => {
-            const match = rows(payload[kind]?.[metric]?.rows).find(row => String(row.code) === code);
+        const sameBoard = heatModes.flatMap(([metricKey, title]) => {
+            const match = rows(payload[kind]?.[metricKey]?.rows).find(row => String(row.code) === String(item.code) || String(row.name) === String(item.name));
             if (!match || number(match.value) === null) return [];
-            const observation = payload[kind][metric];
+            const observation = payload[kind][metricKey];
             return [`<div class="mh-row"><span>${title}<small class="mh-meta">${escape(match.source || '')}</small><small class="mh-meta">${escape(observation.as_of || '')}${observation.retained_observation ? ' · 上次观测' : ''}</small></span>
-                <strong class="${tone(match.value)}">${heatValue(match.value, metric)}</strong></div>`];
+                <strong class="${tone(match.value)}">${heatValue(match.value, metricKey)}</strong></div>`];
         });
         const dialog = document.createElement('dialog');
         dialog.className = 'mh-board-detail market-home';
         dialog.innerHTML = `<header class="mh-panel-head"><div><h3 id="mh-board-title">${escape(item.name)}</h3>
-            <p class="mh-meta">${kind === 'industry' ? '行业' : '概念'} · <time>${escape(tradeDate)}</time></p></div>
+            <p class="mh-meta">${kind === 'industry' ? '行业' : '概念'} · <time>${escape(tradeDate)}</time> · 点击个股看详情或跳转东财</p></div>
             <form method="dialog"><button class="mh-retry" autofocus>关闭</button></form></header>
-            <div class="mh-list">${sameBoard.join('')}</div>${heatSeries(item.series, item.series_label)}`;
+            <div class="mh-list">${sameBoard.join('')}</div>${heatSeries(item.series, item.series_label)}` +
+            `<section class="mh-board-members-sec"><h4>板块成分股（${escape(tradeDate)}）</h4>` +
+            `<div class="mh-board-members" data-mh-board-members><p class="mh-meta">正在读取成分股、走势折线与东财链接…</p></div></section>`;
         dialog.setAttribute('aria-labelledby', 'mh-board-title');
+        dialog.addEventListener('click', ev => {
+            const stockBtn = ev.target.closest('button[data-mh-stock]');
+            if (stockBtn) {
+                const sc = stockBtn.dataset.mhStock;
+                dialog.close();
+                helpers.onStock?.(sc);
+            }
+        });
         dialog.addEventListener('close', () => dialog.remove(), {once:true});
         container.appendChild(dialog);
         dialog.showModal();
+
+        const box = dialog.querySelector('[data-mh-board-members]');
+        const url = `/api/monitor/sector-members?kind=${encodeURIComponent(kind)}&code=${encodeURIComponent(item.code || '')}&name=${encodeURIComponent(item.name || '')}&date=${encodeURIComponent(tradeDate)}&limit=30`;
+        const doFetch = typeof helpers.request === 'function'
+            ? helpers.request(url, 12000, {cache: 'no-store'})
+            : (typeof root.fetch === 'function' ? root.fetch(url, {cache: 'no-store'}).then(r => r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status))) : Promise.resolve(null));
+        Promise.resolve(doFetch).then(res => {
+            if (!dialog.isConnected || !box) return;
+            const list = rows(res?.members);
+            if (!list.length) {
+                box.innerHTML = empty('当前板块暂无已收录的成分股映射（可点击上方切换“概念详情/行业矩阵”查看）');
+                return;
+            }
+            box.innerHTML = `<p class="mh-meta">共 ${metric(res.total || list.length, '只', 0)}（展示前 ${list.length} 只 · 来源 ${escape(res.membership_source || '板块目录')}）</p>` +
+                '<div class="mh-list mh-board-member-list">' + list.map(m => {
+                    const mc = String(m.stock_code || '').trim();
+                    const mn = String(m.short_name || mc).trim();
+                    const chg = m.change_pct;
+                    return `<div class="mh-row mh-row-with-spark">` +
+                        `<span>${stock(mc, mn)}<small class="mh-meta">${escape(mc)} · 价 ${metric(m.price)}${m.amount ? ' · 额 ' + amount(m.amount) : ''}</small></span>` +
+                        `${rowSparkSlot(mc, tradeDate, chg)}` +
+                        `<div class="mh-desk-actions">${signed(chg)}${eastmoneyLinkHtml(mc)}</div>` +
+                        `</div>`;
+                }).join('') + '</div>';
+            helpers.hydrateSparks?.(dialog, tradeDate);
+        }).catch(() => {
+            if (dialog.isConnected && box) box.innerHTML = empty('成分股加载失败，请稍后重载');
+        });
         return dialog;
     }
 
@@ -762,7 +844,63 @@
         }).sort((a, b) => (number(a?.profit_pct) ?? 0) - (number(b?.profit_pct) ?? 0));
     }
 
-    function renderHoldingRiskPanel(portfolioState, requested) {
+    function buildRiskCalloutHtml(riskRows, market, snapshot, heatmap, requested, clock) {
+        const t0Hits = riskRows.filter(r => (r.t0_pullback_alert || r.watch_analysis?.t0_pullback_alert || {}).triggered);
+        const isLive = market?.freshness_status === 'realtime' || clock?.is_intraday === true;
+        const modeTag = isLive ? '盘中实时预警' : `盘后/盘前预演 · ${escape(requested || '')}`;
+        const idxMap = new Map(rows(snapshot?.indices).map(item => [String(item.index_code || '').split('.')[0], item]));
+        const sh = idxMap.get('000001');
+        const cy = idxMap.get('399006');
+        const breadth = market?.breadth;
+        const mktParts = [];
+        if (number(sh?.change_pct) !== null) mktParts.push(`上证 ${sh.change_pct > 0 ? '+' : ''}${metric(sh.change_pct, '%')}`);
+        if (number(cy?.change_pct) !== null) mktParts.push(`创业板 ${cy.change_pct > 0 ? '+' : ''}${metric(cy.change_pct, '%')}`);
+        if (breadth?.total) {
+            const upPct = 100 * breadth.up / breadth.total;
+            mktParts.push(`涨${breadth.up}/跌${breadth.down} (${metric(upPct, '%', 1)})`);
+        }
+        const marketWeak = Boolean((number(cy?.change_pct) !== null && cy.change_pct <= -1.5) ||
+            (number(sh?.change_pct) !== null && sh.change_pct <= -0.8) ||
+            (breadth?.total && (breadth.up / breadth.total) < 0.35));
+        const weakBoards = [];
+        const indRows = rows(heatmap?.industry?.change?.rows);
+        for (const r of riskRows) {
+            const indName = String(r.industry_name || '').trim();
+            if (!indName) continue;
+            const matched = indRows.find(b => b.name === indName);
+            if (matched && number(matched.value) !== null && matched.value < 0 && !weakBoards.some(x => x.name === indName)) {
+                weakBoards.push(matched);
+            }
+        }
+        const sectorPart = weakBoards.length
+            ? '；持仓行业走弱：' + weakBoards.slice(0, 2).map(b => `${b.name} ${b.value > 0 ? '+' : ''}${metric(b.value, '%')}`).join(' / ')
+            : '';
+        if (!t0Hits.length && !marketWeak && !riskRows.length) return '';
+        const urgent = t0Hits.length > 0 || marketWeak;
+        const headline = t0Hits.length
+            ? `⚠️ 建议「先卖做T」 ${t0Hits.length} 只（高开低走 / 冲高回落破均价）`
+            : marketWeak
+                ? `⚠️ 大盘偏弱（防跌破均价），${riskRows.length} 只持仓注意高抛减仓`
+                : `持仓风险监控（${riskRows.length} 只需跟踪）`;
+        const summaryLine = (mktParts.length ? `大盘：${mktParts.join(' · ')}` : '大盘情绪承压') +
+            sectorPart +
+            (t0Hits.length ? ' — 个股破开盘与分时均价，建议优先高抛做T锁回撤，避免越套越深：' : ' — 关注分时均线得失，跌破弱势宜先减仓：');
+        const chipsHtml = t0Hits.slice(0, 4).map(r => {
+            const code = String(r.stock_code || '').trim();
+            const name = String(r.display_name || r.short_name || code).trim();
+            const t0 = r.t0_pullback_alert || r.watch_analysis?.t0_pullback_alert || {};
+            const chg = number(r.change_pct);
+            const shareNote = t0.suggested_shares > 0 ? `先卖 ${metric(t0.suggested_shares, '股', 0)}` : '先卖做T';
+            return `<span class="mh-callout-chip">${stock(code, name)}${chg !== null ? `<span class="${tone(chg)}">${chg > 0 ? '+' : ''}${metric(chg, '%')}</span>` : ''}<b>${escape(shareNote)}</b>${eastmoneyLinkHtml(code, '东财')}</span>`;
+        }).join('');
+        return `<div class="mh-risk-callout${urgent ? ' mh-risk-callout-urgent' : ''}">` +
+            `<div class="mh-callout-top"><span class="mh-pill ${isLive ? 'mh-pill-risk' : 'mh-pill-watch'}">${modeTag}</span><strong>${escape(headline)}</strong></div>` +
+            `<p class="mh-callout-desc">${escape(summaryLine)}</p>` +
+            (chipsHtml ? `<div class="mh-callout-chips">${chipsHtml}</div>` : '') +
+            `</div>`;
+    }
+
+    function renderHoldingRiskPanel(portfolioState, requested, market, snapshot, heatmap, clock) {
         const navLink = link('portfolio', '自选股全页 ↗');
         if (portfolioState === undefined) {
             return panel('持仓风险', navLink, empty('正在读取持仓与做T预警…'), 'mh-half');
@@ -775,11 +913,12 @@
             ? portfolioState.holdingCount
             : rows(portfolioState.data).filter(r => (number(r?.shares) ?? 0) > 0).length;
         const t0Count = riskRows.filter(r => (r.t0_pullback_alert || r.watch_analysis?.t0_pullback_alert || {}).triggered).length;
+        const callout = buildRiskCalloutHtml(riskRows, market, snapshot, heatmap, requested, clock);
         const meta = `持仓 ${holdingCount} 只` + (t0Count ? ` · ${deskPill('做T预警 ' + t0Count + ' 只', 'risk')}` : '') + ' ' + navLink;
         if (!riskRows.length) {
-            return panel('持仓风险', meta, empty('暂无持仓风险提醒'), 'mh-half');
+            return panel('持仓风险', meta, callout + empty('暂无持仓风险提醒'), 'mh-half');
         }
-        const body = '<div class="mh-list mh-desk-scroll">' + riskRows.slice(0, 10).map(r => {
+        const body = callout + '<div class="mh-list mh-desk-scroll">' + riskRows.slice(0, 10).map(r => {
             const code = String(r.stock_code || '').trim();
             const name = String(r.display_name || r.short_name || code).trim();
             const watch = r.watch_analysis || {};
@@ -800,21 +939,21 @@
             return `<div class="mh-row mh-row-with-spark" data-mh-key="risk:${escape(code)}">` +
                 `<span>${stock(code, name)} <span class="mh-muted">${escape(code)}</span>` +
                 `<small class="mh-meta">${escape(priceLine)}</small>` +
-                (reasonText ? `<small class="mh-meta">${escape(reasonText.slice(0, 130))}${reasonText.length > 130 ? '…' : ''}</small>` : '') +
+                (reasonText ? `<small class="mh-meta mh-risk-reason" title="${escape(reasonText)}">${escape(reasonText.slice(0, 130))}${reasonText.length > 130 ? '…' : ''}</small>` : '') +
                 `</span>` +
                 `${rowSparkSlot(code, r.quote_trade_date || requested)}` +
                 `<div class="mh-desk-side"><strong class="${tone(profit)}">总 ${signed(profit)}</strong>` +
                 `<span class="${tone(today)}">今日 ${escape(todayText)}</span>` +
-                `<div class="mh-desk-actions">${quotePill(r.quote_status)}${deskPill(badgeText, toneKey)}${askExpectationLinkHtml(code, name)}</div></div>` +
+                `<div class="mh-desk-actions">${quotePill(r.quote_status)}${deskPill(badgeText, toneKey)}${askExpectationLinkHtml(code, name)}${eastmoneyLinkHtml(code)}</div></div>` +
                 `</div>`;
         }).join('') + '</div>';
         return panel('持仓风险', meta, body, 'mh-half');
     }
 
-    function renderDeskFocusPanels(state, requested) {
+    function renderDeskFocusPanels(state, requested, market, snapshot, clock) {
         return '<div class="mh-grid mh-desk-focus">' +
+            renderHoldingRiskPanel(state.portfolio, requested, market, snapshot, state.heatmap, clock) +
             renderStrategyPoolPanel(state.strategyPool, requested) +
-            renderHoldingRiskPanel(state.portfolio, requested) +
             '</div>';
     }
 
@@ -842,7 +981,7 @@
             headNavBtn + '<button type="button" class="mh-retry" data-mh-refresh>重载</button></div></header>' +
             `<p class="mh-meta" role="status" data-mh-refresh-status>${escape(refreshText)}</p>`;
         const lead = onlyOverview ? '' : renderHub(state, requested, clock, modes, market, snapshot);
-        const focusSection = showDeskFocus ? renderDeskFocusPanels(state, requested) : '';
+        const focusSection = showDeskFocus ? renderDeskFocusPanels(state, requested, market, snapshot, clock) : '';
         return lead + markup +
             renderIndexStrip(requested, market, state.trend, snapshot,clock) + renderMetrics(market, snapshot, state.liquidity, requested,clock) +
             focusSection +
@@ -893,16 +1032,24 @@
             if (session.serverTime) value.server_time = new Date(session.serverTime.value+performance.now()-session.serverTime.at).toISOString();
             return value;
         }
-        function hydrateRowSparks() {
-            if (typeof root.fetch !== 'function') return;
-            const slots = [...container.querySelectorAll('[data-mh-spark]')];
+        function hydrateRowSparks(scope = container, overrideDate = '') {
+            if (typeof root.fetch !== 'function' || !scope) return;
+            const slots = [...scope.querySelectorAll('[data-mh-spark]')];
             if (!slots.length) return;
-            const td = slots.find(el => day(el.dataset.mhSparkDate))?.dataset.mhSparkDate || requested;
+            const td = day(overrideDate) || slots.find(el => day(el.dataset.mhSparkDate))?.dataset.mhSparkDate || requested;
             const missing = [];
             for (const slot of slots) {
-                const code = slot.dataset.mhSpark;
+                const code = String(slot.dataset.mhSpark || '').trim().toUpperCase();
+                if (!code) continue;
                 const key = `${td}|${code}`;
-                if (sparkCache.has(key) || sparkPending.has(key)) continue;
+                const hit = sparkCache.get(key);
+                if (hit) {
+                    if (!slot.querySelector('polyline')) {
+                        slot.innerHTML = sparkSvgInner(hit, code);
+                    }
+                    continue;
+                }
+                if (sparkPending.has(key)) continue;
                 missing.push(code);
             }
             const unique = [...new Set(missing)].slice(0, 60);
@@ -913,12 +1060,13 @@
                 .then(payload => {
                     const items = payload?.items || {};
                     for (const code of unique) sparkCache.set(`${td}|${code}`, items[code] || null);
-                    if (!current()) return;
-                    for (const slot of container.querySelectorAll('[data-mh-spark]')) {
-                        const item = sparkCache.get(`${td}|${slot.dataset.mhSpark}`);
+                    if (!current() && scope === container) return;
+                    for (const slot of scope.querySelectorAll('[data-mh-spark]')) {
+                        const code = String(slot.dataset.mhSpark || '').trim().toUpperCase();
+                        const item = sparkCache.get(`${td}|${code}`);
                         if (!item) continue;
-                        slot.className = `mh-row-spark ${tone(item.change_pct)}`;
-                        slot.innerHTML = sparkSvgInner(item, slot.dataset.mhSpark);
+                        if (slot.classList.contains('mh-neutral')) slot.className = `mh-row-spark ${tone(item.change_pct)}`;
+                        slot.innerHTML = sparkSvgInner(item, code);
                     }
                 })
                 .catch(() => {})
@@ -1057,7 +1205,11 @@
             else if(button.dataset.mhTab)options.navigate?.(button.dataset.mhTab,button.dataset.mhView);
             else if(button.dataset.mhBoard){
                 const kind=button.dataset.mhBoard;session.detail?.remove();
-                session.detail=openBoardDetail(document.body,session.state.heatmap,requested,kind,session.modes[kind],button.dataset.mhBoardCode);
+                session.detail=openBoardDetail(document.body,session.state.heatmap,requested,kind,session.modes[kind],button.dataset.mhBoardCode,button.dataset.mhBoardName,{
+                    request:options.request,
+                    onStock:code=>options.stock?.(code),
+                    hydrateSparks:(scopeEl,td)=>hydrateRowSparks(scopeEl,td)
+                });
             } else if(button.dataset.mhStock)options.stock?.(button.dataset.mhStock);
             else if(button.dataset.mhDate)options.selectDate?.(button.dataset.mhDate);
             else if(button.dataset.mhMonth){
