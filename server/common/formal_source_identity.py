@@ -16,7 +16,7 @@ _EQUIVALENT = {
         "2778aecde7730763b9e6decf07ff3785e43b515865f7e1f7e67633902863e3a2",
     ),
     "pit_facts.py": (
-        "fa2318e3874453c5a99c70a624c40acd79f254ce6b5e9bfe5e4b61a4dbd977aa",
+        "0c2bf84d1b2176d73f7e3ae2dae0093b141dc1350fae7a89a0e96a2e538d8fce",
         "60dfca6aed458ecb85da01c9c869888b7620b7d6f1236c18a446fb3dbe2ee56a",
     ),
     "pit_sealed_event_read.py": (

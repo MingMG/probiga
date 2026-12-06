@@ -342,7 +342,13 @@ def _source_progress(connection, state, owner, day, stage, *, deadline, checkpoi
     from server.engine.strategy_native_backtest import NativeStepDeadline, _save
     from server.common.analysis_pool_receipt import canonical_sha256
     last_saved = time.monotonic()
-    starting={key:value['completed'] for key,value in state.get('source_cursors',{}).items()}
+    cursors = state.setdefault('source_cursors', {})
+    for stale_key in [
+        k for k, v in cursors.items()
+        if isinstance(v, dict) and v.get('trade_date') not in (None, day)
+    ]:
+        cursors.pop(stale_key, None)
+    starting={key:value['completed'] for key,value in cursors.items()}
 
     def progress(done, total, scope='', fresh=None):
         nonlocal last_saved

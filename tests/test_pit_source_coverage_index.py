@@ -432,3 +432,75 @@ def test_mysql_historical_chain_metadata_caches_verified_rows_by_revision(monkey
     )
     assert meta_calls == [[cid]]
     assert first == second and len(first) == 1 and first[0]["coverage_id"] == cid
+
+
+def test_mysql_historical_chain_metadata_packs_tail_revisions_and_prefetches_store(monkeypatch):
+    from datetime import datetime
+    import time
+    from server.common import historical_announcement_read as har
+
+    scope_a = "a" * 64
+    known = datetime(2026, 11, 9, 23, 0, 0)
+    # 100 tiny tail revisions (1 ID each) must pack into a single batched metadata call
+    # rather than 100 per-revision store round trips, and then hit get_many in one batch.
+    dir_rows = []
+    by_id = {}
+    for rev in range(1, 101):
+        fp = f"{rev:064x}"
+        cid = pit_facts.canonical_hash({
+            "schema": "probiga.pit-source-coverage-id.v1",
+            "scope_hash": scope_a,
+            "coverage_fingerprint_hash": fp,
+        })
+        dir_rows.append((cid, "000001", "2026-11-09 23:00:00", rev))
+        by_id[cid] = {
+            "coverage_id": cid, "scope_hash": scope_a, "stock_code": "000001",
+            "revision_no": rev, "supersedes_coverage_id": None,
+            "known_at": known, "received_at": known, "covered_through_at": known,
+            "coverage_status": "COMPLETE", "coverage_fingerprint_hash": fp,
+            "fact_kind": "event", "source": "cninfo.announcement",
+        }
+
+    store_data = {}
+    get_many_calls = []
+
+    class FakeStore:
+        def get_many(self, generation, stage, keys):
+            get_many_calls.append(len(keys))
+            return {k: store_data[k] for k in keys if k in store_data}
+
+    meta_calls = []
+
+    def fake_meta(connection, identifiers, **kwargs):
+        meta_calls.append(len(identifiers))
+        chunk_rows = [dict(by_id[cid]) for cid in identifiers]
+        store_data[pit_facts.canonical_hash(list(identifiers))] = pit_facts._json_safe({
+            "ids": list(identifiers), "rows": chunk_rows,
+        })
+        return chunk_rows
+
+    monkeypatch.setattr(har, "_read_historical_directory_rows", lambda *_a, **_kw: list(dir_rows))
+    monkeypatch.setattr(pit_facts, "_read_historical_metadata_rows", fake_meta)
+    if hasattr(pit_facts._read_historical_chain_metadata, "_row_cache"):
+        pit_facts._read_historical_chain_metadata._row_cache.clear()
+    fake_conn = SimpleNamespace(dialect=SimpleNamespace(name="mysql"))
+    store = FakeStore()
+
+    first = pit_facts._read_historical_chain_metadata(
+        fake_conn, codes=["000001"], scopes=[scope_a], source="cninfo.announcement",
+        received=known, frontier=datetime(2026, 12, 5, 23, 0, 0),
+        deadline=time.monotonic() + 60, offset=0, metadata_store=store,
+    )
+    assert len(first) == 100
+    assert meta_calls == [100]  # 100 tiny tail revisions packed into ONE call
+
+    # Clear RAM cache and verify second call hits FakeStore.get_many in ONE batch with 0 DB reads.
+    pit_facts._read_historical_chain_metadata._row_cache.clear()
+    second = pit_facts._read_historical_chain_metadata(
+        fake_conn, codes=["000001"], scopes=[scope_a], source="cninfo.announcement",
+        received=known, frontier=datetime(2026, 12, 5, 23, 0, 0),
+        deadline=time.monotonic() + 60, offset=0, metadata_store=store,
+    )
+    assert second == first
+    assert meta_calls == [100]
+    assert get_many_calls == [1, 1]

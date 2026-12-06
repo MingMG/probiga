@@ -5982,6 +5982,11 @@ def _read_historical_chain_metadata(
     selected = []
     scope_set = set(scopes)
     if mysql:
+        from server.common.formal_analysis_store import (
+            FORMAL_ANALYSIS_BATCH_MAX_MEMBERS,
+            FormalAnalysisArtifactIntegrityError,
+        )
+
         row_cache = getattr(_read_historical_chain_metadata, "_row_cache", None)
         cache_lock = getattr(_read_historical_chain_metadata, "_row_cache_lock", None)
         if row_cache is None or cache_lock is None:
@@ -5989,23 +5994,10 @@ def _read_historical_chain_metadata(
             cache_lock = threading.Lock()
             _read_historical_chain_metadata._row_cache = row_cache
             _read_historical_chain_metadata._row_cache_lock = cache_lock
-        rows = []
-        for revision in sorted(rev_groups):
-            rev_ids = sorted(rev_groups[revision])
+
+        def _remember(items: list[dict[str, Any]]) -> None:
             with cache_lock:
-                cached = [row_cache.get(cid) for cid in rev_ids]
-                if all(item is not None for item in cached):
-                    for cid in rev_ids:
-                        row_cache.move_to_end(cid)
-                    rows.extend(dict(item) for item in cached)
-                    continue
-            fetched = _read_historical_metadata_rows(
-                connection, rev_ids, deadline=deadline,
-                stage=f"signed-historical-rows:{offset}:r{revision}",
-                metadata_store=metadata_store, metadata_progress=metadata_progress,
-            )
-            with cache_lock:
-                for item in fetched:
+                for item in items:
                     cid = item["coverage_id"]
                     if (
                         item.get("fact_kind") == "event"
@@ -6020,7 +6012,116 @@ def _read_historical_chain_metadata(
                         row_cache.move_to_end(cid)
                 while len(row_cache) > 65536:
                     row_cache.popitem(last=False)
+
+        # Keep large revisions grouped by revision_no for cross-day reuse, while
+        # packing small tail revisions (<64 IDs) into bounded batches to avoid
+        # hundreds of tiny per-revision store round trips and cursor entries.
+        work_groups: list[tuple[str, list[str]]] = []
+        tail_ids: list[str] = []
+        for revision in sorted(rev_groups):
+            rev_ids = sorted(rev_groups[revision])
+            if len(rev_ids) >= 64:
+                work_groups.append((f"r{revision}", rev_ids))
+            else:
+                tail_ids.extend(rev_ids)
+        if tail_ids:
+            work_groups.append(("tail", tail_ids))
+
+        rows = []
+        pending_chunks: list[tuple[str, str, list[str]]] = []
+        for label, group_ids in work_groups:
+            for start in range(0, len(group_ids), 128):
+                chunk_ids = group_ids[start:start + 128]
+                with cache_lock:
+                    cached = [row_cache.get(cid) for cid in chunk_ids]
+                    if all(item is not None for item in cached):
+                        for cid in chunk_ids:
+                            row_cache.move_to_end(cid)
+                        rows.extend(dict(item) for item in cached)
+                        continue
+                pending_chunks.append((label, canonical_hash(chunk_ids), chunk_ids))
+
+        if pending_chunks and metadata_store is not None:
+            columns = (
+                "coverage_id,scope_hash,stock_code,revision_no,supersedes_coverage_id,"
+                "known_at,received_at,covered_through_at,coverage_status,"
+                "coverage_fingerprint_hash,fact_kind,source"
+            )
+            expected_cols = set(columns.split(","))
+            generation = canonical_hash({
+                "schema": "probiga.historical-chain-metadata.v1",
+                "table": SOURCE_COVERAGE_TABLE,
+                "columns": columns,
+            })
+            still_missing: list[tuple[str, list[str]]] = []
+            for p_start in range(0, len(pending_chunks), FORMAL_ANALYSIS_BATCH_MAX_MEMBERS):
+                _live_announcement_read_hint(
+                    mysql=False, deadline=deadline, stage=f"signed-historical-prefetch:{offset}:{p_start}",
+                )
+                slice_chunks = pending_chunks[p_start:p_start + FORMAL_ANALYSIS_BATCH_MAX_MEMBERS]
+                retained = metadata_store.get_many(
+                    generation, "coverage_metadata", [h for _, h, _ in slice_chunks],
+                )
+                for label, chash, chunk_ids in slice_chunks:
+                    value = retained.get(chash)
+                    if value is None:
+                        still_missing.append((label, chunk_ids))
+                        continue
+                    if (
+                        value.get("ids") != chunk_ids
+                        or len(value.get("rows") or ()) != len(chunk_ids)
+                        or {r["coverage_id"] for r in value["rows"]} != set(chunk_ids)
+                    ):
+                        raise FormalAnalysisArtifactIntegrityError(
+                            "historical announcement cached metadata identities differ"
+                        )
+                    chunk_rows = []
+                    for raw in value["rows"]:
+                        item = dict(raw)
+                        if set(item) != expected_cols:
+                            raise FormalAnalysisArtifactIntegrityError(
+                                "historical announcement cached metadata columns differ"
+                            )
+                        for field in ("known_at", "received_at", "covered_through_at"):
+                            item[field] = _row_datetime(item[field])
+                        chunk_rows.append(item)
+                    _remember(chunk_rows)
+                    rows.extend(chunk_rows)
+        else:
+            still_missing = [(label, chunk_ids) for label, _, chunk_ids in pending_chunks]
+
+        full_batch: list[str] = []
+        batch_idx = 0
+
+        def _flush_full() -> None:
+            nonlocal batch_idx
+            if not full_batch:
+                return
+            fetched = _read_historical_metadata_rows(
+                connection, list(full_batch), deadline=deadline,
+                stage=f"signed-historical-rows:{offset}:b{batch_idx}",
+                metadata_store=metadata_store, metadata_progress=metadata_progress,
+            )
+            _remember(fetched)
             rows.extend(fetched)
+            full_batch.clear()
+            batch_idx += 1
+
+        for label, chunk_ids in still_missing:
+            if len(chunk_ids) == 128:
+                full_batch.extend(chunk_ids)
+                if len(full_batch) >= 512:
+                    _flush_full()
+            else:
+                _flush_full()
+                fetched = _read_historical_metadata_rows(
+                    connection, chunk_ids, deadline=deadline,
+                    stage=f"signed-historical-rows:{offset}:{label}",
+                    metadata_store=metadata_store, metadata_progress=metadata_progress,
+                )
+                _remember(fetched)
+                rows.extend(fetched)
+        _flush_full()
     else:
         rows = _read_historical_metadata_rows(connection, sorted(directory), deadline=deadline,
             stage=f"signed-historical-rows:{offset}", metadata_store=metadata_store, metadata_progress=metadata_progress)
