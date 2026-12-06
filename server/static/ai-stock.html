@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark">
   <title>股票问答｜ProBigA</title>
   <script>if (new URLSearchParams(window.location.search).get('embedded') === '1') document.documentElement.classList.add('embedded');</script>
-  <link rel="stylesheet" href="/static/css/ai-chat.css?v=3">
+  <link rel="stylesheet" href="/static/css/ai-chat.css?v=4">
   <script src="/static/js/auth.js?v=2"></script>
 </head>
 <body data-channel="stock">
@@ -22,9 +22,9 @@
 
     <main class="ai-main">
       <section class="hero">
-        <div class="hero-kicker">STOCK DESK</div>
-        <h1>股票问答</h1>
-        <p>围绕个股、板块与公告，梳理事实依据、反方观点和待验证条件。模型观点与系统行情分开核对。</p>
+        <div class="hero-kicker">STOCK EXPECTATION DESK · ANTIGRAVITY</div>
+        <h1>个股预期对话</h1>
+        <p>提问时自动带入系统最新行情、分时黄线、近 10 日量价、资金流、公告与你的持仓成本，支持同股多轮追问推演。模型观点与真实行情分开核对。</p>
       </section>
 
       <section class="source-panel" aria-live="polite">
@@ -32,7 +32,7 @@
           <span class="source-caption">最近回答的来源</span>
           <strong id="sourceLabel" class="source-value waiting">等待提问</strong>
         </div>
-        <div id="bridgeState" class="bridge-state">输入问题后显示回答进度与实际来源</div>
+        <div id="bridgeState" class="bridge-state">输入股票代码或名称提问，由本机 Antigravity 结合系统数据回答</div>
       </section>
 
       <details class="bridge-diagnostics"><summary>查看服务诊断</summary><pre id="bridgeDiagnostics">提问后显示请求状态、实际来源与失败原因。</pre></details>
@@ -42,16 +42,24 @@
       <section id="conversation" class="conversation" aria-label="问答记录">
         <div id="emptyState" class="empty-state">
           <div class="empty-mark">A</div>
-          <h2>直接输入你想研究的股票问题</h2>
-          <p>例如：结合基本面和近期催化，分析 600519 当前主要风险。回答仅供研究，不构成投资建议。</p>
+          <h2>直接问你想推演的个股预期</h2>
+          <p>例如：「300133 华策影视明天怎么看？高开/低开分别怎么应对？」系统会自动附上实时价、黄线、日线资金流和你的持仓。回答仅供研究，不构成自动下单指令。</p>
         </div>
+      </section>
+
+      <section class="quick-expect-bar" aria-label="快捷个股预期模板">
+        <input id="quickStockInput" class="quick-stock-input" type="text" maxlength="20" placeholder="股票代码或名称，如 300133 / 华策影视" autocomplete="off">
+        <button type="button" class="expect-chip" data-template="outlook">明日情景预期</button>
+        <button type="button" class="expect-chip" data-template="levels">低吸与止损位</button>
+        <button type="button" class="expect-chip" data-template="holding">结合我持仓应对</button>
+        <button type="button" class="expect-chip ghost" data-template="reset">重开新对话</button>
       </section>
 
       <form id="questionForm" class="composer">
         <label class="sr-only" for="questionInput">股票问题</label>
-        <textarea id="questionInput" maxlength="8000" rows="3" placeholder="输入股票、板块或交易相关问题……" required></textarea>
+        <textarea id="questionInput" maxlength="8000" rows="3" placeholder="输入股票代码/名称和你想问的预期问题，同一只票可直接连续追问……" required></textarea>
         <div class="composer-footer">
-          <span id="inputHint">Enter 发送，Shift + Enter 换行</span>
+          <span id="inputHint">Enter 发送，Shift + Enter 换行（同股当日自动记住上下文）</span>
           <button id="sendButton" type="submit">
             <span>发送问题</span><span aria-hidden="true">↑</span>
           </button>
@@ -59,6 +67,6 @@
       </form>
     </main>
   </div>
-  <script src="/static/js/ai-chat.js?v=2"></script>
+  <script src="/static/js/ai-chat.js?v=3"></script>
 </body>
 </html>

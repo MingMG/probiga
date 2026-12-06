@@ -3621,6 +3621,13 @@
                 '</div>';
             }).join('');
         }
+        function askExpectationLink(code, name) {
+            var c = String(code || '').trim().split('.')[0];
+            if (!/^\d{6}$/.test(c)) return '';
+            var label = (name && String(name).trim() && String(name).trim() !== c) ? (String(name).trim() + '（' + c + '）') : c;
+            var q = '请结合系统最新行情、分时黄线、近10日量价资金、公告和我的持仓，推演 ' + label + ' 接下来的预期情景（高开/平开/低开应对）、关键支撑压力位与失效条件。';
+            return '<a class="sc-secondary" style="padding:2px 7px;font-size:11px;display:inline-block;text-decoration:none" href="/?tab=ai-stock&stock_code=' + encodeURIComponent(c) + '&question=' + encodeURIComponent(q) + '">问预期</a>';
+        }
         function renderCandidateRows(rows, emptyText) {
             rows = (rows || []).slice(0, 8);
             if (!rows.length) return '<div class="battle-empty">' + escHtml(emptyText || '今日暂无入选标的') + '</div>';
@@ -3647,7 +3654,7 @@
                     '<div class="battle-row-sub">' + subLine + '</div>' +
                     '<div class="battle-row-sub">' + escHtml(shortText(localizeMachineText(r.action_reason), 90)) + '</div></div>' +
                     '<div class="battle-stock-side">' + (scoreVal > 0 ? '<div class="battle-score">' + fmt(scoreVal, 0) + '</div>' : '') +
-                    '<div>' + actionPill(pillLabel, tone) + '</div></div>' +
+                    '<div>' + actionPill(pillLabel, tone) + ' ' + askExpectationLink(r.stock_code, r.short_name) + '</div></div>' +
                     '</div>';
             }).join('');
         }
@@ -3667,7 +3674,7 @@
                     '<div class="battle-stock-side"><div class="' + (profit >= 0 ? 'battle-up' : 'battle-down') + '">' + pct(profit) + '</div>' +
                     '<div class="' + (today >= 0 ? 'battle-up' : 'battle-down') + '">' + (today >= 0 ? '+' : '') + fmt(today, 0) + '</div>' +
                     '<div>' + quoteStatusLabel(r.quote_status) + '</div>' +
-                    '<div>' + actionPill(guard || (tone === 'risk' ? '风险' : '正常'), tone) + '</div></div>' +
+                    '<div>' + actionPill(guard || (tone === 'risk' ? '风险' : '正常'), tone) + ' ' + askExpectationLink(r.stock_code, r.display_name || r.short_name) + '</div></div>' +
                 '</div>';
             }).join('');
         }
@@ -3687,7 +3694,7 @@
                         '<div class="battle-stock-main"><div class="battle-row-title">' + stockInline(r.stock_code, r.stock_name || r.short_name) + ' <span class="battle-code">' + escHtml(r.stock_code || '') + ' · 成交 ' + escHtml(fmtMoney(amt)) + '</span></div>' +
                         '<div class="battle-row-sub">现价 ' + escHtml(fmtPrice(r.price)) + ' ｜ 今日均价 ' + escHtml(vwapText) + ' ｜ 参考低吸 ' + escHtml(zoneText) + ' ｜ 止损位 ' + escHtml(stopText) + '</div></div>' +
                         '<div class="battle-stock-side"><div class="' + (chg >= 0 ? 'battle-up' : 'battle-down') + '">' + pct(chg) + '</div>' +
-                        '<div><button class="sc-secondary" style="padding:2px 8px;font-size:11px" onclick="window.trackBattleStock(\'' + escAttr(r.stock_code) + '\',\'' + escAttr(r.stock_name || r.short_name || '') + '\',' + Number(r.price || 0) + ',' + Number(r.stop_loss_price || 0) + ',\'' + escAttr(zoneText) + '\')">+跟踪</button></div></div>' +
+                        '<div>' + askExpectationLink(r.stock_code, r.stock_name || r.short_name) + ' <button class="sc-secondary" style="padding:2px 8px;font-size:11px" onclick="window.trackBattleStock(\'' + escAttr(r.stock_code) + '\',\'' + escAttr(r.stock_name || r.short_name || '') + '\',' + Number(r.price || 0) + ',' + Number(r.stop_loss_price || 0) + ',\'' + escAttr(zoneText) + '\')">+跟踪</button></div></div>' +
                     '</div>';
                 }
                 var turn = numberValue(r.turnover_ratio != null ? r.turnover_ratio : r.turnover_rate, 0);
@@ -3727,7 +3734,8 @@
                     '<div class="battle-row-sub">成本 ' + escHtml(fmt(p.cost_price, 3)) + ' → 现价 ' + escHtml(fmt(p.current_price, 3)) + ' · 市值 ' + escHtml(fmt(p.market_value, 0)) + ' 元' + (p.price_as_of ? ' · ' + escHtml(p.price_as_of) : '') + '</div>' +
                     (p.rule ? '<div class="battle-row-sub">' + escHtml(shortText(p.rule, 96)) + '</div>' : '') + '</div>' +
                     '<div class="battle-stock-side"><div class="' + (pnl >= 0 ? 'battle-up' : 'battle-down') + '">' + pct(pnl) + '</div>' +
-                    '<div class="' + (Number(p.pnl_amount || 0) >= 0 ? 'battle-up' : 'battle-down') + '">' + (Number(p.pnl_amount || 0) >= 0 ? '+' : '') + escHtml(fmt(p.pnl_amount || 0, 0)) + '</div></div>' +
+                    '<div class="' + (Number(p.pnl_amount || 0) >= 0 ? 'battle-up' : 'battle-down') + '">' + (Number(p.pnl_amount || 0) >= 0 ? '+' : '') + escHtml(fmt(p.pnl_amount || 0, 0)) + '</div>' +
+                    '<div style="margin-top:3px">' + askExpectationLink(p.stock_code, p.stock_name) + '</div></div>' +
                 '</div>';
             }).join('');
             if (trades.length) {

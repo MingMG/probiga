@@ -11,7 +11,7 @@ from sqlalchemy.engine import Engine
 from server.ai_bridge.schema import ai_bridge_job, ensure_ai_bridge_schema
 
 CHANNELS = {"stock", "general"}
-SOURCES = {"codex_gpt", "deepseek_web"}
+SOURCES = {"antigravity_agy", "codex_gpt", "deepseek_web"}
 TERMINAL_STATUSES = {"completed", "failed"}
 
 
