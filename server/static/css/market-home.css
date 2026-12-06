@@ -459,6 +459,200 @@ body.market-home-active .main-content > .content {
     overflow: hidden;
 }
 
+.market-home .mh-risk-card {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 5px;
+    padding: 7px 6px;
+    cursor: pointer;
+    border-radius: 6px;
+    transition: background-color .15s ease;
+}
+
+.market-home .mh-risk-card:hover {
+    background: rgba(67, 136, 250, 0.06);
+}
+
+.market-home .mh-risk-top {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 6px 10px;
+}
+
+.market-home .mh-risk-id {
+    min-width: 148px;
+    flex: 1 1 165px;
+}
+
+.market-home .mh-risk-title-line {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+}
+
+.market-home .mh-t0-signal-box {
+    flex: 1 1 255px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    border: 1px dashed rgba(255, 98, 107, 0.52);
+    background: rgba(255, 98, 107, 0.09);
+    font-size: .72rem;
+    line-height: 1.4;
+    font-variant-numeric: tabular-nums;
+}
+
+.market-home .mh-t0-signal-box.mh-signal-buy {
+    border-color: rgba(67, 136, 250, 0.55);
+    background: rgba(67, 136, 250, 0.11);
+}
+
+.market-home .mh-t0-signal-box.mh-signal-watch {
+    border-color: rgba(255, 179, 92, 0.45);
+    background: rgba(255, 179, 92, 0.09);
+}
+
+.market-home .mh-signal-line {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 3px 6px;
+    color: var(--mh-ink);
+}
+
+.market-home .mh-t0-signal-box.mh-signal-sell .mh-signal-line strong { color: #ff7b82; }
+.market-home .mh-t0-signal-box.mh-signal-buy .mh-signal-line strong { color: #7bb4ff; }
+.market-home .mh-t0-signal-box.mh-signal-watch .mh-signal-line strong { color: var(--mh-amber); }
+
+.market-home .mh-signal-sub {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px 6px;
+    margin-top: 2px;
+    color: var(--mh-muted);
+}
+
+.market-home .mh-signal-news {
+    margin-top: 2px;
+    color: #ffd599;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.market-home .mh-sep {
+    color: var(--mh-muted);
+    opacity: .6;
+}
+
+.market-home .mh-risk-foot {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px 8px;
+}
+
+.market-home .mh-risk-hook {
+    flex: 1 1 150px;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.market-home .mh-risk-right {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 6px;
+    margin-left: auto;
+}
+
+.market-home .mh-risk-pnl {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: .75rem;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.market-home .mh-reason-btn {
+    padding: 1px 7px;
+    border: 1px solid #3f6ab2;
+    border-radius: 4px;
+    background: #1b2f4f;
+    color: #cde2ff;
+    font-size: .6875rem;
+    font-weight: 650;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.market-home .mh-reason-btn:hover {
+    background: #274472;
+    color: #fff;
+}
+
+.market-home .mh-pill-new {
+    color: #fff;
+    background: #d94854;
+    border-color: #ff7b82;
+}
+
+.market-home.mh-risk-detail {
+    width: min(640px, calc(100vw - 28px));
+}
+
+.market-home .mh-risk-detail-signal {
+    margin: 8px 0;
+    padding: 8px 10px;
+}
+
+.market-home .mh-risk-detail-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 8px;
+    margin: 8px 0;
+}
+
+.market-home .mh-risk-detail-box {
+    margin: 6px 0;
+    padding: 8px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--mh-line);
+    background: var(--mh-subtle);
+}
+
+.market-home .mh-risk-detail-box h4 {
+    margin: 0 0 4px;
+    font-size: .75rem;
+    color: var(--mh-muted);
+}
+
+.market-home .mh-risk-detail-box p {
+    margin: 0;
+    font-size: .78rem;
+    line-height: 1.5;
+    color: var(--mh-ink);
+}
+
+.market-home .mh-risk-news-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: grid;
+    gap: 5px;
+    font-size: .75rem;
+    line-height: 1.45;
+}
+
 .market-home .mh-em-link {
     display: inline-flex;
     align-items: center;

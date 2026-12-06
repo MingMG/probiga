@@ -12,6 +12,7 @@ from server.common.holding_t0_alert import (
     evaluate_intraday_t0_pullback,
     format_holding_t0_wecom_markdown,
     load_holding_intraday_bars,
+    load_holding_live_news,
     resolve_intraday_vwap,
 )
 
@@ -514,5 +515,128 @@ def test_holding_strategy_etf_daily_context_and_t0_pullback_override(monkeypatch
         }
         assert summary["holding_count"] == 2
         assert summary["hold_count"] == 2
+    finally:
+        eng.dispose()
+
+
+def test_causal_trigger_timeline_price_ranges_buyback_and_direct_news(monkeypatch):
+    from biz.intraday_alert import core as alert_core
+
+    minute_bars = [
+        {"time": "09:30", "price": 8.28, "avg_price": 8.28},
+        {"time": "09:31", "price": 8.50, "avg_price": 8.39},
+        {"time": "10:13", "price": 8.26, "avg_price": 8.35},
+        {"time": "10:25", "price": 8.20, "avg_price": 8.30},
+        {"time": "15:00", "price": 7.80, "avg_price": 8.129},
+    ]
+    pullback = evaluate_intraday_t0_pullback(
+        stock_code="300133",
+        short_name="华策影视",
+        price=7.80,
+        open_price=8.28,
+        high_price=8.50,
+        low_price=7.80,
+        pre_close=8.28,
+        vwap=8.129,
+        shares=8300,
+        sellable_shares=8300,
+        trade_date="2026-12-04",
+        as_of="2026-12-04 15:00",
+        peak_time="09:31",
+        minute_bars=minute_bars,
+    )
+    assert pullback["triggered"] is True
+    assert pullback["first_trigger_time"] == "10:25"
+    assert pullback["first_trigger_price"] == 8.2
+    assert pullback["sell_price_range"] == "7.80–8.13 元"
+    assert pullback["buyback_price_range"] == "7.61–7.80 元"
+    assert pullback["buyback_triggered"] is False
+    assert pullback["action_side"] == "SELL"
+    assert "首触 10:25" in pullback["signal_time_label"]
+
+    bounce_bars = [
+        {"time": "09:30", "price": 10.10, "avg_price": 10.10},
+        {"time": "09:40", "price": 10.35, "avg_price": 10.22},
+        {"time": "10:30", "price": 9.85, "avg_price": 10.05},
+        {"time": "13:30", "price": 9.80, "avg_price": 10.00},
+        {"time": "14:15", "price": 9.95, "avg_price": 9.98},
+        {"time": "14:35", "price": 10.02, "avg_price": 10.00},
+    ]
+    buyback_res = evaluate_intraday_t0_pullback(
+        stock_code="300001",
+        short_name="回稳股",
+        price=10.02,
+        open_price=10.10,
+        high_price=10.35,
+        low_price=9.80,
+        pre_close=10.00,
+        vwap=10.00,
+        shares=2000,
+        sellable_shares=2000,
+        today_sell_shares=1000,
+        today_avg_sell_price=10.25,
+        trade_date="2026-12-04",
+        as_of="2026-12-04 14:35",
+        peak_time="09:40",
+        minute_bars=bounce_bars,
+    )
+    assert buyback_res["buyback_triggered"] is True
+    assert buyback_res["action_side"] == "BUY"
+    assert buyback_res["buyback_shares"] == 1000
+    assert buyback_res["buyback_time"] == "14:35"
+
+    eng = _sqlite_engine()
+    try:
+        with eng.begin() as conn:
+            conn.exec_driver_sql(
+                "CREATE TABLE st_news_flash (source TEXT, title TEXT, content TEXT, publish_time TEXT, subjects TEXT, stocks TEXT)"
+            )
+            conn.exec_driver_sql(
+                "CREATE TABLE si_notice_eastmoney (stock_code TEXT, title TEXT, column_name TEXT, notice_date TEXT, display_time TEXT, detail_url TEXT)"
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO st_news_flash VALUES ('cls', '华策影视收到监管警示函风险提示', '涉及减持及监管函', '2026-12-04 10:15:00', '[]', '[{\"code\": \"300133\", \"name\": \"华策影视\"}]')"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO si_notice_eastmoney VALUES ('300115', '长盈精密获重要新能源项目订单', '重大合同', '2026-12-04', '2026-12-04 14:10', 'https://data.eastmoney.com/notices/detail/300115/1.html')"
+                )
+            )
+        news_map = load_holding_live_news(
+            eng,
+            [
+                {"stock_code": "300133", "short_name": "华策影视"},
+                {"stock_code": "300115", "short_name": "长盈精密"},
+            ],
+            trade_date="2026-12-04",
+        )
+        assert news_map["300133"][0]["direction"] == "RISK"
+        assert news_map["300115"][0]["direction"] == "CATALYST"
+
+        md = format_holding_t0_wecom_markdown([buyback_res], trade_date="2026-12-04", as_of="14:35")
+        assert "建议接回 1000 股" in md
+        assert "价区" in md
+
+        # Verify run_intraday_scan still executes holding T0 scan even when QMT snapshot gate fails.
+        called = []
+        monkeypatch.setattr(alert_core, "_is_trade_day", lambda *_a, **_k: True)
+        monkeypatch.setattr(alert_core, "session_minute", lambda _now: 30)
+        monkeypatch.setattr(alert_core, "ensure_intraday_alert_tables", lambda *_a, **_k: None)
+        monkeypatch.setattr("biz.intraday_alert.research.expire_research_batches", lambda *_a, **_k: 0)
+        monkeypatch.setattr(
+            alert_core,
+            "_load_validated_snapshot_with_retry",
+            lambda *_a, **_k: (_ for _ in ()).throw(alert_core.QualityGateError("snapshot_stale", "stale")),
+        )
+        monkeypatch.setattr(
+            alert_core,
+            "scan_holding_t0_pullback_alerts",
+            lambda *_a, **_k: called.append("ran") or {"checked": 1, "triggered": 1, "delivered": 0},
+        )
+        with pytest.raises(alert_core.QualityGateError):
+            alert_core.run_intraday_scan(eng, eng, mode="shadow", now=datetime(2026, 12, 4, 10, 0))
+        assert called == ["ran"]
     finally:
         eng.dispose()

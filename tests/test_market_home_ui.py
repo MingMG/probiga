@@ -225,15 +225,31 @@ const portfolio = {
         stock_code: '300133', short_name: '华策影视', display_name: '华策影视',
         shares: 8300, sellable_shares: 8300, cur_price: 7.8, cost_price: 9.935,
         profit_pct: -21.49, today_profit: -3984, quote_status: 'closed', quote_trade_date: date,
+        holding_news_hits: [{ direction: 'RISK', publish_time: '2026-12-04 10:20', title: '华策影视盘中行业监管传闻承压' }],
         t0_pullback_alert: {
-            triggered: true, severity: 'HIGH', advice_short: '先卖做T',
+            triggered: true, severity: 'HIGH', advice_short: '先卖做T', suggested_shares: 4100,
+            sell_price_range: '7.80–8.13 元', buyback_price_range: '7.61–7.80 元',
+            buyback_shares: 4100, first_trigger_time: '10:25', signal_time_label: '首触 10:25 · 最新 15:00',
             reason: '冲高回落触发先卖做T', buyback_note: '参考7.605附近接回'
         }
     }, {
         stock_code: '159915', short_name: '创业板ETF', display_name: '创业板ETF',
         shares: 3900, sellable_shares: 3900, cur_price: 2.37, cost_price: 2.523,
         profit_pct: -6.06, today_profit: -429, quote_status: 'previous_close', quote_trade_date: date,
-        t0_pullback_alert: { triggered: true, severity: 'HIGH', advice_short: '先卖做T', reason: '高开低走跌破均价' }
+        t0_pullback_alert: {
+            triggered: true, severity: 'HIGH', advice_short: '先卖做T', suggested_shares: 1900,
+            sell_price_range: '2.370–2.436 元', buyback_price_range: '2.311–2.370 元',
+            buyback_shares: 1900, reason: '高开低走跌破均价'
+        }
+    }, {
+        stock_code: '300115', short_name: '长盈精密', display_name: '长盈精密',
+        shares: 1800, sellable_shares: 1800, today_sell_shares: 1700, cur_price: 25.85, cost_price: 28.553,
+        profit_pct: -9.47, today_profit: -1200, quote_status: 'fresh', quote_trade_date: date,
+        t0_pullback_alert: {
+            triggered: false, buyback_triggered: true, action_side: 'BUY',
+            buyback_shares: 1700, buyback_price_range: '25.50–25.85 元', buyback_time: '14:35',
+            signal_time_label: '企稳 14:35', buyback_reason: '午后回踩支撑后重回分时均价'
+        }
     }]
 };
 const html = page.render({ market, strategyPool, portfolio }, date, {}, {}, { onlyOverview: true });
@@ -244,10 +260,18 @@ assert.match(html, /已出最新 · 仅作参考/);
 assert.match(html, /拓维信息/);
 assert.match(html, /去策略页看明细/);
 assert.match(html, /持仓风险/);
-assert.match(html, /做T预警 2 只/);
+assert.match(html, /买卖信号 3 只/);
 assert.match(html, /华策影视/);
 assert.match(html, /159915/);
-assert.match(html, /先卖做T/);
+assert.match(html, /▼ 建议卖出 4,100 股/);
+assert.match(html, /7\.80–8\.13 元/);
+assert.match(html, /首触 10:25/);
+assert.match(html, /▲ 企稳接回\(买\) 4,100 股/);
+assert.match(html, /▲ 建议买入 1,700 股/);
+assert.match(html, /25\.50–25\.85 元/);
+assert.match(html, /华策影视盘中行业监管传闻承压/);
+assert.match(html, /查看理由/);
+assert.doesNotMatch(html, /金额 \d/);
 assert.match(html, /收盘/);
 assert.doesNotMatch(html, /缺行情/);
 assert.match(html, /data-mh-spark="300133"/);
@@ -256,7 +280,7 @@ assert.match(html, /data-ai-float="1"/);
 assert.match(html, /问预期/);
 assert.ok(html.indexOf('持仓风险') < html.indexOf('我的策略票池'), '持仓风险 must appear left/before 我的策略票池');
 assert.match(html, /盘后\/盘前预演/);
-assert.match(html, /建议「先卖做T」/);
+assert.match(html, /持仓买卖提醒：先卖做T 2 只 · 低吸接回 1 只/);
 assert.match(html, /quote\.eastmoney\.com\/sz300133\.html/);
 assert.match(html, /quote\.eastmoney\.com\/sz159915\.html/);
 
@@ -274,7 +298,8 @@ const liveSnapshot = {
     }
 };
 const liveHtml = page.render({ market: liveMarket, snapshot: liveSnapshot, strategyPool, portfolio }, date, { is_intraday: true }, {}, { onlyOverview: true });
-assert.match(liveHtml, /盘中实时预警/);
+assert.match(liveHtml, /盘中实时联动/);
+assert.match(liveHtml, /盘中30s联动/);
 assert.match(liveHtml, /上证 -1\.24%/);
 assert.match(liveHtml, /创业板 -4\.48%/);
 assert.match(liveHtml, /data-mh-spark="000001\.SH"/);
