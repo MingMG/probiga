@@ -613,8 +613,11 @@
         });
         const dialog = document.createElement('dialog');
         dialog.className = 'mh-board-detail market-home';
+        const bkHref = /^BK\d{4,8}$/.test(String(item.code || ''))
+            ? `<a class="mh-em-link" href="https://quote.eastmoney.com/bk/90.${escape(item.code)}.html" target="_blank" rel="noopener noreferrer">东财板块 ↗</a>`
+            : '';
         dialog.innerHTML = `<header class="mh-panel-head"><div><h3 id="mh-board-title">${escape(item.name)}</h3>
-            <p class="mh-meta">${kind === 'industry' ? '行业' : '概念'} · <time>${escape(tradeDate)}</time> · 点击个股看详情或跳转东财</p></div>
+            <p class="mh-meta">${kind === 'industry' ? '行业' : '概念'} · <time>${escape(tradeDate)}</time> · 点击个股看详情或跳转东财 ${bkHref}</p></div>
             <form method="dialog"><button class="mh-retry" autofocus>关闭</button></form></header>
             <div class="mh-list">${sameBoard.join('')}</div>${heatSeries(item.series, item.series_label)}` +
             `<section class="mh-board-members-sec"><h4>板块成分股（${escape(tradeDate)}）</h4>` +

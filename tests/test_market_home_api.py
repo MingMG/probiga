@@ -827,6 +827,14 @@ def test_sector_members_resolves_industry_and_concept_with_quotes(market_db, mon
     assert con_res["members"][0]["stock_code"] == "688709"
     assert con_res["members"][0]["change_pct"] == pytest.approx(19.05)
 
+    monkeypatch.setattr(market_home, "_fetch_eastmoney_board_members", lambda code, timeout=3.0: (
+        [{"stock_code": "601398", "short_name": "工商银行"}] if code == "BK0477" else []
+    ))
+    bk_res = market_home.monitor_sector_members(kind="concept", code="BK0477", name="酿酒概念", requested="2026-11-06", limit=20)
+    assert bk_res["membership_source"] == "eastmoney_board_directory"
+    assert bk_res["members"][0]["stock_code"] == "601398"
+    assert bk_res["members"][0]["change_pct"] == pytest.approx(4.84)
+
 
 def test_stock_sparklines_falls_back_to_ten_day_index_kline(market_db, monkeypatch):
     with market_db.begin() as connection:
