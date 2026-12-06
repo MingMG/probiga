@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+import threading
+import time as _time
+from datetime import datetime, time as _dt_time
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
@@ -28,6 +30,48 @@ from server.common.canonical_decision_bridge import canonical_governance_decisio
 router = APIRouter(prefix="/market-radar", tags=["market-radar"])
 RADAR_SNAPSHOT_FRESH_SECONDS = 180
 RADAR_EVENT_FRESH_SECONDS = 15 * 60
+_SYNC_LOCK = threading.Lock()
+_LAST_AUTO_SYNC_AT = 0.0
+_AUTO_SYNC_COOLDOWN_SECONDS = 25.0
+
+
+def _sync_radar_if_stale(engine: Any) -> None:
+    """Refresh radar tables from the latest DB quotes when stale or unpopulated."""
+    global _LAST_AUTO_SYNC_AT
+    if not hasattr(engine, "connect"):
+        return
+    now_mono = _time.monotonic()
+    if now_mono - _LAST_AUTO_SYNC_AT < _AUTO_SYNC_COOLDOWN_SECONDS:
+        return
+    if not _SYNC_LOCK.acquire(blocking=False):
+        return
+    try:
+        if _time.monotonic() - _LAST_AUTO_SYNC_AT < _AUTO_SYNC_COOLDOWN_SECONDS:
+            return
+        _LAST_AUTO_SYNC_AT = _time.monotonic()
+        with engine.connect() as conn:
+            radar_row = conn.execute(
+                text(
+                    f"SELECT (SELECT MAX(snapshot_at) FROM {STOCK_TABLE}) AS rs, "
+                    f"(SELECT MAX(snapshot_at) FROM {SECTOR_TABLE}) AS rsec, "
+                    f"(SELECT MAX(snapshot_at) FROM sm_stock_current WHERE price > 0) AS cs"
+                )
+            ).mappings().first()
+        if not radar_row:
+            return
+        rs = _radar_datetime(radar_row.get("rs"))
+        rsec = _radar_datetime(radar_row.get("rsec"))
+        cs = _radar_datetime(radar_row.get("cs"))
+        needs_refresh = rs is None or rsec is None
+        if not needs_refresh and cs is not None:
+            if (cs - rs).total_seconds() > 15 or (cs - rsec).total_seconds() > 15:
+                needs_refresh = True
+        if needs_refresh:
+            get_shared_radar_engine(engine).scan_once()
+    except Exception:
+        pass
+    finally:
+        _SYNC_LOCK.release()
 
 
 def _radar_now() -> datetime:
@@ -68,6 +112,13 @@ def _radar_authoritative_trade_date(engine: Any, now: datetime) -> str:
         return ""
 
 
+def _is_market_session_open(now: datetime, expected_date: str) -> bool:
+    if not expected_date or now.date().isoformat() != expected_date:
+        return False
+    hhmm = (now.hour, now.minute)
+    return (9, 25) <= hhmm <= (15, 5)
+
+
 def _apply_radar_freshness(
     engine: Any,
     rows: list[dict[str, Any]],
@@ -79,8 +130,10 @@ def _apply_radar_freshness(
     now = _radar_now()
     expected_date = _radar_authoritative_trade_date(engine, now)
     max_age = RADAR_EVENT_FRESH_SECONDS if event else RADAR_SNAPSHOT_FRESH_SECONDS
+    session_open = _is_market_session_open(now, expected_date)
     cutoffs: list[datetime] = []
     fresh_count = 0
+    closed_count = 0
     for row in rows:
         snapshot = _radar_datetime(row.get("snapshot_at"))
         if snapshot is not None:
@@ -96,12 +149,24 @@ def _apply_radar_freshness(
             and age_seconds is not None
             and 0 <= age_seconds <= max_age
         )
+        closed_ok = bool(
+            not fresh
+            and not session_open
+            and expected_date
+            and snapshot is not None
+            and snapshot_date == expected_date
+            and snapshot.time() >= _dt_time(14, 55)
+        )
         if fresh:
             fresh_count += 1
-        row["stale"] = not fresh
+        elif closed_ok:
+            closed_count += 1
+        row["stale"] = not (fresh or closed_ok)
         row["freshness_status"] = (
             "fresh"
             if fresh
+            else "closed"
+            if closed_ok
             else "unavailable"
             if not expected_date or snapshot is None
             else "stale"
@@ -110,7 +175,7 @@ def _apply_radar_freshness(
         row["expected_trade_date"] = expected_date or None
         row["freshness_reason"] = (
             None
-            if fresh
+            if (fresh or closed_ok)
             else "RADAR_TRADE_DATE_AUTHORITY_UNAVAILABLE"
             if not expected_date
             else "RADAR_TRADE_DATE_MISMATCH"
@@ -128,7 +193,9 @@ def _apply_radar_freshness(
         data_status = "partial"
     elif fresh_count == row_count:
         data_status = "fresh"
-    elif fresh_count:
+    elif closed_count == row_count:
+        data_status = "closed"
+    elif fresh_count or closed_count:
         data_status = "partial"
     else:
         data_status = "stale"
@@ -289,6 +356,7 @@ def _attach_sector_relation_members(
 def radar_status() -> dict[str, Any]:
     engine = get_engine()
     ensure_radar_tables(engine)
+    _sync_radar_if_stale(engine)
     rows = _read_rows(
         engine,
         f"""
@@ -335,7 +403,7 @@ def radar_status() -> dict[str, Any]:
             "data_cutoff": event_row.get("snapshot_at"),
             "freshness_reason": None,
         }
-    elif freshness.get("data_status") == "fresh":
+    elif freshness.get("data_status") in {"fresh", "closed"}:
         # Events are emitted only when a threshold is crossed. A current stock
         # and sector scan with no current event is a valid empty event channel,
         # not evidence that the whole radar is stale.
@@ -369,7 +437,7 @@ def radar_status() -> dict[str, Any]:
         "funding_eligible": False,
         "order_authority": False,
         "quote_fields": ["price", "change_pct", "amount", "amount_delta", "bid/ask five levels"],
-        "flow_note": "QMT 当前环境无 VIP/L2；资金强弱使用成交额增量与五档压力代理",
+        "flow_note": "全市场涨跌与成交强度 + 真实概念上涨占比",
         "latest": latest,
         "channel_status": channel_status,
         **freshness,
@@ -392,6 +460,7 @@ def radar_stocks(
 ) -> dict[str, Any]:
     engine = get_engine()
     ensure_radar_tables(engine)
+    _sync_radar_if_stale(engine)
     where = "WHERE 1=1"
     relation_index = _load_relation_index(engine)
     if not _scope_available(scope, relation_index):
@@ -448,6 +517,7 @@ def radar_sectors(
 ) -> dict[str, Any]:
     engine = get_engine()
     ensure_radar_tables(engine)
+    _sync_radar_if_stale(engine)
     where = "WHERE 1=1"
     relation_index = _load_relation_index(engine)
     if not _scope_available(scope, relation_index):

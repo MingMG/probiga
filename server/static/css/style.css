@@ -2557,11 +2557,17 @@ tr:hover { background: #f8f9fb; }
   border-bottom: none;
 }
 .battle-stock-row {
-  align-items: flex-start;
+  align-items: center;
 }
 .battle-stock-main {
   min-width: 0;
   flex: 1;
+}
+.battle-row-spark {
+  flex: 0 0 112px;
+  width: 112px;
+  height: 36px;
+  align-self: center;
 }
 .battle-stock-side {
   min-width: 98px;
@@ -3000,6 +3006,12 @@ tr:hover { background: #f8f9fb; }
   }
   .battle-stock-row {
     flex-direction: column;
+    align-items: stretch;
+  }
+  .battle-row-spark {
+    flex: 0 0 auto;
+    width: 100%;
+    height: 34px;
   }
   .battle-stock-side {
     width: 100%;
@@ -5545,3 +5557,107 @@ button:focus-visible,a:focus-visible { outline:2px solid #1a73e8; outline-offset
 #tab-quant-workbench .qsw-research-proposal {padding:12px;margin-top:10px;border:1px solid #dce5ef;border-radius:8px;background:#fff}
 #tab-quant-workbench .qsw-research-proposal>summary {cursor:pointer;font-weight:600;font-size:13px;color:#334155}
 @media(max-width:700px){#tab-quant-workbench .qsw-workspace{padding:14px}#tab-quant-workbench .qsw-context{grid-template-columns:1fr}#tab-quant-workbench .qsw-header h2{font-size:20px}}
+
+/* Shared inline stock sparkline slots (intraday / 10d mini chart) */
+.stock-spark-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  vertical-align: middle;
+  position: relative;
+  color: #64748b;
+  cursor: pointer;
+}
+.stock-spark-slot.spark-row {
+  width: 112px;
+  height: 36px;
+}
+.stock-spark-slot.spark-table {
+  width: 78px;
+  height: 24px;
+}
+.stock-spark-slot.spark-wide {
+  display: flex;
+  width: 100%;
+  height: 46px;
+  margin-top: 9px;
+  padding: 2px 4px;
+  border-radius: 6px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  box-sizing: border-box;
+}
+.stock-spark-slot.is-up { color: #dc2626; }
+.stock-spark-slot.is-down { color: #059669; }
+.stock-spark-slot.is-flat { color: #64748b; }
+.stock-spark-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+.stock-spark-base {
+  stroke: rgba(148, 163, 184, 0.55);
+  stroke-width: 1;
+  stroke-dasharray: 2 2;
+}
+.stock-spark-line {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+}
+.stock-spark-dot {
+  fill: currentColor;
+}
+.stock-spark-badge {
+  position: absolute;
+  right: 3px;
+  bottom: 1px;
+  font-size: 9px;
+  line-height: 1;
+  padding: 1px 3px;
+  border-radius: 3px;
+  background: rgba(248, 250, 252, 0.85);
+  color: #64748b;
+  pointer-events: none;
+}
+.stock-spark-empty {
+  font-size: 11px;
+  color: #94a3b8;
+}
+.hunter-watch-banner {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 15px;
+  border-radius: 8px;
+  border: 1px solid #fed7aa;
+  background: #fff7ed;
+  color: #9a3412;
+  font-size: 13px;
+}
+.hunter-watch-banner button,
+.hunter-empty-actions button {
+  cursor: pointer;
+}
+.battle-row-spark.stock-spark-slot {
+  width: 112px;
+  height: 36px;
+}
+.battle-pill {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  vertical-align: middle;
+}
+.battle-pill.buy { background: #dcfce7; color: #166534; }
+.battle-pill.watch { background: #fef3c7; color: #92400e; }

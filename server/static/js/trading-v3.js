@@ -5,10 +5,10 @@
   var subtitles={overview:'先处理持仓，再看新机会',positions:'自选股里的真实持仓，今天怎么操作',candidates:'看策略今天选出了什么，以及为什么入选或阻断',intraday:'盘中出现意外，先执行退出红线',hypotheses:'买入以后继续跟，不让建议断档',validation:'比较精确策略版本，区分研究回测、样本外验收和模拟表现'};
   var strategyNames={theme_diffusion:'板块扩散预热',low_base_ignition:'板块点火预判',right_side_trend:'右侧趋势启动',event_drift:'事件后漂移',quality_momentum:'质量与动量',oversold_reversal:'超跌抄底实验',intraday_surprise:'盘中超预期',weak_market_structural_mainline:'弱市结构性主线',ai_application_research:'AI应用纸面研究',robotics_research:'机器人纸面研究',paper_discovery:'模拟试错'};
   var statusNames={VALIDATED_POSITIVE:'扣费后正期望，允许进入组合',RESEARCH_TARGET:'同批次研究目标，不可直接下单',PORTFOLIO_REJECTED:'同批次组合拒绝',RESEARCH_SAMPLE:'研究样本',PAPER_DISCOVERY_CANDIDATE:'触发小仓模拟试错',LEFT_SIDE_PREPARE:'已进入抄底准备区，暂不买',RESEARCH_ONLY_UNCALIBRATED:'没有样本外校准，只记录不交易',RESEARCH_ONLY_MODEL_VERSION_MISMATCH:'旧公式校准已隔离，仅允许模拟盘重新验证',RESEARCH_ONLY_CALIBRATION_DIRECTION_FAILED:'高分组反而亏损，排序失真，禁止自动买入',RESEARCH_ONLY_PROFIT_GATE_FAILED:'样本外收益闸门失败，只研究',INSUFFICIENT_DATA:'所需事实不完整，不计算',SETUP_NOT_READY:'板块、趋势和入场位置尚未同时确认',WEAK_MARKET_THEME_WATCH:'弱市结构性机会，进入观察池但暂不自动买入',MARKET_REGIME_BLOCKED:'大盘偏弱且细分板块扩散或个股领导力不足',NO_ACTIVE_OOS_CALIBRATION:'没有策略通过样本外校准',NO_COMPATIBLE_OOS_CALIBRATION:'当前没有与冻结公式匹配且排序可信的正期望模型',V3_SCHEMA_INCOMPLETE:'决策账本尚未完成迁移',PAPER_ACTIVE:'模拟盘已启用',PAPER_TRIAL:'模拟观察',PAPER_DISCOVERY_READY:'模拟盘小仓试错已就绪',READY_WITH_PAPER_DISCOVERY:'正式组合与模拟试错并行',RESEARCH:'研究验证中，不会发出交易指令',QUEUED:'等待模拟撮合',FILLED:'已成交',CANCELLED:'已取消',RISK_APPROVED:'风控通过',HOLDING:'持仓中',holding:'持仓中',SOLD_TODAY:'今日已卖出',V3_PAPER_DISCOVERY:'模拟盘小仓前向验证',V3_VALIDATED_POSITIVE:'正期望组合模拟委托',V3_PROFIT_GATE_MIGRATION:'正期望闸门启用，旧买单已撤销',EXIT_PENDING_T1:'趋势已失效，T+1 后立即卖出'};
-  var reasonNames={MARKET_NOT_CONFIRMED:'实时行情覆盖率或市场确认未通过，只提醒不买入',OUTSIDE_DAILY_ENTRY_WINDOW:'已过日级候选的盘中开仓窗口，只观察',DUPLICATE_ENTRY_SAME_DAY_BLOCKED:'当天已处理过同一证券，不重复开仓',DATA_QUALITY_BLOCK:'实时数据质量未通过',RISK_REJECTED:'模拟风控拒绝',ACTIVATE_PROBE:'盘中超预期，小仓试单',ACTIVATE_SUBSTITUTE:'龙头无法成交，选择同题材替补',ACTIVATE_REVERSAL_PROBE:'水下修复并放量，小仓试单',ACTIVATE_VOLUME_PROBE:'突然爆量上攻，小仓试单',WATCH:'观察，不下单'};
+  var reasonNames={MARKET_NOT_CONFIRMED:'实时行情覆盖率或市场确认未通过，只提醒不买入',OUTSIDE_DAILY_ENTRY_WINDOW:'已过日级候选的盘中开仓窗口，只观察',DUPLICATE_ENTRY_SAME_DAY_BLOCKED:'当天已处理过同一证券，不重复开仓',DATA_QUALITY_BLOCK:'实时数据质量未通过',RISK_REJECTED:'模拟风控拒绝',ACTIVATE_PROBE:'盘中超预期，小仓试单',ACTIVATE_SUBSTITUTE:'龙头无法成交，选择同题材替补',ACTIVATE_REVERSAL_PROBE:'水下修复并放量，小仓试单',ACTIVATE_VOLUME_PROBE:'突然爆量上攻，小仓试单',WATCH:'观察，不下单',HOLD_WATCH:'持仓跟踪',RISK_ALERT:'持仓风控预警',OBSERVE_ONLY:'只读观察'};
   var hypothesisNames={ACTIVE:'已经触发',TRIGGER_READY:'等待价格确认',PREPARE:'重点准备',WATCH:'普通观察',WEAKEN:'正在转弱',INVALIDATED:'已经失效'};
   var probabilityNames={OOS_CALIBRATED:'样本外校准概率',PAPER_FORWARD_PRIOR:'模拟前向先验',STRUCTURED_RESEARCH_PRIOR:'结构化研究先验',INTRADAY_STRUCTURED_PRIOR:'盘中结构化先验',REGIME_MIXTURE:'市场状态混合概率'};
-  var actionNames={BUY_OR_HOLD:'模拟买入或继续持有',PAPER_PROBE:'模拟小仓试单',PAPER_PROBE_IF_CONFIRMED:'确认后模拟小仓试单',PAPER_ORDER_CREATED:'模拟订单已创建',ALERT_ONLY:'只提醒，不下单',WAIT_INTRADAY_CONFIRM:'等待盘中确认',WAIT_PRICE_CONFIRM:'等待价格确认',WATCH_CLOSELY:'重点观察',NO_TRADE:'不交易',NO_NEW_BUY:'禁止新买',EXIT_OR_AVOID:'退出或回避',CONTROLLED_RISK_ON:'控制仓位参与',SELECTIVE_PROBES:'只做精选试单',CASH_FIRST:'现金优先'};
+  var actionNames={BUY_OR_HOLD:'模拟买入或继续持有',PAPER_PROBE:'模拟小仓试单',PAPER_PROBE_IF_CONFIRMED:'确认后模拟小仓试单',PAPER_ORDER_CREATED:'模拟订单已创建',ALERT_ONLY:'只提醒，不下单',WAIT_INTRADAY_CONFIRM:'等待盘中确认',WAIT_PRICE_CONFIRM:'等待价格确认',WATCH_CLOSELY:'重点观察',NO_TRADE:'不交易',NO_NEW_BUY:'禁止新买',EXIT_OR_AVOID:'退出或回避',CONTROLLED_RISK_ON:'控制仓位参与',SELECTIVE_PROBES:'只做精选试单',CASH_FIRST:'现金优先',HOLD_WATCH:'持仓跟踪',RISK_ALERT:'风控预警',OBSERVE_ONLY:'只读观察'};
   var actionabilityNames={BUY_ZONE:'允许买入区间',PAPER_ONLY:'仅模拟研究',WAIT_TRIGGER:'等待触发',REJECTED:'组合已拒绝',RESEARCH_ONLY:'研究观察（不可执行）'};
   var dailyChangeNames={BASELINE:'首个可验证基线',NEW:'今日新入池',UPGRADED:'较前次上升',DOWNGRADED:'较前次下降',RETAINED:'连续保留'};
   var dynamicRoleNames={LEADER:'当前领先候选',CORE:'核心候选',CONDITIONAL:'条件候选',PRIMARY:'当前优先候选',CORE_ALTERNATIVE:'同场景备选',OBSERVE:'观察候选',INDEPENDENT:'独立候选'};
@@ -745,22 +745,68 @@
     if(!poolReadable&&!researchPoolVisible)el('candidateSummary').textContent='观察日 '+requestedDate+' · '+candidateEmptyText;
     if(archived)el('candidateSummary').textContent='已验证历史票池 · 数据日 '+dataDate+' · 显示 '+rows.length+' / '+Number(summary.strategy_candidate_count||0)+' 只';
   }
+  var v3SparkCache={};
+  function v3SparkSvg(item){
+    var pts=item&&Array.isArray(item.points)?item.points.map(Number).filter(Number.isFinite):[];
+    if(pts.length<2)return '<span class="v3-spark-empty">—</span>';
+    var pre=Number(item.pre_close),validPre=Number.isFinite(pre)&&pre>0;
+    var last=item.last!=null&&Number.isFinite(Number(item.last))?Number(item.last):pts[pts.length-1];
+    var chg=item.change_pct!=null&&Number.isFinite(Number(item.change_pct))?Number(item.change_pct):(validPre?(last-pre)/pre*100:0);
+    var tone=chg>0.001?'is-up':(chg<-0.001?'is-down':'is-flat');
+    var lo=validPre&&item.kind==='intraday'?Math.min(pre,Math.min.apply(null,pts)):Math.min.apply(null,pts);
+    var hi=validPre&&item.kind==='intraday'?Math.max(pre,Math.max.apply(null,pts)):Math.max.apply(null,pts);
+    var span=hi-lo,w=92,h=24,pad=2;
+    var coords=pts.map(function(v,i){
+      var x=(i*(w-pad*2)/(pts.length-1)+pad).toFixed(1);
+      var y=(span>1e-9?(h-pad-(v-lo)/span*(h-pad*2)):h/2).toFixed(1);
+      return x+','+y;
+    }).join(' ');
+    var base=validPre&&item.kind==='intraday'?'<line x1="0" y1="'+(span>1e-9?(h-pad-(pre-lo)/span*(h-pad*2)):h/2).toFixed(1)+'" x2="'+w+'" y2="'+(span>1e-9?(h-pad-(pre-lo)/span*(h-pad*2)):h/2).toFixed(1)+'"/>':'';
+    return '<span class="v3-spark-wrap '+tone+'" title="'+esc((item.trade_date||'')+' 现'+num(last,2)+' '+pct(chg))+'"><svg viewBox="0 0 '+w+' '+h+'" preserveAspectRatio="none" aria-hidden="true">'+base+'<polyline points="'+coords+'"/></svg>'+(item.kind==='daily_10d'?'<em>10日</em>':'')+'</span>';
+  }
+  function hydrateV3Sparks(tradeDate){
+    if(typeof fetch!=='function')return;
+    var slots=Array.prototype.slice.call(document.querySelectorAll('#intradayRows [data-v3-spark]'));
+    if(!slots.length)return;
+    var td=String(tradeDate||'').slice(0,10);
+    var missing=[];
+    slots.forEach(function(slot){
+      var code=String(slot.getAttribute('data-v3-spark')||'').trim();
+      if(!/^\d{6}$/.test(code))return;
+      var cached=v3SparkCache[td+'|'+code];
+      if(cached!==undefined){slot.innerHTML=v3SparkSvg(cached);}
+      else if(missing.indexOf(code)<0){missing.push(code);}
+    });
+    if(!missing.length)return;
+    fetchJson('/api/hot-data/stock-sparklines?codes='+encodeURIComponent(missing.slice(0,60).join(','))+(td?'&trade_date='+encodeURIComponent(td):''),15000).then(function(resp){
+      var items=(resp&&resp.items)||{};
+      missing.slice(0,60).forEach(function(c){v3SparkCache[td+'|'+c]=items[c]||null});
+      document.querySelectorAll('#intradayRows [data-v3-spark]').forEach(function(slot){
+        var c=String(slot.getAttribute('data-v3-spark')||'').trim();
+        if(Object.prototype.hasOwnProperty.call(v3SparkCache,td+'|'+c))slot.innerHTML=v3SparkSvg(v3SparkCache[td+'|'+c]);
+      });
+    }).catch(function(){});
+  }
   function renderIntraday(){
-    var data=state.intraday||{},realtime=data.current_realtime_state||{},history=data.latest_historical_snapshot||{},market=realtime.snapshot||{},isLive=realtime.status==='LIVE',liveStale=realtime.status==='STALE',rows=isLive?(data.decisions||[]):[],evidence=market.evidence||[];
-    var age=realtime.snapshot_age_seconds,isFallback=String(market.source_provider||'').toUpperCase()==='PUBLIC_QUOTE_QUORUM_V1';
-    var snapshotState=isLive?(isFallback?'替补行情有效，模拟盘降仓':'主源实时快照'):liveStale?'结果已过期，禁止下单':realtime.status==='MARKET_CLOSED'?'已收盘，当前无实时状态':'尚未收到实时快照';
-    var label=liveStale?'结果已过期':isLive&&data.status==='actionable'?'允许模拟竞争':isLive&&data.status==='blocked'?'数据门禁阻断':isLive?'观察中':'当前无实时状态';
+    var data=state.intraday||{},realtime=data.current_realtime_state||{},history=data.latest_historical_snapshot||{},market=realtime.snapshot||{},isLive=realtime.status==='LIVE',liveStale=realtime.status==='STALE',isClosed=realtime.status==='MARKET_CLOSED',rows=data.decisions||[],displaySnap=isLive?market:(history&&history.observed_at?history:market),evidence=(isLive?market.evidence:(history&&history.evidence)||market.evidence)||[];
+    var age=realtime.snapshot_age_seconds!=null?realtime.snapshot_age_seconds:snapshotAge(displaySnap.observed_at),isFallback=String(displaySnap.source_provider||'').toUpperCase()==='PUBLIC_QUOTE_QUORUM_V1';
+    var snapshotState=isLive?(isFallback?'替补行情有效，模拟盘降仓':'主源实时快照'):liveStale?'结果已过期，禁止下单':isClosed&&displaySnap.observed_at?'已收盘 · 展示最新收盘快照':isClosed?'已收盘，当前无实时状态':'尚未收到实时快照';
+    var label=liveStale?'结果已过期':isLive&&data.status==='actionable'?'允许模拟竞争':isLive&&data.status==='blocked'?'数据门禁阻断':isLive?'观察中':isClosed&&rows.length?'收盘观察（只读）':isClosed?'已收盘':'当前无实时状态';
     el('intradayStatus').textContent=label;el('intradayStatus').className='badge '+(isLive&&data.status==='actionable'?'safe':liveStale||data.status==='blocked'?'danger':'warning');
     el('intradayCount').textContent=String(rows.length)+' 条';
     el('intradayFacts').innerHTML=[
-      fact('实时状态',snapshotState),fact('观察时间',isLive?(market.observed_at||'—'):'—'),fact('数据年龄',age==null?'—':ageText(age)),fact('市场状态',isLive?(market.state==='DATA_BLOCKED'?'数据未达标':market.state||'—'):'—'),fact('行情来源',isLive?sourceName(market.source_provider):'—'),fact('行情能力',isLive?(isFallback?'仅模拟盘，降仓50%，无Level-1':'QMT正常时优先Level-1'):'当前不可执行'),fact('有效覆盖率',isLive?fractionPct(market.coverage,1):'—'),fact('有效股票',isLive?(market.observed_count||0)+' / '+(market.expected_count||0):'—'),fact('当前结论',realtime.reason||'等待实时数据')
+      fact('实时状态',snapshotState),fact('观察时间',displayDateTime(displaySnap.observed_at)),fact('数据年龄',age==null?'—':ageText(age)),fact('市场状态',displaySnap.state==='DATA_BLOCKED'?'数据未达标':displaySnap.state||'—'),fact('行情来源',sourceName(displaySnap.source_provider)),fact('行情能力',isLive?(isFallback?'仅模拟盘，降仓50%，无Level-1':'QMT正常时优先Level-1'):'非盘中/只读复盘，禁止下单'),fact('有效覆盖率',fractionPct(displaySnap.coverage,1)),fact('有效股票',displaySnap.observed_count?(displaySnap.observed_count||0)+' / '+(displaySnap.expected_count||0):'—'),fact('当前结论',realtime.reason||'等待实时数据')
     ].join('');
-    var displayed=!isLive?[realtime.reason||'当前没有可执行的实时状态']:evidence;
-    el('intradayEvidence').innerHTML=displayed.length?displayed.slice(0,8).map(function(x,i){return fact(i===displayed.length-1?'当前结论':'门禁 '+(i+1),x)}).join(''):[fact('当前结论','尚无盘中扫描结果；盘中任务由受控调度执行，本页只读')].join('');
+    var displayed=evidence.length?evidence:[realtime.reason||'当前没有可执行的实时状态'];
+    el('intradayEvidence').innerHTML=displayed.length?displayed.slice(0,8).map(function(x,i){return fact(i===displayed.length-1&&!evidence.length?'当前结论':'说明 '+(i+1),x)}).join(''):[fact('当前结论','尚无盘中扫描结果；盘中任务由受控调度执行，本页只读')].join('');
     el('intradayHistoricalFacts').innerHTML=history&&history.observed_at?[
-      fact('历史快照时间',history.observed_at),fact('身份','历史/收盘快照，仅供复盘'),fact('市场状态',history.state||'—'),fact('行情来源',sourceName(history.source_provider)),fact('有效覆盖率',fractionPct(history.coverage,1)),fact('执行权限','禁止下单')
+      fact('最新快照时间',displayDateTime(history.observed_at)),fact('身份',isClosed?'最新收盘快照，仅供持仓预警与复盘':'历史/收盘快照，仅供复盘'),fact('市场状态',history.state||'—'),fact('行情来源',sourceName(history.source_provider)),fact('有效覆盖率',fractionPct(history.coverage,1)),fact('执行权限','只读观察 · 禁止下单')
     ].join(''):fact('历史快照','尚无已落库历史快照');
-    el('intradayRows').innerHTML=rows.length?rows.map(function(x){var p=Number(x.current_price),amount=Number(x.intraday_amount_ratio);return '<tr><td>'+security(x.stock_code,x.short_name)+'</td><td>'+esc(x.theme_name||x.theme_code||'未归属主题')+'</td><td>'+esc(x.role||'观察')+'</td><td>'+esc(reason(x.action))+'</td><td>'+(p>0?'¥'+num(p,2):'—')+'</td><td>'+pct(x.current_return_pct)+'</td><td>'+pct(x.relative_strength_pct)+'</td><td>'+(amount>0?ratio(amount):'—')+'</td><td>'+pct(x.theme_positive_breadth_pct,1)+'</td><td>'+num(x.raw_score,2)+'</td><td>'+ratio(x.risk_reward_ratio)+'</td><td class=\"reason\">'+esc(reason(x.reason_code))+'</td><td>'+esc(x.observed_at||'—')+'</td></tr>'}).join(''):emptyFor('intraday',13,'尚无盘中观察记录；盘中任务由受控调度执行，本页只读');
+    el('intradayRows').innerHTML=rows.length?rows.map(function(x){
+      var p=Number(x.current_price),amount=Number(x.intraday_amount_ratio),retCls=pnlClass(x.current_return_pct),rsCls=pnlClass(x.relative_strength_pct),actCls=x.action==='RISK_ALERT'?'danger-text':x.action==='HOLD_WATCH'?'warning-text':'';
+      return '<tr><td>'+security(x.stock_code,x.short_name)+'</td><td class="v3-spark-cell" data-v3-spark="'+esc(String(x.stock_code||'').split('.')[0])+'"></td><td>'+esc(x.theme_name||x.theme_code||'未归属主题')+'</td><td>'+esc(x.role||'观察')+'</td><td class="'+actCls+'">'+esc(reason(x.action))+'</td><td>'+(p>0?'¥'+num(p,2):'—')+'</td><td class="'+retCls+'">'+pct(x.current_return_pct)+'</td><td class="'+rsCls+'">'+pct(x.relative_strength_pct)+'</td><td>'+(amount>0?ratio(amount):'—')+'</td><td>'+pct(x.theme_positive_breadth_pct,1)+'</td><td>'+num(x.raw_score,2)+'</td><td>'+ratio(x.risk_reward_ratio)+'</td><td class="reason">'+esc(reason(x.reason_code))+'</td><td>'+esc(displayDateTime(x.observed_at))+'</td></tr>';
+    }).join(''):emptyFor('intraday',14,'尚无盘中观察记录；盘中任务由受控调度执行，本页只读');
+    if(rows.length){hydrateV3Sparks(String((rows[0]&&rows[0].observed_at)||displaySnap.observed_at||state.requestedDate||'').slice(0,10))}
   }
   function renderPortfolio(){var rows=state.targets||[],truth=truthState();el('portfolioStatus').textContent=truth.code==='READY'&&rows.length?'RESEARCH_ONLY · 入队仍需四项执行复验':truth.code;el('portfolioRows').innerHTML=rows.length?rows.map(function(x){return '<tr><td>'+security(x.stock_code,x.short_name)+'</td><td>'+esc((x.strategy_keys||[]).map(strategy).join(' / '))+'</td><td>'+esc(themeText(x))+'</td><td>'+money(x.target_value)+'</td><td>'+fractionPct(x.target_weight,1)+'</td><td>'+num(x.target_quantity,0)+'</td><td>'+pct(x.expected_mae_pct)+'</td><td class="reason">RESEARCH_ONLY · '+esc(x.reason||'—')+'</td></tr>'}).join(''):decisionEmptyFor('targets',8,'已验证批次没有研究目标；研究分数不作为买入依据')}
   function ledgerSourceName(value){return value==='LEGACY_EVENT_SIM'?'事件模拟账本':value==='V2_CANONICAL'?'统一模拟账本':'合并账本'}
