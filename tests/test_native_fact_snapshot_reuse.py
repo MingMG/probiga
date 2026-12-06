@@ -339,3 +339,20 @@ def test_historical_finance_clock_keeps_later_seals_and_restatements_out():
         fact_cutoff_at=cutoff,received_at=received,window_start=start,window_end=cutoff.date(),catalog=catalog,results=rows)
     earlier=pit.resolve_common_fact_cutoff(engine,**args,finance_observation_at=datetime(2026,8,25,23,59))
     assert earlier['status']==pit.PIT_DATA_BLOCKED and earlier['reason']=='PIT_HISTORICAL_FINANCE_BATCH_NOT_FOUND'
+
+
+def test_source_progress_prunes_stale_prior_day_cursors(monkeypatch):
+    from server.engine import native_research_jobs as jobs, strategy_native_backtest as native
+    monkeypatch.setattr(native, '_save', lambda *_args, **_kwargs: None)
+    state = {
+        'source_cursors': {
+            'old_a': {'trade_date': '2026-09-07', 'dataset': 'event_metadata', 'completed': 128, 'total': 128},
+            'old_b': {'trade_date': '2026-11-06', 'dataset': 'event_coverage', 'completed': 4748, 'total': 4748},
+            'same_day': {'trade_date': '2026-11-09', 'dataset': 'event_coverage', 'completed': 400, 'total': 4748},
+        }
+    }
+    cb = jobs._source_progress(None, state, None, '2026-11-09', 'event_coverage', deadline=1e18, checkpoint_interval=60)
+    assert set(state['source_cursors']) == {'same_day'}
+    cb(800, 4748, 'scope-1', True)
+    assert 'old_a' not in state['source_cursors'] and 'old_b' not in state['source_cursors']
+    assert 'same_day' in state['source_cursors'] and len(state['source_cursors']) == 2
