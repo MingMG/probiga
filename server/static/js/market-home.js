@@ -845,15 +845,167 @@
             const guard = String((watch.drawdown_guard || {}).level || '').toUpperCase();
             const advice = String(watch.operation_advice || '');
             const t0 = r.t0_pullback_alert || watch.t0_pullback_alert || {};
-            return Boolean(r.macro_risk_triggered || (t0 && t0.triggered) || guard === 'HIGH' || guard === 'MEDIUM' ||
-                (number(r.profit_pct) ?? 0) <= -2 || /卖|减|风险|止损|做T/.test(advice));
+            const newsHits = rows(r.holding_news_hits).filter(nh => ['RISK', 'CATALYST'].includes(String(nh?.direction || '')));
+            return Boolean(r.macro_risk_triggered || (t0 && (t0.triggered || t0.buyback_triggered)) || newsHits.length ||
+                guard === 'HIGH' || guard === 'MEDIUM' || (number(r.profit_pct) ?? 0) <= -2 || /卖|减|风险|止损|做T|接回/.test(advice));
         }).sort((a, b) => (number(a?.profit_pct) ?? 0) - (number(b?.profit_pct) ?? 0));
+    }
+
+    function riskPriceFmt(val) {
+        const n = number(val);
+        if (n === null) return '—';
+        return Math.abs(n) < 5 ? metric(n, '', 3) : metric(n, '', 2);
+    }
+
+    function resolveRiskSignalModel(r, requested) {
+        const watch = r.watch_analysis || {};
+        const t0 = r.t0_pullback_alert || watch.t0_pullback_alert || {};
+        const t0Hit = Boolean(t0 && t0.triggered);
+        const bbHit = Boolean(t0 && t0.buyback_triggered);
+        const newsHits = rows(r.holding_news_hits).length ? rows(r.holding_news_hits) : rows(t0.news_hits);
+        const topNews = newsHits[0] || null;
+        const side = String(t0.action_side || '').toUpperCase();
+        const isBuyActive = (side === 'BUY') || (bbHit && (!t0Hit || (number(r.today_sell_shares) ?? 0) > 0));
+        const guard = String((watch.drawdown_guard || {}).level || '').toUpperCase();
+        const sellable = number(r.sellable_shares) ?? number(r.shares) ?? 0;
+
+        let primaryTag = '风控观察';
+        let qtyText = '';
+        let priceRange = '';
+        let timeText = String(t0.signal_time_label || r.snapshot_at || r.quote_trade_date || requested || '').slice(-16);
+        let pairTag = '';
+        let pairQty = '';
+        let pairPriceRange = '';
+        let toneCls = 'mh-signal-watch';
+
+        if (isBuyActive) {
+            toneCls = 'mh-signal-buy';
+            primaryTag = '▲ 建议买入';
+            const bQty = number(t0.buyback_shares) ?? number(t0.suggested_shares) ?? 0;
+            qtyText = bQty > 0 ? `${metric(bQty, ' 股', 0)}` : '分批接回';
+            priceRange = t0.buyback_price_range || '分时均价企稳区';
+            timeText = t0.signal_time_label || (t0.buyback_time ? `企稳 ${t0.buyback_time}` : timeText);
+        } else if (t0Hit) {
+            toneCls = t0.can_sell_t0 === false ? 'mh-signal-watch' : 'mh-signal-sell';
+            primaryTag = t0.can_sell_t0 === false ? '⏳ T+1受限' : (t0.severity === 'HIGH' ? '▼ 建议卖出' : '▼ 准备先卖');
+            const sQty = number(t0.suggested_shares) ?? 0;
+            const pctPart = sQty > 0 && sellable > 0 ? ` (${Math.round(100 * sQty / sellable)}%)` : '';
+            qtyText = sQty > 0 ? `${metric(sQty, ' 股', 0)}${pctPart}` : '暂不可卖';
+            priceRange = t0.sell_price_range || `${riskPriceFmt(r.cur_price)} 元`;
+            timeText = t0.signal_time_label || (t0.first_trigger_time ? `首触 ${t0.first_trigger_time}` : (t0.as_of || timeText));
+            if (t0.buyback_price_range) {
+                pairTag = '▲ 企稳接回(买)';
+                pairQty = `${metric(number(t0.buyback_shares) || sQty, ' 股', 0)}`;
+                pairPriceRange = `${t0.buyback_price_range}${t0.metrics?.vwap ? '（或站回 ' + riskPriceFmt(t0.metrics.vwap) + '）' : ''}`;
+            }
+        } else if (r.macro_risk_triggered || (topNews && ['RISK', 'CATALYST'].includes(String(topNews.direction || '')))) {
+            const isRiskNews = r.macro_risk_triggered || topNews?.direction === 'RISK';
+            toneCls = isRiskNews ? 'mh-signal-sell' : 'mh-signal-buy';
+            primaryTag = isRiskNews ? '📰 消息风险' : '📰 消息催化';
+            qtyText = watch.operation_advice || (isRiskNews ? '注意控仓' : '跟踪承接');
+            priceRange = `现价 ${riskPriceFmt(r.cur_price)} 元`;
+            timeText = topNews?.publish_time || timeText;
+        } else {
+            primaryTag = guard === 'HIGH' ? '▼ 风险预警' : (guard || '持仓观察');
+            qtyText = watch.operation_advice || '持有';
+            priceRange = `现价 ${riskPriceFmt(r.cur_price)} 元`;
+        }
+
+        const hook = t0Hit
+            ? `${t0.peak_time ? t0.peak_time + '冲高 ' : ''}${t0.pattern_label || '冲高回落'}${t0.first_trigger_time ? ' · ' + t0.first_trigger_time + '破位' : ''}${t0.metrics?.vwap ? '（均价 ' + metric(t0.metrics.vwap, '', 3) + '）' : ''}`
+            : (isBuyActive ? (t0.buyback_reason || '盘中跌破后企稳回升') : ([watch.operation_advice, watch.primary_reason, r.macro_risk_reason].filter(Boolean).join(' · ') || '点击查看详细依据'));
+
+        const fullReason = t0Hit
+            ? (t0.reason || '')
+            : (isBuyActive ? (t0.buyback_reason || '') : ([watch.primary_reason, r.macro_risk_reason].filter(Boolean).join(' ') || ''));
+        const discipline = t0.buyback_note || t0.buyback_reason || watch.operation_advice || '';
+        return {
+            t0, t0Hit, bbHit, isBuyActive, newsHits, topNews, toneCls,
+            primaryTag, qtyText, priceRange, timeText,
+            pairTag, pairQty, pairPriceRange, hook, fullReason, discipline,
+        };
+    }
+
+    function openRiskDetail(container, r, market, snapshot, heatmap, requested, clock, helpers = {}) {
+        const code = String(r.stock_code || '').trim();
+        const name = String(r.display_name || r.short_name || code).trim();
+        const watch = r.watch_analysis || {};
+        const model = resolveRiskSignalModel(r, requested);
+        const t0 = model.t0;
+        const m = t0.metrics || {};
+        const profit = number(r.profit_pct);
+        const today = number(r.today_profit);
+        const todayText = today === null ? '—' : `${today >= 0 ? '+' : ''}${metric(today, ' 元', 0)}`;
+        const priceLine = `现价 ${riskPriceFmt(r.cur_price)} · 成本 ${metric(r.cost_price, '', 3)} · 持仓 ${metric(r.shares, ' 股', 0)}` +
+            (r.sellable_shares != null ? `（可卖 ${metric(r.sellable_shares, '', 0)}）` : '');
+
+        const idxMap = new Map(rows(snapshot?.indices).map(item => [String(item.index_code || '').split('.')[0], item]));
+        const sh = idxMap.get('000001');
+        const cy = idxMap.get('399006');
+        const breadth = market?.breadth;
+        const mktParts = [];
+        if (number(sh?.change_pct) !== null) mktParts.push(`上证 ${sh.change_pct > 0 ? '+' : ''}${metric(sh.change_pct, '%')}`);
+        if (number(cy?.change_pct) !== null) mktParts.push(`创业板 ${cy.change_pct > 0 ? '+' : ''}${metric(cy.change_pct, '%')}`);
+        if (breadth?.total) mktParts.push(`全市场涨 ${metric(breadth.up, '', 0)} / 跌 ${metric(breadth.down, '', 0)} (${metric(100 * breadth.up / breadth.total, '%', 1)})`);
+        const indName = String(r.industry_name || '').trim();
+        const indMatch = indName ? rows(heatmap?.industry?.change?.rows).find(b => b.name === indName) : null;
+        const envDesc = (mktParts.join(' · ') || '大盘数据待核验') +
+            (indMatch && number(indMatch.value) !== null ? `；所属行业「${indName}」${indMatch.value > 0 ? '+' : ''}${metric(indMatch.value, '%')}` : (indName ? `；所属行业「${indName}」` : ''));
+
+        const keyLevelParts = [
+            m.open_price != null ? `开盘 ${riskPriceFmt(m.open_price)}` : '',
+            m.high_price != null ? `最高 ${riskPriceFmt(m.high_price)}${t0.peak_time ? '(' + t0.peak_time + ')' : ''}` : '',
+            t0.first_trigger_time ? `首触 ${t0.first_trigger_time}${t0.first_trigger_price_range ? '(' + t0.first_trigger_price_range + ')' : ''}` : '',
+            m.vwap != null ? `均价 ${riskPriceFmt(m.vwap)}` : '',
+            m.low_price != null ? `最低 ${riskPriceFmt(m.low_price)}` : '',
+            `现价 ${riskPriceFmt(r.cur_price)}`,
+        ].filter(Boolean).join(' · ');
+
+        const newsHtml = model.newsHits.length
+            ? `<div class="mh-risk-detail-box"><h4>直连快讯与公司公告</h4><ul class="mh-risk-news-list">${model.newsHits.map(nh => {
+                const tag = nh.direction === 'RISK' ? '利空/风险' : nh.direction === 'CATALYST' ? '利好/催化' : '关联资讯';
+                const u = nh.detail_url ? ` <a class="mh-em-link" href="${escape(nh.detail_url)}" target="_blank" rel="noopener noreferrer">原文 ↗</a>` : '';
+                return `<li><span class="mh-pill ${nh.direction === 'RISK' ? 'mh-pill-risk' : nh.direction === 'CATALYST' ? 'mh-pill-buy' : 'mh-pill-watch'}">${tag}</span> <span class="mh-muted">${escape(nh.publish_time || nh.source || '')}</span> ${escape(nh.title || '')}${u}</li>`;
+            }).join('')}</ul></div>`
+            : '';
+
+        const dialog = document.createElement('dialog');
+        dialog.className = 'mh-board-detail mh-risk-detail market-home';
+        dialog.innerHTML = `<header class="mh-panel-head"><div><h3 id="mh-risk-title">${escape(name)} <span class="mh-muted">${escape(code)}</span></h3>` +
+            `<p class="mh-meta">${escape(priceLine)} · <strong class="${tone(profit)}">总 ${signed(profit)}</strong> · <span class="${tone(today)}">今日 ${escape(todayText)}</span></p></div>` +
+            `<div class="mh-desk-actions"><button type="button" class="mh-ask-btn" data-mh-stock="${escape(code)}">个股详情</button>${askExpectationLinkHtml(code, name)}${eastmoneyLinkHtml(code)}<form method="dialog"><button class="mh-retry" autofocus>关闭</button></form></div></header>` +
+            `<div class="mh-t0-signal-box ${model.toneCls} mh-risk-detail-signal">` +
+            `<div class="mh-signal-line"><strong>${escape(model.primaryTag)} ${escape(model.qtyText)}</strong><span>价区 ${escape(model.priceRange)}</span><span>时间 ${escape(model.timeText)}</span></div>` +
+            (model.pairTag ? `<div class="mh-signal-sub"><span>${escape(model.pairTag)} ${escape(model.pairQty)}</span><span>参考价 ${escape(model.pairPriceRange)}</span></div>` : '') +
+            `</div>` +
+            `<div class="mh-risk-detail-box"><h4>完整触发依据</h4><p>${escape(model.fullReason || '暂无完整依据文本')}</p></div>` +
+            `<div class="mh-risk-detail-grid">` +
+            `<div class="mh-risk-detail-box"><h4>大盘与行业环境</h4><p>${escape(envDesc)}</p></div>` +
+            `<div class="mh-risk-detail-box"><h4>关键时间与价位</h4><p>${escape(keyLevelParts || '待核验')}</p></div>` +
+            `</div>` +
+            newsHtml +
+            `<div class="mh-risk-detail-box"><h4>后续接回与风控纪律（仅提示，不自动下单）</h4><p>${escape(model.discipline || watch.decision_rule || '继续跟踪分时均价得失。')}</p></div>`;
+        dialog.setAttribute('aria-labelledby', 'mh-risk-title');
+        dialog.addEventListener('click', ev => {
+            const stockBtn = ev.target.closest('button[data-mh-stock]');
+            if (stockBtn) {
+                const sc = stockBtn.dataset.mhStock;
+                dialog.close();
+                helpers.onStock?.(sc);
+            }
+        });
+        dialog.addEventListener('close', () => dialog.remove(), {once: true});
+        container.appendChild(dialog);
+        dialog.showModal();
+        return dialog;
     }
 
     function buildRiskCalloutHtml(riskRows, market, snapshot, heatmap, requested, clock) {
         const t0Hits = riskRows.filter(r => (r.t0_pullback_alert || r.watch_analysis?.t0_pullback_alert || {}).triggered);
+        const buyHits = riskRows.filter(r => (r.t0_pullback_alert || r.watch_analysis?.t0_pullback_alert || {}).buyback_triggered);
+        const newsHits = riskRows.filter(r => rows(r.holding_news_hits).some(nh => nh?.direction === 'RISK') || r.macro_risk_triggered);
         const isLive = market?.freshness_status === 'realtime' || clock?.is_intraday === true;
-        const modeTag = isLive ? '盘中实时预警' : `盘后/盘前预演 · ${escape(requested || '')}`;
+        const modeTag = isLive ? '盘中实时联动' : `盘后/盘前预演 · ${escape(requested || '')}`;
         const idxMap = new Map(rows(snapshot?.indices).map(item => [String(item.index_code || '').split('.')[0], item]));
         const sh = idxMap.get('000001');
         const cy = idxMap.get('399006');
@@ -881,23 +1033,27 @@
         const sectorPart = weakBoards.length
             ? '；持仓行业走弱：' + weakBoards.slice(0, 2).map(b => `${b.name} ${b.value > 0 ? '+' : ''}${metric(b.value, '%')}`).join(' / ')
             : '';
-        if (!t0Hits.length && !marketWeak && !riskRows.length) return '';
-        const urgent = t0Hits.length > 0 || marketWeak;
-        const headline = t0Hits.length
-            ? `⚠️ 建议「先卖做T」 ${t0Hits.length} 只（高开低走 / 冲高回落破均价）`
+        if (!t0Hits.length && !buyHits.length && !newsHits.length && !marketWeak && !riskRows.length) return '';
+        const urgent = t0Hits.length > 0 || newsHits.length > 0 || marketWeak;
+        const headParts = [];
+        if (t0Hits.length) headParts.push(`先卖做T ${t0Hits.length} 只`);
+        if (buyHits.length) headParts.push(`低吸接回 ${buyHits.length} 只`);
+        if (newsHits.length) headParts.push(`消息风险 ${newsHits.length} 只`);
+        const headline = headParts.length
+            ? `⚠️ 持仓买卖提醒：${headParts.join(' · ')}（点击下方卡片看详情）`
             : marketWeak
                 ? `⚠️ 大盘偏弱（防跌破均价），${riskRows.length} 只持仓注意高抛减仓`
                 : `持仓风险监控（${riskRows.length} 只需跟踪）`;
         const summaryLine = (mktParts.length ? `大盘：${mktParts.join(' · ')}` : '大盘情绪承压') +
             sectorPart +
-            (t0Hits.length ? ' — 个股破开盘与分时均价，建议优先高抛做T锁回撤，避免越套越深：' : ' — 关注分时均线得失，跌破弱势宜先减仓：');
-        const chipsHtml = t0Hits.slice(0, 4).map(r => {
+            (t0Hits.length ? ' — 直接看各卡片右上红框「数量 · 价区 · 时间」，点开看完整依据' : ' — 关注分时均线与快讯变动');
+        const chipList = [...t0Hits, ...buyHits.filter(x => !t0Hits.includes(x)), ...newsHits.filter(x => !t0Hits.includes(x) && !buyHits.includes(x))].slice(0, 4);
+        const chipsHtml = chipList.map(r => {
             const code = String(r.stock_code || '').trim();
             const name = String(r.display_name || r.short_name || code).trim();
-            const t0 = r.t0_pullback_alert || r.watch_analysis?.t0_pullback_alert || {};
+            const model = resolveRiskSignalModel(r, requested);
             const chg = number(r.change_pct);
-            const shareNote = t0.suggested_shares > 0 ? `先卖 ${metric(t0.suggested_shares, '股', 0)}` : '先卖做T';
-            return `<span class="mh-callout-chip">${stock(code, name)}${chg !== null ? `<span class="${tone(chg)}">${chg > 0 ? '+' : ''}${metric(chg, '%')}</span>` : ''}<b>${escape(shareNote)}</b>${eastmoneyLinkHtml(code, '东财')}</span>`;
+            return `<span class="mh-callout-chip">${stock(code, name)}${chg !== null ? `<span class="${tone(chg)}">${chg > 0 ? '+' : ''}${metric(chg, '%')}</span>` : ''}<b>${escape(model.primaryTag)} ${escape(model.qtyText)}</b>${eastmoneyLinkHtml(code, '东财')}</span>`;
         }).join('');
         return `<div class="mh-risk-callout${urgent ? ' mh-risk-callout-urgent' : ''}">` +
             `<div class="mh-callout-top"><span class="mh-pill ${isLive ? 'mh-pill-risk' : 'mh-pill-watch'}">${modeTag}</span><strong>${escape(headline)}</strong></div>` +
@@ -906,7 +1062,7 @@
             `</div>`;
     }
 
-    function renderHoldingRiskPanel(portfolioState, requested, market, snapshot, heatmap, clock) {
+    function renderHoldingRiskPanel(portfolioState, requested, market, snapshot, heatmap, clock, notifyMeta = {}) {
         const navLink = link('portfolio', '自选股全页 ↗');
         if (portfolioState === undefined) {
             return panel('持仓风险', navLink, empty('正在读取持仓与做T预警…'), 'mh-half');
@@ -918,39 +1074,45 @@
         const holdingCount = Number.isInteger(portfolioState.holdingCount)
             ? portfolioState.holdingCount
             : rows(portfolioState.data).filter(r => (number(r?.shares) ?? 0) > 0).length;
-        const t0Count = riskRows.filter(r => (r.t0_pullback_alert || r.watch_analysis?.t0_pullback_alert || {}).triggered).length;
+        const t0Count = riskRows.filter(r => {
+            const t0 = r.t0_pullback_alert || r.watch_analysis?.t0_pullback_alert || {};
+            return Boolean(t0.triggered || t0.buyback_triggered);
+        }).length;
         const callout = buildRiskCalloutHtml(riskRows, market, snapshot, heatmap, requested, clock);
-        const meta = `持仓 ${holdingCount} 只` + (t0Count ? ` · ${deskPill('做T预警 ' + t0Count + ' 只', 'risk')}` : '') + ' ' + navLink;
+        const liveSyncText = clock?.is_intraday ? deskPill('盘中30s联动' + (notifyMeta.lastSync ? ' ' + notifyMeta.lastSync : ''), 'buy') : '';
+        const notifyBtn = (clock?.is_intraday && typeof root.Notification === 'function' && root.Notification.permission === 'default')
+            ? '<button type="button" class="mh-ask-btn" data-mh-enable-notify>开启桌面提醒</button>'
+            : '';
+        const meta = `持仓 ${holdingCount} 只` + (t0Count ? ` · ${deskPill('买卖信号 ' + t0Count + ' 只', 'risk')}` : '') +
+            (liveSyncText ? ' · ' + liveSyncText : '') + (notifyBtn ? ' ' + notifyBtn : '') + ' ' + navLink;
         if (!riskRows.length) {
-            return panel('持仓风险', meta, callout + empty('暂无持仓风险提醒'), 'mh-half');
+            return panel('持仓风险', meta, callout + empty('暂无持仓风险或做T提醒'), 'mh-half');
         }
         const body = callout + '<div class="mh-list mh-desk-scroll">' + riskRows.slice(0, 10).map(r => {
             const code = String(r.stock_code || '').trim();
             const name = String(r.display_name || r.short_name || code).trim();
-            const watch = r.watch_analysis || {};
-            const t0 = r.t0_pullback_alert || watch.t0_pullback_alert || {};
-            const t0Hit = Boolean(t0 && t0.triggered);
-            const guard = String((watch.drawdown_guard || {}).level || '').toUpperCase();
+            const model = resolveRiskSignalModel(r, requested);
             const profit = number(r.profit_pct);
             const today = number(r.today_profit);
-            const toneKey = (r.macro_risk_triggered || guard === 'HIGH' || (t0Hit && t0.severity === 'HIGH') || (profit ?? 0) <= -5)
-                ? 'risk' : ((guard === 'MEDIUM' || t0Hit || (profit ?? 0) <= -2) ? 'watch' : 'buy');
-            const badgeText = t0Hit ? (t0.advice_short || '先卖做T') : (guard || (toneKey === 'risk' ? '风险' : '正常'));
-            const reasonText = t0Hit
-                ? ((t0.reason || '') + (t0.buyback_note ? ' ' + t0.buyback_note : ''))
-                : [watch.operation_advice, watch.primary_reason, r.macro_risk_reason].filter(Boolean).join(' ');
-            const priceLine = `现价 ${metric(r.cur_price)} · 成本 ${metric(r.cost_price, '', 3)} · 持仓 ${metric(r.shares, ' 股', 0)}` +
+            const priceLine = `现价 ${riskPriceFmt(r.cur_price)} · 成本 ${metric(r.cost_price, '', 3)} · 持仓 ${metric(r.shares, ' 股', 0)}` +
                 (r.sellable_shares != null ? `（可卖 ${metric(r.sellable_shares, '', 0)}）` : '');
             const todayText = today === null ? '—' : `${today >= 0 ? '+' : ''}${metric(today, ' 元', 0)}`;
-            return `<div class="mh-row mh-row-with-spark" data-mh-key="risk:${escape(code)}">` +
-                `<span>${stock(code, name)} <span class="mh-muted">${escape(code)}</span>` +
-                `<small class="mh-meta">${escape(priceLine)}</small>` +
-                (reasonText ? `<small class="mh-meta mh-risk-reason" title="${escape(reasonText)}">${escape(reasonText.slice(0, 130))}${reasonText.length > 130 ? '…' : ''}</small>` : '') +
-                `</span>` +
-                `${rowSparkSlot(code, r.quote_trade_date || requested)}` +
-                `<div class="mh-desk-side"><strong class="${tone(profit)}">总 ${signed(profit)}</strong>` +
-                `<span class="${tone(today)}">今日 ${escape(todayText)}</span>` +
-                `<div class="mh-desk-actions">${quotePill(r.quote_status)}${deskPill(badgeText, toneKey)}${askExpectationLinkHtml(code, name)}${eastmoneyLinkHtml(code)}</div></div>` +
+            const newTag = notifyMeta.newCodes?.has(code) ? '<span class="mh-pill mh-pill-new">新提醒</span>' : '';
+            const newsLine = model.topNews
+                ? `<div class="mh-signal-news"><span>📰 ${escape(model.topNews.direction === 'RISK' ? '利空' : model.topNews.direction === 'CATALYST' ? '催化' : '快讯')}</span> ${escape(model.topNews.publish_time || '')} ${escape(model.topNews.title || '')}</div>`
+                : '';
+            return `<div class="mh-row mh-risk-card" data-mh-key="risk:${escape(code)}" data-mh-risk-row="${escape(code)}" role="button" tabindex="0">` +
+                `<div class="mh-risk-top">` +
+                `<div class="mh-risk-id"><div class="mh-risk-title-line">${stock(code, name)} <span class="mh-muted">${escape(code)}</span> ${quotePill(r.quote_status)}${newTag}</div>` +
+                `<small class="mh-meta">${escape(priceLine)}</small></div>` +
+                `<div class="mh-t0-signal-box ${model.toneCls}">` +
+                `<div class="mh-signal-line"><strong>${escape(model.primaryTag)} ${escape(model.qtyText)}</strong><span class="mh-sep">|</span><span>价区 <b>${escape(model.priceRange)}</b></span><span class="mh-sep">|</span><span>时间 ${escape(model.timeText)}</span></div>` +
+                (model.pairTag ? `<div class="mh-signal-sub"><span>${escape(model.pairTag)} ${escape(model.pairQty)}</span><span class="mh-sep">|</span><span>价区 ${escape(model.pairPriceRange)}</span></div>` : '') +
+                `${newsLine}</div></div>` +
+                `<div class="mh-risk-foot"><span class="mh-meta mh-risk-hook" title="${escape(model.fullReason || model.hook)}">${escape(model.hook)}</span>` +
+                `<div class="mh-risk-right">${rowSparkSlot(code, r.quote_trade_date || requested)}` +
+                `<span class="mh-risk-pnl"><strong class="${tone(profit)}">总 ${signed(profit)}</strong> <span class="${tone(today)}">今日 ${escape(todayText)}</span></span>` +
+                `<div class="mh-desk-actions"><button type="button" class="mh-reason-btn" data-mh-risk-detail="${escape(code)}">查看理由 ›</button>${askExpectationLinkHtml(code, name)}${eastmoneyLinkHtml(code)}</div></div></div>` +
                 `</div>`;
         }).join('') + '</div>';
         return panel('持仓风险', meta, body, 'mh-half');
@@ -958,7 +1120,7 @@
 
     function renderDeskFocusPanels(state, requested, market, snapshot, clock) {
         return '<div class="mh-grid mh-desk-focus">' +
-            renderHoldingRiskPanel(state.portfolio, requested, market, snapshot, state.heatmap, clock) +
+            renderHoldingRiskPanel(state.portfolio, requested, market, snapshot, state.heatmap, clock, state.deskNotifyMeta) +
             renderStrategyPoolPanel(state.strategyPool, requested) +
             '</div>';
     }
@@ -1089,11 +1251,41 @@
             if (focused?.isConnected && document.activeElement !== focused) focused.focus?.({preventScroll:true});
             session.needsPaint=false;
         }
+        function trackPortfolioAlerts(patch) {
+            if (!patch || !patch.portfolio || patch.portfolio.error) return;
+            const rowsList = Array.isArray(patch.portfolio.risks) ? patch.portfolio.risks : filterDefaultHoldingRisks(patch.portfolio.data);
+            const initialized = Boolean(session.seenRiskAlerts);
+            if (!session.seenRiskAlerts) session.seenRiskAlerts = new Set();
+            const meta = (session.state.deskNotifyMeta ||= {newCodes: new Set(), lastSync: ''});
+            meta.lastSync = new Date().toTimeString().slice(0, 5);
+            const freshHits = [];
+            for (const r of rowsList) {
+                const code = String(r.stock_code || '').trim();
+                const name = String(r.display_name || r.short_name || code).trim();
+                const t0 = r.t0_pullback_alert || r.watch_analysis?.t0_pullback_alert || {};
+                const topNews = rows(r.holding_news_hits)[0] || null;
+                const sig = `${code}|${t0.action_side || ''}|${t0.severity || ''}|${t0.triggered ? 1 : 0}|${t0.buyback_triggered ? 1 : 0}|${topNews ? topNews.title : ''}`;
+                if (!session.seenRiskAlerts.has(sig)) {
+                    session.seenRiskAlerts.add(sig);
+                    if (initialized && (t0.triggered || t0.buyback_triggered || (topNews && topNews.direction === 'RISK'))) {
+                        meta.newCodes.add(code);
+                        freshHits.push({code, name, model: resolveRiskSignalModel(r, requested)});
+                    }
+                }
+            }
+            if (freshHits.length && typeof root.Notification === 'function' && root.Notification.permission === 'granted') {
+                try {
+                    const summary = freshHits.map(x => `${x.name}: ${x.model.primaryTag} ${x.model.qtyText} (${x.model.priceRange})`).join('；');
+                    new root.Notification('ProBigA 持仓买卖提醒', {body: summary, tag: 'probiga-holding-alert'});
+                } catch {}
+            }
+        }
         function refreshDeskExtras() {
             if (typeof options.loadDeskExtras !== 'function') return;
             options.loadDeskExtras(requested, patch => {
                 if (!current() || !patch || typeof patch !== 'object') return;
                 Object.assign(session.state, patch);
+                trackPortfolioAlerts(patch);
                 paint();
             });
         }
@@ -1200,39 +1392,66 @@
             finally {feed.loading=false;paint();}
         }
         session.click=event=>{
+            if (event.target.closest('a[href]')) return;
             const button=event.target.closest('button');
-            if(!button||!container.contains(button))return;
-            if(button.hasAttribute('data-mh-events-latest')){
-                if(session.state.pendingEvents)session.state.events=session.state.pendingEvents;
-                session.state.pendingEvents=null;
-                const list=container.querySelector('[data-mh-events]');if(list)list.scrollTop=0;
-                paint();
-            } else if(button.hasAttribute('data-mh-events-more'))void olderEvents();
-            else if(button.dataset.mhTab)options.navigate?.(button.dataset.mhTab,button.dataset.mhView);
-            else if(button.dataset.mhBoard){
-                const kind=button.dataset.mhBoard;session.detail?.remove();
-                session.detail=openBoardDetail(document.body,session.state.heatmap,requested,kind,session.modes[kind],button.dataset.mhBoardCode,button.dataset.mhBoardName,{
-                    request:options.request,
-                    onStock:code=>options.stock?.(code),
-                    hydrateSparks:(scopeEl,td)=>hydrateRowSparks(scopeEl,td)
-                });
-            } else if(button.dataset.mhStock)options.stock?.(button.dataset.mhStock);
-            else if(button.dataset.mhDate)options.selectDate?.(button.dataset.mhDate);
-            else if(button.dataset.mhMonth){
-                const shift=Number(button.dataset.mhMonth);
-                if(shift!==-1&&shift!==1)return;
-                const month=monthShift(session.modes.month,shift);
-                if(month>='1900-01'&&month<=(day(options.clock?.()?.today)||requested).slice(0,7)){session.modes.month=month;paint();}
-            } else if(button.dataset.mhHeatMode){
-                const [kind,mode]=button.dataset.mhHeatMode.split(':');
-                if(Object.hasOwn(session.modes,kind)&&heatModes.some(([key])=>key===mode)){session.modes[kind]=mode;paint();}
-            } else if(button.hasAttribute('data-mh-refresh')){
-                if(streaming)connect();else liveKeys.forEach(key=>{void requestPart(key);});
-                references();
-                refreshDeskExtras();
-            } else if(button.hasAttribute('data-mh-observation')){
-                const observation=container.querySelector('#mh-market-observation');
-                observation?.focus({preventScroll:true});observation?.scrollIntoView({block:'start'});
+            if(button&&container.contains(button)){
+                if(button.hasAttribute('data-mh-events-latest')){
+                    if(session.state.pendingEvents)session.state.events=session.state.pendingEvents;
+                    session.state.pendingEvents=null;
+                    const list=container.querySelector('[data-mh-events]');if(list)list.scrollTop=0;
+                    paint();
+                } else if(button.hasAttribute('data-mh-events-more'))void olderEvents();
+                else if(button.hasAttribute('data-mh-enable-notify')){
+                    if(typeof root.Notification==='function'&&root.Notification.requestPermission){
+                        Promise.resolve(root.Notification.requestPermission()).finally(()=>paint());
+                    }
+                }
+                else if(button.dataset.mhRiskDetail){
+                    const rc=button.dataset.mhRiskDetail;
+                    const rRows=Array.isArray(session.state.portfolio?.risks)?session.state.portfolio.risks:filterDefaultHoldingRisks(session.state.portfolio?.data);
+                    const found=rRows.find(x=>String(x.stock_code||'').trim()===rc);
+                    if(found){
+                        session.detail?.remove();
+                        session.detail=openRiskDetail(document.body,found,session.state.market,session.state.snapshot,session.state.heatmap,requested,renderClock(),{onStock:c=>options.stock?.(c)});
+                    }
+                }
+                else if(button.dataset.mhTab)options.navigate?.(button.dataset.mhTab,button.dataset.mhView);
+                else if(button.dataset.mhBoard){
+                    const kind=button.dataset.mhBoard;session.detail?.remove();
+                    session.detail=openBoardDetail(document.body,session.state.heatmap,requested,kind,session.modes[kind],button.dataset.mhBoardCode,button.dataset.mhBoardName,{
+                        request:options.request,
+                        onStock:code=>options.stock?.(code),
+                        hydrateSparks:(scopeEl,td)=>hydrateRowSparks(scopeEl,td)
+                    });
+                } else if(button.dataset.mhStock)options.stock?.(button.dataset.mhStock);
+                else if(button.dataset.mhDate)options.selectDate?.(button.dataset.mhDate);
+                else if(button.dataset.mhMonth){
+                    const shift=Number(button.dataset.mhMonth);
+                    if(shift!==-1&&shift!==1)return;
+                    const month=monthShift(session.modes.month,shift);
+                    if(month>='1900-01'&&month<=(day(options.clock?.()?.today)||requested).slice(0,7)){session.modes.month=month;paint();}
+                } else if(button.dataset.mhHeatMode){
+                    const [kind,mode]=button.dataset.mhHeatMode.split(':');
+                    if(Object.hasOwn(session.modes,kind)&&heatModes.some(([key])=>key===mode)){session.modes[kind]=mode;paint();}
+                } else if(button.hasAttribute('data-mh-refresh')){
+                    if(streaming)connect();else liveKeys.forEach(key=>{void requestPart(key);});
+                    references();
+                    refreshDeskExtras();
+                } else if(button.hasAttribute('data-mh-observation')){
+                    const observation=container.querySelector('#mh-market-observation');
+                    observation?.focus({preventScroll:true});observation?.scrollIntoView({block:'start'});
+                }
+                return;
+            }
+            const riskCard=event.target.closest('[data-mh-risk-row]');
+            if(riskCard&&container.contains(riskCard)){
+                const rc=riskCard.dataset.mhRiskRow;
+                const rRows=Array.isArray(session.state.portfolio?.risks)?session.state.portfolio.risks:filterDefaultHoldingRisks(session.state.portfolio?.data);
+                const found=rRows.find(x=>String(x.stock_code||'').trim()===rc);
+                if(found){
+                    session.detail?.remove();
+                    session.detail=openRiskDetail(document.body,found,session.state.market,session.state.snapshot,session.state.heatmap,requested,renderClock(),{onStock:c=>options.stock?.(c)});
+                }
             }
         };
         session.change=event=>{
@@ -1253,7 +1472,7 @@
         session.visibility=()=>{
             if(!streaming)return;
             if(document.hidden){disconnect();clearTimeout(session.timers.reconnect);session.state.transport='paused';paint();}
-            else connect();
+            else {connect();refreshDeskExtras();}
         };
         const listeners=[['click',session.click],['change',session.change],['scroll',session.scroll,true],
             ['pointerdown',session.pointerDown,true],['focusout',session.blur]];
@@ -1277,10 +1496,16 @@
             }
             session.timers.freshness=setTimeout(tick,5000);
         }
+        function deskPoll(){
+            if(!current())return;
+            if(!document.hidden&&streaming&&options.clock?.()?.is_intraday){refreshDeskExtras();}
+            session.timers.desk=setTimeout(deskPoll,30000);
+        }
         session.state.transport=streaming?'connecting':'historical';paint();references();refreshDeskExtras();
         session.timers.initial=setTimeout(()=>finishInitial({loadError:streaming?'推送暂不可用，正在自动重连':'历史观测暂未返回'}),10000);
         if(streaming)connect();else liveKeys.forEach(key=>{void requestPart(key);});
         tick();
+        if(streaming)deskPoll();
         return firstState;
     }
 

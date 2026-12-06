@@ -10724,7 +10724,10 @@
             var guard = String((watch.drawdown_guard || {}).level || '').toUpperCase();
             var advice = String(watch.operation_advice || '');
             var t0 = r.t0_pullback_alert || watch.t0_pullback_alert || {};
-            return Boolean(r.macro_risk_triggered || (t0 && t0.triggered) || guard === 'HIGH' || guard === 'MEDIUM' || Number(r.profit_pct || 0) <= -2 || /卖|减|风险|止损|做T/.test(advice));
+            var newsHits = Array.isArray(r.holding_news_hits) ? r.holding_news_hits.filter(function (nh) {
+                return nh && (nh.direction === 'RISK' || nh.direction === 'CATALYST');
+            }) : [];
+            return Boolean(r.macro_risk_triggered || (t0 && (t0.triggered || t0.buyback_triggered)) || newsHits.length || guard === 'HIGH' || guard === 'MEDIUM' || Number(r.profit_pct || 0) <= -2 || /卖|减|风险|止损|做T|接回/.test(advice));
         }).sort(function (a, b) { return Number(a.profit_pct || 0) - Number(b.profit_pct || 0); });
         return { holdingRows: holdingRows, holdingRisks: holdingRisks };
     }

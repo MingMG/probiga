@@ -1005,7 +1005,11 @@ def advance_states(
 
 def _state_rows(connection: Connection, trade_date: date) -> dict[str, dict[str, Any]]:
     rows = connection.execute(
-        text(f"SELECT * FROM {STATE_TABLE} WHERE trade_date = :trade_date AND event_type <> 'HOLDING_T0_PULLBACK'"),
+        text(
+            f"SELECT * FROM {STATE_TABLE} "
+            "WHERE trade_date = :trade_date "
+            "AND event_type NOT IN ('HOLDING_T0_PULLBACK', 'HOLDING_T0_BUYBACK', 'HOLDING_NEWS_ALERT')"
+        ),
         {"trade_date": trade_date},
     ).mappings().all()
     result: dict[str, dict[str, Any]] = {}
@@ -1358,143 +1362,158 @@ def run_intraday_scan(
     ensure_intraday_alert_tables(main_engine)
     from .research import expire_research_batches
     expired_batches = expire_research_batches(main_engine, now=observed_at, limit=10)
-    snapshot = _load_validated_snapshot_with_retry(
-        current_engine,
-        now=observed_at,
-    )
-    observation_id = make_observation_id(snapshot.receipt)
-    warnings = list(snapshot.warnings)
-    membership, sector_metadata = load_sector_membership(main_engine, trade_date=observed_at.date())
-    try:
-        benchmark_quotes = benchmark_fetcher(now=observed_at)
-    except Exception as exc:
-        LOGGER.warning("intraday benchmark source unavailable: %s", type(exc).__name__)
-        benchmark_quotes = []
-        warnings.append("benchmark_source_unavailable")
-
-    from .research import queue_research_batch, process_research_batch, research_batch_id
-
     emissions_count = 0
     research_batch = None
     duplicate = False
-    with mysql_named_lock(main_engine, LOCK_NAME, timeout_seconds=0) as connection:
-        try:
-            existing = connection.execute(
-                text(
-                    f"SELECT observation_id FROM {OBSERVATION_TABLE} "
-                    "WHERE observation_id = :observation_id LIMIT 1"
-                ),
-                {"observation_id": observation_id},
-            ).first()
-            if existing:
-                duplicate = True
-                found_batch = connection.execute(text(
-                    f"SELECT outbox_id FROM {OUTBOX_TABLE} WHERE outbox_id=:id LIMIT 1"),
-                    {"id": research_batch_id(observation_id, normalized_mode)}).first()
-                research_batch = str(found_batch[0]) if found_batch else None
-                connection.commit()
-            else:
-                previous = _load_previous_observation(connection, observed_at.date())
-                market = compute_market_metrics(
-                    snapshot.rows,
-                    (previous or {}).get("market"),
-                )
-                benchmarks = prepare_benchmark_snapshot(
-                    connection,
-                    benchmark_quotes,
-                    trade_date=observed_at.date(),
-                    observed_at=observed_at,
-                    minute_number=minute_number,
-                )
-                sectors = aggregate_sectors(
-                    snapshot.rows,
-                    membership,
-                    sector_metadata,
-                    (previous or {}).get("sectors"),
-                )
-                current = {
-                    "observation_id": observation_id,
-                    "trade_date": observed_at.date().isoformat(),
-                    "source_receipt": dict(snapshot.receipt),
-                    "observed_at": observed_at,
-                    "source_snapshot_at": _as_naive_cn(snapshot.receipt.get("source_generated_at")),
-                    "session_minute": minute_number,
-                    "coverage": _finite(snapshot.receipt.get("coverage")),
-                    "observed_count": int(_finite(snapshot.receipt.get("observed_count"), 0)),
-                    "expected_count": int(_finite(snapshot.receipt.get("expected_count"), 0)),
-                    "source_provider": str(snapshot.receipt.get("source_provider") or ""),
-                    "market": market,
-                    "sectors": sectors,
-                    "key_stocks": build_key_stocks(snapshot.rows),
-                    "benchmarks": benchmarks,
-                    "style": {},
-                    "quality": {
-                        "status": "PASS",
-                        "source_provider": snapshot.receipt.get("source_provider"),
-                        "receipt_id": snapshot.receipt.get("receipt_id"),
-                        "coverage": _finite(snapshot.receipt.get("coverage")),
-                        "batch_verified": "receipt_batch_unverifiable" not in warnings,
-                        "warnings": warnings,
-                    },
-                }
-                current["style"] = compute_style(benchmarks, sectors)
-                _persist_observation(
-                    connection,
-                    observation_id=observation_id,
-                    snapshot=snapshot,
-                    current=current,
-                    now=observed_at,
-                    minute_number=minute_number,
-                )
-                history = _load_history(connection, observed_at.date())
-                # Exclude the just-persisted current row from the historical window.
-                previous_states = _state_rows(connection, observed_at.date())
-                history = history[:-1]
-                history = [
-                    item for item in history
-                    if (int(item["session_minute"]) >= 121) == (minute_number >= 121)
-                ]
-                candidates = _evaluate(current, history, previous_states)
-                previous_states,emitted_today=_publication_reservations(connection,observed_at.date(),normalized_mode,previous_states)
-                states, emissions = advance_states(
-                    previous_states,
-                    candidates,
-                    now=observed_at,
-                    emitted_today=emitted_today,
-                )
-                for state in states:
-                    _upsert_state(connection, observed_at.date(), state)
-                if emissions:
-                    research_batch = queue_research_batch(
-                        connection, observation=current, history=history,
-                        emissions=emissions, mode=normalized_mode, now=observed_at,
-                    )
-                emissions_count = len(emissions)
-                connection.commit()
-        except Exception:
-            connection.rollback()
-            raise
-
-    # Both the transaction and named lock have ended before any provider call.
-    research_result = process_research_batch(
-        main_engine, outbox_id=research_batch, generator=research_generator, now_fn=china_now,
-    ) if research_batch else None
-    delivered = drain_outbox(main_engine, mode=normalized_mode, now=china_now())
+    observation_id = ""
+    snapshot_receipt_id = ""
+    warnings: list[str] = []
+    research_result = None
+    delivered = 0
+    market_error: Exception | None = None
     holding_t0 = {"checked": 0, "triggered": 0, "delivered": 0}
     try:
-        holding_t0 = scan_holding_t0_pullback_alerts(
-            main_engine,
+        snapshot = _load_validated_snapshot_with_retry(
             current_engine,
-            mode=normalized_mode,
-            now=china_now(),
+            now=observed_at,
         )
+        observation_id = make_observation_id(snapshot.receipt)
+        snapshot_receipt_id = str(snapshot.receipt.get("receipt_id") or "")
+        warnings = list(snapshot.warnings)
+        membership, sector_metadata = load_sector_membership(main_engine, trade_date=observed_at.date())
+        try:
+            benchmark_quotes = benchmark_fetcher(now=observed_at)
+        except Exception as exc:
+            LOGGER.warning("intraday benchmark source unavailable: %s", type(exc).__name__)
+            benchmark_quotes = []
+            warnings.append("benchmark_source_unavailable")
+
+        from .research import queue_research_batch, process_research_batch, research_batch_id
+
+        with mysql_named_lock(main_engine, LOCK_NAME, timeout_seconds=0) as connection:
+            try:
+                existing = connection.execute(
+                    text(
+                        f"SELECT observation_id FROM {OBSERVATION_TABLE} "
+                        "WHERE observation_id = :observation_id LIMIT 1"
+                    ),
+                    {"observation_id": observation_id},
+                ).first()
+                if existing:
+                    duplicate = True
+                    found_batch = connection.execute(text(
+                        f"SELECT outbox_id FROM {OUTBOX_TABLE} WHERE outbox_id=:id LIMIT 1"),
+                        {"id": research_batch_id(observation_id, normalized_mode)}).first()
+                    research_batch = str(found_batch[0]) if found_batch else None
+                    connection.commit()
+                else:
+                    previous = _load_previous_observation(connection, observed_at.date())
+                    market = compute_market_metrics(
+                        snapshot.rows,
+                        (previous or {}).get("market"),
+                    )
+                    benchmarks = prepare_benchmark_snapshot(
+                        connection,
+                        benchmark_quotes,
+                        trade_date=observed_at.date(),
+                        observed_at=observed_at,
+                        minute_number=minute_number,
+                    )
+                    sectors = aggregate_sectors(
+                        snapshot.rows,
+                        membership,
+                        sector_metadata,
+                        (previous or {}).get("sectors"),
+                    )
+                    current = {
+                        "observation_id": observation_id,
+                        "trade_date": observed_at.date().isoformat(),
+                        "source_receipt": dict(snapshot.receipt),
+                        "observed_at": observed_at,
+                        "source_snapshot_at": _as_naive_cn(snapshot.receipt.get("source_generated_at")),
+                        "session_minute": minute_number,
+                        "coverage": _finite(snapshot.receipt.get("coverage")),
+                        "observed_count": int(_finite(snapshot.receipt.get("observed_count"), 0)),
+                        "expected_count": int(_finite(snapshot.receipt.get("expected_count"), 0)),
+                        "source_provider": str(snapshot.receipt.get("source_provider") or ""),
+                        "market": market,
+                        "sectors": sectors,
+                        "key_stocks": build_key_stocks(snapshot.rows),
+                        "benchmarks": benchmarks,
+                        "style": {},
+                        "quality": {
+                            "status": "PASS",
+                            "source_provider": snapshot.receipt.get("source_provider"),
+                            "receipt_id": snapshot.receipt.get("receipt_id"),
+                            "coverage": _finite(snapshot.receipt.get("coverage")),
+                            "batch_verified": "receipt_batch_unverifiable" not in warnings,
+                            "warnings": warnings,
+                        },
+                    }
+                    current["style"] = compute_style(benchmarks, sectors)
+                    _persist_observation(
+                        connection,
+                        observation_id=observation_id,
+                        snapshot=snapshot,
+                        current=current,
+                        now=observed_at,
+                        minute_number=minute_number,
+                    )
+                    history = _load_history(connection, observed_at.date())
+                    # Exclude the just-persisted current row from the historical window.
+                    previous_states = _state_rows(connection, observed_at.date())
+                    history = history[:-1]
+                    history = [
+                        item for item in history
+                        if (int(item["session_minute"]) >= 121) == (minute_number >= 121)
+                    ]
+                    candidates = _evaluate(current, history, previous_states)
+                    previous_states,emitted_today=_publication_reservations(connection,observed_at.date(),normalized_mode,previous_states)
+                    states, emissions = advance_states(
+                        previous_states,
+                        candidates,
+                        now=observed_at,
+                        emitted_today=emitted_today,
+                    )
+                    for state in states:
+                        _upsert_state(connection, observed_at.date(), state)
+                    if emissions:
+                        research_batch = queue_research_batch(
+                            connection, observation=current, history=history,
+                            emissions=emissions, mode=normalized_mode, now=observed_at,
+                        )
+                    emissions_count = len(emissions)
+                    connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+
+        # Both the transaction and named lock have ended before any provider call.
+        research_result = process_research_batch(
+            main_engine, outbox_id=research_batch, generator=research_generator, now_fn=china_now,
+        ) if research_batch else None
+        delivered = drain_outbox(main_engine, mode=normalized_mode, now=china_now())
     except Exception as exc:
-        LOGGER.warning("holding t0 pullback scan skipped: %s", type(exc).__name__)
+        market_error = exc
+    finally:
+        # Holding T+0 and direct news alerts use minute bars + dual-source quotes;
+        # keep them running even if full-market QMT breadth snapshot hiccups.
+        try:
+            holding_t0 = scan_holding_t0_pullback_alerts(
+                main_engine,
+                current_engine,
+                mode=normalized_mode,
+                now=china_now(),
+            )
+        except Exception as exc:
+            LOGGER.warning("holding t0 pullback scan skipped: %s", type(exc).__name__)
+    if market_error is not None:
+        raise market_error
     return {
         "status": "duplicate" if duplicate else "ok",
         "mode": normalized_mode,
         "observation_id": observation_id,
-        "source_receipt_id": str(snapshot.receipt.get("receipt_id") or ""),
+        "source_receipt_id": snapshot_receipt_id,
         "emissions": emissions_count,
         "expired_research_batches": expired_batches,
         "research_batch_id": research_batch,
@@ -1520,6 +1539,7 @@ def scan_holding_t0_pullback_alerts(
         evaluate_intraday_t0_pullback,
         format_holding_t0_wecom_markdown,
         load_holding_intraday_bars,
+        load_holding_live_news,
     )
 
     observed_at = _as_naive_cn(now or china_now())
@@ -1540,6 +1560,35 @@ def scan_holding_t0_pullback_alerts(
 
     codes = [str(h["stock_code"]).strip().zfill(6) for h in holdings]
     bars = load_holding_intraday_bars(main_engine, current_engine, codes=codes, trade_date=trade_date)
+    holding_news = load_holding_live_news(main_engine, holdings, trade_date=trade_date)
+    sell_trades: dict[str, tuple[int, float]] = {}
+    try:
+        b_codes = ", ".join(f":st{i}" for i in range(len(codes)))
+        st_params = {f"st{i}": c for i, c in enumerate(codes)}
+        st_params["td"] = trade_date
+        with main_engine.connect() as conn:
+            t_rows = conn.execute(
+                text(
+                    f"SELECT stock_code, price, shares FROM st_portfolio_trans_log "
+                    f"WHERE stock_code IN ({b_codes}) AND trans_date = :td "
+                    "AND LOWER(COALESCE(trans_type, '')) = 'sell'"
+                ),
+                st_params,
+            ).mappings().all()
+        agg: dict[str, list[float]] = {}
+        for tr in t_rows:
+            tc = str(tr.get("stock_code") or "").strip().zfill(6)
+            qty = int(tr.get("shares") or 0)
+            px = float(tr.get("price") or 0)
+            if tc and qty > 0:
+                slot = agg.setdefault(tc, [0.0, 0.0])
+                slot[0] += qty
+                slot[1] += max(px, 0.0) * qty
+        for tc, (q_tot, amt_tot) in agg.items():
+            if q_tot > 0:
+                sell_trades[tc] = (int(q_tot), round(amt_tot / q_tot, 4) if amt_tot > 0 else 0.0)
+    except Exception:
+        sell_trades = {}
     quotes: dict[str, dict[str, Any]] = {}
     binds = ", ".join(f":q{i}" for i in range(len(codes)))
     q_params = {f"q{i}": c for i, c in enumerate(codes)}
@@ -1572,6 +1621,7 @@ def scan_holding_t0_pullback_alerts(
         shares = int(h.get("shares") or 0)
         cur_px = q.get("price") or bar.get("close")
         high_cands = [float(v) for v in (bar.get("high"), cur_px) if v is not None and float(v) > 0]
+        sold_qty, sold_avg_px = sell_trades.get(code, (0, 0.0))
         res = evaluate_intraday_t0_pullback(
             stock_code=code,
             short_name=str(h.get("short_name") or bar.get("short_name") or code),
@@ -1590,33 +1640,98 @@ def scan_holding_t0_pullback_alerts(
             trade_date=trade_date,
             as_of=str(q.get("snap_at") or bar.get("latest_time") or observed_at.strftime("%H:%M")),
             peak_time=bar.get("peak_time") or "",
+            minute_bars=bar.get("bars") or (),
+            today_sell_shares=sold_qty,
+            today_avg_sell_price=sold_avg_px if sold_avg_px > 0 else None,
+            news_hits=holding_news.get(code),
         )
-        if res.get("triggered"):
+        actionable_news = [
+            nh for nh in (res.get("news_hits") or [])
+            if str(nh.get("direction") or "") in {"RISK", "CATALYST"}
+        ]
+        if res.get("triggered") or res.get("buyback_triggered") or actionable_news:
             evaluated.append(res)
 
     if not evaluated:
         return {"checked": len(holdings), "triggered": 0, "delivered": 0, "alerts": []}
 
     rank = {"WATCH": 1, "HIGH": 2}
-    to_notify: list[dict[str, Any]] = []
+    channel_specs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for alert in evaluated:
+        code = alert["stock_code"]
+        if alert.get("triggered"):
+            sev = str(alert["severity"])
+            channel_specs.append((
+                alert,
+                {
+                    "key": f"HOLDING_T0:{code}",
+                    "event_type": "HOLDING_T0_PULLBACK",
+                    "direction": "SELL_T0",
+                    "state": sev,
+                    "severity": 3 if sev == "HIGH" else 2,
+                    "escalate_high": True,
+                },
+            ))
+        if alert.get("buyback_triggered"):
+            channel_specs.append((
+                alert,
+                {
+                    "key": f"HOLDING_BUYBACK:{code}",
+                    "event_type": "HOLDING_T0_BUYBACK",
+                    "direction": "BUY_T0",
+                    "state": "BUYBACK",
+                    "severity": 2,
+                    "escalate_high": False,
+                },
+            ))
+        act_news = [
+            nh for nh in (alert.get("news_hits") or [])
+            if str(nh.get("direction") or "") in {"RISK", "CATALYST"}
+        ]
+        if act_news:
+            top_news = act_news[0]
+            news_sig = f"{top_news.get('direction')}:{str(top_news.get('title') or '')[:32]}"
+            channel_specs.append((
+                alert,
+                {
+                    "key": f"HOLDING_NEWS:{code}",
+                    "event_type": "HOLDING_NEWS_ALERT",
+                    "direction": str(top_news.get("direction") or "NEWS"),
+                    "state": news_sig,
+                    "severity": 3 if top_news.get("direction") == "RISK" else 2,
+                    "escalate_high": False,
+                },
+            ))
+
     with main_engine.connect() as conn:
         prev_rows = conn.execute(
-            text(f"SELECT * FROM {STATE_TABLE} WHERE trade_date = :td AND event_type = 'HOLDING_T0_PULLBACK'"),
+            text(
+                f"SELECT * FROM {STATE_TABLE} WHERE trade_date = :td "
+                "AND event_type IN ('HOLDING_T0_PULLBACK', 'HOLDING_T0_BUYBACK', 'HOLDING_NEWS_ALERT')"
+            ),
             {"td": trade_day},
         ).mappings().all()
     prev_by_key = {str(r["event_key"]): dict(r) for r in prev_rows}
+    to_notify: list[dict[str, Any]] = []
+    notified_alert_ids: set[int] = set()
     to_notify_keys: set[str] = set()
-    for alert in evaluated:
-        key = f"HOLDING_T0:{alert['stock_code']}"
+    for alert, spec in channel_specs:
+        key = spec["key"]
         prev = prev_by_key.get(key) or {}
-        sev = str(alert["severity"])
+        state_val = str(spec["state"])
         prev_sent = str(prev.get("last_sent_state") or "")
         cd_until = _as_naive_cn(prev.get("cooldown_until"))
-        escalated = rank.get(sev, 0) > rank.get(prev_sent, 0)
-        cd_expired = cd_until is not None and observed_at >= cd_until
-        if (not prev_sent) or escalated or (sev == "HIGH" and cd_expired):
-            to_notify.append(alert)
+        if spec["escalate_high"]:
+            escalated = rank.get(state_val, 0) > rank.get(prev_sent, 0)
+            cd_expired = cd_until is not None and observed_at >= cd_until
+            should_send = (not prev_sent) or escalated or (state_val == "HIGH" and cd_expired)
+        else:
+            should_send = (not prev_sent) or (prev_sent != state_val)
+        if should_send:
             to_notify_keys.add(key)
+            if id(alert) not in notified_alert_ids:
+                notified_alert_ids.add(id(alert))
+                to_notify.append(alert)
 
     delivered = 0
     delivered_ok = False
@@ -1633,19 +1748,19 @@ def scan_holding_t0_pullback_alerts(
                 body,
                 engine=main_engine,
                 delivery_kind="intraday_holding_t0_alert",
-                title="持仓高开低走/冲高回落做T预警",
+                title="持仓盘中买卖与消息联动提醒",
                 webhook_kind="intraday",
             )
             delivered = len(to_notify)
             delivered_ok = True
     finally:
         with main_engine.begin() as conn:
-            for alert in evaluated:
-                key = f"HOLDING_T0:{alert['stock_code']}"
+            for alert, spec in channel_specs:
+                key = spec["key"]
                 prev = prev_by_key.get(key) or {}
-                sev = str(alert["severity"])
+                state_val = str(spec["state"])
                 mark_sent = delivered_ok and key in to_notify_keys
-                sent_state = sev if mark_sent else prev.get("last_sent_state")
+                sent_state = state_val if mark_sent else prev.get("last_sent_state")
                 sent_at = observed_at if mark_sent else prev.get("last_sent_at")
                 next_cd = (observed_at + timedelta(minutes=cooldown_minutes)) if mark_sent else prev.get("cooldown_until")
                 _upsert_state(
@@ -1654,12 +1769,12 @@ def scan_holding_t0_pullback_alerts(
                     {
                         "event_key": key,
                         "cycle": 1,
-                        "event_type": "HOLDING_T0_PULLBACK",
+                        "event_type": spec["event_type"],
                         "subject_code": alert["stock_code"],
                         "subject_name": alert["short_name"],
-                        "direction": "SELL_T0",
-                        "state": sev,
-                        "severity": 3 if sev == "HIGH" else 2,
+                        "direction": spec["direction"],
+                        "state": state_val,
+                        "severity": spec["severity"],
                         "hit_count": int(prev.get("hit_count") or 0) + 1,
                         "miss_count": 0,
                         "first_seen_at": prev.get("first_seen_at") or observed_at,

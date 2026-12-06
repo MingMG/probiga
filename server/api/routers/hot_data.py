@@ -7820,6 +7820,9 @@ def _portfolio_build_watch_analysis(row: dict) -> dict:
     elif t0_triggered and t0_severity == "WATCH":
         advice = str(t0_alert.get("advice") or "准备先卖做T")
         decision_rule = str(t0_alert.get("reason") or "早盘冲高转弱，注意做T防深套。")
+    elif is_holding and t0_alert.get("buyback_triggered"):
+        advice = "低吸接回"
+        decision_rule = str(t0_alert.get("buyback_reason") or "盘中跌破后企稳回升，可分批接回做T。")
     elif is_holding and change_pct <= -4:
         advice = "看止损"
         decision_rule = "持仓股跌幅超过 4%，需要复核止损与承接。"
@@ -8772,6 +8775,7 @@ def _build_portfolio_snapshot(*, force_live: bool = False) -> dict:
         _record_fallback('_build_portfolio_snapshot:5216', exc)
 
     holding_intraday_bars: dict[str, dict] = {}
+    holding_news_map: dict[str, list[dict]] = {}
     holding_codes = [
         str(row.get("stock_code") or "").strip().zfill(6)
         for row in rows
@@ -8779,7 +8783,7 @@ def _build_portfolio_snapshot(*, force_live: bool = False) -> dict:
     ]
     if holding_codes:
         try:
-            from server.common.holding_t0_alert import load_holding_intraday_bars
+            from server.common.holding_t0_alert import load_holding_intraday_bars, load_holding_live_news
 
             holding_intraday_bars = load_holding_intraday_bars(
                 get_engine(),
@@ -8787,9 +8791,15 @@ def _build_portfolio_snapshot(*, force_live: bool = False) -> dict:
                 codes=holding_codes,
                 trade_date=quote_trade_date,
             )
+            holding_news_map = load_holding_live_news(
+                get_engine(),
+                rows,
+                trade_date=quote_trade_date,
+            )
         except Exception as exc:
-            logger.warning("holding intraday bar load failed: %s", exc)
+            logger.warning("holding intraday bar/news load failed: %s", exc)
             holding_intraday_bars = {}
+            holding_news_map = {}
 
     total_hold_profit = 0.0
     today_hold_profit = 0.0
@@ -8808,13 +8818,31 @@ def _build_portfolio_snapshot(*, force_live: bool = False) -> dict:
         row["concept_tag"] = profile.get("concept_tag") or row.get("concept_tag") or ""
         row["pop_tag"] = profile.get("pop_tag") or row.get("pop_tag") or ""
         row["concept_tag_date"] = profile.get("concept_tag_date") or ""
+        row["holding_news_hits"] = holding_news_map.get(stock_code, [])
+        direct_risk_hit = next(
+            (nh for nh in row["holding_news_hits"] if str(nh.get("direction") or "") == "RISK"),
+            None,
+        )
         row["macro_risk_triggered"] = bool(
-            tech_risk_news_signal.get("triggered")
-            and int(row.get("shares") or 0) > 0
-            and holding_matches_signal(row, tech_risk_news_signal)
+            (
+                tech_risk_news_signal.get("triggered")
+                and int(row.get("shares") or 0) > 0
+                and holding_matches_signal(row, tech_risk_news_signal)
+            )
+            or (int(row.get("shares") or 0) > 0 and direct_risk_hit is not None)
         )
         row["macro_risk_reason"] = (
-            tech_risk_news_signal.get("action") if row["macro_risk_triggered"] else ""
+            tech_risk_news_signal.get("action")
+            if (
+                tech_risk_news_signal.get("triggered")
+                and int(row.get("shares") or 0) > 0
+                and holding_matches_signal(row, tech_risk_news_signal)
+            )
+            else (
+                f"[{direct_risk_hit.get('publish_time') or '最新'}] {direct_risk_hit.get('title')}"
+                if direct_risk_hit and int(row.get("shares") or 0) > 0
+                else ""
+            )
         )
         kline = kline_map.get(stock_code, {})
         row["kline_pre_close"] = kline.get("pre_close")
@@ -8955,6 +8983,8 @@ def _build_portfolio_snapshot(*, force_live: bool = False) -> dict:
                     for v in (bar.get("high"), k_high, current_price if current_price > 0 else None)
                     if v is not None and float(v) > 0
                 ]
+                today_sold_qty = int(trade_state.get("today_sell_shares") or 0)
+                today_sold_amt = float(trade_state.get("today_sell_amount") or 0.0)
                 row["t0_pullback_alert"] = evaluate_intraday_t0_pullback(
                     stock_code=stock_code,
                     short_name=row["display_name"],
@@ -8974,6 +9004,10 @@ def _build_portfolio_snapshot(*, force_live: bool = False) -> dict:
                     trade_date=trade_date,
                     as_of=bar.get("latest_time") or row["snapshot_at"] or trade_date,
                     peak_time=bar.get("peak_time") or "",
+                    minute_bars=bar.get("bars") or (),
+                    today_sell_shares=today_sold_qty,
+                    today_avg_sell_price=(today_sold_amt / today_sold_qty) if today_sold_qty > 0 and today_sold_amt > 0 else None,
+                    news_hits=row.get("holding_news_hits"),
                 )
             except Exception as exc:
                 logger.warning("holding t0 pullback evaluation failed for %s: %s", stock_code, exc)
