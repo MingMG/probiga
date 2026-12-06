@@ -3762,7 +3762,7 @@
             if (!/^\d{6}$/.test(c)) return '';
             var label = (name && String(name).trim() && String(name).trim() !== c) ? (String(name).trim() + '（' + c + '）') : c;
             var q = '请结合系统最新行情、分时黄线、近10日量价资金、公告和我的持仓，推演 ' + label + ' 接下来的预期情景（高开/平开/低开应对）、关键支撑压力位与失效条件。';
-            return '<a class="sc-secondary" style="padding:2px 7px;font-size:11px;display:inline-block;text-decoration:none" href="/?tab=ai-stock&stock_code=' + encodeURIComponent(c) + '&question=' + encodeURIComponent(q) + '">问预期</a>';
+            return '<a class="sc-secondary" data-ai-float="1" style="padding:2px 7px;font-size:11px;display:inline-block;text-decoration:none" href="/?tab=ai-stock&stock_code=' + encodeURIComponent(c) + '&question=' + encodeURIComponent(q) + '">问预期</a>';
         }
         function renderCandidateRows(rows, emptyText) {
             rows = (rows || []).slice(0, 8);
@@ -9060,6 +9060,9 @@
     });
 
     function loadEmbeddedAiPage(container, channel) {
+        if (channel === 'stock' && window.ProBigAAiFloat && typeof window.ProBigAAiFloat.close === 'function') {
+            window.ProBigAAiFloat.close();
+        }
         var isStock = channel === 'stock';
         var route = isStock ? '/ai-stock?embedded=1' : '/ai-general?embedded=1';
         var query=new URLSearchParams(window.location.search||'');
@@ -9842,7 +9845,7 @@
         h += buildStockDetailMeta(bar ? Object.assign({}, d, {
             quote_trade_date: bar.trade_date, quote_is_stale: false, data_mode_label: '盘后 · QMT已核验个股日线'
         }) : d, analysisMeta);
-        if (/^\d{6}$/.test(String(d.stock_code || ''))) h += '<p class="stock-context-actions"><a href="/?tab=ai-stock&stock_code=' + d.stock_code + '&question=' + encodeURIComponent('请核对 ' + d.stock_code + ' 的当前市场事实、支持与反对证据以及失效条件，区分数据与观点。') + '">带着这只股票继续问答 ↗</a><span>仅预填问题，由你确认发送</span></p>';
+        if (/^\d{6}$/.test(String(d.stock_code || ''))) h += '<p class="stock-context-actions"><a data-ai-float="1" href="/?tab=ai-stock&stock_code=' + d.stock_code + '&question=' + encodeURIComponent('请核对 ' + d.stock_code + ' 的当前市场事实、支持与反对证据以及失效条件，区分数据与观点。') + '">带着这只股票继续问答 ↗</a><span>仅预填问题，由你确认发送</span></p>';
         if (d.holding && d.holding.shares > 0) {
             var hd = d.holding;
             var costP = Number(hd.cost_price) || 0;
