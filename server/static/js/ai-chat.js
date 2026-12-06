@@ -188,8 +188,16 @@
     return pending;
   }
 
+  function notifyParentStatus() {
+    if (!window.parent || window.parent === window || typeof window.parent.postMessage !== 'function') return;
+    try {
+      window.parent.postMessage({ type: 'probiga:ai-status', pending: hasPendingJobs() }, window.location.origin);
+    } catch (e) {}
+  }
+
   function schedulePoll() {
     if (pollTimer) window.clearTimeout(pollTimer);
+    notifyParentStatus();
     if (!hasPendingJobs()) return;
     pollTimer = window.setTimeout(pollPending, 2500);
   }
@@ -236,13 +244,13 @@
     var question = params.get('question') || '';
     var rawCode = String(params.get('stock_code') || '').trim().split('.')[0];
     var code = targetChannel === 'stock' && /^\d{6}$/.test(rawCode) ? rawCode : '';
-    if (code && !question.trim()) question = '请结合系统最新行情、量价资金、公告和我的持仓，推演 ' + code + ' 接下来的预期情景（高开/平开/低开分别怎么应对）、关键支撑压力位与失效条件。';
+    if (code && !question.trim()) question = '请结合系统最新行情、量价资金、公告和我的持仓，推演 ' + code + ' 接下来的预期情景（高开/平开/低开应对）、关键支撑压力位与失效条件，说明证据来源与截止日期，并列出支持与反方证据。';
     else if (code && question.indexOf(code) < 0) question = '研究对象：'+code+'\n'+question;
     return {stockCode:code, question:question.slice(0,8000)};
   }
 
-  function applyPrefill() {
-    var prefill = prefillFromSearch(window.location.search, channel);
+  function applyPrefillDraft(prefill, focusInput) {
+    if (!prefill) return;
     if (prefill.question) input.value = prefill.question;
     var quickStock = document.getElementById('quickStockInput');
     if (quickStock && prefill.stockCode) quickStock.value = prefill.stockCode;
@@ -253,13 +261,25 @@
       contextLink.textContent = prefill.stockCode+' · 查看系统个股事实';
       contextLink.href = '/?tab=workbench&stock_code='+encodeURIComponent(prefill.stockCode);
     }
-    if (prefill.question) document.getElementById('inputHint').textContent = '问题已预填，请核对后发送';
+    if (prefill.question) {
+      var hint = document.getElementById('inputHint');
+      if (hint) hint.textContent = '问题已预填，请核对后发送';
+    }
+    if (focusInput) {
+      resizeInput();
+      if (typeof input.focus === 'function') input.focus();
+    }
+  }
+
+  function applyPrefill() {
+    applyPrefillDraft(prefillFromSearch(window.location.search, channel), false);
   }
 
   function bindQuickTemplates() {
+    if (typeof document.querySelectorAll !== 'function') return;
     var quickStock = document.getElementById('quickStockInput');
     var chips = document.querySelectorAll('.expect-chip[data-template]');
-    if (!chips.length) return;
+    if (!chips || !chips.length) return;
     chips.forEach(function (btn) {
       btn.addEventListener('click', function () {
         var target = (quickStock && quickStock.value ? quickStock.value.trim() : '');
@@ -277,6 +297,18 @@
         resizeInput();
         input.focus();
       });
+    });
+  }
+
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('message', function (event) {
+      if (window.location && window.location.origin && event.origin !== window.location.origin) return;
+      var data = event.data;
+      if (!data || data.type !== 'probiga:ai-prefill') return;
+      var qs = new URLSearchParams();
+      if (data.stockCode) qs.set('stock_code', String(data.stockCode));
+      if (data.question) qs.set('question', String(data.question));
+      applyPrefillDraft(prefillFromSearch('?' + qs.toString(), channel), true);
     });
   }
 
