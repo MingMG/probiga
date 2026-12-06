@@ -67,7 +67,7 @@
         var previousTab = ACTIVE_TAB;
         ACTIVE_TAB = String(tabId || '');
         window._activeTab = ACTIVE_TAB;
-        if (previousTab === 'workbench' && ACTIVE_TAB !== 'workbench' && window.MarketHome) window.MarketHome.stop();
+        if ((previousTab === 'workbench' || previousTab === 'market-overview') && ACTIVE_TAB !== previousTab && window.MarketHome) window.MarketHome.stop();
         if (previousTab === 'intraday-flow' && ACTIVE_TAB !== 'intraday-flow' && window.IntradayFlowRotation) window.IntradayFlowRotation.stop();
         if (previousTab === 'market-context' && ACTIVE_TAB !== 'market-context' && window.MarketWorkbench) window.MarketWorkbench.stop();
         if (previousTab === 'trading-day' && ACTIVE_TAB !== 'trading-day' && window.TradingDayDesk) window.TradingDayDesk.stop();
@@ -78,7 +78,7 @@
         stopBackgroundTabTimers(ACTIVE_TAB);
         if (document.body) {
             document.body.classList.toggle('ai-workspace-active', ACTIVE_TAB === 'ai-stock' || ACTIVE_TAB === 'ai-general');
-            document.body.classList.toggle('market-home-active', ACTIVE_TAB === 'workbench');
+            document.body.classList.toggle('market-home-active', ACTIVE_TAB === 'workbench' || ACTIVE_TAB === 'market-overview');
             document.body.classList.toggle('date-control-hidden', !!DATE_INDEPENDENT_TABS[ACTIVE_TAB]);
         }
         if (window.ProBigAUiShell && typeof window.ProBigAUiShell.syncActiveTab === 'function') {
@@ -658,7 +658,7 @@
         try {
             var url = new URL(window.location.href);
             url.searchParams.set('tab', tabId);
-            if (tabId === 'workbench' || tabId === 'market-context' || tabId === 'trading-day' || tabId === 'qmt-strategy-results' || isTradingDecisionTab(tabId)) {
+            if (tabId === 'workbench' || tabId === 'market-overview' || tabId === 'market-context' || tabId === 'trading-day' || tabId === 'qmt-strategy-results' || isTradingDecisionTab(tabId)) {
                 var picker = el('datePicker');
                 if (picker && picker.value) url.searchParams.set('trade_date', picker.value);
             }
@@ -3709,6 +3709,7 @@
         function quoteStatusLabel(status) {
             status = String(status || '').toLowerCase();
             if (status === 'fresh') return actionPill('实时', 'buy');
+            if (status === 'closed' || status === 'previous_close') return actionPill('收盘', 'watch');
             if (status === 'stale') return actionPill('过期', 'watch');
             return actionPill('缺行情', 'risk');
         }
@@ -3993,14 +3994,9 @@
             var buyCandidates = formalPoolCurrent ? candidateRows.filter(function (r) { return r.paper_execution_ready === true && r.action === 'BUY_READY'; }) : [];
             var waitCandidates = candidateRows.filter(function (r) { return r.action === 'WAIT'; });
             var sellCandidates = candidateRows.filter(function (r) { return r.action === 'SELL_ALERT'; });
-            var holdingRows = (portfolio.data || []).filter(function (r) { return Number(r.shares || 0) > 0; });
-            var holdingRisks = holdingRows.filter(function (r) {
-                var watch = r.watch_analysis || {};
-                var guard = String((watch.drawdown_guard || {}).level || '').toUpperCase();
-                var advice = String(watch.operation_advice || '');
-                var t0 = r.t0_pullback_alert || watch.t0_pullback_alert || {};
-                return Boolean(r.macro_risk_triggered || (t0 && t0.triggered) || guard === 'HIGH' || guard === 'MEDIUM' || Number(r.profit_pct || 0) <= -2 || /卖|减|风险|止损|做T/.test(advice));
-            }).sort(function (a, b) { return Number(a.profit_pct || 0) - Number(b.profit_pct || 0); });
+            var holdingResult = filterBattleHoldingRisks(portfolio);
+            var holdingRows = holdingResult.holdingRows;
+            var holdingRisks = holdingResult.holdingRisks;
             var quoteCounts = (portfolio.summary || {}).quote_status_counts || {};
             var freshQuotes = Number(quoteCounts.fresh || 0);
             var closedQuotes = Number(quoteCounts.closed || 0);
@@ -4189,36 +4185,7 @@
                         } else if (lastTrackLedger) {
                             trackResolved = lastTrackLedger;
                         }
-                        var strategyEnvelope = results[6] || {};
-                        var strategyPool = strategyEnvelope.data || strategyEnvelope || {};
-                        var poolTruth = candidateCenterStockPoolTruth(strategyPool, recDate, recDate);
-                        var v3Candidates = (Array.isArray(strategyPool.items) ? strategyPool.items : []).filter(function (row) {
-                            return row && row.is_strategy_candidate === true;
-                        }).map(function (row) {
-                            var plan = row.action_plan || {};
-                            var actionability = String(row.actionability || plan.actionability || 'RESEARCH_ONLY').toUpperCase();
-                            var executionAuthority = String(plan.execution_authority || 'ADVISORY_ONLY').toUpperCase();
-                            var action = 'WAIT';
-                            var blocking = row.reasons || [];
-                            if (!poolTruth.ready) blocking = [poolTruth.reason].concat(blocking).filter(Boolean);
-                            return {
-                                stock_code: row.stock_code,
-                                short_name: row.stock_name || row.short_name,
-                                action: action,
-                                action_label: poolTruth.ready ? 'ADVISORY_ONLY' : 'RESEARCH_ONLY',
-                                action_reason: blocking.length ? blocking.join('；') : (plan.label || actionability),
-                                entry_price_low: null,
-                                entry_price_high: null,
-                                stop_loss_price: null,
-                                primary_strategy: (row.strategy_keys || [])[0] || '',
-                                preferred_strategy_name: (row.strategy_keys || []).join(' / '),
-                                ai_score: row.raw_score,
-                                final_trade_score: row.raw_score,
-                                formal_pool_current: poolTruth.ready,
-                                execution_authority: executionAuthority,
-                                paper_execution_ready: false
-                            };
-                        });
+                        var candidates = normalizeBattleStrategyPool(results[6] || {}, recDate);
                         return {
                             clock: clock || {},
                             monitor: results[9] || {},
@@ -4226,16 +4193,7 @@
                             movement: results[7] || {},
                             rec: results[10] || {},
                             portfolio: results[8] || {},
-                            candidates: {
-                                data: v3Candidates,
-                                formal_current: poolTruth.ready,
-                                blocking_reason: poolTruth.reason,
-                                requested_date: poolTruth.requestedDate || recDate,
-                                decision_date: poolTruth.decisionDate,
-                                data_date: poolTruth.dataDate,
-                                run_uid: strategyPool.run_uid || '',
-                                date: strategyPool.trade_date || recDate
-                            },
+                            candidates: candidates,
                             qmt: results[3] || {},
                             divergence: results[4] || {},
                             divergenceLive: divLiveResolved,
@@ -7482,17 +7440,10 @@
             });
         },
         workbench: function (d, c) {
-            return window.MarketHome.load(d, c, {
-                request:fetchRawJsonWithTimeout,
-                clock:function(){return MARKET_CLOCK || {};}, refreshClock:refreshMarketClockSilently,
-                isActive:function(){return activeTabId() === 'workbench';},
-                selectDate:function(date){el('datePicker').value = date; return window.onDecisionDateChange();},
-                navigate:function(tab, view){
-                    if (view) (window._subViewState || (window._subViewState = {}))[tab] = view;
-                    window.switchTab(tab);
-                },
-                stock:window.openStockDetail, status:setStatus
-            });
+            return loadMarketHomeTab(d, c, { tabId: 'workbench', onlyOverview: false });
+        },
+        'market-overview': function (d, c) {
+            return loadMarketHomeTab(d, c, { tabId: 'market-overview', onlyOverview: true });
         },
         'market-context': function (d, c) {
             return window.MarketWorkbench.load(d, c, {
@@ -8983,6 +8934,7 @@
             {id:'trading', icon:'◎', label:'交易与复盘总览'}
         ]},
         {id:'market', group:'大盘与外围', items:[
+            {id:'market-overview', icon:'📊', label:'行情概览'},
             {id:'market-context', icon:'◉', label:'市场环境'},
             {id:'market-stage', icon:'◈', label:'大盘走势阶段'},
             {id:'sentiment', icon:'🧠', label:'市场情绪与风格'},
@@ -10720,6 +10672,104 @@
         var candidateCount = summary.strategy_candidate_count;
         var actualCandidateCount = Array.isArray(items) ? items.filter(function(item) { return item && item.is_strategy_candidate === true; }).length : -1;
         return !!pool.run_uid && pool.pool_readable === true && runStatus === 'COMPLETED' && pool.decision_integrity_verified === true && (poolStatus === 'READY' || poolStatus === 'EMPTY') && datePattern.test(sessionDate) && datePattern.test(dataDate) && dataDate <= sessionDate && Array.isArray(items) && Number.isInteger(stockCount) && stockCount === items.length && Number.isInteger(candidateCount) && candidateCount === actualCandidateCount && ((poolStatus === 'READY' && candidateCount > 0) || (poolStatus === 'EMPTY' && candidateCount === 0));
+    }
+
+    function normalizeBattleStrategyPool(strategyEnvelope, recDate) {
+        var strategyPool = (strategyEnvelope && strategyEnvelope.data && !Array.isArray(strategyEnvelope.data))
+            ? strategyEnvelope.data : (strategyEnvelope || {});
+        var poolTruth = candidateCenterStockPoolTruth(strategyPool, recDate, recDate);
+        var v3Candidates = (Array.isArray(strategyPool.items) ? strategyPool.items : []).filter(function (row) {
+            return row && row.is_strategy_candidate === true;
+        }).map(function (row) {
+            var plan = row.action_plan || {};
+            var actionability = String(row.actionability || plan.actionability || 'RESEARCH_ONLY').toUpperCase();
+            var executionAuthority = String(plan.execution_authority || 'ADVISORY_ONLY').toUpperCase();
+            var blocking = row.reasons || [];
+            if (!poolTruth.ready) blocking = [poolTruth.reason].concat(blocking).filter(Boolean);
+            return {
+                stock_code: row.stock_code,
+                short_name: row.stock_name || row.short_name,
+                action: 'WAIT',
+                action_label: poolTruth.ready ? 'ADVISORY_ONLY' : 'RESEARCH_ONLY',
+                action_reason: blocking.length ? blocking.join('；') : (plan.label || actionability),
+                entry_price_low: null,
+                entry_price_high: null,
+                stop_loss_price: null,
+                primary_strategy: (row.strategy_keys || [])[0] || '',
+                preferred_strategy_name: (row.strategy_keys || []).join(' / '),
+                ai_score: row.raw_score,
+                final_trade_score: row.raw_score,
+                formal_pool_current: poolTruth.ready,
+                execution_authority: executionAuthority,
+                paper_execution_ready: false,
+                trade_date: strategyPool.trade_date || recDate
+            };
+        });
+        return {
+            data: v3Candidates,
+            formal_current: poolTruth.ready,
+            blocking_reason: poolTruth.reason,
+            requested_date: poolTruth.requestedDate || recDate,
+            decision_date: poolTruth.decisionDate,
+            data_date: poolTruth.dataDate,
+            run_uid: strategyPool.run_uid || '',
+            date: strategyPool.trade_date || recDate
+        };
+    }
+
+    function filterBattleHoldingRisks(portfolio) {
+        var holdingRows = ((portfolio && portfolio.data) || []).filter(function (r) { return Number(r && r.shares || 0) > 0; });
+        var holdingRisks = holdingRows.filter(function (r) {
+            var watch = r.watch_analysis || {};
+            var guard = String((watch.drawdown_guard || {}).level || '').toUpperCase();
+            var advice = String(watch.operation_advice || '');
+            var t0 = r.t0_pullback_alert || watch.t0_pullback_alert || {};
+            return Boolean(r.macro_risk_triggered || (t0 && t0.triggered) || guard === 'HIGH' || guard === 'MEDIUM' || Number(r.profit_pct || 0) <= -2 || /卖|减|风险|止损|做T/.test(advice));
+        }).sort(function (a, b) { return Number(a.profit_pct || 0) - Number(b.profit_pct || 0); });
+        return { holdingRows: holdingRows, holdingRisks: holdingRisks };
+    }
+
+    function loadMarketHomeTab(d, c, opts) {
+        opts = opts || {};
+        var tabId = opts.tabId || 'workbench';
+        var onlyOverview = Boolean(opts.onlyOverview);
+        return window.MarketHome.load(d, c, {
+            onlyOverview: onlyOverview,
+            request: fetchRawJsonWithTimeout,
+            clock: function () { return MARKET_CLOCK || {}; },
+            refreshClock: refreshMarketClockSilently,
+            isActive: function () { return activeTabId() === tabId; },
+            selectDate: function (date) { el('datePicker').value = date; return window.onDecisionDateChange(); },
+            navigate: function (tab, view) {
+                if (view) (window._subViewState || (window._subViewState = {}))[tab] = view;
+                window.switchTab(tab);
+            },
+            loadDeskExtras: onlyOverview ? function (requestedDate, applyPatch) {
+                var recTarget = ((MARKET_CLOCK || {}).recommendation_trade_date) || requestedDate || d;
+                fetchRawJsonWithTimeout('/api/portfolio/live', 25000).then(function (livePortfolio) {
+                    var filtered = filterBattleHoldingRisks(livePortfolio || {});
+                    applyPatch({
+                        portfolio: {
+                            holdingCount: filtered.holdingRows.length,
+                            risks: filtered.holdingRisks
+                        }
+                    });
+                }).catch(function (err) {
+                    applyPatch({ portfolio: { error: (err && err.message) || '持仓读取失败' } });
+                });
+                fetchJsonWithTimeout('/market-clock', 4000).catch(function () { return MARKET_CLOCK || {}; }).then(function (clock) {
+                    applyMarketClock(clock);
+                    var targetRec = (clock && clock.recommendation_trade_date) || recTarget;
+                    return fetchRawJsonWithTimeout('/api/v3/stock-pool?trade_date=' + encodeURIComponent(targetRec), 25000).then(function (env) {
+                        applyPatch({ strategyPool: normalizeBattleStrategyPool(env || {}, targetRec) });
+                    });
+                }).catch(function (err) {
+                    applyPatch({ strategyPool: { error: (err && err.message) || '策略票池读取失败' } });
+                });
+            } : null,
+            stock: window.openStockDetail,
+            status: setStatus
+        });
     }
 
     function candidateCenterStockPoolTruth(pool, requestedDate, latestFormalDate) {

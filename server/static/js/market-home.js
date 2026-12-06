@@ -350,7 +350,8 @@
             }).join('')}</div></section>`).join('');
         return `<section class="mh-hub" aria-label="A股大看板">
             <header class="mh-hub-head"><div><h2>A股大看板</h2><p>观察日期 <time>${escape(requested || '待核验')}</time></p></div>
-            <div><button type="button" class="mh-hub-button" data-mh-observation>行情概览 ↓</button>
+            <div><button type="button" class="mh-hub-button" data-mh-tab="market-overview">行情概览新页（含策略池与持仓） ↗</button>
+            <button type="button" class="mh-hub-button" data-mh-observation>行情概览 ↓</button>
             <button type="button" class="mh-hub-button" data-mh-refresh>检查更新</button></div></header>
             <div class="mh-hub-top"><div class="mh-hub-panel">${renderTimeline(requested, market, snapshot, reviewDates, delivery, modes.feed || '全部')}</div>
             <div class="mh-hub-panel">${renderCalendar(requested, clock, reviewDates, month, state.reviewDates)}</div></div>${sections}</section>`;
@@ -650,9 +651,178 @@
                 '<p class="mh-meta">有效样本中没有超过阈值的股票</p>'));
     }
 
-    function render(state, requested, clock, modes = {}) {
+    function askExpectationLinkHtml(code, name) {
+        const c = String(code || '').trim().split('.')[0];
+        if (!/^\d{6}$/.test(c)) return '';
+        const cleanName = String(name || '').trim();
+        const label = cleanName && cleanName !== c ? `${cleanName}（${c}）` : c;
+        const q = `请结合系统最新行情、分时黄线、近10日量价资金、公告和我的持仓，推演 ${label} 接下来的预期情景（高开/平开/低开应对）、关键支撑压力位与失效条件。`;
+        return `<a class="mh-ask-btn" data-ai-float="1" href="/?tab=ai-stock&amp;stock_code=${encodeURIComponent(c)}&amp;question=${encodeURIComponent(q)}">问预期</a>`;
+    }
+
+    function deskPill(text, toneKey) {
+        const cls = toneKey === 'buy' ? 'mh-pill-buy' : toneKey === 'risk' ? 'mh-pill-risk' : 'mh-pill-watch';
+        return `<span class="mh-pill ${cls}">${escape(text || '—')}</span>`;
+    }
+
+    function quotePill(status) {
+        const s = String(status || '').toLowerCase();
+        if (s === 'fresh') return deskPill('实时', 'buy');
+        if (s === 'closed' || s === 'previous_close') return deskPill('收盘', 'watch');
+        if (s === 'stale') return deskPill('过期', 'watch');
+        return deskPill('缺行情', 'risk');
+    }
+
+    function normalizeDeskPool(raw) {
+        if (!raw || raw.error) return raw || null;
+        if (Array.isArray(raw.data) && Object.hasOwn(raw, 'formal_current')) return raw;
+        const payload = raw.data && typeof raw.data === 'object' && !Array.isArray(raw.data) ? raw.data : raw;
+        const items = Array.isArray(payload.items) ? payload.items : Array.isArray(raw.data) ? raw.data : [];
+        const formal = raw.formal_current === true || (payload.pool_readable === true &&
+            String(payload.run_status || '').toUpperCase() === 'COMPLETED' &&
+            payload.decision_integrity_verified === true &&
+            payload.is_historical_fallback !== true && payload.historical_read_only !== true);
+        const mapped = items.filter(item => item && (item.is_strategy_candidate === true || Object.hasOwn(item, 'action')))
+            .map(item => ({
+                stock_code: item.stock_code,
+                short_name: item.stock_name || item.short_name || item.stock_code,
+                preferred_strategy_name: item.preferred_strategy_name || (Array.isArray(item.strategy_keys) ? item.strategy_keys.join(' / ') : item.primary_strategy || ''),
+                action: formal && item.paper_execution_ready === true && item.action === 'BUY_READY' ? 'BUY_READY' : 'WAIT',
+                action_label: item.action_label || (formal ? '策略参考' : '旧批次观察'),
+                action_reason: item.action_reason || (Array.isArray(item.reasons) ? item.reasons.join('；') : ''),
+                ai_score: item.final_trade_score ?? item.ai_score ?? item.raw_score,
+                formal_pool_current: formal,
+                paper_execution_ready: item.paper_execution_ready === true,
+                trade_date: payload.trade_date || payload.decision_session_date || raw.data_date || '',
+            }));
+        return {
+            data: mapped,
+            formal_current: formal,
+            decision_date: raw.decision_date || payload.decision_session_date || '',
+            data_date: raw.data_date || payload.trade_date || '',
+            blocking_reason: raw.blocking_reason || '',
+        };
+    }
+
+    function renderStrategyCandidateRows(items, sparkDate, emptyText) {
+        const list = rows(items).slice(0, 8);
+        if (!list.length) return empty(emptyText || '今日暂无入选标的');
+        return '<div class="mh-list mh-desk-scroll">' + list.map(r => {
+            const code = String(r.stock_code || '').trim();
+            const name = String(r.short_name || r.stock_name || code).trim();
+            const strat = String(r.preferred_strategy_name || r.primary_strategy || '').trim();
+            const stratText = /^auto_[0-9a-f]{8,}$/i.test(strat) ? '量化多因子策略' : (strat || '量化策略');
+            const scoreVal = number(r.final_trade_score ?? r.ai_score ?? r.raw_score);
+            const ready = r.paper_execution_ready === true;
+            const pill = ready ? deskPill(r.action_label || 'BUY_READY', 'buy') : deskPill(r.formal_pool_current ? '策略参考' : '旧批次观察', 'watch');
+            const sub = `${r.formal_pool_current ? '仅作参考' : '旧批次观察'} · ${stratText}${r.action_reason ? ' · ' + String(r.action_reason).slice(0, 68) : ''}`;
+            return `<div class="mh-row mh-row-with-spark" data-mh-key="pool:${escape(code)}">` +
+                `<span>${stock(code, name)}<small class="mh-meta">${escape(code)} · ${escape(sub)}</small></span>` +
+                `${rowSparkSlot(code, r.trade_date || sparkDate)}` +
+                `<div class="mh-desk-side">${scoreVal !== null && scoreVal > 0 ? `<strong>${metric(scoreVal, '', 0)}</strong>` : ''}<div class="mh-desk-actions">${pill}${askExpectationLinkHtml(code, name)}</div></div>` +
+                `</div>`;
+        }).join('') + '</div>';
+    }
+
+    function renderStrategyPoolPanel(strategyPool, requested) {
+        const pool = normalizeDeskPool(strategyPool);
+        const navLink = link('trading-v3-candidates', '去策略页看明细 ↗');
+        if (strategyPool === undefined) {
+            return panel('我的策略票池', navLink, empty('正在读取策略票池…'), 'mh-half');
+        }
+        if (strategyPool?.error) {
+            return panel('我的策略票池', navLink, empty('策略票池暂不可用：' + String(strategyPool.error)), 'mh-half');
+        }
+        const formal = pool?.formal_current === true;
+        const rowsList = rows(pool?.data);
+        const meta = deskPill(formal ? '已出最新 · 仅作参考' : '仅看旧批次 · 暂不出买点', formal ? 'buy' : 'watch') + ' ' + navLink;
+        const sparkDate = pool?.data_date || requested;
+        let body = '';
+        if (formal) {
+            body = renderStrategyCandidateRows(rowsList, sparkDate, '今日暂无入选标的');
+        } else {
+            const batchDate = pool?.decision_date || pool?.data_date || '上一批次';
+            body = `<p class="mh-desk-summary">最新正式策略只跑到 <strong>${escape(batchDate)}</strong>，今日新批次未产出，防误判已暂停给出买点。</p>` +
+                (rowsList.length
+                    ? `<details class="mh-desk-details"><summary>展开查看旧批次观察标的（共 ${rowsList.length} 只）</summary>${renderStrategyCandidateRows(rowsList, sparkDate, '暂无旧批次标的')}</details>`
+                    : '');
+        }
+        return panel('我的策略票池', meta, body, 'mh-half');
+    }
+
+    function filterDefaultHoldingRisks(rawList) {
+        return rows(rawList).filter(r => {
+            if (!(number(r?.shares) > 0)) return false;
+            const watch = r.watch_analysis || {};
+            const guard = String((watch.drawdown_guard || {}).level || '').toUpperCase();
+            const advice = String(watch.operation_advice || '');
+            const t0 = r.t0_pullback_alert || watch.t0_pullback_alert || {};
+            return Boolean(r.macro_risk_triggered || (t0 && t0.triggered) || guard === 'HIGH' || guard === 'MEDIUM' ||
+                (number(r.profit_pct) ?? 0) <= -2 || /卖|减|风险|止损|做T/.test(advice));
+        }).sort((a, b) => (number(a?.profit_pct) ?? 0) - (number(b?.profit_pct) ?? 0));
+    }
+
+    function renderHoldingRiskPanel(portfolioState, requested) {
+        const navLink = link('portfolio', '自选股全页 ↗');
+        if (portfolioState === undefined) {
+            return panel('持仓风险', navLink, empty('正在读取持仓与做T预警…'), 'mh-half');
+        }
+        if (portfolioState?.error) {
+            return panel('持仓风险', navLink, empty('持仓数据读取失败：' + String(portfolioState.error)), 'mh-half');
+        }
+        const riskRows = Array.isArray(portfolioState.risks) ? portfolioState.risks : filterDefaultHoldingRisks(portfolioState.data);
+        const holdingCount = Number.isInteger(portfolioState.holdingCount)
+            ? portfolioState.holdingCount
+            : rows(portfolioState.data).filter(r => (number(r?.shares) ?? 0) > 0).length;
+        const t0Count = riskRows.filter(r => (r.t0_pullback_alert || r.watch_analysis?.t0_pullback_alert || {}).triggered).length;
+        const meta = `持仓 ${holdingCount} 只` + (t0Count ? ` · ${deskPill('做T预警 ' + t0Count + ' 只', 'risk')}` : '') + ' ' + navLink;
+        if (!riskRows.length) {
+            return panel('持仓风险', meta, empty('暂无持仓风险提醒'), 'mh-half');
+        }
+        const body = '<div class="mh-list mh-desk-scroll">' + riskRows.slice(0, 10).map(r => {
+            const code = String(r.stock_code || '').trim();
+            const name = String(r.display_name || r.short_name || code).trim();
+            const watch = r.watch_analysis || {};
+            const t0 = r.t0_pullback_alert || watch.t0_pullback_alert || {};
+            const t0Hit = Boolean(t0 && t0.triggered);
+            const guard = String((watch.drawdown_guard || {}).level || '').toUpperCase();
+            const profit = number(r.profit_pct);
+            const today = number(r.today_profit);
+            const toneKey = (r.macro_risk_triggered || guard === 'HIGH' || (t0Hit && t0.severity === 'HIGH') || (profit ?? 0) <= -5)
+                ? 'risk' : ((guard === 'MEDIUM' || t0Hit || (profit ?? 0) <= -2) ? 'watch' : 'buy');
+            const badgeText = t0Hit ? (t0.advice_short || '先卖做T') : (guard || (toneKey === 'risk' ? '风险' : '正常'));
+            const reasonText = t0Hit
+                ? ((t0.reason || '') + (t0.buyback_note ? ' ' + t0.buyback_note : ''))
+                : [watch.operation_advice, watch.primary_reason, r.macro_risk_reason].filter(Boolean).join(' ');
+            const priceLine = `现价 ${metric(r.cur_price)} · 成本 ${metric(r.cost_price, '', 3)} · 持仓 ${metric(r.shares, ' 股', 0)}` +
+                (r.sellable_shares != null ? `（可卖 ${metric(r.sellable_shares, '', 0)}）` : '');
+            const todayText = today === null ? '—' : `${today >= 0 ? '+' : ''}${metric(today, ' 元', 0)}`;
+            return `<div class="mh-row mh-row-with-spark" data-mh-key="risk:${escape(code)}">` +
+                `<span>${stock(code, name)} <span class="mh-muted">${escape(code)}</span>` +
+                `<small class="mh-meta">${escape(priceLine)}</small>` +
+                (reasonText ? `<small class="mh-meta">${escape(reasonText.slice(0, 130))}${reasonText.length > 130 ? '…' : ''}</small>` : '') +
+                `</span>` +
+                `${rowSparkSlot(code, r.quote_trade_date || requested)}` +
+                `<div class="mh-desk-side"><strong class="${tone(profit)}">总 ${signed(profit)}</strong>` +
+                `<span class="${tone(today)}">今日 ${escape(todayText)}</span>` +
+                `<div class="mh-desk-actions">${quotePill(r.quote_status)}${deskPill(badgeText, toneKey)}${askExpectationLinkHtml(code, name)}</div></div>` +
+                `</div>`;
+        }).join('') + '</div>';
+        return panel('持仓风险', meta, body, 'mh-half');
+    }
+
+    function renderDeskFocusPanels(state, requested) {
+        return '<div class="mh-grid mh-desk-focus">' +
+            renderStrategyPoolPanel(state.strategyPool, requested) +
+            renderHoldingRiskPanel(state.portfolio, requested) +
+            '</div>';
+    }
+
+    function render(state, requested, clock, modes = {}, viewOptions = {}) {
         const snapshot = snapshotObservation(state.snapshot, requested);
         const market = marketObservation(state.market, requested, snapshot?.market_overview);
+        const onlyOverview = Boolean(viewOptions && viewOptions.onlyOverview);
+        const showDeskFocus = onlyOverview || Object.hasOwn(state || {}, 'strategyPool') || Object.hasOwn(state || {}, 'portfolio');
         const failed = Object.keys(state.refreshErrors || {});
         const labels = {realtime: '盘中快照', close: '收盘观察', paused: '午间快照', stale: '行情已过期'};
         const boardPhase = {qmt_snapshot: '盘中快照', exchange_close: '收盘观察', public_index_snapshot: '盘中指数', public_stock_ranking: '盘中排名'}[snapshot?.as_of_basis] || '数据待核验';
@@ -663,13 +833,19 @@
             disconnected:'推送已断开，正在自动重连；保留已显示的观测',paused:'页面在后台，推送已暂停；后台采集继续运行',historical:'历史日期 · 显示已保存观测'};
         const refreshText = (transports[state.transport] || '正在同步市场观测…') + (failed.length
             ? ` · 更新失败：${failed.map(key => sourceNames[key] || key).join('、')}，保留原观测时间。` : '');
+        const headNavBtn = onlyOverview
+            ? '<button type="button" class="mh-retry" data-mh-tab="workbench">A股大看板</button>'
+            : '<button type="button" class="mh-retry" data-mh-tab="market-overview">独立专页 ↗</button>';
         const markup = '<section class="market-home" id="mh-market-observation" tabindex="-1" aria-label="行情概览"><header class="mh-head"><div>' +
             '<h2>行情概览</h2><span class="mh-badge">' + phase + '</span>' + link('market-context', '市场环境') + '</div>' +
             `<div class="mh-head-actions"><span class="mh-meta">请求 ${escape(requested || '日期待核验')} · 行情 ${escape(stamp || '待核验')}${observationLag(market, clock, requested)}</span>` +
-            '<button type="button" class="mh-retry" data-mh-refresh>重载</button></div></header>' +
+            headNavBtn + '<button type="button" class="mh-retry" data-mh-refresh>重载</button></div></header>' +
             `<p class="mh-meta" role="status" data-mh-refresh-status>${escape(refreshText)}</p>`;
-        return renderHub(state, requested, clock, modes, market, snapshot) + markup +
+        const lead = onlyOverview ? '' : renderHub(state, requested, clock, modes, market, snapshot);
+        const focusSection = showDeskFocus ? renderDeskFocusPanels(state, requested) : '';
+        return lead + markup +
             renderIndexStrip(requested, market, state.trend, snapshot,clock) + renderMetrics(market, snapshot, state.liquidity, requested,clock) +
+            focusSection +
             '<div class="mh-grid">' + renderBreadth(market, snapshot,clock) + renderEmotion(market,clock) + renderTrend(state.trend, market, snapshot, requested,clock) +
             renderLadder(snapshot,clock) + renderDrawdowns(snapshot) +
             renderSector('concept', '概念热度', state.heatmap, requested, modes.concept || 'change',clock) +
@@ -753,11 +929,19 @@
             if (session.pointer) {session.needsPaint=true;return;}
             const focused = document.activeElement;
             const next = container.cloneNode(false);
-            next.innerHTML = render(session.state,requested,renderClock(),session.modes);
+            next.innerHTML = render(session.state,requested,renderClock(),session.modes,{onlyOverview: Boolean(options.onlyOverview)});
             patchNode(container,next);
             hydrateRowSparks();
             if (focused?.isConnected && document.activeElement !== focused) focused.focus?.({preventScroll:true});
             session.needsPaint=false;
+        }
+        function refreshDeskExtras() {
+            if (typeof options.loadDeskExtras !== 'function') return;
+            options.loadDeskExtras(requested, patch => {
+                if (!current() || !patch || typeof patch !== 'object') return;
+                Object.assign(session.state, patch);
+                paint();
+            });
         }
         function accept(key,value) {
             const errors = session.state.refreshErrors ||= {};
@@ -887,6 +1071,7 @@
             } else if(button.hasAttribute('data-mh-refresh')){
                 if(streaming)connect();else liveKeys.forEach(key=>{void requestPart(key);});
                 references();
+                refreshDeskExtras();
             } else if(button.hasAttribute('data-mh-observation')){
                 const observation=container.querySelector('#mh-market-observation');
                 observation?.focus({preventScroll:true});observation?.scrollIntoView({block:'start'});
@@ -934,7 +1119,7 @@
             }
             session.timers.freshness=setTimeout(tick,5000);
         }
-        session.state.transport=streaming?'connecting':'historical';paint();references();
+        session.state.transport=streaming?'connecting':'historical';paint();references();refreshDeskExtras();
         session.timers.initial=setTimeout(()=>finishInitial({loadError:streaming?'推送暂不可用，正在自动重连':'历史观测暂未返回'}),10000);
         if(streaming)connect();else liveKeys.forEach(key=>{void requestPart(key);});
         tick();

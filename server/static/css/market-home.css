@@ -358,6 +358,99 @@ body.market-home-active .main-content > .content {
     gap: 8px;
 }
 
+.market-home .mh-desk-focus {
+    margin-bottom: 2px;
+}
+
+.market-home .mh-desk-scroll {
+    max-height: 360px;
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+    scrollbar-gutter: stable;
+}
+
+.market-home .mh-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: .6875rem;
+    font-weight: 650;
+    line-height: 1.5;
+    border: 1px solid transparent;
+    white-space: nowrap;
+}
+
+.market-home .mh-pill-buy {
+    color: #5eead4;
+    background: rgba(16, 185, 129, 0.14);
+    border-color: rgba(16, 185, 129, 0.34);
+}
+
+.market-home .mh-pill-watch {
+    color: var(--mh-amber);
+    background: rgba(255, 179, 92, 0.12);
+    border-color: rgba(255, 179, 92, 0.32);
+}
+
+.market-home .mh-pill-risk {
+    color: var(--mh-up);
+    background: rgba(255, 98, 107, 0.14);
+    border-color: rgba(255, 98, 107, 0.34);
+}
+
+.market-home .mh-ask-btn {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border: 1px solid #3f5578;
+    border-radius: 4px;
+    background: #1a2333;
+    color: #a9cbff;
+    font-size: .6875rem;
+    font-weight: 600;
+    text-decoration: none;
+    white-space: nowrap;
+}
+
+.market-home .mh-ask-btn:hover {
+    background: #24324a;
+    color: var(--mh-ink);
+}
+
+.market-home .mh-desk-side {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 3px;
+    text-align: right;
+    white-space: nowrap;
+}
+
+.market-home .mh-desk-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 4px;
+}
+
+.market-home .mh-desk-summary {
+    margin-bottom: 6px;
+    padding: 6px 8px;
+    border-radius: 5px;
+    background: var(--mh-subtle);
+    color: var(--mh-muted);
+    font-size: .75rem;
+    line-height: 1.5;
+}
+
+.market-home .mh-desk-details summary {
+    cursor: pointer;
+    color: var(--mh-blue);
+    font-size: .75rem;
+    padding: 4px 0;
+}
+
 .market-home .mh-grid > * {
     grid-column: span 12;
     min-width: 0;

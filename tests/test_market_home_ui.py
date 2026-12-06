@@ -195,9 +195,66 @@ assert.doesNotMatch(wrongDate, /行业行情样本|可信报价|同日完整来�
 def test_sector_heatmap_asset_versions_match_served_bytes():
     root = SCRIPT.parents[1]
     index = (root / "index.html").read_text(encoding="utf-8")
-    for relative in ("js/market-home.js", "css/market-home.css"):
+    for relative in ("js/market-home.js", "css/market-home.css", "js/ui-shell.js", "js/app.js"):
         digest = hashlib.sha256((root / relative).read_bytes()).hexdigest()[:16]
         assert f"/static/{relative}?v={digest}" in index
+
+
+def test_standalone_market_overview_renders_only_overview_with_pool_and_holding_risks():
+    index = (SCRIPT.parents[1] / "index.html").read_text(encoding="utf-8")
+    assert 'id="tab-market-overview"' in index
+    run_node(r"""
+const date = '2026-12-04';
+const market = {
+    status: 'available', trade_date: date, data_time: date + ' 15:00:00', timezone: 'Asia/Shanghai',
+    data_source: 'sm_stock_kline', freshness_status: 'close', up_count: 460, flat_count: 22, down_count: 5096,
+    total_count: 5578, total_amount: 2040089000000
+};
+const strategyPool = {
+    formal_current: true,
+    decision_date: date,
+    data_date: date,
+    data: [{
+        stock_code: '002261', short_name: '拓维信息', preferred_strategy_name: '分歧低吸',
+        action: 'WAIT', action_reason: '回踩均价观察', ai_score: 88, formal_pool_current: true, trade_date: date
+    }]
+};
+const portfolio = {
+    holdingCount: 3,
+    risks: [{
+        stock_code: '300133', short_name: '华策影视', display_name: '华策影视',
+        shares: 8300, sellable_shares: 8300, cur_price: 7.8, cost_price: 9.935,
+        profit_pct: -21.49, today_profit: -3984, quote_status: 'closed', quote_trade_date: date,
+        t0_pullback_alert: {
+            triggered: true, severity: 'HIGH', advice_short: '先卖做T',
+            reason: '冲高回落触发先卖做T', buyback_note: '参考7.605附近接回'
+        }
+    }, {
+        stock_code: '159915', short_name: '创业板ETF', display_name: '创业板ETF',
+        shares: 3900, sellable_shares: 3900, cur_price: 2.37, cost_price: 2.523,
+        profit_pct: -6.06, today_profit: -429, quote_status: 'previous_close', quote_trade_date: date,
+        t0_pullback_alert: { triggered: true, severity: 'HIGH', advice_short: '先卖做T', reason: '高开低走跌破均价' }
+    }]
+};
+const html = page.render({ market, strategyPool, portfolio }, date, {}, {}, { onlyOverview: true });
+assert.match(html, /行情概览/);
+assert.doesNotMatch(html, /class="mh-hub"/);
+assert.match(html, /我的策略票池/);
+assert.match(html, /已出最新 · 仅作参考/);
+assert.match(html, /拓维信息/);
+assert.match(html, /去策略页看明细/);
+assert.match(html, /持仓风险/);
+assert.match(html, /做T预警 2 只/);
+assert.match(html, /华策影视/);
+assert.match(html, /159915/);
+assert.match(html, /先卖做T/);
+assert.match(html, /收盘/);
+assert.doesNotMatch(html, /缺行情/);
+assert.match(html, /data-mh-spark="300133"/);
+assert.match(html, /data-mh-spark="159915"/);
+assert.match(html, /data-ai-float="1"/);
+assert.match(html, /问预期/);
+""")
 
 
 
