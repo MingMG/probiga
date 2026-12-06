@@ -91,6 +91,7 @@ _HEATMAP_INDUSTRY_SOURCE = "东财一级行业行情"
 _HEATMAP_CONCEPT_FLOW_SOURCE = "东财概念主力净流入"
 _HEATMAP_INDUSTRY_FLOW_SOURCE = "东财一级行业主力净流入"
 _cache: OrderedDict[str, tuple[float, dict]] = OrderedDict()
+_board_member_cache: OrderedDict[str, tuple[float, list[dict]]] = OrderedDict()
 _cache_lock = Lock()
 _board_inflight: dict[str, Future] = {}
 
@@ -1529,6 +1530,36 @@ def _backfill_stored_heatmap_series(stored: dict, selected: str, *, now: datetim
                         row["series"] = series
                         row["series_label"] = "近 5 个交易日"
     _attach_heatmap_flow_curves(stored, sessions, now, deadline)
+    i_flow_rows = ((stored.get("industry") or {}).get("net_inflow") or {}).get("rows") or []
+    missing_ind = [str(r.get("name") or "") for r in i_flow_rows if r.get("name") and not (isinstance(r.get("series"), list) and len(r["series"]) >= 2)]
+    if missing_ind:
+        nb = {f"in_{i}": nm for i, nm in enumerate(missing_ind[:24])}
+        nph = ", ".join(f":{k}" for k in nb)
+        ir = _sector_read(get_engine, f"""
+            SELECT /*+ MAX_EXECUTION_TIME(1400) */ concept_name AS code, snapshot_date AS session, change_pct
+            FROM st_hot_concept_ths_daily
+            WHERE plate_type=3 AND snapshot_date BETWEEN :start AND :selected
+              AND hot_tag LIKE '东财一级行业%' AND concept_name IN ({nph}) AND etl_sync_at <= :now
+            LIMIT :limit
+        """, {**nb, "start": sessions[0], "selected": selected, "now": now}, deadline=deadline,
+            limit=len(missing_ind[:24]) * len(sessions) * 2, stage="stored industry inflow fallback curves")
+        by_nm: dict[str, dict[str, float]] = defaultdict(dict)
+        for r in ir:
+            pct = _number(r.get("change_pct"))
+            if pct is not None:
+                by_nm[str(r["code"])][str(r["session"])[:10]] = pct
+        for row in i_flow_rows:
+            if isinstance(row.get("series"), list) and len(row["series"]) >= 2:
+                continue
+            dated = by_nm.get(str(row.get("name") or "")) or {}
+            if all(s in dated for s in sessions):
+                g = 1.0
+                s_pts = [0.0]
+                for s in sessions:
+                    g *= 1 + dated[s] / 100.0
+                    s_pts.append(round((g - 1) * 100.0, 8))
+                row["series"] = s_pts
+                row["series_label"] = "近 5 个交易日"
 
 
 @router.get("/monitor/sector-heatmap")
@@ -2080,6 +2111,57 @@ def sector_intraday_rotation(
     )
 
 
+def _fetch_eastmoney_board_members(board_code: str, *, timeout: float = 3.0) -> list[dict]:
+    """Fetch verified Eastmoney BK board constituent stock codes/names with short TTL cache."""
+    if not re.fullmatch(r"BK[0-9]{4,8}", board_code):
+        return []
+    now_mono = monotonic()
+    with _cache_lock:
+        cached = _board_member_cache.get(board_code)
+        if cached and now_mono - cached[0] < 300:
+            _board_member_cache.move_to_end(board_code)
+            return list(cached[1])
+    try:
+        from tools.sync_eastmoney_concept_market import _resolved_curl_json
+        payload = _resolved_curl_json(
+            "https://push2delay.eastmoney.com/api/qt/clist/get",
+            {
+                "fs": f"b:{board_code}",
+                "fields": "f12,f14",
+                "fid": "f3",
+                "po": 1,
+                "pz": 80,
+                "pn": 1,
+                "np": 1,
+                "fltt": 2,
+                "invt": 2,
+            },
+            host="push2delay.eastmoney.com",
+            timeout=max(1, int(timeout)),
+        )
+        diff = ((payload or {}).get("data") or {}).get("diff") or []
+        out = []
+        seen: set[str] = set()
+        for item in diff:
+            if not isinstance(item, dict):
+                continue
+            sc = str(item.get("f12") or "").strip().zfill(6)
+            sn = str(item.get("f14") or sc).strip()
+            if re.fullmatch(r"[0-9]{6}", sc) and sc not in seen:
+                seen.add(sc)
+                out.append({"stock_code": sc, "short_name": sn or sc})
+        if out:
+            with _cache_lock:
+                _board_member_cache[board_code] = (monotonic(), out)
+                _board_member_cache.move_to_end(board_code)
+                while len(_board_member_cache) > 128:
+                    _board_member_cache.popitem(last=False)
+        return out
+    except Exception as exc:
+        logger.warning("eastmoney board directory %s unavailable: %s", board_code, type(exc).__name__)
+        return []
+
+
 def _lookup_sector_members(kind: str, code: str, name: str, selected: str, *, now: datetime, limit: int) -> tuple[list[dict], str]:
     """Resolve board constituent codes & names from verified catalog/snapshot tables without fabricating."""
     deadline = monotonic() + 4
@@ -2095,15 +2177,15 @@ def _lookup_sector_members(kind: str, code: str, name: str, selected: str, *, no
         sw_binds = {f"sw_{i}": val for i, val in enumerate(sw_candidates)}
         sw_ph = ", ".join(f":{k}" for k in sw_binds)
         rows = _sector_read(get_engine, f"""
-            SELECT /*+ MAX_EXECUTION_TIME(1800) */ stock_code, MAX(short_name) AS short_name
+            SELECT /*+ MAX_EXECUTION_TIME(1500) */ stock_code, MAX(short_name) AS short_name
             FROM qmt_industry_member_snapshot
             WHERE snapshot_date = (
                 SELECT MAX(snapshot_date) FROM qmt_industry_member_snapshot
-                WHERE snapshot_date <= :selected AND (industry_name IN ({c_ph}) OR industry_code IN ({sw_ph}))
+                WHERE snapshot_date <= :selected AND industry_code IN ({sw_ph})
             )
-              AND (industry_name IN ({c_ph}) OR industry_code IN ({sw_ph}))
+              AND industry_code IN ({sw_ph})
             GROUP BY stock_code LIMIT :limit
-        """, {**c_binds, **sw_binds, "selected": selected}, deadline=deadline, limit=3000, stage="qmt industry members")
+        """, {**sw_binds, "selected": selected}, deadline=deadline, limit=3000, stage="qmt industry members")
         if rows:
             return rows, "qmt_industry_member_snapshot"
         rows = _sector_read(get_engine, f"""
@@ -2122,34 +2204,37 @@ def _lookup_sector_members(kind: str, code: str, name: str, selected: str, *, no
             WHERE sw.industry_type = '申万一级' AND sw.industry_name IN ({c_ph})
             GROUP BY sw.stock_code LIMIT :limit
         """, c_binds, deadline=deadline, limit=3000, stage="sw industry members")
-        return rows, ("si_industry_sw" if rows else "unavailable")
-
-    for table, col, label in (
-        ("si_concept_constituent_east", "concept_code", "si_concept_constituent_east"),
-    ):
-        rows = _sector_read(get_engine, f"""
-            SELECT /*+ MAX_EXECUTION_TIME(1500) */ stock_code, MAX(short_name) AS short_name
-            FROM {table} WHERE {col} IN ({c_ph})
-            GROUP BY stock_code LIMIT :limit
-        """, c_binds, deadline=deadline, limit=3000, stage=label)
         if rows:
-            return rows, label
+            return rows, "si_industry_sw"
+        if re.fullmatch(r"BK[0-9]{4,8}", board_code):
+            bk_rows = _fetch_eastmoney_board_members(board_code, timeout=3.0)
+            if bk_rows:
+                return bk_rows, "eastmoney_board_directory"
+        return [], "unavailable"
 
     rows = _sector_read(get_engine, f"""
-        SELECT /*+ MAX_EXECUTION_TIME(1800) */ stock_code, MAX(short_name) AS short_name
+        SELECT /*+ MAX_EXECUTION_TIME(1200) */ stock_code, MAX(short_name) AS short_name
+        FROM si_concept_constituent_east WHERE concept_code IN ({c_ph})
+        GROUP BY stock_code LIMIT :limit
+    """, c_binds, deadline=deadline, limit=3000, stage="si_concept_constituent_east")
+    if rows:
+        return rows, "si_concept_constituent_east"
+
+    rows = _sector_read(get_engine, f"""
+        SELECT /*+ MAX_EXECUTION_TIME(1500) */ stock_code, MAX(short_name) AS short_name
         FROM qmt_concept_member_snapshot
         WHERE snapshot_date = (
             SELECT MAX(snapshot_date) FROM qmt_concept_member_snapshot
-            WHERE snapshot_date <= :selected AND (concept_name IN ({c_ph}) OR concept_code IN ({c_ph}))
+            WHERE snapshot_date <= :selected AND concept_code IN ({c_ph})
         )
-          AND (concept_name IN ({c_ph}) OR concept_code IN ({c_ph}))
+          AND concept_code IN ({c_ph})
         GROUP BY stock_code LIMIT :limit
     """, {**c_binds, "selected": selected}, deadline=deadline, limit=3000, stage="qmt concept members")
     if rows:
         return rows, "qmt_concept_member_snapshot"
 
     rows = _sector_read(get_engine, f"""
-        SELECT /*+ MAX_EXECUTION_TIME(1500) */ ce.stock_code, COALESCE(MAX(ac.short_name), ce.stock_code) AS short_name
+        SELECT /*+ MAX_EXECUTION_TIME(1200) */ ce.stock_code, COALESCE(MAX(ac.short_name), ce.stock_code) AS short_name
         FROM si_stock_concept_east ce
         LEFT JOIN si_all_code ac ON ac.stock_code = ce.stock_code
         WHERE ce.name IN ({c_ph})
@@ -2159,7 +2244,7 @@ def _lookup_sector_members(kind: str, code: str, name: str, selected: str, *, no
         return rows, "si_stock_concept_east"
 
     rows = _sector_read(get_engine, f"""
-        SELECT /*+ MAX_EXECUTION_TIME(1500) */ sp.stock_code, COALESCE(MAX(ac.short_name), sp.stock_code) AS short_name
+        SELECT /*+ MAX_EXECUTION_TIME(1200) */ sp.stock_code, COALESCE(MAX(ac.short_name), sp.stock_code) AS short_name
         FROM si_stock_plate_east sp
         LEFT JOIN si_all_code ac ON ac.stock_code = sp.stock_code
         WHERE sp.plate_type = '概念' AND sp.plate_name IN ({c_ph})
@@ -2169,13 +2254,20 @@ def _lookup_sector_members(kind: str, code: str, name: str, selected: str, *, no
         return rows, "si_stock_plate_east"
 
     rows = _sector_read(get_engine, f"""
-        SELECT /*+ MAX_EXECUTION_TIME(1500) */ ct.stock_code, MAX(ct.short_name) AS short_name
+        SELECT /*+ MAX_EXECUTION_TIME(1200) */ ct.stock_code, MAX(ct.short_name) AS short_name
         FROM si_concept_constituent_ths ct
         JOIN si_concept_code_ths cc ON ct.query_key = cc.index_code AND ct.query_type = 'index_code'
         WHERE cc.name IN ({c_ph})
         GROUP BY ct.stock_code LIMIT :limit
     """, c_binds, deadline=deadline, limit=3000, stage="ths concept members")
-    return rows, ("si_concept_constituent_ths" if rows else "unavailable")
+    if rows:
+        return rows, "si_concept_constituent_ths"
+
+    if re.fullmatch(r"BK[0-9]{4,8}", board_code):
+        bk_rows = _fetch_eastmoney_board_members(board_code, timeout=3.0)
+        if bk_rows:
+            return bk_rows, "eastmoney_board_directory"
+    return [], "unavailable"
 
 
 @router.get("/monitor/sector-members")
