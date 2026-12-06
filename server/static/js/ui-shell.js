@@ -24,6 +24,7 @@
             items: [
                 { id: 'workbench', label: 'A股大看板', keep: true, keywords: '首页 总览 看板 日历 更新时间流' },
                 { id: 'intraday-flow', label: '盘中资金轮动', keep: true, keywords: '资金 分时 板块 轮动 脉冲 接力' },
+                { id: 'market-overview', label: '行情概览', keywords: '行情概览 指数 涨跌分布 情绪 涨停梯队 持仓风险 我的策略票池 做T预警' },
                 { id: 'early-briefing', label: '盘前早报', keywords: '早报 盘前 计划' },
                 { id: 'trading-day', label: '今日看盘', keywords: '看盘 阶段 观察' },
                 { id: 'command', label: '智能决策', keywords: '决策 指挥' },
