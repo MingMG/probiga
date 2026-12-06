@@ -19,6 +19,7 @@ from server.ai_bridge.research import (
     ResearchBridgeError, claim_research, progress_research,
     complete_research, research_state, get_research_engine,
 )
+from server.ai_bridge.stock_context import build_stock_expectation_context
 from server.api.routers._engine import get_engine
 from server.common.config import get_ai_bridge_config
 
@@ -43,14 +44,14 @@ class WorkerClaim(BaseModel):
 
 class WorkerProgress(BaseModel):
     worker_id: str = Field(min_length=1, max_length=120)
-    provider_attempt: Literal["codex_gpt", "deepseek_web"]
+    provider_attempt: Literal["antigravity_agy", "codex_gpt", "deepseek_web"]
 
 
 class WorkerComplete(BaseModel):
     worker_id: str = Field(min_length=1, max_length=120)
     status: Literal["completed", "failed"]
     answer: str | None = Field(default=None, max_length=200000)
-    source: Literal["codex_gpt", "deepseek_web"] | None = None
+    source: Literal["antigravity_agy", "codex_gpt", "deepseek_web"] | None = None
     source_label: str | None = Field(default=None, max_length=80)
     error_message: str | None = Field(default=None, max_length=1000)
 
@@ -114,11 +115,17 @@ def worker_claim(
     x_probiga_ai_bridge_token: str | None = Header(default=None),
 ):
     config = _require_worker_token(x_probiga_ai_bridge_token)
+    engine = get_engine()
     job = claim_job(
-        get_engine(),
+        engine,
         worker_id=payload.worker_id,
         lease_seconds=int(config["lease_seconds"]),
     )
+    if job is not None and job.get("channel") == "stock":
+        try:
+            job["stock_context"] = build_stock_expectation_context(engine, str(job.get("question") or ""))
+        except Exception:
+            job["stock_context"] = None
     return {"status": "ok", "job": job}
 
 

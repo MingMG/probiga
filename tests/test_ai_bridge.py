@@ -135,7 +135,97 @@ def test_worker_endpoints_have_separate_public_gate():
 
 def test_frontend_displays_source_and_never_injects_answer_html():
     script = (ROOT / "server" / "static" / "js" / "ai-chat.js").read_text(encoding="utf-8")
+    assert "Antigravity" in script
     assert "GPT（Codex）" in script
     assert "DeepSeek 网页" in script
     assert "answer.textContent" in script
     assert "answer.innerHTML" not in script
+
+
+def test_stock_claim_attaches_live_stock_context_and_supports_antigravity_source(monkeypatch, tmp_path):
+    from sqlalchemy import text
+    import json
+
+    client, engine = _client(monkeypatch, tmp_path)
+    worker_headers = {"X-ProBigA-AI-Bridge-Token": "bridge-secret"}
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("CREATE TABLE si_all_code (stock_code TEXT, short_name TEXT)"))
+            conn.execute(text("INSERT INTO si_all_code VALUES ('300133', '华策影视')"))
+            conn.execute(text(
+                "CREATE TABLE sm_stock_current (stock_code TEXT, short_name TEXT, price REAL, "
+                "`change` REAL, change_pct REAL, volume REAL, amount REAL, snapshot_at TEXT, data_source TEXT)"
+            ))
+            conn.execute(text(
+                "INSERT INTO sm_stock_current VALUES "
+                "('300133', '华策影视', 7.80, -0.48, -5.80, 993033, 807184800, '2026-12-04 15:00:00', 'gj_big_qmt_inner')"
+            ))
+            conn.execute(text(
+                "CREATE TABLE sm_stock_kline (stock_code TEXT, trade_date TEXT, k_type INT, adjust_type INT, "
+                "open REAL, high REAL, low REAL, close REAL, change_pct REAL, volume REAL, amount REAL)"
+            ))
+            conn.execute(text(
+                "INSERT INTO sm_stock_kline VALUES "
+                "('300133', '2026-12-04', 1, 0, 8.20, 8.31, 7.75, 7.80, -5.80, 99303300, 807184800)"
+            ))
+            conn.execute(text(
+                "CREATE TABLE st_screener_saved (name TEXT, definition_json TEXT)"
+            ))
+            conn.execute(
+                text("INSERT INTO st_screener_saved VALUES ('__mirror_sim_challenge__', :payload)"),
+                {"payload": json.dumps({
+                    "cash": 61282.37,
+                    "positions": [{"stock_code": "300133", "stock_name": "华策影视", "shares": 9400, "cost_price": 9.713, "rule": "守 7.75，反抽 8.50 减压"}],
+                }, ensure_ascii=False)},
+            )
+
+        submitted = client.post(
+            "/api/ai-bridge/questions",
+            json={"channel": "stock", "question": "华策影视明天高开还是低开怎么应对？"},
+        )
+        assert submitted.status_code == 202
+        request_id = submitted.json()["job"]["request_id"]
+
+        claimed = client.post(
+            "/api/ai-bridge/worker/claim",
+            headers=worker_headers,
+            json={"worker_id": "agy-worker-1"},
+        )
+        assert claimed.status_code == 200
+        job = claimed.json()["job"]
+        ctx = job["stock_context"]
+        assert ctx["stock_code"] == "300133"
+        assert ctx["stock_name"] == "华策影视"
+        assert ctx["quote"]["price"] == 7.8
+        assert ctx["quote"]["vwap"] == 8.128
+        assert len(ctx["daily_kline"]) == 1
+        assert ctx["mirror_sim"]["shares"] == 9400
+        assert ctx["mirror_sim"]["cost_price"] == 9.713
+        assert "capital_flow" in ctx["missing_sections"]
+
+        assert client.post(
+            f"/api/ai-bridge/worker/{request_id}/progress",
+            headers=worker_headers,
+            json={"worker_id": "agy-worker-1", "provider_attempt": "antigravity_agy"},
+        ).status_code == 200
+
+        assert client.post(
+            f"/api/ai-bridge/worker/{request_id}/complete",
+            headers=worker_headers,
+            json={
+                "worker_id": "agy-worker-1",
+                "status": "completed",
+                "answer": "一、盘面事实：现价7.80，黄线8.128。",
+                "source": "antigravity_agy",
+                "source_label": "Antigravity",
+            },
+        ).status_code == 200
+
+        fetched = client.get(f"/api/ai-bridge/questions/{request_id}").json()["job"]
+        assert fetched["source"] == "antigravity_agy"
+        assert fetched["source_label"] == "Antigravity"
+        assert fetched["status"] == "completed"
+    finally:
+        client.close()
+        engine.dispose()
+        get_settings.cache_clear()

@@ -44,12 +44,15 @@
     if (job.status === 'completed') {
       return {
         code: job.source || 'waiting',
-        label: job.source_label || ({deepseek_web:'DeepSeek 网页',codex_gpt:'GPT（Codex）'}[job.source]) || '来源未确认',
-        state: '回答已完成，请结合来源和证据日期核对'
+        label: job.source_label || ({antigravity_agy:'Antigravity',deepseek_web:'DeepSeek 网页',codex_gpt:'GPT（Codex）'}[job.source]) || '来源未确认',
+        state: '回答已完成，请结合系统行情和证据日期核对'
       };
     }
     if (job.status === 'failed') {
       return { code: 'failed', label: '未产生回答', state: '本次未取得答案，可重新提交；详细原因见诊断' };
+    }
+    if (job.provider_attempt === 'antigravity_agy') {
+      return { code: 'antigravity_agy', label: '正在回答：Antigravity', state: 'Antigravity 正在结合系统行情与持仓推演预期' };
     }
     if (job.provider_attempt === 'deepseek_web') {
       return { code: 'deepseek_web', label: '正在尝试：DeepSeek 网页', state: '正在等待回答' };
@@ -60,7 +63,7 @@
     if (job.status === 'processing') {
       return { code: 'waiting', label: '正在处理', state: '正在确认可用的回答来源' };
     }
-    return { code: 'waiting', label: '等待回答', state: '问题已提交，正在排队处理' };
+    return { code: 'waiting', label: '等待回答', state: '问题已提交，正在等待本机 Antigravity 桥接拉单' };
   }
 
   function diagnosticText(job) {
@@ -233,7 +236,7 @@
     var question = params.get('question') || '';
     var rawCode = String(params.get('stock_code') || '').trim().split('.')[0];
     var code = targetChannel === 'stock' && /^\d{6}$/.test(rawCode) ? rawCode : '';
-    if (code && !question.trim()) question = '请分析 '+code+'。请分别列出：可核实的事实及来源与截止日期、研究观点及反方证据、仍待验证的条件。缺失证据请明确标注。';
+    if (code && !question.trim()) question = '请结合系统最新行情、量价资金、公告和我的持仓，推演 ' + code + ' 接下来的预期情景（高开/平开/低开分别怎么应对）、关键支撑压力位与失效条件。';
     else if (code && question.indexOf(code) < 0) question = '研究对象：'+code+'\n'+question;
     return {stockCode:code, question:question.slice(0,8000)};
   }
@@ -241,6 +244,8 @@
   function applyPrefill() {
     var prefill = prefillFromSearch(window.location.search, channel);
     if (prefill.question) input.value = prefill.question;
+    var quickStock = document.getElementById('quickStockInput');
+    if (quickStock && prefill.stockCode) quickStock.value = prefill.stockCode;
     var context = document.getElementById('stockContext');
     var contextLink = document.getElementById('stockContextLink');
     if (context && contextLink && prefill.stockCode) {
@@ -249,6 +254,30 @@
       contextLink.href = '/?tab=workbench&stock_code='+encodeURIComponent(prefill.stockCode);
     }
     if (prefill.question) document.getElementById('inputHint').textContent = '问题已预填，请核对后发送';
+  }
+
+  function bindQuickTemplates() {
+    var quickStock = document.getElementById('quickStockInput');
+    var chips = document.querySelectorAll('.expect-chip[data-template]');
+    if (!chips.length) return;
+    chips.forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var target = (quickStock && quickStock.value ? quickStock.value.trim() : '');
+        var label = target || '这只股票';
+        var tpl = btn.dataset.template;
+        if (tpl === 'outlook') {
+          input.value = '请结合系统最新行情、近10日量价、资金流与公告，推演 ' + label + ' 明日/盘中的高开、平开、低开 3 种情景预期及应对节奏。';
+        } else if (tpl === 'levels') {
+          input.value = '请基于当前价格、分时黄线和近期高低点，梳理 ' + label + ' 的关键支撑位、压力位、低吸观察区与止损失效位。';
+        } else if (tpl === 'holding') {
+          input.value = '请结合我当前的持仓成本/仓位和最新盘面，评估 ' + label + ' 是继续格局、反抽减压还是破位止损，给出分档触发价。';
+        } else if (tpl === 'reset') {
+          input.value = '[新对话] ' + (target ? ('围绕 ' + target + ' 重新开始预期推演：') : '');
+        }
+        resizeInput();
+        input.focus();
+      });
+    });
   }
 
   form.addEventListener('submit', function (event) {
@@ -286,6 +315,7 @@
   });
 
   applyPrefill();
+  bindQuickTemplates();
   resizeInput();
   loadHistory();
 })();
