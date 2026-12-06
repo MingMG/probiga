@@ -60,10 +60,13 @@ _SCREENER_FILTER_KEYS = frozenset(
         "min_boards",
         "min_change",
         "min_flow",
+        "min_prev_change",
         "min_score",
         "min_turnover",
+        "min_upper_shadow_pct",
         "minimum_active_members",
         "new_high_pct",
+        "probe_vol_ratio",
         "trend_days",
         "vol_boost",
         "vol_ratio_max",
@@ -104,6 +107,27 @@ PRESETS: tuple[dict[str, Any], ...] = (
         "category": "反转",
         "description": "靠近阶段低位、出现放量和止跌反弹迹象。",
         "defaults": {"low_lookback": 20, "max_from_low": 0.05, "vol_boost": 1.5, "min_change": 3, "max_change": 20},
+    },
+    {
+        "key": "bottom_volume_probe",
+        "name": "底部放量试盘",
+        "mode": "bottom_volume_probe",
+        "category": "反转",
+        "description": "长期空头缩量筑底后，昨日放量一阳穿多线启动，今日跳空/爆巨量顶压力位收长上影（仙人指路/避雷针分歧观察，次日回踩不破或反包确认，绝不当日追高）。",
+        "defaults": {
+            "min_prev_change": 5.0,
+            "vol_boost": 1.5,
+            "probe_vol_ratio": 1.3,
+            "min_upper_shadow_pct": 2.5,
+        },
+    },
+    {
+        "key": "theme_ignition_relay",
+        "name": "主线发酵与次日接力",
+        "mode": "theme_ignition_relay",
+        "category": "主线",
+        "description": "捕捉申万二级板块首日群体放量共振（≥3只成交≥5亿且大涨≥5%），并优先筛选前1-2日已发酵主线中今日分歧换手（-5.5%~+6.5%、非一字板）的次日接力二买标的。",
+        "defaults": {},
     },
     {
         "key": "capital_support",
@@ -900,6 +924,8 @@ def _apply_filters(
 
         matched: list[str] = []
         for key, label in (
+            ("probe_stage", "底部放量试盘"),
+            ("theme_role", "主线发酵接力"),
             ("change_pct", "涨跌幅"), ("turnover_ratio", "换手率"),
             ("main_net_inflow", "主力净流入"), ("vol_ratio", "量能"),
             ("above_ma5_days", "趋势持续"), ("boards", "连板"),
@@ -907,7 +933,7 @@ def _apply_filters(
         ):
             value = row.get(key)
             if value is not None and value is not False:
-                matched.append(label)
+                matched.append(str(value) if key in ("probe_stage", "theme_role") else label)
         if not matched:
             matched.append("预设条件")
         row = dict(row)
@@ -916,7 +942,7 @@ def _apply_filters(
             "stock_name": name,
             "score": source_score,
             "matched_conditions": matched,
-            "explanation": "、".join(matched),
+            "explanation": str(row.get("pattern_summary") or "、".join(matched)),
             "signal_status": row.get("signal_status") or row.get("recommend_status") or "WATCH",
             "risk_level": row.get("event_risk_level") or "UNKNOWN",
             "decision_scope": "PRODUCTION_SELECTION_ADVISORY",
@@ -1106,33 +1132,58 @@ def _run_preset(request: ScreenerRunRequest, target_date: str) -> dict[str, Any]
         raise HTTPException(status_code=400, detail=f"未知选股预设: {request.preset}")
     if preset["mode"] == "intraday_sector":
         return _run_intraday_sector(request, target_date, preset)
-    from server.api.routers.hot_data import screen_stocks as legacy_screen_stocks
-
     defaults = dict(preset.get("defaults") or {})
     filters = request.filters or {}
     scan_limit = max(_FULL_MARKET_SCAN_LIMIT, request.top * 20)
-    result = legacy_screen_stocks(
-        mode=preset["mode"],
-        trade_date=target_date,
-        top=scan_limit,
-        min_change=float(filters.get("min_change", defaults.get("min_change", 0))),
-        max_change=float(filters.get("max_change", defaults.get("max_change", 20))),
-        min_turnover=float(filters.get("min_turnover", defaults.get("min_turnover", 0))),
-        min_main_flow=float(filters.get("min_flow", defaults.get("min_main_flow", 1_000_000))),
-        min_boards=int(filters.get("min_boards", defaults.get("min_boards", 2))),
-        max_boards=int(filters.get("max_boards", defaults.get("max_boards", 5))),
-        vol_boost=float(filters.get("vol_boost", defaults.get("vol_boost", 1.2))),
-        max_from_low=float(filters.get("max_from_low", defaults.get("max_from_low", 0.08))),
-        low_lookback=int(filters.get("low_lookback", defaults.get("low_lookback", 20))),
-        min_chg_trend=float(filters.get("min_change", defaults.get("min_chg_trend", -1))),
-        limit_pct=float(filters.get("limit_pct", defaults.get("limit_pct", 9.5))),
-        trend_days=int(filters.get("trend_days", defaults.get("trend_days", 5))),
-        ma_slope_min=float(filters.get("ma_slope_min", defaults.get("ma_slope_min", 0.2))),
-        vol_ratio_min=float(filters.get("vol_ratio_min", defaults.get("vol_ratio_min", 0.5))),
-        vol_ratio_max=float(filters.get("vol_ratio_max", defaults.get("vol_ratio_max", 3.0))),
-        max_60d_gain=float(filters.get("max_60d_gain", defaults.get("max_60d_gain", 200.0))),
-        new_high_pct=float(filters.get("new_high_pct", defaults.get("new_high_pct", 0.90))),
-    )
+    if preset["mode"] in {"bottom_volume_probe", "theme_ignition_relay"}:
+        from server.engine.pattern_screener import (
+            scan_bottom_volume_probe,
+            scan_theme_ignition_relay,
+        )
+
+        if preset["mode"] == "bottom_volume_probe":
+            result = scan_bottom_volume_probe(
+                get_engine(),
+                trade_date=target_date,
+                top=max(100, request.top * 3),
+                min_prev_change=float(filters.get("min_prev_change", defaults.get("min_prev_change", 5.0))),
+                vol_boost=float(filters.get("vol_boost", defaults.get("vol_boost", 1.5))),
+                probe_vol_ratio=float(filters.get("probe_vol_ratio", defaults.get("probe_vol_ratio", 1.3))),
+                min_upper_shadow_pct=float(filters.get("min_upper_shadow_pct", defaults.get("min_upper_shadow_pct", 2.5))),
+                exclude_st=bool(filters.get("exclude_st", True)),
+            )
+        else:
+            result = scan_theme_ignition_relay(
+                get_engine(),
+                trade_date=target_date,
+                top=max(100, request.top * 3),
+                exclude_st=bool(filters.get("exclude_st", True)),
+            )
+    else:
+        from server.api.routers.hot_data import screen_stocks as legacy_screen_stocks
+
+        result = legacy_screen_stocks(
+            mode=preset["mode"],
+            trade_date=target_date,
+            top=scan_limit,
+            min_change=float(filters.get("min_change", defaults.get("min_change", 0))),
+            max_change=float(filters.get("max_change", defaults.get("max_change", 20))),
+            min_turnover=float(filters.get("min_turnover", defaults.get("min_turnover", 0))),
+            min_main_flow=float(filters.get("min_flow", defaults.get("min_main_flow", 1_000_000))),
+            min_boards=int(filters.get("min_boards", defaults.get("min_boards", 2))),
+            max_boards=int(filters.get("max_boards", defaults.get("max_boards", 5))),
+            vol_boost=float(filters.get("vol_boost", defaults.get("vol_boost", 1.2))),
+            max_from_low=float(filters.get("max_from_low", defaults.get("max_from_low", 0.08))),
+            low_lookback=int(filters.get("low_lookback", defaults.get("low_lookback", 20))),
+            min_chg_trend=float(filters.get("min_change", defaults.get("min_chg_trend", -1))),
+            limit_pct=float(filters.get("limit_pct", defaults.get("limit_pct", 9.5))),
+            trend_days=int(filters.get("trend_days", defaults.get("trend_days", 5))),
+            ma_slope_min=float(filters.get("ma_slope_min", defaults.get("ma_slope_min", 0.2))),
+            vol_ratio_min=float(filters.get("vol_ratio_min", defaults.get("vol_ratio_min", 0.5))),
+            vol_ratio_max=float(filters.get("vol_ratio_max", defaults.get("vol_ratio_max", 3.0))),
+            max_60d_gain=float(filters.get("max_60d_gain", defaults.get("max_60d_gain", 200.0))),
+            new_high_pct=float(filters.get("new_high_pct", defaults.get("new_high_pct", 0.90))),
+        )
     data_date = _clean_date(result.get("data_date") or result.get("date") or target_date)
     rows = _enrich_selector_evidence(
         result.get("data") or [],
@@ -2651,3 +2702,78 @@ def screener_mirror_sim_save(request: MirrorSimPayload):
                 {"k": _MIRROR_SIM_KEY, "d": definition_json},
             )
     return screener_mirror_sim_get()
+
+
+_PATTERN_SCAN_CACHE: dict[tuple[str, str, int], tuple[float, dict[str, Any]]] = {}
+_PATTERN_SCAN_TTL_SECONDS = 300.0
+
+
+@router.get("/screener/pattern-scan")
+def screener_pattern_scan(
+    preset: str = Query(default="bottom_volume_probe"),
+    trade_date: str = Query(default=""),
+    top: int = Query(default=30, ge=1, le=100),
+    refresh: bool = Query(default=False),
+):
+    """Fast read-only scan for bottom_volume_probe and theme_ignition_relay (advisory only)."""
+    if preset not in {"bottom_volume_probe", "theme_ignition_relay"}:
+        raise HTTPException(status_code=400, detail="pattern-scan 仅支持 bottom_volume_probe 或 theme_ignition_relay")
+    requested = _clean_date(trade_date)
+    cache_key = (preset, requested, int(top))
+    now_ts = datetime.now().timestamp()
+    if not refresh:
+        cached = _PATTERN_SCAN_CACHE.get(cache_key)
+        if cached and (now_ts - cached[0]) <= _PATTERN_SCAN_TTL_SECONDS:
+            return cached[1]
+    from server.engine.pattern_screener import (
+        scan_bottom_volume_probe,
+        scan_theme_ignition_relay,
+    )
+
+    preset_meta = PRESET_MAP[preset]
+    try:
+        raw = (
+            scan_bottom_volume_probe(get_engine(), trade_date=requested, top=top)
+            if preset == "bottom_volume_probe"
+            else scan_theme_ignition_relay(get_engine(), trade_date=requested, top=top)
+        )
+        rows = raw.get("data") or []
+        for idx, row in enumerate(rows, 1):
+            row["rank"] = idx
+            row.setdefault("matched_conditions", [row.get("probe_stage") or row.get("theme_role") or preset_meta["name"]])
+            row.setdefault("explanation", row.get("pattern_summary") or "")
+            row.setdefault("action", "WATCH")
+            row.setdefault("actionable", False)
+            row.setdefault("portfolio_eligible", False)
+        payload: dict[str, Any] = {
+            "status": "ok" if raw.get("freshness") != "unavailable" else "degraded",
+            "preset": preset_meta,
+            "requested_date": raw.get("requested_date") or requested,
+            "data_date": raw.get("data_date") or "",
+            "freshness": raw.get("freshness") or "exact",
+            "source": "pattern_screener_live_readonly",
+            "decision_scope": "PRODUCTION_SELECTION_ADVISORY",
+            "actionable_output_allowed": False,
+            "themes": raw.get("themes"),
+            "data": rows,
+            "total": len(rows),
+            "stats": {"input_count": len(rows), "result_count": len(rows), "scan_limit": len(rows)},
+            "error": raw.get("note") or "",
+        }
+        _PATTERN_SCAN_CACHE[cache_key] = (now_ts, payload)
+        return payload
+    except Exception as exc:
+        logger.warning("pattern-scan failed for %s: %s", preset, exc)
+        return {
+            "status": "degraded",
+            "preset": preset_meta,
+            "requested_date": requested,
+            "data_date": "",
+            "freshness": "unavailable",
+            "source": "pattern_screener_live_readonly",
+            "decision_scope": "PRODUCTION_SELECTION_ADVISORY",
+            "actionable_output_allowed": False,
+            "data": [],
+            "total": 0,
+            "error": str(exc)[:240],
+        }

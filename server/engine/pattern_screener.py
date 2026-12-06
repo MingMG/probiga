@@ -1,0 +1,631 @@
+# -*- coding: utf-8 -*-
+"""Calibrated chart-pattern and theme-relay screeners.
+
+Both scanners are strictly read-only research tools that operate on historical
+as-of K-line/flow facts (`trade_date <= requested_date`) without lookahead and
+never authorize automated orders.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from datetime import date, timedelta
+import re
+from typing import Any
+
+from sqlalchemy import text
+from sqlalchemy.engine import Engine
+
+_A_SHARE_RE = re.compile(r"^(?:00|30|60|68|92)[0-9]{4}$")
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    try:
+        num = float(value)
+        return num if num == num else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _limit_up_threshold(code: str) -> float:
+    if code.startswith(("30", "68")):
+        return 19.6
+    if code.startswith("92"):
+        return 29.5
+    return 9.6
+
+
+def _is_st_name(name: str) -> bool:
+    norm = str(name or "").lower().replace(" ", "")
+    return "st" in norm or "退" in str(name or "")
+
+
+def _recent_trade_dates(engine: Engine, as_of_date: str, count: int) -> list[str]:
+    requested = str(as_of_date or "").strip()[:10]
+    with engine.connect() as conn:
+        # Fast path: 000001 index dates (tiny table, instant).
+        try:
+            where = "AND trade_date <= :d" if requested else ""
+            params = {"d": requested, "lim": count} if requested else {"lim": count}
+            rows = conn.execute(
+                text(
+                    f"SELECT trade_date FROM sm_index_kline "
+                    f"WHERE index_code = '000001' {where} "
+                    f"ORDER BY trade_date DESC LIMIT :lim"
+                ),
+                params,
+            ).fetchall()
+            dates = [str(r[0])[:10] for r in rows if r and r[0]]
+            if len(dates) >= count:
+                return dates
+        except Exception:
+            pass
+
+        # Fallback (e.g. SQLite tests or index table empty): walk sm_stock_kline via bounded window.
+        dates = []
+        cursor = requested
+        for _ in range(count):
+            if cursor:
+                row = conn.execute(
+                    text(
+                        "SELECT trade_date FROM sm_stock_kline "
+                        "WHERE k_type = 1 AND adjust_type = 0 AND trade_date <= :d "
+                        "ORDER BY trade_date DESC LIMIT 1"
+                    ),
+                    {"d": cursor},
+                ).first()
+            else:
+                row = conn.execute(
+                    text(
+                        "SELECT trade_date FROM sm_stock_kline "
+                        "WHERE k_type = 1 AND adjust_type = 0 "
+                        "ORDER BY trade_date DESC LIMIT 1"
+                    )
+                ).first()
+            if not row or not row[0]:
+                break
+            found = str(row[0])[:10]
+            dates.append(found)
+            cursor = (date.fromisoformat(found) - timedelta(days=1)).isoformat()
+        return dates
+
+
+def _sql_in(prefix: str, values: list[str]) -> tuple[str, dict[str, Any]]:
+    placeholders = []
+    params: dict[str, Any] = {}
+    for idx, val in enumerate(values):
+        key = f"{prefix}_{idx}"
+        placeholders.append(f":{key}")
+        params[key] = val
+    return ",".join(placeholders), params
+
+
+def _load_short_names(engine: Engine) -> dict[str, str]:
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(text("SELECT stock_code, short_name FROM si_all_code")).mappings().all()
+        return {
+            str(r["stock_code"]).strip().zfill(6): str(r["short_name"] or "").strip()
+            for r in rows
+            if r.get("stock_code")
+        }
+    except Exception:
+        return {}
+
+
+def _load_sw_l2_map(engine: Engine) -> dict[str, str]:
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    "SELECT stock_code, industry_name FROM si_industry_sw "
+                    "WHERE industry_type = '申万二级'"
+                )
+            ).mappings().all()
+        return {
+            str(r["stock_code"]).strip().zfill(6): str(r["industry_name"] or "").strip()
+            for r in rows
+            if r.get("stock_code") and r.get("industry_name")
+        }
+    except Exception:
+        return {}
+
+
+def _load_flow_for_codes(engine: Engine, trade_date: str, codes: list[str]) -> dict[str, float]:
+    if not codes or not trade_date:
+        return {}
+    ph, params = _sql_in("fl", codes)
+    params["d"] = trade_date
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    f"SELECT stock_code, main_net_inflow "
+                    f"FROM sm_stock_capital_flow_daily "
+                    f"WHERE trade_date = :d AND stock_code IN ({ph})"
+                ),
+                params,
+            ).mappings().all()
+        return {
+            str(r["stock_code"]).strip().zfill(6): _safe_float(r.get("main_net_inflow"))
+            for r in rows
+        }
+    except Exception:
+        return {}
+
+
+def scan_bottom_volume_probe(
+    engine: Engine,
+    trade_date: str = "",
+    *,
+    top: int = 100,
+    min_prev_change: float = 5.0,
+    vol_boost: float = 1.5,
+    probe_vol_ratio: float = 1.3,
+    min_upper_shadow_pct: float = 2.5,
+    exclude_st: bool = True,
+) -> dict[str, Any]:
+    """Scan for: bearish low base -> T-1 volume multi-MA breakout -> T0 massive-volume upper-shadow probe."""
+    requested = str(trade_date or "").strip()[:10]
+    dates = _recent_trade_dates(engine, requested, 2)
+    if len(dates) < 2:
+        return {
+            "mode": "bottom_volume_probe",
+            "requested_date": requested,
+            "data_date": dates[0] if dates else "",
+            "date": dates[0] if dates else "",
+            "freshness": "unavailable",
+            "data": [],
+            "total": 0,
+            "note": "日线数据不足两个交易日",
+        }
+    d0, d1 = dates[0], dates[1]
+    freshness = "exact" if (not requested or d0 == requested) else "fallback"
+
+    with engine.connect() as conn:
+        k0_rows = conn.execute(
+            text(
+                "SELECT stock_code, open, high, low, close, change_pct, volume, amount, turnover_ratio "
+                "FROM sm_stock_kline WHERE trade_date = :d0 AND k_type = 1 AND adjust_type = 0"
+            ),
+            {"d0": d0},
+        ).mappings().all()
+        k1_rows = conn.execute(
+            text(
+                "SELECT stock_code, open, high, low, close, change_pct, volume, amount "
+                "FROM sm_stock_kline WHERE trade_date = :d1 AND k_type = 1 AND adjust_type = 0"
+            ),
+            {"d1": d1},
+        ).mappings().all()
+
+    names = _load_short_names(engine)
+    k1_map = {str(r["stock_code"]).strip().zfill(6): r for r in k1_rows}
+    pre: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
+
+    for r0 in k0_rows:
+        code = str(r0["stock_code"] or "").strip().zfill(6)
+        if not _A_SHARE_RE.fullmatch(code):
+            continue
+        name = names.get(code) or code
+        if exclude_st and _is_st_name(name):
+            continue
+        r1 = k1_map.get(code)
+        if not r1:
+            continue
+        o1, c1 = _safe_float(r1["open"]), _safe_float(r1["close"])
+        chg1, v1 = _safe_float(r1["change_pct"]), _safe_float(r1["volume"])
+        o0, h0, l0, c0 = (
+            _safe_float(r0["open"]),
+            _safe_float(r0["high"]),
+            _safe_float(r0["low"]),
+            _safe_float(r0["close"]),
+        )
+        v0 = _safe_float(r0["volume"])
+        if c1 <= 0 or c0 <= 0 or v1 <= 0 or v0 <= 0:
+            continue
+        if chg1 < min_prev_change or c1 <= o1:
+            continue
+        if v0 < v1 * probe_vol_ratio:
+            continue
+        upper0 = h0 - max(o0, c0)
+        body0 = abs(c0 - o0)
+        if upper0 / c0 < (min_upper_shadow_pct / 100.0):
+            continue
+        if upper0 < max(body0 * 0.8, c0 * 0.015):
+            continue
+        if c0 < (o1 + c1) / 2.0:
+            continue
+        pre.append((code, name, dict(r0), dict(r1)))
+
+    if not pre:
+        return {
+            "mode": "bottom_volume_probe",
+            "requested_date": requested or d0,
+            "data_date": d0,
+            "date": d0,
+            "prev_date": d1,
+            "freshness": freshness,
+            "data": [],
+            "total": 0,
+        }
+
+    codes = [x[0] for x in pre]
+    start_date = (date.fromisoformat(d0) - timedelta(days=235)).isoformat()
+    ph, hparams = _sql_in("bp", codes)
+    hparams.update({"s": start_date, "d0": d0})
+    with engine.connect() as conn:
+        hist_rows = conn.execute(
+            text(
+                f"SELECT /*+ MAX_EXECUTION_TIME(15000) INDEX(sm_stock_kline idx_kline_code_type_date) */ "
+                f"stock_code, trade_date, open, high, low, close, volume "
+                f"FROM sm_stock_kline "
+                f"WHERE stock_code IN ({ph}) AND k_type = 1 AND adjust_type = 0 "
+                f"AND trade_date BETWEEN :s AND :d0 "
+                f"ORDER BY stock_code, trade_date DESC"
+            ),
+            hparams,
+        ).mappings().all()
+
+    by_code: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in hist_rows:
+        by_code[str(row["stock_code"]).strip().zfill(6)].append(dict(row))
+
+    flow_map = _load_flow_for_codes(engine, d0, codes)
+    sw_map = _load_sw_l2_map(engine)
+    matched: list[dict[str, Any]] = []
+
+    for code, name, r0, r1 in pre:
+        bars = by_code.get(code) or []
+        if len(bars) < 62:
+            continue
+        closes = [_safe_float(x["close"]) for x in bars]
+        lows = [_safe_float(x["low"]) for x in bars]
+        vols = [_safe_float(x["volume"]) for x in bars]
+
+        ma5_1 = sum(closes[1:6]) / 5.0
+        ma10_1 = sum(closes[1:11]) / 10.0
+        ma20_1 = sum(closes[1:21]) / 20.0
+        ma30_1 = sum(closes[1:31]) / 30.0
+        ma60_1 = sum(closes[1:61]) / 60.0
+        ma20_2 = sum(closes[2:22]) / 20.0
+        ma60_2 = sum(closes[2:62]) / 60.0
+        ma120_0 = sum(closes[0:120]) / 120.0 if len(closes) >= 120 else None
+
+        low_15 = min(lows[1:min(16, len(lows))])
+        low_60 = min(lows[1:min(61, len(lows))])
+        if low_60 <= 0 or low_15 > low_60 * 1.06:
+            continue
+
+        depressed = (ma20_2 <= ma60_2 * 1.03) and (closes[2] <= ma60_2 * 1.04)
+        if ma120_0 is not None:
+            depressed = depressed and (ma60_2 <= ma120_0 * 1.05)
+        if not depressed:
+            continue
+
+        o1, c1 = _safe_float(r1["open"]), _safe_float(r1["close"])
+        if c1 < ma5_1 or c1 < ma10_1 or c1 < ma20_1:
+            continue
+        anchor_low = min(o1, closes[2])
+        crossed_mas = [
+            label
+            for label, mval in (
+                ("MA5", ma5_1),
+                ("MA10", ma10_1),
+                ("MA20", ma20_1),
+                ("MA30", ma30_1),
+                ("MA60", ma60_1),
+            )
+            if c1 >= mval and anchor_low <= mval * 1.015
+        ]
+        if len(crossed_mas) < 2:
+            continue
+
+        prior_vols = vols[2:22]
+        avg_v20 = sum(prior_vols) / len(prior_vols) if prior_vols else 0.0
+        prev_vol_ratio = (vols[1] / avg_v20) if avg_v20 > 0 else 0.0
+        if prev_vol_ratio < vol_boost:
+            continue
+
+        o0, h0, c0 = _safe_float(r0["open"]), _safe_float(r0["high"]), _safe_float(r0["close"])
+        t0_vs_t1_vol = vols[0] / vols[1] if vols[1] > 0 else 0.0
+        upper_shadow_pct = (h0 - max(o0, c0)) / c0 * 100.0
+        gap_pct = (o0 / c1 - 1.0) * 100.0
+        near_ma120 = ma120_0 is not None and h0 >= ma120_0 * 0.94
+        probe_stage = "顶半年线试盘" if near_ma120 else "放量长上影分歧"
+        breakout_mid = round((o1 + c1) / 2.0, 2)
+        confirm_low = breakout_mid
+        confirm_high = round(c1, 2)
+        invalidation_price = round(o1 + (c1 - o1) * 0.4, 2)
+
+        pattern_summary = (
+            f"{probe_stage}：昨+{_safe_float(r1['change_pct']):.1f}%({prev_vol_ratio:.1f}倍量穿{len(crossed_mas)}线)，"
+            f"今跳空{gap_pct:+.1f}%/再爆{t0_vs_t1_vol:.1f}倍量/上影{upper_shadow_pct:.1f}%；"
+            f"次日看回踩 {confirm_low:.2f}~{confirm_high:.2f} 缩量企稳或反包，破 {invalidation_price:.2f} 放弃"
+        )
+        matched.append(
+            {
+                "stock_code": code,
+                "short_name": name,
+                "stock_name": name,
+                "industry_name": sw_map.get(code, ""),
+                "close": round(c0, 2),
+                "price": round(c0, 2),
+                "change_pct": round(_safe_float(r0["change_pct"]), 2),
+                "turnover_ratio": round(_safe_float(r0.get("turnover_ratio")), 2) if r0.get("turnover_ratio") is not None else None,
+                "amount": round(_safe_float(r0.get("amount")), 2),
+                "main_net_inflow": flow_map.get(code),
+                "vol_ratio": round(t0_vs_t1_vol, 2),
+                "prev_change_pct": round(_safe_float(r1["change_pct"]), 2),
+                "prev_vol_ratio": round(prev_vol_ratio, 2),
+                "upper_shadow_pct": round(upper_shadow_pct, 2),
+                "gap_pct": round(gap_pct, 2),
+                "crossed_ma_count": len(crossed_mas),
+                "crossed_mas": crossed_mas,
+                "ma120": round(ma120_0, 2) if ma120_0 is not None else None,
+                "near_ma120": near_ma120,
+                "low_15d": round(low_15, 2),
+                "probe_stage": probe_stage,
+                "confirm_zone": f"{confirm_low:.2f}~{confirm_high:.2f}",
+                "invalidation_price": invalidation_price,
+                "pattern_summary": pattern_summary,
+                "pattern_hit": True,
+                "data_date": d0,
+            }
+        )
+
+    matched.sort(
+        key=lambda x: (
+            1 if x["near_ma120"] else 0,
+            1 if x["crossed_ma_count"] >= 3 else 0,
+            1 if x["gap_pct"] > 0 else 0,
+            round(x["vol_ratio"] * x["prev_vol_ratio"], 2),
+            x["amount"],
+        ),
+        reverse=True,
+    )
+    matched = matched[: max(1, int(top))]
+    return {
+        "mode": "bottom_volume_probe",
+        "requested_date": requested or d0,
+        "data_date": d0,
+        "date": d0,
+        "prev_date": d1,
+        "freshness": freshness,
+        "data": matched,
+        "total": len(matched),
+    }
+
+
+def scan_theme_ignition_relay(
+    engine: Engine,
+    trade_date: str = "",
+    *,
+    top: int = 100,
+    min_theme_members: int = 3,
+    min_theme_amount_yi: float = 30.0,
+    min_stock_amount_yi: float = 5.0,
+    exclude_st: bool = True,
+) -> dict[str, Any]:
+    """Detect Day-1 theme ignition bursts and Day-2/3 pullback-relay opportunities."""
+    requested = str(trade_date or "").strip()[:10]
+    dates = _recent_trade_dates(engine, requested, 3)
+    if len(dates) < 3:
+        return {
+            "mode": "theme_ignition_relay",
+            "requested_date": requested,
+            "data_date": dates[0] if dates else "",
+            "date": dates[0] if dates else "",
+            "freshness": "unavailable",
+            "themes": {"day1_ignited": [], "prev_active": []},
+            "data": [],
+            "total": 0,
+            "note": "日线数据不足三个交易日",
+        }
+    d0, d1, d2 = dates[0], dates[1], dates[2]
+    freshness = "exact" if (not requested or d0 == requested) else "fallback"
+
+    with engine.connect() as conn:
+        k3 = conn.execute(
+            text(
+                "SELECT trade_date, stock_code, open, high, low, close, change_pct, amount, turnover_ratio "
+                "FROM sm_stock_kline "
+                "WHERE trade_date IN (:d0, :d1, :d2) AND k_type = 1 AND adjust_type = 0"
+            ),
+            {"d0": d0, "d1": d1, "d2": d2},
+        ).mappings().all()
+        f0 = conn.execute(
+            text(
+                "SELECT stock_code, main_net_inflow FROM sm_stock_capital_flow_daily WHERE trade_date = :d0"
+            ),
+            {"d0": d0},
+        ).mappings().all()
+
+    names = _load_short_names(engine)
+    sw_map = _load_sw_l2_map(engine)
+    flow_map = {str(r["stock_code"]).strip().zfill(6): _safe_float(r.get("main_net_inflow")) for r in f0}
+    by_day: dict[str, dict[str, dict[str, Any]]] = {d0: {}, d1: {}, d2: {}}
+    for row in k3:
+        td = str(row["trade_date"])[:10]
+        code = str(row["stock_code"] or "").strip().zfill(6)
+        if td in by_day and _A_SHARE_RE.fullmatch(code):
+            by_day[td][code] = dict(row)
+
+    min_stock_amt = min_stock_amount_yi * 1e8
+    min_theme_amt = min_theme_amount_yi * 1e8
+
+    def detect_bursts(day: str) -> dict[str, list[tuple[str, float, float]]]:
+        grouped: dict[str, list[tuple[str, float, float]]] = defaultdict(list)
+        for code, r in by_day[day].items():
+            name = names.get(code) or code
+            if exclude_st and _is_st_name(name):
+                continue
+            ind = sw_map.get(code)
+            if not ind:
+                continue
+            chg = _safe_float(r.get("change_pct"))
+            amt = _safe_float(r.get("amount"))
+            if chg >= 5.0 and amt >= min_stock_amt:
+                grouped[ind].append((code, chg, amt))
+        return {
+            ind: vals
+            for ind, vals in grouped.items()
+            if len(vals) >= min_theme_members and sum(v[2] for v in vals) >= min_theme_amt
+        }
+
+    ign_today = detect_bursts(d0)
+    ign_prev: dict[str, dict[str, Any]] = {}
+    for prev_day in (d1, d2):
+        for ind, vals in detect_bursts(prev_day).items():
+            total_amt = sum(v[2] for v in vals)
+            existing = ign_prev.get(ind)
+            if not existing or len(vals) > existing["strong_count"]:
+                ign_prev[ind] = {
+                    "theme_name": ind,
+                    "ignite_date": prev_day,
+                    "strong_count": len(vals),
+                    "total_amount_yi": round(total_amt / 1e8, 1),
+                }
+
+    day1_themes = [
+        {
+            "theme_name": ind,
+            "ignite_date": d0,
+            "strong_count": len(vals),
+            "total_amount_yi": round(sum(v[2] for v in vals) / 1e8, 1),
+            "is_continuing": ind in ign_prev,
+        }
+        for ind, vals in sorted(ign_today.items(), key=lambda kv: (-len(kv[1]), -sum(v[2] for v in kv[1])))
+    ]
+    prev_themes = sorted(ign_prev.values(), key=lambda x: (-x["strong_count"], -x["total_amount_yi"]))
+
+    candidates: dict[str, dict[str, Any]] = {}
+
+    # 1) Day 2/3 pullback-relay candidates inside recently ignited hot themes (first priority!)
+    for code, r0 in by_day[d0].items():
+        ind = sw_map.get(code)
+        if not ind or ind not in ign_prev:
+            continue
+        name = names.get(code) or code
+        if exclude_st and _is_st_name(name):
+            continue
+        r1 = by_day[d1].get(code)
+        r2 = by_day[d2].get(code)
+        strong_ref = None
+        for rp in (r1, r2):
+            if rp and _safe_float(rp.get("change_pct")) >= 5.0 and _safe_float(rp.get("amount")) >= min_stock_amt:
+                strong_ref = rp
+                break
+        if strong_ref is None:
+            continue
+        chg0 = _safe_float(r0.get("change_pct"))
+        amt0 = _safe_float(r0.get("amount"))
+        c0 = _safe_float(r0.get("close"))
+        h0 = _safe_float(r0.get("high"))
+        if amt0 < min_stock_amt or c0 <= 0:
+            continue
+        limit_locked = chg0 >= _limit_up_threshold(code) and abs(h0 - c0) <= 0.01
+        if limit_locked or not (-5.5 <= chg0 <= 6.5):
+            continue
+        ref_mid = (_safe_float(strong_ref.get("open")) + _safe_float(strong_ref.get("close"))) / 2.0
+        if ref_mid > 0 and c0 < ref_mid * 0.96:
+            continue
+        tinfo = ign_prev[ind]
+        flow0 = flow_map.get(code, 0.0)
+        invalidation = round(max(ref_mid * 0.97, c0 * 0.94), 2)
+        confirm_low = round(min(c0, max(ref_mid, c0 * 0.985)), 2)
+        confirm_high = round(c0 * 1.015, 2)
+        candidates[code] = {
+            "stock_code": code,
+            "short_name": name,
+            "stock_name": name,
+            "industry_name": ind,
+            "theme_name": ind,
+            "theme_role": "次日分歧接力",
+            "theme_ignite_date": tinfo["ignite_date"],
+            "theme_strong_count": tinfo["strong_count"],
+            "theme_total_amount_yi": tinfo["total_amount_yi"],
+            "close": round(c0, 2),
+            "price": round(c0, 2),
+            "change_pct": round(chg0, 2),
+            "turnover_ratio": round(_safe_float(r0.get("turnover_ratio")), 2) if r0.get("turnover_ratio") is not None else None,
+            "amount": round(amt0, 2),
+            "main_net_inflow": flow0,
+            "limit_up_locked": False,
+            "confirm_zone": f"{confirm_low:.2f}~{confirm_high:.2f}",
+            "invalidation_price": invalidation,
+            "pattern_summary": (
+                f"【次日分歧接力·{ind}】{tinfo['ignite_date']}主线爆发({tinfo['strong_count']}只大涨/{tinfo['total_amount_yi']}亿)，"
+                f"今分歧换手{chg0:+.1f}%/成交{amt0/1e8:.1f}亿；关注承接区 {confirm_low:.2f}~{confirm_high:.2f}，破 {invalidation:.2f} 防守"
+            ),
+            "pattern_hit": True,
+            "data_date": d0,
+            "_priority": 2,
+        }
+
+    # 2) Day-1 theme ignition leaders (so Day 1 bursts are caught immediately!)
+    for tinfo in day1_themes[:6]:
+        ind = tinfo["theme_name"]
+        for code, chg0, amt0 in sorted(ign_today[ind], key=lambda x: (-flow_map.get(x[0], 0.0), -x[2]))[:6]:
+            if code in candidates:
+                continue
+            r0 = by_day[d0][code]
+            name = names.get(code) or code
+            c0 = _safe_float(r0.get("close"))
+            o0 = _safe_float(r0.get("open"))
+            h0 = _safe_float(r0.get("high"))
+            limit_locked = chg0 >= _limit_up_threshold(code) and abs(h0 - c0) <= 0.01
+            mid0 = round((o0 + c0) / 2.0, 2) if o0 > 0 else round(c0 * 0.96, 2)
+            flow0 = flow_map.get(code, 0.0)
+            candidates[code] = {
+                "stock_code": code,
+                "short_name": name,
+                "stock_name": name,
+                "industry_name": ind,
+                "theme_name": ind,
+                "theme_role": "首日主线发酵（次日盯分歧）" if limit_locked else "首日主线发酵",
+                "theme_ignite_date": d0,
+                "theme_strong_count": tinfo["strong_count"],
+                "theme_total_amount_yi": tinfo["total_amount_yi"],
+                "close": round(c0, 2),
+                "price": round(c0, 2),
+                "change_pct": round(chg0, 2),
+                "turnover_ratio": round(_safe_float(r0.get("turnover_ratio")), 2) if r0.get("turnover_ratio") is not None else None,
+                "amount": round(amt0, 2),
+                "main_net_inflow": flow0,
+                "limit_up_locked": limit_locked,
+                "confirm_zone": f"{mid0:.2f}~{c0:.2f}",
+                "invalidation_price": round(mid0 * 0.97, 2),
+                "pattern_summary": (
+                    f"【首日发酵·{ind}】今日{tinfo['strong_count']}只放量大涨({tinfo['total_amount_yi']}亿)，"
+                    f"个股{chg0:+.1f}%/成交{amt0/1e8:.1f}亿{'（已封板，明日看分歧回踩）' if limit_locked else '（未封死）'}"
+                ),
+                "pattern_hit": True,
+                "data_date": d0,
+                "_priority": 1,
+            }
+
+    ranked = sorted(
+        candidates.values(),
+        key=lambda x: (
+            x["_priority"],
+            1 if (x.get("main_net_inflow") or 0) > 0 else 0,
+            x["amount"],
+        ),
+        reverse=True,
+    )
+    for item in ranked:
+        item.pop("_priority", None)
+    ranked = ranked[: max(1, int(top))]
+    return {
+        "mode": "theme_ignition_relay",
+        "requested_date": requested or d0,
+        "data_date": d0,
+        "date": d0,
+        "prev_dates": [d1, d2],
+        "freshness": freshness,
+        "themes": {
+            "day1_ignited": day1_themes[:8],
+            "prev_active": prev_themes[:8],
+        },
+        "data": ranked,
+        "total": len(ranked),
+    }

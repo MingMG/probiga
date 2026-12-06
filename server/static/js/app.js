@@ -4098,6 +4098,48 @@
             html += '</div></div>';
             html += '</section>';
 
+            // Row 1.5 (2-col): Theme ignition & Day-2 relay (anti-miss) + Bottom volume probe pattern
+            var themeScan = data.themeScan || {};
+            var probeScan = data.probeScan || {};
+            function renderBattlePatternRows(rows, emptyMsg, isTheme) {
+                rows = (rows || []).slice(0, 6);
+                if (!rows.length) return '<div class="battle-empty">' + escHtml(emptyMsg) + '</div>';
+                return rows.map(function (r) {
+                    var code = String(r.stock_code || '').padStart(6, '0');
+                    var name = String(r.stock_name || r.short_name || code).trim();
+                    var badgeText = isTheme ? String(r.theme_role || '主线') : String(r.probe_stage || '试盘');
+                    var tone = isTheme ? (badgeText.indexOf('接力') >= 0 ? 'buy' : 'watch') : (r.near_ma120 ? 'buy' : 'watch');
+                    var flowTxt = r.main_net_inflow != null ? (' · 主力 ' + fmtMoney(Number(r.main_net_inflow))) : '';
+                    var sub1 = isTheme
+                        ? ('主线 ' + escHtml(r.theme_name || '-') + '（' + escHtml(String(r.theme_strong_count || 0)) + '只大涨/' + escHtml(String(r.theme_total_amount_yi || 0)) + '亿） · 成交 ' + escHtml(fmtMoney(Number(r.amount || 0))) + escHtml(flowTxt))
+                        : ('昨 ' + escHtml(pct(r.prev_change_pct)) + '（' + fmt(r.prev_vol_ratio, 1) + 'x穿' + escHtml(String(r.crossed_ma_count || 0)) + '线）· 今爆 ' + fmt(r.vol_ratio, 1) + 'x / 上影 ' + fmt(r.upper_shadow_pct, 1) + '%' + (r.ma120 ? (' · 半年线 ' + fmtPrice(r.ma120)) : ''));
+                    var sub2 = '关注确认 ' + escHtml(r.confirm_zone || '-') + ' · 失效位 ' + escHtml(fmtPrice(r.invalidation_price)) + '（只观察不当日追高）';
+                    return '<div class="battle-row">' +
+                        '<div class="battle-row-main"><div class="battle-stock-title">' + nameLink(code, name) + ' <span class="battle-code">' + escHtml(code) + '</span> ' + actionPill(badgeText, tone) + '</div>' +
+                        '<div class="battle-row-sub">' + sub1 + '</div>' +
+                        '<div class="battle-row-sub">' + sub2 + '</div></div>' +
+                        '<div class="battle-stock-side"><div class="' + clsPct(r.change_pct) + '">' + escHtml(fmtPrice(r.price || r.close)) + ' (' + escHtml(pct(r.change_pct)) + ')</div>' +
+                        '<div style="margin-top:4px">' + askExpectationLink(code, name) + '</div></div>' +
+                    '</div>';
+                }).join('');
+            }
+            var themeMeta = themeScan.themes || {};
+            var themeTags = [];
+            (themeMeta.prev_active || []).slice(0, 4).forEach(function (t) {
+                themeTags.push('接力主线：' + escHtml(t.theme_name) + '(' + escHtml(String(t.strong_count)) + '只)');
+            });
+            (themeMeta.day1_ignited || []).slice(0, 4).forEach(function (t) {
+                themeTags.push('今日发酵：' + escHtml(t.theme_name) + '(' + escHtml(String(t.strong_count)) + '只)');
+            });
+            html += '<section class="battle-grid-2">';
+            html += '<div class="battle-panel"><div class="battle-panel-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap"><span>🔥 主线发酵与次日接力（防踏空）</span><a href="javascript:void(0)" style="font-size:12px;font-weight:400" onclick="window.openScreenerPreset(\'theme_ignition_relay\')">去选股页看全部 ↗</a></div>';
+            html += '<div class="battle-pool-rule">' + (themeTags.length ? themeTags.join(' · ') : ('数据日 ' + escHtml(themeScan.data_date || '-') + ' · 规则：申万二级≥3只大涨≥5%且成交≥30亿，优先推前1-2日主线分歧接力')) + '</div>';
+            html += '<div class="battle-list-scroll" style="max-height:240px">' + renderBattlePatternRows(themeScan.data || [], '当前交易日暂无达标主线发酵/接力标的', true) + '</div></div>';
+            html += '<div class="battle-panel"><div class="battle-panel-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap"><span>🔎 底部放量试盘（一阳穿多线+长上影）</span><a href="javascript:void(0)" style="font-size:12px;font-weight:400" onclick="window.openScreenerPreset(\'bottom_volume_probe\')">去选股页看全部 ↗</a></div>';
+            html += '<div class="battle-pool-rule">数据日 ' + escHtml(probeScan.data_date || '-') + ' · 长期空头缩量筑底 → 昨放量穿多线 → 今爆量长上影（次日回踩确认/反包再看）</div>';
+            html += '<div class="battle-list-scroll" style="max-height:240px">' + renderBattlePatternRows(probeScan.data || [], '当前交易日暂无底部放量试盘标的', false) + '</div></div>';
+            html += '</section>';
+
             // Row 2 (2-col): Left-2 recommendation track ledger, Right-2 holding risks
             var trackMeta = '跟踪中 ' + Number(trackSummary.active_count || 0) + ' · 已结案 ' + Number(trackSummary.closed_count || 0) + (trackSummary.win_rate_pct != null ? (' · 胜率 ' + fmt(trackSummary.win_rate_pct, 1) + '%') : '') + (trackSummary.avg_return_pct != null ? (' · 均收益 ' + pct(trackSummary.avg_return_pct)) : '');
             html += '<section class="battle-grid-2">';
@@ -4160,7 +4202,9 @@
                         fetchRawJsonWithTimeout('/api/sector/movement?group_by=all', 10000).catch(function () { return {}; }),
                         fetchRawJsonWithTimeout('/api/portfolio/list', 10000).catch(function () { return {}; }),
                         fetchRawJsonWithTimeout('/api/monitor/data?date=' + encodeURIComponent(activeDate), 10000).catch(function () { return {}; }),
-                        fetchJsonWithTimeout('/recommended-stocks?trade_date=' + encodeURIComponent(recDate), 7000).catch(function () { return {}; })
+                        fetchJsonWithTimeout('/recommended-stocks?trade_date=' + encodeURIComponent(recDate), 7000).catch(function () { return {}; }),
+                        fetchRawJsonWithTimeout('/api/screener/pattern-scan?preset=theme_ignition_relay&top=8', 15000).catch(function () { return {}; }),
+                        fetchRawJsonWithTimeout('/api/screener/pattern-scan?preset=bottom_volume_probe&top=8', 15000).catch(function () { return {}; })
                     ]).then(function (results) {
                         var mirrorSimRaw = results[0] || {};
                         var mirrorSimResolved = mirrorSimRaw;
@@ -4199,6 +4243,8 @@
                             divergenceLive: divLiveResolved,
                             trackLedger: trackResolved,
                             mirrorSim: mirrorSimResolved,
+                            themeScan: results[11] || {},
+                            probeScan: results[12] || {},
                         };
                     });
                 })
@@ -10406,6 +10452,13 @@
         // Selecting a preset changes what is displayed; it does not queue work.
         window.loadScreenerResults(screenerDefinitionFromForm());
     };
+    window.openScreenerPreset = function (key) {
+        _screenerState.definition = Object.assign({}, _screenerState.definition || {}, { preset: key });
+        switchTab('screen');
+        window.setTimeout(function () {
+            if (typeof window.selectScreenerPreset === 'function') window.selectScreenerPreset(key);
+        }, 120);
+    };
 
     // POST /api/screener/run only queues the registered delivery task - it never
     // screens inside the request and its receipt carries no rows.  The ranking is
@@ -10428,6 +10481,11 @@
             var selectorSummary = ((data.stats || {}).selector_summary || {}), gradeCounts = selectorSummary.grades || {};
             var fingerprint = selectorSummary.model_fingerprint || (((data || {}).selector || {}).model_fingerprint || '');
             var banner = '<div class="sc-result-head"><div><div class="screen-result-kicker">统一筛选结果</div><h3>' + escHtml((data.preset || {}).name || definition.preset) + '</h3><p>请求日期 ' + escHtml(data.requested_date || definition.as_of_date || '-') + ' · 实际数据 ' + escHtml(data.data_date || '-') + ' · 来源 ' + escHtml(data.source || '-') + ' · 模型 ' + escHtml(String(fingerprint).slice(0, 12) || '-') + '</p></div><div class="sc-result-metrics"><strong>' + rows.length + '</strong><span>候选</span></div></div>';
+            if (data.themes && ((data.themes.prev_active || []).length || (data.themes.day1_ignited || []).length)) {
+                var tPrev = (data.themes.prev_active || []).slice(0, 5).map(function (t) { return escHtml(t.theme_name) + '(' + escHtml(String(t.strong_count)) + '只/' + escHtml(String(t.total_amount_yi)) + '亿)'; }).join('、');
+                var tDay1 = (data.themes.day1_ignited || []).slice(0, 5).map(function (t) { return escHtml(t.theme_name) + '(' + escHtml(String(t.strong_count)) + '只/' + escHtml(String(t.total_amount_yi)) + '亿)'; }).join('、');
+                banner += '<div class="sc-freshness ok"><strong>🔥 主线雷达</strong><span>' + (tPrev ? ('前1-2日活跃主线（次日盯分歧接力）：' + tPrev) : '') + (tPrev && tDay1 ? ' ｜ ' : '') + (tDay1 ? ('当日发酵主线：' + tDay1) : '') + '</span></div>';
+            }
             if (notice) banner += '<div class="sc-freshness warn">' + escHtml(notice) + '</div>';
             if (data.data_gate && data.data_gate.selection_ready !== true) banner += '<div class="sc-freshness error">基础数据未到最近完整交易日：本次只能回看研究，不得作为交易输入。</div>';
             if (stale) banner += '<div class="sc-freshness warn">数据按可用日期回退，请按实际数据日期理解结果。</div>';
@@ -10441,24 +10499,41 @@
             rows.forEach(function (row) {
                 var code = String(row.stock_code || '').padStart(6, '0');
                 var keyMetrics = [];
+                if (row.theme_name) keyMetrics.push('主线 ' + row.theme_name);
+                if (row.prev_change_pct != null) keyMetrics.push('昨 ' + pct(row.prev_change_pct));
+                if (row.upper_shadow_pct != null) keyMetrics.push('上影 ' + fmt(row.upper_shadow_pct, 1) + '%');
+                if (row.ma120 != null) keyMetrics.push('半年线 ' + fmtPrice(row.ma120));
                 if (row.turnover_ratio != null) keyMetrics.push('换手 ' + fmt(row.turnover_ratio, 1) + '%');
                 if (row.main_net_inflow != null) keyMetrics.push('资金 ' + fmtMoney(row.main_net_inflow));
                 if (row.vol_ratio != null) keyMetrics.push('量能 ' + fmt(row.vol_ratio, 1) + 'x');
                 if (row.boards != null) keyMetrics.push(row.boards + ' 连板');
                 if (row.gain_60d != null) keyMetrics.push('60日 ' + fmt(row.gain_60d, 1) + '%');
-                h += '<tr><td>' + escHtml(row.rank || '-') + '</td><td><strong>' + nameLink(code, row.stock_name || row.short_name || code) + '</strong><small>' + escHtml(code) + '</small></td><td><b class="sc-score">' + fmt(row.score, 1) + ' · ' + escHtml(row.candidate_grade || 'C') + '</b><small title="各版本缺失证据会回退，V4 硬拒绝除外">' + escHtml(screenerVersionScores(row)) + '</small><small>' + escHtml(screenerHorizonScores(row)) + '</small></td><td>' + escHtml(fmtPrice(row.price || row.close)) + '<br><span class="' + clsPct(row.change_pct) + '">' + escHtml(pct(row.change_pct)) + '</span></td><td>' + escHtml(keyMetrics.join(' · ') || '-') + '<br><small>' + escHtml(screenerExecutionText(row)) + '</small></td><td>' + escHtml((row.matched_conditions || []).join('、')) + '<br><small>' + escHtml(row.explanation || '') + '</small></td><td><span class="sc-status-pill">' + escHtml(row.action || 'WATCH') + '</span><small>' + (row.portfolio_eligible ? '组合可用' : '组合受限') + '</small></td><td><button class="sc-mini-btn" onclick="window.saveScreenerCandidate(\'' + escAttr(code) + '\')">候选池</button><button class="sc-mini-btn" onclick="pfAddWithCode(\'' + escAttr(code) + '\')">自选</button></td></tr>';
+                var rowName = row.stock_name || row.short_name || code;
+                var expectQ = '请结合系统最新行情、量价资金、公告和形态结构，分析 ' + rowName + '（' + code + '）' + (row.pattern_summary ? ('：' + row.pattern_summary) : '的次日预期情景、确认买点与失效位。');
+                var askBtn = '<a class="sc-mini-btn" data-ai-float="1" style="text-decoration:none;display:inline-block" href="/?tab=ai-stock&stock_code=' + encodeURIComponent(code) + '&question=' + encodeURIComponent(expectQ) + '">问预期</a>';
+                h += '<tr><td>' + escHtml(row.rank || '-') + '</td><td><strong>' + nameLink(code, rowName) + '</strong><small>' + escHtml(code) + '</small></td><td><b class="sc-score">' + fmt(row.score, 1) + ' · ' + escHtml(row.candidate_grade || 'C') + '</b><small title="各版本缺失证据会回退，V4 硬拒绝除外">' + escHtml(screenerVersionScores(row)) + '</small><small>' + escHtml(screenerHorizonScores(row)) + '</small></td><td>' + escHtml(fmtPrice(row.price || row.close)) + '<br><span class="' + clsPct(row.change_pct) + '">' + escHtml(pct(row.change_pct)) + '</span></td><td>' + escHtml(keyMetrics.join(' · ') || '-') + '<br><small>' + escHtml(row.confirm_zone ? ('关注 ' + row.confirm_zone + ' · 失效 ' + fmtPrice(row.invalidation_price)) : screenerExecutionText(row)) + '</small></td><td>' + escHtml((row.matched_conditions || []).join('、')) + '<br><small>' + escHtml(row.explanation || '') + '</small></td><td><span class="sc-status-pill">' + escHtml(row.action || 'WATCH') + '</span><small>' + (row.portfolio_eligible ? '组合可用' : '组合受限') + '</small></td><td>' + askBtn + '<button class="sc-mini-btn" onclick="window.saveScreenerCandidate(\'' + escAttr(code) + '\')">候选池</button><button class="sc-mini-btn" onclick="pfAddWithCode(\'' + escAttr(code) + '\')">自选</button></td></tr>';
             });
             h += '</tbody></table></div><div class="sc-table-note">筛选完成：全市场扫描 ' + ((data.stats || {}).scan_limit || (data.stats || {}).input_count || 0) + '，输入 ' + ((data.stats || {}).input_count || 0) + '，结果 ' + ((data.stats || {}).result_count || 0) + '；A/B/C/拒绝 ' + (gradeCounts.A || 0) + '/' + (gradeCounts.B || 0) + '/' + (gradeCounts.C || 0) + '/' + (gradeCounts.REJECT || 0) + '。分数只用于排序，不构成交易指令。</div>';
             result.innerHTML = h;
             if (status) status.textContent = data.status === 'not_found' ? '暂无批次' : '已读取 ' + (data.data_date || '');
     }
 
-    // Read-only: show the ranking the delivery task already published.
+    // Read-only: show the ranking the delivery task already published;
+    // for pattern presets without a published batch yet, load read-only live scan.
     function loadScreenerResults(definition, notice) {
         var result = document.getElementById('screenerResults');
         if (!result) return Promise.resolve();
-        result.innerHTML = '<div class="loading">正在读取已发布的选股结果...</div>';
+        var presetKey = (definition || {}).preset || 'trend_breakout';
+        var isLivePattern = presetKey === 'bottom_volume_probe' || presetKey === 'theme_ignition_relay';
+        result.innerHTML = '<div class="loading">正在读取' + (isLivePattern ? '形态与主线扫描' : '已发布的选股') + '结果...</div>';
         return screenerJson(screenerResultsUrl(definition)).then(function (data) {
+            if (isLivePattern && (!data || data.status === 'not_found' || !(data.data || []).length)) {
+                var day = String((definition || {}).as_of_date || currentDateValue() || '').slice(0, 10);
+                var top = Number((definition || {}).top || 50) || 50;
+                return screenerJson('/api/screener/pattern-scan?preset=' + encodeURIComponent(presetKey) + '&trade_date=' + encodeURIComponent(day) + '&top=' + encodeURIComponent(top)).then(function (liveData) {
+                    screenerRenderResults(liveData, definition, notice || '已直接执行只读实时扫描（也可点“开始筛选”提交后台批次落库留档）。');
+                });
+            }
             screenerRenderResults(data, definition, notice);
         }).catch(function (e) {
             _screenerState.data = [];
