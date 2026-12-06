@@ -520,25 +520,27 @@ def get_fast_portfolio_component(trade_date: str, *, now: datetime | None = None
 
 def _monitor_loop() -> None:
     import fcntl
-    from biz.intraday_alert.core import china_now
-    from server.api.routers._engine import get_engine, get_kline_engine
-    from server.common import market_dashboard_store as store
 
     fd = None
     try:
-        lock_path = store._path().parent / "holding-fast-monitor.lock"
+        from biz.intraday_alert.core import china_now
+        from server.api.routers._engine import get_engine
+        from server.common.kline_data import get_kline_engine
+        from server.common.trading_day_store import journal_runtime_root
+
+        lock_path = journal_runtime_root() / "holding-fast-monitor.lock"
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except Exception as exc:
-        LOGGER.info("holding fast monitor skipped lock acquisition: %s", type(exc).__name__)
+        main_eng = get_engine()
+        kline_eng = get_kline_engine()
+    except Exception:
+        LOGGER.exception("holding fast monitor startup/lock skipped")
         if fd is not None:
             os.close(fd)
         return
 
     try:
-        main_eng = get_engine()
-        kline_eng = get_kline_engine()
         while not _STOP_EVENT.is_set():
             started = monotonic()
             try:
@@ -548,6 +550,8 @@ def _monitor_loop() -> None:
             except Exception as exc:
                 LOGGER.warning("holding fast monitor cycle failed: %s", type(exc).__name__)
             _STOP_EVENT.wait(max(1.0, FAST_CYCLE_SECONDS - (monotonic() - started)))
+    except Exception:
+        LOGGER.exception("holding fast monitor loop crashed")
     finally:
         try:
             os.close(fd)
