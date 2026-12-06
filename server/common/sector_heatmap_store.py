@@ -42,6 +42,8 @@ def _path(*, create: bool = False, root: Path | None = None) -> Path:
             pass
         else:
             os.close(fd)
+    if not create and not os.path.lexists(path):
+        return path
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise OSError("sector observation database must be a regular single-link file")

@@ -12,7 +12,8 @@ import math
 import re
 from collections import defaultdict
 from datetime import date, datetime, time, timedelta
-from typing import Any
+from functools import lru_cache
+from typing import Any, Optional
 
 from sqlalchemy import text
 from server.common.kline_data import get_kline_engine, should_use_kline_engine
@@ -507,8 +508,30 @@ def _latest_trade_date(engine: Any, fallback: str | None = None) -> str:
     return fallback or date.today().isoformat()
 
 
+_WS_RE = re.compile(r"\s+")
+
+
 def _normalize(value: Any) -> str:
-    return re.sub(r"\s+", "", str(value or "")).lower()
+    return _WS_RE.sub("", str(value or "")).lower()
+
+
+@lru_cache(maxsize=256)
+def _compile_keyword_regex(words: tuple[str, ...]) -> Optional[re.Pattern[str]]:
+    tokens = []
+    for word in words:
+        token = _normalize(word)
+        if token:
+            tokens.append(re.escape(token))
+    if not tokens:
+        return None
+    return re.compile("|".join(tokens))
+
+
+def _matches_any_keyword(normalized: str, words: Any) -> bool:
+    if not words:
+        return False
+    pattern = _compile_keyword_regex(tuple(words))
+    return pattern is not None and pattern.search(normalized) is not None
 
 
 def _as_float(value: Any, default: float = 0.0) -> float:
@@ -542,12 +565,32 @@ def _radar_cutoff(trade_date: str) -> datetime:
     return datetime.combine(target_date, time.max)
 
 
+_CONSUMER_ENERGY_WORDS = (
+    "能源消费",
+    "电力消费",
+    "绿电消费",
+    "可再生能源消费",
+    "原油消费",
+)
+_CONSUMER_CONTEXT_WORDS = (
+    "零售",
+    "旅游",
+    "酒店",
+    "免税",
+    "餐饮",
+    "文旅",
+    "服务消费",
+    "促消费",
+    "消费品",
+)
+
+
 def _trigger_types(content: str) -> list[str]:
     normalized = _normalize(content)
     return [
         trigger_type
         for trigger_type, words in CATALYST_TAXONOMY.items()
-        if any(_normalize(word) in normalized for word in words)
+        if _matches_any_keyword(normalized, words)
     ]
 
 
@@ -555,17 +598,11 @@ def _matched_theme_ids(content: str) -> list[str]:
     normalized = _normalize(content)
     matched = []
     for theme in THEMES:
-        if not any(_normalize(keyword) in normalized for keyword in theme.get("keywords", [])):
+        if not _matches_any_keyword(normalized, theme.get("keywords", [])):
             continue
         if theme["id"] == "consumer":
-            energy_context = any(
-                word in normalized
-                for word in ("能源消费", "电力消费", "绿电消费", "可再生能源消费", "原油消费")
-            )
-            consumer_context = any(
-                word in normalized
-                for word in ("零售", "旅游", "酒店", "免税", "餐饮", "文旅", "服务消费", "促消费", "消费品")
-            )
+            energy_context = _matches_any_keyword(normalized, _CONSUMER_ENERGY_WORDS)
+            consumer_context = _matches_any_keyword(normalized, _CONSUMER_CONTEXT_WORDS)
             if energy_context and not consumer_context:
                 continue
         matched.append(theme["id"])

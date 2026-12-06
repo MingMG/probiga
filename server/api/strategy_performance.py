@@ -297,16 +297,49 @@ def read_performance_version(engine, *, experiment_id=None):
     from server.common.strategy_audit_heads import latest_head
     deadline=time.monotonic()+4
     with engine.connect() as connection:
-        # Audit UPDATE/DELETE are forbidden. Counts detect every committed append,
-        # including old experiments, same-second ties and late transactions.
-        counts=[dict(row) for row in connection.execute(text('''SELECT /*+ MAX_EXECUTION_TIME(4000) */
-            entity_type,COUNT(*) AS append_count FROM st_strategy_governance_audit
-            WHERE entity_type IN ('NATIVE_REPLAY','AUTO_RESEARCH')
-            GROUP BY entity_type''')).mappings()]
-        counts.sort(key=lambda row:row['entity_type'])
+        # Audit UPDATE/DELETE are forbidden. On MySQL's multi-GB audit journal,
+        # loose index group-by avoids full 35k-leaf scans that trip MAX_EXECUTION_TIME,
+        # while single-key COUNT(*) preserves exact same-second detection for experiment_id.
+        if connection.dialect.name == "mysql":
+            counts = []
+            for entity_type in ("NATIVE_REPLAY", "AUTO_RESEARCH"):
+                key_rows = [
+                    {
+                        "entity_type": entity_type,
+                        "entity_key": str(r["entity_key"]),
+                        "min_at": str(r["min_at"]),
+                        "max_at": str(r["max_at"]),
+                    }
+                    for r in connection.execute(
+                        text(
+                            """SELECT /*+ MAX_EXECUTION_TIME(2000) */
+                                      entity_key, MIN(created_at) AS min_at, MAX(created_at) AS max_at
+                               FROM st_strategy_governance_audit FORCE INDEX (idx_strategy_governance_audit_entity)
+                               WHERE entity_type = :entity_type
+                               GROUP BY entity_key"""
+                        ),
+                        {"entity_type": entity_type},
+                    ).mappings()
+                ]
+                counts.extend(sorted(key_rows, key=lambda item: item["entity_key"]))
+        else:
+            counts=[dict(row) for row in connection.execute(text('''SELECT /*+ MAX_EXECUTION_TIME(4000) */
+                entity_type,COUNT(*) AS append_count FROM st_strategy_governance_audit
+                WHERE entity_type IN ('NATIVE_REPLAY','AUTO_RESEARCH')
+                GROUP BY entity_type''')).mappings()]
+            counts.sort(key=lambda row:row['entity_type'])
         if experiment_id:
             row=latest_head(connection,'NATIVE_REPLAY',experiment_id,deadline=deadline)
             if row:headers.append(('NATIVE_REPLAY',experiment_id,str(row['latest_at']),row['action']))
+            exp_cnt = connection.execute(
+                text(
+                    """SELECT /*+ MAX_EXECUTION_TIME(1500) */ COUNT(*)
+                       FROM st_strategy_governance_audit
+                       WHERE entity_type='NATIVE_REPLAY' AND entity_key=:key"""
+                ),
+                {"key": experiment_id},
+            ).scalar()
+            headers.append(('NATIVE_REPLAY_COUNT', experiment_id, int(exp_cnt or 0)))
         jobs=[dict(row) for row in connection.execute(text('''SELECT /*+ MAX_EXECUTION_TIME(2000) */
             job_id,status,result_ref,finished_at FROM st_job_v2 ORDER BY requested_at DESC,job_id DESC LIMIT 24''')).mappings()]
     return {'version':canonical_json_hash({'counts':counts,'heads':headers,'jobs':jobs}),'experiment_id':experiment_id,'refresh_seconds':20}

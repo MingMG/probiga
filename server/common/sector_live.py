@@ -70,6 +70,31 @@ def _record_intraday_minute(db: sqlite3.Connection, kind: int, selected: str, ob
     db.execute("DELETE FROM live_board_intraday WHERE kind=? AND day < ?", (str(kind), cutoff_day))
 
 
+def latest_intraday_board_day(kind: int, *, max_day: str | None = None) -> str | None:
+    """Return the latest recorded intraday or snapshot date on or before ``max_day``."""
+    db_path = _path(create=False)
+    if not db_path.exists():
+        return None
+    cutoff = max_day or datetime.now(_ZONE).date().isoformat()
+    with closing(sqlite3.connect(db_path, timeout=2)) as db:
+        best: str | None = None
+        for table in ("live_board_intraday", "live_board_snapshot"):
+            has_table = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (table,),
+            ).fetchone()
+            if not has_table:
+                continue
+            row = db.execute(
+                f"SELECT MAX(day) FROM {table} WHERE kind=? AND day <= ?",
+                (str(kind), cutoff),
+            ).fetchone()
+            candidate = str(row[0])[:10] if row and row[0] else ""
+            if candidate and (best is None or candidate > best):
+                best = candidate
+        return best
+
+
 def read_intraday_board_history(kind: int, selected: str) -> list[dict]:
     """Read persisted 1-minute board trajectory for a trading day (kind=3 concept, kind=2 industry)."""
     db_path = _path(create=False)

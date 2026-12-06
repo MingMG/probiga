@@ -1,0 +1,518 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+
+import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.pool import StaticPool
+
+from biz.intraday_alert.core import _state_rows, scan_holding_t0_pullback_alerts
+from server.api.routers import holding_strategy
+from server.common.holding_t0_alert import (
+    evaluate_intraday_t0_pullback,
+    format_holding_t0_wecom_markdown,
+    load_holding_intraday_bars,
+    resolve_intraday_vwap,
+)
+
+
+def _sqlite_engine():
+    return create_engine(
+        "sqlite+pysqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+
+
+def test_resolve_intraday_vwap_handles_shares_hands_and_corrupt_bounds():
+    assert resolve_intraday_vwap(
+        amount=10_000_000.0, volume=1_000_000, low_price=9.5, high_price=10.5, price=9.8
+    ) == 10.0
+    assert resolve_intraday_vwap(
+        amount=10_000_000.0, volume=10_000, low_price=9.5, high_price=10.5, price=9.8
+    ) == 10.0
+    assert resolve_intraday_vwap(
+        avg_price=99.0, amount=1000.0, volume=10, low_price=9.5, high_price=10.5, price=9.8
+    ) is None
+
+
+def test_evaluate_intraday_t0_pullback_covers_etf_stocks_and_t1_guard():
+    etf_res = evaluate_intraday_t0_pullback(
+        stock_code="159915",
+        short_name="创业板ETF",
+        price=2.37,
+        open_price=2.45,
+        high_price=2.47,
+        low_price=2.35,
+        pre_close=2.41,
+        amount=500_000_000.0,
+        volume=205_000_000,
+        shares=10_000,
+        sellable_shares=10_000,
+        trade_date="2026-12-04",
+        as_of="2026-12-04 14:30:00",
+        peak_time="09:35",
+    )
+    assert etf_res["triggered"] is True
+    assert etf_res["severity"] == "HIGH"
+    assert etf_res["pattern_label"] == "高开低走"
+    assert etf_res["can_sell_t0"] is True
+    assert etf_res["advice"] == "先卖做T"
+    assert etf_res["suggested_shares"] == 5000
+
+    huace_res = evaluate_intraday_t0_pullback(
+        stock_code="300133",
+        short_name="华策影视",
+        price=7.80,
+        open_price=8.05,
+        high_price=8.50,
+        low_price=7.75,
+        pre_close=8.00,
+        vwap=8.12,
+        shares=8300,
+        sellable_shares=8300,
+        t1_blocked=False,
+        trade_date="2026-12-04",
+        as_of="2026-12-04 14:40:00",
+    )
+    assert huace_res["triggered"] is True
+    assert huace_res["severity"] == "HIGH"
+    assert huace_res["can_sell_t0"] is True
+    assert huace_res["suggested_shares"] == 4100
+
+    t1_res = evaluate_intraday_t0_pullback(
+        stock_code="300115",
+        short_name="长盈精密",
+        price=25.71,
+        open_price=26.50,
+        high_price=28.34,
+        low_price=25.60,
+        pre_close=26.20,
+        vwap=26.90,
+        shares=1500,
+        sellable_shares=0,
+        t1_blocked=True,
+        trade_date="2026-12-04",
+        as_of="2026-12-04 14:40:00",
+    )
+    assert t1_res["triggered"] is True
+    assert t1_res["can_sell_t0"] is False
+    assert t1_res["suggested_shares"] == 0
+    assert t1_res["advice"] == "今日买入T+1受限"
+
+    watch_res = evaluate_intraday_t0_pullback(
+        stock_code="600000",
+        short_name="样本股",
+        price=10.04,
+        open_price=10.12,
+        high_price=10.22,
+        low_price=10.01,
+        pre_close=10.05,
+        vwap=10.14,
+        shares=2000,
+        sellable_shares=2000,
+        trade_date="2026-12-04",
+        as_of="10:30",
+    )
+    assert watch_res["triggered"] is True
+    assert watch_res["severity"] == "WATCH"
+
+    steady_res = evaluate_intraday_t0_pullback(
+        stock_code="600001",
+        short_name="稳健股",
+        price=10.50,
+        open_price=10.10,
+        high_price=10.55,
+        low_price=10.05,
+        pre_close=10.00,
+        vwap=10.32,
+        shares=1000,
+        sellable_shares=1000,
+        trade_date="2026-12-04",
+        as_of="14:50",
+    )
+    assert steady_res["triggered"] is False
+    assert steady_res["severity"] == "NONE"
+
+    md = format_holding_t0_wecom_markdown([etf_res], trade_date="2026-12-04", as_of="2026-12-04 14:30:00")
+    assert "2026-12-04 2026-12-04" not in md
+    assert "创业板ETF（159915）" in md
+
+
+def test_load_holding_intraday_bars_reads_minutes_and_etf_daily_kline():
+    main_eng = _sqlite_engine()
+    kline_eng = _sqlite_engine()
+    with main_eng.begin() as conn:
+        conn.exec_driver_sql(
+            "CREATE TABLE sm_stock_minute ("
+            "stock_code TEXT, trade_time TEXT, price REAL, avg_price REAL, volume REAL, amount REAL)"
+        )
+        conn.execute(
+            text("INSERT INTO sm_stock_minute VALUES (:c, :t, :p, :avg, :v, :a)"),
+            [
+                {"c": "300133", "t": "2026-12-04 09:30:00", "p": 8.05, "avg": 8.05, "v": 10000, "a": 80500},
+                {"c": "300133", "t": "2026-12-04 09:42:00", "p": 8.50, "avg": 8.28, "v": 20000, "a": 170000},
+                {"c": "300133", "t": "2026-12-04 15:00:00", "p": 7.80, "avg": 8.12, "v": 15000, "a": 117000},
+            ],
+        )
+    with kline_eng.begin() as conn:
+        conn.exec_driver_sql(
+            "CREATE TABLE sm_stock_kline ("
+            "stock_code TEXT, short_name TEXT, k_type INT, adjust_type INT, trade_date TEXT, "
+            "open REAL, high REAL, low REAL, close REAL, pre_close REAL, volume REAL, amount REAL)"
+        )
+        conn.exec_driver_sql(
+            "CREATE TABLE sm_etf_kline ("
+            "etf_code TEXT, short_name TEXT, k_type INT, adjust_type INT, trade_date TEXT, "
+            "open REAL, high REAL, low REAL, close REAL, pre_close REAL, volume REAL, amount REAL)"
+        )
+        conn.execute(
+            text("INSERT INTO sm_stock_kline VALUES ('300133','华策影视',1,0,'2026-12-04',8.05,8.50,7.75,7.80,8.00,100000,800000)")
+        )
+        conn.execute(
+            text("INSERT INTO sm_etf_kline VALUES ('159915','创业板ETF',1,0,'2026-12-04',2.45,2.47,2.35,2.37,2.41,200000,480000)")
+        )
+
+    try:
+        bars = load_holding_intraday_bars(
+            main_eng, kline_eng, codes=["300133", "159915"], trade_date="2026-12-04"
+        )
+        assert bars["300133"]["source"] == "sm_stock_minute"
+        assert bars["300133"]["peak_time"] == "09:42"
+        assert bars["300133"]["pre_close"] == 8.00
+        assert bars["159915"]["source"] == "sm_etf_kline"
+        assert bars["159915"]["short_name"] == "创业板ETF"
+        assert bars["159915"]["close"] == 2.37
+    finally:
+        main_eng.dispose()
+        kline_eng.dispose()
+
+
+def test_scan_holding_t0_pullback_alerts_cooldown_escalation_and_failure_safety(monkeypatch):
+    import json
+    from biz.intraday_alert import core as alert_core
+
+    eng = _sqlite_engine()
+    with eng.begin() as conn:
+        conn.exec_driver_sql(
+            "CREATE TABLE st_intraday_alert_state ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, trade_date TEXT, event_key TEXT, "
+            "cycle INT, event_type TEXT, subject_code TEXT, subject_name TEXT, direction TEXT, "
+            "state TEXT, severity INT, hit_count INT, miss_count INT, "
+            "first_seen_at TEXT, last_seen_at TEXT, last_sent_state TEXT, last_sent_at TEXT, "
+            "cooldown_until TEXT, evidence_hash TEXT, evidence_json TEXT, updated_at TEXT, "
+            "UNIQUE(trade_date, event_key))"
+        )
+        conn.exec_driver_sql(
+            "CREATE TABLE st_user_portfolio ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, stock_code TEXT, short_name TEXT, "
+            "cost_price REAL, shares INT, position_date TEXT)"
+        )
+        conn.exec_driver_sql(
+            "CREATE TABLE sm_stock_minute ("
+            "stock_code TEXT, trade_time TEXT, price REAL, avg_price REAL, volume REAL, amount REAL)"
+        )
+        conn.exec_driver_sql(
+            "CREATE TABLE st_public_quote_current_v2 ("
+            "stock_code TEXT, trade_date TEXT, quality_status TEXT, source_count INT, "
+            "price REAL, pre_close REAL, volume REAL, amount REAL, quote_at TEXT)"
+        )
+        conn.exec_driver_sql(
+            "CREATE TABLE st_portfolio_public_quote_v1 ("
+            "stock_code TEXT, trade_date TEXT, quality_status TEXT, source_count INT, "
+            "price REAL, pre_close REAL, volume REAL, amount REAL, quote_at TEXT)"
+        )
+        conn.execute(
+            text(
+                "INSERT INTO st_user_portfolio (stock_code, short_name, cost_price, shares, position_date) "
+                "VALUES ('159915', '创业板ETF', 2.40, 10000, '2026-12-01')"
+            )
+        )
+        conn.execute(
+            text("INSERT INTO sm_stock_minute VALUES (:c, :t, :p, :avg, :v, :a)"),
+            [
+                {"c": "159915", "t": "2026-12-04 09:30:00", "p": 2.45, "avg": 2.45, "v": 10000, "a": 24500},
+                {"c": "159915", "t": "2026-12-04 09:35:00", "p": 2.47, "avg": 2.46, "v": 10000, "a": 24600},
+            ],
+        )
+        conn.execute(
+            text(
+                "INSERT INTO st_public_quote_current_v2 VALUES "
+                "('159915', '2026-12-04', 'PASS', 2, 2.42, 2.41, 100000, 244000, '2026-12-04 09:50:00')"
+            )
+        )
+
+    def _sqlite_upsert(connection, td, st):
+        connection.execute(
+            text(
+                """
+                INSERT INTO st_intraday_alert_state (
+                    trade_date, event_key, cycle, event_type, subject_code,
+                    subject_name, direction, state, severity, hit_count, miss_count,
+                    first_seen_at, last_seen_at, last_sent_state, last_sent_at,
+                    cooldown_until, evidence_hash, evidence_json, updated_at
+                ) VALUES (
+                    :trade_date, :event_key, :cycle, :event_type, :subject_code,
+                    :subject_name, :direction, :state, :severity, :hit_count, :miss_count,
+                    :first_seen_at, :last_seen_at, :last_sent_state, :last_sent_at,
+                    :cooldown_until, :evidence_hash, :evidence_json, :updated_at
+                )
+                ON CONFLICT(trade_date, event_key) DO UPDATE SET
+                    cycle=excluded.cycle, event_type=excluded.event_type,
+                    subject_code=excluded.subject_code, subject_name=excluded.subject_name,
+                    direction=excluded.direction, state=excluded.state,
+                    severity=excluded.severity, hit_count=excluded.hit_count,
+                    miss_count=excluded.miss_count, first_seen_at=excluded.first_seen_at,
+                    last_seen_at=excluded.last_seen_at, last_sent_state=excluded.last_sent_state,
+                    last_sent_at=excluded.last_sent_at, cooldown_until=excluded.cooldown_until,
+                    evidence_hash=excluded.evidence_hash, evidence_json=excluded.evidence_json,
+                    updated_at=excluded.updated_at
+                """
+            ),
+            {
+                "trade_date": td.isoformat() if hasattr(td, "isoformat") else str(td),
+                "event_key": st["event_key"],
+                "cycle": int(st.get("cycle") or 1),
+                "event_type": st.get("event_type"),
+                "subject_code": st.get("subject_code"),
+                "subject_name": st.get("subject_name"),
+                "direction": st.get("direction"),
+                "state": st.get("state"),
+                "severity": int(st.get("severity") or 0),
+                "hit_count": int(st.get("hit_count") or 0),
+                "miss_count": int(st.get("miss_count") or 0),
+                "first_seen_at": str(st.get("first_seen_at") or ""),
+                "last_seen_at": str(st.get("last_seen_at") or ""),
+                "last_sent_state": st.get("last_sent_state"),
+                "last_sent_at": str(st.get("last_sent_at")) if st.get("last_sent_at") else None,
+                "cooldown_until": str(st.get("cooldown_until")) if st.get("cooldown_until") else None,
+                "evidence_hash": "h",
+                "evidence_json": json.dumps(st.get("evidence") or {}, ensure_ascii=False),
+                "updated_at": str(st.get("updated_at") or ""),
+            },
+        )
+
+    monkeypatch.setattr(alert_core, "_upsert_state", _sqlite_upsert)
+
+    sent_batches: list[str] = []
+
+    def fake_deliver(_webhook, body, **_kwargs):
+        sent_batches.append(body)
+
+    base = datetime(2026, 12, 4, 9, 50)
+    try:
+        # 1) Failed delivery must not record last_sent_state or cooldown.
+        with pytest.raises(RuntimeError, match="network down"):
+            scan_holding_t0_pullback_alerts(
+                eng,
+                eng,
+                mode="live",
+                now=base,
+                webhook_getter=lambda *_a, **_k: "https://example.invalid/hook",
+                delivery_fn=lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("network down")),
+            )
+
+        # 2) WATCH is sent once and suppressed on immediate re-scan.
+        r1 = scan_holding_t0_pullback_alerts(
+            eng,
+            eng,
+            mode="live",
+            now=base + timedelta(minutes=1),
+            webhook_getter=lambda *_a, **_k: "https://example.invalid/hook",
+            delivery_fn=fake_deliver,
+        )
+        assert r1["triggered"] == 1 and r1["delivered"] == 1
+        assert r1["alerts"][0]["severity"] == "WATCH"
+
+        # 3) _state_rows excludes HOLDING_T0_PULLBACK so market scan doesn't reset T0 state.
+        with eng.connect() as conn:
+            assert _state_rows(conn, base.date()) == {}
+
+        r2 = scan_holding_t0_pullback_alerts(
+            eng,
+            eng,
+            mode="live",
+            now=base + timedelta(minutes=5),
+            webhook_getter=lambda *_a, **_k: "https://example.invalid/hook",
+            delivery_fn=fake_deliver,
+        )
+        assert r2["delivered"] == 0
+
+        # 4) Escalation WATCH -> HIGH notifies immediately despite cooldown, then respects 30m cooldown.
+        with eng.begin() as conn:
+            conn.execute(
+                text(
+                    "UPDATE st_public_quote_current_v2 SET price = 2.37, quote_at = '2026-12-04 10:05:00' "
+                    "WHERE stock_code = '159915'"
+                )
+            )
+        r3 = scan_holding_t0_pullback_alerts(
+            eng,
+            eng,
+            mode="live",
+            now=base + timedelta(minutes=15),
+            webhook_getter=lambda *_a, **_k: "https://example.invalid/hook",
+            delivery_fn=fake_deliver,
+        )
+        assert r3["delivered"] == 1 and r3["alerts"][0]["severity"] == "HIGH"
+
+        r4 = scan_holding_t0_pullback_alerts(
+            eng,
+            eng,
+            mode="live",
+            now=base + timedelta(minutes=25),
+            webhook_getter=lambda *_a, **_k: "https://example.invalid/hook",
+            delivery_fn=fake_deliver,
+        )
+        assert r4["delivered"] == 0
+
+        r5 = scan_holding_t0_pullback_alerts(
+            eng,
+            eng,
+            mode="live",
+            now=base + timedelta(minutes=46),
+            webhook_getter=lambda *_a, **_k: "https://example.invalid/hook",
+            delivery_fn=fake_deliver,
+        )
+        assert r5["delivered"] == 1
+        assert len(sent_batches) == 3
+    finally:
+        eng.dispose()
+
+
+def test_holding_strategy_etf_daily_context_and_t0_pullback_override(monkeypatch):
+    eng = _sqlite_engine()
+    monkeypatch.setattr(
+        holding_strategy,
+        "_table_columns",
+        lambda _engine, tbl: (
+            {
+                "etf_code", "trade_date", "trade_time", "k_type", "adjust_type",
+                "open", "high", "low", "close", "pre_close", "volume", "amount",
+                "etl_sync_at", "quality_status", "permission_status",
+            }
+            if tbl == "sm_etf_kline"
+            else set()
+        ),
+    )
+    with eng.begin() as conn:
+        conn.exec_driver_sql(
+            "CREATE TABLE sm_stock_kline ("
+            "stock_code TEXT, trade_date TEXT, k_type INT, adjust_type INT, open REAL, high REAL, low REAL, close REAL, pre_close REAL, volume REAL, amount REAL)"
+        )
+        conn.exec_driver_sql(
+            "CREATE TABLE sm_etf_kline ("
+            "etf_code TEXT, trade_date TEXT, trade_time TEXT, k_type INT, adjust_type INT, "
+            "open REAL, high REAL, low REAL, close REAL, pre_close REAL, volume REAL, amount REAL, "
+            "etl_sync_at TEXT, quality_status TEXT, permission_status TEXT)"
+        )
+        conn.execute(
+            text(
+                "INSERT INTO sm_etf_kline VALUES "
+                "('159915', :d, :t, 1, 0, 2.40, 2.45, 2.35, 2.41, 2.40, 100000, 240000, :sync, 'VALIDATED', 'SUPPORTED')"
+            ),
+            [{"d": f"2026-11-{day:02d}", "t": f"2026-11-{day:02d} 15:00:00", "sync": f"2026-11-{day:02d} 16:00:00"} for day in range(1, 25)],
+        )
+        conn.execute(
+            text(
+                "INSERT INTO sm_etf_kline VALUES "
+                "('159915', '2026-12-04', '2026-12-04 15:00:00', 1, 0, 2.45, 2.47, 2.35, 2.37, 2.41, 200000, 480000, '2026-12-04 16:00:00', 'VALIDATED', 'SUPPORTED')"
+            )
+        )
+
+    try:
+        ctx, err = holding_strategy._daily_price_context(
+            eng,
+            stock_code="159915",
+            trade_date="2026-12-04",
+            cutoff=datetime(2026, 12, 4, 16, 30),
+            current_price=2.37,
+        )
+        assert err == ""
+        assert ctx["latest_price"] == 2.37
+        assert ctx["price_trade_date"] == "2026-12-04"
+        assert ctx["ma20"] is not None
+
+        exit_hold = {
+            "exit_intent": "HOLD",
+            "holding_action": "HOLD",
+            "can_evaluate": True,
+            "current_price": 2.37,
+            "market_context": {"dominant_state": "RISK_ON", "status": "AVAILABLE", "risk_asset_cap": 1.0},
+            "evidence": {"daily_price": ctx},
+            "stop_loss": {"hard": {"price": 2.20}, "triggered": False},
+            "trailing_take_profit": {"armed": False, "stop_price": None},
+            "next_session_plan": {},
+        }
+        t0_high = evaluate_intraday_t0_pullback(
+            stock_code="159915",
+            short_name="创业板ETF",
+            price=2.37,
+            open_price=2.45,
+            high_price=2.47,
+            low_price=2.35,
+            pre_close=2.41,
+            vwap=2.439,
+            shares=10000,
+            sellable_shares=10000,
+            t1_blocked=False,
+            trade_date="2026-12-04",
+            as_of="14:30",
+        )
+        res_sellable = holding_strategy.build_watchlist_holding_strategy(
+            {
+                "stock_code": "159915",
+                "short_name": "创业板ETF",
+                "shares": 10000,
+                "sellable_shares": 10000,
+                "t1_blocked": False,
+                "cost_price": 2.40,
+                "t0_pullback_alert": t0_high,
+            },
+            exit_hold,
+        )
+        assert res_sellable["action"] == "先卖做T"
+        assert res_sellable["t0_pullback_alert"]["triggered"] is True
+
+        t0_blocked = evaluate_intraday_t0_pullback(
+            stock_code="159915",
+            short_name="创业板ETF",
+            price=2.37,
+            open_price=2.45,
+            high_price=2.47,
+            low_price=2.35,
+            pre_close=2.41,
+            vwap=2.439,
+            shares=10000,
+            sellable_shares=0,
+            t1_blocked=True,
+            trade_date="2026-12-04",
+            as_of="14:30",
+        )
+        res_t1 = holding_strategy.build_watchlist_holding_strategy(
+            {
+                "stock_code": "159915",
+                "short_name": "创业板ETF",
+                "shares": 10000,
+                "sellable_shares": 0,
+                "t1_blocked": True,
+                "cost_price": 2.40,
+                "t0_pullback_alert": t0_blocked,
+            },
+            exit_hold,
+        )
+        assert res_t1["action"] != "先卖做T"
+
+        summary = holding_strategy.summarize_watchlist_holding_strategies([res_sellable, res_t1])
+        assert set(summary.keys()) == {
+            "holding_count",
+            "sell_count",
+            "reduce_count",
+            "hold_count",
+            "wait_data_count",
+            "urgent_count",
+        }
+        assert summary["holding_count"] == 2
+        assert summary["hold_count"] == 2
+    finally:
+        eng.dispose()

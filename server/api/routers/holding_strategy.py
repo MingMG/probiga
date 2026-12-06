@@ -607,17 +607,18 @@ def _daily_price_context(
         target_day + timedelta(days=2),
         datetime.min.time(),
     )
-    for table_name in ("qmt_local_stock_kline", "sm_stock_kline"):
+    for table_name in ("qmt_local_stock_kline", "sm_stock_kline", "sm_etf_kline"):
         try:
             columns = _table_columns(engine, table_name)
-            if not required.issubset(columns):
+            code_col = "etf_code" if table_name == "sm_etf_kline" else "stock_code"
+            if code_col not in columns or not {"trade_date", "close"}.issubset(columns):
                 continue
             cutoff_clause, acquisition_order = _acquisition_clause(columns)
             if not cutoff_clause:
                 table_errors.append(f"{table_name} has no acquisition timestamp")
                 continue
             filters = [
-                "stock_code = :stock_code",
+                f"{code_col} = :stock_code",
                 "trade_date <= :trade_date",
                 cutoff_clause,
             ]
@@ -1247,6 +1248,31 @@ def build_watchlist_holding_strategy(
         sell_plan = {"mode": "RISK_ONLY", "range": None, "label": "证据不完整时不生成正常卖出区间；已知硬止损仍优先"}
         next_plan = "数据恢复前禁止加仓；仅执行已经明确的风险退出条件。"
 
+    t0_alert = dict(portfolio_row.get("t0_pullback_alert") or {})
+    if t0_alert.get("triggered") and intent == "HOLD":
+        if t0_alert.get("severity") == "HIGH" and not sale_blocked:
+            action = str(t0_alert.get("advice") or "先卖做T")
+            priority, urgency = 1, "HIGH"
+            sell_plan = {
+                "mode": "T0_PULLBACK_SELL",
+                "range": _range(latest_price, latest_price) or sell_plan.get("range"),
+                "label": str(t0_alert.get("buyback_note") or "高开低走/冲高回落触发先卖做T预警"),
+            }
+            decision_reason = str(t0_alert.get("reason") or decision_reason)
+        elif t0_alert.get("severity") == "WATCH" and not sale_blocked:
+            action = str(t0_alert.get("advice") or "准备先卖做T")
+            priority, urgency = min(priority, 1), "WATCH"
+            sell_plan = {
+                "mode": "T0_PULLBACK_WATCH",
+                "range": _range(latest_price, latest_price) or sell_plan.get("range"),
+                "label": str(t0_alert.get("buyback_note") or sell_plan.get("label") or ""),
+            }
+            decision_reason = str(t0_alert.get("reason") or decision_reason)
+        elif t1_blocked:
+            next_plan = f"今日已触发冲高回落做T预警（T+1受限不可当日卖出）。{next_plan}"
+    elif t0_alert.get("triggered") and intent in {"SELL", "REDUCE"} and t0_alert.get("reason"):
+        decision_reason = f"{decision_reason}；另：{t0_alert['reason']}" if decision_reason else str(t0_alert["reason"])
+
     pnl = pnl_pct = None
     if latest_price is not None and cost_price is not None and shares > 0:
         pnl = round((latest_price - cost_price) * shares, 2)
@@ -1301,6 +1327,7 @@ def build_watchlist_holding_strategy(
         "market_context_reason": market_context.get("reason"),
         "market_decision_run_uid": market_context.get("run_uid"),
         "market_data_date": market_context.get("data_date"),
+        "t0_pullback_alert": t0_alert if t0_alert else None,
         "execution_authority": "ADVISORY_ONLY",
     }
 

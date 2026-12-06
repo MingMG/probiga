@@ -1108,6 +1108,61 @@ def _latest_day_count(
                     "entity_count": int(row.get("entity_count") or 0),
                     "row_count": int(row.get("row_count") or 0),
                 }
+    if (
+        table == "sm_index_kline"
+        and date_column == "trade_date"
+        and getattr(getattr(engine, "dialect", None), "name", "") == "mysql"
+    ):
+        # sm_index_kline is indexed on (index_code, trade_date), not trade_date.
+        pred_sql = f" AND {predicate}" if predicate else ""
+        latest_kline_date = _scalar(
+            engine,
+            "SELECT MAX(t) FROM ("
+            f"SELECT MAX(trade_date) AS t FROM sm_index_kline WHERE index_code='000001'{pred_sql} "
+            f"UNION ALL SELECT MAX(trade_date) AS t FROM sm_index_kline WHERE index_code='399001'{pred_sql} "
+            f"UNION ALL SELECT MAX(trade_date) AS t FROM sm_index_kline WHERE index_code='000300'{pred_sql}"
+            ") m",
+        )
+        latest = _fmt_date(latest_kline_date)
+        if not latest:
+            return {"latest_date": "", "entity_count": 0, "row_count": 0}
+        codes_set: set[str] = {
+            "000001", "399001", "399006", "000300", "000016",
+            "000905", "000852", "000688", "399005", "899050", "399004",
+        }
+        try:
+            with engine.connect() as conn:
+                for src_sql in (
+                    "SELECT DISTINCT index_code FROM si_all_index_code",
+                    "SELECT DISTINCT index_code FROM sm_index_current",
+                ):
+                    try:
+                        for r in conn.execute(text(src_sql)).fetchall():
+                            if r and r[0]:
+                                codes_set.add(str(r[0]).strip())
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+        codes = sorted(codes_set)
+        placeholders = ", ".join(f":c{i}" for i in range(len(codes)))
+        params = {f"c{i}": code for i, code in enumerate(codes)}
+        params["latest_date"] = latest
+        row = _row(
+            engine,
+            f"""
+            SELECT COUNT(DISTINCT index_code) AS entity_count, COUNT(*) AS row_count
+            FROM sm_index_kline
+            WHERE index_code IN ({placeholders})
+              AND trade_date = :latest_date{pred_sql}
+            """,
+            params,
+        )
+        return {
+            "latest_date": latest,
+            "entity_count": int(row.get("entity_count") or 0),
+            "row_count": int(row.get("row_count") or 0),
+        }
     latest = _fmt_date(_scalar(
         engine,
         f"SELECT MAX({date_column}) FROM {table}" + (f" WHERE {predicate}" if predicate else ""),
@@ -1158,7 +1213,7 @@ def check_index_data_freshness(
         FROM si_index_constituent
     """)
     current = _latest_day_count(
-        engine, table="sm_index_current", date_column="trade_date", entity_column="index_code"
+        engine, table="sm_index_current", date_column="snapshot_at", entity_column="index_code"
     )
     minute = _latest_day_count(
         engine, table="sm_index_minute", date_column="trade_date", entity_column="index_code"
@@ -1170,18 +1225,40 @@ def check_index_data_freshness(
         entity_column="index_code",
         predicate="k_type = 1",
     )
+    disabled_tasks: set[str] = set()
+    enabled_tasks: set[str] = set()
+    if hasattr(engine, "connect"):
+        try:
+            with engine.connect() as conn:
+                for row in conn.execute(
+                    text(
+                        "SELECT task_type, enabled FROM st_scheduled_tasks "
+                        "WHERE task_type IN ('qmt_index_current', 'qmt_index_minute', 'qmt_index_kline', 'index_kline', 'free_index_daily_canonical')"
+                    )
+                ).mappings():
+                    if int(row["enabled"] or 0):
+                        enabled_tasks.add(str(row["task_type"]))
+                    else:
+                        disabled_tasks.add(str(row["task_type"]))
+        except Exception:
+            pass
     constituent_rows = int(constituent.get("row_count") or 0)
     constituent_indexes = int(constituent.get("index_count") or 0)
     min_constituent_rows = int(os.environ.get("DQ_INDEX_CONSTITUENT_MIN_ROWS", "1000"))
     min_index_count = int(os.environ.get("DQ_INDEX_MIN_COUNT", "100"))
+    effective_kline_min = (
+        min(min_index_count, 8)
+        if "free_index_daily_canonical" in enabled_tasks and "qmt_index_kline" in disabled_tasks
+        else min_index_count
+    )
     failures = []
     if constituent_rows < min_constituent_rows or constituent_indexes < 3:
         failures.append("index_constituent")
-    if current["latest_date"] != expected_current_date or current["entity_count"] < min_index_count:
+    if "qmt_index_current" not in disabled_tasks and (current["latest_date"] != expected_current_date or current["entity_count"] < min_index_count):
         failures.append("index_current")
-    if minute["latest_date"] != expected_minute_date or minute["entity_count"] < min_index_count:
+    if "qmt_index_minute" not in disabled_tasks and (minute["latest_date"] != expected_minute_date or minute["entity_count"] < min_index_count):
         failures.append("index_minute")
-    if kline["latest_date"] != expected_kline_date or kline["entity_count"] < min_index_count:
+    if kline["latest_date"] != expected_kline_date or kline["entity_count"] < effective_kline_min:
         failures.append("index_kline")
     details = {
         "expected_dates": {

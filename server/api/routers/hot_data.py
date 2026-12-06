@@ -4178,6 +4178,27 @@ def stock_sparklines(
                 ref_map[sc] = dict(r)
         except Exception:
             pass
+        missing_ref = [k for k in stock_keys if k not in ref_map]
+        if missing_ref:
+            eph, e_params = _sql_in_params(missing_ref, "spe")
+            e_params["td"] = resolved_date
+            try:
+                erows = read_sql_rows(
+                    get_kline_engine(),
+                    f"""
+                    SELECT etf_code AS stock_code, close, pre_close, change_pct
+                    FROM sm_etf_kline
+                    WHERE trade_date = :td AND k_type = 1 AND adjust_type = 0
+                      AND etf_code IN ({eph})
+                    """,
+                    e_params,
+                    context="sparkline_etf_kline_ref",
+                )
+                for r in erows:
+                    sc = str(r.get("stock_code") or "").zfill(6)
+                    ref_map[sc] = dict(r)
+            except Exception:
+                pass
         try:
             crows = _read_sql(
                 f"SELECT stock_code, price, change_pct, snapshot_at FROM sm_stock_current WHERE price > 0 AND stock_code IN ({ph})",
@@ -4337,6 +4358,50 @@ def stock_sparklines(
                     }
         except Exception:
             pass
+        still_missing_etfs = [k for k in stock_keys if k not in items]
+        if still_missing_etfs:
+            eph2, ef_params = _sql_in_params(still_missing_etfs, "sfe")
+            ef_params["td"] = resolved_date
+            ef_params["td_start"] = f_params["td_start"]
+            try:
+                efrows = read_sql_rows(
+                    get_kline_engine(),
+                    f"""
+                    SELECT etf_code AS stock_code, trade_date AS trade_time, close AS price, pre_close
+                    FROM sm_etf_kline
+                    WHERE k_type = 1 AND adjust_type = 0
+                      AND etf_code IN ({eph2})
+                      AND trade_date BETWEEN :td_start AND :td
+                      AND close > 0
+                    ORDER BY etf_code ASC, trade_date ASC
+                    """,
+                    ef_params,
+                    context="sparkline_etf_daily_fallback",
+                    stringify_datetime=True,
+                )
+                by_etf: dict[str, list[dict]] = {}
+                for r in efrows:
+                    by_etf.setdefault(str(r.get("stock_code") or "").zfill(6), []).append(r)
+                for sc, rows in by_etf.items():
+                    tail = rows[-10:]
+                    pts, tms = _downsample_sparkline_rows(tail, max_points=10)
+                    if len(pts) >= 2:
+                        base_px = float(tail[-1].get("pre_close") or pts[0])
+                        items[sc] = {
+                            "kind": "daily_10d",
+                            "trade_date": resolved_date,
+                            "pre_close": round(base_px, 3) if base_px > 0 else pts[0],
+                            "open": pts[0],
+                            "high": max(pts),
+                            "low": min(pts),
+                            "last": pts[-1],
+                            "change_pct": round((pts[-1] - base_px) / base_px * 100.0, 2) if base_px > 0 else None,
+                            "points": pts,
+                            "times": tms,
+                            "source": "sm_etf_kline_10d",
+                        }
+            except Exception:
+                pass
 
     payload = {"trade_date": resolved_date, "items": items}
     _cache_set(cache_key, payload)
@@ -4533,7 +4598,7 @@ def get_analysis_result(
     """查询统一分析结果"""
     try:
         # 获取最新分析日期
-        date_rows = _read_sql("SELECT MAX(analysis_date) AS d FROM stock_analysis_result")
+        date_rows = _read_sql("SELECT analysis_date AS d FROM stock_analysis_result ORDER BY analysis_date DESC LIMIT 1")
         analysis_date = date_rows[0]["d"] if date_rows and date_rows[0].get("d") else None
 
         if not analysis_date:
@@ -4590,22 +4655,21 @@ def get_analysis_result(
 
         rows = _read_sql(query_sql, params)
 
-        # 解析JSON字段
-        import json
+        # 解析JSON字段并清理非有限浮点 (NaN/Inf -> None)，防止 FastAPI JSON 序列化 500
+        cleaned_rows: list[dict] = []
         for row in rows:
-            for json_field in ["event_risk_detail", "strengths", "risks", "data_quality_flags"]:
-                if row.get(json_field) and isinstance(row[json_field], str):
-                    try:
-                        row[json_field] = json.loads(row[json_field])
-                    except (TypeError, json.JSONDecodeError) as exc:
-                        logger.debug("Failed to parse analysis JSON field %s: %s", json_field, exc)
+            parsed = _parse_snapshot_json_fields(
+                row,
+                ("event_risk_detail", "strengths", "risks", "data_quality_flags"),
+            )
+            cleaned_rows.append(_json_safe_value(parsed if parsed is not None else row))
 
         return {
             "date": str(analysis_date),
             "page": page,
             "page_size": page_size,
             "total": total,
-            "data": rows,
+            "data": cleaned_rows,
         }
     except Exception as e:
         return {"date": "", "page": page, "page_size": page_size, "total": 0, "data": [], "error": str(e)}
@@ -6010,17 +6074,93 @@ def _generate_ai_analysis(
 # 复盘数据 API
 # ═══════════════════════════════════════════
 
+def _digest_as_legacy_review_row(digest: dict, *, pro: bool = False) -> dict:
+    """Adapt a ready st_quant_review_digest row for legacy daily-review readers."""
+    import json as _json
+
+    def _obj(val: Any) -> dict:
+        if isinstance(val, dict):
+            return val
+        if isinstance(val, str) and val.strip():
+            try:
+                parsed = _json.loads(val)
+                return parsed if isinstance(parsed, dict) else {}
+            except ValueError:
+                return {}
+        return {}
+
+    market = _obj(digest.get("market_structure_json"))
+    decision = market.get("decision_facts") if isinstance(market.get("decision_facts"), dict) else {}
+    breadth = decision.get("breadth") if isinstance(decision.get("breadth"), dict) else {}
+    turnover = decision.get("turnover") if isinstance(decision.get("turnover"), dict) else {}
+    rotation = _obj(digest.get("industry_rotation_json"))
+    r_date = str(digest.get("review_date") or "")[:10]
+    total_amount = turnover.get("total_amount") or market.get("total_amount")
+    if pro:
+        return {
+            "review_date": r_date,
+            "up_count": breadth.get("up_count"),
+            "down_count": breadth.get("down_count"),
+            "flat_count": breadth.get("flat_count"),
+            "volume_today": total_amount,
+            "limit_up_count": None,
+            "limit_down_count": None,
+            "touch_limit_up": None,
+            "broken_board_count": None,
+            "seal_rate": None,
+            "broken_rate": None,
+            "max_boards": None,
+            "breadth_status": market.get("status"),
+            "sentiment_cycle": rotation.get("rotation_state") or rotation.get("status"),
+            "market_temp_score": round(float(market["up_coverage"]) * 100.0, 1) if market.get("up_coverage") is not None else None,
+            "summary": digest.get("compact_review") or "",
+            "source": "st_quant_review_digest",
+        }
+    return {
+        "review_date": r_date,
+        "summary": digest.get("compact_review") or "",
+        "compact_review": digest.get("compact_review") or "",
+        "up_count": breadth.get("up_count"),
+        "down_count": breadth.get("down_count"),
+        "flat_count": breadth.get("flat_count"),
+        "total_amount": total_amount,
+        "return_median_pct": market.get("return_median_pct"),
+        "publish_status": digest.get("publish_status"),
+        "source": "st_quant_review_digest",
+    }
+
+
 @router.get("/hot-data/daily-review")
 def daily_review(review_date: str = Query(default_factory=lambda: date.today().isoformat())):
-    """每日复盘数据"""
+    """每日复盘数据（优先返回不早于旧表的已就绪量化复盘摘要）"""
     try:
         rows = _read_sql("SELECT * FROM st_daily_review WHERE review_date = :d", {"d": review_date})
-        if not rows:
-            fb = _fallback_date("st_daily_review", "review_date", review_date)
-            if fb != review_date:
-                rows = _read_sql("SELECT * FROM st_daily_review WHERE review_date = :d", {"d": fb})
-                return {"date": fb, "fallback": True, "data": rows, "total": len(rows)}
-        return {"date": review_date, "data": rows, "total": len(rows)}
+        if rows:
+            return {"date": review_date, "data": rows, "total": len(rows)}
+
+        digest_row = None
+        try:
+            cand, _ = _quant_review_lookup(review_date, 0)
+            if cand and str(cand.get("publish_status") or "").lower() == "ready":
+                digest_row = cand
+        except Exception:
+            digest_row = None
+
+        fb = _fallback_date("st_daily_review", "review_date", review_date)
+        digest_date = str((digest_row or {}).get("review_date") or "")[:10]
+        if digest_row and (fb == review_date or digest_date >= fb):
+            mapped = _digest_as_legacy_review_row(digest_row, pro=False)
+            return {
+                "date": digest_date,
+                "fallback": digest_date != review_date,
+                "source": "st_quant_review_digest",
+                "data": [mapped],
+                "total": 1,
+            }
+        if fb != review_date:
+            rows = _read_sql("SELECT * FROM st_daily_review WHERE review_date = :d", {"d": fb})
+            return {"date": fb, "fallback": True, "data": rows, "total": len(rows)}
+        return {"date": review_date, "data": [], "total": 0}
     except Exception as e:
         return {"date": review_date, "data": [], "total": 0, "error": str(e)}
 
@@ -6086,6 +6226,28 @@ def _quant_review_lookup(review_date: str, adjust_type: int = 0):
     return row, resolved_date != review_date
 
 
+def _resolve_weekly_strategy_anchor(today: date, now: datetime) -> date:
+    """Prefer current week when all its trading sessions have already closed (e.g. Sat/Sun or Fri >=15:00)."""
+    this_monday = today - timedelta(days=today.weekday())
+    this_sunday = this_monday + timedelta(days=6)
+    try:
+        cal_rows = _read_sql(
+            "SELECT /*+ MAX_EXECUTION_TIME(1500) */ trade_date, trade_status "
+            "FROM si_trade_calendar WHERE trade_date BETWEEN :s AND :e ORDER BY trade_date",
+            {"s": this_monday, "e": this_sunday},
+        )
+        sessions = [r["trade_date"] for r in cal_rows if r.get("trade_status") == 1]
+        if sessions:
+            last_s = sessions[-1]
+            if last_s < today or (last_s == today and now.hour >= 15):
+                return today
+    except Exception:
+        pass
+    if today.weekday() >= 5:
+        return today
+    return today - timedelta(days=today.weekday() + 1)
+
+
 @router.get("/hot-data/weekly-strategy")
 def weekly_strategy(week_of: date | None = Query(default=None)):
     """Read one closed calendar week with no prior-date substitution."""
@@ -6093,7 +6255,7 @@ def weekly_strategy(week_of: date | None = Query(default=None)):
 
     now = datetime.now(timezone(timedelta(hours=8)))
     today = now.date()
-    anchor = week_of or today - timedelta(days=today.weekday() + 1)
+    anchor = week_of or _resolve_weekly_strategy_anchor(today, now)
     start = anchor - timedelta(days=anchor.weekday())
     end = start + timedelta(days=6)
     if start > today:
@@ -6261,7 +6423,11 @@ def _compute_sector_flow_intraday(
         if code_to_ind:
             _SW_INDUSTRY_MAP_CACHE[ind_type] = (now_mono + 3600.0, code_to_ind, dict(ind_to_codes))
 
-    flow_engine = get_minute_engine() if engine is get_engine() else engine
+    flow_engine = (
+        get_minute_engine()
+        if getattr(getattr(engine, "dialect", None), "name", "") == "mysql" and engine is get_engine()
+        else engine
+    )
     with flow_engine.connect() as conn:
         daily_rows = conn.execute(
             sa_text("SELECT /*+ MAX_EXECUTION_TIME(15000) */ stock_code, main_net_inflow FROM sm_stock_capital_flow_daily WHERE trade_date=:d"),
@@ -6642,9 +6808,29 @@ def print_daily_review(review_date: str = Query(default_factory=lambda: date.tod
     esc = lambda v: _html.escape(str(v if v is not None else ""), quote=True)
     try:
         rows = _read_sql("SELECT * FROM st_daily_review WHERE review_date = :d", {"d": canonical_date})
-        if not rows:
-            return HTMLResponse("<h2>暂无数据</h2>")
-        r = rows[0]
+        if rows:
+            r = rows[0]
+        else:
+            digest_row = None
+            try:
+                cand, _ = _quant_review_lookup(canonical_date, 0)
+                if cand and str(cand.get("publish_status") or "").lower() == "ready":
+                    digest_row = cand
+            except Exception:
+                digest_row = None
+            if not digest_row:
+                return HTMLResponse("<h2>暂无数据</h2>")
+            mapped = _digest_as_legacy_review_row(digest_row, pro=False)
+            up_cnt = mapped.get("up_count")
+            down_cnt = mapped.get("down_count")
+            flat_cnt = mapped.get("flat_count")
+            total_cnt = (up_cnt or 0) + (down_cnt or 0) + (flat_cnt or 0)
+            r = {
+                **mapped,
+                "review_content": mapped.get("compact_review") or "",
+                "market_heat": round(float(up_cnt) * 100.0 / total_cnt, 1) if up_cnt is not None and total_cnt > 0 else 0,
+                "market_heat_note": f"上涨{up_cnt} 下跌{down_cnt}" if up_cnt is not None and down_cnt is not None else "",
+            }
 
         def jl(key):
             v = r.get(key)
@@ -6965,15 +7151,35 @@ def export_daily_review(review_date: str = Query(default_factory=lambda: date.to
 
 @router.get("/hot-data/daily-review/pro")
 def pro_daily_review(review_date: str = Query(default_factory=lambda: date.today().isoformat())):
-    """专业复盘数据"""
+    """专业复盘数据（优先返回不早于旧表的已就绪量化复盘摘要）"""
     try:
         rows = _read_sql("SELECT * FROM st_daily_review_pro WHERE review_date = :d", {"d": review_date})
-        if not rows:
-            fb = _fallback_date("st_daily_review_pro", "review_date", review_date)
-            if fb != review_date:
-                rows = _read_sql("SELECT * FROM st_daily_review_pro WHERE review_date = :d", {"d": fb})
-                return {"date": fb, "fallback": True, "data": rows, "total": len(rows)}
-        return {"date": review_date, "data": rows, "total": len(rows)}
+        if rows:
+            return {"date": review_date, "data": rows, "total": len(rows)}
+
+        digest_row = None
+        try:
+            cand, _ = _quant_review_lookup(review_date, 0)
+            if cand and str(cand.get("publish_status") or "").lower() == "ready":
+                digest_row = cand
+        except Exception:
+            digest_row = None
+
+        fb = _fallback_date("st_daily_review_pro", "review_date", review_date)
+        digest_date = str((digest_row or {}).get("review_date") or "")[:10]
+        if digest_row and (fb == review_date or digest_date >= fb):
+            mapped = _digest_as_legacy_review_row(digest_row, pro=True)
+            return {
+                "date": digest_date,
+                "fallback": digest_date != review_date,
+                "source": "st_quant_review_digest",
+                "data": [mapped],
+                "total": 1,
+            }
+        if fb != review_date:
+            rows = _read_sql("SELECT * FROM st_daily_review_pro WHERE review_date = :d", {"d": fb})
+            return {"date": fb, "fallback": True, "data": rows, "total": len(rows)}
+        return {"date": review_date, "data": [], "total": 0}
     except Exception as e:
         return {"date": review_date, "data": [], "total": 0, "error": str(e)}
 
@@ -7535,12 +7741,19 @@ def _portfolio_build_watch_analysis(row: dict) -> dict:
     heat_score = max(0, min(100, heat_score))
     heat = "高" if heat_score >= 75 else "中" if heat_score >= 55 else "低"
 
+    t0_alert = row.get("t0_pullback_alert") if isinstance(row.get("t0_pullback_alert"), dict) else {}
+    t0_triggered = bool(is_holding and t0_alert.get("triggered"))
+    t0_severity = str(t0_alert.get("severity") or "NONE").upper()
+
     if price <= 0:
         advice = "等价"
         decision_rule = "实时价格缺失，先不做买卖判断。"
     elif flow_level in {"strong_out", "out"} and change_pct <= -2:
-        advice = "控仓" if is_holding else "观望"
-        decision_rule = "资金外流且跌幅超过 2%，优先控制风险。"
+        advice = "先卖做T" if (t0_triggered and t0_severity == "HIGH" and t0_alert.get("can_sell_t0")) else ("控仓" if is_holding else "观望")
+        decision_rule = t0_alert.get("reason") if (t0_triggered and t0_severity == "HIGH" and t0_alert.get("reason")) else "资金外流且跌幅超过 2%，优先控制风险。"
+    elif t0_triggered and t0_severity == "HIGH" and not macro_risk_triggered:
+        advice = str(t0_alert.get("advice") or "先卖做T")
+        decision_rule = str(t0_alert.get("reason") or "盘中冲高回落跌破开盘与分时均价，先卖做T。")
     elif flow_level in {"strong_in", "in"} and change_pct >= 1:
         advice = "持有" if is_holding else "关注"
         decision_rule = "资金流入且涨幅超过 1%，说明短线承接偏强。"
@@ -7550,6 +7763,9 @@ def _portfolio_build_watch_analysis(row: dict) -> dict:
     elif is_holding and macro_risk_triggered:
         advice = "先跑"
         decision_rule = "事件/板块风险命中当前持仓，优先降低暴露。"
+    elif t0_triggered and t0_severity == "WATCH":
+        advice = str(t0_alert.get("advice") or "准备先卖做T")
+        decision_rule = str(t0_alert.get("reason") or "早盘冲高转弱，注意做T防深套。")
     elif is_holding and change_pct <= -4:
         advice = "看止损"
         decision_rule = "持仓股跌幅超过 4%，需要复核止损与承接。"
@@ -7561,6 +7777,10 @@ def _portfolio_build_watch_analysis(row: dict) -> dict:
         decision_rule = "未持仓且没有形成明确资金/价格共振，先观察。"
 
     risk_parts: list[str] = []
+    if t0_triggered:
+        t0_dd = (t0_alert.get("metrics") or {}).get("drawdown_from_high_pct")
+        t0_pat = t0_alert.get("pattern_label") or "冲高回落"
+        risk_parts.append(f"{t0_pat}{t0_dd:+.1f}%" if t0_dd is not None else t0_pat)
     if price <= 0:
         risk_parts.append("实时价缺失")
     if row.get("flow_trade_date") and row.get("quote_trade_date") and str(row.get("flow_trade_date"))[:10] < str(row.get("quote_trade_date"))[:10]:
@@ -7622,6 +7842,15 @@ def _portfolio_build_watch_analysis(row: dict) -> dict:
             guard_level = "MEDIUM"
             guard_action = "看止损线"
             guard_reason = "跌幅偏大，观察是否跌破防守线"
+        if t0_triggered and not macro_risk_triggered:
+            if t0_severity == "HIGH" and (guard_level != "HIGH" or t0_alert.get("can_sell_t0")):
+                guard_level = "HIGH"
+                guard_action = str(t0_alert.get("advice_short") or "先卖做T")
+                guard_reason = str(t0_alert.get("reason") or guard_reason)
+            elif t0_severity == "WATCH" and guard_level == "LOW":
+                guard_level = "MEDIUM"
+                guard_action = str(t0_alert.get("advice_short") or "预警做T")
+                guard_reason = str(t0_alert.get("reason") or guard_reason)
 
     quote_status_for_label = str(row.get("quote_status") or "")
     if quote_status_for_label == "fresh":
@@ -7739,8 +7968,18 @@ def _portfolio_build_watch_analysis(row: dict) -> dict:
             "tone": "bad",
             "explain": macro_risk_reason or "当前持仓匹配到事件/板块风险信号。",
         })
+    if t0_triggered:
+        t0_m = t0_alert.get("metrics") or {}
+        evidence.insert(0, {
+            "label": "分时做T",
+            "value": str(t0_alert.get("action_badge") or t0_alert.get("advice") or "先卖做T"),
+            "tone": "bad" if t0_severity == "HIGH" else "neutral",
+            "explain": str(t0_alert.get("buyback_note") or t0_alert.get("reason") or f"最高 {t0_m.get('high_price')} 回落 {t0_m.get('drawdown_from_high_pct')}%"),
+        })
 
     next_checks = []
+    if t0_triggered and t0_alert.get("buyback_note"):
+        next_checks.append(f"做T参考：{t0_alert['buyback_note']}")
     if guard_reason:
         next_checks.append(f"复核回撤守门：{guard_reason}")
     if stop_loss_line:
@@ -7790,7 +8029,8 @@ def _portfolio_build_watch_analysis(row: dict) -> dict:
             "quote_time": row.get("quote_snapshot_at") or row.get("snapshot_at") or row.get("quote_trade_date") or "",
             "flow_time": row.get("flow_latest_time") or row.get("flow_trade_date") or "",
         },
-        "next_checks": next_checks,
+        "t0_pullback_alert": t0_alert if t0_alert else None,
+        "next_checks": next_checks[:4],
     }
 
 
@@ -8337,7 +8577,8 @@ def _build_portfolio_snapshot(*, force_live: bool = False) -> dict:
     kline_map = {}
     try:
         kline_rows = _read_sql(f"""
-            SELECT stock_code, trade_date, close, change_pct, short_name, pre_close
+            SELECT stock_code, trade_date, open, high, low, close, volume, amount,
+                   change_pct, short_name, pre_close
             FROM sm_stock_kline
             WHERE k_type = 1 AND stock_code IN ({placeholders})
               AND trade_date >= DATE_SUB(CURDATE(), INTERVAL 10 DAY)
@@ -8347,6 +8588,26 @@ def _build_portfolio_snapshot(*, force_live: bool = False) -> dict:
             stock_code = str(row["stock_code"])
             if stock_code not in kline_map:
                 kline_map[stock_code] = row
+        missing_kline = [c for c in codes if c not in kline_map]
+        if missing_kline:
+            etf_codes, etf_ph, etf_params = _portfolio_stock_code_query(
+                missing_kline,
+                prefix="snapshot_etf_code",
+            )
+            if etf_codes:
+                etf_rows = _read_sql(f"""
+                    SELECT etf_code AS stock_code, trade_date, open, high, low,
+                           close, volume, amount, change_pct, short_name, pre_close
+                    FROM sm_etf_kline
+                    WHERE k_type = 1 AND adjust_type = 0
+                      AND etf_code IN ({etf_ph})
+                      AND trade_date >= DATE_SUB(CURDATE(), INTERVAL 10 DAY)
+                    ORDER BY etf_code, trade_date DESC
+                """, etf_params)
+                for row in etf_rows:
+                    etf_code = str(row["stock_code"])
+                    if etf_code not in kline_map:
+                        kline_map[etf_code] = row
     except Exception as exc:
         _record_fallback('_build_portfolio_snapshot:5137', exc)
 
@@ -8455,6 +8716,26 @@ def _build_portfolio_snapshot(*, force_live: bool = False) -> dict:
             today_trades_map.setdefault(stock_code, []).append(row)
     except Exception as exc:
         _record_fallback('_build_portfolio_snapshot:5216', exc)
+
+    holding_intraday_bars: dict[str, dict] = {}
+    holding_codes = [
+        str(row.get("stock_code") or "").strip().zfill(6)
+        for row in rows
+        if int(row.get("shares") or 0) > 0 and str(row.get("stock_code") or "").strip()
+    ]
+    if holding_codes:
+        try:
+            from server.common.holding_t0_alert import load_holding_intraday_bars
+
+            holding_intraday_bars = load_holding_intraday_bars(
+                get_engine(),
+                get_kline_engine(),
+                codes=holding_codes,
+                trade_date=quote_trade_date,
+            )
+        except Exception as exc:
+            logger.warning("holding intraday bar load failed: %s", exc)
+            holding_intraday_bars = {}
 
     total_hold_profit = 0.0
     today_hold_profit = 0.0
@@ -8590,6 +8871,61 @@ def _build_portfolio_snapshot(*, force_live: bool = False) -> dict:
         )
         row["display_name"] = row.get("current_name") or row.get("short_name") or row["stock_code"]
         row["snapshot_at"] = row.get("quote_snapshot_at") or ""
+        t1_blocked_today = _portfolio_is_today_buy_position(row, trade_date)
+        sellable_shares = (
+            0
+            if (shares <= 0 or t1_blocked_today)
+            else max(0, shares - int(trade_state.get("today_buy_shares") or 0))
+        )
+        row["sellable_shares"] = sellable_shares
+        row["t1_blocked"] = bool(shares > 0 and sellable_shares <= 0)
+        if shares > 0:
+            try:
+                from server.common.holding_t0_alert import evaluate_intraday_t0_pullback
+
+                bar = holding_intraday_bars.get(stock_code) or {}
+                live_q = live_quotes.get(stock_code) or {}
+                same_day_kline = str(kline.get("trade_date") or "")[:10] == trade_date
+                k_open = kline.get("open") if same_day_kline else None
+                k_high = kline.get("high") if same_day_kline else None
+                k_low = kline.get("low") if same_day_kline else None
+                k_vol = kline.get("volume") if same_day_kline else None
+                k_amt = kline.get("amount") if same_day_kline else None
+                pre_ref = (
+                    row.get("quote_prev_close")
+                    or bar.get("pre_close")
+                    or (kline.get("pre_close") if same_day_kline else kline.get("close"))
+                )
+                high_cands = [
+                    float(v)
+                    for v in (bar.get("high"), k_high, current_price if current_price > 0 else None)
+                    if v is not None and float(v) > 0
+                ]
+                row["t0_pullback_alert"] = evaluate_intraday_t0_pullback(
+                    stock_code=stock_code,
+                    short_name=row["display_name"],
+                    price=current_price or bar.get("close") or (kline.get("close") if same_day_kline else None),
+                    open_price=bar.get("open") or k_open,
+                    high_price=max(high_cands) if high_cands else None,
+                    low_price=bar.get("low") or k_low,
+                    pre_close=pre_ref,
+                    vwap=bar.get("vwap"),
+                    amount=live_q.get("amount") or bar.get("amount") or k_amt,
+                    volume=live_q.get("volume") or bar.get("volume") or k_vol,
+                    shares=shares,
+                    sellable_shares=sellable_shares,
+                    t1_blocked=row["t1_blocked"],
+                    flow_level=str(row.get("flow_attitude") or ""),
+                    cost_price=cost_price,
+                    trade_date=trade_date,
+                    as_of=bar.get("latest_time") or row["snapshot_at"] or trade_date,
+                    peak_time=bar.get("peak_time") or "",
+                )
+            except Exception as exc:
+                logger.warning("holding t0 pullback evaluation failed for %s: %s", stock_code, exc)
+                row["t0_pullback_alert"] = {"triggered": False, "severity": "NONE", "status": "ERROR"}
+        else:
+            row["t0_pullback_alert"] = {"triggered": False, "severity": "NONE", "status": "NONE"}
         row["watch_analysis"] = _portfolio_build_watch_analysis(row)
         advice = str((row["watch_analysis"] or {}).get("operation_advice") or "")
         if advice:
@@ -8652,6 +8988,9 @@ def _build_portfolio_snapshot(*, force_live: bool = False) -> dict:
             "drawdown_guard_alerts": int(drawdown_guard_counts.get("HIGH", 0) + drawdown_guard_counts.get("MEDIUM", 0)),
             "tech_risk_signal": tech_risk_signal,
             "tech_risk_alerts": int(tech_risk_signal.get("exposed_holding_count") or 0) if tech_risk_signal.get("triggered") else 0,
+            "t0_pullback_alerts": sum(
+                1 for r in rows if (r.get("t0_pullback_alert") or {}).get("triggered")
+            ),
         },
     }
 
@@ -9407,7 +9746,7 @@ def portfolio_holding_strategy(
         from server.trading_v3.repository import TradingV3Repository
 
         decision_run = (
-            TradingV3Repository(strategy_engine).latest_run_metadata(target_day)
+            TradingV3Repository(strategy_engine).latest_run_metadata_for_readiness(target_day)
             or {}
         )
     except Exception as error:
@@ -11282,12 +11621,16 @@ def _monitor_qmt_plate_rows(trade_date: str, *, use_current: bool = False) -> li
                 FROM sm_stock_kline
                 WHERE trade_date = :trade_date AND k_type = 1 AND adjust_type = 0
             """, {"trade_date": trade_date})
-        plate_rows = _read_sql("""
-            SELECT stock_code, plate_type, plate_name
-            FROM si_stock_plate_east
-            WHERE source IN ('qmt', 'gj_big_qmt_inner')
-              AND plate_type IN (:concept_type, :industry_type)
-        """, {"concept_type": "\u6982\u5ff5", "industry_type": "\u884c\u4e1a"})
+        plate_rows = _cache_get("monitor_qmt_plate_east_map", ttl_seconds=600)
+        if plate_rows is None:
+            plate_rows = _read_sql("""
+                SELECT stock_code, plate_type, plate_name
+                FROM si_stock_plate_east
+                WHERE source IN ('qmt', 'gj_big_qmt_inner')
+                  AND plate_type IN (:concept_type, :industry_type)
+            """, {"concept_type": "\u6982\u5ff5", "industry_type": "\u884c\u4e1a"})
+            if plate_rows:
+                _cache_set("monitor_qmt_plate_east_map", plate_rows)
     except Exception:
         return []
 
@@ -11795,7 +12138,7 @@ def monitor_data(date: str = Query(default_factory=lambda: datetime.now(timezone
         index_data_time = trade_date if csi1000_price is not None else None
         index_source = "sm_index_kline" if csi1000_price is not None else None
         index_status = "close" if csi1000_price is not None else "unavailable"
-        if current_overview:
+        if current_overview and (trade_date == observed_at.date().isoformat() or csi1000_price is None):
             try:
                 current_index_rows = _read_sql(
                     "SELECT price, change_pct, snapshot_at FROM sm_index_current WHERE index_code = '000852' LIMIT 1"
@@ -12327,6 +12670,8 @@ def _overlay_current_recommendation_event_risk(
             "blocked_count": 0,
         }
     try:
+        from time import monotonic as _monotonic
+
         batch = load_event_facts(
             get_engine(),
             codes=codes,
@@ -12335,6 +12680,7 @@ def _overlay_current_recommendation_event_risk(
             start_date=observed.date() - timedelta(days=3),
             end_date=observed.date(),
             require_qmt_complete_batch=False,
+            read_deadline=_monotonic() + 3.5,
         )
     except Exception as exc:
         for row in rows:

@@ -2107,6 +2107,7 @@
     function pfWatchAdviceLines(r) {
         r = r || {};
         var a = r.watch_analysis || {};
+        var t0 = r.t0_pullback_alert || a.t0_pullback_alert || {};
         var guard = a.drawdown_guard || {};
         var flow = (a.funds || r.flow_attitude_label || '-') + pfWatchFlowRatioText(a);
         var lines = [
@@ -2114,6 +2115,11 @@
             '盘面依据：趋势 ' + (a.trend || '-') + '，资金 ' + flow + '，热度 ' + (a.heat || '-') + (a.heat_score != null ? '（' + a.heat_score + '）' : '') + '。',
             '风险提示：' + (a.risk_tip || '暂无明显') + '。'
         ];
+        if (t0 && t0.triggered) {
+            var t0Line = '盘中做T预警：' + (t0.action_badge || t0.advice || '先卖做T') + ' — ' + (t0.reason || '');
+            if (t0.buyback_note) t0Line += ' 接回参考：' + t0.buyback_note;
+            lines.splice(1, 0, t0Line);
+        }
         if (guard.action || guard.reason || guard.stop_loss_line || guard.reduce_line) {
             var guardLine = '回撤守门：' + (guard.action || '-');
             if (guard.reason) guardLine += '，' + guard.reason;
@@ -3800,19 +3806,23 @@
             if (!rows.length) return '<div class="battle-empty">' + escHtml(emptyText || '暂无持仓风险') + '</div>';
             return rows.map(function (r) {
                 var watch = r.watch_analysis || {};
+                var t0 = r.t0_pullback_alert || watch.t0_pullback_alert || {};
+                var t0Hit = Boolean(t0 && t0.triggered);
                 var guard = (watch.drawdown_guard || {}).level || '';
                 var profit = numberValue(r.profit_pct, 0);
                 var today = numberValue(r.today_profit, 0);
-                var tone = r.macro_risk_triggered || guard === 'HIGH' || profit <= -5 ? 'risk' : (guard === 'MEDIUM' || profit <= -2 ? 'watch' : 'buy');
+                var tone = (r.macro_risk_triggered || guard === 'HIGH' || (t0Hit && t0.severity === 'HIGH') || profit <= -5) ? 'risk' : ((guard === 'MEDIUM' || t0Hit || profit <= -2) ? 'watch' : 'buy');
+                var subText = t0Hit ? (t0.reason || '') : ((watch.operation_advice || '') + ' ' + (watch.primary_reason || '') + ' ' + (r.macro_risk_reason || ''));
+                var pillLabel = t0Hit ? (t0.advice_short || '先卖做T') : (guard || (tone === 'risk' ? '风险' : '正常'));
                 return '<div class="battle-stock-row">' +
                     '<div class="battle-stock-main"><div class="battle-row-title">' + stockInline(r.stock_code, r.display_name || r.short_name) + ' <span class="battle-code">' + escHtml(r.stock_code || '') + '</span></div>' +
-                    '<div class="battle-row-sub">现价 ' + escHtml(fmtPrice(r.cur_price)) + ' · 成本 ' + escHtml(fmtPrice(r.cost_price)) + ' · 持仓 ' + Number(r.shares || 0) + ' 股</div>' +
-                    '<div class="battle-row-sub">' + escHtml(shortText((watch.operation_advice || '') + ' ' + (watch.primary_reason || '') + ' ' + (r.macro_risk_reason || ''), 100)) + '</div></div>' +
+                    '<div class="battle-row-sub">现价 ' + escHtml(fmtPrice(r.cur_price)) + ' · 成本 ' + escHtml(fmtPrice(r.cost_price)) + ' · 持仓 ' + Number(r.shares || 0) + ' 股' + (r.sellable_shares != null ? '（可卖 ' + Number(r.sellable_shares) + '）' : '') + '</div>' +
+                    '<div class="battle-row-sub">' + escHtml(shortText(subText, 120)) + '</div></div>' +
                     '<div class="battle-row-spark">' + sparklineSlotHtml(r.stock_code, r.display_name || r.short_name, 'row') + '</div>' +
                     '<div class="battle-stock-side"><div class="' + (profit >= 0 ? 'battle-up' : 'battle-down') + '">总 ' + pct(profit) + '</div>' +
                     '<div class="' + (today >= 0 ? 'battle-up' : 'battle-down') + '" style="font-size:12px">今日 ' + (today >= 0 ? '+' : '') + fmt(today, 0) + ' 元</div>' +
                     '<div>' + quoteStatusLabel(r.quote_status) + '</div>' +
-                    '<div>' + actionPill(guard || (tone === 'risk' ? '风险' : '正常'), tone) + ' ' + askExpectationLink(r.stock_code, r.display_name || r.short_name) + '</div></div>' +
+                    '<div>' + actionPill(pillLabel, tone) + ' ' + askExpectationLink(r.stock_code, r.display_name || r.short_name) + '</div></div>' +
                 '</div>';
             }).join('');
         }
@@ -3988,7 +3998,8 @@
                 var watch = r.watch_analysis || {};
                 var guard = String((watch.drawdown_guard || {}).level || '').toUpperCase();
                 var advice = String(watch.operation_advice || '');
-                return r.macro_risk_triggered || guard === 'HIGH' || guard === 'MEDIUM' || Number(r.profit_pct || 0) <= -2 || /卖|减|风险|止损/.test(advice);
+                var t0 = r.t0_pullback_alert || watch.t0_pullback_alert || {};
+                return Boolean(r.macro_risk_triggered || (t0 && t0.triggered) || guard === 'HIGH' || guard === 'MEDIUM' || Number(r.profit_pct || 0) <= -2 || /卖|减|风险|止损|做T/.test(advice));
             }).sort(function (a, b) { return Number(a.profit_pct || 0) - Number(b.profit_pct || 0); });
             var quoteCounts = (portfolio.summary || {}).quote_status_counts || {};
             var freshQuotes = Number(quoteCounts.fresh || 0);
@@ -9784,7 +9795,12 @@
             var actionColor = intent === 'SELL' ? '#b91c1c' : (intent === 'REDUCE' || intent === 'WAIT_DATA' ? '#b45309' : '#166534');
             var sellPlan = strategy.sell_plan || {};
             var emergency = strategy.emergency_exit || {};
+            var t0Alert = strategy.t0_pullback_alert || watch.t0_pullback_alert || holding.t0_pullback_alert || {};
             h += '<span style="background:' + actionColor + ';color:#fff;padding:5px 11px;border-radius:999px;font-size:12px;font-weight:700">' + escHtml(strategy.action || '等待数据') + '</span></div>';
+            if (t0Alert && t0Alert.triggered) {
+                var isHighT0 = String(t0Alert.severity || '').toUpperCase() === 'HIGH';
+                h += '<div style="background:' + (isHighT0 ? '#fef2f2' : '#fffbeb') + ';border:1px solid ' + (isHighT0 ? '#fecaca' : '#fde68a') + ';border-radius:8px;padding:10px 12px;margin-bottom:10px;color:' + (isHighT0 ? '#991b1b' : '#92400e') + ';font-size:12px;line-height:1.7"><strong>' + escHtml(t0Alert.action_badge || t0Alert.advice || '先卖做T') + '：</strong>' + escHtml(t0Alert.reason || '') + (t0Alert.buyback_note ? '<br><strong>做T参考：</strong>' + escHtml(t0Alert.buyback_note) : '') + '</div>';
+            }
             h += '<div style="font-size:13px;line-height:1.7;color:#334155;margin-bottom:12px"><strong>判断依据：</strong>' + escHtml(stockDetailStrategyReason(strategy.reason || '证据不足，暂不形成动作')) + '</div>';
             h += '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:8px;margin-bottom:10px">';
             h += '<div style="background:#fff;border:1px solid #e5eaf1;border-radius:8px;padding:10px"><small style="color:#64748b">持仓 / 可卖</small><strong style="display:block;margin-top:4px">' + escHtml(String(strategy.shares == null ? holding.shares || 0 : strategy.shares)) + ' / ' + escHtml(String(strategy.sellable_shares == null ? '-' : strategy.sellable_shares)) + ' 股</strong></div>';

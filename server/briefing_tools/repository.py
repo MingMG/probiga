@@ -563,6 +563,67 @@ class BriefingDataReader:
 
     def market_breadth(self, trade_date: date) -> ToolResult:
         target = trade_date.isoformat()
+        digest_rows = self._read(
+            self._api_engine_factory,
+            """
+            SELECT review_date, market_structure_json, industry_rotation_json
+            FROM st_quant_review_digest
+            WHERE review_date = :trade_date
+              AND adjust_type = 0
+              AND publish_status = 'ready'
+            LIMIT 1
+            """,
+            {"trade_date": target},
+        )
+        if digest_rows:
+            import json as _json
+
+            raw_ms = digest_rows[0].get("market_structure_json")
+            try:
+                ms = _json.loads(raw_ms) if isinstance(raw_ms, str) else (raw_ms or {})
+            except ValueError:
+                ms = {}
+            raw_ir = digest_rows[0].get("industry_rotation_json")
+            try:
+                ir = _json.loads(raw_ir) if isinstance(raw_ir, str) else (raw_ir or {})
+            except ValueError:
+                ir = {}
+            decision_facts = ms.get("decision_facts") if isinstance(ms.get("decision_facts"), dict) else {}
+            breadth = decision_facts.get("breadth") if isinstance(decision_facts.get("breadth"), dict) else {}
+            turnover = decision_facts.get("turnover") if isinstance(decision_facts.get("turnover"), dict) else {}
+            mapped = [
+                {
+                    "trade_date": target,
+                    "up_count": breadth.get("up_count"),
+                    "down_count": breadth.get("down_count"),
+                    "flat_count": breadth.get("flat_count"),
+                    "total_amount": turnover.get("total_amount") or ms.get("total_amount"),
+                    "limit_up_count": None,
+                    "limit_down_count": None,
+                    "touch_limit_up": None,
+                    "broken_board_count": None,
+                    "seal_rate": None,
+                    "broken_rate": None,
+                    "max_boards": None,
+                    "breadth_status": ms.get("status"),
+                    "sentiment_cycle": ir.get("rotation_state") or ir.get("status"),
+                }
+            ]
+            return ToolResult(
+                data=mapped,
+                as_of=target,
+                data_status="PARTIAL",
+                missing_fields=(
+                    "limit_up_count",
+                    "limit_down_count",
+                    "touch_limit_up",
+                    "broken_board_count",
+                    "seal_rate",
+                    "broken_rate",
+                    "max_boards",
+                ),
+                meta={"source": "st_quant_review_digest"},
+            )
         rows = self._read(
             self._api_engine_factory,
             """

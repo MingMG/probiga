@@ -66,12 +66,16 @@
             '.ifr-seg{display:inline-flex;background:#f1f5f9;border-radius:8px;padding:3px;gap:2px}',
             '.ifr-seg button{border:0;background:transparent;padding:5px 11px;border-radius:6px;font-size:12px;font-weight:600;color:#475569;cursor:pointer}',
             '.ifr-seg button.active{background:#1e40af;color:#fff}',
-            '.ifr-search-wrap{position:relative;flex:1;min-width:190px;max-width:280px}',
-            '.ifr-search{width:100%;padding:6px 10px;border:1px solid #cbd5e1;border-radius:7px;font-size:12px;outline:none}',
+            '.ifr-search-wrap{position:relative;flex:1;min-width:220px;max-width:320px;display:flex;align-items:center}',
+            '.ifr-search{width:100%;padding:6px 32px 6px 10px;border:1px solid #cbd5e1;border-radius:7px;font-size:12px;outline:none;background:#fff}',
             '.ifr-search:focus{border-color:#2563eb}',
-            '.ifr-suggest{position:absolute;top:100%;left:0;right:0;z-index:30;background:#fff;border:1px solid #cbd5e1;border-radius:8px;margin-top:4px;max-height:240px;overflow-y:auto;box-shadow:0 8px 24px rgba(15,23,42,.12);display:none}',
+            '.ifr-dd-btn{position:absolute;right:4px;top:50%;transform:translateY(-50%);width:24px;height:24px;border:0;background:transparent;color:#475569;cursor:pointer;border-radius:5px;font-size:13px;line-height:1;display:flex;align-items:center;justify-content:center}',
+            '.ifr-dd-btn:hover{background:#eff6ff;color:#1d4ed8}',
+            '.ifr-suggest{position:absolute;top:100%;left:0;right:0;z-index:30;background:#fff;border:1px solid #cbd5e1;border-radius:8px;margin-top:4px;max-height:300px;overflow-y:auto;box-shadow:0 8px 24px rgba(15,23,42,.12);display:none}',
             '.ifr-suggest.open{display:block}',
-            '.ifr-suggest-item{padding:7px 10px;font-size:12px;cursor:pointer;display:flex;justify-content:space-between;border-bottom:1px solid #f1f5f9}',
+            '.ifr-suggest-head{padding:6px 10px;font-size:11px;color:#64748b;background:#f8fafc;border-bottom:1px solid #e2e8f0;display:flex;justify-content:space-between;align-items:center;position:sticky;top:0}',
+            '.ifr-suggest-item{padding:7px 10px;font-size:12px;cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:8px;border-bottom:1px solid #f1f5f9}',
+            '.ifr-suggest-item.pinned{background:#eff6ff}',
             '.ifr-suggest-item:hover{background:#eff6ff}',
             '.ifr-pinned{display:flex;flex-wrap:wrap;gap:6px;align-items:center}',
             '.ifr-chip{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;background:#eff6ff;border:1px solid #bfdbfe;color:#1d4ed8;font-size:12px;font-weight:600}',
@@ -412,7 +416,7 @@
             return '<table class="ifr-table"><thead><tr><th>板块</th><th>窗口净流</th><th>累计净流</th><th>涨跌幅</th></tr></thead><tbody>' +
                 rows.map(function (r) {
                     return '<tr><td><a class="ifr-link" data-ifr-pin="' + esc(r.name) + '" title="点击叠加到曲线">' + esc(r.name) + '</a></td>' +
-                        '<td class="' + toneClass(r.delta_inflow_yi) + '"><b>' + fmtNum(r.delta_inflow_yi, '亿') + '</b></td>' +
+                        '<td class="' + toneClass(r.delta_inflow_yi != null ? r.delta_inflow_yi : r.delta_change_pct) + '"><b>' + (r.delta_inflow_yi != null ? fmtNum(r.delta_inflow_yi, '亿') : fmtNum(r.delta_change_pct, '%')) + '</b></td>' +
                         '<td class="' + toneClass(r.inflow_yi) + '">' + fmtNum(r.inflow_yi, '亿') + '</td>' +
                         '<td class="' + toneClass(r.change_pct) + '">' + fmtNum(r.change_pct, '%') + '</td></tr>';
                 }).join('') + '</tbody></table>';
@@ -454,7 +458,8 @@
                     '<button type="button" class="' + (state.windowMin === 30 ? 'active' : '') + '" data-ifr-win="30">30分钟轮动</button>' +
                 '</div>' +
                 '<div class="ifr-search-wrap">' +
-                    '<input id="ifr-search" class="ifr-search" type="text" placeholder="搜索叠加板块（如：华为、机器人、银行）" autocomplete="off">' +
+                    '<input id="ifr-search" class="ifr-search" type="text" placeholder="点击下拉或输入板块（如：华为、机器人、银行）" autocomplete="off">' +
+                    '<button type="button" id="ifr-dd-toggle" class="ifr-dd-btn" aria-label="展开全部板块下拉框" title="展开/收起全部板块列表">▾</button>' +
                     '<div id="ifr-suggest" class="ifr-suggest"></div>' +
                 '</div>' +
                 '<div class="ifr-status"><span>' + esc(payload.as_of || payload.trade_date || '') + ' · 20秒自动刷新</span>' +
@@ -528,23 +533,44 @@
         if (refreshBtn) refreshBtn.onclick = function () { fetchData(false); };
 
         var input = c.querySelector('#ifr-search');
+        var ddToggle = c.querySelector('#ifr-dd-toggle');
         var suggest = c.querySelector('#ifr-suggest');
         if (input && suggest) {
             var allBoards = payload.all_boards || [];
             function showMatches() {
                 var q = input.value.trim().toLowerCase();
-                if (!q) { suggest.classList.remove('open'); return; }
-                var matched = allBoards.filter(function (b) {
-                    return String(b[1] || '').toLowerCase().indexOf(q) >= 0 || String(b[0] || '').toLowerCase().indexOf(q) >= 0;
-                }).slice(0, 15);
-                if (!matched.length) {
+                var matched = q
+                    ? allBoards.filter(function (b) {
+                        return String(b[1] || '').toLowerCase().indexOf(q) >= 0 || String(b[0] || '').toLowerCase().indexOf(q) >= 0;
+                    }).slice(0, 60)
+                    : allBoards.slice(0, 60);
+                if (!allBoards.length) {
+                    suggest.innerHTML = '<div style="padding:10px;color:#94a3b8;font-size:12px">当前暂无可选板块列表（等待收盘或盘中数据同步）</div>';
+                } else if (!matched.length) {
                     suggest.innerHTML = '<div style="padding:8px 10px;color:#94a3b8;font-size:12px">当前维度未找到匹配板块（可切换概念/行业试试）</div>';
                 } else {
-                    suggest.innerHTML = matched.map(function (b) {
-                        return '<div class="ifr-suggest-item" data-ifr-pick="' + esc(b[1]) + '">' +
-                            '<span><b>' + esc(b[1]) + '</b> <small style="color:#94a3b8">' + esc(b[0]) + '</small></span>' +
-                            '<span class="' + toneClass(b[3]) + '">' + fmtNum(b[3], '亿') + ' / ' + fmtNum(b[2], '%') + '</span></div>';
+                    var headHtml = '<div class="ifr-suggest-head"><span>' +
+                        (q ? ('匹配 ' + matched.length + ' 个板块') : ('全部可叠加板块（共 ' + allBoards.length + ' 个，展示前 ' + matched.length + '）')) +
+                        '</span>' +
+                        (state.pinned.length ? '<button type="button" id="ifr-clear-pins" style="border:0;background:transparent;color:#2563eb;cursor:pointer;font-size:11px;padding:0">清空已选(' + state.pinned.length + ')</button>' : '') +
+                        '</div>';
+                    suggest.innerHTML = headHtml + matched.map(function (b) {
+                        var isPinned = state.pinned.indexOf(String(b[1] || '')) >= 0;
+                        return '<div class="ifr-suggest-item' + (isPinned ? ' pinned' : '') + '" data-ifr-pick="' + esc(b[1]) + '">' +
+                            '<span><b>' + esc(b[1]) + '</b> <small style="color:#94a3b8">' + esc(b[0]) + '</small>' +
+                            (isPinned ? ' <small style="color:#1d4ed8;font-weight:700">✓ 已叠加</small>' : '') + '</span>' +
+                            '<span class="' + toneClass(b[3] != null ? b[3] : b[2]) + '">' +
+                            (b[3] != null ? fmtNum(b[3], '亿') + ' / ' : '') + fmtNum(b[2], '%') + '</span></div>';
                     }).join('');
+                    var clearBtn = suggest.querySelector('#ifr-clear-pins');
+                    if (clearBtn) {
+                        clearBtn.onmousedown = function (ev) {
+                            ev.preventDefault();
+                            state.pinned = [];
+                            suggest.classList.remove('open');
+                            fetchData(false);
+                        };
+                    }
                     suggest.querySelectorAll('[data-ifr-pick]').forEach(function (row) {
                         row.onmousedown = function (ev) {
                             ev.preventDefault();
@@ -556,8 +582,20 @@
                 }
                 suggest.classList.add('open');
             }
+            if (ddToggle) {
+                ddToggle.onmousedown = function (ev) {
+                    ev.preventDefault();
+                    if (suggest.classList.contains('open')) {
+                        suggest.classList.remove('open');
+                    } else {
+                        showMatches();
+                        input.focus();
+                    }
+                };
+            }
             input.addEventListener('input', showMatches);
             input.addEventListener('focus', showMatches);
+            input.addEventListener('click', showMatches);
             input.addEventListener('blur', function () { setTimeout(function () { suggest.classList.remove('open'); }, 150); });
         }
     }

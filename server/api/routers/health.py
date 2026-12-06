@@ -1526,7 +1526,23 @@ def health_qmt_bridge():
         "index_code",
         fresh_window_seconds=max(30, int(runtime["poll_seconds"]) * 6),
     )
-    table_status = _combine_qmt_table_status(stock_current, index_current)
+    index_current_enabled = True
+    try:
+        with get_engine().connect() as _conn:
+            row = _conn.execute(
+                text("SELECT enabled FROM st_scheduled_tasks WHERE task_type = 'qmt_index_current' LIMIT 1")
+            ).mappings().first()
+            if row is not None:
+                index_current_enabled = bool(int(row["enabled"] or 0))
+    except Exception:
+        index_current_enabled = True
+    if not index_current_enabled:
+        index_current = {**index_current, "enabled": False}
+    table_status = (
+        _combine_qmt_table_status(stock_current, index_current)
+        if index_current_enabled
+        else _combine_qmt_table_status(stock_current)
+    )
     collector_mode = (
         "embedded_runtime"
         if runtime_enabled and local_bridge_configured
