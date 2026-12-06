@@ -45,6 +45,60 @@ html.embedded .ai-shell { min-height: 100vh; }
 html.embedded .ai-main { width: min(920px, calc(100% - 28px)); padding: 34px 0 38px; }
 html.embedded .probiga-account-control { display: none !important; }
 
+html.floating,
+html.floating body { height: 100%; min-height: 0; overflow: hidden; }
+html.floating .ai-shell { height: 100%; min-height: 0; }
+html.floating .ai-main {
+  width: 100%;
+  height: 100%;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow: hidden;
+}
+html.floating .hero { display: none; }
+html.floating .source-panel {
+  margin-bottom: 0;
+  padding: 7px 11px;
+  border-radius: 10px;
+  gap: 10px;
+  flex-shrink: 0;
+}
+html.floating .source-caption { display: none; }
+html.floating .source-value { font-size: 12px; white-space: nowrap; }
+html.floating .bridge-state { max-width: 68%; font-size: 11px; line-height: 1.4; }
+html.floating .bridge-diagnostics { margin: 0 2px; font-size: 11px; flex-shrink: 0; }
+html.floating .stock-context { padding: 7px 10px; font-size: 11px; flex-shrink: 0; }
+html.floating .conversation {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+  padding: 4px 2px 10px;
+}
+html.floating .empty-state { min-height: 180px; padding: 20px 14px; }
+html.floating .empty-mark { width: 36px; height: 36px; margin-bottom: 10px; }
+html.floating .empty-state h2 { font-size: 15px; }
+html.floating .empty-state p { font-size: 12px; line-height: 1.6; }
+html.floating .exchange { gap: 8px; margin: 10px 0 16px; }
+html.floating .question-bubble { max-width: 88%; padding: 9px 12px; font-size: 13px; line-height: 1.55; }
+html.floating .answer-card { padding: 12px 13px; border-radius: 4px 12px 12px 12px; }
+html.floating .answer-meta { margin-bottom: 8px; }
+html.floating .answer-text { font-size: 13px; line-height: 1.68; }
+html.floating .quick-expect-bar { gap: 6px; margin: 0; flex-shrink: 0; }
+html.floating .quick-stock-input { flex: 1 1 140px; min-width: 120px; padding: 6px 9px; font-size: 12px; }
+html.floating .expect-chip { padding: 5px 9px; font-size: 11px; }
+html.floating .composer {
+  position: static;
+  flex-shrink: 0;
+  padding: 8px 10px;
+  border-radius: 12px;
+  box-shadow: none;
+}
+html.floating .composer textarea { min-height: 50px; max-height: 130px; font-size: 13px; padding: 2px 4px 6px; }
+html.floating .composer-footer > span { font-size: 10px; }
+html.floating .composer button { padding: 7px 11px; font-size: 12px; }
+
 .ai-topbar {
   position: sticky;
   top: 0;

@@ -1,0 +1,210 @@
+/* Floating, draggable & resizable Stock Expectation Dock (Antigravity) */
+.ai-float-launcher {
+  position: fixed;
+  right: 22px;
+  bottom: 22px;
+  z-index: 10020;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 15px;
+  border: 1px solid rgba(101, 214, 155, 0.38);
+  border-radius: 999px;
+  background: rgba(18, 22, 31, 0.94);
+  color: #f3f6fc;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(255, 255, 255, 0.05) inset;
+  backdrop-filter: blur(14px);
+  cursor: pointer;
+  user-select: none;
+  transition: transform 140ms ease, border-color 140ms ease, box-shadow 140ms ease, opacity 140ms ease;
+}
+.ai-float-launcher:hover {
+  transform: translateY(-2px);
+  border-color: rgba(101, 214, 155, 0.72);
+  box-shadow: 0 16px 38px rgba(0, 0, 0, 0.5), 0 0 18px rgba(101, 214, 155, 0.18);
+}
+.ai-float-launcher[hidden],
+body.ai-workspace-active .ai-float-launcher {
+  display: none !important;
+}
+.ai-float-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #65d69b;
+  box-shadow: 0 0 8px rgba(101, 214, 155, 0.7);
+  flex-shrink: 0;
+}
+.ai-float-launcher.is-pending .ai-float-dot,
+.ai-float-window.is-pending .ai-float-dot {
+  background: #efbd65;
+  box-shadow: 0 0 10px rgba(239, 189, 101, 0.85);
+  animation: aiFloatPulse 1.1s infinite ease-in-out;
+}
+@keyframes aiFloatPulse {
+  0%, 100% { opacity: 0.45; transform: scale(0.9); }
+  50% { opacity: 1; transform: scale(1.2); }
+}
+
+.ai-float-window {
+  position: fixed;
+  z-index: 10020;
+  display: flex;
+  flex-direction: column;
+  min-width: 340px;
+  min-height: 380px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 14px;
+  background: #0d1017;
+  box-shadow: 0 24px 68px rgba(0, 0, 0, 0.62), 0 0 0 1px rgba(101, 214, 155, 0.14);
+  overflow: visible;
+}
+.ai-float-window[hidden] {
+  display: none !important;
+}
+.ai-float-window.is-collapsed {
+  min-height: 0 !important;
+  height: auto !important;
+}
+.ai-float-window.is-collapsed .ai-float-body,
+.ai-float-window.is-collapsed .ai-float-resizer,
+.ai-float-window.is-collapsed .ai-float-grip {
+  display: none !important;
+}
+.ai-float-window.is-interacting {
+  user-select: none;
+  box-shadow: 0 28px 76px rgba(0, 0, 0, 0.7), 0 0 0 1.5px rgba(101, 214, 155, 0.55);
+}
+.ai-float-window.is-interacting .ai-float-frame {
+  pointer-events: none;
+}
+
+.ai-float-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 42px;
+  padding: 0 10px 0 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 14px 14px 0 0;
+  background: linear-gradient(180deg, rgba(28, 34, 46, 0.98), rgba(18, 22, 31, 0.98));
+  cursor: move;
+  user-select: none;
+  touch-action: none;
+  flex-shrink: 0;
+}
+.ai-float-window.is-collapsed .ai-float-header {
+  border-bottom: 0;
+  border-radius: 14px;
+}
+.ai-float-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+}
+.ai-float-title {
+  color: #f3f6fc;
+  font-size: 13px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ai-float-badge {
+  padding: 2px 7px;
+  border: 1px solid rgba(101, 214, 155, 0.30);
+  border-radius: 999px;
+  background: rgba(101, 214, 155, 0.12);
+  color: #65d69b;
+  font-size: 10px;
+  font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ai-float-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.ai-float-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 26px;
+  height: 26px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: #a6b0c0;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+.ai-float-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #f5f7fb;
+  border-color: rgba(255, 255, 255, 0.10);
+}
+.ai-float-btn.close:hover {
+  background: rgba(255, 107, 107, 0.18);
+  color: #ff9c9c;
+  border-color: rgba(255, 107, 107, 0.30);
+}
+
+.ai-float-body {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  border-radius: 0 0 14px 14px;
+  overflow: hidden;
+  background: #090b10;
+}
+.ai-float-frame {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: #090b10;
+}
+
+/* 8-direction invisible resize handles */
+.ai-float-resizer {
+  position: absolute;
+  z-index: 3;
+  touch-action: none;
+}
+.ai-float-resizer[data-dir="n"]  { top: -5px; left: 12px; right: 12px; height: 10px; cursor: ns-resize; }
+.ai-float-resizer[data-dir="s"]  { bottom: -5px; left: 12px; right: 12px; height: 10px; cursor: ns-resize; }
+.ai-float-resizer[data-dir="e"]  { top: 12px; bottom: 12px; right: -5px; width: 10px; cursor: ew-resize; }
+.ai-float-resizer[data-dir="w"]  { top: 12px; bottom: 12px; left: -5px; width: 10px; cursor: ew-resize; }
+.ai-float-resizer[data-dir="ne"] { top: -6px; right: -6px; width: 16px; height: 16px; cursor: nesw-resize; }
+.ai-float-resizer[data-dir="nw"] { top: -6px; left: -6px; width: 16px; height: 16px; cursor: nwse-resize; }
+.ai-float-resizer[data-dir="se"] { bottom: -6px; right: -6px; width: 18px; height: 18px; cursor: nwse-resize; }
+.ai-float-resizer[data-dir="sw"] { bottom: -6px; left: -6px; width: 16px; height: 16px; cursor: nesw-resize; }
+
+/* Subtle corner resize cue on bottom-right */
+.ai-float-grip {
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  width: 12px;
+  height: 12px;
+  pointer-events: none;
+  opacity: 0.45;
+  background: linear-gradient(135deg, transparent 45%, rgba(255, 255, 255, 0.35) 45%, rgba(255, 255, 255, 0.35) 55%, transparent 55%, transparent 72%, rgba(255, 255, 255, 0.35) 72%, rgba(255, 255, 255, 0.35) 82%, transparent 82%);
+}
+
+@media (max-width: 640px) {
+  .ai-float-launcher { right: 14px; bottom: 14px; padding: 9px 13px; font-size: 12px; }
+  .ai-float-window { min-width: 280px; min-height: 320px; border-radius: 12px; }
+}
