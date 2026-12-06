@@ -1079,7 +1079,7 @@
             return Boolean(t0.triggered || t0.buyback_triggered);
         }).length;
         const callout = buildRiskCalloutHtml(riskRows, market, snapshot, heatmap, requested, clock);
-        const liveSyncText = clock?.is_intraday ? deskPill('盘中30s联动' + (notifyMeta.lastSync ? ' ' + notifyMeta.lastSync : ''), 'buy') : '';
+        const liveSyncText = clock?.is_intraday ? deskPill('盘中10s实时联动' + (notifyMeta.lastSync ? ' ' + notifyMeta.lastSync : ''), 'buy') : '';
         const notifyBtn = (clock?.is_intraday && typeof root.Notification === 'function' && root.Notification.permission === 'default')
             ? '<button type="button" class="mh-ask-btn" data-mh-enable-notify>开启桌面提醒</button>'
             : '';
@@ -1292,6 +1292,17 @@
         function accept(key,value) {
             const errors = session.state.refreshErrors ||= {};
             if (value === null) return;
+            if (key === 'portfolio_alerts') {
+                if (day(value?.requested_date || value?.trade_date) !== requested) return;
+                if (value?.portfolio && typeof value.portfolio === 'object') {
+                    session.state.portfolio = value.portfolio;
+                    const meta = (session.state.deskNotifyMeta ||= {newCodes: new Set(), lastSync: ''});
+                    meta.mode = 'ws10s';
+                    trackPortfolioAlerts({portfolio: value.portfolio});
+                }
+                delete errors[key];
+                return;
+            }
             if (['snapshot','heatmap','liquidity','events'].includes(key) &&
                 day(value?.requested_date || value?.trade_date) !== requested) {errors[key]=true;return;}
             if (key === 'events') {
@@ -1366,7 +1377,7 @@
                             finishInitial({loadError:'后台快照暂不可读，保留已显示观测'});
                         } else {
                             delete (session.state.refreshErrors ||= {}).stream;
-                            for(const key of liveKeys)if(Object.hasOwn(message.components||{},key))accept(key,message.components[key]);
+                            for(const key of [...liveKeys, 'portfolio_alerts'])if(Object.hasOwn(message.components||{},key))accept(key,message.components[key]);
                             if(message.type==='update')finishInitial();
                         }
                         paint();

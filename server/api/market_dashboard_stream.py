@@ -33,6 +33,11 @@ def bundle(day):
                 market_home._backfill_stored_heatmap_series(data["heatmap"], day, now=now)
             except Exception:
                 pass
+    from server.common.holding_fast_monitor import get_fast_portfolio_component
+
+    fast_portfolio = get_fast_portfolio_component(day, now=now)
+    if fast_portfolio is not None:
+        data["portfolio_alerts"] = fast_portfolio
     runtime = {key: value for key, value in store.runtime().items() if key != "token"}
     if runtime.get("lease_until") and store.stamp(runtime["lease_until"]) < now:
         runtime["state"] = "FAILED"

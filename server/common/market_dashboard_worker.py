@@ -268,18 +268,25 @@ def start_dashboard_producer():
     global _thread, _external_thread
     if os.name != "posix" or os.environ.get("PROBIGA_DEPLOYMENT_MODE") != "production":
         return
+    from server.common.holding_fast_monitor import start_holding_fast_monitor
+
     with _start_lock:
         if _thread and _thread.is_alive():
+            start_holding_fast_monitor()
             return
         _stop.clear()
         _thread = threading.Thread(target=_supervise, name="market-dashboard-producer", daemon=True)
         _thread.start()
         _external_thread = threading.Thread(target=_supervise_external_process, name="external-market-producer", daemon=True)
         _external_thread.start()
+        start_holding_fast_monitor()
 
 
 def stop_dashboard_producer():
+    from server.common.holding_fast_monitor import stop_holding_fast_monitor
+
     _stop.set()
+    stop_holding_fast_monitor()
     if _thread:
         _thread.join(timeout=10)
         if _thread.is_alive():

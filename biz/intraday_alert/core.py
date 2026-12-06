@@ -14,6 +14,7 @@ import logging
 import math
 import re
 import statistics
+import threading
 import time
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -42,6 +43,8 @@ from .schema import (
 LOGGER = logging.getLogger(__name__)
 CN_TZ = ZoneInfo("Asia/Shanghai")
 LOCK_NAME = "probiga:intraday_market_alert"
+HOLDING_ALERT_LOCK_NAME = "probiga:holding_alert_dispatch"
+_HOLDING_ALERT_DISPATCH_LOCK = threading.Lock()
 CONFIG_VERSION = "intraday_alert_v1"
 CONFIG_HASH = hashlib.sha256(CONFIG_VERSION.encode("utf-8")).hexdigest()
 MIN_COVERAGE = 0.95
@@ -1524,20 +1527,183 @@ def run_intraday_scan(
     }
 
 
+def dispatch_holding_alert_notifications(
+    main_engine: Engine,
+    evaluated: Sequence[Mapping[str, Any]],
+    *,
+    mode: str = "live",
+    now: datetime | None = None,
+    delivery_fn: Callable[..., Any] | None = None,
+    webhook_getter: Callable[..., str] | None = None,
+    cooldown_minutes: int = 30,
+) -> int:
+    """Deduplicate, send WeCom notifications for live alerts, and persist state atomically."""
+    if not evaluated:
+        return 0
+    from contextlib import nullcontext
+    from server.common.holding_t0_alert import format_holding_t0_wecom_markdown
+
+    observed_at = _as_naive_cn(now or china_now())
+    assert observed_at is not None
+    trade_day = observed_at.date()
+    trade_date = trade_day.isoformat()
+
+    rank = {"WATCH": 1, "HIGH": 2}
+    channel_specs: list[tuple[Mapping[str, Any], dict[str, Any]]] = []
+    for alert in evaluated:
+        code = str(alert["stock_code"])
+        if alert.get("triggered"):
+            sev = str(alert["severity"])
+            channel_specs.append((
+                alert,
+                {
+                    "key": f"HOLDING_T0:{code}",
+                    "event_type": "HOLDING_T0_PULLBACK",
+                    "direction": "SELL_T0",
+                    "state": sev,
+                    "severity": 3 if sev == "HIGH" else 2,
+                    "escalate_high": True,
+                },
+            ))
+        if alert.get("buyback_triggered"):
+            channel_specs.append((
+                alert,
+                {
+                    "key": f"HOLDING_BUYBACK:{code}",
+                    "event_type": "HOLDING_T0_BUYBACK",
+                    "direction": "BUY_T0",
+                    "state": "BUYBACK",
+                    "severity": 2,
+                    "escalate_high": False,
+                },
+            ))
+        act_news = [
+            nh for nh in (alert.get("news_hits") or [])
+            if str(nh.get("direction") or "") in {"RISK", "CATALYST"}
+        ]
+        if act_news:
+            top_news = act_news[0]
+            news_sig = f"{top_news.get('direction')}:{str(top_news.get('title') or '')[:32]}"
+            channel_specs.append((
+                alert,
+                {
+                    "key": f"HOLDING_NEWS:{code}",
+                    "event_type": "HOLDING_NEWS_ALERT",
+                    "direction": str(top_news.get("direction") or "NEWS"),
+                    "state": news_sig,
+                    "severity": 3 if top_news.get("direction") == "RISK" else 2,
+                    "escalate_high": False,
+                },
+            ))
+
+    if not channel_specs:
+        return 0
+
+    is_mysql = getattr(getattr(main_engine, "dialect", None), "name", "") == "mysql"
+    lock_cm = mysql_named_lock(main_engine, HOLDING_ALERT_LOCK_NAME, timeout_seconds=1) if is_mysql else nullcontext()
+    with _HOLDING_ALERT_DISPATCH_LOCK:
+        with lock_cm:
+            with main_engine.connect() as conn:
+                prev_rows = conn.execute(
+                    text(
+                        f"SELECT * FROM {STATE_TABLE} WHERE trade_date = :td "
+                        "AND event_type IN ('HOLDING_T0_PULLBACK', 'HOLDING_T0_BUYBACK', 'HOLDING_NEWS_ALERT')"
+                    ),
+                    {"td": trade_day},
+                ).mappings().all()
+            prev_by_key = {str(r["event_key"]): dict(r) for r in prev_rows}
+            to_notify: list[Mapping[str, Any]] = []
+            notified_alert_ids: set[int] = set()
+            to_notify_keys: set[str] = set()
+            for alert, spec in channel_specs:
+                key = spec["key"]
+                prev = prev_by_key.get(key) or {}
+                state_val = str(spec["state"])
+                prev_sent = str(prev.get("last_sent_state") or "")
+                cd_until = _as_naive_cn(prev.get("cooldown_until"))
+                if spec["escalate_high"]:
+                    escalated = rank.get(state_val, 0) > rank.get(prev_sent, 0)
+                    cd_expired = cd_until is not None and observed_at >= cd_until
+                    should_send = (not prev_sent) or escalated or (state_val == "HIGH" and cd_expired)
+                else:
+                    should_send = (not prev_sent) or (prev_sent != state_val)
+                if should_send:
+                    to_notify_keys.add(key)
+                    if id(alert) not in notified_alert_ids:
+                        notified_alert_ids.add(id(alert))
+                        to_notify.append(alert)
+
+            delivered = 0
+            delivered_ok = False
+            try:
+                if mode == "live" and to_notify:
+                    resolve_wh = webhook_getter or get_wecom_webhook
+                    send_fn = delivery_fn or deliver_markdown
+                    webhook = resolve_wh("intraday", required=True)
+                    body = format_holding_t0_wecom_markdown(
+                        to_notify,
+                        trade_date=trade_date,
+                        as_of=observed_at.strftime("%H:%M:%S"),
+                    )
+                    send_fn(
+                        webhook,
+                        body,
+                        engine=main_engine,
+                        delivery_kind="intraday_holding_t0_alert",
+                        title="持仓盘中买卖与消息联动提醒",
+                        webhook_kind="intraday",
+                    )
+                    delivered = len(to_notify)
+                    delivered_ok = True
+            finally:
+                with main_engine.begin() as conn:
+                    for alert, spec in channel_specs:
+                        key = spec["key"]
+                        prev = prev_by_key.get(key) or {}
+                        state_val = str(spec["state"])
+                        mark_sent = delivered_ok and key in to_notify_keys
+                        sent_state = state_val if mark_sent else prev.get("last_sent_state")
+                        sent_at = observed_at if mark_sent else prev.get("last_sent_at")
+                        next_cd = (observed_at + timedelta(minutes=cooldown_minutes)) if mark_sent else prev.get("cooldown_until")
+                        _upsert_state(
+                            conn,
+                            trade_day,
+                            {
+                                "event_key": key,
+                                "cycle": 1,
+                                "event_type": spec["event_type"],
+                                "subject_code": alert["stock_code"],
+                                "subject_name": alert["short_name"],
+                                "direction": spec["direction"],
+                                "state": state_val,
+                                "severity": spec["severity"],
+                                "hit_count": int(prev.get("hit_count") or 0) + 1,
+                                "miss_count": 0,
+                                "first_seen_at": prev.get("first_seen_at") or observed_at,
+                                "last_seen_at": observed_at,
+                                "last_sent_state": sent_state,
+                                "last_sent_at": sent_at,
+                                "cooldown_until": next_cd,
+                                "evidence": dict(alert),
+                                "updated_at": observed_at,
+                            },
+                        )
+            return delivered
+
+
 def scan_holding_t0_pullback_alerts(
     main_engine: Engine,
     current_engine: Engine,
     *,
     mode: str = "shadow",
     now: datetime | None = None,
-    delivery_fn: Callable[..., Any] = deliver_markdown,
-    webhook_getter: Callable[..., str] = get_wecom_webhook,
+    delivery_fn: Callable[..., Any] | None = None,
+    webhook_getter: Callable[..., str] | None = None,
     cooldown_minutes: int = 30,
 ) -> dict[str, Any]:
     """Scan held positions for gap-up/fade or surge-pullback T+0 warnings."""
     from server.common.holding_t0_alert import (
         evaluate_intraday_t0_pullback,
-        format_holding_t0_wecom_markdown,
         load_holding_intraday_bars,
         load_holding_live_news,
     )
@@ -1655,137 +1821,15 @@ def scan_holding_t0_pullback_alerts(
     if not evaluated:
         return {"checked": len(holdings), "triggered": 0, "delivered": 0, "alerts": []}
 
-    rank = {"WATCH": 1, "HIGH": 2}
-    channel_specs: list[tuple[dict[str, Any], dict[str, Any]]] = []
-    for alert in evaluated:
-        code = alert["stock_code"]
-        if alert.get("triggered"):
-            sev = str(alert["severity"])
-            channel_specs.append((
-                alert,
-                {
-                    "key": f"HOLDING_T0:{code}",
-                    "event_type": "HOLDING_T0_PULLBACK",
-                    "direction": "SELL_T0",
-                    "state": sev,
-                    "severity": 3 if sev == "HIGH" else 2,
-                    "escalate_high": True,
-                },
-            ))
-        if alert.get("buyback_triggered"):
-            channel_specs.append((
-                alert,
-                {
-                    "key": f"HOLDING_BUYBACK:{code}",
-                    "event_type": "HOLDING_T0_BUYBACK",
-                    "direction": "BUY_T0",
-                    "state": "BUYBACK",
-                    "severity": 2,
-                    "escalate_high": False,
-                },
-            ))
-        act_news = [
-            nh for nh in (alert.get("news_hits") or [])
-            if str(nh.get("direction") or "") in {"RISK", "CATALYST"}
-        ]
-        if act_news:
-            top_news = act_news[0]
-            news_sig = f"{top_news.get('direction')}:{str(top_news.get('title') or '')[:32]}"
-            channel_specs.append((
-                alert,
-                {
-                    "key": f"HOLDING_NEWS:{code}",
-                    "event_type": "HOLDING_NEWS_ALERT",
-                    "direction": str(top_news.get("direction") or "NEWS"),
-                    "state": news_sig,
-                    "severity": 3 if top_news.get("direction") == "RISK" else 2,
-                    "escalate_high": False,
-                },
-            ))
-
-    with main_engine.connect() as conn:
-        prev_rows = conn.execute(
-            text(
-                f"SELECT * FROM {STATE_TABLE} WHERE trade_date = :td "
-                "AND event_type IN ('HOLDING_T0_PULLBACK', 'HOLDING_T0_BUYBACK', 'HOLDING_NEWS_ALERT')"
-            ),
-            {"td": trade_day},
-        ).mappings().all()
-    prev_by_key = {str(r["event_key"]): dict(r) for r in prev_rows}
-    to_notify: list[dict[str, Any]] = []
-    notified_alert_ids: set[int] = set()
-    to_notify_keys: set[str] = set()
-    for alert, spec in channel_specs:
-        key = spec["key"]
-        prev = prev_by_key.get(key) or {}
-        state_val = str(spec["state"])
-        prev_sent = str(prev.get("last_sent_state") or "")
-        cd_until = _as_naive_cn(prev.get("cooldown_until"))
-        if spec["escalate_high"]:
-            escalated = rank.get(state_val, 0) > rank.get(prev_sent, 0)
-            cd_expired = cd_until is not None and observed_at >= cd_until
-            should_send = (not prev_sent) or escalated or (state_val == "HIGH" and cd_expired)
-        else:
-            should_send = (not prev_sent) or (prev_sent != state_val)
-        if should_send:
-            to_notify_keys.add(key)
-            if id(alert) not in notified_alert_ids:
-                notified_alert_ids.add(id(alert))
-                to_notify.append(alert)
-
-    delivered = 0
-    delivered_ok = False
-    try:
-        if mode == "live" and to_notify:
-            webhook = webhook_getter("intraday", required=True)
-            body = format_holding_t0_wecom_markdown(
-                to_notify,
-                trade_date=trade_date,
-                as_of=observed_at.strftime("%H:%M"),
-            )
-            delivery_fn(
-                webhook,
-                body,
-                engine=main_engine,
-                delivery_kind="intraday_holding_t0_alert",
-                title="持仓盘中买卖与消息联动提醒",
-                webhook_kind="intraday",
-            )
-            delivered = len(to_notify)
-            delivered_ok = True
-    finally:
-        with main_engine.begin() as conn:
-            for alert, spec in channel_specs:
-                key = spec["key"]
-                prev = prev_by_key.get(key) or {}
-                state_val = str(spec["state"])
-                mark_sent = delivered_ok and key in to_notify_keys
-                sent_state = state_val if mark_sent else prev.get("last_sent_state")
-                sent_at = observed_at if mark_sent else prev.get("last_sent_at")
-                next_cd = (observed_at + timedelta(minutes=cooldown_minutes)) if mark_sent else prev.get("cooldown_until")
-                _upsert_state(
-                    conn,
-                    trade_day,
-                    {
-                        "event_key": key,
-                        "cycle": 1,
-                        "event_type": spec["event_type"],
-                        "subject_code": alert["stock_code"],
-                        "subject_name": alert["short_name"],
-                        "direction": spec["direction"],
-                        "state": state_val,
-                        "severity": spec["severity"],
-                        "hit_count": int(prev.get("hit_count") or 0) + 1,
-                        "miss_count": 0,
-                        "first_seen_at": prev.get("first_seen_at") or observed_at,
-                        "last_seen_at": observed_at,
-                        "last_sent_state": sent_state,
-                        "last_sent_at": sent_at,
-                        "cooldown_until": next_cd,
-                        "evidence": alert,
-                        "updated_at": observed_at,
-                    },
-                )
+    delivered = dispatch_holding_alert_notifications(
+        main_engine,
+        evaluated,
+        mode=mode,
+        now=observed_at,
+        delivery_fn=delivery_fn,
+        webhook_getter=webhook_getter,
+        cooldown_minutes=cooldown_minutes,
+    )
 
     return {
         "checked": len(holdings),

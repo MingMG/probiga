@@ -174,11 +174,16 @@ def _fetch_tencent_batch(
         if price <= 0 or pre_close <= 0:
             continue
         code = match.group("code")
+        vwap_val = _float(fields[51]) if len(fields) > 51 else 0.0
         result[code] = {
             "stock_code": code,
             "short_name": fields[1].strip(),
             "price": price,
             "pre_close": pre_close,
+            "open": _float(fields[5]) or None,
+            "high": _float(fields[33]) or None,
+            "low": _float(fields[34]) or None,
+            "vwap": vwap_val if vwap_val > 0 else None,
             "change_pct": _float(fields[32]),
             "volume": max(0.0, _float(fields[36]) * 100.0),
             "amount": max(0.0, _float(fields[37]) * 10000.0),
@@ -198,7 +203,7 @@ def _fetch_eastmoney_batch(
     response = _get(
         (
             "https://push2.eastmoney.com/api/qt/ulist.np/get"
-            "?fltt=2&invt=2&fields=f12,f14,f2,f3,f4,f5,f6,f18,f124"
+            "?fltt=2&invt=2&fields=f12,f14,f2,f3,f4,f5,f6,f15,f16,f17,f18,f124"
             f"&secids={secids}"
         ),
         headers={
@@ -223,6 +228,9 @@ def _fetch_eastmoney_batch(
             "short_name": str(raw.get("f14") or "").strip(),
             "price": price,
             "pre_close": pre_close,
+            "open": _float(raw.get("f17")) or None,
+            "high": _float(raw.get("f15")) or None,
+            "low": _float(raw.get("f16")) or None,
             "change_pct": _float(raw.get("f3")),
             "volume": max(0.0, _float(raw.get("f5")) * 100.0),
             "amount": max(0.0, _float(raw.get("f6"))),

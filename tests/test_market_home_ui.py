@@ -299,7 +299,7 @@ const liveSnapshot = {
 };
 const liveHtml = page.render({ market: liveMarket, snapshot: liveSnapshot, strategyPool, portfolio }, date, { is_intraday: true }, {}, { onlyOverview: true });
 assert.match(liveHtml, /盘中实时联动/);
-assert.match(liveHtml, /盘中30s联动/);
+assert.match(liveHtml, /盘中10s实时联动/);
 assert.match(liveHtml, /上证 -1\.24%/);
 assert.match(liveHtml, /创业板 -4\.48%/);
 assert.match(liveHtml, /data-mh-spark="000001\.SH"/);
@@ -376,3 +376,160 @@ def test_websocket_push_preserves_dom_history_expiry_and_reconnect():
     result = subprocess.run([shutil.which("node"), str(SCRIPT.parents[2] / "../tests/frontend/market-home-dom.cjs")],
                             capture_output=True, text=True, encoding="utf-8", timeout=20)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_websocket_portfolio_alerts_live_update():
+    run_node(r"""
+const date = '2026-12-04';
+const listeners = {};
+function makeNode(type = 1, name = 'DIV') {
+    const node = {
+        nodeType: type, nodeName: name, _html: '', childNodes: [], parentNode: null, isConnected: true, nodeValue: '',
+        get firstChild() { return this.childNodes[0] || null; },
+        get nextSibling() {
+            if (!this.parentNode) return null;
+            const list = this.parentNode.childNodes;
+            const idx = list.indexOf(this);
+            return idx >= 0 && idx + 1 < list.length ? list[idx + 1] : null;
+        },
+        cloneNode() {
+            const c = makeNode(this.nodeType, this.nodeName);
+            c.nodeValue = this.nodeValue;
+            return c;
+        },
+        isEqualNode() { return false; },
+        getAttributeNames() { return []; },
+        hasAttribute() { return false; },
+        removeAttribute() {},
+        setAttribute() {},
+        getAttribute() { return null; },
+        addEventListener() {}, removeEventListener() {},
+        querySelector() { return null; }, querySelectorAll() { return []; },
+        insertBefore(ch, ref) {
+            if (ch.parentNode) ch.parentNode.childNodes = ch.parentNode.childNodes.filter(x => x !== ch);
+            ch.parentNode = this;
+            const idx = ref ? this.childNodes.indexOf(ref) : -1;
+            if (idx >= 0) this.childNodes.splice(idx, 0, ch);
+            else this.childNodes.push(ch);
+            return ch;
+        },
+        appendChild(ch) { return this.insertBefore(ch, null); },
+        set innerHTML(v) {
+            this._html = String(v);
+            const t = makeNode(3, '#text');
+            t.nodeValue = this._html;
+            t.parentNode = this;
+            this.childNodes = [t];
+        },
+        get innerHTML() {
+            return this.childNodes.length ? this.childNodes.map(c => c.nodeValue || c._html || '').join('') : this._html;
+        },
+        remove() { if (this.parentNode) this.parentNode.childNodes = this.parentNode.childNodes.filter(c => c !== this); }
+    };
+    return node;
+}
+global.document = {
+    hidden: false, activeElement: null,
+    addEventListener(k, fn) { listeners[k] = fn; },
+    removeEventListener(k) { delete listeners[k]; }
+};
+global.location = new URL('http://unit.test/?tab=market-overview');
+const container = makeNode();
+const sockets = [];
+class FakeSocket {
+    constructor(url) { this.url = url; sockets.push(this); }
+    close() { this.closed = true; }
+}
+const loading = page.load(date, container, {
+    onlyOverview: true,
+    request: async () => ({}),
+    clock: () => ({ today: date, active_trade_date: date, is_intraday: true }),
+    streamFactory: url => new FakeSocket(url),
+    loadDeskExtras: () => {}
+});
+const sock = sockets[0];
+sock.onopen();
+sock.onmessage({
+    data: JSON.stringify({
+        type: 'update',
+        trade_date: date,
+        server_time: date + 'T10:15:10+08:00',
+        components: {
+            portfolio_alerts: {
+                requested_date: date,
+                trade_date: date,
+                version: 'ws-10s',
+                portfolio: {
+                    holdingCount: 1,
+                    data: [{
+                        stock_code: '300133',
+                        short_name: '华策影视',
+                        shares: 8300,
+                        sellable_shares: 8300,
+                        cost_price: 9.935,
+                        cur_price: 7.95,
+                        profit_pct: -19.98,
+                        today_profit: -2739,
+                        t0_pullback_alert: {
+                            triggered: true,
+                            action_side: 'SELL',
+                            severity: 'HIGH',
+                            suggested_shares: 4100,
+                            sell_price_range: '7.95–8.13 元',
+                            first_trigger_time: '09:35',
+                            as_of: '10:15',
+                            reason: '10秒快监控触发：跌破开盘与均价，建议先卖4100股做T。',
+                            short_hook: '回落跌破均价'
+                        }
+                    }],
+                    risks: [{
+                        stock_code: '300133',
+                        short_name: '华策影视',
+                        shares: 8300,
+                        sellable_shares: 8300,
+                        cost_price: 9.935,
+                        cur_price: 7.95,
+                        profit_pct: -19.98,
+                        today_profit: -2739,
+                        t0_pullback_alert: {
+                            triggered: true,
+                            action_side: 'SELL',
+                            severity: 'HIGH',
+                            suggested_shares: 4100,
+                            sell_price_range: '7.95–8.13 元',
+                            first_trigger_time: '09:35',
+                            as_of: '10:15',
+                            reason: '10秒快监控触发：跌破开盘与均价，建议先卖4100股做T。',
+                            short_hook: '回落跌破均价'
+                        }
+                    }]
+                }
+            }
+        }
+    })
+});
+loading.then(() => {
+    assert.match(container.innerHTML, /华策影视/);
+    assert.match(container.innerHTML, /建议卖出 4,100 股/);
+    assert.match(container.innerHTML, /7\.95–8\.13 元/);
+    assert.match(container.innerHTML, /盘中10s实时联动/);
+    // Mismatched date payload must be ignored without clobbering current portfolio.
+    sock.onmessage({
+        data: JSON.stringify({
+            type: 'update',
+            trade_date: date,
+            server_time: date + 'T10:15:20+08:00',
+            components: {
+                portfolio_alerts: {
+                    requested_date: '2026-12-03',
+                    trade_date: '2026-12-03',
+                    version: 'stale',
+                    portfolio: { holdingCount: 0, data: [], risks: [] }
+                }
+            }
+        })
+    });
+    assert.match(container.innerHTML, /华策影视/);
+    page.stop();
+});
+""")
