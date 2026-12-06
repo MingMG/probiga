@@ -20,6 +20,19 @@ def bundle(day):
     data = {"snapshot": store.board(day, now=now), "heatmap": store.heatmap(day, now=now),
             "liquidity": store.component(day, "liquidity", now=now),
             "events": store.component(day, "events", now=now)}
+    if data["snapshot"] is not None or data["heatmap"] is not None:
+        from server.api.routers import market_home
+        selected_day = date.fromisoformat(day)
+        if data["snapshot"] is not None:
+            try:
+                market_home._attach_limit_ladder_members(selected_day, data["snapshot"].get("limit_ladder"), now=now)
+            except Exception:
+                pass
+        if data["heatmap"] is not None:
+            try:
+                market_home._backfill_stored_heatmap_series(data["heatmap"], day, now=now)
+            except Exception:
+                pass
     runtime = {key: value for key, value in store.runtime().items() if key != "token"}
     if runtime.get("lease_until") and store.stamp(runtime["lease_until"]) < now:
         runtime["state"] = "FAILED"

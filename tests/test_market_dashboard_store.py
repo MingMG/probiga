@@ -464,3 +464,18 @@ def test_successful_cycle_does_not_clear_prior_day_or_clear_without_target_evide
     worker._terminal(TOKEN)
     assert store.runtime()['state'] == 'COMPLETE'
     assert store.read(DAY)[1]['supervisor']['status'] == 'FAILED'
+
+
+def test_stream_bundle_enriches_stored_ladder_members_and_heatmap_series(snapshots, monkeypatch):
+    from server.api import market_dashboard_stream as stream
+    from server.api.routers import market_home
+    value = board_value()
+    value['limit_ladder'] = {'trade_date': DAY, 'limit_up_count': 1, 'max_streak': 2, 'rows': [{'streak': 2, 'count': 1, 'stocks': ['样本甲']}]}
+    _publish_board(DAY, value, TOKEN, closed=False)
+    store.publish(DAY, 'heat:concept:change', {'status': 'available', 'rows': [{'code': 'BK0477', 'name': '酿酒概念', 'value': 1.2}]},
+                  source_at=store.iso(NOW), basis='source', token=TOKEN)
+    monkeypatch.setattr(market_home, '_attach_limit_ladder_members', lambda sel, lad, now: lad.update({'streak_members': {'2': [{'stock_code': '000001', 'short_name': '样本甲'}]}}))
+    monkeypatch.setattr(market_home, '_backfill_stored_heatmap_series', lambda hm, sel, now: hm['concept']['change']['rows'][0].update({'series': [0.0, 1.2], 'series_label': '近 5 个交易日'}))
+    data, _ = stream.bundle(DAY)
+    assert data['snapshot']['limit_ladder']['streak_members'] == {'2': [{'stock_code': '000001', 'short_name': '样本甲'}]}
+    assert data['heatmap']['concept']['change']['rows'][0]['series'] == [0.0, 1.2]
