@@ -229,3 +229,126 @@ def test_stock_claim_attaches_live_stock_context_and_supports_antigravity_source
         client.close()
         engine.dispose()
         get_settings.cache_clear()
+
+
+def test_general_claim_attaches_portfolio_etf_indices_review_and_t0_context(monkeypatch, tmp_path):
+    from sqlalchemy import text
+    import json
+
+    client, engine = _client(monkeypatch, tmp_path)
+    worker_headers = {"X-ProBigA-AI-Bridge-Token": "bridge-secret"}
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(
+                "CREATE TABLE sm_market_overview_daily "
+                "(trade_date TEXT, up_cnt INT, down_cnt INT, sideline_cnt INT, total INT, total_amount REAL)"
+            ))
+            conn.execute(text(
+                "INSERT INTO sm_market_overview_daily VALUES ('2026-12-04', 460, 5096, 22, 5578, 2040089054559.0)"
+            ))
+            conn.execute(text(
+                "CREATE TABLE sm_index_kline (index_code TEXT, trade_date TEXT, k_type INT, close REAL, change_pct REAL, amount REAL)"
+            ))
+            conn.execute(text(
+                "INSERT INTO sm_index_kline VALUES "
+                "('000001', '2026-12-04', 1, 3618.69, -1.24, 800000000000), "
+                "('399006', '2026-12-04', 1, 2354.09, -4.48, 450000000000)"
+            ))
+            conn.execute(text(
+                "CREATE TABLE st_quant_review_digest "
+                "(review_date TEXT, adjust_type INT, publish_status TEXT, compact_review TEXT, market_structure_json TEXT, industry_rotation_json TEXT)"
+            ))
+            conn.execute(text(
+                "INSERT INTO st_quant_review_digest VALUES "
+                "('2026-12-04', 0, 'ready', '市场全天跌多涨少，两市成交2.04万亿，银行领涨。', '{\"return_median_pct\": -4.33}', '{\"rotation_state\": \"轮动\"}')"
+            ))
+            conn.execute(text(
+                "CREATE TABLE st_user_portfolio "
+                "(id INT, stock_code TEXT, short_name TEXT, cost_price REAL, shares INT, sort_order INT, position_date TEXT, position_source TEXT, notes TEXT, last_operation TEXT)"
+            ))
+            conn.execute(text(
+                "INSERT INTO st_user_portfolio VALUES "
+                "(1, '300133', '华策影视', 9.935, 8300, 1, '2026-12-01', 'sync', '守7.75', ''), "
+                "(2, '159915', '创业板ETF', 2.523, 3900, 2, '2026-12-01', 'sync', '', '')"
+            ))
+            conn.execute(text(
+                "CREATE TABLE sm_stock_kline "
+                "(stock_code TEXT, short_name TEXT, trade_date TEXT, k_type INT, adjust_type INT, open REAL, high REAL, low REAL, close REAL, pre_close REAL, change_pct REAL, volume REAL, amount REAL)"
+            ))
+            conn.execute(text(
+                "INSERT INTO sm_stock_kline VALUES "
+                "('300133', '华策影视', '2026-12-04', 1, 0, 8.28, 8.50, 7.80, 7.80, 8.28, -5.80, 99303300, 807184800)"
+            ))
+            conn.execute(text(
+                "CREATE TABLE sm_etf_kline "
+                "(etf_code TEXT, short_name TEXT, trade_date TEXT, k_type INT, adjust_type INT, open REAL, high REAL, low REAL, close REAL, pre_close REAL, change_pct REAL, volume REAL, amount REAL)"
+            ))
+            conn.execute(text(
+                "INSERT INTO sm_etf_kline VALUES "
+                "('159915', '创业板ETF', '2026-12-04', 1, 0, 2.495, 2.519, 2.370, 2.370, 2.479, -4.40, 100000000, 243630000)"
+            ))
+            conn.execute(text(
+                "CREATE TABLE sm_stock_minute "
+                "(stock_code TEXT, trade_time TEXT, price REAL, avg_price REAL, volume REAL, amount REAL)"
+            ))
+            conn.execute(text(
+                "INSERT INTO sm_stock_minute VALUES "
+                "('300133', '2026-12-04 09:31:00', 8.50, 8.38, 1000000, 8450000), "
+                "('300133', '2026-12-04 15:00:00', 7.80, 8.129, 99303300, 807184800)"
+            ))
+            conn.execute(text("CREATE TABLE st_screener_saved (name TEXT, definition_json TEXT)"))
+            conn.execute(
+                text("INSERT INTO st_screener_saved VALUES ('__mirror_sim_challenge__', :payload)"),
+                {"payload": json.dumps({
+                    "cash": 61282.37,
+                    "positions": [{"stock_code": "300133", "stock_name": "华策影视", "shares": 9400, "cost_price": 9.713, "rule": "守7.75"}],
+                }, ensure_ascii=False)},
+            )
+
+        submitted = client.post(
+            "/api/ai-bridge/questions",
+            json={"channel": "general", "question": "明天要怎么看？包括我的持仓要怎么处理"},
+        )
+        assert submitted.status_code == 202
+
+        claimed = client.post(
+            "/api/ai-bridge/worker/claim",
+            headers=worker_headers,
+            json={"worker_id": "agy-worker-general"},
+        )
+        assert claimed.status_code == 200
+        job = claimed.json()["job"]
+        ctx = job["stock_context"]
+        assert ctx is not None
+        assert ctx["channel"] == "general"
+        assert ctx["stock_code"] is None
+        assert len(ctx["indices"]) == 2
+        assert ctx["daily_review"]["review_date"] == "2026-12-04"
+        assert "银行领涨" in ctx["daily_review"]["summary"]
+        holdings = {h["stock_code"]: h for h in ctx["portfolio_holdings"]}
+        assert set(holdings) == {"300133", "159915"}
+        assert holdings["300133"]["t0_alert"]["triggered"] is True
+        assert holdings["159915"]["price"] == 2.37
+        assert holdings["159915"]["t0_alert"]["triggered"] is True
+        assert ctx["mirror_sim_account"]["cash"] == 61282.37
+        assert ctx["mirror_sim_account"]["positions"][0]["stock_code"] == "300133"
+
+        # Specific ETF question on stock channel also resolves via sm_etf_kline cleanly.
+        etf_sub = client.post(
+            "/api/ai-bridge/questions",
+            json={"channel": "stock", "question": "159915 创业板ETF 明天怎么看"},
+        )
+        assert etf_sub.status_code == 202
+        etf_job = client.post(
+            "/api/ai-bridge/worker/claim",
+            headers=worker_headers,
+            json={"worker_id": "agy-worker-stock"},
+        ).json()["job"]
+        etf_ctx = etf_job["stock_context"]
+        assert etf_ctx["stock_code"] == "159915"
+        assert etf_ctx["quote"]["data_source"] == "sm_etf_kline"
+        assert len(etf_ctx["daily_kline"]) == 1
+    finally:
+        client.close()
+        engine.dispose()
+        get_settings.cache_clear()

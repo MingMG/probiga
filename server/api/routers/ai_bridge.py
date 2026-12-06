@@ -121,9 +121,13 @@ def worker_claim(
         worker_id=payload.worker_id,
         lease_seconds=int(config["lease_seconds"]),
     )
-    if job is not None and job.get("channel") == "stock":
+    if job is not None and job.get("channel") in ("stock", "general"):
         try:
-            job["stock_context"] = build_stock_expectation_context(engine, str(job.get("question") or ""))
+            job["stock_context"] = build_stock_expectation_context(
+                engine,
+                str(job.get("question") or ""),
+                channel=str(job.get("channel") or "stock"),
+            )
         except Exception:
             job["stock_context"] = None
     return {"status": "ok", "job": job}
