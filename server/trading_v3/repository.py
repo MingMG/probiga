@@ -1800,18 +1800,46 @@ class TradingV3Repository:
                 )
             params["query"] = f"%{normalized_query}%"
         with self.engine.connect() as connection:
-            rows = connection.execute(
+            index_rows = connection.execute(
                 text(
                     f"""
-                    SELECT *
+                    SELECT forecast_id, rank_no, stock_code, strategy_key
                     FROM st_alpha_forecast_v3
                     WHERE {where}
-                    ORDER BY rank_no, stock_code, strategy_key
-                    LIMIT :limit
                     """
                 ),
                 params,
             ).mappings().all()
+            index_rows.sort(
+                key=lambda item: (
+                    int(item["rank_no"] or 0),
+                    str(item["stock_code"] or ""),
+                    str(item["strategy_key"] or ""),
+                )
+            )
+            chosen_ids = [
+                str(item["forecast_id"])
+                for item in index_rows[: max(1, int(params["limit"]))]
+            ]
+            if not chosen_ids:
+                rows = []
+            else:
+                id_binds = ", ".join(f":fid_{i}" for i in range(len(chosen_ids)))
+                id_params = {f"fid_{i}": fid for i, fid in enumerate(chosen_ids)}
+                fetched = {
+                    str(r["forecast_id"]): r
+                    for r in connection.execute(
+                        text(
+                            f"""
+                            SELECT *
+                            FROM st_alpha_forecast_v3
+                            WHERE forecast_id IN ({id_binds})
+                            """
+                        ),
+                        id_params,
+                    ).mappings().all()
+                }
+                rows = [fetched[fid] for fid in chosen_ids if fid in fetched]
         result = []
         for row in rows:
             item = dict(row)
@@ -1843,6 +1871,7 @@ class TradingV3Repository:
         run = self._latest_verified_completed_run(
             trade_date,
             before_session_date=before_session_date,
+            include_ledgers=True,
         )
         if not run:
             requested_date = trade_date or before_session_date
@@ -1881,29 +1910,46 @@ class TradingV3Repository:
                 },
             }
 
-        with self.engine.connect() as connection:
-            forecast_rows = connection.execute(
-                text(
-                    f"""
-                    SELECT {FORECAST_LEDGER_SQL_COLUMNS}
-                    FROM st_alpha_forecast_v3
-                    WHERE run_uid = :run_uid
-                    ORDER BY rank_no, stock_code, strategy_key, forecast_id
-                    """
-                ),
-                {"run_uid": run["run_uid"]},
-            ).mappings().all()
-            target_rows = connection.execute(
-                text(
-                    """
-                    SELECT *
-                    FROM st_target_portfolio_v3
-                    WHERE run_uid = :run_uid
-                    ORDER BY rank_no, stock_code
-                    """
-                ),
-                {"run_uid": run["run_uid"]},
-            ).mappings().all()
+        pre_forecasts = run.pop("_verified_forecasts", None)
+        pre_targets = run.pop("_verified_targets", None)
+        if pre_forecasts is not None and pre_targets is not None:
+            forecast_rows = list(pre_forecasts)
+            target_rows = list(pre_targets)
+        else:
+            with self.engine.connect() as connection:
+                forecast_rows = list(
+                    connection.execute(
+                        text(
+                            f"""
+                            SELECT {FORECAST_LEDGER_SQL_COLUMNS}
+                            FROM st_alpha_forecast_v3
+                            WHERE run_uid = :run_uid
+                            """
+                        ),
+                        {"run_uid": run["run_uid"]},
+                    ).mappings().all()
+                )
+                target_rows = list(
+                    connection.execute(
+                        text(
+                            """
+                            SELECT *
+                            FROM st_target_portfolio_v3
+                            WHERE run_uid = :run_uid
+                            ORDER BY rank_no, stock_code
+                            """
+                        ),
+                        {"run_uid": run["run_uid"]},
+                    ).mappings().all()
+                )
+        forecast_rows.sort(
+            key=lambda row: (
+                int(row.get("rank_no") or 0),
+                str(row.get("stock_code") or ""),
+                str(row.get("strategy_key") or ""),
+                str(row.get("forecast_id") or ""),
+            )
+        )
 
         integrity = dict(
             (run.get("portfolio") or {}).get("decision_integrity") or {}
@@ -2203,28 +2249,45 @@ class TradingV3Repository:
                 before_session_date=date.fromisoformat(
                     decision_session_date[:10]
                 ),
+                include_ledgers=True,
             )
             if (
                 previous_run
                 and str(previous_run.get("run_uid") or "")
                 != str(run.get("run_uid") or "")
             ):
-                with self.engine.connect() as connection:
-                    previous_forecasts = connection.execute(
-                        text(
-                            f"""
-                            SELECT {FORECAST_LEDGER_SQL_COLUMNS}
-                            FROM st_alpha_forecast_v3
-                            WHERE run_uid = :run_uid
-                            ORDER BY rank_no, stock_code, strategy_key,
-                                     forecast_id
-                            """
-                        ),
-                        {"run_uid": previous_run["run_uid"]},
-                    ).mappings().all()
+                pre_prev_forecasts = previous_run.pop("_verified_forecasts", None)
+                previous_run.pop("_verified_targets", None)
+                if pre_prev_forecasts is not None:
+                    previous_forecasts = list(pre_prev_forecasts)
+                else:
+                    with self.engine.connect() as connection:
+                        previous_forecasts = list(
+                            connection.execute(
+                                text(
+                                    f"""
+                                    SELECT {FORECAST_LEDGER_SQL_COLUMNS}
+                                    FROM st_alpha_forecast_v3
+                                    WHERE run_uid = :run_uid
+                                    """
+                                ),
+                                {"run_uid": previous_run["run_uid"]},
+                            ).mappings().all()
+                        )
+                previous_forecasts.sort(
+                    key=lambda row: (
+                        int(row.get("rank_no") or 0),
+                        str(row.get("stock_code") or ""),
+                        str(row.get("strategy_key") or ""),
+                        str(row.get("forecast_id") or ""),
+                    )
+                )
                 previous_items = candidate_snapshot_from_forecast_rows(
                     previous_forecasts
                 )
+            elif previous_run:
+                previous_run.pop("_verified_forecasts", None)
+                previous_run.pop("_verified_targets", None)
         except (TypeError, ValueError, SQLAlchemyError):
             previous_run = None
             previous_items = []
@@ -2471,7 +2534,10 @@ class TradingV3Repository:
         run = self._latest_run(trade_date)
         if not run:
             return None
-        return self._with_decision_integrity(run)
+        verified = self._with_decision_integrity(run)
+        verified.pop("_verified_targets", None)
+        verified.pop("_verified_forecasts", None)
+        return verified
 
     def latest_run_metadata_for_readiness(
         self,
@@ -2489,7 +2555,10 @@ class TradingV3Repository:
                 else date.fromisoformat(str(source_date or "")[:10])
             )
         except ValueError:
-            return self._with_decision_integrity(run)
+            verified = self._with_decision_integrity(run)
+            verified.pop("_verified_targets", None)
+            verified.pop("_verified_forecasts", None)
+            return verified
         if parsed_date < datetime.now(ZoneInfo("Asia/Shanghai")).date():
             historical = dict(run)
             historical["decision_integrity_verified"] = False
@@ -2497,7 +2566,10 @@ class TradingV3Repository:
                 "HISTORICAL_FORECAST_LEDGER_DEFERRED_IN_READINESS"
             )
             return historical
-        return self._with_decision_integrity(run)
+        verified = self._with_decision_integrity(run)
+        verified.pop("_verified_targets", None)
+        verified.pop("_verified_forecasts", None)
+        return verified
 
     def _with_decision_integrity(
         self,
@@ -2607,6 +2679,8 @@ class TradingV3Repository:
             if all(checks):
                 run["decision_integrity_verified"] = True
                 run["decision_integrity_reason"] = ""
+                run["_verified_targets"] = targets
+                run["_verified_forecasts"] = forecasts
         except (
             ArithmeticError,
             AttributeError,
@@ -2623,6 +2697,7 @@ class TradingV3Repository:
         trade_date: date | None = None,
         *,
         before_session_date: date | None = None,
+        include_ledgers: bool = False,
     ) -> dict[str, Any] | None:
         """Return only a complete run whose persisted ledgers still verify.
 
@@ -2633,15 +2708,33 @@ class TradingV3Repository:
         prior immutable batch for explicitly historical display.
         """
 
+        def _finalize(verified_run: dict[str, Any]) -> dict[str, Any]:
+            if not include_ledgers:
+                verified_run.pop("_verified_targets", None)
+                verified_run.pop("_verified_forecasts", None)
+            return verified_run
+
+        first_batch = self._decision_run_candidates(
+            trade_date=trade_date,
+            before_session_date=before_session_date,
+            completed_only=True,
+            limit=4,
+        )
+        for run in first_batch:
+            verified = self._with_decision_integrity(run)
+            if verified.get("decision_integrity_verified") is True:
+                return _finalize(verified)
+        if len(first_batch) < 4:
+            return None
         for run in self._decision_run_candidates(
             trade_date=trade_date,
             before_session_date=before_session_date,
             completed_only=True,
             limit=256,
-        ):
+        )[4:]:
             verified = self._with_decision_integrity(run)
             if verified.get("decision_integrity_verified") is True:
-                return verified
+                return _finalize(verified)
         return None
 
     def ensure_intraday_hypothesis(

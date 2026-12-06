@@ -503,7 +503,7 @@ def _latest_date(table: str, requested: str = "", column: str = "trade_date") ->
         )
     else:
         where = f" WHERE `{column}` <= :d" if requested else ""
-        sql = f"SELECT MAX(`{column}`) AS value FROM `{table}`{where}"
+        sql = f"SELECT `{column}` AS value FROM `{table}`{where} ORDER BY `{column}` DESC LIMIT 1"
     rows = _engine_rows(
         sql,
         params,
@@ -1043,13 +1043,13 @@ def _attach_correlation_clusters(rows: list[dict], target_date: str) -> list[dic
     try:
         price_rows = _engine_rows(
             f"""
-            SELECT stock_code, trade_date, close, pre_close
+            SELECT /*+ MAX_EXECUTION_TIME(15000) INDEX(sm_stock_kline uk_sm_stock_kline_business) */
+                   stock_code, trade_date, close, pre_close
             FROM sm_stock_kline
             WHERE k_type = 1 AND adjust_type = 0
               AND trade_date <= :target_date
               AND trade_date >= DATE_SUB(:target_date, INTERVAL 60 DAY)
               AND stock_code IN ({','.join(placeholders)})
-            ORDER BY stock_code, trade_date
             """,
             params,
             context="screener_selector_correlation_history",

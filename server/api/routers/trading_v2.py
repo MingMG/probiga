@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
+import time
 import uuid
 from datetime import datetime, timedelta
 from typing import Any
@@ -238,6 +240,42 @@ def _confirmed_etf_fee_coverage(engine: Any) -> dict[str, Any]:
             str(profile.get("fee_profile_version") or "") or None
         ),
     }
+
+
+_ETF_DEP_CONTRACT_CACHE: dict[tuple[str, tuple[str, ...], str, str], tuple[float, dict[str, Any]]] = {}
+_ETF_DEP_CONTRACT_LOCK = threading.Lock()
+
+
+def _cached_formal_etf_contract_summary(
+    engine: Any,
+    eligible_codes: tuple[str, ...],
+    end_date: str,
+    backtest_start: str | None = None,
+) -> dict[str, Any]:
+    cache_key = (
+        str(getattr(engine, "url", id(engine))),
+        tuple(eligible_codes),
+        str(end_date or ""),
+        str(backtest_start or ""),
+    )
+    now_ts = time.monotonic()
+    with _ETF_DEP_CONTRACT_LOCK:
+        hit = _ETF_DEP_CONTRACT_CACHE.get(cache_key)
+        if hit and now_ts - hit[0] < 120.0:
+            return dict(hit[1])
+    contract = _formal_etf_dependency_data_contract(
+        engine,
+        eligible_codes,
+        end_date,
+        backtest_start,
+    )
+    summary = {"contract_hash": contract.get("contract_hash"), "schema": contract.get("schema")}
+    with _ETF_DEP_CONTRACT_LOCK:
+        _ETF_DEP_CONTRACT_CACHE[cache_key] = (time.monotonic(), summary)
+        if len(_ETF_DEP_CONTRACT_CACHE) > 32:
+            oldest = min(_ETF_DEP_CONTRACT_CACHE, key=lambda k: _ETF_DEP_CONTRACT_CACHE[k][0])
+            _ETF_DEP_CONTRACT_CACHE.pop(oldest, None)
+    return dict(summary)
 
 
 def _formal_etf_dependency_data_contract(
@@ -535,8 +573,6 @@ def strategies():
             )
             dependency_key = (
                 eligible_codes,
-                str(row.get("config_hash") or ""),
-                str((universe_contract or {}).get("universe_hash") or ""),
                 minimum_start,
                 str(runnable_session or ""),
             )
@@ -544,7 +580,7 @@ def strategies():
                 if runnable_session:
                     try:
                         dependency_contracts[dependency_key] = (
-                            _formal_etf_dependency_data_contract(
+                            _cached_formal_etf_contract_summary(
                                 repository.engine,
                                 eligible_codes,
                                 runnable_session,

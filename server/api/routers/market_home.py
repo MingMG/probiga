@@ -1399,7 +1399,7 @@ def build_sector_intraday_rotation(
     now: datetime | None = None,
 ) -> dict:
     from server.common.index_live import read_intraday_index_history, read_live_indices
-    from server.common.sector_live import read_intraday_board_history, read_live_boards
+    from server.common.sector_live import latest_intraday_board_day, read_intraday_board_history, read_live_boards
 
     now_dt = now or datetime.now(SHANGHAI).replace(tzinfo=None)
     kind_key = "industry" if kind == "industry" else "concept"
@@ -1408,9 +1408,14 @@ def build_sector_intraday_rotation(
     win = window_min if window_min in (5, 15, 30, 60) else 15
 
     board_points = read_intraday_board_history(kind_num, selected)
-    index_points = read_intraday_index_history(selected)
+    resolved_day = selected
+    if not board_points:
+        resolved_day = _resolve_rotation_day(selected, kind_num, now_dt)
+        if resolved_day != selected:
+            board_points = read_intraday_board_history(kind_num, resolved_day)
+    index_points = read_intraday_index_history(resolved_day)
 
-    is_today_live = selected == now_dt.date().isoformat() and time(9, 25) <= now_dt.time() <= time(15, 10)
+    is_today_live = resolved_day == now_dt.date().isoformat() and time(9, 25) <= now_dt.time() <= time(15, 10)
     if is_today_live:
         need_board = not board_points
         if board_points:
@@ -1421,8 +1426,8 @@ def build_sector_intraday_rotation(
                 need_board = True
         if need_board:
             try:
-                read_live_boards(selected, now=now_dt)
-                board_points = read_intraday_board_history(kind_num, selected)
+                read_live_boards(resolved_day, now=now_dt)
+                board_points = read_intraday_board_history(kind_num, resolved_day)
             except Exception as exc:
                 logger.warning("sector intraday rotation live board refresh skipped: %s", exc)
         if not index_points or (
@@ -1430,33 +1435,24 @@ def build_sector_intraday_rotation(
             and (now_dt - datetime.fromisoformat(index_points[-1]["captured_at"])).total_seconds() > 60
         ):
             try:
-                read_live_indices(_ROTATION_INDEX_NAMES, selected, now=now_dt, deadline=monotonic() + 4)
-                index_points = read_intraday_index_history(selected)
+                read_live_indices(_ROTATION_INDEX_NAMES, resolved_day, now=now_dt, deadline=monotonic() + 4)
+                index_points = read_intraday_index_history(resolved_day)
             except Exception as exc:
                 logger.warning("sector intraday rotation live index refresh skipped: %s", exc)
 
     if not board_points:
-        return {
-            "status": "empty",
-            "trade_date": selected,
-            "kind": kind_key,
-            "kind_label": "行业板块" if kind_key == "industry" else "概念板块",
-            "metric": metric_key,
-            "window_min": win,
-            "as_of": None,
-            "point_count": 0,
-            "times": [],
-            "series": [],
-            "indices": [],
-            "pulse": {"base_minute": None, "latest_minute": None, "top_surge": [], "top_dump": []},
-            "timeline": [],
-            "all_boards": [],
-            "note": "当前尚无该交易日的盘中分钟轨迹（交易时段 09:25 起每分钟自动累积）。",
-        }
+        return _rotation_empty_or_close_payload(
+            requested_day=selected,
+            trade_day=resolved_day,
+            kind_key=kind_key,
+            metric_key=metric_key,
+            win=win,
+            now_dt=now_dt,
+        )
 
     times = [pt["minute"] for pt in board_points]
     latest_minute = times[-1]
-    latest_as_of = f"{selected} {latest_minute}"
+    latest_as_of = f"{resolved_day} {latest_minute}"
 
     # Build per-board time series indexed by minute position
     board_meta: dict[str, str] = {}
@@ -1686,7 +1682,8 @@ def build_sector_intraday_rotation(
 
     return {
         "status": "ok",
-        "trade_date": selected,
+        "requested_date": selected,
+        "trade_date": resolved_day,
         "kind": kind_key,
         "kind_label": "行业板块" if kind_key == "industry" else "概念板块",
         "metric": metric_key,
@@ -1705,6 +1702,187 @@ def build_sector_intraday_rotation(
         "timeline": timeline[:16],
         "all_boards": all_boards,
         "note": f"东财盘中实时观测 · 已记录 {n_pts} 个分钟点（最新 {latest_minute}）",
+    }
+
+
+def _resolve_rotation_day(selected: str, kind_num: int, now_dt: datetime) -> str:
+    """Resolve non-trading or pre-open dates to the latest session with recorded/market data."""
+    from server.common.sector_live import latest_intraday_board_day
+
+    today_iso = now_dt.date().isoformat()
+    if selected > today_iso:
+        selected = today_iso
+    if selected < today_iso:
+        try:
+            if _trading_day(selected, monotonic() + 6.0):
+                return selected
+        except Exception:
+            return selected
+    elif selected == today_iso and now_dt.time() >= time(9, 25):
+        try:
+            if _trading_day(selected, monotonic() + 6.0):
+                return selected
+        except Exception:
+            pass
+
+    live_day = None
+    try:
+        live_day = latest_intraday_board_day(kind_num, max_day=selected)
+    except Exception:
+        live_day = None
+    cal_day = None
+    try:
+        rows = _read(
+            get_engine(),
+            "SELECT /*+ MAX_EXECUTION_TIME(1500) */ trade_date FROM si_trade_calendar WHERE trade_status=1 AND trade_date <= :d ORDER BY trade_date DESC LIMIT 1",
+            {"d": selected},
+            deadline=monotonic() + 6.0,
+        )
+        if rows and rows[0].get("trade_date"):
+            cal_day = str(rows[0]["trade_date"])[:10]
+    except Exception:
+        cal_day = None
+    return max((d for d in (live_day, cal_day) if d), default=selected)
+
+
+def _rotation_empty_or_close_payload(
+    *,
+    requested_day: str,
+    trade_day: str,
+    kind_key: str,
+    metric_key: str,
+    win: int,
+    now_dt: datetime,
+) -> dict:
+    """Return closing sector catalog + index snapshot when intraday minute history is absent."""
+    kind_label = "行业板块" if kind_key == "industry" else "概念板块"
+    if requested_day == now_dt.date().isoformat() and now_dt.time() < time(9, 25) and trade_day == requested_day:
+        return {
+            "status": "empty",
+            "requested_date": requested_day,
+            "trade_date": trade_day,
+            "kind": kind_key,
+            "kind_label": kind_label,
+            "metric": metric_key,
+            "window_min": win,
+            "as_of": None,
+            "point_count": 0,
+            "times": [],
+            "series": [],
+            "indices": [],
+            "pulse": {"base_minute": None, "latest_minute": None, "top_surge": [], "top_dump": []},
+            "timeline": [],
+            "all_boards": [],
+            "note": "当前尚无该交易日的盘中分钟轨迹（交易时段 09:25 起每分钟自动累积）。",
+        }
+
+    idx_deadline = monotonic() + 8.0
+    indices_payload: list[dict] = []
+    all_boards: list[list] = []
+    top_surge: list[dict] = []
+    top_dump: list[dict] = []
+    try:
+        idx_codes = list(_ROTATION_INDEX_NAMES.keys())
+        idx_binds = ", ".join(f":c{i}" for i in range(len(idx_codes)))
+        idx_params = {f"c{i}": code for i, code in enumerate(idx_codes)}
+        idx_params["td"] = trade_day
+        idx_rows = _read(
+            get_kline_engine(),
+            f"SELECT /*+ MAX_EXECUTION_TIME(2500) */ index_code, close, change_pct FROM sm_index_kline "
+            f"WHERE k_type=1 AND trade_date=:td AND index_code IN ({idx_binds})",
+            idx_params,
+            deadline=idx_deadline,
+        )
+        by_code = {str(r["index_code"]): r for r in idx_rows}
+        for code, label in _ROTATION_INDEX_NAMES.items():
+            row = by_code.get(code)
+            if row:
+                indices_payload.append({
+                    "code": code,
+                    "name": label,
+                    "price": round(float(row["close"]), 2) if row.get("close") is not None else None,
+                    "change_pct": round(float(row["change_pct"]), 2) if row.get("change_pct") is not None else None,
+                    "change_values": [],
+                })
+    except Exception as exc:
+        logger.warning("sector intraday rotation closing index fallback failed: %s", exc)
+        indices_payload = []
+
+    try:
+        board_deadline = monotonic() + 10.0
+        if kind_key == "concept":
+            flows = _read(
+                get_engine(),
+                "SELECT /*+ MAX_EXECUTION_TIME(3000) */ index_code AS code, MAX(index_name) AS name, "
+                "MAX(main_net_inflow) AS inflow, MAX(change_pct) AS chg "
+                "FROM sm_concept_capital_flow_east WHERE days_type=1 AND snapshot_at=:snap "
+                "AND index_code LIKE 'BK%' GROUP BY index_code LIMIT 1500",
+                {"snap": f"{trade_day} 00:00:00"},
+                deadline=board_deadline,
+            )
+            board_rows = []
+            for r in flows:
+                code = str(r.get("code") or "")
+                name = str(r.get("name") or "").strip()
+                if not code or not name:
+                    continue
+                inf = round(float(r["inflow"]) / 1e8, 2) if r.get("inflow") is not None else None
+                chg = round(float(r["chg"]), 2) if r.get("chg") is not None else None
+                board_rows.append({"code": code, "name": name, "change_pct": chg, "inflow_yi": inf, "delta_inflow_yi": inf, "delta_change_pct": chg})
+        else:
+            ind_rows = _read(
+                get_engine(),
+                "SELECT /*+ MAX_EXECUTION_TIME(2000) */ concept_code AS code, concept_name AS name, MAX(change_pct) AS chg "
+                "FROM st_hot_concept_ths_daily WHERE plate_type=3 AND snapshot_date=:td AND hot_tag LIKE '东财一级行业%' "
+                "GROUP BY concept_code, concept_name LIMIT 200",
+                {"td": trade_day},
+                deadline=board_deadline,
+            )
+            ind_flow_map: dict[str, float] = {}
+            for fr in _read_sector_store(read_industry_flow, trade_day, now_dt):
+                if fr.get("index_code") and fr.get("main_net_inflow") is not None:
+                    ind_flow_map[str(fr["index_code"])] = round(float(fr["main_net_inflow"]) / 1e8, 2)
+            board_rows = []
+            for r in ind_rows:
+                code = str(r.get("code") or "")
+                name = str(r.get("name") or "").strip()
+                if not name:
+                    continue
+                chg = round(float(r["chg"]), 2) if r.get("chg") is not None else None
+                inf = ind_flow_map.get(code)
+                board_rows.append({"code": code or name, "name": name, "change_pct": chg, "inflow_yi": inf, "delta_inflow_yi": inf, "delta_change_pct": chg})
+        sort_key = (lambda b: b["inflow_yi"] if metric_key == "net_inflow" and b["inflow_yi"] is not None else (b["change_pct"] if b["change_pct"] is not None else -1e9))
+        board_rows.sort(key=sort_key, reverse=True)
+        all_boards = [[r["code"], r["name"], r["change_pct"], r["inflow_yi"], r["delta_inflow_yi"]] for r in board_rows]
+        top_surge = [r for r in board_rows[:8] if (r["inflow_yi"] if r["inflow_yi"] is not None else r["change_pct"] or 0) > 0]
+        top_dump = [r for r in reversed(board_rows[-8:]) if (r["inflow_yi"] if r["inflow_yi"] is not None else r["change_pct"] or 0) < 0]
+    except Exception as exc:
+        logger.warning("sector intraday rotation closing board fallback failed: %s", exc)
+        all_boards = []
+
+    date_note = f"（已切至最近交易日 {trade_day}）" if trade_day != requested_day else ""
+    note = (
+        f"最近交易日 {trade_day} 暂无盘中分钟采样，当前提供收盘板块列表与指数快照（共 {len(all_boards)} 个板块；交易时段 09:25 后自动绘制分钟轨迹）{date_note}"
+        if all_boards
+        else "当前尚无该交易日的盘中分钟轨迹（交易时段 09:25 起每分钟自动累积）。"
+    )
+    return {
+        "status": "empty",
+        "requested_date": requested_day,
+        "trade_date": trade_day,
+        "kind": kind_key,
+        "kind_label": kind_label,
+        "metric": metric_key,
+        "window_min": win,
+        "as_of": f"{trade_day} 收盘" if all_boards else None,
+        "point_count": 0,
+        "times": [],
+        "series": [],
+        "indices": indices_payload,
+        "pulse": {"base_minute": None, "latest_minute": f"{trade_day} 收盘" if all_boards else None, "top_surge": top_surge, "top_dump": top_dump},
+        "timeline": [],
+        "all_boards": all_boards,
+        "note": note,
     }
 
 

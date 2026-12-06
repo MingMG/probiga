@@ -1007,7 +1007,7 @@ def _load_market_rows(query: QueryFn, trade_date: str | None = None) -> list[dic
                   AND trade_date = (
                       SELECT trade_date
                       FROM sm_index_kline
-                      WHERE k_type = 1 AND trade_date <= :trade_date
+                      WHERE index_code = '000001' AND k_type = 1 AND trade_date <= :trade_date
                       ORDER BY trade_date DESC LIMIT 1
                   )
                 """,
@@ -1015,7 +1015,7 @@ def _load_market_rows(query: QueryFn, trade_date: str | None = None) -> list[dic
             ))
         else:
             current_params = {"trade_date": str(trade_date)[:10]} if trade_date else {}
-            current_date_filter = "AND trade_date <= :trade_date" if trade_date else ""
+            current_date_filter = "AND DATE(snapshot_at) = :trade_date" if trade_date else ""
             rows.extend(query(
                 f"""
                 SELECT 'index' AS _kind, index_code, price, change_pct

@@ -7982,6 +7982,7 @@ def load_event_facts(
     end_date: date | str | None = None,
     require_qmt_complete_batch: bool = False,
     historical_selection: HistoricalEventRead | None = None,
+    read_deadline: float | None = None,
 ) -> PITFactBatch:
     normalized_codes = sorted({str(code).strip().zfill(6) for code in codes if str(code).strip()})
     fact_cutoff, decision = _fact_and_decision_times(
@@ -8100,6 +8101,7 @@ def load_event_facts(
                 decision_at=decision, start_date=start, end_date=end,
                 source=(str(event_batch.get("source") or "") if event_batch else ""),
                 batch_id=str(event_batch.get("batch_id") or ""),
+                read_deadline=read_deadline,
             )
     except Exception as exc:
         diagnostic = type(exc).__name__

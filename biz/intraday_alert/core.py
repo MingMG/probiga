@@ -1005,7 +1005,7 @@ def advance_states(
 
 def _state_rows(connection: Connection, trade_date: date) -> dict[str, dict[str, Any]]:
     rows = connection.execute(
-        text(f"SELECT * FROM {STATE_TABLE} WHERE trade_date = :trade_date"),
+        text(f"SELECT * FROM {STATE_TABLE} WHERE trade_date = :trade_date AND event_type <> 'HOLDING_T0_PULLBACK'"),
         {"trade_date": trade_date},
     ).mappings().all()
     result: dict[str, dict[str, Any]] = {}
@@ -1480,6 +1480,16 @@ def run_intraday_scan(
         main_engine, outbox_id=research_batch, generator=research_generator, now_fn=china_now,
     ) if research_batch else None
     delivered = drain_outbox(main_engine, mode=normalized_mode, now=china_now())
+    holding_t0 = {"checked": 0, "triggered": 0, "delivered": 0}
+    try:
+        holding_t0 = scan_holding_t0_pullback_alerts(
+            main_engine,
+            current_engine,
+            mode=normalized_mode,
+            now=china_now(),
+        )
+    except Exception as exc:
+        LOGGER.warning("holding t0 pullback scan skipped: %s", type(exc).__name__)
     return {
         "status": "duplicate" if duplicate else "ok",
         "mode": normalized_mode,
@@ -1490,7 +1500,183 @@ def run_intraday_scan(
         "research_batch_id": research_batch,
         "research_status": (research_result or {}).get("status"),
         "delivered": delivered,
+        "holding_t0": holding_t0,
         "warnings": warnings,
+    }
+
+
+def scan_holding_t0_pullback_alerts(
+    main_engine: Engine,
+    current_engine: Engine,
+    *,
+    mode: str = "shadow",
+    now: datetime | None = None,
+    delivery_fn: Callable[..., Any] = deliver_markdown,
+    webhook_getter: Callable[..., str] = get_wecom_webhook,
+    cooldown_minutes: int = 30,
+) -> dict[str, Any]:
+    """Scan held positions for gap-up/fade or surge-pullback T+0 warnings."""
+    from server.common.holding_t0_alert import (
+        evaluate_intraday_t0_pullback,
+        format_holding_t0_wecom_markdown,
+        load_holding_intraday_bars,
+    )
+
+    observed_at = _as_naive_cn(now or china_now())
+    trade_day = observed_at.date()
+    trade_date = trade_day.isoformat()
+    with main_engine.connect() as conn:
+        holdings = [
+            dict(r)
+            for r in conn.execute(
+                text(
+                    "SELECT stock_code, short_name, cost_price, shares, position_date "
+                    "FROM st_user_portfolio WHERE shares > 0 ORDER BY id"
+                )
+            ).mappings().all()
+        ]
+    if not holdings:
+        return {"checked": 0, "triggered": 0, "delivered": 0, "alerts": []}
+
+    codes = [str(h["stock_code"]).strip().zfill(6) for h in holdings]
+    bars = load_holding_intraday_bars(main_engine, current_engine, codes=codes, trade_date=trade_date)
+    quotes: dict[str, dict[str, Any]] = {}
+    binds = ", ".join(f":q{i}" for i in range(len(codes)))
+    q_params = {f"q{i}": c for i, c in enumerate(codes)}
+    q_params["td"] = trade_date
+    for sql in (
+        f"SELECT stock_code, price, pre_close, volume, amount, quote_at AS snap_at FROM st_public_quote_current_v2 "
+        f"WHERE trade_date = :td AND quality_status = 'PASS' AND source_count >= 2 AND stock_code IN ({binds}) ORDER BY quote_at DESC",
+        f"SELECT stock_code, price, pre_close, volume, amount, quote_at AS snap_at FROM st_portfolio_public_quote_v1 "
+        f"WHERE trade_date = :td AND quality_status = 'PASS' AND source_count >= 2 AND stock_code IN ({binds}) ORDER BY quote_at DESC",
+    ):
+        missing_q = [c for c in codes if c not in quotes]
+        if not missing_q:
+            break
+        try:
+            with main_engine.connect() as conn:
+                for row in conn.execute(text(sql), q_params).mappings().all():
+                    c = str(row.get("stock_code") or "").strip().zfill(6)
+                    if c not in quotes and row.get("price") is not None:
+                        quotes[c] = dict(row)
+        except Exception:
+            continue
+
+    evaluated: list[dict[str, Any]] = []
+    for h in holdings:
+        code = str(h["stock_code"]).strip().zfill(6)
+        bar = bars.get(code) or {}
+        q = quotes.get(code) or {}
+        pos_date = str(h.get("position_date") or "")[:10]
+        t1_blocked = bool(pos_date and pos_date >= trade_date)
+        shares = int(h.get("shares") or 0)
+        cur_px = q.get("price") or bar.get("close")
+        high_cands = [float(v) for v in (bar.get("high"), cur_px) if v is not None and float(v) > 0]
+        res = evaluate_intraday_t0_pullback(
+            stock_code=code,
+            short_name=str(h.get("short_name") or bar.get("short_name") or code),
+            price=cur_px,
+            open_price=bar.get("open"),
+            high_price=max(high_cands) if high_cands else None,
+            low_price=bar.get("low"),
+            pre_close=q.get("pre_close") or bar.get("pre_close"),
+            vwap=bar.get("vwap"),
+            amount=q.get("amount") or bar.get("amount"),
+            volume=q.get("volume") or bar.get("volume"),
+            shares=shares,
+            sellable_shares=0 if t1_blocked else shares,
+            t1_blocked=t1_blocked,
+            cost_price=h.get("cost_price"),
+            trade_date=trade_date,
+            as_of=str(q.get("snap_at") or bar.get("latest_time") or observed_at.strftime("%H:%M")),
+            peak_time=bar.get("peak_time") or "",
+        )
+        if res.get("triggered"):
+            evaluated.append(res)
+
+    if not evaluated:
+        return {"checked": len(holdings), "triggered": 0, "delivered": 0, "alerts": []}
+
+    rank = {"WATCH": 1, "HIGH": 2}
+    to_notify: list[dict[str, Any]] = []
+    with main_engine.connect() as conn:
+        prev_rows = conn.execute(
+            text(f"SELECT * FROM {STATE_TABLE} WHERE trade_date = :td AND event_type = 'HOLDING_T0_PULLBACK'"),
+            {"td": trade_day},
+        ).mappings().all()
+    prev_by_key = {str(r["event_key"]): dict(r) for r in prev_rows}
+    to_notify_keys: set[str] = set()
+    for alert in evaluated:
+        key = f"HOLDING_T0:{alert['stock_code']}"
+        prev = prev_by_key.get(key) or {}
+        sev = str(alert["severity"])
+        prev_sent = str(prev.get("last_sent_state") or "")
+        cd_until = _as_naive_cn(prev.get("cooldown_until"))
+        escalated = rank.get(sev, 0) > rank.get(prev_sent, 0)
+        cd_expired = cd_until is not None and observed_at >= cd_until
+        if (not prev_sent) or escalated or (sev == "HIGH" and cd_expired):
+            to_notify.append(alert)
+            to_notify_keys.add(key)
+
+    delivered = 0
+    delivered_ok = False
+    try:
+        if mode == "live" and to_notify:
+            webhook = webhook_getter("intraday", required=True)
+            body = format_holding_t0_wecom_markdown(
+                to_notify,
+                trade_date=trade_date,
+                as_of=observed_at.strftime("%H:%M"),
+            )
+            delivery_fn(
+                webhook,
+                body,
+                engine=main_engine,
+                delivery_kind="intraday_holding_t0_alert",
+                title="持仓高开低走/冲高回落做T预警",
+                webhook_kind="intraday",
+            )
+            delivered = len(to_notify)
+            delivered_ok = True
+    finally:
+        with main_engine.begin() as conn:
+            for alert in evaluated:
+                key = f"HOLDING_T0:{alert['stock_code']}"
+                prev = prev_by_key.get(key) or {}
+                sev = str(alert["severity"])
+                mark_sent = delivered_ok and key in to_notify_keys
+                sent_state = sev if mark_sent else prev.get("last_sent_state")
+                sent_at = observed_at if mark_sent else prev.get("last_sent_at")
+                next_cd = (observed_at + timedelta(minutes=cooldown_minutes)) if mark_sent else prev.get("cooldown_until")
+                _upsert_state(
+                    conn,
+                    trade_day,
+                    {
+                        "event_key": key,
+                        "cycle": 1,
+                        "event_type": "HOLDING_T0_PULLBACK",
+                        "subject_code": alert["stock_code"],
+                        "subject_name": alert["short_name"],
+                        "direction": "SELL_T0",
+                        "state": sev,
+                        "severity": 3 if sev == "HIGH" else 2,
+                        "hit_count": int(prev.get("hit_count") or 0) + 1,
+                        "miss_count": 0,
+                        "first_seen_at": prev.get("first_seen_at") or observed_at,
+                        "last_seen_at": observed_at,
+                        "last_sent_state": sent_state,
+                        "last_sent_at": sent_at,
+                        "cooldown_until": next_cd,
+                        "evidence": alert,
+                        "updated_at": observed_at,
+                    },
+                )
+
+    return {
+        "checked": len(holdings),
+        "triggered": len(evaluated),
+        "delivered": delivered,
+        "alerts": evaluated,
     }
 
 
