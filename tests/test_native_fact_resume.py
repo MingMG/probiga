@@ -294,3 +294,43 @@ def test_cached_event_metadata_and_observational_selection_do_not_yield_or_spam_
         cov(1520, 5580, 'cov-gen', True)
     assert state['source_progress']['dataset'] == 'event_coverage'
     assert state['source_progress']['completed'] == 1520
+
+
+def test_selection_progress_renews_retry_only_on_fresh_durable_advance(monkeypatch):
+    monkeypatch.setattr(native, '_save', lambda *_a, **_k: None)
+    unit = 'PREPARE selection 2026-11-06'
+    state = {'current_unit': unit, 'source_error_retries': {unit: 1}}
+    cb = jobs._source_progress(None, state, None, '2026-11-06', 'event_metadata', deadline=float('inf'))
+    cb(128, 1000, 's1', False)
+    assert state['source_error_retries'] == {unit: 1}
+    cb(256, 1000, 's1', True)
+    assert unit not in state['source_error_retries']
+
+
+def test_retried_older_job_claims_ahead_of_newer_ready_jobs(queue, monkeypatch):
+    from server.engine import strategy_native_control as control, native_research_identity as identity
+    monkeypatch.setattr(native, '_contract', lambda: 'math')
+    monkeypatch.setattr(identity, 'algorithm_identity', lambda _config: {'sha256': 'math'})
+    clock = [jobs.now_shanghai()]
+    monkeypatch.setattr(jobs, 'now_shanghai', lambda: clock[0])
+    monkeypatch.setattr(control, 'now_shanghai', lambda: clock[0])
+
+    older = experiment()
+    with queue.begin() as connection:
+        jobs.enqueue(connection, older)
+    with queue.connect() as connection:
+        claimed, owner = jobs.claim(connection)
+        claimed.update(status='FAILED', reason='transient deadline')
+        jobs.checkpoint(connection, claimed, owner)
+
+    clock[0] += timedelta(seconds=30)
+    newer = experiment()
+    newer.update(run_id='e' * 64, request_identity='e' * 64)
+    with queue.begin() as connection:
+        jobs.enqueue(connection, newer)
+
+    clock[0] += timedelta(seconds=30)
+    control.request_retry(queue, 'native:' + older['run_id'] + ':' + ('d' * 64), '8' * 32)
+    with queue.connect() as connection:
+        first, _ = jobs.claim(connection)
+        assert first['run_id'] == older['run_id']

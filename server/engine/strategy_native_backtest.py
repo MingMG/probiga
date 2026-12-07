@@ -106,7 +106,8 @@ def _restore_failure_lock(connection):
         connection.rollback()
         owned=connection.execute(text('SELECT IS_USED_LOCK(:name)=CONNECTION_ID()'),{'name':LOCK}).scalar()==1
     if not owned:
-        if connection.execute(text('SELECT GET_LOCK(:name,0)'),{'name':LOCK}).scalar()!=1:
+        wait=5 if connection.dialect.name=='mysql' else 0
+        if connection.execute(text('SELECT GET_LOCK(:name,:wait)'),{'name':LOCK,'wait':wait}).scalar()!=1:
             raise RuntimeError('原生回测失败回执无法恢复互斥锁')
 
 
@@ -217,6 +218,8 @@ def _transient_source_error(exc):
     chain=exc
     for _ in range(10):
         if chain is None:break
+        if isinstance(chain, NativeStepDeadline) and not str(chain).startswith('PREPARE_NO_PROGRESS:'):
+            return True
         if _transient_db_errno(chain) in (1205,1213,2003,2006,2013,3024):return True
         # PIT returns a sanitized diagnostic before the feature guard raises;
         # the original SQLAlchemy exception is no longer in this chain.
@@ -225,7 +228,7 @@ def _transient_source_error(exc):
                 r'(?:1205|1213|2003|2006|2013|3024)(?::stage=[a-z_]+)?', str(chain)):
             return True
         if isinstance(chain, RuntimeError) and re.fullmatch(
-                r'历史事实读取失败：QMT_ANNOUNCEMENT_LIVE_BATCH_REPLY_(?:DEADLINE|FAILED):[A-Za-z0-9:_-]+', str(chain)):
+                r'历史事实读取失败：QMT_ANNOUNCEMENT_LIVE_BATCH_(?:REPLY_(?:DEADLINE|FAILED)|VALIDATION_DEADLINE)(?::[A-Za-z0-9:_-]+)?', str(chain)):
             return True
         chain=chain.__cause__ or chain.__context__
     return False
@@ -510,7 +513,8 @@ def _step(connection,state,owner,*,prepare_budget=None):
     if len(active)>2000:raise RuntimeError('PREPARE_ACTIVE_EXPERIMENT_LIMIT_EXCEEDED')
     dataset.reconcile_pins(active)
     dataset.pin(state['run_id'],state['prepared_references'].values())
-    deadline=time.monotonic()+240
+    # Keep hot in-process caches alive across multiple days within the 20m worker timeout.
+    deadline=time.monotonic()+(720 if connection.dialect.name=='mysql' else 240)
     last_checkpoint=time.monotonic()
     dirty=False
     while time.monotonic()<deadline and state['phase']!='FINISHED':
@@ -805,7 +809,7 @@ def native_tick(engine):
     from server.common.engine_factory import create_pooled_engine
     # The announcement adapter bounds a whole call by the tighter socket timeout.
     bounded = create_pooled_engine(engine.url, pool_timeout=5,
-        connect_args={'connect_timeout': 5, 'read_timeout': 35, 'write_timeout': 35})
+        connect_args={'connect_timeout': 5, 'read_timeout': 60, 'write_timeout': 60})
     try:
         return _native_tick(bounded)
     finally:
@@ -850,8 +854,9 @@ def _native_tick(engine):
             from server.engine.native_research_identity import producer_identity
             if state['phase'] in ('PLAN','PREPARE_BARS','PREPARE_DAYS') and producer_identity(state['strategies'][0]['source_kind'])!=state['producer_identity']:
                 raise ValueError('冻结数据转换版本已变化；未完成输入须按新转换身份登记，不能混用或错标版本')
+            step_alarm = 900 if connection.dialect.name == 'mysql' else 300
             if previous_handler is not None:
-                signal.setitimer(signal.ITIMER_REAL,max(.001,300-(time.monotonic()-attempt_started)))
+                signal.setitimer(signal.ITIMER_REAL,max(.001,step_alarm-(time.monotonic()-attempt_started)))
             _step(connection,state,owner,prepare_budget=lambda: _atomic_prepare_deadline(
                 attempt_started,arm_timer=previous_handler is not None))
             if state['phase']!='FINISHED':_save(connection,state,owner,yield_job=True)

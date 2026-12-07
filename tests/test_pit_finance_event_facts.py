@@ -4237,3 +4237,75 @@ def test_finance_baseline_skips_payload_read_when_expected_as_of_date_differs():
     assert matched == baseline
     assert len(payload_reads) >= 1
     engine.dispose()
+
+
+def test_sealed_finance_coverage_uses_bounded_lru_and_batch_store(monkeypatch):
+    from server.common.formal_analysis_store import FormalAnalysisStore
+    from server.db.formal_analysis_schema import privileged_migrate_formal_analysis_schema
+    from sqlalchemy import event
+
+    engine, kwargs = _multi_seal_common_cutoff_case()
+    privileged_migrate_formal_analysis_schema(engine)
+    store = FormalAnalysisStore(engine)
+    baseline = pit_module.load_latest_finance_atomic_batch_baseline(
+        engine, decision_at=kwargs["decision_at"],
+    )
+    codes = sorted(baseline["members"])
+    select_kwargs = dict(
+        codes=codes,
+        listing_dates={},
+        completed_known_at=datetime.fromisoformat(baseline["completed_known_at"]),
+        as_of_date=date.fromisoformat(baseline["as_of_date"]),
+        sealed_members=baseline["members"],
+    )
+    expected = pit_module._select_finance_atomic_batch_members(engine, **select_kwargs)
+
+    mysql_reader = _mysql_seal_transport(engine)
+    mysql_reader.url = SimpleNamespace(drivername="mysql+pymysql", host="lru-test", port=3306, database="pit")
+    source_queries = []
+
+    def track(_conn, _cursor, statement, _params, _ctx, _many):
+        if SOURCE_COVERAGE_TABLE in statement:
+            source_queries.append(statement)
+
+    get_many_calls = []
+    orig_get_many = store.get_many
+
+    def tracked_get_many(gen, stage, keys):
+        get_many_calls.append(len(keys))
+        return orig_get_many(gen, stage, keys)
+
+    monkeypatch.setattr(store, "get_many", tracked_get_many)
+    event.listen(engine, "before_cursor_execute", track)
+    try:
+        gen1, gen2 = "1" * 64, "2" * 64
+        first = pit_module._select_finance_atomic_batch_members(
+            mysql_reader, **select_kwargs, coverage_store=store, coverage_generation=gen1,
+        )
+        assert first == expected
+        assert len(source_queries) == 1
+        assert len(get_many_calls) == 1
+
+        # Second day with different generation reuses immutable coverage_id rows from bounded LRU: zero DB reads.
+        source_queries.clear()
+        second = pit_module._select_finance_atomic_batch_members(
+            mysql_reader, **select_kwargs, coverage_store=store, coverage_generation=gen2,
+        )
+        assert second == expected
+        assert source_queries == []
+
+        # Replaying gen1 hits coverage_store.get_many with zero DB source reads.
+        source_queries.clear()
+        replayed = pit_module._select_finance_atomic_batch_members(
+            mysql_reader, **select_kwargs, coverage_store=store, coverage_generation=gen1,
+        )
+        assert replayed == expected
+        assert source_queries == []
+        assert len(get_many_calls) == 3
+    finally:
+        event.remove(engine, "before_cursor_execute", track)
+        with pit_module._SEALED_FINANCE_ROW_CACHE_LOCK:
+            for k in [k for k in pit_module._SEALED_FINANCE_ROW_CACHE if k[0] == "lru-test:3306:pit"]:
+                _, b = pit_module._SEALED_FINANCE_ROW_CACHE.pop(k)
+                pit_module._SEALED_FINANCE_ROW_CACHE_BYTES -= b
+        engine.dispose()
