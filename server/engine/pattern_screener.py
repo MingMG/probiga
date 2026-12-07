@@ -9,12 +9,14 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import date, timedelta
+import logging
 import re
 from typing import Any
 
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
+LOGGER = logging.getLogger(__name__)
 _A_SHARE_RE = re.compile(r"^(?:00|30|60|68|92)[0-9]{4}$")
 
 
@@ -128,6 +130,46 @@ def _load_sw_l2_map(engine: Engine) -> dict[str, str]:
         }
     except Exception:
         return {}
+
+
+def _load_kline_history_chunked(
+    engine: Engine,
+    codes: list[str],
+    start_date: str,
+    end_date: str,
+    *,
+    chunk_size: int = 3,
+    max_exec_ms: int = 12000,
+) -> dict[str, list[dict[str, Any]]]:
+    """Load per-stock daily kline history in small indexed chunks to avoid cold-cache timeouts."""
+    by_code: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    if not codes:
+        return by_code
+    step = max(1, int(chunk_size))
+    with engine.connect() as conn:
+        for idx in range(0, len(codes), step):
+            batch = codes[idx : idx + step]
+            ph, hparams = _sql_in("kh", batch)
+            hparams.update({"s": start_date, "e": end_date})
+            try:
+                rows = conn.execute(
+                    text(
+                        f"SELECT /*+ MAX_EXECUTION_TIME({int(max_exec_ms)}) "
+                        f"INDEX(sm_stock_kline idx_kline_code_type_date) */ "
+                        f"stock_code, trade_date, open, high, low, close, volume "
+                        f"FROM sm_stock_kline "
+                        f"WHERE stock_code IN ({ph}) AND k_type = 1 AND adjust_type = 0 "
+                        f"AND trade_date BETWEEN :s AND :e "
+                        f"ORDER BY stock_code, trade_date DESC"
+                    ),
+                    hparams,
+                ).mappings().all()
+            except Exception as exc:
+                LOGGER.warning("kline history chunk %d..%d skipped: %s", idx, idx + len(batch), type(exc).__name__)
+                continue
+            for row in rows:
+                by_code[str(row["stock_code"]).strip().zfill(6)].append(dict(row))
+    return by_code
 
 
 def _load_flow_for_codes(engine: Engine, trade_date: str, codes: list[str]) -> dict[str, float]:
@@ -248,26 +290,11 @@ def scan_bottom_volume_probe(
             "total": 0,
         }
 
+    pre.sort(key=lambda x: _safe_float(x[2].get("amount")), reverse=True)
+    pre = pre[:30]
     codes = [x[0] for x in pre]
-    start_date = (date.fromisoformat(d0) - timedelta(days=235)).isoformat()
-    ph, hparams = _sql_in("bp", codes)
-    hparams.update({"s": start_date, "d0": d0})
-    with engine.connect() as conn:
-        hist_rows = conn.execute(
-            text(
-                f"SELECT /*+ MAX_EXECUTION_TIME(15000) INDEX(sm_stock_kline idx_kline_code_type_date) */ "
-                f"stock_code, trade_date, open, high, low, close, volume "
-                f"FROM sm_stock_kline "
-                f"WHERE stock_code IN ({ph}) AND k_type = 1 AND adjust_type = 0 "
-                f"AND trade_date BETWEEN :s AND :d0 "
-                f"ORDER BY stock_code, trade_date DESC"
-            ),
-            hparams,
-        ).mappings().all()
-
-    by_code: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for row in hist_rows:
-        by_code[str(row["stock_code"]).strip().zfill(6)].append(dict(row))
+    start_date = (date.fromisoformat(d0) - timedelta(days=190)).isoformat()
+    by_code = _load_kline_history_chunked(engine, codes, start_date, d0, chunk_size=3, max_exec_ms=12000)
 
     flow_map = _load_flow_for_codes(engine, d0, codes)
     sw_map = _load_sw_l2_map(engine)
