@@ -11203,6 +11203,10 @@ def _live_quotes_from_portfolio_public_table(
     close_start = now.replace(hour=15, minute=0, second=0, microsecond=0)
     day_end = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
     accept_same_day_close = now >= close_start
+    lunch_quote_start = now.replace(hour=11, minute=25, second=0, microsecond=0)
+    lunch_start = now.replace(hour=11, minute=30, second=0, microsecond=0)
+    lunch_end = now.replace(hour=13, minute=0, second=0, microsecond=0)
+    accept_lunch_close = lunch_start <= now < lunch_end
     try:
         rows = _read_sql(
             f"""
@@ -11218,6 +11222,11 @@ def _live_quotes_from_portfolio_public_table(
                         AND quote_at >= :close_start
                         AND quote_at < :day_end
                     )
+                    OR (
+                        :accept_lunch_close = 1
+                        AND quote_at >= :lunch_quote_start
+                        AND quote_at < :lunch_end
+                    )
                   )
               AND quality_status = 'PASS'
               AND source_provider = 'PUBLIC_PORTFOLIO_QUORUM_V1'
@@ -11231,6 +11240,9 @@ def _live_quotes_from_portfolio_public_table(
                 "accept_same_day_close": 1 if accept_same_day_close else 0,
                 "close_start": close_start,
                 "day_end": day_end,
+                "accept_lunch_close": 1 if accept_lunch_close else 0,
+                "lunch_quote_start": lunch_quote_start,
+                "lunch_end": lunch_end,
             },
         )
     except Exception as exc:
@@ -11257,13 +11269,18 @@ def _live_quotes_from_portfolio_public_table(
             and quote_time is not None
             and close_start <= quote_time < day_end
         )
+        is_lunch_close = bool(
+            accept_lunch_close
+            and quote_time is not None
+            and lunch_quote_start <= quote_time < lunch_end
+        )
         if (
             stock_code not in clean
             or price <= 0
             or pre_close <= 0
             or age_seconds is None
             or age_seconds < 0
-            or (age_seconds > max_age_seconds and not is_same_day_close)
+            or (age_seconds > max_age_seconds and not is_same_day_close and not is_lunch_close)
         ):
             continue
         out[stock_code] = {

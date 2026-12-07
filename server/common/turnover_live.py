@@ -78,26 +78,27 @@ def read_live_turnover(selected, *, now, deadline):
         raise TimeoutError("turnover_live: capture owner deadline exceeded")
     try:
         now += timedelta(seconds=monotonic()-started)
-        with closing(sqlite3.connect(_path(create=True), timeout=1)) as db:
+        with closing(sqlite3.connect(_path(create=True), timeout=10)) as db:
             db.execute("CREATE TABLE IF NOT EXISTS live_turnover_snapshot (slot INTEGER PRIMARY KEY CHECK(slot=1), day TEXT, captured_at TEXT, digest TEXT, payload TEXT)")
             stored = db.execute("SELECT day,captured_at,digest,payload FROM live_turnover_snapshot WHERE slot=1").fetchone()
-            if stored and stored[0] == selected and 0 <= (now-datetime.fromisoformat(stored[1])).total_seconds() < 15:
-                payload = json.loads(stored[3])
-                if canonical_digest(payload) != stored[2]:
-                    raise ValueError("turnover_live: persisted digest differs")
-                return _normalize(payload, selected, now)
-            remaining = deadline-monotonic()
-            if remaining < 1:
-                raise TimeoutError("turnover_live: source deadline exceeded")
-            started = monotonic()
-            payload = _fetch(min(3, int(remaining)))
-            observed = now+timedelta(seconds=monotonic()-started)
-            result = _normalize(payload, selected, observed)
-            encoded, digest = json.dumps(payload, allow_nan=False), canonical_digest(payload)
+        if stored and stored[0] == selected and 0 <= (now-datetime.fromisoformat(stored[1])).total_seconds() < 15:
+            payload = json.loads(stored[3])
+            if canonical_digest(payload) != stored[2]:
+                raise ValueError("turnover_live: persisted digest differs")
+            return _normalize(payload, selected, now)
+        remaining = deadline-monotonic()
+        if remaining < 1:
+            raise TimeoutError("turnover_live: source deadline exceeded")
+        started = monotonic()
+        payload = _fetch(min(3, int(remaining)))
+        observed = now+timedelta(seconds=monotonic()-started)
+        result = _normalize(payload, selected, observed)
+        encoded, digest = json.dumps(payload, allow_nan=False), canonical_digest(payload)
+        with closing(sqlite3.connect(_path(create=True), timeout=10)) as db:
             with db:
                 db.execute("INSERT OR REPLACE INTO live_turnover_snapshot VALUES (1,?,?,?,?)", (selected, observed.isoformat(), digest, encoded))
             if db.execute("SELECT digest,payload FROM live_turnover_snapshot WHERE slot=1").fetchone() != (digest, encoded):
                 raise RuntimeError("turnover_live: durable readback differs")
-            return result
+        return result
     finally:
         _LOCK.release()

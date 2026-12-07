@@ -197,9 +197,9 @@ def read_live_boards(selected: str, *, now: datetime) -> dict:
         raise TimeoutError("sector_live: capture owner deadline exceeded")
     try:
         now += timedelta(seconds=monotonic()-started)
-        with closing(sqlite3.connect(_path(create=True), timeout=2)) as db:
+        result, missing = {}, []
+        with closing(sqlite3.connect(_path(create=True), timeout=10)) as db:
             db.execute("CREATE TABLE IF NOT EXISTS live_board_snapshot (kind TEXT PRIMARY KEY, day TEXT, captured_at TEXT, digest TEXT, payload TEXT)")
-            result, missing = {}, []
             for kind in (3, 2):
                 stored = db.execute("SELECT day,captured_at,digest,payload FROM live_board_snapshot WHERE kind=?", (str(kind),)).fetchone()
                 if stored and stored[0] == selected and 0 <= (now - datetime.fromisoformat(stored[1])).total_seconds() < 15:
@@ -209,7 +209,9 @@ def read_live_boards(selected: str, *, now: datetime) -> dict:
                     result[kind] = _validate(rows, selected, now)
                 else:
                     missing.append(kind)
+        if missing:
             deadline = monotonic() + 10
+            to_persist = []
             with ThreadPoolExecutor(max_workers=2) as pool:
                 futures = {kind: pool.submit(_fetch, kind, selected, now, deadline) for kind in missing}
                 for kind, future in futures.items():
@@ -220,13 +222,18 @@ def read_live_boards(selected: str, *, now: datetime) -> dict:
                         continue
                     payload = json.dumps(rows, ensure_ascii=False, allow_nan=False)
                     digest = canonical_digest(rows)
-                    with db:
-                        db.execute("INSERT OR REPLACE INTO live_board_snapshot VALUES (?,?,?,?,?)", (str(kind), selected, now.isoformat(), digest, payload))
-                        _record_intraday_minute(db, kind, selected, now, rows)
-                    check = db.execute("SELECT digest,payload FROM live_board_snapshot WHERE kind=?", (str(kind),)).fetchone()
-                    if check != (digest, payload):
-                        raise RuntimeError("sector_live: durable readback differs")
+                    to_persist.append((kind, rows, payload, digest))
                     result[kind] = rows
-            return result
+            if to_persist:
+                with closing(sqlite3.connect(_path(create=True), timeout=10)) as db:
+                    with db:
+                        for kind, rows, payload, digest in to_persist:
+                            db.execute("INSERT OR REPLACE INTO live_board_snapshot VALUES (?,?,?,?,?)", (str(kind), selected, now.isoformat(), digest, payload))
+                            _record_intraday_minute(db, kind, selected, now, rows)
+                    for kind, _rows, payload, digest in to_persist:
+                        check = db.execute("SELECT digest,payload FROM live_board_snapshot WHERE kind=?", (str(kind),)).fetchone()
+                        if check != (digest, payload):
+                            raise RuntimeError("sector_live: durable readback differs")
+        return result
     finally:
         _LOCK.release()

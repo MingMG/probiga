@@ -2574,6 +2574,32 @@ class HotDataDetailHelperTest(unittest.TestCase):
         self.assertEqual(params["accept_same_day_close"], 1)
         self.assertEqual(params["close_start"], _FakeAfterCloseDatetime(2026, 6, 26, 15, 0, 0))
 
+    def test_portfolio_public_quote_reader_accepts_verified_lunch_pause_quote(self):
+        quote = {
+            "stock_code": "300133",
+            "short_name": "华策影视",
+            "price": 7.54,
+            "pre_close": 7.80,
+            "change_pct": -3.33,
+            "volume": 1234,
+            "amount": 5678,
+            "quote_at": "2026-06-26 11:34:23",
+            "source_provider": "PUBLIC_PORTFOLIO_QUORUM_V1",
+            "source_count": 2,
+            "provider_mask": "sina,tencent",
+        }
+        with patch("server.api.routers.hot_data.datetime", _FakeLunchDatetime), \
+             patch("server.api.routers.hot_data._read_sql", return_value=[quote]) as read_mock:
+            out = hot_data._live_quotes_from_portfolio_public_table(
+                ["300133"],
+                max_age_seconds=90,
+            )
+
+        self.assertEqual(out["300133"]["price"], 7.54)
+        self.assertEqual(out["300133"]["quote_status"], "fresh")
+        params = read_mock.call_args.args[1]
+        self.assertEqual(params["accept_lunch_close"], 1)
+
     def test_public_quote_reader_requires_recent_passed_two_source_batch(self):
         receipt = {"batch_id": "batch-1", "quote_at": "2026-06-26 13:29:30"}
         quote = {
