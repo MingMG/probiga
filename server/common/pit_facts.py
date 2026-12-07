@@ -4251,6 +4251,7 @@ def _select_finance_atomic_batch_members(
             "AND selected.stock_code IN :codes AND selected.known_at<=:completed_known_at "
             "AND selected.received_at<=:completed_known_at "
         ) if sealed_members is not None else ""
+        order_clause = "" if sealed_members is not None else "ORDER BY selected.stock_code,selected.scope_hash"
         statement = text(
             f"SELECT {_coverage_payload_columns(mysql, table_alias='selected')},"
             "parent.coverage_id AS _parent_id,parent.scope_hash AS _parent_scope,"
@@ -4260,7 +4261,7 @@ def _select_finance_atomic_batch_members(
             f"FROM {SOURCE_COVERAGE_TABLE} AS selected {head_join}"
             f"LEFT JOIN {SOURCE_COVERAGE_TABLE} AS parent ON parent.coverage_id=selected.supersedes_coverage_id "
             f"{bound_scope}"
-            "ORDER BY selected.stock_code,selected.scope_hash"
+            f"{order_clause}"
         ).bindparams(bindparam("codes", expanding=True))
         if sealed_members is not None:
             statement = statement.bindparams(bindparam("coverage_ids", expanding=True))
@@ -4322,6 +4323,10 @@ def _select_finance_atomic_batch_members(
 
                 if sealed_members is not None:
                     pending_windows = []
+                    raw_by_id: dict[str, dict[str, Any]] = {}
+                    fetched_from_db: dict[str, dict[str, Any]] = {}
+                    missing_codes: list[str] = []
+                    missing_ids: list[str] = []
                     for look_idx in range(win_idx, min(len(windows), win_idx + fetch_windows)):
                         if use_batch_store and look_idx >= prefetched_upto:
                             break
@@ -4329,13 +4334,13 @@ def _select_finance_atomic_batch_members(
                             break
                         if look_idx > win_idx and not use_batch_store and coverage_store is not None:
                             break
-                        pending_windows.append(windows[look_idx])
-                    raw_by_id: dict[str, dict[str, Any]] = {}
-                    fetched_from_db: dict[str, dict[str, Any]] = {}
-                    missing_codes: list[str] = []
-                    missing_ids: list[str] = []
-                    for _, w_codes, _ in pending_windows:
-                        for code in w_codes:
+                        # Keep cold DB reads bounded to batch_size (10 codes) so large LOB queries
+                        # stay well under socket read_timeout while warm LRU hits still batch 4x put_many.
+                        if pending_windows and len(missing_ids) >= batch_size:
+                            break
+                        window = windows[look_idx]
+                        pending_windows.append(window)
+                        for code in window[1]:
                             cid = sealed_members[code]["coverage_id"]
                             cached = _sealed_finance_cache_get(cache_namespace, cid) if cache_namespace else None
                             if (
@@ -4349,12 +4354,12 @@ def _select_finance_atomic_batch_members(
                             else:
                                 missing_codes.append(code)
                                 missing_ids.append(cid)
-                    if missing_ids:
+                    for miss_offset in range(0, len(missing_ids), batch_size):
                         for raw in connection.execute(
                             statement,
                             {
-                                "codes": missing_codes,
-                                "coverage_ids": missing_ids,
+                                "codes": missing_codes[miss_offset : miss_offset + batch_size],
+                                "coverage_ids": missing_ids[miss_offset : miss_offset + batch_size],
                                 "completed_known_at": completed_known_at,
                             },
                         ).mappings():
