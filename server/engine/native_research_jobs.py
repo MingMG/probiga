@@ -21,7 +21,7 @@ from server.common.scheduler_task_lease import read as read_lease
 from server.engine.autonomous_strategy_research import now_shanghai
 
 JOB_TYPE = 'NATIVE_REPLAY'
-CLAIM_SECONDS = 20
+CLAIM_SECONDS = 55
 logger = logging.getLogger(__name__)
 
 
@@ -227,9 +227,9 @@ def claim(connection, *, deadline=None):
     from server.engine import strategy_native_backtest as native
     deadline = time.monotonic() + CLAIM_SECONDS if deadline is None else deadline
     connection.rollback()
-    candidates=list(connection.execute(text('''SELECT /*+ MAX_EXECUTION_TIME(2000) */ job_id FROM st_job_v2 WHERE job_type=:kind
+    candidates=list(connection.execute(text('''SELECT /*+ MAX_EXECUTION_TIME(4000) */ job_id FROM st_job_v2 WHERE job_type=:kind
         AND (status='RUNNING' OR (status='PENDING' AND (next_run_at IS NULL OR next_run_at<=:now)))
-        ORDER BY COALESCE(next_run_at,requested_at),requested_at,job_id LIMIT 64'''),{'kind':JOB_TYPE,'now':now_shanghai()}).scalars())
+        ORDER BY DATE(requested_at),COALESCE(next_run_at,requested_at),requested_at,job_id LIMIT 64'''),{'kind':JOB_TYPE,'now':now_shanghai()}).scalars())
     connection.rollback()
     for job_id in candidates:
         with connection.begin(), claim_database_deadline(connection, deadline):

@@ -119,6 +119,29 @@ def test_yielded_long_job_does_not_starve_other_ready_experiments(queue,monkeypa
         assert resumed['run_id']==first['run_id'] and resumed['completed_units']==1
 
 
+def test_earlier_day_experiment_finishes_before_later_day_cohort(queue,monkeypatch):
+    base=jobs.now_shanghai()
+    clock=[base]
+    monkeypatch.setattr(jobs,'now_shanghai',lambda:clock[0])
+    older=experiment()
+    newer=deepcopy(older)
+    newer.update(run_id='e'*64,request_identity='e'*64)
+    with queue.begin() as connection:
+        jobs.enqueue(connection,older)
+        # Backdate older job to the previous calendar day while preserving today's lease.
+        connection.execute(text('UPDATE st_job_v2 SET requested_at=:prev WHERE job_id=:id'),
+            {'prev':base-timedelta(days=1),'id':older['job_id'] if 'job_id' in older else connection.execute(text('SELECT job_id FROM st_job_v2')).scalar_one()})
+        jobs.enqueue(connection,newer)
+    with queue.connect() as connection:
+        state,owner=jobs.claim(connection)
+        assert state['run_id']==older['run_id']
+        jobs.checkpoint(connection,state,owner,yield_job=True)
+    clock[0]+=timedelta(seconds=2)
+    with queue.connect() as connection:
+        again,_=jobs.claim(connection)
+        assert again['run_id']==older['run_id']
+
+
 @pytest.mark.parametrize('lost',['queue','sequence','lease'])
 def test_late_owner_cannot_publish_partition_or_head(queue,lost):
     state,owner=start(queue)

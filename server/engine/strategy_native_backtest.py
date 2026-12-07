@@ -34,7 +34,7 @@ def read_runs(connection, run_id=None, *, limit=8):
     heads = ([head] if head else []) if run_id is not None else recent_heads(connection, ENTITY, limit)
     records=[]
     for head in heads:
-        records.extend(connection.execute(text("""SELECT /*+ MAX_EXECUTION_TIME(10000) */ payload_json,audit_hash,after_json
+        records.extend(connection.execute(text("""SELECT /*+ MAX_EXECUTION_TIME(30000) */ payload_json,audit_hash,after_json
             FROM st_strategy_governance_audit WHERE audit_id=:id"""),
             {'id':head['audit_id']}).mappings().all())
     result=[]
