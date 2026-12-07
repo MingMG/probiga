@@ -11,7 +11,7 @@ timestamps and normalize them before comparison.
 """
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
@@ -24,6 +24,7 @@ import math
 import os
 from pathlib import Path
 import re
+import threading
 from time import monotonic
 from types import MappingProxyType
 import zlib
@@ -4151,6 +4152,55 @@ def _finance_strategy_prefix_binding(source_rows: Iterable[Mapping[str, Any]]) -
     }
 
 
+_SEALED_FINANCE_ROW_CACHE_MAX_ENTRIES = 6144
+_SEALED_FINANCE_ROW_CACHE_MAX_BYTES = 48 * 1024 * 1024
+_SEALED_FINANCE_ROW_CACHE: OrderedDict[tuple[str, str], tuple[dict[str, Any], int]] = OrderedDict()
+_SEALED_FINANCE_ROW_CACHE_BYTES = 0
+_SEALED_FINANCE_ROW_CACHE_LOCK = threading.Lock()
+
+
+def _sealed_finance_cache_namespace(engine: Engine) -> str | None:
+    url = getattr(engine, "url", None)
+    driver = str(getattr(url, "drivername", "") or "").lower()
+    if not driver.startswith("mysql"):
+        return None
+    return f"{url.host}:{url.port}:{url.database}"
+
+
+def _sealed_finance_cache_get(namespace: str, coverage_id: str) -> dict[str, Any] | None:
+    key = (namespace, coverage_id)
+    with _SEALED_FINANCE_ROW_CACHE_LOCK:
+        entry = _SEALED_FINANCE_ROW_CACHE.get(key)
+        if entry is None:
+            return None
+        _SEALED_FINANCE_ROW_CACHE.move_to_end(key)
+        return dict(entry[0])
+
+
+def _sealed_finance_cache_put(namespace: str, coverage_id: str, raw: Mapping[str, Any]) -> None:
+    global _SEALED_FINANCE_ROW_CACHE_BYTES
+    compressed = raw.get("payload_json_compressed")
+    if not isinstance(compressed, (bytes, bytearray)):
+        return
+    entry_bytes = len(compressed) + 1024
+    if entry_bytes > 2 * 1024 * 1024:
+        return
+    key = (namespace, coverage_id)
+    snapshot = dict(raw)
+    with _SEALED_FINANCE_ROW_CACHE_LOCK:
+        previous = _SEALED_FINANCE_ROW_CACHE.pop(key, None)
+        if previous is not None:
+            _SEALED_FINANCE_ROW_CACHE_BYTES -= previous[1]
+        _SEALED_FINANCE_ROW_CACHE[key] = (snapshot, entry_bytes)
+        _SEALED_FINANCE_ROW_CACHE_BYTES += entry_bytes
+        while (
+            len(_SEALED_FINANCE_ROW_CACHE) > _SEALED_FINANCE_ROW_CACHE_MAX_ENTRIES
+            or _SEALED_FINANCE_ROW_CACHE_BYTES > _SEALED_FINANCE_ROW_CACHE_MAX_BYTES
+        ):
+            _, (_, evicted_bytes) = _SEALED_FINANCE_ROW_CACHE.popitem(last=False)
+            _SEALED_FINANCE_ROW_CACHE_BYTES -= evicted_bytes
+
+
 def _select_finance_atomic_batch_members(
     engine: Engine,
     *,
@@ -4215,10 +4265,42 @@ def _select_finance_atomic_batch_members(
         if sealed_members is not None:
             statement = statement.bindparams(bindparam("coverage_ids", expanding=True))
         with connection.begin():
-            for offset in range(0, len(codes), batch_size):
-                code_batch = codes[offset : offset + batch_size]
-                checkpoint_key = canonical_hash(code_batch)
-                retained = coverage_store.get(coverage_generation, 'finance_source_coverage', checkpoint_key) if coverage_store is not None else None
+            cache_namespace = _sealed_finance_cache_namespace(engine) if (mysql and sealed_members is not None) else None
+            use_batch_store = (
+                coverage_store is not None
+                and sealed_members is not None
+                and mysql
+                and hasattr(coverage_store, "get_many")
+                and hasattr(coverage_store, "put_many")
+            )
+            prefetch_size = 16 if use_batch_store else 1
+            fetch_windows = 4 if (sealed_members is not None and mysql and batch_size >= 10) else 1
+            windows = [
+                (offset, codes[offset : offset + batch_size], canonical_hash(codes[offset : offset + batch_size]))
+                for offset in range(0, len(codes), batch_size)
+            ]
+            prefetched_checkpoints: dict[str, Any] = {}
+            prefetched_upto = 0
+            win_idx = 0
+            while win_idx < len(windows):
+                if use_batch_store and win_idx >= prefetched_upto:
+                    end_idx = min(len(windows), win_idx + prefetch_size)
+                    prefetched_checkpoints = coverage_store.get_many(
+                        coverage_generation,
+                        'finance_source_coverage',
+                        [w[2] for w in windows[win_idx:end_idx]],
+                    )
+                    prefetched_upto = end_idx
+                offset, code_batch, checkpoint_key = windows[win_idx]
+                retained = (
+                    prefetched_checkpoints.get(checkpoint_key)
+                    if use_batch_store
+                    else (
+                        coverage_store.get(coverage_generation, 'finance_source_coverage', checkpoint_key)
+                        if coverage_store is not None
+                        else None
+                    )
+                )
                 if retained is not None:
                     rows = retained['rows']
                     if (retained['codes'] != code_batch or len(rows) != len(code_batch)
@@ -4235,292 +4317,361 @@ def _select_finance_atomic_batch_members(
                     selected.extend(rows)
                     if coverage_progress is not None:
                         coverage_progress(offset + len(code_batch), len(codes), coverage_generation, False)
+                    win_idx += 1
                     continue
-                batch_start = len(selected)
-                parameters = {"codes": code_batch, "completed_known_at": completed_known_at}
-                if sealed_members is not None:
-                    parameters["coverage_ids"] = [sealed_members[code]["coverage_id"] for code in code_batch]
-                raw_rows, predecessors = [], {}
-                for raw in connection.execute(
-                    statement,
-                    parameters,
-                ).mappings():
-                    row = _coverage_payload_row(raw, mysql=mysql)
-                    parent = {key: row.pop("_parent_" + key) for key in (
-                        "id", "scope", "revision", "known", "received", "covered", "status", "fingerprint",
-                    )}
-                    revision = int(row["revision_no"])
-                    if revision < 1:
-                        raise ValueError("finance coverage revision is invalid")
-                    previous_id, previous_known = None, None
-                    if revision > 1:
-                        previous_id = str(parent["id"] or "")
-                        previous_known = _row_datetime(parent["known"])
-                        if (parent["scope"] != row["scope_hash"]
-                                or int(parent["revision"] or 0) != revision - 1
-                                or previous_known > _row_datetime(row["known_at"])
-                                or _row_datetime(parent["received"]) > previous_known
-                                or _row_datetime(parent["covered"]) > previous_known
-                                or parent["status"] not in {"COMPLETE", FINANCE_EXPECTED_UNAVAILABLE_STATUS}
-                                or not _HASH_RE.fullmatch(str(parent["fingerprint"] or ""))
-                                or previous_id != canonical_hash({
-                                    "schema": "probiga.pit-source-coverage-id.v1",
-                                    "scope_hash": str(parent["scope"]),
-                                    "coverage_fingerprint_hash": str(parent["fingerprint"]),
-                                })):
-                            raise ValueError("finance coverage predecessor differs")
-                    predecessors[str(row["coverage_id"])] = (previous_id, previous_known)
-                    raw_rows.append(row)
-                by_code_scope: dict[
-                    str, dict[str, list[dict[str, Any]]]
-                ] = defaultdict(lambda: defaultdict(list))
-                for row in raw_rows:
-                    by_code_scope[
-                        str(row.get("stock_code") or "").zfill(6)
-                    ][str(row.get("scope_hash") or "")].append(row)
 
-                for code in code_batch:
-                    complete_candidates: list[dict[str, Any]] = []
-                    unavailable_candidates: list[dict[str, Any]] = []
-                    for chain in by_code_scope.get(code, {}).values():
-                        latest = chain[-1]
-                        previous_id, previous_known = predecessors[str(latest["coverage_id"])]
-                        _validate_coverage_chain(chain, first_revision=int(latest["revision_no"]),
-                                                 previous_id=previous_id, previous_known=previous_known)
-                        status = str(latest.get("coverage_status") or "")
-                        payload = _parse_payload(latest)
-                        if status == FINANCE_EXPECTED_UNAVAILABLE_STATUS:
-                            evidence = payload.get("official_evidence")
-                            if not isinstance(evidence, dict):
+                if sealed_members is not None:
+                    pending_windows = []
+                    for look_idx in range(win_idx, min(len(windows), win_idx + fetch_windows)):
+                        if use_batch_store and look_idx >= prefetched_upto:
+                            break
+                        if use_batch_store and windows[look_idx][2] in prefetched_checkpoints:
+                            break
+                        if look_idx > win_idx and not use_batch_store and coverage_store is not None:
+                            break
+                        pending_windows.append(windows[look_idx])
+                    raw_by_id: dict[str, dict[str, Any]] = {}
+                    fetched_from_db: dict[str, dict[str, Any]] = {}
+                    missing_codes: list[str] = []
+                    missing_ids: list[str] = []
+                    for _, w_codes, _ in pending_windows:
+                        for code in w_codes:
+                            cid = sealed_members[code]["coverage_id"]
+                            cached = _sealed_finance_cache_get(cache_namespace, cid) if cache_namespace else None
+                            if (
+                                cached is not None
+                                and cached.get("fact_kind") == "finance"
+                                and str(cached.get("stock_code") or "").zfill(6) == code
+                                and _row_datetime(cached.get("known_at")) <= completed_known_at
+                                and _row_datetime(cached.get("received_at")) <= completed_known_at
+                            ):
+                                raw_by_id[cid] = cached
+                            else:
+                                missing_codes.append(code)
+                                missing_ids.append(cid)
+                    if missing_ids:
+                        for raw in connection.execute(
+                            statement,
+                            {
+                                "codes": missing_codes,
+                                "coverage_ids": missing_ids,
+                                "completed_known_at": completed_known_at,
+                            },
+                        ).mappings():
+                            raw_copy = dict(raw)
+                            cid = str(raw_copy["coverage_id"])
+                            raw_by_id[cid] = raw_copy
+                            fetched_from_db[cid] = raw_copy
+                else:
+                    pending_windows = [windows[win_idx]]
+                    raw_by_id = {}
+                    fetched_from_db = {}
+
+                pending_puts: dict[str, Any] = {}
+                for offset, code_batch, checkpoint_key in pending_windows:
+                    batch_start = len(selected)
+                    if sealed_members is not None:
+                        raw_iterable = [
+                            raw_by_id[sealed_members[code]["coverage_id"]]
+                            for code in code_batch
+                            if sealed_members[code]["coverage_id"] in raw_by_id
+                        ]
+                    else:
+                        raw_iterable = connection.execute(
+                            statement,
+                            {"codes": code_batch, "completed_known_at": completed_known_at},
+                        ).mappings()
+                    raw_rows, predecessors = [], {}
+                    for raw in raw_iterable:
+                        row = _coverage_payload_row(raw, mysql=mysql)
+                        parent = {key: row.pop("_parent_" + key) for key in (
+                            "id", "scope", "revision", "known", "received", "covered", "status", "fingerprint",
+                        )}
+                        revision = int(row["revision_no"])
+                        if revision < 1:
+                            raise ValueError("finance coverage revision is invalid")
+                        previous_id, previous_known = None, None
+                        if revision > 1:
+                            previous_id = str(parent["id"] or "")
+                            previous_known = _row_datetime(parent["known"])
+                            if (parent["scope"] != row["scope_hash"]
+                                    or int(parent["revision"] or 0) != revision - 1
+                                    or previous_known > _row_datetime(row["known_at"])
+                                    or _row_datetime(parent["received"]) > previous_known
+                                    or _row_datetime(parent["covered"]) > previous_known
+                                    or parent["status"] not in {"COMPLETE", FINANCE_EXPECTED_UNAVAILABLE_STATUS}
+                                    or not _HASH_RE.fullmatch(str(parent["fingerprint"] or ""))
+                                    or previous_id != canonical_hash({
+                                        "schema": "probiga.pit-source-coverage-id.v1",
+                                        "scope_hash": str(parent["scope"]),
+                                        "coverage_fingerprint_hash": str(parent["fingerprint"]),
+                                    })):
+                                raise ValueError("finance coverage predecessor differs")
+                        predecessors[str(row["coverage_id"])] = (previous_id, previous_known)
+                        raw_rows.append(row)
+                    by_code_scope: dict[
+                        str, dict[str, list[dict[str, Any]]]
+                    ] = defaultdict(lambda: defaultdict(list))
+                    for row in raw_rows:
+                        by_code_scope[
+                            str(row.get("stock_code") or "").zfill(6)
+                        ][str(row.get("scope_hash") or "")].append(row)
+
+                    for code in code_batch:
+                        complete_candidates: list[dict[str, Any]] = []
+                        unavailable_candidates: list[dict[str, Any]] = []
+                        for chain in by_code_scope.get(code, {}).values():
+                            latest = chain[-1]
+                            previous_id, previous_known = predecessors[str(latest["coverage_id"])]
+                            _validate_coverage_chain(chain, first_revision=int(latest["revision_no"]),
+                                                     previous_id=previous_id, previous_known=previous_known)
+                            status = str(latest.get("coverage_status") or "")
+                            payload = _parse_payload(latest)
+                            if status == FINANCE_EXPECTED_UNAVAILABLE_STATUS:
+                                evidence = payload.get("official_evidence")
+                                if not isinstance(evidence, dict):
+                                    continue
+                                valid_from = _date_value(
+                                    evidence.get("valid_from"), required=True
+                                )
+                                valid_until = _date_value(
+                                    evidence.get("valid_until"), required=True
+                                )
+                                if (
+                                    str(
+                                        payload.get("expected_report_date") or ""
+                                    )
+                                    == gate.minimum_report_date.isoformat()
+                                    and valid_from is not None
+                                    and valid_until is not None
+                                    and valid_from
+                                    <= completed_known_at.date()
+                                    <= valid_until
+                                ):
+                                    unavailable_candidates.append(latest)
                                 continue
-                            valid_from = _date_value(
-                                evidence.get("valid_from"), required=True
+                            source_rows = payload.get("source_rows")
+                            coverage_window_end = _date_value(
+                                latest.get("window_end"), required=True
                             )
-                            valid_until = _date_value(
-                                evidence.get("valid_until"), required=True
+                            listing_date = listing_dates.get(code)
+                            legal_new_listing_empty = bool(
+                                isinstance(source_rows, list)
+                                and not source_rows
+                                and _finance_new_listing_empty_valid(
+                                    payload,
+                                    stock_code=code,
+                                    listing_date=listing_date,
+                                    gate=gate,
+                                    target=as_of_date,
+                                    catalog_binding=catalog_binding or {},
+                                )
                             )
                             if (
-                                str(
-                                    payload.get("expected_report_date") or ""
+                                status != "COMPLETE"
+                                or str(latest.get("source") or "")
+                                not in AUTHORITATIVE_FINANCE_SOURCES
+                                or not isinstance(source_rows, list)
+                                or (not source_rows and not legal_new_listing_empty)
+                                or _date_value(
+                                    latest.get("window_start"), required=True
                                 )
-                                == gate.minimum_report_date.isoformat()
-                                and valid_from is not None
-                                and valid_until is not None
-                                and valid_from
-                                <= completed_known_at.date()
-                                <= valid_until
-                            ):
-                                unavailable_candidates.append(latest)
-                            continue
-                        source_rows = payload.get("source_rows")
-                        coverage_window_end = _date_value(
-                            latest.get("window_end"), required=True
-                        )
-                        listing_date = listing_dates.get(code)
-                        legal_new_listing_empty = bool(
-                            isinstance(source_rows, list)
-                            and not source_rows
-                            and _finance_new_listing_empty_valid(
-                                payload,
-                                stock_code=code,
-                                listing_date=listing_date,
-                                gate=gate,
-                                target=as_of_date,
-                                catalog_binding=catalog_binding or {},
-                            )
-                        )
-                        if (
-                            status != "COMPLETE"
-                            or str(latest.get("source") or "")
-                            not in AUTHORITATIVE_FINANCE_SOURCES
-                            or not isinstance(source_rows, list)
-                            or (not source_rows and not legal_new_listing_empty)
-                            or _date_value(
-                                latest.get("window_start"), required=True
-                            )
-                            > date(1900, 1, 1)
-                            or coverage_window_end is None
-                            or not _finance_incremental_proves_unchanged(
-                                incremental_discovery,
-                                stock_code=code,
-                                prior_window_end=coverage_window_end,
-                                target=as_of_date,
-                            )
-                            or (
-                                not legal_new_listing_empty
-                                and not _finance_target_timestamp_guard_valid(
-                                    latest,
-                                    payload,
+                                > date(1900, 1, 1)
+                                or coverage_window_end is None
+                                or not _finance_incremental_proves_unchanged(
+                                    incremental_discovery,
+                                    stock_code=code,
+                                    prior_window_end=coverage_window_end,
                                     target=as_of_date,
                                 )
-                            )
-                        ):
-                            continue
-                        if legal_new_listing_empty:
-                            accepted = dict(latest)
-                            accepted["_legal_no_data_binding"] = {
-                                "resolution_type": "STATUTORY_NOT_APPLICABLE",
-                                "reason_code": (
-                                    "NEW_LISTING_AFTER_DISCLOSURE_DEADLINE"
-                                ),
-                                "listing_date": listing_date.isoformat(),
-                                "disclosure_deadline": (
-                                    gate.disclosure_deadline.isoformat()
-                                ),
-                            }
-                            complete_candidates.append(accepted)
-                            continue
-                        report_dates = [
-                            _date_value(
-                                item.get("report_date"), required=True
-                            )
-                            for item in source_rows
-                            if isinstance(item, dict)
-                            and str(item.get("stock_code") or "").zfill(6)
-                            == code
-                        ]
-                        if (
-                            len(report_dates) != len(source_rows)
-                            or not report_dates
-                        ):
-                            continue
-                        gate_applies = (
-                            listing_date is None
-                            or listing_date <= gate.disclosure_deadline
-                        )
-                        if (
-                            gate_applies
-                            and max(report_dates) < gate.minimum_report_date
-                        ):
-                            continue
-                        accepted = dict(latest)
-                        if coverage_window_end < as_of_date:
-                            accepted["_incremental_discovery_binding"] = {
-                                "coverage_id": str(
-                                    incremental_discovery.get("coverage_id") or ""
-                                ),
-                                "source_response_hash": str(
-                                    incremental_discovery.get(
-                                        "source_response_hash"
+                                or (
+                                    not legal_new_listing_empty
+                                    and not _finance_target_timestamp_guard_valid(
+                                        latest,
+                                        payload,
+                                        target=as_of_date,
                                     )
-                                    or ""
-                                ),
-                                "watermark_hash": str(
-                                    incremental_discovery.get("watermark_hash") or ""
-                                ),
-                                "window_start": incremental_discovery[
-                                    "window_start"
-                                ].isoformat(),
-                                "window_end": incremental_discovery[
-                                    "window_end"
-                                ].isoformat(),
-                                "event_set_sha256": str(
-                                    incremental_discovery.get(
-                                        "event_set_sha256"
-                                    )
-                                    or ""
-                                ),
-                            }
-                        complete_candidates.append(accepted)
-
-                    candidates = (
-                        unavailable_candidates or complete_candidates
-                    )
-                    if not candidates:
-                        raise ValueError(
-                            "finance atomic batch has no valid disposition "
-                            f"for {code}"
-                        )
-                    candidates.sort(
-                        key=lambda row: (
-                            _row_datetime(row.get("known_at")),
-                            int(row.get("revision_no") or 0),
-                        )
-                    )
-                    chosen = candidates[-1]
-                    payload = _parse_payload(chosen)
-                    compact = {
-                        key: value
-                        for key, value in chosen.items()
-                        if key != "payload_json"
-                    }
-                    known = _row_datetime(chosen.get("known_at"))
-                    if (
-                        str(chosen.get("coverage_status") or "")
-                        == FINANCE_EXPECTED_UNAVAILABLE_STATUS
-                    ):
-                        evidence = payload.get("official_evidence")
-                        compact["_expected_report_date"] = str(
-                            payload.get("expected_report_date") or ""
-                        )
-                        compact["_reason_code"] = str(
-                            payload.get("reason_code") or ""
-                        )
-                        compact["_official_evidence"] = dict(
-                            evidence or {}
-                        )
-                        compact["_source_publication_at"] = (
-                            normalize_decision_at(
-                                str(
-                                    (evidence or {}).get(
-                                        "announcement_published_at"
-                                    )
-                                    or ""
                                 )
-                            )
-                        )
-                    elif chosen.get("_legal_no_data_binding"):
-                        # The QMT catalog listing date and a stable empty
-                        # primary response prove that no required period can
-                        # legally exist; no finance fact is manufactured.
-                        pass
-                    else:
-                        strategy_rows, prefix = _finance_strategy_prefix_binding(
-                            payload.get("source_rows") or (),
-                        )
-                        publication_instants: list[datetime] = []
-                        for source_row in strategy_rows:
-                            exact_published = source_row.get("published_at")
-                            if exact_published not in (None, ""):
-                                publication_instants.append(
-                                    normalize_decision_at(exact_published)
-                                )
+                            ):
                                 continue
-                            publication_date = _date_value(
-                                source_row.get("notice_date"), required=True
+                            if legal_new_listing_empty:
+                                accepted = dict(latest)
+                                accepted["_legal_no_data_binding"] = {
+                                    "resolution_type": "STATUTORY_NOT_APPLICABLE",
+                                    "reason_code": (
+                                        "NEW_LISTING_AFTER_DISCLOSURE_DEADLINE"
+                                    ),
+                                    "listing_date": listing_date.isoformat(),
+                                    "disclosure_deadline": (
+                                        gate.disclosure_deadline.isoformat()
+                                    ),
+                                }
+                                complete_candidates.append(accepted)
+                                continue
+                            report_dates = [
+                                _date_value(
+                                    item.get("report_date"), required=True
+                                )
+                                for item in source_rows
+                                if isinstance(item, dict)
+                                and str(item.get("stock_code") or "").zfill(6)
+                                == code
+                            ]
+                            if (
+                                len(report_dates) != len(source_rows)
+                                or not report_dates
+                            ):
+                                continue
+                            gate_applies = (
+                                listing_date is None
+                                or listing_date <= gate.disclosure_deadline
                             )
-                            publication_instants.append(datetime.combine(
-                                publication_date,
-                                datetime.max.time(),
-                            ).replace(microsecond=0))
-                        compact["_latest_publication_at"] = max(
-                            publication_instants
+                            if (
+                                gate_applies
+                                and max(report_dates) < gate.minimum_report_date
+                            ):
+                                continue
+                            accepted = dict(latest)
+                            if coverage_window_end < as_of_date:
+                                accepted["_incremental_discovery_binding"] = {
+                                    "coverage_id": str(
+                                        incremental_discovery.get("coverage_id") or ""
+                                    ),
+                                    "source_response_hash": str(
+                                        incremental_discovery.get(
+                                            "source_response_hash"
+                                        )
+                                        or ""
+                                    ),
+                                    "watermark_hash": str(
+                                        incremental_discovery.get("watermark_hash") or ""
+                                    ),
+                                    "window_start": incremental_discovery[
+                                        "window_start"
+                                    ].isoformat(),
+                                    "window_end": incremental_discovery[
+                                        "window_end"
+                                    ].isoformat(),
+                                    "event_set_sha256": str(
+                                        incremental_discovery.get(
+                                            "event_set_sha256"
+                                        )
+                                        or ""
+                                    ),
+                                }
+                            complete_candidates.append(accepted)
+
+                        candidates = (
+                            unavailable_candidates or complete_candidates
                         )
-                        compact["_strategy_prefix_binding"] = prefix
-                    member_source_cutoff = known
-                    if compact.get("_incremental_discovery_binding"):
-                        # The original full-history receipt remains immutable.
-                        # A catalog-wide, stable discovery receipt can extend
-                        # the time through which that exact member is proven
-                        # unchanged without relabelling its local known_at.
-                        discovery_known = _row_datetime(
-                            (incremental_discovery or {}).get("known_at")
+                        if not candidates:
+                            raise ValueError(
+                                "finance atomic batch has no valid disposition "
+                                f"for {code}"
+                            )
+                        candidates.sort(
+                            key=lambda row: (
+                                _row_datetime(row.get("known_at")),
+                                int(row.get("revision_no") or 0),
+                            )
                         )
-                        member_source_cutoff = max(known, discovery_known)
-                    source_cutoff = (
-                        member_source_cutoff
-                        if source_cutoff is None
-                        else min(source_cutoff, member_source_cutoff)
-                    )
-                    selected.append(compact)
-                if coverage_store is not None:
-                    rows = selected[batch_start:]
-                    if [_finance_atomic_member(row) for row in rows] != [sealed_members[code] for code in code_batch]:
-                        raise ValueError("finance source checkpoint member proof differs")
-                    coverage_store.put(coverage_generation, 'finance_source_coverage', checkpoint_key,
-                        _json_safe({'codes': code_batch, 'rows': rows}))
+                        chosen = candidates[-1]
+                        payload = _parse_payload(chosen)
+                        compact = {
+                            key: value
+                            for key, value in chosen.items()
+                            if key != "payload_json"
+                        }
+                        known = _row_datetime(chosen.get("known_at"))
+                        if (
+                            str(chosen.get("coverage_status") or "")
+                            == FINANCE_EXPECTED_UNAVAILABLE_STATUS
+                        ):
+                            evidence = payload.get("official_evidence")
+                            compact["_expected_report_date"] = str(
+                                payload.get("expected_report_date") or ""
+                            )
+                            compact["_reason_code"] = str(
+                                payload.get("reason_code") or ""
+                            )
+                            compact["_official_evidence"] = dict(
+                                evidence or {}
+                            )
+                            compact["_source_publication_at"] = (
+                                normalize_decision_at(
+                                    str(
+                                        (evidence or {}).get(
+                                            "announcement_published_at"
+                                        )
+                                        or ""
+                                    )
+                                )
+                            )
+                        elif chosen.get("_legal_no_data_binding"):
+                            # The QMT catalog listing date and a stable empty
+                            # primary response prove that no required period can
+                            # legally exist; no finance fact is manufactured.
+                            pass
+                        else:
+                            strategy_rows, prefix = _finance_strategy_prefix_binding(
+                                payload.get("source_rows") or (),
+                            )
+                            publication_instants: list[datetime] = []
+                            for source_row in strategy_rows:
+                                exact_published = source_row.get("published_at")
+                                if exact_published not in (None, ""):
+                                    publication_instants.append(
+                                        normalize_decision_at(exact_published)
+                                    )
+                                    continue
+                                publication_date = _date_value(
+                                    source_row.get("notice_date"), required=True
+                                )
+                                publication_instants.append(datetime.combine(
+                                    publication_date,
+                                    datetime.max.time(),
+                                ).replace(microsecond=0))
+                            compact["_latest_publication_at"] = max(
+                                publication_instants
+                            )
+                            compact["_strategy_prefix_binding"] = prefix
+                        member_source_cutoff = known
+                        if compact.get("_incremental_discovery_binding"):
+                            # The original full-history receipt remains immutable.
+                            # A catalog-wide, stable discovery receipt can extend
+                            # the time through which that exact member is proven
+                            # unchanged without relabelling its local known_at.
+                            discovery_known = _row_datetime(
+                                (incremental_discovery or {}).get("known_at")
+                            )
+                            member_source_cutoff = max(known, discovery_known)
+                        source_cutoff = (
+                            member_source_cutoff
+                            if source_cutoff is None
+                            else min(source_cutoff, member_source_cutoff)
+                        )
+                        selected.append(compact)
+                    if coverage_store is not None:
+                        rows = selected[batch_start:]
+                        if [_finance_atomic_member(row) for row in rows] != [sealed_members[code] for code in code_batch]:
+                            raise ValueError("finance source checkpoint member proof differs")
+                        pending_puts[checkpoint_key] = _json_safe({'codes': code_batch, 'rows': rows})
+                    if cache_namespace and sealed_members is not None:
+                        for code in code_batch:
+                            cid = sealed_members[code]["coverage_id"]
+                            if cid in fetched_from_db:
+                                _sealed_finance_cache_put(cache_namespace, cid, fetched_from_db[cid])
+
+                if coverage_store is not None and pending_puts:
+                    if use_batch_store and len(pending_puts) > 1:
+                        coverage_store.put_many(coverage_generation, 'finance_source_coverage', pending_puts)
+                    else:
+                        for p_key, p_val in pending_puts.items():
+                            coverage_store.put(coverage_generation, 'finance_source_coverage', p_key, p_val)
                     if coverage_progress is not None:
-                        coverage_progress(offset + len(code_batch), len(codes), coverage_generation, True)
+                        last_offset, last_batch, _ = pending_windows[-1]
+                        coverage_progress(last_offset + len(last_batch), len(codes), coverage_generation, True)
+                win_idx += len(pending_windows)
 
     if source_cutoff is None:
         raise ValueError("finance atomic batch catalog scope is empty")

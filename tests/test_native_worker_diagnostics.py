@@ -9,6 +9,9 @@ from tools import run_trading_v2_job_worker as worker
 
 
 @pytest.mark.parametrize('reason,expected',[
+    ('QMT_ANNOUNCEMENT_LIVE_BATCH_REPLY_DEADLINE',True),
+    ('QMT_ANNOUNCEMENT_LIVE_BATCH_REPLY_FAILED',True),
+    ('QMT_ANNOUNCEMENT_LIVE_BATCH_VALIDATION_DEADLINE',True),
     ('QMT_ANNOUNCEMENT_LIVE_BATCH_REPLY_DEADLINE:signed-historical-directory:800:0',True),
     ('QMT_ANNOUNCEMENT_LIVE_BATCH_REPLY_FAILED:signed-historical-head-directory:800:0',True),
     ('QMT_ANNOUNCEMENT_COMPLETE_BATCH_NOT_FOUND:no-common-batch',False),
@@ -17,6 +20,12 @@ from tools import run_trading_v2_job_worker as worker
 ])
 def test_sanitized_announcement_transport_failure_keeps_existing_bounded_retry(reason,expected):
     assert native._transient_source_error(RuntimeError('历史事实读取失败：'+reason)) is expected
+
+
+def test_native_step_deadline_retries_except_no_progress():
+    assert native._transient_source_error(native.NativeStepDeadline('NATIVE_ATTEMPT_DEADLINE')) is True
+    assert native._transient_source_error(native.NativeStepDeadline('NATIVE_PREPARE_ATTEMPT_DEADLINE')) is True
+    assert native._transient_source_error(native.NativeStepDeadline('PREPARE_NO_PROGRESS:event_metadata')) is False
 
 
 def test_slow_failure_diagnostics_keep_the_business_result_and_stack(tmp_path,monkeypatch):

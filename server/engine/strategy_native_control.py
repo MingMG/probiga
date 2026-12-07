@@ -74,9 +74,9 @@ def request_retry(engine,result_id,request_uid):
                         {'id':state['job_id']}).mappings().one()
                     if job['status']!='FAILED' or job['scheduler_run_uid'] is not None or state.get('owner') is not None:
                         raise ValueError('原生任务未终结或仍有所有者，不能恢复')
-                    changed=connection.execute(text('''UPDATE st_job_v2 SET status='PENDING',next_run_at=:now,
+                    changed=connection.execute(text('''UPDATE st_job_v2 SET status='PENDING',next_run_at=NULL,
                         finished_at=NULL,error_code=NULL,error_message=NULL WHERE job_id=:id AND status='FAILED'
-                        AND scheduler_run_uid IS NULL'''),{'id':state['job_id'],'now':now_shanghai()})
+                        AND scheduler_run_uid IS NULL'''),{'id':state['job_id']})
                     if changed.rowcount!=1:raise ValueError('原生恢复请求CAS失败')
                     state.get('source_error_retries',{}).pop(state.get('current_unit',state['phase']),None)
                     state.update(status='RUNNING',reason='按原断点恢复；原冻结时间未改变',
