@@ -315,6 +315,23 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                     candidates=candidates,
                 )
             )
+        pattern_alert = None
+        if not args.dry_run and hasattr(engine, "connect"):
+            try:
+                from server.common.pattern_theme_alert import (
+                    _china_now,
+                    scan_pattern_theme_close_alerts,
+                )
+
+                if data_date == _china_now().date():
+                    pattern_alert = scan_pattern_theme_close_alerts(
+                        engine,
+                        None,
+                        trade_date=data_date.isoformat(),
+                        mode="live",
+                    )
+            except Exception:
+                pattern_alert = {"status": "skipped", "reason": "alert_hook_error"}
         return {
             "status": "ok",
             "operation": "daily_pool",
@@ -325,6 +342,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "flow_status": flow_status,
             "candidate_count": len(candidates) if args.dry_run else written,
             "dry_run": bool(args.dry_run),
+            "pattern_theme_close_alert": pattern_alert,
             "top": [
                 {
                     "rank": index,

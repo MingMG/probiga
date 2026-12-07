@@ -1358,7 +1358,27 @@ def run_intraday_scan(
     assert observed_at is not None
     minute_number = session_minute(observed_at)
     if minute_number is None:
-        return {"status": "skipped", "reason": "outside_intraday_window", "mode": normalized_mode}
+        hhmm = observed_at.hour * 60 + observed_at.minute
+        pattern_close = None
+        if 15 * 60 + 1 <= hhmm <= 15 * 60 + 10:
+            try:
+                if _is_trade_day(main_engine, observed_at.date()):
+                    ensure_intraday_alert_tables(main_engine)
+                    from server.common.pattern_theme_alert import scan_pattern_theme_close_alerts
+
+                    pattern_close = scan_pattern_theme_close_alerts(
+                        main_engine,
+                        current_engine,
+                        trade_date=observed_at.date().isoformat(),
+                        mode=normalized_mode,
+                        now=observed_at,
+                    )
+            except Exception as exc:
+                LOGGER.warning("pattern theme close scan skipped: %s", type(exc).__name__)
+        out = {"status": "skipped", "reason": "outside_intraday_window", "mode": normalized_mode}
+        if pattern_close is not None:
+            out["pattern_theme_close"] = pattern_close
+        return out
     if not _is_trade_day(main_engine, observed_at.date()):
         return {"status": "skipped", "reason": "non_trading_day", "mode": normalized_mode}
 
@@ -1375,6 +1395,7 @@ def run_intraday_scan(
     delivered = 0
     market_error: Exception | None = None
     holding_t0 = {"checked": 0, "triggered": 0, "delivered": 0}
+    pattern_theme: dict[str, Any] = {"status": "skipped", "delivered": 0}
     try:
         snapshot = _load_validated_snapshot_with_retry(
             current_engine,
@@ -1510,6 +1531,17 @@ def run_intraday_scan(
             )
         except Exception as exc:
             LOGGER.warning("holding t0 pullback scan skipped: %s", type(exc).__name__)
+        try:
+            from server.common.pattern_theme_alert import scan_pattern_theme_intraday_alerts
+
+            pattern_theme = scan_pattern_theme_intraday_alerts(
+                main_engine,
+                current_engine,
+                mode=normalized_mode,
+                now=observed_at,
+            )
+        except Exception as exc:
+            LOGGER.warning("pattern theme intraday scan skipped: %s", type(exc).__name__)
     if market_error is not None:
         raise market_error
     return {
@@ -1523,6 +1555,7 @@ def run_intraday_scan(
         "research_status": (research_result or {}).get("status"),
         "delivered": delivered,
         "holding_t0": holding_t0,
+        "pattern_theme": pattern_theme,
         "warnings": warnings,
     }
 
