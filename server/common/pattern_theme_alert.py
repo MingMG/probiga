@@ -31,6 +31,7 @@ from server.engine.pattern_screener import (
     _A_SHARE_RE,
     _is_st_name,
     _limit_up_threshold,
+    _load_kline_history_chunked,
     _load_short_names,
     _load_sw_l2_map,
     _recent_trade_dates,
@@ -578,25 +579,8 @@ def _detect_live_bottom_probes(
     shadow_candidates = shadow_candidates[:20]
 
     cand_codes = [x[0] for x in shadow_candidates]
-    start_date = (date.fromisoformat(d1) - timedelta(days=195)).isoformat()
-    ph, hparams = _sql_in("lbp", cand_codes)
-    hparams.update({"s": start_date, "d1": d1})
-    with main_engine.connect() as conn:
-        hist_rows = conn.execute(
-            text(
-                f"SELECT /*+ MAX_EXECUTION_TIME(25000) INDEX(sm_stock_kline idx_kline_code_type_date) */ "
-                f"stock_code, trade_date, open, high, low, close, volume "
-                f"FROM sm_stock_kline "
-                f"WHERE stock_code IN ({ph}) AND k_type = 1 AND adjust_type = 0 "
-                f"AND trade_date BETWEEN :s AND :d1 "
-                f"ORDER BY stock_code, trade_date DESC"
-            ),
-            hparams,
-        ).mappings().all()
-
-    by_code: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for row in hist_rows:
-        by_code[str(row["stock_code"]).strip().zfill(6)].append(dict(row))
+    start_date = (date.fromisoformat(d1) - timedelta(days=190)).isoformat()
+    by_code = _load_kline_history_chunked(main_engine, cand_codes, start_date, d1, chunk_size=3, max_exec_ms=12000)
 
     sw_map = _load_sw_l2_map(main_engine)
     matched: list[dict[str, Any]] = []
