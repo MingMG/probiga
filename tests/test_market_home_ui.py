@@ -532,4 +532,10 @@ loading.then(() => {
     assert.match(container.innerHTML, /华策影视/);
     page.stop();
 });
+
+const lunchRow = { stock_code: '300133', short_name: '华策影视', shares: 8300, sellable_shares: 8300, cost_price: 9.935, cur_price: 7.54, profit_pct: -24.11 };
+const lunchHtml = page.render({ market: { status: 'unavailable' }, portfolio: { holdingCount: 1, data: [lunchRow], risks: [lunchRow] } }, date, { is_intraday: false, phase: 'midday_break' }, {}, { onlyOverview: true });
+assert.match(lunchHtml, /午间休市 · 2026-12-04/);
+assert.match(lunchHtml, /午间休市 · 13:00续10s监控/);
+assert.doesNotMatch(lunchHtml, /盘后\/盘前预演/);
 """)

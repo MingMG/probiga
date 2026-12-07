@@ -45,6 +45,7 @@ def database(*, write=False, root=None):
 
 def initialize():
     with database(write=True) as db, db:
+        db.execute("PRAGMA journal_mode=WAL")
         db.execute("""CREATE TABLE IF NOT EXISTS dashboard_observation (
             trade_date TEXT NOT NULL, component TEXT NOT NULL, version TEXT NOT NULL,
             source_at TEXT, captured_at TEXT NOT NULL, basis TEXT NOT NULL, payload TEXT NOT NULL,
