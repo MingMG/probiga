@@ -43,13 +43,15 @@ def _fetch(deadline, *, selected, now):
     total, first, _ = page(1)
     if not 3000 <= total <= 7000 or len(first) != 100:
         raise ValueError("liquidity_live: A-share source inventory differs")
-    with closing(sqlite3.connect(_path(create=True), timeout=1)) as db:
+    had_cached_pages = False
+    pages = {1: first}
+    with closing(sqlite3.connect(_path(create=True), timeout=10)) as db:
         db.execute("""CREATE TABLE IF NOT EXISTS live_liquidity_page (
             page INTEGER PRIMARY KEY, day TEXT, inventory INTEGER, captured_at TEXT, digest TEXT, payload TEXT)""")
-        pages = {1: first}
         with db:
             db.execute("DELETE FROM live_liquidity_page WHERE day<>? OR inventory<>? OR captured_at<?",
                        (selected, total, (now-timedelta(seconds=EXPIRED_SECONDS)).isoformat()))
+            had_cached_pages = db.execute("SELECT 1 FROM live_liquidity_page LIMIT 1").fetchone() is not None
         for number, captured, digest, encoded in db.execute(
                 "SELECT page,captured_at,digest,payload FROM live_liquidity_page WHERE day=? AND inventory=?",
                 (selected, total)).fetchall():
@@ -59,30 +61,37 @@ def _fetch(deadline, *, selected, now):
                     raise ValueError("liquidity_live: partial page digest differs")
                 if len(items) == min(100, total-(number-1)*100):
                     pages[number] = items
-        failures = []
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            futures = {pool.submit(page, number): number for number in range(2, (total+99)//100+1) if number not in pages}
-            for future in as_completed(futures):
-                number = futures[future]
-                try:
-                    count, items, captured = future.result()
-                    if count != total or len(items) != min(100, total-(number-1)*100):
-                        raise ValueError("pagination coverage differs")
-                    encoded, digest = json.dumps(items, allow_nan=False), canonical_digest(items)
-                    with db:
-                        db.execute("INSERT OR REPLACE INTO live_liquidity_page VALUES (?,?,?,?,?,?)",
-                                   (number, selected, total, captured.isoformat(), digest, encoded))
-                    pages[number] = items
-                except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
-                    failures.append(number)
-        if failures:
-            raise RuntimeError(f"liquidity_live: missing pages {sorted(failures)}; completed pages checkpointed")
-        rows = [row for number in sorted(pages) for row in pages[number]]
-        codes = [row.get("f12") for row in rows]
-        if len(rows) != total or len(set(codes)) != total:
-            raise ValueError("liquidity_live: duplicate or missing source identities")
-        # Successful captures start a new observation; only failed runs resume pages.
-        with db:
+
+    failures = []
+    checkpoint_rows = []
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = {pool.submit(page, number): number for number in range(2, (total+99)//100+1) if number not in pages}
+        for future in as_completed(futures):
+            number = futures[future]
+            try:
+                count, items, captured = future.result()
+                if count != total or len(items) != min(100, total-(number-1)*100):
+                    raise ValueError("pagination coverage differs")
+                encoded, digest = json.dumps(items, allow_nan=False), canonical_digest(items)
+                checkpoint_rows.append((number, selected, total, captured.isoformat(), digest, encoded))
+                pages[number] = items
+            except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
+                failures.append(number)
+    if failures:
+        if checkpoint_rows:
+            with closing(sqlite3.connect(_path(create=True), timeout=10)) as db, db:
+                db.executemany(
+                    "INSERT OR REPLACE INTO live_liquidity_page VALUES (?,?,?,?,?,?)",
+                    checkpoint_rows,
+                )
+        raise RuntimeError(f"liquidity_live: missing pages {sorted(failures)}; completed pages checkpointed")
+    rows = [row for number in sorted(pages) for row in pages[number]]
+    codes = [row.get("f12") for row in rows]
+    if len(rows) != total or len(set(codes)) != total:
+        raise ValueError("liquidity_live: duplicate or missing source identities")
+    # Successful captures start a new observation; only failed runs persist page checkpoints.
+    if had_cached_pages:
+        with closing(sqlite3.connect(_path(create=True), timeout=10)) as db, db:
             db.execute("DELETE FROM live_liquidity_page")
     return rows
 
@@ -144,23 +153,24 @@ def read_live_liquidity(selected, *, now, deadline):
         raise TimeoutError("liquidity_live: capture owner/date deadline exceeded")
     try:
         now += timedelta(seconds=monotonic()-started)
-        with closing(sqlite3.connect(_path(create=True), timeout=1)) as db:
+        with closing(sqlite3.connect(_path(create=True), timeout=10)) as db:
             db.execute("CREATE TABLE IF NOT EXISTS live_liquidity_snapshot (slot INTEGER PRIMARY KEY CHECK(slot=1), day TEXT, captured_at TEXT, digest TEXT, payload TEXT)")
             stored = db.execute("SELECT day,captured_at,digest,payload FROM live_liquidity_snapshot WHERE slot=1").fetchone()
-            if stored and stored[0] == selected and 0 <= (now-datetime.fromisoformat(stored[1])).total_seconds() < 15:
-                rows = json.loads(stored[3])
-                if canonical_digest(rows) != stored[2]:
-                    raise ValueError("liquidity_live: persisted digest differs")
-                return _normalize(rows, selected, datetime.fromisoformat(stored[1]))
-            started = monotonic()
-            rows = _fetch(deadline, selected=selected, now=now)
-            observed = now+timedelta(seconds=monotonic()-started)
-            result = _normalize(rows, selected, observed)
-            encoded, digest = json.dumps(rows, allow_nan=False), canonical_digest(rows)
+        if stored and stored[0] == selected and 0 <= (now-datetime.fromisoformat(stored[1])).total_seconds() < 15:
+            rows = json.loads(stored[3])
+            if canonical_digest(rows) != stored[2]:
+                raise ValueError("liquidity_live: persisted digest differs")
+            return _normalize(rows, selected, datetime.fromisoformat(stored[1]))
+        started = monotonic()
+        rows = _fetch(deadline, selected=selected, now=now)
+        observed = now+timedelta(seconds=monotonic()-started)
+        result = _normalize(rows, selected, observed)
+        encoded, digest = json.dumps(rows, allow_nan=False), canonical_digest(rows)
+        with closing(sqlite3.connect(_path(create=True), timeout=10)) as db:
             with db:
                 db.execute("INSERT OR REPLACE INTO live_liquidity_snapshot VALUES (1,?,?,?,?)", (selected, observed.isoformat(), digest, encoded))
             if db.execute("SELECT digest,payload FROM live_liquidity_snapshot WHERE slot=1").fetchone() != (digest, encoded):
                 raise RuntimeError("liquidity_live: durable readback differs")
-            return result
+        return result
     finally:
         _LOCK.release()

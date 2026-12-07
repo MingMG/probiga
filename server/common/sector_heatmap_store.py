@@ -99,7 +99,7 @@ def _publish(kind: str, selected: str, rows: list[dict]) -> dict:
     payload = json.dumps(rows, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     if len(payload.encode("utf-8")) > _MAX_PAYLOAD_BYTES:
         raise ValueError("sector observation payload exceeds limit")
-    with closing(sqlite3.connect(_path(create=True), timeout=2)) as connection, connection:
+    with closing(sqlite3.connect(_path(create=True), timeout=10)) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
         connection.execute(f"""
             CREATE TABLE IF NOT EXISTS {_TABLE} (
@@ -145,7 +145,7 @@ def _read(kind: str, selected: str, now: datetime) -> list[dict]:
         path = _path()
     except FileNotFoundError:
         return []
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as connection:
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=10)) as connection:
         return _load(connection, kind, selected, now)
 
 

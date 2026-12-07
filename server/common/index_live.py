@@ -124,29 +124,30 @@ def read_live_indices(names, selected, *, now, deadline):
         raise TimeoutError("index_live: capture owner deadline exceeded")
     try:
         now += timedelta(seconds=monotonic()-started)
-        with closing(sqlite3.connect(_path(create=True), timeout=1)) as db:
+        with closing(sqlite3.connect(_path(create=True), timeout=10)) as db:
             db.execute("CREATE TABLE IF NOT EXISTS live_index_snapshot (slot INTEGER PRIMARY KEY CHECK(slot=1), day TEXT, captured_at TEXT, digest TEXT, payload TEXT)")
             stored = db.execute("SELECT day,captured_at,digest,payload FROM live_index_snapshot WHERE slot=1").fetchone()
-            if stored and stored[0] == selected and 0 <= (now - datetime.fromisoformat(stored[1])).total_seconds() < 15:
-                rows = json.loads(stored[3])
-                if canonical_digest(rows) != stored[2]:
-                    raise ValueError("index_live: persisted digest differs")
-                return _normalize(rows, names, selected, now)
-            remaining = deadline - monotonic()
-            if remaining < 1:
-                raise TimeoutError("index_live: source deadline exceeded")
-            started = monotonic()
-            rows = _fetch(names, min(3, int(remaining)))
-            observed_at = now + timedelta(seconds=monotonic() - started)
-            normalized = _normalize(rows, names, selected, observed_at)
-            if not normalized:
-                raise ValueError("index_live: no fresh, dated index observations")
-            payload, digest = json.dumps(rows, allow_nan=False), canonical_digest(rows)
+        if stored and stored[0] == selected and 0 <= (now - datetime.fromisoformat(stored[1])).total_seconds() < 15:
+            rows = json.loads(stored[3])
+            if canonical_digest(rows) != stored[2]:
+                raise ValueError("index_live: persisted digest differs")
+            return _normalize(rows, names, selected, now)
+        remaining = deadline - monotonic()
+        if remaining < 1:
+            raise TimeoutError("index_live: source deadline exceeded")
+        started = monotonic()
+        rows = _fetch(names, min(3, int(remaining)))
+        observed_at = now + timedelta(seconds=monotonic() - started)
+        normalized = _normalize(rows, names, selected, observed_at)
+        if not normalized:
+            raise ValueError("index_live: no fresh, dated index observations")
+        payload, digest = json.dumps(rows, allow_nan=False), canonical_digest(rows)
+        with closing(sqlite3.connect(_path(create=True), timeout=10)) as db:
             with db:
                 db.execute("INSERT OR REPLACE INTO live_index_snapshot VALUES (1,?,?,?,?)", (selected, observed_at.isoformat(), digest, payload))
                 _record_index_intraday_minute(db, selected, observed_at, normalized)
             if db.execute("SELECT digest,payload FROM live_index_snapshot WHERE slot=1").fetchone() != (digest, payload):
                 raise RuntimeError("index_live: durable readback differs")
-            return normalized
+        return normalized
     finally:
         _LOCK.release()
