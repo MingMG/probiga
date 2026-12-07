@@ -34,6 +34,25 @@ def _fmt_px(value: float | None) -> str:
     return f"{value:.3f}" if abs(value) < 5 else f"{value:.2f}"
 
 
+def _fmt_amount_cny(price: float | None, shares: int) -> str:
+    """Format estimated CNY trade notional (placed ahead of share count in WeCom copy)."""
+    if price is None or price <= 0 or shares <= 0:
+        return ""
+    amt = float(price) * int(shares)
+    if amt >= 10_000.0:
+        return f"约 {amt / 10_000.0:.2f} 万元"
+    return f"约 {amt:,.0f} 元"
+
+
+def _round_lot_shares(sellable_qty: int, ratio: float = 0.5) -> int:
+    qty = max(0, int(sellable_qty or 0))
+    if qty <= 0 or ratio <= 0:
+        return 0
+    if qty >= 100:
+        return min(qty, max(100, (int(qty * ratio) // 100) * 100))
+    return qty
+
+
 def _format_price_range(low_px: float | None, high_px: float | None) -> str:
     if low_px is None and high_px is None:
         return ""
@@ -129,9 +148,26 @@ def _evaluate_pullback_point(
         )
     )
 
-    if broke_open_and_vwap or gap_open_dump or surge_reversal:
+    low_open_breakdown_high = (
+        open_gain_pct is not None
+        and open_gain_pct < 0.5
+        and change_pct <= -2.0
+        and drawdown_from_high_pct <= -1.8
+        and (below_open_pct is not None and below_open_pct <= -0.8)
+        and (below_vwap_pct is not None and below_vwap_pct <= -0.8)
+    )
+    low_open_breakdown_watch = (
+        open_gain_pct is not None
+        and open_gain_pct < 0.5
+        and change_pct <= -1.2
+        and drawdown_from_high_pct <= -1.2
+        and (below_open_pct is not None and below_open_pct <= -0.4)
+        and (below_vwap_pct is not None and below_vwap_pct <= -0.4)
+    )
+
+    if broke_open_and_vwap or gap_open_dump or surge_reversal or low_open_breakdown_high:
         severity = "HIGH"
-    elif watch_fade:
+    elif watch_fade or low_open_breakdown_watch:
         severity = "WATCH"
     else:
         severity = "NONE"
@@ -140,6 +176,8 @@ def _evaluate_pullback_point(
         pattern_label = "高开低走"
     elif peak_gain_pct >= 1.5:
         pattern_label = "冲高回落"
+    elif low_open_breakdown_high or low_open_breakdown_watch:
+        pattern_label = "破位转弱"
     else:
         pattern_label = "冲高转弱"
 
@@ -163,6 +201,8 @@ def _scan_minute_timeline(
     pre_close: float | None,
     open_price: float | None,
     flow_level: str = "",
+    ref_sell_price: float | None = None,
+    min_buyback_spread_pct: float = 2.0,
 ) -> dict[str, Any]:
     """Walk intraday bars causally to find real first WATCH/HIGH times and bounce buyback."""
     result: dict[str, Any] = {
@@ -197,10 +237,11 @@ def _scan_minute_timeline(
     opn = _pos(open_price) or parsed_bars[0]["price"]
     run_peak = opn
     run_low = parsed_bars[0]["price"]
+    post_dump_low: float | None = None
+    post_dump_low_idx = -1
     sum_amt = 0.0
     sum_vol = 0.0
     last_avg = None
-    low_at_idx = 0
 
     for idx, bar in enumerate(parsed_bars):
         px = bar["price"]
@@ -208,7 +249,6 @@ def _scan_minute_timeline(
             run_peak = px
         if px < run_low:
             run_low = px
-            low_at_idx = idx
         if bar["avg_price"] is not None:
             last_avg = bar["avg_price"]
         if bar["amount"] is not None and bar["volume"] is not None:
@@ -240,11 +280,24 @@ def _scan_minute_timeline(
             lo_ref = min(v for v in (px, vwap_now or px, opn) if v is not None)
             hi_ref = max(v for v in (px, vwap_now or px, opn) if v is not None)
             result["first_trigger_price_range"] = _format_price_range(lo_ref, hi_ref)
-        if point["has_morning_pop"] and point["drawdown_from_high_pct"] <= -2.2:
+        if (point["has_morning_pop"] and point["drawdown_from_high_pct"] <= -2.2) or point["severity"] == "HIGH":
             result["had_intraday_dump"] = True
+        if result["had_intraday_dump"]:
+            if post_dump_low is None or px < post_dump_low:
+                post_dump_low = px
+                post_dump_low_idx = idx
 
-    # Detect afternoon/post-dump stabilization + VWAP reclaim without lookahead.
-    if result["had_intraday_dump"] and len(parsed_bars) >= 5 and low_at_idx <= len(parsed_bars) - 3:
+    # Detect genuine post-dump stabilization + VWAP reclaim with minimum T+0 spread.
+    # Requiring post_dump_low (after the sell dump) and >= min_buyback_spread_pct below
+    # the sell anchor prevents early false buybacks (e.g., 2026-12-07 09:46/11:07 300115).
+    anchor_sell_px = _pos(ref_sell_price) or _pos(result["first_trigger_price"]) or _pos(result["first_watch_price"])
+    if (
+        result["had_intraday_dump"]
+        and post_dump_low is not None
+        and anchor_sell_px is not None
+        and len(parsed_bars) >= 5
+        and post_dump_low_idx <= len(parsed_bars) - 3
+    ):
         tail = parsed_bars[-2:]
         latest = parsed_bars[-1]
         latest_vwap = resolve_intraday_vwap(
@@ -255,10 +308,11 @@ def _scan_minute_timeline(
             high_price=run_peak,
             price=latest["price"],
         )
-        held_above_low = all(b["price"] >= run_low * 1.003 for b in tail)
-        bounced = latest["price"] >= run_low * 1.010
+        held_above_low = all(b["price"] >= post_dump_low * 1.003 for b in tail)
+        bounced = latest["price"] >= post_dump_low * 1.010
         reclaimed_vwap = latest_vwap is not None and latest["price"] >= latest_vwap * 0.998
-        if held_above_low and bounced and reclaimed_vwap:
+        spread_ok = latest["price"] <= anchor_sell_px * (1.0 - max(0.0, float(min_buyback_spread_pct)) / 100.0)
+        if held_above_low and bounced and reclaimed_vwap and spread_ok:
             result["buyback_from_bars"] = True
             result["buyback_bar_time"] = latest["time"]
 
@@ -371,6 +425,7 @@ def evaluate_intraday_t0_pullback(
         pre_close=pre,
         open_price=opn,
         flow_level=flow_level,
+        ref_sell_price=avg_sold_px,
     )
 
     severity = str(point["severity"])
@@ -408,12 +463,12 @@ def evaluate_intraday_t0_pullback(
         bb_low, bb_high = bb_high, bb_low
     buyback_price_range = _format_price_range(bb_low, bb_high) if (triggered or sold_today > 0 or timeline["buyback_from_bars"]) else ""
 
-    # Live buyback trigger requires actual bounce off intraday low + sold/reclaimed spread.
+    # Live buyback trigger requires actual bounce off intraday low + >=2.0% spread below sell price.
     sold_bounce_ready = bool(
         sold_today > 0
         and low is not None
         and cur >= low * 1.005
-        and (avg_sold_px is None or cur <= avg_sold_px * 0.985)
+        and (avg_sold_px is None or cur <= avg_sold_px * 0.980)
         and (resolved_vwap is None or cur >= resolved_vwap * 0.996)
     )
     buyback_triggered = bool(sold_bounce_ready or timeline["buyback_from_bars"])
@@ -956,14 +1011,14 @@ def format_holding_t0_wecom_markdown(
     trade_date: str,
     as_of: str,
 ) -> str:
-    """Format triggered holding sell/buyback/news warnings into concise WeCom markdown."""
+    """Format triggered holding sell/buyback/news warnings with price/amount first, shares after."""
     items = list(alerts)
     as_of_text = str(as_of or "").strip()
     stamp = as_of_text if (not trade_date or as_of_text.startswith(trade_date)) else f"{trade_date} {as_of_text}".strip()
     lines = [
-        f"## 持仓盘中买卖与消息联动提醒（{stamp}）",
+        f"## 持仓盘中做T与消息联动提醒（{stamp}）",
         "",
-        "> 仅盘中风控与做T参考，不自动下单。先给数量/价区/时间，附触发依据与接回参考。",
+        "> 仅做T风控与挂单参考，不自动下单。价格与预估金额在前，股数在后；若东财条件单已成交请忽略。",
         "",
     ]
     for item in items:
@@ -973,24 +1028,221 @@ def format_holding_t0_wecom_markdown(
         side = str(item.get("action_side") or "").upper()
         pattern = item.get("pattern_label") or ("企稳接回" if item.get("buyback_triggered") else "盘中异动")
         badge = item.get("advice") or ("低吸接回" if side == "BUY" else "先卖做T" if side == "SELL" else "消息异动")
+        cur_px = _pos(m.get("price"))
         chg_pct = float(m.get("change_pct") or 0.0)
         trig_time = item.get("signal_time_label") or item.get("first_trigger_time") or stamp
-        if side == "BUY" or (item.get("buyback_triggered") and not item.get("triggered")):
-            qty_txt = f"建议接回 {item.get('buyback_shares') or item.get('suggested_shares') or 0} 股"
-            px_range = item.get("buyback_price_range") or "均价企稳区"
-            reason_txt = item.get("buyback_reason") or item.get("buyback_note") or ""
-        else:
-            qty_txt = f"建议先卖 {item.get('suggested_shares') or 0} 股" if (item.get("suggested_shares") or 0) > 0 else "提示控仓"
-            px_range = item.get("sell_price_range") or ""
-            reason_txt = item.get("reason") or item.get("buyback_note") or ""
-        range_part = f"，价区 {px_range}" if px_range else ""
         news_part = ""
         hits = item.get("news_hits") or []
         if hits:
             top = hits[0]
             news_part = f"｜消息[{top.get('direction')}] {top.get('title')}"
-        lines.append(
-            f"- **{name}（{code}）· {badge}（{pattern}）**：{qty_txt}{range_part}（时间 {trig_time}），"
-            f"现价 {m.get('price')}（{chg_pct:+.2f}%）。{reason_txt}{news_part}"
-        )
+
+        if side == "BUY" or (item.get("buyback_triggered") and not item.get("triggered")):
+            bb_shares = int(item.get("buyback_shares") or item.get("suggested_shares") or 0)
+            px_range = item.get("buyback_price_range") or "均价企稳区"
+            amt_txt = _fmt_amount_cny(cur_px, bb_shares)
+            amt_part = f"预计买入{amt_txt}（建议接回 {bb_shares} 股）" if amt_txt else f"建议接回 {bb_shares} 股"
+            reason_txt = item.get("buyback_reason") or item.get("buyback_note") or ""
+            lines.append(
+                f"- **{name}（{code}）· {badge}（{pattern}）**：挂单价区 {px_range}｜{amt_part}，"
+                f"现价 {_fmt_px(cur_px)}（{chg_pct:+.2f}%），时间 {trig_time}。{reason_txt}{news_part}"
+            )
+        else:
+            sell_shares = int(item.get("suggested_shares") or 0)
+            px_range = item.get("sell_price_range") or _fmt_px(cur_px)
+            amt_txt = _fmt_amount_cny(cur_px, sell_shares)
+            if sell_shares > 0:
+                amt_part = f"预计卖出{amt_txt}（先卖 {sell_shares} 股）" if amt_txt else f"先卖 {sell_shares} 股"
+            else:
+                amt_part = "提示控仓（暂不可卖）"
+            buyback_cap = f"｜接回红线 ≤ {_fmt_px(cur_px * 0.98)} 元（差价 ≥ 2.0%）" if cur_px and sell_shares > 0 else ""
+            reason_txt = item.get("reason") or item.get("buyback_note") or ""
+            lines.append(
+                f"- **{name}（{code}）· {badge}（{pattern}）**：挂单价区 {px_range}｜{amt_part}，"
+                f"现价 {_fmt_px(cur_px)}（{chg_pct:+.2f}%），时间 {trig_time}{buyback_cap}。{reason_txt}{news_part}"
+            )
     return "\n".join(lines)
+
+
+def build_holding_premarket_t0_plan(
+    main_engine: Engine,
+    kline_engine: Engine | None = None,
+    *,
+    trade_date: str,
+    sell_ratio: float = 0.5,
+) -> list[dict[str, Any]]:
+    """Build daily pre-market Eastmoney conditional-order parameters for held positions."""
+    day_str = str(trade_date or "")[:10]
+    with main_engine.connect() as conn:
+        holdings = [
+            dict(r)
+            for r in conn.execute(
+                text(
+                    "SELECT stock_code, short_name, cost_price, shares, position_date "
+                    "FROM st_user_portfolio WHERE shares > 0 ORDER BY id"
+                )
+            ).mappings().all()
+        ]
+    if not holdings:
+        return []
+
+    k_engines = [eng for eng in (kline_engine, main_engine) if eng is not None]
+    if len(k_engines) == 2 and k_engines[0] is k_engines[1]:
+        k_engines = [k_engines[0]]
+    try:
+        day_lo = (datetime.fromisoformat(day_str) - timedelta(days=30)).date().isoformat() if day_str else ""
+    except ValueError:
+        day_lo = ""
+    plans: list[dict[str, Any]] = []
+    for h in holdings:
+        code = str(h["stock_code"]).strip().zfill(6)
+        shares = int(h.get("shares") or 0)
+        if shares <= 0:
+            continue
+        pos_date = str(h.get("position_date") or "")[:10]
+        t1_blocked = bool(pos_date and day_str and pos_date >= day_str)
+        sellable = 0 if t1_blocked else shares
+        t0_shares = _round_lot_shares(sellable, ratio=sell_ratio)
+
+        prev_row = None
+        lo_clause = "AND trade_date >= :td_lo " if day_lo else ""
+        q_params: dict[str, Any] = {"c": code, "td": day_str}
+        if day_lo:
+            q_params["td_lo"] = day_lo
+        for tbl, code_col, extra_where in (
+            ("sm_stock_kline", "stock_code", "k_type = 1 AND adjust_type = 0"),
+            ("sm_etf_kline", "etf_code", "k_type = 1 AND adjust_type = 0"),
+        ):
+            for eng in k_engines:
+                try:
+                    with eng.connect() as conn:
+                        prev_row = conn.execute(
+                            text(
+                                f"SELECT /*+ MAX_EXECUTION_TIME(2500) */ "
+                                f"trade_date, open, high, low, close, volume, amount "
+                                f"FROM {tbl} WHERE {code_col} = :c AND {extra_where} "
+                                f"{lo_clause}AND trade_date < :td ORDER BY trade_date DESC LIMIT 1"
+                            ),
+                            q_params,
+                        ).mappings().first()
+                except Exception:
+                    prev_row = None
+                if prev_row:
+                    break
+            if prev_row:
+                break
+
+        prev_close = _pos(prev_row.get("close")) if prev_row else _pos(h.get("cost_price"))
+        prev_low = _pos(prev_row.get("low")) if prev_row else None
+        if prev_close is None:
+            continue
+        digits = 3 if prev_close < 5.0 else 2
+        pullback_arm_px = round(prev_close * 1.02, digits)
+        defense_candidates = [prev_close * 0.985]
+        if prev_low is not None and prev_low <= prev_close:
+            defense_candidates.append(prev_low)
+        defense_px = round(min(defense_candidates), digits)
+        plans.append(
+            {
+                "stock_code": code,
+                "short_name": str(h.get("short_name") or code).strip() or code,
+                "shares": shares,
+                "sellable_shares": sellable,
+                "t1_blocked": t1_blocked,
+                "t0_shares": t0_shares,
+                "prev_close": round(prev_close, digits),
+                "prev_date": str(prev_row.get("trade_date") or "")[:10] if prev_row else "",
+                "market_value": round(prev_close * sellable, 2),
+                "pullback_arm_price": pullback_arm_px,
+                "pullback_drop_pct": 2.0,
+                "pullback_est_amount": round(pullback_arm_px * t0_shares, 2),
+                "defense_price": defense_px,
+                "defense_est_amount": round(defense_px * t0_shares, 2),
+                "buyback_spread_pct": 2.0,
+            }
+        )
+    return plans
+
+
+def format_holding_t0_premarket_wecom_markdown(
+    plans: Iterable[Mapping[str, Any]],
+    *,
+    trade_date: str,
+    as_of: str = "09:05",
+) -> str:
+    """Format daily pre-market Eastmoney conditional-order card (price/amount first, shares after)."""
+    items = list(plans)
+    lines = [
+        f"## 今日东财条件单参数（{trade_date} {as_of}）",
+        "",
+        "> 仅挂单参数参考，不自动下单；价格与预计金额在前，股数在后（①②条件单二选一防卖超）。",
+        "",
+    ]
+    for idx, p in enumerate(items, start=1):
+        name = p["short_name"]
+        code = p["stock_code"]
+        prev_px = _fmt_px(_pos(p.get("prev_close")))
+        sellable = int(p.get("sellable_shares") or 0)
+        t0_shares = int(p.get("t0_shares") or 0)
+        if p.get("t1_blocked") or sellable <= 0:
+            lines.append(f"### {idx}. {name}（{code}）｜昨收 {prev_px}｜今日 T+1 锁仓不可卖")
+            lines.append("")
+            continue
+        mv_txt = _fmt_amount_cny(_pos(p.get("prev_close")), sellable)
+        arm_px = _fmt_px(_pos(p.get("pullback_arm_price")))
+        arm_amt = _fmt_amount_cny(_pos(p.get("pullback_arm_price")), t0_shares)
+        def_px = _fmt_px(_pos(p.get("defense_price")))
+        def_amt = _fmt_amount_cny(_pos(p.get("defense_price")), t0_shares)
+        lines.append(f"### {idx}. {name}（{code}）｜昨收 {prev_px}｜可卖市值{mv_txt}（{sellable} 股）")
+        lines.append(
+            f"- **①【回落卖出】**：涨至 **{arm_px} 元**以上启动，回落 **2.0%** 触发｜"
+            f"委托价：买一/买二（限价）｜预计卖出**{arm_amt}**（{t0_shares} 股）"
+        )
+        lines.append(
+            f"- **②【股价条件·破位】**：跌破 **{def_px} 元**触发｜"
+            f"委托价：买一（限价）｜预计卖出**{def_amt}**（{t0_shares} 股）"
+        )
+        lines.append("- **接回底线**：低于实际卖价 **2.0%** 以上且企稳再接回（尾盘 14:45 另有汇总决策提醒）")
+        lines.append("")
+    return "\n".join(lines).strip()
+
+
+def format_holding_t0_eod_buyback_wecom_markdown(
+    decisions: Iterable[Mapping[str, Any]],
+    *,
+    trade_date: str,
+    as_of: str = "14:45",
+) -> str:
+    """Format 14:45 tail buyback decision card (spread/profit/amount first, shares after)."""
+    items = list(decisions)
+    lines = [
+        f"## 尾盘做T接回决策（{trade_date} {as_of}）",
+        "",
+        "> 仅做T参考，不自动下单；请按东财实际成交卖价复核。价格与金额在前，股数在后。",
+        "",
+    ]
+    for d in items:
+        name = d["short_name"]
+        code = d["stock_code"]
+        sell_px = _pos(d.get("ref_sell_price"))
+        cur_px = _pos(d.get("cur_price"))
+        qty = int(d.get("shares") or 0)
+        spread_pct = float(d.get("spread_pct") or 0.0)
+        est_profit = float(d.get("est_profit") or 0.0)
+        buy_amt_txt = _fmt_amount_cny(cur_px, qty)
+        sell_amt_txt = _fmt_amount_cny(sell_px, qty)
+        hi_px = round(cur_px * 1.003, 3 if (cur_px or 0) < 5 else 2) if cur_px else None
+        px_zone = _format_price_range(cur_px, hi_px)
+        tag = "满足接回差价" if spread_pct <= -1.5 else "差价偏小谨慎接回"
+        lines.append(f"- **{name}（{code}）· {tag}**")
+        lines.append(
+            f"  - 差价：卖参考 {_fmt_px(sell_px)} → 现价 **{_fmt_px(cur_px)} 元**"
+            f"（{spread_pct:+.2f}%，预计差价 **{est_profit:+,.0f} 元**）"
+        )
+        lines.append(
+            f"  - **选项 A（接回做T）**：挂单 **{px_zone}**｜预计买入**{buy_amt_txt}**（买入 {qty} 股）"
+        )
+        lines.append(
+            f"  - **选项 B（顺势减仓）**：不接回，保留**{sell_amt_txt}**现金锁住回撤"
+        )
+    return "\n".join(lines).strip()

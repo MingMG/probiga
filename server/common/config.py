@@ -86,6 +86,7 @@ class Settings(BaseSettings):
     wecom_news_webhook_url: str | None = None
     wecom_briefing_webhook_url: str | None = None
     wecom_intraday_webhook_url: str | None = None
+    wecom_holding_t0_webhook_url: str | None = None
     wecom_collection_alert_webhook_url: str | None = None
     qmt_alert_webhook_url: str | None = None
     deepseek_api_key: str | None = None
@@ -392,6 +393,7 @@ def get_wecom_webhook(kind: str = "default", required: bool = False) -> str:
       - news: WECOM_NEWS_WEBHOOK_URL, fallback to default
       - briefing: WECOM_BRIEFING_WEBHOOK_URL, fallback to default
       - intraday: WECOM_INTRADAY_WEBHOOK_URL, fallback to briefing/default
+      - holding_t0: WECOM_HOLDING_T0_WEBHOOK_URL, fallback to intraday/briefing/default
       - collection_alert: WECOM_COLLECTION_ALERT_WEBHOOK_URL only (never
         silently falls back to news/briefing groups)
     """
@@ -400,6 +402,13 @@ def get_wecom_webhook(kind: str = "default", required: bool = False) -> str:
         url = settings.wecom_news_webhook_url or settings.wecom_webhook_url
     elif kind == "briefing":
         url = settings.wecom_briefing_webhook_url or settings.wecom_webhook_url
+    elif kind == "holding_t0":
+        url = (
+            settings.wecom_holding_t0_webhook_url
+            or settings.wecom_intraday_webhook_url
+            or settings.wecom_briefing_webhook_url
+            or settings.wecom_webhook_url
+        )
     elif kind == "intraday":
         url = (
             settings.wecom_intraday_webhook_url
