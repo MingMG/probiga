@@ -448,6 +448,21 @@ def run_holding_fast_cycle(
             now=observed_at,
         )
 
+    obs_hhmm = observed_at.hour * 100 + observed_at.minute
+    if 1445 <= obs_hhmm <= 1455:
+        try:
+            from biz.intraday_alert.core import scan_holding_t0_eod_buyback_decision
+
+            scan_holding_t0_eod_buyback_decision(
+                main_engine,
+                kline_engine,
+                mode=mode,
+                now=observed_at,
+                live_quotes=overlay_quotes,
+            )
+        except Exception as exc:
+            LOGGER.warning("holding t0 eod buyback decision skipped: %s", type(exc).__name__)
+
     risk_rows = _filter_holding_risks(portfolio_rows)
     obs_iso = observed_at.isoformat(timespec="seconds")
     portfolio_payload = {
@@ -540,11 +555,25 @@ def _monitor_loop() -> None:
             os.close(fd)
         return
 
+    premarket_sent_date = ""
     try:
         while not _STOP_EVENT.is_set():
             started = monotonic()
             try:
                 now = china_now().replace(tzinfo=None)
+                hhmm = now.hour * 100 + now.minute
+                today_iso = now.date().isoformat()
+                if (
+                    now.weekday() < 5
+                    and 905 <= hhmm <= 925
+                    and premarket_sent_date != today_iso
+                    and _is_trade_day_cached(main_eng, now.date())
+                ):
+                    from biz.intraday_alert.core import scan_holding_t0_premarket_plan
+
+                    pm_res = scan_holding_t0_premarket_plan(main_eng, kline_eng, mode="live", now=now)
+                    if pm_res.get("status") == "already_sent" or int(pm_res.get("delivered") or 0) > 0:
+                        premarket_sent_date = today_iso
                 if is_fast_monitor_window(now) and _is_trade_day_cached(main_eng, now.date()):
                     run_holding_fast_cycle(main_eng, kline_eng, now=now, mode="live")
             except Exception as exc:

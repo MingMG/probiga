@@ -1011,7 +1011,10 @@ def _state_rows(connection: Connection, trade_date: date) -> dict[str, dict[str,
         text(
             f"SELECT * FROM {STATE_TABLE} "
             "WHERE trade_date = :trade_date "
-            "AND event_type NOT IN ('HOLDING_T0_PULLBACK', 'HOLDING_T0_BUYBACK', 'HOLDING_NEWS_ALERT')"
+            "AND event_type NOT IN ("
+            "'HOLDING_T0_PULLBACK', 'HOLDING_T0_BUYBACK', 'HOLDING_NEWS_ALERT', "
+            "'HOLDING_T0_PREMARKET', 'HOLDING_T0_EOD_BUYBACK', "
+            "'PATTERN_ALERT_TICK', 'PATTERN_THEME_IGNITE', 'PATTERN_BOTTOM_PROBE', 'PATTERN_CLOSE_SUMMARY')"
         ),
         {"trade_date": trade_date},
     ).mappings().all()
@@ -1360,6 +1363,19 @@ def run_intraday_scan(
     if minute_number is None:
         hhmm = observed_at.hour * 60 + observed_at.minute
         pattern_close = None
+        holding_premarket = None
+        if 9 * 60 + 25 <= hhmm <= 9 * 60 + 29:
+            try:
+                if _is_trade_day(main_engine, observed_at.date()):
+                    ensure_intraday_alert_tables(main_engine)
+                    holding_premarket = scan_holding_t0_premarket_plan(
+                        main_engine,
+                        main_engine,
+                        mode=normalized_mode,
+                        now=observed_at,
+                    )
+            except Exception as exc:
+                LOGGER.warning("holding t0 premarket scan skipped: %s", type(exc).__name__)
         if 15 * 60 + 1 <= hhmm <= 15 * 60 + 10:
             try:
                 if _is_trade_day(main_engine, observed_at.date()):
@@ -1376,6 +1392,8 @@ def run_intraday_scan(
             except Exception as exc:
                 LOGGER.warning("pattern theme close scan skipped: %s", type(exc).__name__)
         out = {"status": "skipped", "reason": "outside_intraday_window", "mode": normalized_mode}
+        if holding_premarket is not None:
+            out["holding_t0_premarket"] = holding_premarket
         if pattern_close is not None:
             out["pattern_theme_close"] = pattern_close
         return out
@@ -1532,6 +1550,17 @@ def run_intraday_scan(
         except Exception as exc:
             LOGGER.warning("holding t0 pullback scan skipped: %s", type(exc).__name__)
         try:
+            obs_hhmm = observed_at.hour * 60 + observed_at.minute
+            if 14 * 60 + 45 <= obs_hhmm <= 14 * 60 + 55:
+                scan_holding_t0_eod_buyback_decision(
+                    main_engine,
+                    current_engine,
+                    mode=normalized_mode,
+                    now=observed_at,
+                )
+        except Exception as exc:
+            LOGGER.warning("holding t0 eod buyback scan skipped: %s", type(exc).__name__)
+        try:
             from server.common.pattern_theme_alert import scan_pattern_theme_intraday_alerts
 
             pattern_theme = scan_pattern_theme_intraday_alerts(
@@ -1672,7 +1701,7 @@ def dispatch_holding_alert_notifications(
                 if mode == "live" and to_notify:
                     resolve_wh = webhook_getter or get_wecom_webhook
                     send_fn = delivery_fn or deliver_markdown
-                    webhook = resolve_wh("intraday", required=True)
+                    webhook = resolve_wh("holding_t0", required=True)
                     body = format_holding_t0_wecom_markdown(
                         to_notify,
                         trade_date=trade_date,
@@ -1683,8 +1712,8 @@ def dispatch_holding_alert_notifications(
                         body,
                         engine=main_engine,
                         delivery_kind="intraday_holding_t0_alert",
-                        title="持仓盘中买卖与消息联动提醒",
-                        webhook_kind="intraday",
+                        title="持仓盘中做T与消息联动提醒",
+                        webhook_kind="holding_t0",
                     )
                     delivered = len(to_notify)
                     delivered_ok = True
@@ -1693,11 +1722,25 @@ def dispatch_holding_alert_notifications(
                     for alert, spec in channel_specs:
                         key = spec["key"]
                         prev = prev_by_key.get(key) or {}
+                        prev_ev = _json_object(prev.get("evidence_json"))
                         state_val = str(spec["state"])
                         mark_sent = delivered_ok and key in to_notify_keys
                         sent_state = state_val if mark_sent else prev.get("last_sent_state")
                         sent_at = observed_at if mark_sent else prev.get("last_sent_at")
                         next_cd = (observed_at + timedelta(minutes=cooldown_minutes)) if mark_sent else prev.get("cooldown_until")
+                        ev_payload = dict(alert)
+                        if spec["event_type"] == "HOLDING_T0_PULLBACK":
+                            init_px = (
+                                prev_ev.get("initial_sell_price")
+                                or alert.get("first_trigger_price")
+                                or alert.get("first_watch_price")
+                                or (alert.get("metrics") or {}).get("price")
+                            )
+                            init_qty = prev_ev.get("initial_sell_shares") or alert.get("suggested_shares")
+                            if init_px is not None:
+                                ev_payload["initial_sell_price"] = init_px
+                            if init_qty:
+                                ev_payload["initial_sell_shares"] = int(init_qty)
                         _upsert_state(
                             conn,
                             trade_day,
@@ -1717,11 +1760,334 @@ def dispatch_holding_alert_notifications(
                                 "last_sent_state": sent_state,
                                 "last_sent_at": sent_at,
                                 "cooldown_until": next_cd,
-                                "evidence": dict(alert),
+                                "evidence": ev_payload,
                                 "updated_at": observed_at,
                             },
                         )
             return delivered
+
+
+def scan_holding_t0_premarket_plan(
+    main_engine: Engine,
+    kline_engine: Engine | None = None,
+    *,
+    mode: str = "shadow",
+    now: datetime | None = None,
+    delivery_fn: Callable[..., Any] | None = None,
+    webhook_getter: Callable[..., str] | None = None,
+) -> dict[str, Any]:
+    """Send one idempotent pre-market Eastmoney conditional-order card per trading day."""
+    from contextlib import nullcontext
+    from server.common.holding_t0_alert import (
+        build_holding_premarket_t0_plan,
+        format_holding_t0_premarket_wecom_markdown,
+    )
+
+    observed_at = _as_naive_cn(now or china_now())
+    assert observed_at is not None
+    trade_day = observed_at.date()
+    trade_date = trade_day.isoformat()
+    plan_key = f"HOLDING_T0_PREMARKET:{trade_date}"
+
+    is_mysql = getattr(getattr(main_engine, "dialect", None), "name", "") == "mysql"
+    lock_cm = mysql_named_lock(main_engine, HOLDING_ALERT_LOCK_NAME, timeout_seconds=1) if is_mysql else nullcontext()
+    with _HOLDING_ALERT_DISPATCH_LOCK:
+        with lock_cm:
+            with main_engine.connect() as conn:
+                prev = conn.execute(
+                    text(
+                        f"SELECT * FROM {STATE_TABLE} WHERE trade_date = :td "
+                        "AND event_key = :k LIMIT 1"
+                    ),
+                    {"td": trade_day, "k": plan_key},
+                ).mappings().first()
+            prev_dict = dict(prev) if prev else {}
+            if str(prev_dict.get("last_sent_state") or "") == "SENT":
+                return {"status": "already_sent", "trade_date": trade_date, "delivered": 0}
+
+            plans = build_holding_premarket_t0_plan(main_engine, kline_engine, trade_date=trade_date)
+            if not plans:
+                return {"status": "empty", "trade_date": trade_date, "delivered": 0}
+
+            body = format_holding_t0_premarket_wecom_markdown(
+                plans,
+                trade_date=trade_date,
+                as_of=observed_at.strftime("%H:%M"),
+            )
+            delivered = 0
+            delivered_ok = False
+            try:
+                if mode == "live":
+                    resolve_wh = webhook_getter or get_wecom_webhook
+                    send_fn = delivery_fn or deliver_markdown
+                    webhook = resolve_wh("holding_t0", required=True)
+                    send_fn(
+                        webhook,
+                        body,
+                        engine=main_engine,
+                        delivery_kind="premarket_holding_t0_plan",
+                        title="今日东财条件单参数",
+                        webhook_kind="holding_t0",
+                    )
+                    delivered = 1
+                    delivered_ok = True
+            finally:
+                with main_engine.begin() as conn:
+                    _upsert_state(
+                        conn,
+                        trade_day,
+                        {
+                            "event_key": plan_key,
+                            "cycle": 1,
+                            "event_type": "HOLDING_T0_PREMARKET",
+                            "subject_code": trade_date,
+                            "subject_name": "今日东财条件单参数",
+                            "direction": "PLAN",
+                            "state": "SENT" if delivered_ok else "READY",
+                            "severity": 2,
+                            "hit_count": int(prev_dict.get("hit_count") or 0) + 1,
+                            "miss_count": 0,
+                            "first_seen_at": prev_dict.get("first_seen_at") or observed_at,
+                            "last_seen_at": observed_at,
+                            "last_sent_state": "SENT" if delivered_ok else prev_dict.get("last_sent_state"),
+                            "last_sent_at": observed_at if delivered_ok else prev_dict.get("last_sent_at"),
+                            "cooldown_until": None,
+                            "evidence": {"plans": plans},
+                            "updated_at": observed_at,
+                        },
+                    )
+            return {
+                "status": "ok",
+                "trade_date": trade_date,
+                "count": len(plans),
+                "delivered": delivered,
+                "markdown": body if mode != "live" else "",
+            }
+
+
+def scan_holding_t0_eod_buyback_decision(
+    main_engine: Engine,
+    current_engine: Engine | None = None,
+    *,
+    mode: str = "shadow",
+    now: datetime | None = None,
+    live_quotes: Mapping[str, Mapping[str, Any]] | None = None,
+    delivery_fn: Callable[..., Any] | None = None,
+    webhook_getter: Callable[..., str] | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Send 14:45 tail buyback decision card for holdings that triggered a T+0 sell earlier today."""
+    from contextlib import nullcontext
+    from server.common.holding_t0_alert import (
+        _pos,
+        _round_lot_shares,
+        format_holding_t0_eod_buyback_wecom_markdown,
+    )
+
+    observed_at = _as_naive_cn(now or china_now())
+    assert observed_at is not None
+    hhmm = observed_at.hour * 60 + observed_at.minute
+    if not force and not (14 * 60 + 45 <= hhmm <= 14 * 60 + 55):
+        return {"status": "skipped", "reason": "outside_eod_buyback_window", "delivered": 0}
+
+    trade_day = observed_at.date()
+    trade_date = trade_day.isoformat()
+    is_mysql = getattr(getattr(main_engine, "dialect", None), "name", "") == "mysql"
+    lock_cm = mysql_named_lock(main_engine, HOLDING_ALERT_LOCK_NAME, timeout_seconds=1) if is_mysql else nullcontext()
+
+    with _HOLDING_ALERT_DISPATCH_LOCK:
+        with lock_cm:
+            with main_engine.connect() as conn:
+                holdings = [
+                    dict(r)
+                    for r in conn.execute(
+                        text(
+                            "SELECT stock_code, short_name, shares, position_date "
+                            "FROM st_user_portfolio WHERE shares > 0 ORDER BY id"
+                        )
+                    ).mappings().all()
+                ]
+                if not holdings:
+                    return {"status": "empty", "trade_date": trade_date, "delivered": 0}
+                st_rows = conn.execute(
+                    text(
+                        f"SELECT * FROM {STATE_TABLE} WHERE trade_date = :td "
+                        "AND event_type IN ('HOLDING_T0_PULLBACK', 'HOLDING_T0_EOD_BUYBACK')"
+                    ),
+                    {"td": trade_day},
+                ).mappings().all()
+            st_by_key = {str(r["event_key"]): dict(r) for r in st_rows}
+
+            codes = [str(h["stock_code"]).strip().zfill(6) for h in holdings]
+            sold_trades: dict[str, tuple[int, float]] = {}
+            try:
+                binds = ", ".join(f":es{i}" for i in range(len(codes)))
+                params = {f"es{i}": c for i, c in enumerate(codes)}
+                params["td"] = trade_date
+                with main_engine.connect() as conn:
+                    t_rows = conn.execute(
+                        text(
+                            f"SELECT stock_code, price, shares FROM st_portfolio_trans_log "
+                            f"WHERE stock_code IN ({binds}) AND trans_date = :td "
+                            "AND LOWER(COALESCE(trans_type, '')) = 'sell'"
+                        ),
+                        params,
+                    ).mappings().all()
+                agg: dict[str, list[float]] = {}
+                for tr in t_rows:
+                    tc = str(tr.get("stock_code") or "").strip().zfill(6)
+                    q = int(tr.get("shares") or 0)
+                    p = float(tr.get("price") or 0.0)
+                    if tc and q > 0:
+                        slot = agg.setdefault(tc, [0.0, 0.0])
+                        slot[0] += q
+                        slot[1] += max(p, 0.0) * q
+                for tc, (qt, am) in agg.items():
+                    if qt > 0:
+                        sold_trades[tc] = (int(qt), round(am / qt, 4) if am > 0 else 0.0)
+            except Exception:
+                sold_trades = {}
+
+            # Resolve latest prices from live_quotes overlay or DB fallback.
+            px_map: dict[str, float] = {}
+            for c in codes:
+                q_row = (live_quotes or {}).get(c) or {}
+                p = _pos(q_row.get("price"))
+                if p is not None:
+                    px_map[c] = p
+            missing = [c for c in codes if c not in px_map]
+            if missing:
+                m_binds = ", ".join(f":mp{i}" for i in range(len(missing)))
+                m_params = {f"mp{i}": c for i, c in enumerate(missing)}
+                m_params["td"] = trade_date
+                for eng, sql in (
+                    (
+                        main_engine,
+                        f"SELECT stock_code, price FROM st_public_quote_current_v2 "
+                        f"WHERE trade_date = :td AND quality_status = 'PASS' AND stock_code IN ({m_binds}) ORDER BY quote_at DESC",
+                    ),
+                    (
+                        current_engine,
+                        f"SELECT stock_code, price FROM sm_stock_current WHERE price > 0 AND stock_code IN ({m_binds})",
+                    ),
+                ):
+                    if eng is None or not any(c not in px_map for c in missing):
+                        continue
+                    try:
+                        with eng.connect() as conn:
+                            for row in conn.execute(text(sql), m_params).mappings().all():
+                                rc = str(row.get("stock_code") or "").strip().zfill(6)
+                                rp = _pos(row.get("price"))
+                                if rc and rc not in px_map and rp is not None:
+                                    px_map[rc] = rp
+                    except Exception:
+                        continue
+
+            decisions: list[dict[str, Any]] = []
+            for h in holdings:
+                code = str(h["stock_code"]).strip().zfill(6)
+                eod_key = f"HOLDING_T0_EOD_BUYBACK:{code}"
+                if str((st_by_key.get(eod_key) or {}).get("last_sent_state") or "") == "SENT":
+                    continue
+                sell_st = st_by_key.get(f"HOLDING_T0:{code}") or {}
+                sold_qty, sold_avg_px = sold_trades.get(code, (0, 0.0))
+                has_sell_signal = bool(str(sell_st.get("last_sent_state") or "").strip())
+                if not has_sell_signal and sold_qty <= 0:
+                    continue
+                cur_px = px_map.get(code)
+                if cur_px is None:
+                    continue
+                sell_ev = _json_object(sell_st.get("evidence_json"))
+                ref_sell_px = (
+                    _pos(sold_avg_px)
+                    or _pos(sell_ev.get("initial_sell_price"))
+                    or _pos(sell_ev.get("first_trigger_price"))
+                    or _pos(sell_ev.get("first_watch_price"))
+                    or _pos((sell_ev.get("metrics") or {}).get("price"))
+                )
+                if ref_sell_px is None:
+                    continue
+                qty = sold_qty if sold_qty > 0 else int(
+                    sell_ev.get("initial_sell_shares")
+                    or sell_ev.get("suggested_shares")
+                    or _round_lot_shares(int(h.get("shares") or 0), 0.5)
+                )
+                if qty <= 0:
+                    continue
+                spread_pct = round((cur_px / ref_sell_px - 1.0) * 100.0, 2)
+                est_profit = round((ref_sell_px - cur_px) * qty, 2)
+                decisions.append(
+                    {
+                        "stock_code": code,
+                        "short_name": str(h.get("short_name") or code).strip() or code,
+                        "ref_sell_price": ref_sell_px,
+                        "cur_price": cur_px,
+                        "shares": qty,
+                        "spread_pct": spread_pct,
+                        "est_profit": est_profit,
+                    }
+                )
+
+            if not decisions:
+                return {"status": "empty", "trade_date": trade_date, "delivered": 0}
+
+            body = format_holding_t0_eod_buyback_wecom_markdown(
+                decisions,
+                trade_date=trade_date,
+                as_of=observed_at.strftime("%H:%M"),
+            )
+            delivered = 0
+            delivered_ok = False
+            try:
+                if mode == "live":
+                    resolve_wh = webhook_getter or get_wecom_webhook
+                    send_fn = delivery_fn or deliver_markdown
+                    webhook = resolve_wh("holding_t0", required=True)
+                    send_fn(
+                        webhook,
+                        body,
+                        engine=main_engine,
+                        delivery_kind="eod_holding_t0_buyback",
+                        title="尾盘做T接回决策",
+                        webhook_kind="holding_t0",
+                    )
+                    delivered = len(decisions)
+                    delivered_ok = True
+            finally:
+                with main_engine.begin() as conn:
+                    for d in decisions:
+                        eod_key = f"HOLDING_T0_EOD_BUYBACK:{d['stock_code']}"
+                        prev = st_by_key.get(eod_key) or {}
+                        _upsert_state(
+                            conn,
+                            trade_day,
+                            {
+                                "event_key": eod_key,
+                                "cycle": 1,
+                                "event_type": "HOLDING_T0_EOD_BUYBACK",
+                                "subject_code": d["stock_code"],
+                                "subject_name": d["short_name"],
+                                "direction": "BUY_T0",
+                                "state": "SENT" if delivered_ok else "READY",
+                                "severity": 2,
+                                "hit_count": int(prev.get("hit_count") or 0) + 1,
+                                "miss_count": 0,
+                                "first_seen_at": prev.get("first_seen_at") or observed_at,
+                                "last_seen_at": observed_at,
+                                "last_sent_state": "SENT" if delivered_ok else prev.get("last_sent_state"),
+                                "last_sent_at": observed_at if delivered_ok else prev.get("last_sent_at"),
+                                "cooldown_until": None,
+                                "evidence": d,
+                                "updated_at": observed_at,
+                            },
+                        )
+            return {
+                "status": "ok",
+                "trade_date": trade_date,
+                "count": len(decisions),
+                "delivered": delivered,
+                "markdown": body if mode != "live" else "",
+            }
 
 
 def scan_holding_t0_pullback_alerts(

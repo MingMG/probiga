@@ -80,6 +80,55 @@ class ConfigTest(unittest.TestCase):
             get_settings.cache_clear()
             self.assertEqual(get_wecom_webhook("intraday"), "https://default")
 
+    def test_wecom_holding_t0_prefers_dedicated_then_intraday_briefing_default(self):
+        with patch.dict(
+            os.environ,
+            {
+                "WECOM_WEBHOOK_URL": "https://default",
+                "WECOM_BRIEFING_WEBHOOK_URL": "https://briefing",
+                "WECOM_INTRADAY_WEBHOOK_URL": "https://intraday",
+                "WECOM_HOLDING_T0_WEBHOOK_URL": "https://holding-t0",
+            },
+        ):
+            get_settings.cache_clear()
+            self.assertEqual(get_wecom_webhook("holding_t0"), "https://holding-t0")
+
+        with patch.dict(
+            os.environ,
+            {
+                "WECOM_WEBHOOK_URL": "https://default",
+                "WECOM_BRIEFING_WEBHOOK_URL": "https://briefing",
+                "WECOM_INTRADAY_WEBHOOK_URL": "https://intraday",
+                "WECOM_HOLDING_T0_WEBHOOK_URL": "",
+            },
+        ):
+            get_settings.cache_clear()
+            self.assertEqual(get_wecom_webhook("holding_t0"), "https://intraday")
+
+        with patch.dict(
+            os.environ,
+            {
+                "WECOM_WEBHOOK_URL": "https://default",
+                "WECOM_BRIEFING_WEBHOOK_URL": "https://briefing",
+                "WECOM_INTRADAY_WEBHOOK_URL": "",
+                "WECOM_HOLDING_T0_WEBHOOK_URL": "",
+            },
+        ):
+            get_settings.cache_clear()
+            self.assertEqual(get_wecom_webhook("holding_t0"), "https://briefing")
+
+        with patch.dict(
+            os.environ,
+            {
+                "WECOM_WEBHOOK_URL": "https://default",
+                "WECOM_BRIEFING_WEBHOOK_URL": "",
+                "WECOM_INTRADAY_WEBHOOK_URL": "",
+                "WECOM_HOLDING_T0_WEBHOOK_URL": "",
+            },
+        ):
+            get_settings.cache_clear()
+            self.assertEqual(get_wecom_webhook("holding_t0"), "https://default")
+
     def test_wecom_collection_alert_uses_explicit_webhook_only(self):
         with patch.dict(
             os.environ,

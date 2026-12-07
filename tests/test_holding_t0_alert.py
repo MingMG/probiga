@@ -865,3 +865,298 @@ def test_monitor_loop_imports_engines_and_runs_bounded_cycle(monkeypatch, tmp_pa
 
     assert seen_calls == [(sentinel_main, sentinel_kline, "live")]
     assert (tmp_path / "holding-fast-monitor.lock").exists()
+
+
+def test_20261207_false_early_buyback_prevented_and_low_open_breakdown_triggered():
+    # Regression 1 (2026-12-07 300115 09:46): session-wide 09:30 low (25.19) before peak (26.45)
+    # must NOT falsely trigger buyback at 09:46 (26.03) above the sell price (25.85).
+    early_bars = [
+        {"time": "09:30", "price": 25.19, "avg_price": 25.19},
+        {"time": "09:35", "price": 25.80, "avg_price": 25.55},
+        {"time": "09:41", "price": 26.45, "avg_price": 25.95},
+        {"time": "09:44", "price": 26.00, "avg_price": 26.02},
+        {"time": "09:45", "price": 25.85, "avg_price": 26.03},
+        {"time": "09:46", "price": 26.03, "avg_price": 26.00},
+    ]
+    res_0946 = evaluate_intraday_t0_pullback(
+        stock_code="300115",
+        short_name="长盈精密",
+        price=26.03,
+        open_price=25.19,
+        high_price=26.45,
+        low_price=25.19,
+        pre_close=25.63,
+        vwap=26.00,
+        shares=3500,
+        trade_date="2026-12-07",
+        as_of="2026-12-07 09:46",
+        minute_bars=early_bars,
+    )
+    assert res_0946["buyback_triggered"] is False
+
+    # Regression 2 (2026-12-07 300115 11:07): small bounce to 25.75 (-0.39% vs 25.85 / above 25.60)
+    # lacks >= 2.0% spread below sell anchor and must NOT trigger buyback.
+    mid_bars = early_bars + [
+        {"time": "09:50", "price": 25.60, "avg_price": 25.82},
+        {"time": "10:08", "price": 25.45, "avg_price": 25.75},
+        {"time": "10:40", "price": 25.58, "avg_price": 25.73},
+        {"time": "11:07", "price": 25.75, "avg_price": 25.72},
+    ]
+    res_1107 = evaluate_intraday_t0_pullback(
+        stock_code="300115",
+        short_name="长盈精密",
+        price=25.75,
+        open_price=25.19,
+        high_price=26.45,
+        low_price=25.19,
+        pre_close=25.63,
+        vwap=25.72,
+        shares=3500,
+        trade_date="2026-12-07",
+        as_of="2026-12-07 11:07",
+        minute_bars=mid_bars,
+    )
+    assert res_1107["buyback_triggered"] is False
+
+    # Genuine deep post-dump stabilization (>=2% below 25.60 sell trigger, bouncing >=1% off 24.75 low
+    # and reclaiming VWAP 25.04) DOES trigger buyback.
+    deep_bars = mid_bars + [
+        {"time": "13:30", "price": 24.75, "avg_price": 25.25},
+        {"time": "13:55", "price": 24.92, "avg_price": 25.10},
+        {"time": "14:05", "price": 25.05, "avg_price": 25.04},
+    ]
+    res_1405 = evaluate_intraday_t0_pullback(
+        stock_code="300115",
+        short_name="长盈精密",
+        price=25.05,
+        open_price=25.19,
+        high_price=26.45,
+        low_price=24.75,
+        pre_close=25.63,
+        vwap=25.04,
+        shares=3500,
+        trade_date="2026-12-07",
+        as_of="2026-12-07 14:05",
+        minute_bars=deep_bars,
+    )
+    assert res_1405["buyback_triggered"] is True
+    assert res_1405["buyback_time"] == "14:05"
+
+    # Regression 3 (2026-12-07 300133 华策影视): low-open breakdown below open & VWAP triggers HIGH 破位转弱.
+    res_300133 = evaluate_intraday_t0_pullback(
+        stock_code="300133",
+        short_name="华策影视",
+        price=7.63,
+        open_price=7.70,
+        high_price=7.82,
+        low_price=7.62,
+        pre_close=7.80,
+        vwap=7.71,
+        shares=8300,
+        trade_date="2026-12-07",
+        as_of="2026-12-07 09:50",
+    )
+    assert res_300133["triggered"] is True
+    assert res_300133["severity"] == "HIGH"
+    assert res_300133["pattern_label"] == "破位转弱"
+    assert res_300133["suggested_shares"] == 4100
+
+
+def test_holding_t0_dedicated_wecom_channel_amount_first_premarket_and_eod(monkeypatch):
+    from biz.intraday_alert import core as alert_core
+
+    main_eng = _sqlite_engine()
+    kline_eng = _sqlite_engine()
+    try:
+        with main_eng.begin() as conn:
+            conn.exec_driver_sql(
+                "CREATE TABLE st_intraday_alert_state ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, trade_date TEXT, event_key TEXT, "
+                "cycle INT, event_type TEXT, subject_code TEXT, subject_name TEXT, direction TEXT, "
+                "state TEXT, severity INT, hit_count INT, miss_count INT, "
+                "first_seen_at TEXT, last_seen_at TEXT, last_sent_state TEXT, last_sent_at TEXT, "
+                "cooldown_until TEXT, evidence_hash TEXT, evidence_json TEXT, updated_at TEXT, "
+                "UNIQUE(trade_date, event_key))"
+            )
+            conn.exec_driver_sql(
+                "CREATE TABLE st_user_portfolio ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, stock_code TEXT, short_name TEXT, "
+                "cost_price REAL, shares INT, position_date TEXT)"
+            )
+            conn.exec_driver_sql(
+                "CREATE TABLE st_portfolio_trans_log ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, stock_code TEXT, trans_type TEXT, "
+                "price REAL, shares INT, source TEXT, trans_date TEXT)"
+            )
+            conn.exec_driver_sql(
+                "CREATE TABLE sm_etf_kline ("
+                "etf_code TEXT, trade_date TEXT, k_type INT, adjust_type INT, "
+                "open REAL, high REAL, low REAL, close REAL, volume REAL, amount REAL)"
+            )
+            conn.exec_driver_sql(
+                "INSERT INTO st_user_portfolio (stock_code, short_name, cost_price, shares, position_date) "
+                "VALUES ('300115', '长盈精密', 27.90, 3500, '2026-12-01'), "
+                "('159915', '创业板ETF', 2.50, 10000, '2026-12-01')"
+            )
+            conn.exec_driver_sql(
+                "INSERT INTO sm_etf_kline VALUES "
+                "('159915', '2026-12-07', 1, 0, 2.40, 2.45, 2.38, 2.41, 100000, 241000)"
+            )
+        with kline_eng.begin() as conn:
+            conn.exec_driver_sql(
+                "CREATE TABLE sm_stock_kline ("
+                "stock_code TEXT, trade_date TEXT, k_type INT, adjust_type INT, "
+                "open REAL, high REAL, low REAL, close REAL, volume REAL, amount REAL)"
+            )
+            conn.exec_driver_sql(
+                "INSERT INTO sm_stock_kline VALUES "
+                "('300115', '2026-12-07', 1, 0, 25.19, 26.45, 24.66, 24.78, 100000, 2500000)"
+            )
+
+        monkeypatch.setattr(alert_core, "_upsert_state", _sqlite_upsert_state)
+        requested_kinds: list[str] = []
+        deliveries: list[tuple[str, str, dict]] = []
+
+        def _fake_wh(kind="default", **_k):
+            requested_kinds.append(kind)
+            return "https://qyapi.weixin.qq.com/mock-holding-t0"
+
+        def _fake_deliver(wh, body, **kw):
+            deliveries.append((wh, body, kw))
+            return True
+
+        # 1) Pre-market 09:05 card: dual-engine lookup (stock in kline_eng, ETF in main_eng),
+        #    price & amount strictly before shares, routed to holding_t0, idempotent.
+        pm1 = alert_core.scan_holding_t0_premarket_plan(
+            main_eng,
+            kline_eng,
+            mode="live",
+            now=datetime(2026, 12, 8, 9, 5, 0),
+            delivery_fn=_fake_deliver,
+            webhook_getter=_fake_wh,
+        )
+        assert pm1["status"] == "ok"
+        assert pm1["delivered"] == 1
+        assert pm1["count"] == 2
+        assert requested_kinds[-1] == "holding_t0"
+        assert deliveries[-1][2]["webhook_kind"] == "holding_t0"
+        pm_body = deliveries[-1][1]
+        assert "长盈精密（300115）" in pm_body
+        assert "昨收 24.78" in pm_body
+        assert "创业板ETF（159915）" in pm_body
+        assert "昨收 2.410" in pm_body
+        assert pm_body.index("预计卖出") < pm_body.index("1700 股")
+
+        pm2 = alert_core.scan_holding_t0_premarket_plan(
+            main_eng,
+            kline_eng,
+            mode="live",
+            now=datetime(2026, 12, 8, 9, 6, 0),
+            delivery_fn=_fake_deliver,
+            webhook_getter=_fake_wh,
+        )
+        assert pm2["status"] == "already_sent"
+        assert pm2["delivered"] == 0
+        assert len(deliveries) == 1
+
+        # 2) Intraday sell trigger at 09:46 (25.85) + later cooldown refresh at 14:40 (24.90):
+        #    routed to holding_t0, amount before shares, and preserves initial_sell_price=25.85.
+        sell_0946 = evaluate_intraday_t0_pullback(
+            stock_code="300115",
+            short_name="长盈精密",
+            price=25.85,
+            open_price=26.05,
+            high_price=26.60,
+            low_price=25.80,
+            pre_close=24.78,
+            vwap=26.10,
+            shares=3500,
+            trade_date="2026-12-08",
+            as_of="2026-12-08 09:46",
+        )
+        assert sell_0946["triggered"] is True
+        assert sell_0946["severity"] == "HIGH"
+        assert sell_0946["suggested_shares"] == 1700
+        d1 = alert_core.dispatch_holding_alert_notifications(
+            main_eng,
+            [sell_0946],
+            mode="live",
+            now=datetime(2026, 12, 8, 9, 46, 0),
+            delivery_fn=_fake_deliver,
+            webhook_getter=_fake_wh,
+        )
+        assert d1 == 1
+        assert requested_kinds[-1] == "holding_t0"
+        assert deliveries[-1][2]["webhook_kind"] == "holding_t0"
+        sell_body = deliveries[-1][1]
+        assert sell_body.index("挂单价区") < sell_body.index("预计卖出") < sell_body.index("先卖 1700 股")
+
+        # Later update at 14:40 at lower price 24.90 must NOT overwrite initial_sell_price (25.85).
+        sell_1440 = evaluate_intraday_t0_pullback(
+            stock_code="300115",
+            short_name="长盈精密",
+            price=24.90,
+            open_price=25.95,
+            high_price=26.60,
+            low_price=24.85,
+            pre_close=24.78,
+            vwap=25.40,
+            shares=3500,
+            trade_date="2026-12-08",
+            as_of="2026-12-08 14:40",
+        )
+        alert_core.dispatch_holding_alert_notifications(
+            main_eng,
+            [sell_1440],
+            mode="live",
+            now=datetime(2026, 12, 8, 14, 40, 0),
+            delivery_fn=_fake_deliver,
+            webhook_getter=_fake_wh,
+        )
+
+        # 3) 14:45 EOD buyback decision skips outside window, then fires once inside 14:45-14:55
+        #    using preserved initial_sell_price=25.85 (profit +1,615 vs 24.90) with amount before shares.
+        eod_early = alert_core.scan_holding_t0_eod_buyback_decision(
+            main_eng,
+            kline_eng,
+            mode="live",
+            now=datetime(2026, 12, 8, 14, 30, 0),
+            live_quotes={"300115": {"price": 24.90}},
+            delivery_fn=_fake_deliver,
+            webhook_getter=_fake_wh,
+        )
+        assert eod_early["status"] == "skipped"
+
+        eod1 = alert_core.scan_holding_t0_eod_buyback_decision(
+            main_eng,
+            kline_eng,
+            mode="live",
+            now=datetime(2026, 12, 8, 14, 46, 0),
+            live_quotes={"300115": {"price": 24.90}},
+            delivery_fn=_fake_deliver,
+            webhook_getter=_fake_wh,
+        )
+        assert eod1["status"] == "ok"
+        assert eod1["delivered"] == 1
+        assert requested_kinds[-1] == "holding_t0"
+        assert deliveries[-1][2]["webhook_kind"] == "holding_t0"
+        eod_body = deliveries[-1][1]
+        assert "卖参考 25.85 → 现价 **24.90 元**" in eod_body
+        assert "+1,615 元" in eod_body
+        assert eod_body.index("预计买入") < eod_body.index("买入 1700 股")
+
+        # Strict idempotency: second call in 14:47 sends nothing.
+        eod2 = alert_core.scan_holding_t0_eod_buyback_decision(
+            main_eng,
+            kline_eng,
+            mode="live",
+            now=datetime(2026, 12, 8, 14, 47, 0),
+            live_quotes={"300115": {"price": 24.88}},
+            delivery_fn=_fake_deliver,
+            webhook_getter=_fake_wh,
+        )
+        assert eod2["status"] == "empty"
+        assert eod2["delivered"] == 0
+    finally:
+        main_eng.dispose()
+        kline_eng.dispose()
