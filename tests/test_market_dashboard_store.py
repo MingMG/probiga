@@ -511,3 +511,96 @@ def test_stream_bundle_includes_fresh_fast_portfolio_alerts_and_skips_stale(snap
         assert "portfolio_alerts" not in stale_data
     finally:
         fast_mon.reset_fast_monitor_memory()
+
+
+def test_initialize_enables_wal_and_supervise_recovers_after_transient_error(snapshots, monkeypatch):
+    import sqlite3
+    import sys
+    import types
+    from server.common import market_dashboard_worker as worker
+
+    with store.database() as db:
+        mode = db.execute("PRAGMA journal_mode").fetchone()[0]
+    assert str(mode).lower() == "wal"
+
+    with store.database(write=True) as db, db:
+        db.execute("DELETE FROM dashboard_owner")
+
+    wait_calls = {"count": 0}
+
+    def _bounded_wait(_sec=0):
+        wait_calls["count"] += 1
+        assert wait_calls["count"] <= 25, "supervise test loop exceeded bounded iterations"
+        return worker._stop._stopped
+
+    fake_fcntl = types.SimpleNamespace(LOCK_EX=2, LOCK_NB=4, flock=lambda _fd, _flags: None)
+    monkeypatch.setitem(sys.modules, "fcntl", fake_fcntl)
+    monkeypatch.setattr(worker, "_stop", types.SimpleNamespace(
+        _stopped=False,
+        is_set=lambda: worker._stop._stopped,
+        set=lambda: setattr(worker._stop, "_stopped", True),
+        clear=lambda: setattr(worker._stop, "_stopped", False),
+        wait=_bounded_wait,
+    ))
+    monkeypatch.setattr(worker, "O_NOFOLLOW", 0, raising=False)
+
+    # Allow os.O_NOFOLLOW fallback on Windows if referenced inside _supervise_once
+    if not hasattr(worker.os, "O_NOFOLLOW"):
+        monkeypatch.setattr(worker.os, "O_NOFOLLOW", 0, raising=False)
+
+    class _FakeChild:
+        def __init__(self, rc=0):
+            self.pid = os.getpid()
+            self._rc = rc
+
+        def poll(self):
+            return self._rc
+
+        def wait(self, timeout=3):
+            return self._rc
+
+    sessions = {"count": 0}
+    real_renew = worker.renew
+
+    def flaky_renew(token, *, child_pid=None):
+        if child_pid is not None and sessions["count"] == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return real_renew(token, child_pid=child_pid)
+
+    def fake_popen(*_args, **_kwargs):
+        sessions["count"] += 1
+        return _FakeChild(0)
+
+    def fake_terminal(token, reason=None):
+        if sessions["count"] >= 2:
+            worker._stop.set()
+        return
+
+    monkeypatch.setattr(worker, "renew", flaky_renew)
+    monkeypatch.setattr(worker.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(worker, "_terminal", fake_terminal)
+    monkeypatch.setattr(worker, "monotonic", lambda: 0.0)
+
+    # Simulate cycle=2 finishing cleanly without running full capture subprocess
+    worker._supervise()
+    assert sessions["count"] >= 2
+
+    # External supervisor must keep retrying across > 3 exits until stopped.
+    ext_runs = {"count": 0}
+
+    def fake_ext_popen(*_a, **_kw):
+        ext_runs["count"] += 1
+        if ext_runs["count"] >= 4:
+            worker._stop.set()
+        return _FakeChild(1)
+
+    worker._stop.clear()
+    monkeypatch.setattr(worker.subprocess, "Popen", fake_ext_popen)
+    monkeypatch.setattr(worker, "os", worker.os)
+    monkeypatch.setattr("server.common.trading_day_store.journal_runtime_root", lambda: snapshots)
+    if os.name == "posix":
+        snapshots.chmod(0o700)
+        (snapshots / "external-market").mkdir(exist_ok=True)
+        (snapshots / "external-market").chmod(0o700)
+        worker._supervise_external_process()
+        assert ext_runs["count"] >= 4

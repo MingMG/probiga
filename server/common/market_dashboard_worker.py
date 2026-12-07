@@ -29,6 +29,7 @@ _external_thread = None
 _external_role = False
 _stop = threading.Event()
 _start_lock = threading.Lock()
+_CAPTURE_WRITE_LOCK = threading.Lock()
 
 
 def process_identity(pid):
@@ -53,7 +54,7 @@ def claim(token):
         if previous and previous["token"]:
             if store.stamp(previous["lease_until"]) >= now:
                 return False
-            if process_identity(previous["pid"]) == previous["process_identity"]:
+            if previous["pid"] != os.getpid() and process_identity(previous["pid"]) == previous["process_identity"]:
                 raise RuntimeError("expired dashboard owner process is still present")
             if previous["child_pid"] and process_identity(previous["child_pid"]) is not None:
                 # Prior capture child may still be draining after an abrupt crash;
@@ -171,7 +172,7 @@ def _release_owner(token, state):
             WHERE slot=1 AND token=? AND pid=?""", (state, store.iso(store.clock()), token, os.getpid()))
 
 
-def _supervise():
+def _supervise_once():
     import fcntl
     token = uuid.uuid4().hex
     child = None
@@ -179,10 +180,11 @@ def _supervise():
     owned = False
     failure = None
     stage = "initialize"
+    outcome = "failed"
     try:
         _retry_control(store.initialize)
         lock_path = store._path().parent / "market-dashboard-owner.lock"
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
         stage = "owner_lock"
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         stage = "claim"
@@ -192,7 +194,7 @@ def _supervise():
                 break
             _stop.wait(2)
         if _stop.is_set():
-            return
+            return "stop"
         while not _stop.is_set():
             stage = "renew"
             _retry_control(lambda: renew(token))
@@ -212,11 +214,14 @@ def _supervise():
                 start_new_session=True)
             stage = "renew_child"
             _retry_control(lambda: renew(token, child_pid=child.pid))
+            last_renew = monotonic()
             timed_out = False
             stage = "wait"
             while child.poll() is None and not _stop.wait(2):
-                stage = "renew_child"
-                _retry_control(lambda: renew(token, child_pid=child.pid))
+                if monotonic() - last_renew >= 8:
+                    stage = "renew_child"
+                    _retry_control(lambda: renew(token, child_pid=child.pid))
+                    last_renew = monotonic()
                 if monotonic()-started >= CAPTURE_DEADLINE_SECONDS:
                     timed_out = True
                     break
@@ -230,9 +235,11 @@ def _supervise():
             stage = "terminal"
             _retry_control(lambda: _terminal(token, "capture_deadline_exceeded" if timed_out else "capture_child_failed" if result else None))
             _stop.wait(max(1, CYCLE_SECONDS-(monotonic()-started)))
+        outcome = "stop"
     except Exception as exc:
         if stage == "owner_lock" and isinstance(exc, BlockingIOError):
             LOGGER.info("dashboard producer already owned by another API process")
+            outcome = "locked"
         else:
             failure = _control_error(stage, exc)
             LOGGER.error("dashboard producer failed: %s", failure)
@@ -262,6 +269,19 @@ def _supervise():
                     LOGGER.error("dashboard owner release failed: %s", _control_error("release_owner", exc))
         if fd is not None:
             os.close(fd)
+    return "stop" if _stop.is_set() else outcome
+
+
+def _supervise():
+    backoff = 5
+    while not _stop.is_set():
+        outcome = _supervise_once()
+        if outcome == "stop" or _stop.is_set():
+            return
+        wait_seconds = 10 if outcome == "locked" else backoff
+        backoff = min(30, backoff * 2) if outcome == "failed" else 5
+        if _stop.wait(wait_seconds):
+            return
 
 
 def start_dashboard_producer():
@@ -312,7 +332,9 @@ def _supervise_external_process():
                 or stat.S_IMODE(info.st_mode) != 0o700):
             raise RuntimeError("external observation runtime root is not private")
         environment = {**os.environ, "PROBIGA_JOB_LOG_ROOT": str(root)}
-        for attempt in range(3):
+        attempt = 0
+        while not _stop.is_set():
+            started = monotonic()
             child = subprocess.Popen([sys.executable, "-m", "server.common.market_dashboard_worker", "--external-supervisor"],
                 cwd=str(Path(__file__).resolve().parents[2]), env=environment,
                 stdin=subprocess.DEVNULL, start_new_session=True)
@@ -326,8 +348,9 @@ def _supervise_external_process():
                     except subprocess.TimeoutExpired:
                         _terminate(child)
                 return
-            LOGGER.error("external observation supervisor exited: attempt=%s exit=%s", attempt+1, child.returncode)
-            if _stop.wait(5*(attempt+1)):
+            attempt = 0 if (monotonic() - started) >= 60 else min(attempt + 1, 12)
+            LOGGER.error("external observation supervisor exited: attempt=%s exit=%s", attempt, child.returncode)
+            if _stop.wait(min(60, 5 * max(1, attempt))):
                 return
     except Exception as exc:
         LOGGER.error("external observation supervisor FAILED: %s", type(exc).__name__)
@@ -479,42 +502,44 @@ def capture_once(token):
             last_progress_at=?,next_capture_at=? WHERE slot=1 AND token=?""",
             (run_id, len(jobs), store.iso(store.clock()), store.iso(now+timedelta(seconds=20)), token))
     def capture(name, load):
-        store.start_component(day, name, run_id, token)
+        with _CAPTURE_WRITE_LOCK:
+            store.start_component(day, name, run_id, token)
         published, error = 0, None
         try:
             value = load()
-            if name in ("board", "quotes"):
-                if value.get("source_errors"):
-                    error = json.dumps(value["source_errors"], ensure_ascii=True)[:1000]
-                published = _publish_board(day, value, token, closed=closed)
-                if not error and name == "board" and any(field != "events" for field in value.get("unavailable_fields", [])):
-                    error = "partial_board_coverage"
-            elif name == "indices":
-                published = _publish_board(day, {"indices": value}, token, closed=False)
-                if published != 7:
-                    error = "partial_index_coverage"
-            elif name == "turnover":
-                if not value or not value.get("rows"):
-                    raise RuntimeError("turnover ranking unavailable")
-                published = _publish_board(day, {"as_of": value["as_of"], "rankings": {"turnover": value["rows"]},
-                    "ranking_observations": {"turnover": {key: item for key, item in value.items() if key != "rows"}},
-                    "turnover_coverage": {"verified_count": len(value["rows"]), "sample_size": value["observed_count"],
-                        "excluded_count": value["excluded_count"]}}, token, closed=False)
-            elif name == "ladder":
-                if value.get("source_errors"):
-                    error = json.dumps(value["source_errors"], ensure_ascii=True)[:1000]
-                published = _publish_board(day, {"limit_ladder": value}, token, closed=False)
-            elif name == "heatmap":
-                published = _publish_heatmap(day, value, token, closed=closed)
-                if published != 6:
-                    error = "partial_sector_metric_coverage"
-            else:
-                if name == "liquidity" and value.get("status") != "available":
-                    raise RuntimeError("intraday liquidity not available")
-                store.publish(day, name, value, source_at=value.get("as_of") if name == "liquidity" else
-                    day+"T15:00:00+08:00" if closed else None,
-                    basis="close" if closed else "observation" if name == "liquidity" else "received", token=token)
-                published = 1
+            with _CAPTURE_WRITE_LOCK:
+                if name in ("board", "quotes"):
+                    if value.get("source_errors"):
+                        error = json.dumps(value["source_errors"], ensure_ascii=True)[:1000]
+                    published = _publish_board(day, value, token, closed=closed)
+                    if not error and name == "board" and any(field != "events" for field in value.get("unavailable_fields", [])):
+                        error = "partial_board_coverage"
+                elif name == "indices":
+                    published = _publish_board(day, {"indices": value}, token, closed=False)
+                    if published != 7:
+                        error = "partial_index_coverage"
+                elif name == "turnover":
+                    if not value or not value.get("rows"):
+                        raise RuntimeError("turnover ranking unavailable")
+                    published = _publish_board(day, {"as_of": value["as_of"], "rankings": {"turnover": value["rows"]},
+                        "ranking_observations": {"turnover": {key: item for key, item in value.items() if key != "rows"}},
+                        "turnover_coverage": {"verified_count": len(value["rows"]), "sample_size": value["observed_count"],
+                            "excluded_count": value["excluded_count"]}}, token, closed=False)
+                elif name == "ladder":
+                    if value.get("source_errors"):
+                        error = json.dumps(value["source_errors"], ensure_ascii=True)[:1000]
+                    published = _publish_board(day, {"limit_ladder": value}, token, closed=False)
+                elif name == "heatmap":
+                    published = _publish_heatmap(day, value, token, closed=closed)
+                    if published != 6:
+                        error = "partial_sector_metric_coverage"
+                else:
+                    if name == "liquidity" and value.get("status") != "available":
+                        raise RuntimeError("intraday liquidity not available")
+                    store.publish(day, name, value, source_at=value.get("as_of") if name == "liquidity" else
+                        day+"T15:00:00+08:00" if closed else None,
+                        basis="close" if closed else "observation" if name == "liquidity" else "received", token=token)
+                    published = 1
         except Exception as exc:
             failure = market_home._source_failure(exc)
             detail = getattr(exc, "detail", None)
@@ -529,7 +554,8 @@ def capture_once(token):
                     failure["reason"] = reason[:200]
             error = error or json.dumps(failure, ensure_ascii=True)[:1000]
             LOGGER.warning("dashboard %s failed: %s", name, error)
-        store.finish_component(day, name, run_id, token, published=published, error=error)
+        with _CAPTURE_WRITE_LOCK:
+            store.finish_component(day, name, run_id, token, published=published, error=error)
     with ThreadPoolExecutor(max_workers=len(jobs) or 1) as pool:
         futures = [pool.submit(capture, name, load) for name, load in jobs.items()]
         for future in futures:

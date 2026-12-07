@@ -1005,7 +1005,8 @@
         const buyHits = riskRows.filter(r => (r.t0_pullback_alert || r.watch_analysis?.t0_pullback_alert || {}).buyback_triggered);
         const newsHits = riskRows.filter(r => rows(r.holding_news_hits).some(nh => nh?.direction === 'RISK') || r.macro_risk_triggered);
         const isLive = market?.freshness_status === 'realtime' || clock?.is_intraday === true;
-        const modeTag = isLive ? '盘中实时联动' : `盘后/盘前预演 · ${escape(requested || '')}`;
+        const isLunch = !isLive && clock?.phase === 'midday_break';
+        const modeTag = isLive ? '盘中实时联动' : isLunch ? `午间休市 · ${escape(requested || '')}` : `盘后/盘前预演 · ${escape(requested || '')}`;
         const idxMap = new Map(rows(snapshot?.indices).map(item => [String(item.index_code || '').split('.')[0], item]));
         const sh = idxMap.get('000001');
         const cy = idxMap.get('399006');
@@ -1079,7 +1080,9 @@
             return Boolean(t0.triggered || t0.buyback_triggered);
         }).length;
         const callout = buildRiskCalloutHtml(riskRows, market, snapshot, heatmap, requested, clock);
-        const liveSyncText = clock?.is_intraday ? deskPill('盘中10s实时联动' + (notifyMeta.lastSync ? ' ' + notifyMeta.lastSync : ''), 'buy') : '';
+        const liveSyncText = clock?.is_intraday
+            ? deskPill('盘中10s实时联动' + (notifyMeta.lastSync ? ' ' + notifyMeta.lastSync : ''), 'buy')
+            : (clock?.phase === 'midday_break' ? deskPill('午间休市 · 13:00续10s监控', 'watch') : '');
         const notifyBtn = (clock?.is_intraday && typeof root.Notification === 'function' && root.Notification.permission === 'default')
             ? '<button type="button" class="mh-ask-btn" data-mh-enable-notify>开启桌面提醒</button>'
             : '';
