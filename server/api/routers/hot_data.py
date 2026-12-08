@@ -15,8 +15,8 @@ from socket import gethostname
 from statistics import median
 
 import pandas as pd
-from fastapi import APIRouter, HTTPException, Query
-from fastapi.responses import HTMLResponse, Response
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -7201,6 +7201,231 @@ def export_daily_review(review_date: str = Query(default_factory=lambda: date.to
         return {"date": review_date, "text": "\n".join(text_lines)}
     except Exception as e:
         return {"error": str(e)}
+
+
+def _canonical_deduction_date(review_date: str) -> str:
+    try:
+        return date.fromisoformat(str(review_date or "")[:10]).isoformat()
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="review_date 格式应为 YYYY-MM-DD") from exc
+
+
+def _range_mp4_response(request: Request, mp4_path, filename: str) -> Response:
+    """Serve MP4 with RFC-7233 single-range 206 support so browsers seek smoothly."""
+    file_size = mp4_path.stat().st_size
+    range_header = (request.headers.get("range") or "").strip()
+    base_headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Disposition": f'inline; filename="{filename}"',
+        "Cache-Control": "no-cache",
+    }
+
+    start = 0
+    end = max(0, file_size - 1)
+    status_code = 200
+    if range_header.startswith("bytes="):
+        spec = range_header[6:].split(",", 1)[0].strip()
+        if "-" not in spec:
+            raise HTTPException(status_code=416, detail="Invalid Range header")
+        raw_start, raw_end = spec.split("-", 1)
+        if not raw_start and not raw_end:
+            raise HTTPException(status_code=416, detail="Invalid Range bounds")
+        try:
+            if not raw_start:
+                suffix = int(raw_end)
+                if suffix <= 0:
+                    raise ValueError
+                start = max(0, file_size - suffix)
+            else:
+                start = int(raw_start)
+                end = int(raw_end) if raw_end else file_size - 1
+        except ValueError as exc:
+            raise HTTPException(status_code=416, detail="Invalid Range bounds") from exc
+        if start < 0 or start >= file_size or end < start:
+            raise HTTPException(
+                status_code=416,
+                detail="Requested Range Not Satisfiable",
+                headers={"Content-Range": f"bytes */{file_size}"},
+            )
+        end = min(end, file_size - 1)
+        status_code = 206
+        base_headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
+
+    content_length = (end - start + 1) if file_size > 0 else 0
+    base_headers["Content-Length"] = str(content_length)
+
+    def _iter_range():
+        chunk_bytes = 256 * 1024
+        with mp4_path.open("rb") as handle:
+            handle.seek(start)
+            remaining = content_length
+            while remaining > 0:
+                buf = handle.read(min(chunk_bytes, remaining))
+                if not buf:
+                    break
+                remaining -= len(buf)
+                yield buf
+
+    return StreamingResponse(_iter_range(), status_code=status_code, media_type="video/mp4", headers=base_headers)
+
+
+def _load_or_build_deduction(canonical_date: str, *, refresh: bool = False) -> tuple[dict, str]:
+    from biz.review.deduction_data import build_deduction_plan, collect_deduction_data
+    from biz.review.deduction_store import (
+        deduction_day_dir,
+        read_deduction_meta,
+        save_html_artifact_cache,
+    )
+    from biz.review.deduction_studio import render_deduction_html
+
+    day_dir = deduction_day_dir(canonical_date, create=True)
+    script_path = day_dir / f"deduction_{canonical_date}_script.json"
+    html_path = day_dir / f"deduction_{canonical_date}.html"
+    meta = read_deduction_meta(day_dir)
+
+    if not refresh and script_path.is_file() and html_path.is_file():
+        try:
+            cached_plan = json.loads(script_path.read_text(encoding="utf-8"))
+            cached_html = html_path.read_text(encoding="utf-8")
+            if isinstance(cached_plan, dict) and cached_plan.get("trade_date") == canonical_date:
+                # Re-build automatically if st_quant_review_digest updated after html_updated_at
+                rows = _read_sql(
+                    "SELECT generated_at FROM st_quant_review_digest WHERE review_date=:d AND adjust_type=0 LIMIT 1",
+                    {"d": canonical_date},
+                )
+                digest_gen = str(rows[0].get("generated_at") or "").replace("T", " ") if rows else ""
+                cached_gen = str(meta.get("html_updated_at") or meta.get("committed_at") or "").replace("T", " ")
+                if not digest_gen or not cached_gen or digest_gen[:19] <= cached_gen[:19]:
+                    return cached_plan, cached_html
+        except Exception:
+            pass
+
+    data = collect_deduction_data(get_engine(), canonical_date)
+    plan = build_deduction_plan(data)
+    html_text = render_deduction_html(plan)
+    save_html_artifact_cache(plan, html_text)
+    return plan, html_text
+
+
+@router.get("/hot-data/daily-review/deduction/dates")
+def daily_review_deduction_dates():
+    """列出可查看的客观复盘演绎与视频日期。"""
+    from biz.review.deduction_store import list_deduction_catalog
+    from biz.review.deduction_studio import ffmpeg_available
+
+    return {
+        "dates": list_deduction_catalog(get_engine(), limit=30),
+        "capabilities": {"can_render_video": ffmpeg_available()},
+    }
+
+
+@router.get("/hot-data/daily-review/deduction")
+def daily_review_deduction(
+    review_date: str | None = Query(default=None),
+    format: str = Query(default="json"),
+    refresh: bool = Query(default=False),
+):
+    """客观复盘演绎看板（方案 A）：返回结构化计划 JSON 或独立交互 HTML。"""
+    from biz.review.deduction_data import resolve_deduction_target_date
+    from biz.review.deduction_store import day_artifact_status, list_deduction_catalog
+    from biz.review.deduction_studio import ffmpeg_available
+
+    requested_clean = _canonical_deduction_date(review_date) if (review_date and review_date.strip()) else None
+    engine = get_engine()
+    try:
+        canonical_date, is_fallback, latest_closed = resolve_deduction_target_date(
+            engine, requested_clean, allow_fallback=True
+        )
+        plan, html_text = _load_or_build_deduction(canonical_date, refresh=refresh)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"生成客观复盘数据失败: {type(exc).__name__}") from exc
+    if format.lower() == "html":
+        return HTMLResponse(content=html_text)
+    return {
+        **plan,
+        "requested_date": requested_clean or "",
+        "trade_date": canonical_date,
+        "fallback": is_fallback,
+        "latest_closed_date": latest_closed,
+        "video": day_artifact_status(canonical_date),
+        "available_dates": list_deduction_catalog(engine, limit=20),
+        "capabilities": {"can_render_video": ffmpeg_available()},
+    }
+
+
+@router.get("/hot-data/daily-review/deduction/video")
+def daily_review_deduction_video(
+    request: Request,
+    review_date: str | None = Query(default=None),
+    force: bool = Query(default=False),
+    download: bool = Query(default=False),
+):
+    """客观复盘自动视频（方案 C）：查询/流式播放 MP4 文件与元信息。"""
+    from biz.review.deduction_data import (
+        build_deduction_plan,
+        collect_deduction_data,
+        resolve_deduction_target_date,
+    )
+    from biz.review.deduction_store import day_artifact_status, deduction_day_dir
+    from biz.review.deduction_studio import ffmpeg_available, render_deduction_video
+
+    requested_clean = _canonical_deduction_date(review_date) if (review_date and review_date.strip()) else None
+    engine = get_engine()
+    try:
+        canonical_date, is_fallback, latest_closed = resolve_deduction_target_date(
+            engine, requested_clean, allow_fallback=True
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"解析复盘日期失败: {type(exc).__name__}") from exc
+
+    day_dir = deduction_day_dir(canonical_date, create=True)
+    mp4_path = day_dir / f"deduction_{canonical_date}.mp4"
+    has_video = mp4_path.is_file() and mp4_path.stat().st_size >= 1024
+
+    if force:
+        if not ffmpeg_available():
+            raise HTTPException(
+                status_code=409,
+                detail="在线服务器未安装 ffmpeg 编码环境；每日视频由本地视频工位自动合成并上传。",
+            )
+        try:
+            data = collect_deduction_data(engine, canonical_date)
+            plan = build_deduction_plan(data)
+            render_deduction_video(plan, day_dir)
+            has_video = mp4_path.is_file() and mp4_path.stat().st_size >= 1024
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"生成复盘视频失败: {type(exc).__name__}: {exc}") from exc
+
+    if download:
+        if not has_video:
+            raise HTTPException(status_code=404, detail="当日视频文件尚未就绪")
+        return _range_mp4_response(request, mp4_path, f"deduction_{canonical_date}.mp4")
+
+    return {
+        **day_artifact_status(canonical_date),
+        "requested_date": requested_clean or "",
+        "fallback": is_fallback,
+        "latest_closed_date": latest_closed,
+        "can_render_video": ffmpeg_available(),
+    }
+
+
+@router.get("/hot-data/daily-review/deduction/srt")
+def daily_review_deduction_srt(review_date: str | None = Query(default=None)):
+    """获取客观复盘视频配套 SRT 字幕。"""
+    from biz.review.deduction_data import resolve_deduction_target_date
+    from biz.review.deduction_store import deduction_day_dir
+
+    requested_clean = _canonical_deduction_date(review_date) if (review_date and review_date.strip()) else None
+    canonical_date, _, _ = resolve_deduction_target_date(get_engine(), requested_clean, allow_fallback=True)
+    srt_path = deduction_day_dir(canonical_date, create=False) / f"deduction_{canonical_date}.srt"
+    if not srt_path.is_file():
+        raise HTTPException(status_code=404, detail="字幕文件尚未就绪")
+    return Response(
+        content=srt_path.read_text(encoding="utf-8"),
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="deduction_{canonical_date}.srt"'},
+    )
 
 
 @router.get("/hot-data/daily-review/pro")
