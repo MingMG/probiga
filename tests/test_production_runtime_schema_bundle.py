@@ -6,7 +6,7 @@ from server.common import production_runtime_schema_bundle as bundle
 
 
 EXPECTED_BUNDLE_CONTRACT_HASH = (
-    "3a3ecc580f227fa3dda21d8a7bc51fe707e24bd560101f18cbb852d3797f3e3f"
+    "37b090f41b6cd53441f29677dffbfc8c49f5987831bf70f812ec4c32e8bbd292"
 )
 
 
@@ -51,6 +51,7 @@ def test_bundle_names_are_unique_and_cover_every_seed_dependency():
         "qmt_audit",
         "current_quote_storage",
         "minute_flow_trade_date",
+        "concept_market_trade_date",
     } <= set(migration_names)
     metadata = bundle._contract_metadata()
     assert metadata["schema"] == bundle.BUNDLE_CONTRACT_SCHEMA

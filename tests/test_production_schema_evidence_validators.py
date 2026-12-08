@@ -100,10 +100,10 @@ RUNTIME_BUNDLE_METADATA = _contract_metadata()
 
 def test_runtime_bundle_fixture_is_the_frozen_production_contract() -> None:
     assert RUNTIME_BUNDLE_METADATA["contract_hash"] == (
-        "3a3ecc580f227fa3dda21d8a7bc51fe707e24bd560101f18cbb852d3797f3e3f"
+        "37b090f41b6cd53441f29677dffbfc8c49f5987831bf70f812ec4c32e8bbd292"
     )
-    assert RUNTIME_BUNDLE_METADATA["migration_count"] == 37
-    assert RUNTIME_BUNDLE_METADATA["validator_count"] == 40
+    assert RUNTIME_BUNDLE_METADATA["migration_count"] == 38
+    assert RUNTIME_BUNDLE_METADATA["validator_count"] == 41
     assert {
         "qmt_stock_catalog_truth",
         "qmt_trade_calendar",

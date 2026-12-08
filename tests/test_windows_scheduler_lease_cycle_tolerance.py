@@ -137,3 +137,75 @@ def test_reasons_that_prove_ownership_loss_stay_fatal_on_first_occurrence(
     assert calls == [1], "ownership loss must not be retried"
     assert shutdown_calls == [True]
     assert lease.lost.is_set()
+
+
+@pytest.mark.parametrize("first_error", [
+    SLOW,
+    RuntimeError("renew_commit 25s timeout"),
+    runtime.SchedulerOwnerLeaseLost(
+        "scheduler_lease_identity_unavailable:['heartbeat_read_failed']"
+    ),
+    runtime.SchedulerOwnerLeaseLost(
+        "scheduler_lease_activation_unavailable:qmt_release_activation_check_failed:OperationalError"
+    ),
+])
+def test_production_90s_cycle_budget_retries_transient_failure_with_remaining_ttl(
+        monkeypatch, first_error):
+    """Reproduces 2026-12-08 production restarts (cycle_seconds=90s, TTL=120s).
+
+    When attempt 0 failed at 25s into a 120s lease (80s remaining), the old
+    `now + cycle_seconds >= authorized_until` check (40 + 90 >= 120) made
+    MAX_ATTEMPTS unreachable dead code and killed 40-minute collection jobs.
+    """
+    lease, calls, shutdown_calls = _lease(
+        monkeypatch, authorized_for=80.0, cycle_results=[first_error, True])
+    lease.cycle_seconds = 90.0
+
+    lease._run()
+
+    assert calls == [1, 2], "transient failure with 80s lease remaining must retry"
+    assert shutdown_calls == []
+    assert not lease.lost.is_set()
+    assert not lease.stop_event.is_set()
+
+
+def test_renewal_cycle_deadline_clamps_to_authorized_until(monkeypatch):
+    """A renewal retry with remaining lease < cycle_seconds never overruns TTL."""
+    lease = object.__new__(runtime._WindowsSchedulerLease)
+    lease.done = threading.Event()
+    lease.stop_event = threading.Event()
+    lease.lost = threading.Event()
+    lease.verified = threading.Event()
+    lease.cycle_seconds = 90.0
+    lease.poll_seconds = 60
+    lease.owner = {"instance_id": "test"}
+    lease.engine = object()
+    lease._cycle_expired = threading.Event()
+    lease._transport_lock = threading.Lock()
+    lease._cycle_dbapis = {}
+    lease._cycle_sockets = {}
+    lease._evidence_lock = threading.Lock()
+    lease._cycle_evidence = None
+    lease._last_cycle_evidence = None
+    lease._last_cycle_evidence_json = "{}"
+    lease._begin_cycle_evidence = lambda *_a, **_k: None
+    lease._observe_cycle = lambda *_a, **_k: None
+    lease._finish_cycle_evidence = lambda *_a, **_k: None
+    lease._abort_cycle_transport = lambda: None
+
+    now = time.monotonic()
+    lease.authorized_until = now + 20.0
+
+    seen_deadlines: list[float] = []
+
+    def fake_activation(_engine, *, mode):
+        seen_deadlines.append(lease.deadline)
+        raise RuntimeError("stop after deadline check")
+
+    monkeypatch.setattr(runtime, "_qmt_windows_loop_activation_ready", fake_activation)
+
+    with pytest.raises(RuntimeError, match="stop after deadline check"):
+        lease._cycle()
+
+    assert len(seen_deadlines) == 1
+    assert seen_deadlines[0] <= lease.authorized_until + 1e-6

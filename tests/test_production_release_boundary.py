@@ -4164,7 +4164,7 @@ def test_controlled_database_guard_recovery_is_explicit_and_fail_closed() -> Non
         "243f0637910b6648b851351f7a4b3cf4cfd3b6e183001e69793dae2544dfb30d",
         "1fcde61ce5a5ea0cc16f1910d94da431d044c667383fafd2224217709f555943",
         "a5fa5a3da93040c4520dc1c79bf6e58b71f7c6efa890fcf7b41ba7915c292e92",
-        "3a3ecc580f227fa3dda21d8a7bc51fe707e24bd560101f18cbb852d3797f3e3f",
+        "37b090f41b6cd53441f29677dffbfc8c49f5987831bf70f812ec4c32e8bbd292",
     ):
         assert frozen_contract_literal in resume_validator
         assert frozen_contract_literal in preflight_validator
@@ -6224,7 +6224,7 @@ def test_initial_database_preflight_rejects_unready_recovery_before_api_stop():
         "qmt_catalog",
         "qmt_audit",
     ]
-    validator_names = [f"validator_{index}" for index in range(40)]
+    validator_names = [f"validator_{index}" for index in range(41)]
     payload = {
         "status": "ok",
         "phase": "preflight",
@@ -6270,9 +6270,9 @@ def test_initial_database_preflight_rejects_unready_recovery_before_api_stop():
         "runtime_schema_bundle": {
             "schema": "probiga.production-runtime-schema-bundle.v1",
             "contract_hash": (
-                "3a3ecc580f227fa3dda21d8a7bc51fe707e24bd560101f18cbb852d3797f3e3f"
+                "37b090f41b6cd53441f29677dffbfc8c49f5987831bf70f812ec4c32e8bbd292"
             ),
-            "migration_count": 37,
+            "migration_count": 38,
             "seed_count": 3,
             "trigger_installation_policy": "FROZEN_RELEASE_BROKER_ONLY",
             "broker_owned_trigger_migration_names": [
@@ -6282,7 +6282,7 @@ def test_initial_database_preflight_rejects_unready_recovery_before_api_stop():
                 "auxiliary_runtime",
             ],
             "validator_names": validator_names,
-            "validator_count": 40,
+            "validator_count": 41,
             "contracts": {
                 name: {
                     "status": (
@@ -6293,7 +6293,7 @@ def test_initial_database_preflight_rejects_unready_recovery_before_api_stop():
                 }
                 for name in validator_names
             },
-            "contract_count": 40,
+            "contract_count": 41,
             "recovery_planner_names": planner_names,
             "recovery_planner_count": 6,
             "recovery_plans": {
