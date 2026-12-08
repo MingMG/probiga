@@ -318,3 +318,46 @@ def test_deduction_studio_cli_help_parses_cleanly():
     with pytest.raises(SystemExit) as exc:
         main(["--help"])
     assert exc.value.code == 0
+
+
+def test_daily_deduction_daemon_slot_schedule(tmp_path: Path):
+    import json
+    import shutil
+    import subprocess
+    import sys
+
+    if sys.platform != "win32":
+        return
+    pwsh = shutil.which("powershell.exe")
+    if not pwsh:
+        return
+
+    root = Path(__file__).resolve().parents[1]
+    daemon = root / "tools/run_daily_deduction_daemon.ps1"
+    state_root = tmp_path / "deduction"
+    state_root.mkdir()
+
+    def probe(iso_ts: str) -> dict:
+        out = subprocess.check_output(
+            [
+                pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass",
+                "-File", str(daemon),
+                "-StateRoot", str(state_root),
+                "-DryRun", "-SimulateNow", iso_ts,
+            ],
+            text=True,
+            encoding="utf-8",
+        )
+        return json.loads(out.strip())
+
+    assert probe("2026-12-08T18:44:00+08:00")["due_slot"] is None
+    assert probe("2026-12-08T18:45:00+08:00")["due_slot"] == "18:45"
+    assert probe("2026-12-08T19:50:00+08:00")["due_slot"] == "19:50"
+    assert probe("2026-12-12T19:55:00+08:00")["due_slot"] is None  # Saturday
+
+    (state_root / "daemon-slots.json").write_text(
+        json.dumps({"trade_date": "2026-12-08", "completed": ["18:45", "19:50"], "attempts": {}}),
+        encoding="utf-8",
+    )
+    assert probe("2026-12-08T20:10:00+08:00")["due_slot"] is None
+
