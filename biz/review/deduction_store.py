@@ -49,17 +49,17 @@ def canonical_trade_date(value: object) -> str:
 
 
 def deduction_runtime_root() -> Path:
-    """Resolve persistent storage outside immutable release checkouts."""
+    """Resolve persistent storage outside immutable release checkouts and audited job logs."""
     explicit = os.environ.get("PROBIGA_DEDUCTION_DIR", "").strip()
     if explicit:
         return Path(explicit)
-    job_root = os.environ.get("PROBIGA_JOB_LOG_ROOT", "").strip()
-    if job_root:
-        return Path(job_root) / "deduction_studio"
+    data_acc = os.environ.get("PROBIGA_DATA_ACCEPTANCE_ROOT", "").strip()
+    if data_acc:
+        return Path(data_acc) / "deduction_studio"
     if os.name != "nt":
-        linux_jobs = Path("/var/lib/probiga/jobs")
-        if linux_jobs.is_dir() and os.access(linux_jobs, os.W_OK | os.X_OK):
-            return linux_jobs / "deduction_studio"
+        linux_acc = Path("/var/lib/probiga/data-acceptance")
+        if linux_acc.is_dir() and os.access(linux_acc, os.W_OK | os.X_OK):
+            return linux_acc / "deduction_studio"
     return ROOT_DIR / "data" / "deduction_studio"
 
 
