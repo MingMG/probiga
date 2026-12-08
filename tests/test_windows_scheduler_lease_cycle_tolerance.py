@@ -110,13 +110,15 @@ def test_slow_cycle_past_the_granted_window_is_still_ownership_loss(monkeypatch)
 
 
 def test_renewal_retry_budget_is_still_bounded(monkeypatch):
-    """Two slow cycles exhaust MAX_ATTEMPTS and then lose the lease."""
+    """Consecutive slow cycles exhaust MAX_ATTEMPTS and then lose the lease."""
+    max_attempts = runtime._WindowsSchedulerLease.MAX_ATTEMPTS
     lease, calls, shutdown_calls = _lease(
-        monkeypatch, authorized_for=90.0, cycle_results=[SLOW, SLOW])
+        monkeypatch, authorized_for=90.0, cycle_results=[SLOW] * max_attempts)
+    lease.done = _DoneStub(allow=max_attempts)
 
     lease._run()
 
-    assert calls == [1, 2]
+    assert calls == list(range(1, max_attempts + 1))
     assert shutdown_calls == [True]
 
 

@@ -4054,21 +4054,16 @@ def _load_completed_stock_finance_history(
     ):
         return None
     # The original validator proved the complete immutable seal and its catalog.
-    # Check that exact row by primary key, without rereading all finance members.
-    durable = connection.execute(text("""
-        SELECT /*+ MAX_EXECUTION_TIME(3000) */ coverage_id FROM st_pit_source_coverage
-        WHERE coverage_id=:coverage_id AND fact_kind='finance' AND source=:source
-          AND stock_code=:stock_code AND coverage_status='COMPLETE'
-          AND result_count=0 AND window_start='1900-01-01' AND window_end=:target
-          AND known_at=:completed_at AND received_at=:completed_at AND covered_through_at=:completed_at
-          AND batch_id=:batch_id
-          AND JSON_EXTRACT(payload_json, '$.watermark.evidence.batch_root_sha256')=JSON_EXTRACT(:root_json, '$')
-    """), {
-        "coverage_id": seal_id, "source": FINANCE_ATOMIC_BATCH_SOURCE,
-        "stock_code": FINANCE_ATOMIC_BATCH_CODE, "target": target, "completed_at": completed,
-        "batch_id": f"finance-atomic-{seal_root[:32]}", "root_json": json.dumps(seal_root),
-    }).first()
-    return history if durable is not None else None
+    # Verify that exact row by primary key without MySQL JSON_EXTRACT stalls.
+    from server.common.formal_score_source_evidence import verify_durable_finance_seal_row
+
+    return history if verify_durable_finance_seal_row(
+        connection,
+        seal_id=seal_id,
+        seal_root=seal_root,
+        target=target,
+        completed=completed,
+    ) else None
 
 
 def _load_certified_initial_announcement_history(
@@ -7480,7 +7475,7 @@ class _WindowsSchedulerLease:
     SOCKET_TIMEOUT_SECONDS = 25.0
     MAX_CYCLE_SECONDS = 90.0
     MAX_STARTUP_SECONDS = 180.0
-    MAX_ATTEMPTS = 2
+    MAX_ATTEMPTS = 4
     # A reason outside this set proves this process no longer owns the lease and
     # is fatal on first occurrence.  Cycle deadline overruns and transient read
     # timeouts during activation/readback prove only that the attempt was slow,
