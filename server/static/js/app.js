@@ -948,7 +948,7 @@
         var video = data.video || {};
         var hasVideo = !!(video.has_video && video.video_url);
         var caps = data.capabilities || {};
-        var summary = data.summary || {};
+        var summary = data.summary_metrics || data.summary || {};
         var indices = data.indices || {};
         var shIdx = indices['000001'] || {};
         var slides = Array.isArray(data.slides) ? data.slides : [];
@@ -957,6 +957,7 @@
         var datesList = Array.isArray(data.available_dates) ? data.available_dates : [];
         var cacheBust = encodeURIComponent(video.video_sha256 || video.generated_at || tradeDate || '');
         var htmlUrl = '/api/hot-data/daily-review/deduction?review_date=' + encodeURIComponent(tradeDate) + '&format=html';
+        var embedHtmlUrl = htmlUrl + '&embedded=1';
         var videoSrc = hasVideo ? (video.video_url + '&v=' + cacheBust) : '';
 
         var h = '';
@@ -1045,7 +1046,12 @@
         if (watchItems.length) {
             h += '<div style="border-top:1px solid #1e293b;padding-top:8px"><div style="font-size:12.5px;font-weight:700;color:#fbbf24;margin-bottom:6px">次日验证观察锚</div>';
             watchItems.forEach(function(w) {
-                h += '<div style="font-size:12px;color:#cbd5e1;margin-bottom:5px;line-height:1.55">• <strong>' + escHtml(w.name || '') + '</strong>: ' + escHtml(w.confirm || '') + ' / 证伪: ' + escHtml(w.invalidate || '') + '</div>';
+                var head = [w.role, w.name].filter(Boolean).join(' · ');
+                var metaText = w.metric ? (' (' + escHtml(w.metric) + ')') : '';
+                var conds = [];
+                if (w.trigger) conds.push('确认: ' + escHtml(w.trigger));
+                if (w.abandon) conds.push('失效: ' + escHtml(w.abandon));
+                h += '<div style="font-size:12px;color:#cbd5e1;margin-bottom:6px;line-height:1.55">• <strong>' + escHtml(head) + '</strong>' + metaText + (conds.length ? (' · ' + conds.join(' / ')) : '') + '</div>';
             });
             h += '</div>';
         }
@@ -1064,7 +1070,7 @@
         h += '<span style="font-size:14px;font-weight:700;color:#e2e8f0">📊 方案 A · 交互式 6 页客观复盘演绎看板（支持切换/平铺全览与个股走势图）</span>';
         h += '<div style="display:flex;gap:8px"><button onclick="toggleDeductionIframeHeight(this)" style="padding:5px 10px;border:1px solid #334155;border-radius:6px;background:#1e293b;color:#cbd5e1;cursor:pointer;font-size:12px">⤢ 增高视口</button>';
         h += '<a href="' + escAttr(htmlUrl) + '" target="_blank" style="padding:5px 10px;border:1px solid #14b8a6;border-radius:6px;background:#0f766e;color:#ecfeff;text-decoration:none;font-size:12px">新标签页打开</a></div></div>';
-        h += '<iframe id="deductionEmbedFrame" src="' + escAttr(htmlUrl) + '" title="每日客观复盘演绎看板" style="width:100%;height:780px;border:1px solid #1e293b;border-radius:10px;background:#0b1326" loading="eager"></iframe>';
+        h += '<iframe id="deductionEmbedFrame" src="' + escAttr(embedHtmlUrl) + '" title="每日客观复盘演绎看板" style="width:100%;height:780px;border:1px solid #1e293b;border-radius:10px;background:#0b1326" loading="eager"></iframe>';
         h += '</div>';
 
         container.innerHTML = h;

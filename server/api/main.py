@@ -326,13 +326,19 @@ async def add_security_headers(request: Request, call_next):
     response = await call_next(request)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     embedded_same_origin_page = (
-        request.url.path in {
-            "/static/trading-v2.html",
-            "/static/trading-v3.html",
-            "/static/monitor.html",
-            "/ai-stock",
-            "/ai-general",
-        }
+        (
+            request.url.path in {
+                "/static/trading-v2.html",
+                "/static/trading-v3.html",
+                "/static/monitor.html",
+                "/ai-stock",
+                "/ai-general",
+            }
+            or (
+                request.url.path == "/api/hot-data/daily-review/deduction"
+                and request.query_params.get("format") == "html"
+            )
+        )
         and request.query_params.get("embedded") == "1"
     )
     if embedded_same_origin_page:

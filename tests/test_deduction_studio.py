@@ -190,13 +190,14 @@ def test_deduction_api_route_serves_json_and_html(tmp_path: Path, monkeypatch):
         patch("biz.review.deduction_store.list_deduction_catalog", return_value=[]),
     ):
         resp_json = client.get("/api/hot-data/daily-review/deduction?review_date=2026-12-08&format=json&refresh=1")
-        resp_html = client.get("/api/hot-data/daily-review/deduction?review_date=2026-12-08&format=html")
+        resp_html = client.get("/api/hot-data/daily-review/deduction?review_date=2026-12-08&format=html&embedded=1")
     assert resp_json.status_code == 200
     payload = resp_json.json()
     assert payload["trade_date"] == "2026-12-08"
     assert "video" in payload
     assert "capabilities" in payload
     assert resp_html.status_code == 200
+    assert resp_html.headers.get("x-frame-options") == "SAMEORIGIN"
     assert "text/html" in resp_html.headers["content-type"]
     assert "电科网安" in resp_html.text
 
