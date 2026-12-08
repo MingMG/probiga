@@ -684,8 +684,9 @@ def _bounded_acquisition_check(operation, timeout_seconds=8.0):
 
 def check_dividend_acquisition(engine: Engine, trade_date: str) -> CheckResult:
     # Sort only lightweight PK/timestamp rows before reading manifest_json LOB.
-    row = _row(engine, """
-        SELECT s.observed_at,
+    hint = "/*+ MAX_EXECUTION_TIME(5000) */ " if engine.dialect.name == "mysql" else ""
+    row = _row(engine, f"""
+        SELECT {hint}s.observed_at,
                JSON_EXTRACT(s.manifest_json, '$.collection.requested_code_count') AS requested,
                JSON_EXTRACT(s.manifest_json, '$.collection.responded_code_count') AS responded,
                JSON_EXTRACT(s.manifest_json, '$.collection.row_count') AS event_count,

@@ -157,3 +157,62 @@ def test_declines_incomplete_signed_inputs(original_run, damage, expected):
             """), {"uid": histories["target_turnover_snapshot"]["run_uid"]})
     with pytest.raises((ValueError, DailyDeliveryFenceLost), match=expected):
         source.frozen_initial_source_runs(engine, trade_date=TRADE_DATE, decision_at=CUTOFF, build_sha=BUILD)
+
+
+def test_verify_durable_finance_seal_row_avoids_mysql_json_extract_and_caches_immutable_root():
+    from sqlalchemy import event
+    from tests.test_pit_finance_event_facts import _mysql_seal_transport
+
+    engine = create_engine("sqlite:///:memory:")
+    completed = datetime(2026, 12, 8, 16, 42, 0)
+    with engine.begin() as connection:
+        connection.execute(text("""
+            CREATE TABLE st_pit_source_coverage(
+                coverage_id TEXT PRIMARY KEY, fact_kind TEXT, source TEXT, stock_code TEXT,
+                coverage_status TEXT, result_count INTEGER, window_start TEXT, window_end TEXT,
+                known_at DATETIME, received_at DATETIME, covered_through_at DATETIME,
+                batch_id TEXT, watermark_hash TEXT, payload_json TEXT
+            )
+        """))
+        connection.execute(text("""
+            INSERT INTO st_pit_source_coverage VALUES(
+                :id, 'finance', :source, :code, 'COMPLETE', 0, '1900-01-01', :target,
+                :completed, :completed, :completed, :batch, :wm_hash, :payload
+            )
+        """), {
+            "id": FINANCE_ID, "source": source.FINANCE_ATOMIC_BATCH_SOURCE,
+            "code": source.FINANCE_ATOMIC_BATCH_CODE, "target": TRADE_DATE,
+            "completed": completed, "batch": f"finance-atomic-{FINANCE_ROOT[:32]}",
+            "wm_hash": "d" * 64,
+            "payload": json.dumps({"watermark": {"evidence": {"batch_root_sha256": FINANCE_ROOT}}}),
+        })
+    source._VERIFIED_FINANCE_SEAL_ROOTS.clear()
+    sqls = []
+    event.listen(engine, "before_cursor_execute", lambda _c, _cur, stmt, *_a: sqls.append(stmt))
+    mysql_reader = _mysql_seal_transport(engine)
+    try:
+        with mysql_reader.connect() as conn:
+            assert source.verify_durable_finance_seal_row(
+                conn, seal_id=FINANCE_ID, seal_root=FINANCE_ROOT, target=TRADE_DATE, completed=completed,
+            ) is True
+            assert len(sqls) == 2
+            assert all("JSON_EXTRACT" not in stmt for stmt in sqls)
+            assert "COMPRESS(payload_json)" in sqls[1]
+            sqls.clear()
+            assert source.verify_durable_finance_seal_row(
+                conn, seal_id=FINANCE_ID, seal_root=FINANCE_ROOT, target=TRADE_DATE, completed=completed,
+            ) is True
+            assert len(sqls) == 1
+            assert "payload_json" not in sqls[0]
+            assert source.verify_durable_finance_seal_row(
+                conn, seal_id=FINANCE_ID, seal_root="e" * 64, target=TRADE_DATE, completed=completed,
+            ) is False
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM st_pit_source_coverage WHERE coverage_id=:id"), {"id": FINANCE_ID})
+        with mysql_reader.connect() as conn:
+            assert source.verify_durable_finance_seal_row(
+                conn, seal_id=FINANCE_ID, seal_root=FINANCE_ROOT, target=TRADE_DATE, completed=completed,
+            ) is False
+    finally:
+        source._VERIFIED_FINANCE_SEAL_ROOTS.clear()
+        engine.dispose()
