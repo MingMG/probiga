@@ -2160,3 +2160,46 @@ def test_eastmoney_secid_keeps_beijing_920_symbols_on_market_zero() -> None:
     assert turnover_module._eastmoney_secid("600000") == "1.600000"
     assert turnover_module._eastmoney_secid("000001") == "0.000001"
     assert turnover_module._eastmoney_secid("920000") == "0.920000"
+
+
+def test_turnover_checkpoints_once_per_batch_not_per_stock() -> None:
+    engine = _engine()
+    targets = _targets(engine)
+    captured = {
+        target.stock_code: parse_eastmoney_turnover_response(
+            target=target,
+            raw_payload=_raw_payload(target.stock_code),
+            provider_http_date=HTTP_DATE,
+            captured_at=CAPTURED_AT,
+            decision_at=DECISION_AT,
+        )
+        for target in targets
+    }
+    checkpoint_counts: list[int] = []
+
+    class FastTransport:
+        transport_contract = "HTTPS_TLS_VERIFIED_PINNED_RESOLVE_V1"
+        resolved_endpoint = "push2his.eastmoney.com:443:61.129.129.48"
+        now = staticmethod(lambda: CAPTURED_AT)
+
+        def fetch(self, target, *, decision_at):
+            return captured[target.stock_code]
+
+    for workers in (1, 2):
+        checkpoint_counts.clear()
+        run = collect_turnover_snapshot(
+            targets=targets,
+            target_date=TARGET_DATE,
+            collector_build_sha=BUILD_SHA,
+            collector_binary_sha256=BINARY_SHA,
+            authority=_authority(),
+            authority_loader=lambda known: replace(_authority(), decision_at=known),
+            collector=FastTransport(),
+            workers=workers,
+            batch_every=len(targets),
+            delay_seconds=0,
+            batch_pause_seconds=0,
+            checkpoint_callback=lambda rows: checkpoint_counts.append(len(rows)),
+        )
+        assert len(run.rows) == len(targets)
+        assert checkpoint_counts == [len(targets)]
