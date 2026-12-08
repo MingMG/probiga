@@ -21,7 +21,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Iterable, Mapping, Sequence
@@ -916,6 +916,29 @@ def _captured_row_payload(
     }
 
 
+MAX_LIVE_HTTP_CLOCK_SKEW = timedelta(seconds=5)
+
+
+def _live_capture_decision_at(
+    *,
+    captured_at: datetime,
+    provider_http_date: str,
+    decision_at: datetime | str | None,
+    fallback_now: Callable[[], datetime],
+) -> datetime | str:
+    if decision_at is not None:
+        return decision_at
+    observed = max(
+        captured_at, _local_datetime(fallback_now(), field="response observed_at")
+    )
+    http_at = _provider_http_time(provider_http_date)
+    # CDN HTTP Date headers have 1s granularity and small NTP drift; advance live
+    # capture cutoff up to MAX_LIVE_HTTP_CLOCK_SKEW while keeping real provider_http_at.
+    if observed < http_at <= observed + MAX_LIVE_HTTP_CLOCK_SKEW:
+        return http_at
+    return observed
+
+
 def parse_eastmoney_turnover_response(
     *,
     target: QmtTurnoverTarget,
@@ -1063,12 +1086,18 @@ class EastmoneyTurnoverCollector:
                 response.raise_for_status()
                 raw_payload = bytes(response.content)
                 captured_at = _local_datetime(self.now(), field="captured_at")
+                provider_http_date = str(response.headers.get("Date") or "")
                 return parse_eastmoney_turnover_response(
                     target=target,
                     raw_payload=raw_payload,
-                    provider_http_date=str(response.headers.get("Date") or ""),
+                    provider_http_date=provider_http_date,
                     captured_at=captured_at,
-                    decision_at=decision_at or _local_datetime(self.now(), field="response observed_at"),
+                    decision_at=_live_capture_decision_at(
+                        captured_at=captured_at,
+                        provider_http_date=provider_http_date,
+                        decision_at=decision_at,
+                        fallback_now=self.now,
+                    ),
                 )
             except TurnoverSnapshotBlocked:
                 # A syntactically successful provider response that violates
@@ -1191,12 +1220,18 @@ class PinnedCurlEastmoneyTurnoverCollector(EastmoneyTurnoverCollector):
             raise _transport_blocked(
                 f"pinned Eastmoney HTTP Date differs for {target.stock_code}"
             )
+        captured_at = _local_datetime(self.now(), field="captured_at")
         return parse_eastmoney_turnover_response(
             target=target,
             raw_payload=raw_payload,
             provider_http_date=date_values[0],
-            captured_at=_local_datetime(self.now(), field="captured_at"),
-            decision_at=decision_at or _local_datetime(self.now(), field="response observed_at"),
+            captured_at=captured_at,
+            decision_at=_live_capture_decision_at(
+                captured_at=captured_at,
+                provider_http_date=date_values[0],
+                decision_at=decision_at,
+                fallback_now=self.now,
+            ),
         )
 
 
@@ -2003,6 +2038,11 @@ def publish_turnover_snapshot(
     published = _local_datetime(
         published_at or _now_shanghai(), field="published_at"
     )
+    if published_at is None:
+        floor = max(run.captured_max_at, run.provider_http_max_at)
+        if published < floor <= published + MAX_LIVE_HTTP_CLOCK_SKEW:
+            time.sleep((floor - published).total_seconds() + 0.05)
+            published = _local_datetime(_now_shanghai(), field="published_at")
     if published < run.captured_max_at or published < run.provider_http_max_at:
         raise _blocked("turnover publication timestamp is outside the decision window")
     with _publication_connection(engine) as connection:
