@@ -1893,7 +1893,6 @@ def test_same_day_release_capture_rejects_window_and_cutoff_drift(mutation):
     ("started_at", "validation_time"),
     [
         (datetime(2026, 8, 26, 18, 20), datetime(2026, 8, 26, 18, 26)),
-        (datetime(2026, 8, 25, 18, 26), datetime(2026, 8, 25, 18, 27)),
         (datetime(2026, 8, 25, 18, 20), datetime(2026, 8, 25, 18, 24)),
     ],
 )
@@ -1910,6 +1909,43 @@ def test_release_capture_rejects_historical_execution_and_future_receipts(
     )
     assert result.checked and not result.ok
     assert "capture target or time differs" in result.message
+
+
+def test_same_day_postclose_checkpoint_resume_before_retry_start_is_accepted():
+    """Reproduces 2026-12-08 #129467: checkpoint captured post-close, resumed later same day."""
+    task = {
+        **TASK,
+        "_trigger_source": "release_catchup",
+        "_release_target_date": "2026-08-25",
+    }
+    resumed = _result()  # fact_cutoff_at=18:20:00, received_at=18:25:00
+    result = validate_scheduler_task_result(
+        task,
+        engine=object(),
+        started_at=datetime(2026, 8, 25, 20, 12, 44),
+        now=datetime(2026, 8, 25, 23, 30, 20),
+        output=json.dumps(resumed),
+    )
+    assert result.checked and result.ok, result.message
+
+    # Pre-close checkpoint capture must still fail closed even when resumed post-close.
+    preclose = {
+        **resumed,
+        "batch_id": "qmt-ann-20260825T145500-contract",
+        "fact_cutoff_at": "2026-08-25T14:55:00",
+        "received_at": "2026-08-25T14:59:00",
+        "decision_at": "2026-08-25T14:59:00",
+        "capture_seconds": 240,
+    }
+    rejected = validate_scheduler_task_result(
+        task,
+        engine=object(),
+        started_at=datetime(2026, 8, 25, 20, 12, 44),
+        now=datetime(2026, 8, 25, 23, 30, 20),
+        output=json.dumps(preclose),
+    )
+    assert rejected.checked and not rejected.ok
+    assert "capture target or time differs" in rejected.message
 
 
 def test_historical_scheduler_keeps_exact_unknown_commit_blocked():

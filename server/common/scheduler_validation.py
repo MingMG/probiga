@@ -2928,16 +2928,17 @@ def _validate_qmt_announcement_scheduler_receipt(
     cutoff = shanghai(payload.get("fact_cutoff_at"))
     received = shanghai(payload.get("received_at"))
     execution = task.get("_scheduler_execution_time")
+    # Same-day post-close checkpoint resume legitimately carries an earlier
+    # same-day capture received_at than this retry attempt's started_at.
     if (
         payload.get("window_end") != target.isoformat()
         or payload.get("window_start") != (target - timedelta(days=30)).isoformat()
         or cutoff.date() != target
         or cutoff.time() < DAILY_CLOSE_READY_TIME
+        or received.date() != target
+        or received < cutoff
         or (execution and shanghai(execution).date() != target)
-        or (started_at is not None and (
-            shanghai(started_at).date() != target
-            or shanghai(started_at) > received
-        ))
+        or (started_at is not None and shanghai(started_at).date() != target)
         or (now is not None and received > shanghai(now))
     ):
         raise ValueError("qmt_announcement_pit: capture target or time differs")
