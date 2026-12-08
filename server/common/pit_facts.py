@@ -3366,6 +3366,7 @@ def _authoritative_empty_coverage(
     event_completion_at: datetime | None = None,
     read_deadline: float | None = None,
     codes_with_revisions: set[str] | None = None,
+    authoritative_event_envelope: bool = False,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
     """Resolve complete zero-result receipts without crossing their watermark."""
 
@@ -3388,23 +3389,37 @@ def _authoritative_empty_coverage(
             indexed_event = bool(
                 mysql and fact_kind == "event" and batch_id and source in AUTHORITATIVE_EVENT_SOURCES
             )
+            envelope_event = bool(
+                mysql and fact_kind == "event" and not indexed_event
+                and authoritative_event_envelope and not source
+            )
             indexed_finance = mysql and fact_kind == "finance"
+            bounded_event = mysql and fact_kind == "event"
             omit_nonempty_for = codes_with_revisions if indexed_finance else None
             snapshot_budget = nullcontext()
-            if indexed_event:
+            if indexed_event or envelope_event:
                 from server.common.qmt_announcement_pit import (
                     _live_announcement_read_hint, _live_announcement_reply_budget,
                 )
 
-                deadline = monotonic() + LIVE_EVENT_COVERAGE_READ_DEADLINE_SECONDS
+                deadline = (
+                    read_deadline
+                    if read_deadline is not None
+                    else (monotonic() + LIVE_EVENT_COVERAGE_READ_DEADLINE_SECONDS)
+                )
                 snapshot_budget = _live_announcement_reply_budget(
                     connection, deadline=deadline, stage="event-empty-coverage-isolation",
                 )
-            elif indexed_finance:
+            elif indexed_finance or bounded_event:
                 from server.common.qmt_announcement_pit import _live_announcement_read_hint
 
+                default_budget = (
+                    FINANCE_REVISION_MYSQL_DEADLINE_SECONDS
+                    if indexed_finance
+                    else LIVE_EVENT_COVERAGE_READ_DEADLINE_SECONDS
+                )
                 deadline = read_deadline if read_deadline is not None else (
-                    monotonic() + FINANCE_REVISION_MYSQL_DEADLINE_SECONDS
+                    monotonic() + default_budget
                 )
             with snapshot_budget:
                 if mysql and str(
@@ -3422,9 +3437,16 @@ def _authoritative_empty_coverage(
                 columns = "coverage_id"
             else:
                 columns = _coverage_payload_columns(mysql)
-            hint = _live_announcement_read_hint(
-                mysql=True, deadline=deadline, stage="finance-empty-coverage-inventory",
-            ) if indexed_finance else ""
+            if indexed_finance:
+                hint = _live_announcement_read_hint(
+                    mysql=True, deadline=deadline, stage="finance-empty-coverage-inventory",
+                )
+            elif bounded_event and not indexed_event and not envelope_event:
+                hint = _live_announcement_read_hint(
+                    mysql=True, deadline=deadline, stage="event-empty-coverage-fallback",
+                )
+            else:
+                hint = ""
             statement = text(
                 f"SELECT {hint}{columns} FROM {SOURCE_COVERAGE_TABLE} "
                 "WHERE fact_kind=:fact_kind AND stock_code IN :codes "
@@ -3437,6 +3459,18 @@ def _authoritative_empty_coverage(
             with connection.begin():
                 for offset in range(0, len(codes), batch_size):
                     code_batch = codes[offset:offset + batch_size]
+                    if envelope_event:
+                        by_code_scope, cursors, envelope_errors = _read_unbounded_event_coverage_chains(
+                            connection,
+                            codes=code_batch,
+                            decision_at=decision_at,
+                            deadline=deadline,
+                            stage=f"event-empty-envelope:{offset}",
+                        )
+                        for code in code_batch:
+                            yield code, by_code_scope.get(code, {}), cursors, envelope_errors.get(code), mysql
+                        by_code_scope.clear()
+                        continue
                     by_code_scope: dict[
                         str, dict[str, list[dict[str, Any]]]
                     ] = defaultdict(lambda: defaultdict(list))
@@ -3461,18 +3495,20 @@ def _authoritative_empty_coverage(
                                 str(row.get("scope_hash") or "")
                             ].append(row)
                     for code in code_batch:
-                        yield code, by_code_scope.get(code, {}), mysql
+                        yield code, by_code_scope.get(code, {}), {}, None, mysql
                     by_code_scope.clear()
-                if indexed_event:
+                if indexed_event or envelope_event:
                     _live_announcement_read_hint(
                         mysql=False, deadline=deadline, stage="event-empty-coverage-complete",
                     )
 
     available: dict[str, dict[str, Any]] = {}
     invalid: dict[str, str] = {}
-    for code, scopes, mysql in code_chains():
+    for code, scopes, cursors, envelope_error, mysql in code_chains():
+        if envelope_error:
+            invalid[code] = envelope_error
         candidates: list[dict[str, Any]] = []
-        for chain in scopes.values():
+        for scope_hash, chain in scopes.items():
             try:
                 if mysql:
                     chain = [
@@ -3481,7 +3517,13 @@ def _authoritative_empty_coverage(
                         )
                         for row in chain
                     ]
-                _validate_coverage_chain(chain)
+                first_rev, prev_id, prev_known = cursors.get(scope_hash, (1, None, None))
+                _validate_coverage_chain(
+                    chain,
+                    first_revision=first_rev,
+                    previous_id=prev_id,
+                    previous_known=prev_known,
+                )
             except ValueError as exc:
                 invalid[code] = f"PIT_{fact_kind.upper()}_BAD_COVERAGE_CHAIN:{exc}"
                 continue
@@ -5337,6 +5379,143 @@ def _read_indexed_event_coverage_payloads(
                     raise ValueError("event coverage payload identity differs from inventory")
                 yield dict(row)
             payload_offset += len(batch_ids)
+
+
+_UNBOUNDED_EVENT_FULL_CHAIN_MAX_ROWS = 8
+
+
+def _read_unbounded_event_coverage_chains(
+    connection: Connection,
+    *,
+    codes: list[str],
+    decision_at: datetime,
+    deadline: float,
+    stage: str,
+) -> tuple[
+    dict[str, dict[str, list[dict[str, Any]]]],
+    dict[str, tuple[int, str | None, datetime | None]],
+    dict[str, str],
+]:
+    """Scan authoritative event coverage chains via covering index, then load head+parent by PK."""
+    from server.common.qmt_announcement_pit import (
+        VALIDATION_READ_BATCH_SIZE,
+        _live_announcement_read_hint,
+        _live_announcement_reply_budget,
+    )
+
+    scope_info = {
+        _source_coverage_scope_hash("event", code, src): (code, src)
+        for code in codes
+        for src in AUTHORITATIVE_EVENT_SOURCES
+    }
+    inventory_stage = f"{stage}:inventory"
+    hint = _live_announcement_read_hint(mysql=True, deadline=deadline, stage=inventory_stage)
+    inventory = text(
+        f"SELECT {hint}coverage_id, stock_code, scope_hash, source, revision_no, known_at, received_at "
+        f"FROM {SOURCE_COVERAGE_TABLE} FORCE INDEX (idx_pit_coverage_scope_rev_envelope) "
+        "WHERE scope_hash IN :scope_hashes AND fact_kind='event' AND source IN :sources "
+        "AND known_at<=:decision_at AND received_at<=:decision_at "
+        "ORDER BY scope_hash, revision_no"
+    ).bindparams(
+        bindparam("scope_hashes", expanding=True),
+        bindparam("sources", expanding=True),
+    ).execution_options(stream_results=True)
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    seen_ids: set[str] = set()
+    with _live_announcement_reply_budget(connection, deadline=deadline, stage=inventory_stage):
+        with connection.execute(
+            inventory,
+            {
+                "scope_hashes": sorted(scope_info),
+                "sources": sorted(AUTHORITATIVE_EVENT_SOURCES),
+                "decision_at": decision_at,
+            },
+        ) as rows:
+            for raw in rows.mappings():
+                row = dict(raw)
+                cid = str(row.get("coverage_id") or "")
+                scope = str(row.get("scope_hash") or "")
+                expected = scope_info.get(scope)
+                if (
+                    expected is None
+                    or not _HASH_RE.fullmatch(cid)
+                    or cid in seen_ids
+                    or str(row.get("stock_code") or "").zfill(6) != expected[0]
+                    or str(row.get("source") or "") != expected[1]
+                ):
+                    raise ValueError("event coverage envelope identity differs")
+                seen_ids.add(cid)
+                grouped[scope].append(row)
+
+    cursors: dict[str, tuple[int, str | None, datetime | None]] = {}
+    scope_errors: dict[str, str] = {}
+    needed_rows: dict[str, dict[str, Any]] = {}
+    ordered_ids: list[str] = []
+    for scope, chain in grouped.items():
+        code, _ = scope_info[scope]
+        prev_known: datetime | None = None
+        bad_reason: str | None = None
+        for expected_no, item in enumerate(chain, 1):
+            rev = item.get("revision_no")
+            if type(rev) is not int or rev != expected_no:
+                bad_reason = "PIT_EVENT_BAD_COVERAGE_CHAIN:PIT coverage chain has a sequence gap"
+                break
+            known = _row_datetime(item.get("known_at"))
+            received = _row_datetime(item.get("received_at"))
+            if received > known or (prev_known is not None and known < prev_known):
+                bad_reason = "PIT_EVENT_BAD_COVERAGE_CHAIN:PIT coverage knowledge/watermark chain is invalid"
+                break
+            prev_known = known
+        if bad_reason is not None:
+            scope_errors[code] = bad_reason
+            continue
+        if len(chain) <= _UNBOUNDED_EVENT_FULL_CHAIN_MAX_ROWS:
+            selected = chain
+            cursors[scope] = (1, None, None)
+        else:
+            # Earlier append-only rows are trigger-immutable and were validated on append;
+            # verify contiguous envelope links across 1..N and full payloads for parent+head.
+            selected = chain[-2:]
+            cursors[scope] = (
+                len(chain) - 1,
+                str(chain[-3]["coverage_id"]),
+                _row_datetime(chain[-3]["known_at"]),
+            )
+        for item in selected:
+            cid = str(item["coverage_id"])
+            needed_rows[cid] = item
+            ordered_ids.append(cid)
+
+    by_code_scope: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
+    for offset in range(0, len(ordered_ids), VALIDATION_READ_BATCH_SIZE):
+        batch_ids = ordered_ids[offset:offset + VALIDATION_READ_BATCH_SIZE]
+        payload_stage = f"{stage}:payload:{offset}"
+        payload_hint = _live_announcement_read_hint(mysql=True, deadline=deadline, stage=payload_stage)
+        payload_query = text(
+            f"SELECT {payload_hint}{_coverage_payload_columns(True)} "
+            f"FROM {SOURCE_COVERAGE_TABLE} FORCE INDEX (PRIMARY) "
+            "WHERE coverage_id IN :row_ids"
+        ).bindparams(bindparam("row_ids", expanding=True)).execution_options(stream_results=True)
+        with _live_announcement_reply_budget(connection, deadline=deadline, stage=payload_stage):
+            with connection.execute(payload_query, {"row_ids": batch_ids}) as rows:
+                packed_rows = [dict(r) for r in rows.mappings()]
+        actual = {str(r["coverage_id"]): r for r in packed_rows}
+        if len(packed_rows) != len(batch_ids) or actual.keys() != set(batch_ids):
+            raise ValueError("event coverage payload membership differs from envelope")
+        for cid in batch_ids:
+            row = actual[cid]
+            inv = needed_rows[cid]
+            if (
+                str(row.get("stock_code") or "").zfill(6) != str(inv["stock_code"]).zfill(6)
+                or str(row.get("scope_hash") or "") != str(inv["scope_hash"])
+                or str(row.get("source") or "") != str(inv["source"])
+                or int(row.get("revision_no") or 0) != int(inv["revision_no"])
+                or str(row.get("fact_kind") or "") != "event"
+            ):
+                raise ValueError("event coverage payload identity differs from envelope")
+            code = str(row["stock_code"]).zfill(6)
+            by_code_scope[code][str(row["scope_hash"])].append(row)
+    return by_code_scope, cursors, scope_errors
 
 
 def _read_indexed_event_coverage_rows(
@@ -8304,6 +8483,8 @@ def load_event_facts(
                 batch_id=str(event_batch.get("batch_id") or ""),
                 verified_event_batch=event_batch,
                 event_completion_at=event_completion_at,
+                read_deadline=read_deadline,
+                authoritative_event_envelope=not bool(event_batch),
             )
         else:
             coverage_errors = {}

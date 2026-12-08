@@ -2672,6 +2672,8 @@ def _mysql_seal_transport(engine, *, corrupt=None):
                 " FORCE INDEX (idx_pit_coverage_source_known_batch)", "",
             ).replace(
                 " FORCE INDEX (idx_pit_coverage_batch_stock)", "",
+            ).replace(
+                " FORCE INDEX (idx_pit_coverage_scope_rev_envelope)", "",
             )
             if "row_ids" in statement._bindparams:
                 sql = sql.replace(" FORCE INDEX (PRIMARY)", "")
@@ -4309,3 +4311,124 @@ def test_sealed_finance_coverage_uses_bounded_lru_and_batch_store(monkeypatch):
                 _, b = pit_module._SEALED_FINANCE_ROW_CACHE.pop(k)
                 pit_module._SEALED_FINANCE_ROW_CACHE_BYTES -= b
         engine.dispose()
+
+
+def test_unbounded_event_empty_coverage_uses_envelope_index_for_long_chains():
+    engine = _engine()
+    receipts = {}
+    for minute in range(1, 13):
+        known = f"2026-08-30 01:{minute:02d}:00"
+        receipts["000001", minute] = append_source_coverage(
+            engine,
+            fact_kind="event",
+            stock_code="000001",
+            window_start="1900-01-01",
+            window_end="2026-08-30",
+            known_at=known,
+            covered_through_at=known,
+            watermark_kind="CAPTURED_AT",
+            watermark_evidence={"source_call": "success"},
+            source_rows=[],
+            fact_bindings=[],
+            source=pit_module.CNINFO_EVENT_SOURCE,
+            batch_id=f"ev-long-000001-{minute}",
+        )
+    for minute in (11, 12):
+        known = f"2026-08-30 01:{minute:02d}:00"
+        receipts["000002", minute] = append_source_coverage(
+            engine,
+            fact_kind="event",
+            stock_code="000002",
+            window_start="1900-01-01",
+            window_end="2026-08-30",
+            known_at=known,
+            covered_through_at=known,
+            watermark_kind="CAPTURED_AT",
+            watermark_evidence={"source_call": "success"},
+            source_rows=[],
+            fact_bindings=[],
+            source=pit_module.CNINFO_EVENT_SOURCE,
+            batch_id=f"ev-short-000002-{minute}",
+        )
+
+    load_kwargs = dict(
+        codes=["000001", "000002"],
+        decision_at="2026-08-30 01:15:00",
+        fact_cutoff_at="2026-08-30 01:12:00",
+        start_date="2026-08-01",
+        end_date="2026-08-30",
+        require_qmt_complete_batch=False,
+    )
+    expected = load_event_facts(engine, **load_kwargs)
+    assert expected.status_by_code == {"000001": PIT_AVAILABLE, "000002": PIT_AVAILABLE}
+    assert expected.reason_by_code == {
+        "000001": "PIT_EVENT_AUTHORITATIVE_EMPTY",
+        "000002": "PIT_EVENT_AUTHORITATIVE_EMPTY",
+    }
+
+    mysql_reader = _mysql_seal_transport(engine)
+    raw_sqls = []
+    payload_row_ids = []
+    orig_connect = mysql_reader.connect
+
+    def tracked_connect():
+        conn = orig_connect()
+        orig_exec = conn.execute
+
+        def tracked_exec(statement, params=None):
+            if hasattr(statement, "text") and SOURCE_COVERAGE_TABLE in statement.text:
+                raw_sqls.append(statement.text)
+                if params and "row_ids" in params:
+                    payload_row_ids.extend(params["row_ids"])
+            return orig_exec(statement, params)
+
+        conn.execute = tracked_exec
+        return conn
+
+    mysql_reader.connect = tracked_connect
+    actual = load_event_facts(mysql_reader, **load_kwargs)
+    assert actual == expected
+    assert any(
+        "FORCE INDEX (idx_pit_coverage_scope_rev_envelope)" in sql
+        and "MAX_EXECUTION_TIME(" in sql
+        for sql in raw_sqls
+    )
+    assert any(
+        "FORCE INDEX (PRIMARY)" in sql and "MAX_EXECUTION_TIME(" in sql
+        for sql in raw_sqls
+    )
+    # 12-rev chain loads only parent+head (revs 11, 12); 2-rev chain loads both (revs 1, 2).
+    assert set(payload_row_ids) == {
+        receipts["000001", 11].coverage_id,
+        receipts["000001", 12].coverage_id,
+        receipts["000002", 11].coverage_id,
+        receipts["000002", 12].coverage_id,
+    }
+
+    # Fail closed on corrupted head payload.
+    with engine.connect() as connection:
+        head_payload = connection.execute(
+            text(f"SELECT payload_json FROM {SOURCE_COVERAGE_TABLE} WHERE coverage_id=:cid"),
+            {"cid": receipts["000001", 12].coverage_id},
+        ).scalar_one()
+    head_frame = _mysql_compress_frame(head_payload.encode("utf-8"))
+    corrupt_reader = _mysql_seal_transport(
+        engine, corrupt=lambda frame: frame[:-1] if frame == head_frame else frame,
+    )
+    corrupt_result = load_event_facts(corrupt_reader, **load_kwargs)
+    assert corrupt_result.status_by_code == {"000001": PIT_DATA_BLOCKED, "000002": PIT_AVAILABLE}
+    assert corrupt_result.reason_by_code["000001"].startswith("PIT_EVENT_BAD_COVERAGE_CHAIN:")
+
+    # Fail closed on sequence gap in middle of the 12-rev chain.
+    with engine.begin() as connection:
+        connection.execute(text("DROP TRIGGER trg_pit_source_coverage_immutable_bd"))
+        connection.execute(
+            text(f"DELETE FROM {SOURCE_COVERAGE_TABLE} WHERE coverage_id=:cid"),
+            {"cid": receipts["000001", 5].coverage_id},
+        )
+    gap_result = load_event_facts(_mysql_seal_transport(engine), **load_kwargs)
+    assert gap_result.status_by_code == {"000001": PIT_DATA_BLOCKED, "000002": PIT_AVAILABLE}
+    assert gap_result.reason_by_code["000001"] == (
+        "PIT_EVENT_BAD_COVERAGE_CHAIN:PIT coverage chain has a sequence gap"
+    )
+    engine.dispose()

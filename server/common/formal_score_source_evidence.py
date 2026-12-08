@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import nullcontext
 from datetime import date, datetime, timedelta
 import json
 import re
+import threading
 from typing import Any
 
 from sqlalchemy import bindparam, text
@@ -23,6 +25,7 @@ from server.common.daily_delivery_control import (
 from server.common.pit_facts import (
     FINANCE_ATOMIC_BATCH_CODE,
     FINANCE_ATOMIC_BATCH_SOURCE,
+    _decode_coverage_payload,
     normalize_decision_at,
 )
 from server.common.release_data_readiness_contract import DAILY_RESULT_RECOVERY_DEPENDENCIES
@@ -35,6 +38,97 @@ _REQUIRED = tuple(sorted(DAILY_RESULT_RECOVERY_DEPENDENCIES[_TASK]))
 _MAX_TERMINAL_ATTEMPTS = 32
 _SHA40 = re.compile(r"[0-9a-f]{40}")
 _SHA64 = re.compile(r"[0-9a-f]{64}")
+_VERIFIED_FINANCE_SEAL_LOCK = threading.Lock()
+_VERIFIED_FINANCE_SEAL_ROOTS: OrderedDict[tuple[str, str, str], None] = OrderedDict()
+_VERIFIED_FINANCE_SEAL_CACHE_MAX = 64
+
+
+def _payload_batch_root_matches(raw_payload: str | None, seal_root: str) -> bool:
+    try:
+        payload = json.loads(raw_payload or "{}")
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(payload, Mapping):
+        return False
+    watermark = payload.get("watermark")
+    evidence = watermark.get("evidence") if isinstance(watermark, Mapping) else None
+    return isinstance(evidence, Mapping) and evidence.get("batch_root_sha256") == seal_root
+
+
+def verify_durable_finance_seal_row(
+    connection,
+    *,
+    seal_id: str,
+    seal_root: str,
+    target: str,
+    completed: datetime,
+) -> bool:
+    """Verify the immutable finance seal row without MySQL JSON_EXTRACT stalls."""
+    params = {
+        "coverage_id": seal_id,
+        "source": FINANCE_ATOMIC_BATCH_SOURCE,
+        "stock_code": FINANCE_ATOMIC_BATCH_CODE,
+        "target": target,
+        "completed": completed,
+        "batch_id": f"finance-atomic-{seal_root[:32]}",
+    }
+    if connection.dialect.name != "mysql":
+        row = connection.execute(text("""
+            SELECT coverage_id, payload_json FROM st_pit_source_coverage
+             WHERE coverage_id=:coverage_id AND fact_kind='finance' AND source=:source
+               AND stock_code=:stock_code AND coverage_status='COMPLETE'
+               AND result_count=0 AND window_start='1900-01-01' AND window_end=:target
+               AND known_at=:completed AND received_at=:completed AND covered_through_at=:completed
+               AND batch_id=:batch_id
+        """), params).mappings().one_or_none()
+        return row is not None and _payload_batch_root_matches(row.get("payload_json"), seal_root)
+
+    # Check in-row PK columns first; avoid MySQL JSON_EXTRACT on multi-MB JSON LOBs
+    # which runs in optimizer `preparing` state and bypasses MAX_EXECUTION_TIME.
+    row = connection.execute(text("""
+        SELECT /*+ MAX_EXECUTION_TIME(3000) */ coverage_id, watermark_hash
+          FROM st_pit_source_coverage
+         WHERE coverage_id=:coverage_id AND fact_kind='finance' AND source=:source
+           AND stock_code=:stock_code AND coverage_status='COMPLETE'
+           AND result_count=0 AND window_start='1900-01-01' AND window_end=:target
+           AND known_at=:completed AND received_at=:completed AND covered_through_at=:completed
+           AND batch_id=:batch_id
+    """), params).mappings().one_or_none()
+    if row is None:
+        return False
+    watermark_hash = str(row.get("watermark_hash") or "")
+    cache_key = (seal_id, watermark_hash, seal_root)
+    if watermark_hash:
+        with _VERIFIED_FINANCE_SEAL_LOCK:
+            if cache_key in _VERIFIED_FINANCE_SEAL_ROOTS:
+                _VERIFIED_FINANCE_SEAL_ROOTS.move_to_end(cache_key)
+                return True
+    packed = connection.execute(text("""
+        SELECT /*+ MAX_EXECUTION_TIME(15000) */
+               OCTET_LENGTH(payload_json) AS payload_json_bytes,
+               COMPRESS(payload_json) AS payload_json_compressed
+          FROM st_pit_source_coverage
+         WHERE coverage_id=:coverage_id
+    """), {"coverage_id": seal_id}).mappings().one_or_none()
+    if packed is None:
+        return False
+    try:
+        raw_payload = _decode_coverage_payload(
+            packed["payload_json_compressed"],
+            expected_bytes=packed["payload_json_bytes"],
+            stage="finance_seal_durable",
+        )
+    except ValueError:
+        return False
+    if not _payload_batch_root_matches(raw_payload, seal_root):
+        return False
+    if watermark_hash:
+        with _VERIFIED_FINANCE_SEAL_LOCK:
+            _VERIFIED_FINANCE_SEAL_ROOTS[cache_key] = None
+            _VERIFIED_FINANCE_SEAL_ROOTS.move_to_end(cache_key)
+            while len(_VERIFIED_FINANCE_SEAL_ROOTS) > _VERIFIED_FINANCE_SEAL_CACHE_MAX:
+                _VERIFIED_FINANCE_SEAL_ROOTS.popitem(last=False)
+    return True
 
 
 def _finance_seal_is_durable(connection, checkpoint: Mapping[str, Any], *, target: str,
@@ -62,22 +156,13 @@ def _finance_seal_is_durable(connection, checkpoint: Mapping[str, Any], *, targe
         or completed >= min(finished_at, stage_finished_at) + timedelta(seconds=1)
     ):
         return False
-    hint = "/*+ MAX_EXECUTION_TIME(3000) */ " if connection.dialect.name == "mysql" else ""
-    # The existing scheduler validator proved the complete seal. Read that
-    # exact immutable primary-key row and its original fact root again.
-    return connection.execute(text(f"""
-        SELECT {hint}coverage_id FROM st_pit_source_coverage
-         WHERE coverage_id=:coverage_id AND fact_kind='finance' AND source=:source
-           AND stock_code=:stock_code AND coverage_status='COMPLETE'
-           AND result_count=0 AND window_start='1900-01-01' AND window_end=:target
-           AND known_at=:completed AND received_at=:completed AND covered_through_at=:completed
-           AND batch_id=:batch_id
-           AND JSON_EXTRACT(payload_json,'$.watermark.evidence.batch_root_sha256')=JSON_EXTRACT(:root_json,'$')
-    """), {
-        "coverage_id": seal_id, "source": FINANCE_ATOMIC_BATCH_SOURCE, "stock_code": FINANCE_ATOMIC_BATCH_CODE,
-        "target": target, "completed": completed, "batch_id": f"finance-atomic-{seal_root[:32]}",
-        "root_json": json.dumps(seal_root),
-    }).scalar_one_or_none() == seal_id
+    return verify_durable_finance_seal_row(
+        connection,
+        seal_id=seal_id,
+        seal_root=seal_root,
+        target=target,
+        completed=completed,
+    )
 
 
 def _terminal_inputs(connection, *, trade_date: str, contract_sha: str, cutoff: datetime,
