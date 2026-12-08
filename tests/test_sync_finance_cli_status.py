@@ -1245,3 +1245,17 @@ def test_new_listing_empty_requires_stable_source_and_records_no_fact(
     ]) == 0
     assert captured[0]["listing_date"] == date(2026, 9, 1)
     assert captured[0]["disclosure_deadline"] == date(2026, 8, 31)
+
+
+def test_sync_finance_get_engine_bounds_large_seal_io_timeouts(monkeypatch):
+    captured = {}
+
+    def fake_create_batch_engine(**kwargs):
+        captured.update(kwargs)
+        return "engine"
+
+    monkeypatch.setattr(sync_finance, "create_batch_engine", fake_create_batch_engine)
+    assert sync_finance.get_engine() == "engine"
+    connect_args = captured["connect_args"]
+    assert connect_args["read_timeout"] >= 180
+    assert connect_args["write_timeout"] >= 60

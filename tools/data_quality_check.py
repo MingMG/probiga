@@ -683,22 +683,30 @@ def _bounded_acquisition_check(operation, timeout_seconds=8.0):
 
 
 def check_dividend_acquisition(engine: Engine, trade_date: str) -> CheckResult:
-    # Sort only lightweight PK/timestamp rows before reading manifest_json LOB.
-    hint = "/*+ MAX_EXECUTION_TIME(5000) */ " if engine.dialect.name == "mysql" else ""
-    row = _row(engine, f"""
-        SELECT {hint}s.observed_at,
-               JSON_EXTRACT(s.manifest_json, '$.collection.requested_code_count') AS requested,
-               JSON_EXTRACT(s.manifest_json, '$.collection.responded_code_count') AS responded,
-               JSON_EXTRACT(s.manifest_json, '$.collection.row_count') AS event_count,
-               JSON_EXTRACT(s.manifest_json, '$.collection.failure_count') AS failures
-        FROM sm_dividend_source_snapshot s
-        JOIN (
-            SELECT batch_id
-            FROM sm_dividend_source_snapshot
-            ORDER BY observed_at DESC
-            LIMIT 1
-        ) latest ON latest.batch_id = s.batch_id
+    # Split into two PK-scoped queries; a derived-table JOIN stalls in MySQL
+    # optimizer `statistics` across 15 MB manifest_json LOBs and ignores MAX_EXECUTION_TIME.
+    is_mysql = getattr(getattr(engine, "dialect", None), "name", "") == "mysql"
+    hint_fast = "/*+ MAX_EXECUTION_TIME(5000) */ " if is_mysql else ""
+    hint_lob = "/*+ MAX_EXECUTION_TIME(15000) */ " if is_mysql else ""
+    latest = _row(engine, f"""
+        SELECT {hint_fast}batch_id, observed_at
+        FROM sm_dividend_source_snapshot
+        ORDER BY observed_at DESC
+        LIMIT 1
     """)
+    row = dict(latest)
+    batch_id = row.get("batch_id")
+    if batch_id and _fmt_date(row.get("observed_at")) >= trade_date:
+        metrics = _row(engine, f"""
+            SELECT {hint_lob}
+                   JSON_EXTRACT(manifest_json, '$.collection.requested_code_count') AS requested,
+                   JSON_EXTRACT(manifest_json, '$.collection.responded_code_count') AS responded,
+                   JSON_EXTRACT(manifest_json, '$.collection.row_count') AS event_count,
+                   JSON_EXTRACT(manifest_json, '$.collection.failure_count') AS failures
+            FROM sm_dividend_source_snapshot
+            WHERE batch_id = :batch_id
+        """, {"batch_id": batch_id})
+        row.update(metrics)
     requested = int(row.get("requested") or 0)
     ok = (requested > 0 and int(row.get("responded") or 0) == requested
           and int(row.get("event_count") or 0) > 0 and row.get("failures") is not None

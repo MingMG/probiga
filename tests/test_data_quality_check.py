@@ -644,9 +644,16 @@ class DataQualityCheckTest(unittest.TestCase):
         result = data_quality_check.check_dividend_acquisition(eng, "2026-12-01")
         self.assertEqual(result.status, "PASS")
         self.assertEqual(int(result.details["event_count"]), 57205)
+        self.assertEqual(len(sqls), 2)
+        self.assertNotIn("JOIN", sqls[0])
+        self.assertNotIn("manifest_json", sqls[0])
+        self.assertIn("ORDER BY observed_at DESC", sqls[0])
+        self.assertIn("WHERE batch_id =", sqls[1])
+
+        sqls.clear()
+        stale = data_quality_check.check_dividend_acquisition(eng, "2026-12-02")
+        self.assertEqual(stale.status, "FAIL")
         self.assertEqual(len(sqls), 1)
-        self.assertIn("JOIN (", sqls[0])
-        self.assertIn("SELECT batch_id", sqls[0])
 
     def test_latest_day_count_for_index_minute_uses_indexed_fast_path(self):
         from sqlalchemy import create_engine, text
