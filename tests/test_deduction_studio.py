@@ -214,10 +214,11 @@ def test_deduction_store_runtime_dir_chunk_ingest_and_range_streaming(tmp_path: 
     )
     from server.common.qmt_linux_ingest_protocol import new_request_headers
 
-    job_root = tmp_path / "jobs"
+    acc_root = tmp_path / "data-acceptance"
     monkeypatch.delenv("PROBIGA_DEDUCTION_DIR", raising=False)
-    monkeypatch.setenv("PROBIGA_JOB_LOG_ROOT", str(job_root))
-    assert deduction_runtime_root() == job_root / "deduction_studio"
+    monkeypatch.setenv("PROBIGA_JOB_LOG_ROOT", str(tmp_path / "jobs"))
+    monkeypatch.setenv("PROBIGA_DATA_ACCEPTANCE_ROOT", str(acc_root))
+    assert deduction_runtime_root() == acc_root / "deduction_studio"
 
     plan = build_deduction_plan(_sample_data())
     plan_copy = json.loads(json.dumps(plan))
