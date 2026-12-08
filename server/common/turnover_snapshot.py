@@ -1398,12 +1398,17 @@ def collect_turnover_snapshot(
 
     errors: list[Exception] = []
     if worker_count == 1:
+        checkpoint_every = (
+            max(1, int(batch_every)) if int(batch_every) > 0 else len(pending_targets)
+        )
         for index, target in enumerate(pending_targets, start=1):
+            failed = False
             try:
                 captured_by_code[target.stock_code] = fetch_one(target)
             except Exception as exc:
                 errors.append(exc)
-            finally:
+                failed = True
+            if failed or index % checkpoint_every == 0 or index >= len(pending_targets):
                 checkpoint()
             if index >= len(pending_targets):
                 continue
@@ -1420,22 +1425,23 @@ def collect_turnover_snapshot(
         )
         for offset in range(0, len(pending_targets), batch_width):
             batch = tuple(pending_targets[offset : offset + batch_width])
-            with ThreadPoolExecutor(
-                max_workers=min(worker_count, len(batch)),
-                thread_name_prefix="turnover-f61",
-            ) as executor:
-                futures = {
-                    executor.submit(fetch_one, target): target
-                    for target in batch
-                }
-                for future in as_completed(futures):
-                    target = futures[future]
-                    try:
-                        captured_by_code[target.stock_code] = future.result()
-                    except Exception as exc:
-                        errors.append(exc)
-                    finally:
-                        checkpoint()
+            try:
+                with ThreadPoolExecutor(
+                    max_workers=min(worker_count, len(batch)),
+                    thread_name_prefix="turnover-f61",
+                ) as executor:
+                    futures = {
+                        executor.submit(fetch_one, target): target
+                        for target in batch
+                    }
+                    for future in as_completed(futures):
+                        target = futures[future]
+                        try:
+                            captured_by_code[target.stock_code] = future.result()
+                        except Exception as exc:
+                            errors.append(exc)
+            finally:
+                checkpoint()
             if (
                 offset + len(batch) < len(pending_targets)
                 and batch_pause_seconds > 0
