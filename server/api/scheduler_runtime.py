@@ -7482,10 +7482,14 @@ class _WindowsSchedulerLease:
     MAX_STARTUP_SECONDS = 180.0
     MAX_ATTEMPTS = 2
     # A reason outside this set proves this process no longer owns the lease and
-    # is fatal on first occurrence.  A cycle that merely overran its own budget
-    # proves only that the attempt was slow, so it is retried while the window
-    # granted by the last successful renew can still cover another attempt.
-    RETRYABLE_CYCLE_REASONS = frozenset({"scheduler_lease_cycle_deadline_exceeded"})
+    # is fatal on first occurrence.  Cycle deadline overruns and transient read
+    # timeouts during activation/readback prove only that the attempt was slow,
+    # so they are retried while the window granted by the last renew remains.
+    RETRYABLE_CYCLE_REASONS = frozenset({
+        "scheduler_lease_cycle_deadline_exceeded",
+        "scheduler_lease_identity_unavailable:['heartbeat_read_failed']",
+        "scheduler_lease_activation_unavailable:qmt_release_activation_check_failed:OperationalError",
+    })
 
     def __init__(self, stop_event: threading.Event):
         self.stop_event = stop_event
@@ -7784,6 +7788,9 @@ class _WindowsSchedulerLease:
         self.deadline = began + self.cycle_seconds
         if startup_deadline is not None:
             self.deadline = min(self.deadline, startup_deadline)
+        elif not initial and not registration_probe and self.authorized_until > 0:
+            # Never allow a renewal retry to overrun the last granted lease window.
+            self.deadline = min(self.deadline, self.authorized_until)
         self._begin_cycle_evidence(began, initial=initial, registration_probe=registration_probe)
         self._cycle_expired.clear()
         try:
@@ -7892,7 +7899,7 @@ class _WindowsSchedulerLease:
                     # in-flight jobs while the DB lease still named this process.
                     if (reason not in self.RETRYABLE_CYCLE_REASONS
                             or attempt + 1 == self.MAX_ATTEMPTS
-                            or time.monotonic() + self.cycle_seconds >= self.authorized_until):
+                            or time.monotonic() >= self.authorized_until):
                         self._lose(reason)
                         return
                     self.verified.clear()
@@ -7901,7 +7908,7 @@ class _WindowsSchedulerLease:
                 except Exception as exc:
                     self.verified.clear()
                     if (attempt + 1 == self.MAX_ATTEMPTS
-                            or time.monotonic() + self.cycle_seconds >= self.authorized_until):
+                            or time.monotonic() >= self.authorized_until):
                         self._lose(f"scheduler_lease_transport_failed:{type(exc).__name__}")
                         return
                     if self.done.wait(min(1.0, self.interval_seconds)) or self.stop_event.is_set():

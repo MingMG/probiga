@@ -2335,7 +2335,7 @@ def main(argv: list[str] | None = None, *, premarket_source: bool = False) -> in
                 ).strip().lower()
                 execution_origin = QMT_ANNOUNCEMENT_SCHEDULER_RECOVERY_ORIGIN
         if args.recover_missing_historical or manual_research or premarket_source:
-            engine = create_tool_engine(connect_args={"connect_timeout": 8, "read_timeout": 45, "write_timeout": 45})
+            engine = create_tool_engine(connect_args={"connect_timeout": 8, "read_timeout": 120, "write_timeout": 120})
         else:
             engine = create_tool_engine()
         if historical_modes:

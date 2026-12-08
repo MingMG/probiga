@@ -407,7 +407,7 @@ def main(argv: list[str] | None = None) -> int:
 
     load_project_env()
     engine = create_pooled_engine(get_minute_mysql_url(), pool_size=2, max_overflow=0,
-        pool_timeout=10, connect_args={"connect_timeout": 8, "read_timeout": 45, "write_timeout": 45})
+        pool_timeout=10, connect_args={"connect_timeout": 8, "read_timeout": 120, "write_timeout": 120})
     if args.latest_session:
         latest = authoritative_closed_trade_date(engine)
         start = end = dt.date.fromisoformat(latest)

@@ -157,6 +157,10 @@ from server.common.versioned_strategy_config import (
     privileged_seed_versioned_strategy_configs,
     validate_versioned_strategy_runtime,
 )
+from server.db.concept_market_schema import (
+    privileged_migrate_concept_market_trade_date_indexes,
+    validate_concept_market_trade_date_runtime,
+)
 from server.db.formal_analysis_schema import (
     privileged_migrate_formal_analysis_schema,
     validate_formal_analysis_runtime_schema,
@@ -244,6 +248,7 @@ _MIGRATIONS: tuple[tuple[str, SchemaCallable], ...] = (
     ("qmt_audit", privileged_migrate_audit_schema),
     ("notice", privileged_migrate_notice_tables),
     ("minute_flow_trade_date", privileged_migrate_minute_flow_trade_date),
+    ("concept_market_trade_date", privileged_migrate_concept_market_trade_date_indexes),
 )
 
 _SEEDS: tuple[tuple[str, SchemaCallable], ...] = (
@@ -293,6 +298,7 @@ _VALIDATORS: tuple[tuple[str, SchemaCallable], ...] = (
     ("qmt_audit", validate_audit_schema),
     ("notice", validate_notice_runtime_schema),
     ("minute_flow_trade_date", validate_minute_flow_trade_date_runtime),
+    ("concept_market_trade_date", validate_concept_market_trade_date_runtime),
 )
 
 _RECOVERY_PLANNERS: tuple[tuple[str, SchemaCallable], ...] = (
