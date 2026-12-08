@@ -2203,3 +2203,36 @@ def test_turnover_checkpoints_once_per_batch_not_per_stock() -> None:
         )
         assert len(run.rows) == len(targets)
         assert checkpoint_counts == [len(targets)]
+
+
+def test_turnover_live_fetch_tolerates_bounded_http_clock_skew_and_blocks_excess(monkeypatch) -> None:
+    engine = _engine()
+    target = _targets(engine)[0]
+    raw_body = _raw_payload(target.stock_code)
+    local_now = datetime(2026, 8, 27, 18, 40, 0, 500000)
+
+    def make_collector(http_date_header: str):
+        header = f"HTTP/1.1 200 OK\r\nDate: {http_date_header}\r\n\r\n".encode("iso-8859-1")
+
+        def fake_run(*_args, **_kwargs):
+            return SimpleNamespace(returncode=0, stdout=header + raw_body, stderr=b"")
+
+        monkeypatch.setattr(turnover_module.subprocess, "run", fake_run)
+        return turnover_module.PinnedCurlEastmoneyTurnoverCollector(
+            now=lambda: local_now,
+        )
+
+    # 1s ahead HTTP Date on live capture (decision_at=None) succeeds and keeps exact provider_http_at.
+    collector_1s = make_collector("Thu, 27 Aug 2026 10:40:01 GMT")
+    row = collector_1s.fetch(target, decision_at=None)
+    assert row.provider_http_at == datetime(2026, 8, 27, 18, 40, 1)
+    assert row.captured_at == local_now
+
+    # Explicit decision_at still fails closed on the same 1s future HTTP Date.
+    with pytest.raises(TurnoverSnapshotBlocked, match="captured after decision cutoff"):
+        collector_1s.fetch(target, decision_at=local_now)
+
+    # Excessive skew (>5s) still fails closed even on live capture.
+    collector_10s = make_collector("Thu, 27 Aug 2026 10:40:10 GMT")
+    with pytest.raises(TurnoverSnapshotBlocked, match="captured after decision cutoff"):
+        collector_10s.fetch(target, decision_at=None)
