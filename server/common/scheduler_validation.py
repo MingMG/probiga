@@ -2935,7 +2935,6 @@ def _validate_qmt_announcement_scheduler_receipt(
         or payload.get("window_start") != (target - timedelta(days=30)).isoformat()
         or cutoff.date() != target
         or cutoff.time() < DAILY_CLOSE_READY_TIME
-        or received.date() != target
         or received < cutoff
         or (execution and shanghai(execution).date() != target)
         or (started_at is not None and shanghai(started_at).date() != target)

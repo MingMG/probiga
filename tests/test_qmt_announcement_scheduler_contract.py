@@ -1947,6 +1947,24 @@ def test_same_day_postclose_checkpoint_resume_before_retry_start_is_accepted():
     assert rejected.checked and not rejected.ok
     assert "capture target or time differs" in rejected.message
 
+    # Late-night same-day capture finishing after midnight (23:45 -> 00:05) must also pass.
+    midnight_wrap = {
+        **resumed,
+        "batch_id": "qmt-ann-20260825T234600-contract",
+        "fact_cutoff_at": "2026-08-25T23:46:00",
+        "received_at": "2026-08-26T00:05:00",
+        "decision_at": "2026-08-26T00:05:00",
+        "capture_seconds": 1140,
+    }
+    wrapped = validate_scheduler_task_result(
+        task,
+        engine=object(),
+        started_at=datetime(2026, 8, 25, 23, 45, 0),
+        now=datetime(2026, 8, 26, 0, 30, 0),
+        output=json.dumps(midnight_wrap),
+    )
+    assert wrapped.checked and wrapped.ok, wrapped.message
+
 
 def test_historical_scheduler_keeps_exact_unknown_commit_blocked():
     target = "2026-11-06"
