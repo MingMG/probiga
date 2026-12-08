@@ -102,3 +102,17 @@ def test_retained_path_rejects_mutable_or_indirect_artifact(kind, owner, mode, l
 def test_retained_runtime_requires_canonical_build_before_filesystem(build):
     with pytest.raises(RuntimeError, match="build is invalid"):
         bootstrap._retained_contract_runtime(build)
+
+
+def test_reader_allows_cold_no_bytecode_import_budget(monkeypatch):
+    seen_timeouts: list[int] = []
+    monkeypatch.setattr(bootstrap, "_require_activation_grant_root", lambda: None)
+    monkeypatch.setattr(bootstrap, "_retained_contract_runtime", lambda build: (Path("."), Path(sys.executable), {}))
+
+    def capture(*_args, **kwargs):
+        seen_timeouts.append(kwargs["timeout"])
+        return SimpleNamespace(stdout=json.dumps(seal(PRIOR)))
+
+    monkeypatch.setattr(bootstrap.subprocess, "run", capture)
+    assert bootstrap._read_retained_contract_seal(PRIOR) == seal(PRIOR)
+    assert seen_timeouts == [300]

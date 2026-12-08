@@ -1312,7 +1312,7 @@ def _retained_contract_runtime(build_sha: str) -> tuple[Path, Path, dict[str, st
 
     def inspect(*args: str) -> str:
         result = subprocess.run(git + list(args), env=env, stdin=subprocess.DEVNULL,
-                                capture_output=True, timeout=30, check=True)
+                                capture_output=True, timeout=60, check=True)
         return result.stdout.decode("utf-8", errors="strict").strip()
 
     if inspect("rev-parse", "HEAD") != build_sha:
@@ -1364,9 +1364,10 @@ def _read_retained_contract_seal(build_sha: str) -> dict[str, Any]:
     _require_activation_grant_root()
     try:
         code, python, env = _retained_contract_runtime(build_sha)
+        # Isolated -B imports of strategy_governance on cold page cache can take ~90s under load.
         result = subprocess.run([str(python), "-I", "-B", "-", str(code), build_sha],
                                 input=_RETAINED_SEAL_READER, text=True, encoding="utf-8",
-                                env=env, cwd=code, capture_output=True, timeout=120, check=True)
+                                env=env, cwd=code, capture_output=True, timeout=300, check=True)
         if len(result.stdout.encode("utf-8")) > 16384:
             raise ValueError("oversized seal")
         seal = json.loads(result.stdout)
