@@ -879,6 +879,213 @@
         document.body.removeChild(a);
         URL.revokeObjectURL(url);
     };
+    window.openDeductionVideo = function(d) {
+        fetch('/api/hot-data/daily-review/deduction/video?review_date=' + encodeURIComponent(d || ''))
+            .then(function(r) { return r.json(); })
+            .then(function(res) {
+                if (!res || !res.has_video || !res.video_url) {
+                    if (typeof window.switchTab === 'function') {
+                        window.switchTab('review-deduction');
+                    } else {
+                        alert('视频暂未发布：' + ((res && (res.detail || res.error)) || '请稍候或前往“复盘演绎与视频”页面查看交互看板'));
+                    }
+                    return;
+                }
+                var body = '<div style="display:flex;flex-direction:column;gap:12px">'
+                    + '<video controls autoplay style="width:100%;max-height:70vh;border-radius:10px;background:#000" src="' + escAttr(res.video_url) + '"></video>'
+                    + '<div style="display:flex;justify-content:space-between;align-items:center;font-size:12.5px;color:#cbd5e1">'
+                    + '<span>日期：' + escHtml(res.trade_date || d) + ' · 大小：' + ((Number(res.mp4_bytes || 0) / 1048576).toFixed(2)) + ' MB</span>'
+                    + '<a href="' + escAttr(res.video_url) + '" download="deduction_' + escAttr(res.trade_date || d) + '.mp4" style="padding:6px 14px;border-radius:6px;background:#1a73e8;color:#fff;text-decoration:none;font-weight:600">下载 MP4</a>'
+                    + '</div></div>';
+                var titleEl = document.getElementById('alistModalTitle');
+                var bodyEl = document.getElementById('alistModalBody');
+                var overlay = document.getElementById('alistModal');
+                if (titleEl && bodyEl && overlay) {
+                    titleEl.textContent = '客观复盘演绎视频 | ' + (res.trade_date || d);
+                    bodyEl.innerHTML = body;
+                    overlay.classList.add('open');
+                } else {
+                    window.open(res.video_url, '_blank');
+                }
+            })
+            .catch(function(err) { alert('请求视频失败：' + (err.message || err)); });
+    };
+    window.selectDeductionDate = function(targetDate, forceRefresh) {
+        var picker = el('datePicker');
+        if (picker && targetDate) picker.value = targetDate;
+        var container = el('tab-review-deduction');
+        if (container) return loadReviewDeductionPage(targetDate || (picker ? picker.value : ''), container, { refresh: !!forceRefresh });
+    };
+    window.generateDeductionVideoForDate = function(targetDate) {
+        var box = el('deductionVideoStatusBox');
+        if (box) box.innerHTML = '<div class="loading" style="padding:14px"><span class="spinner"></span> 正在本地渲染语音与 1080p 视频，约需 30-90 秒…</div>';
+        fetchJsonWithTimeout('/daily-review/deduction/video?review_date=' + encodeURIComponent(targetDate || '') + '&force=true', 240000)
+            .then(function(res) {
+                var container = el('tab-review-deduction');
+                if (container) return loadReviewDeductionPage(res.trade_date || targetDate, container, {});
+            })
+            .catch(function(err) {
+                if (box) box.innerHTML = '<div style="padding:12px;border:1px solid #991b1b;background:#450a0a;border-radius:8px;color:#fecaca;font-size:13px">生成失败：' + escHtml(err && err.message ? err.message : String(err)) + '</div>';
+            });
+    };
+    window.toggleDeductionIframeHeight = function(btn) {
+        var frame = document.getElementById('deductionEmbedFrame');
+        if (!frame) return;
+        var expanded = frame.dataset.expanded === '1';
+        frame.style.height = expanded ? '780px' : '1160px';
+        frame.dataset.expanded = expanded ? '0' : '1';
+        if (btn) btn.textContent = expanded ? '⤢ 增高视口' : '⤡ 标准高度';
+    };
+    function _fmtDeductionDuration(sec) {
+        var s = Math.round(Number(sec || 0));
+        if (!s || !isFinite(s)) return '—';
+        var m = Math.floor(s / 60);
+        var r = s % 60;
+        return m + '分' + (r < 10 ? '0' + r : r) + '秒';
+    }
+    function _renderReviewDeductionPage(container, data, requestedDate) {
+        var tradeDate = String(data.trade_date || requestedDate || '').slice(0, 10);
+        var video = data.video || {};
+        var hasVideo = !!(video.has_video && video.video_url);
+        var caps = data.capabilities || {};
+        var summary = data.summary || {};
+        var indices = data.indices || {};
+        var shIdx = indices['000001'] || {};
+        var slides = Array.isArray(data.slides) ? data.slides : [];
+        var watchItems = Array.isArray(data.watch_items) ? data.watch_items : [];
+        var counterList = Array.isArray(data.counter_evidence) ? data.counter_evidence : [];
+        var datesList = Array.isArray(data.available_dates) ? data.available_dates : [];
+        var cacheBust = encodeURIComponent(video.video_sha256 || video.generated_at || tradeDate || '');
+        var htmlUrl = '/api/hot-data/daily-review/deduction?review_date=' + encodeURIComponent(tradeDate) + '&format=html';
+        var videoSrc = hasVideo ? (video.video_url + '&v=' + cacheBust) : '';
+
+        var h = '';
+        // 顶部操作栏
+        h += '<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px">';
+        h += '<div><div style="font-size:18px;font-weight:700;color:#f8fafc">🎬 每日客观复盘演绎与视频 | ' + escHtml(tradeDate || '最新') + '</div>';
+        h += '<div style="font-size:12px;color:#94a3b8;margin-top:2px">客观量化证据驱动（方案 A 交互看板 + 方案 C 自动播报视频） · 无主观臆测</div></div>';
+        h += '<div style="display:flex;gap:8px;flex-wrap:wrap">';
+        h += '<button onclick="selectDeductionDate(\'' + escAttr(tradeDate) + '\', true)" style="padding:6px 12px;border:1px solid #334155;border-radius:6px;background:#1e293b;color:#e2e8f0;cursor:pointer;font-size:12px">🔄 刷新看板数据</button>';
+        h += '<a href="' + escAttr(htmlUrl) + '" target="_blank" style="padding:6px 12px;border:1px solid #14b8a6;border-radius:6px;background:#0f766e;color:#ecfeff;text-decoration:none;font-size:12px;font-weight:600">⛶ 全屏独立看板</a>';
+        if (hasVideo) {
+            h += '<a href="' + escAttr(video.video_url) + '" download="deduction_' + escAttr(tradeDate) + '.mp4" style="padding:6px 12px;border:1px solid #38bdf8;border-radius:6px;background:#0369a1;color:#f0f9ff;text-decoration:none;font-size:12px;font-weight:600">⬇ 下载 MP4 (' + ((Number(video.mp4_bytes || 0) / 1048576).toFixed(1)) + ' MB)</a>';
+        }
+        if (video.has_srt && video.srt_url) {
+            h += '<a href="' + escAttr(video.srt_url) + '" download="deduction_' + escAttr(tradeDate) + '.srt" style="padding:6px 12px;border:1px solid #475569;border-radius:6px;background:#0f172a;color:#cbd5e1;text-decoration:none;font-size:12px">⬇ SRT 字幕</a>';
+        }
+        if (caps.can_render_video) {
+            h += '<button onclick="generateDeductionVideoForDate(\'' + escAttr(tradeDate) + '\')" style="padding:6px 12px;border:1px solid #6366f1;border-radius:6px;background:#312e81;color:#e0e7ff;cursor:pointer;font-size:12px">⚡ 本地重编视频</button>';
+        }
+        h += '<button onclick="switchTab(\'review\')" style="padding:6px 12px;border:1px solid #334155;border-radius:6px;background:#111827;color:#93c5fd;cursor:pointer;font-size:12px">📋 文字复盘</button>';
+        h += '</div></div>';
+
+        if (data.fallback) {
+            h += '<div style="margin-bottom:12px;padding:9px 12px;border:1px solid #854d0e;background:#422006;color:#fde68a;border-radius:8px;font-size:12px">请求日期 ' + escHtml(data.requested_date || requestedDate) + ' 暂无闭市复盘记录，当前自动展示最近已收盘交易日 ' + escHtml(tradeDate) + '。</div>';
+        }
+
+        // 日期快速切换条
+        if (datesList.length) {
+            h += '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:14px;padding:8px 12px;border:1px solid #1e293b;border-radius:8px;background:#0f172a">';
+            h += '<span style="font-size:12px;color:#94a3b8;margin-right:4px">近期交易日:</span>';
+            datesList.slice(0, 14).forEach(function(item) {
+                var dt = String(item.trade_date || '');
+                var active = dt === tradeDate;
+                var badge = item.has_video ? '🎬' : '📊';
+                var bg = active ? '#1d4ed8' : (item.has_video ? '#064e3b' : '#1e293b');
+                var bd = active ? '#60a5fa' : (item.has_video ? '#10b981' : '#334155');
+                var fg = active ? '#ffffff' : (item.has_video ? '#a7f3d0' : '#cbd5e1');
+                h += '<button onclick="selectDeductionDate(\'' + escAttr(dt) + '\', false)" style="padding:4px 9px;border-radius:6px;border:1px solid ' + bd + ';background:' + bg + ';color:' + fg + ';cursor:pointer;font-size:12px">' + badge + ' ' + escHtml(dt.slice(5)) + '</button>';
+            });
+            h += '<span style="margin-left:auto;font-size:11px;color:#64748b">🎬=含视频与看板 · 📊=交互式看板</span></div>';
+        }
+
+        // 4 个客观核心指标卡
+        var shChg = shIdx.change_pct != null ? Number(shIdx.change_pct).toFixed(2) + '%' : '—';
+        var medPct = summary.median_pct != null ? Number(summary.median_pct).toFixed(2) + '%' : '—';
+        var upCov = summary.up_coverage_pct != null ? Number(summary.up_coverage_pct).toFixed(1) + '%' : '—';
+        var amtVal = summary.sh_sz_trillion != null ? Number(summary.sh_sz_trillion).toFixed(2) + '万亿' : '—';
+        var amtDiff = summary.amt_diff_pct != null ? ((Number(summary.amt_diff_pct) >= 0 ? '+' : '') + Number(summary.amt_diff_pct).toFixed(1) + '%') : '—';
+        var prevMean = summary.prev_strength_mean_pct != null ? Number(summary.prev_strength_mean_pct).toFixed(2) + '%' : '—';
+        h += '<div class="stats-bar" style="margin-bottom:14px">';
+        h += card('上证 / 全A中位数', shChg + ' / ' + medPct, Number(summary.median_pct || 0) >= 0 ? 'red' : 'green');
+        h += card('上涨覆盖率 (涨/跌极值)', upCov + ' (' + escHtml(summary.ext_up || 0) + '/' + escHtml(summary.ext_dn || 0) + ')', 'blue');
+        h += card('两市总成交 (较前日)', amtVal + ' (' + amtDiff + ')', 'gold');
+        h += card('昨日强势今日溢价', prevMean + ' (红盘' + escHtml(summary.prev_strength_pos_pct || '—') + '%)', Number(summary.prev_strength_mean_pct || 0) >= 0 ? 'red' : 'green');
+        h += '</div>';
+
+        // 方案 C 视频播放器 + 客观讲稿/观察锚
+        h += '<div style="display:grid;grid-template-columns:minmax(0,1.6fr) minmax(300px,1fr);gap:14px;margin-bottom:16px">';
+        h += '<div style="background:#0f172a;border:1px solid #1e293b;border-radius:12px;padding:14px">';
+        h += '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px"><span style="font-size:14px;font-weight:700;color:#e2e8f0">🎥 方案 C · 每日复盘视频播放器 (1080p MP4)</span>';
+        h += '<span style="font-size:11px;padding:3px 8px;border-radius:999px;' + (hasVideo ? 'background:#064e3b;color:#6ee7b7' : 'background:#422006;color:#fde68a') + '">' + (hasVideo ? '已就绪 · ' + _fmtDeductionDuration(video.duration_seconds) : '等待视频同步') + '</span></div>';
+        h += '<div id="deductionVideoStatusBox">';
+        if (hasVideo) {
+            h += '<video id="deductionVideoPlayer" controls preload="metadata" playsinline style="width:100%;max-height:460px;border-radius:10px;background:#020617;border:1px solid #334155" src="' + escAttr(videoSrc) + '"></video>';
+            h += '<div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-top:8px;font-size:12px;color:#94a3b8">';
+            h += '<span>配音: ' + escHtml(video.voice || 'zh-CN-YunxiNeural') + ' · 时长: ' + escHtml(_fmtDeductionDuration(video.duration_seconds)) + ' · 大小: ' + ((Number(video.mp4_bytes || 0) / 1048576).toFixed(2)) + ' MB</span>';
+            h += '<span>生成时间: ' + escHtml(String(video.generated_at || '').replace('T', ' ').slice(0, 19) || '—') + (video.generator_host ? (' · 工位: ' + escHtml(video.generator_host)) : '') + '</span></div>';
+        } else {
+            h += '<div style="padding:28px 18px;border:1px dashed #334155;border-radius:10px;background:#020617;text-align:center;color:#94a3b8">';
+            h += '<div style="font-size:15px;font-weight:600;color:#e2e8f0;margin-bottom:6px">当日复盘 MP4 视频暂未发布</div>';
+            h += '<div style="font-size:12.5px;line-height:1.7">交易日 18:45 与 19:50 由视频工位自动渲染语音、图表并同步到本站；下方「方案 A 交互式客观演绎看板」已根据最新数据库事实实时就绪。</div>';
+            if (caps.can_render_video) {
+                h += '<button onclick="generateDeductionVideoForDate(\'' + escAttr(tradeDate) + '\')" style="margin-top:12px;padding:7px 16px;border:none;border-radius:6px;background:#2563eb;color:#fff;cursor:pointer;font-size:12.5px;font-weight:600">立即生成当日 MP4 视频</button>';
+            }
+            h += '</div>';
+        }
+        h += '</div></div>';
+
+        // 右侧: 6 节口播大纲 & 次日 3 项验证观察锚
+        h += '<div style="background:#0f172a;border:1px solid #1e293b;border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:10px;max-height:540px;overflow-y:auto">';
+        h += '<div style="font-size:14px;font-weight:700;color:#e2e8f0">🧭 客观讲稿大纲与明日观察锚</div>';
+        slides.forEach(function(s) {
+            h += '<details style="border:1px solid #1e293b;border-radius:8px;padding:8px 10px;background:#111827"><summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:#bae6fd">' + escHtml(s.tag || ('0' + s.index)) + ' · ' + escHtml(s.title || '') + '</summary>';
+            h += '<div style="margin-top:6px;font-size:12px;line-height:1.65;color:#cbd5e1">' + escHtml(s.narration || '') + '</div></details>';
+        });
+        if (watchItems.length) {
+            h += '<div style="border-top:1px solid #1e293b;padding-top:8px"><div style="font-size:12.5px;font-weight:700;color:#fbbf24;margin-bottom:6px">次日验证观察锚</div>';
+            watchItems.forEach(function(w) {
+                h += '<div style="font-size:12px;color:#cbd5e1;margin-bottom:5px;line-height:1.55">• <strong>' + escHtml(w.name || '') + '</strong>: ' + escHtml(w.confirm || '') + ' / 证伪: ' + escHtml(w.invalidate || '') + '</div>';
+            });
+            h += '</div>';
+        }
+        if (counterList.length) {
+            h += '<div style="border-top:1px solid #1e293b;padding-top:8px"><div style="font-size:12.5px;font-weight:700;color:#f87171;margin-bottom:6px">反证与数据边界</div>';
+            counterList.forEach(function(ce) {
+                h += '<div style="font-size:12px;color:#fca5a5;margin-bottom:4px;line-height:1.5">• ' + escHtml(ce) + '</div>';
+            });
+            h += '</div>';
+        }
+        h += '</div></div>';
+
+        // 方案 A 交互式看板内嵌区
+        h += '<div style="background:#0f172a;border:1px solid #1e293b;border-radius:12px;padding:14px">';
+        h += '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px">';
+        h += '<span style="font-size:14px;font-weight:700;color:#e2e8f0">📊 方案 A · 交互式 6 页客观复盘演绎看板（支持切换/平铺全览与个股走势图）</span>';
+        h += '<div style="display:flex;gap:8px"><button onclick="toggleDeductionIframeHeight(this)" style="padding:5px 10px;border:1px solid #334155;border-radius:6px;background:#1e293b;color:#cbd5e1;cursor:pointer;font-size:12px">⤢ 增高视口</button>';
+        h += '<a href="' + escAttr(htmlUrl) + '" target="_blank" style="padding:5px 10px;border:1px solid #14b8a6;border-radius:6px;background:#0f766e;color:#ecfeff;text-decoration:none;font-size:12px">新标签页打开</a></div></div>';
+        h += '<iframe id="deductionEmbedFrame" src="' + escAttr(htmlUrl) + '" title="每日客观复盘演绎看板" style="width:100%;height:780px;border:1px solid #1e293b;border-radius:10px;background:#0b1326" loading="eager"></iframe>';
+        h += '</div>';
+
+        container.innerHTML = h;
+    }
+    function loadReviewDeductionPage(d, c, options) {
+        var qs = '?review_date=' + encodeURIComponent(d || '');
+        if (options && options.refresh) qs += '&refresh=1';
+        return fetchJsonWithTimeout('/daily-review/deduction' + qs, 60000).then(function(res) {
+            if (!res || res.error) {
+                c.innerHTML = '<div class="loading" style="color:#e74c3c">⚠️ 读取客观复盘演绎失败: ' + escHtml((res && (res.error || res.detail)) || '未知错误') + '</div>';
+                return;
+            }
+            if (res.trade_date && el('datePicker') && !res.fallback) {
+                el('datePicker').value = String(res.trade_date).slice(0, 10);
+            }
+            _renderReviewDeductionPage(c, res, d);
+            setStatus('复盘演绎与视频已加载 | ' + (res.trade_date || d || ''));
+        }).catch(function(err) {
+            c.innerHTML = '<div style="padding:18px 20px;background:#2b1115;border:1px solid #7f1d1d;border-radius:8px;color:#fecaca"><div style="font-weight:700;margin-bottom:6px">复盘演绎与视频加载失败</div><div style="font-size:13px">' + escHtml(err && err.message ? err.message : String(err)) + '</div></div>';
+        });
+    }
     window.exportReview = function(d) {
         fetch('/api/hot-data/daily-review/export?review_date=' + encodeURIComponent(d))
             .then(function(r) { return r.json(); })
@@ -7874,6 +8081,9 @@
         'weekly-strategy': function (d, c) {
             return window.renderWeeklyStrategy(c, fetchJsonWithTimeout, escHtml);
         },
+        'review-deduction': function (d, c, options) {
+            return loadReviewDeductionPage(d, c, options);
+        },
         'early-briefing': function (d, c) {
             apiGet('/daily-review/quant?review_date=' + d).then(function (quantRes) {
                 quantRes = quantRes || {};
@@ -7974,6 +8184,8 @@
                     if (hasMorning) {
                         html += '<button onclick="switchTab(\'early-briefing\')" style="padding:6px 14px;border:1px solid #334155;border-radius:6px;background:#1e293b;color:#93c5fd;cursor:pointer;font-size:12px">查看次日早报（' + escHtml(morning.next_trade_date) + '）</button>';
                     }
+                    html += '<button onclick="switchTab(\'review-deduction\')" style="padding:6px 14px;border:1px solid #38bdf8;border-radius:6px;background:#0369a1;color:#f0f9ff;cursor:pointer;font-size:12px;font-weight:600">🎬 演绎与视频专页</button>';
+                    html += '<a href="/api/hot-data/daily-review/deduction?review_date=' + escAttr(reviewDate) + '&format=html" target="_blank" style="padding:6px 14px;border:1px solid #14b8a6;border-radius:6px;background:#0f766e;color:#ecfeff;text-decoration:none;font-size:12px;font-weight:600">📊 独立看板</a>';
                     html += '<button onclick="exportReview(\'' + escAttr(reviewDate) + '\')" style="padding:6px 14px;border:none;border-radius:6px;background:#1a73e8;color:#fff;cursor:pointer;font-size:12px">导出 Markdown</button></div></div>';
                     if (quantRes.fallback) {
                         html += '<div style="margin-bottom:12px;padding:9px 12px;border:1px solid #854d0e;background:#422006;color:#fde68a;border-radius:6px;font-size:12px">请求日 ' + escHtml(quantRes.requested_date || d) + ' 暂无量化复盘，当前显示最近可发布日 ' + escHtml(reviewDate) + '。</div>';
@@ -9042,6 +9254,7 @@
             {id:'qmt-strategy-results', icon:'◫', label:'QMT每日模拟'}
         ]},
         {id:'reports', group:'复盘、早报与日志', items:[
+            {id:'review-deduction', icon:'🎬', label:'复盘演绎与视频'},
             {id:'weekly-strategy', icon:'◫', label:'周度策略'}
         ]},
         {id:'ai', group:'AI 问答', items:[

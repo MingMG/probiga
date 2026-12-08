@@ -29,6 +29,7 @@
                 { id: 'trading-day', label: '今日看盘', keywords: '看盘 阶段 观察' },
                 { id: 'command', label: '智能决策', keywords: '决策 指挥' },
                 { id: 'review', label: '每日复盘', keywords: '复盘 盘后' },
+                { id: 'review-deduction', label: '复盘演绎与视频', keywords: '复盘 演绎 视频 复盘视频 每日演绎 看板 客观复盘' },
                 { id: 'market-outlook', label: '明日推演', keywords: '推演 次日 预判' },
                 { id: 'weekly-strategy', label: '周度策略', keywords: '周报 周策略' }
             ]

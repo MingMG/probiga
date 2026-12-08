@@ -149,11 +149,26 @@ def _optional_interpretation(engine, digest, *, kind, target, context, now):
         return None
 
 
+def _refresh_deduction_dashboard_cache(engine, target: str) -> None:
+    """Keep Option A interactive deduction dashboard pre-warmed whenever daily_review runs."""
+    try:
+        from biz.review.deduction_data import build_deduction_plan, collect_deduction_data
+        from biz.review.deduction_store import save_html_artifact_cache
+        from biz.review.deduction_studio import render_deduction_html
+
+        data = collect_deduction_data(engine, target)
+        plan = build_deduction_plan(data)
+        save_html_artifact_cache(plan, render_deduction_html(plan))
+    except Exception as exc:
+        log.warning("Review %s deduction dashboard cache skipped: %s", target, str(exc)[:240])
+
+
 def publish_review(engine, target, *, force=False):
     existing = load_digest(engine, target, required=False)
     if existing and existing["publish_status"] == "ready" and not force:
         assert_digest(existing, target)
         if existing["factor_validation_json"].get("market_decision"):
+            _refresh_deduction_dashboard_cache(engine, target)
             return existing
     else:
         result = generate_quant_digest(engine, target, persist=False)
@@ -188,10 +203,14 @@ def publish_review(engine, target, *, force=False):
         )
     except (RuntimeError, ValueError, SQLAlchemyError) as exc:
         log.warning("Review %s facts published; Codex inputs unavailable: %s", target, str(exc)[:300])
+        _refresh_deduction_dashboard_cache(engine, target)
         return existing
     if interpretation:
         _update_report(engine, existing, review=interpretation)
-        return load_digest(engine, target)
+        refreshed = load_digest(engine, target)
+        _refresh_deduction_dashboard_cache(engine, target)
+        return refreshed
+    _refresh_deduction_dashboard_cache(engine, target)
     return existing
 
 

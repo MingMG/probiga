@@ -9,6 +9,11 @@ import time
 from fastapi import APIRouter, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 
+from biz.review.deduction_store import (
+    DeductionStoreError,
+    commit_deduction_artifact,
+    stage_deduction_chunk,
+)
 from server.api.qmt_linux_ingest import (
     QmtLinuxIngestError,
     build_plan,
@@ -106,7 +111,7 @@ async def _execute(request: Request, *, limit: int, operation):
     payload, secret = await _signed_body(request, limit=limit)
     try:
         result = await run_in_threadpool(operation, payload)
-    except (QmtLinuxIngestError, QmtLinuxIngestProtocolError, QmtStrategyResultError) as exc:
+    except (QmtLinuxIngestError, QmtLinuxIngestProtocolError, QmtStrategyResultError, DeductionStoreError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return await run_in_threadpool(signed_response, secret, result)
 
@@ -129,3 +134,13 @@ async def strategy_inputs(request: Request):
 @router.post("/strategy-results")
 async def strategy_results(request: Request):
     return await _execute(request, limit=MAX_COMMIT_BYTES, operation=commit_strategy_result)
+
+
+@router.post("/deduction-artifact/chunk")
+async def deduction_artifact_chunk(request: Request):
+    return await _execute(request, limit=8 * 1024 * 1024, operation=stage_deduction_chunk)
+
+
+@router.post("/deduction-artifact/commit")
+async def deduction_artifact_commit(request: Request):
+    return await _execute(request, limit=16 * 1024 * 1024, operation=commit_deduction_artifact)
