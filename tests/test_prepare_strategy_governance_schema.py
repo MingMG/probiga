@@ -5817,3 +5817,47 @@ def test_cutover_diagnostics_do_not_change_strict_preflight_payload():
         "restore_fresh_admin_verified", "runtime_trust_off_verified",
         "runtime_privileges_changed", "automatic_real_order_submission",
     }
+
+
+def test_prepare_native_replay_does_not_mutate_governance_audit_indexes_before_cutover(
+    monkeypatch,
+):
+    from contextlib import nullcontext
+    from server.common import native_job_schema, pit_source_coverage_index, strategy_audit_heads
+
+    runtime_engine = SimpleNamespace(
+        connect=lambda: nullcontext(SimpleNamespace(execute=lambda *_a, **_k: SimpleNamespace(scalar=lambda: None))),
+        dispose=lambda: None,
+    )
+    migrator_engine = SimpleNamespace(dispose=lambda: None)
+    boundary = SimpleNamespace(runtime_engine=runtime_engine, migrator_engine=migrator_engine)
+
+    monkeypatch.setattr(schema, "load_project_env", lambda: None)
+    monkeypatch.setattr(schema, "_open_boundary", lambda **_kwargs: boundary)
+    monkeypatch.setattr(schema, "_connect_admin", lambda _b: SimpleNamespace())
+    monkeypatch.setattr(schema, "_acquire_lock", lambda _a: True)
+    monkeypatch.setattr(schema, "_release_lock", lambda _a: True)
+    monkeypatch.setattr(schema, "_close_quietly", lambda _a: None)
+    monkeypatch.setattr(schema, "_assert_pit_index_ddl_terminal", lambda _e: None)
+    monkeypatch.setattr(
+        pit_source_coverage_index,
+        "ensure_pit_source_coverage_date_index",
+        lambda _e: {"created": False, "verified": True},
+    )
+    monkeypatch.setattr(
+        native_job_schema,
+        "validate_native_job_schema",
+        lambda _e: {"valid": True},
+    )
+    monkeypatch.setattr(
+        strategy_audit_heads,
+        "ensure_strategy_governance_audit_recent_index",
+        lambda _e: pytest.fail(
+            "native-replay runs before old API stops and must not alter st_strategy_governance_audit"
+        ),
+    )
+
+    detail = schema._prepare_native_replay_schema()
+    assert detail["status"] == "ok"
+    assert detail["phase"] == "native-replay"
+    assert "audit_recent_index" not in detail
