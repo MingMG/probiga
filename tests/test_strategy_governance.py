@@ -6322,6 +6322,36 @@ def test_governance_schema_requires_exact_utf8mb4_collation():
         )
 
 
+def test_governance_schema_allows_exact_audit_recent_access_index_only():
+    from server.common.strategy_audit_heads import (
+        STRATEGY_GOVERNANCE_AUDIT_RECENT_INDEX_COLUMNS,
+        STRATEGY_GOVERNANCE_AUDIT_RECENT_INDEX_NAME,
+        STRATEGY_GOVERNANCE_AUDIT_TABLE,
+    )
+
+    with_exact = _GovernanceSchemaConnection()
+    with_exact.contracts[STRATEGY_GOVERNANCE_AUDIT_TABLE]["indexes"] = {
+        **with_exact.contracts[STRATEGY_GOVERNANCE_AUDIT_TABLE]["indexes"],
+        STRATEGY_GOVERNANCE_AUDIT_RECENT_INDEX_NAME: (
+            1,
+            STRATEGY_GOVERNANCE_AUDIT_RECENT_INDEX_COLUMNS,
+        ),
+    }
+    assert governance_module.validate_governance_table_schema(with_exact) == {
+        "table_count": 15,
+        "column_count": 222,
+        "index_count": 45,
+    }
+
+    with_wrong_shape = _GovernanceSchemaConnection()
+    with_wrong_shape.contracts[STRATEGY_GOVERNANCE_AUDIT_TABLE]["indexes"] = {
+        **with_wrong_shape.contracts[STRATEGY_GOVERNANCE_AUDIT_TABLE]["indexes"],
+        STRATEGY_GOVERNANCE_AUDIT_RECENT_INDEX_NAME: (1, ("entity_type", "created_at")),
+    }
+    with pytest.raises(RuntimeError, match="生产治理索引契约漂移"):
+        governance_module.validate_governance_table_schema(with_wrong_shape)
+
+
 def test_default_seed_contract_binds_every_combination_to_current_versions():
     contract = governance_module._default_governance_seed_contract()
     strategies = contract["strategies"]

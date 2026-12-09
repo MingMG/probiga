@@ -4239,6 +4239,7 @@ def test_no_delta_cutover_never_enables_trust_and_still_triple_verifies_off(
     from server.api.routers import _engine as api_engine_module
     from server.common import pit_facts
     from server.common import pit_source_coverage_index
+    from server.common import strategy_audit_heads
     from server.common import production_runtime_schema_bundle
     from server.common import qmt_history_coverage
     from server.common import scheduler_runtime_schema
@@ -4632,6 +4633,15 @@ def test_no_delta_cutover_never_enables_trust_and_still_triple_verifies_off(
         lambda engine: (
             calls.append("pit-scope-covering-index-off")
             or (engine is migrator_engine or pytest.fail("scope index used the runtime engine"))
+            and {"created": False, "verified": True}
+        ),
+    )
+    monkeypatch.setattr(
+        strategy_audit_heads,
+        "ensure_strategy_governance_audit_recent_index",
+        lambda engine: (
+            calls.append("governance-audit-recent-index-off")
+            or (engine is migrator_engine or pytest.fail("audit index used the runtime engine"))
             and {"created": False, "verified": True}
         ),
     )

@@ -2530,6 +2530,8 @@ def main(argv: list[str] | None = None, *, premarket_source: bool = False) -> in
                             payload["primary_attempt_status"] = "DATA_BLOCKED"
                             payload["primary_attempt_reason_code"] = primary_reason
                     except Exception as exc:
+                        if not isinstance(exc, QMTAnnouncementBlocked):
+                            logger.exception("Announcement fallback capture/publish failed")
                         reason = str(
                             getattr(exc, "reason_code", "") or ""
                         ) or "ANNOUNCEMENT_FALLBACK_RUNTIME_DATA_BLOCKED"
@@ -2552,6 +2554,8 @@ def main(argv: list[str] | None = None, *, premarket_source: bool = False) -> in
                     finally:
                         _close_announcement_fallback(fallback)
     except Exception as exc:
+        if not isinstance(exc, QMTAnnouncementBlocked):
+            logger.exception("Announcement synchronization failed")
         reason = str(getattr(exc, "reason_code", "") or "")
         if not reason:
             message = str(exc).lower()

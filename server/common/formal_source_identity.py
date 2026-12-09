@@ -16,7 +16,7 @@ _EQUIVALENT = {
         "2778aecde7730763b9e6decf07ff3785e43b515865f7e1f7e67633902863e3a2",
     ),
     "pit_facts.py": (
-        "e4e9fb18d0b1787aa92430a53eb538a18030f3dca720a9600c8ef95968d300cd",
+        "75d0ab144029d2a8c2e69a66a9e2c1e83bfb62b39be364c5e51ab267c0ca6bef",
         "3ac02a3869433c2c70b685bfcd1e720a25755bda9fd4f6468ac574092c8f0025",
     ),
     "pit_sealed_event_read.py": (
@@ -28,7 +28,7 @@ _EQUIVALENT = {
         "716a80cdfb892a48512f180cae70df8486fae6a8c72e23a8096105f3b404f5c3",
     ),
     "strategy_price_backtest.py": (
-        "a05997f078b78edd49e3b02d5905ec955a0116beee5bb3d27bb6979c5267c07b",
+        "a46462c188d86c1b84b7fc73744cc46dcd6db409cc5e35499f2e972b3dddcf23",
         "9980a368af8efb32c762a05a025c9a82477b9b6997cbaff2956fd014b55a403d",
     ),
 }

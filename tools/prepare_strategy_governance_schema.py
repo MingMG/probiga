@@ -5568,6 +5568,9 @@ def _cutover_schema(
             ensure_pit_source_coverage_date_index,
             ensure_pit_source_coverage_scope_index,
         )
+        from server.common.strategy_audit_heads import (
+            ensure_strategy_governance_audit_recent_index,
+        )
         from server.common.scheduler_runtime_schema import (
             migrate_scheduler_runtime_heartbeat,
             validate_scheduler_runtime_heartbeat_schema,
@@ -5773,6 +5776,12 @@ def _cutover_schema(
             engine=boundary.migrator_engine,
             writers_fenced=True,
             base_schema_only=True,
+        )
+        cutover_substage = "governance_audit_recent_index"
+        governance_audit_recent_index = (
+            ensure_strategy_governance_audit_recent_index(
+                boundary.migrator_engine
+            )
         )
         cutover_substage = "supporting_triggers"
         supporting_trigger_source_detail = (
@@ -6293,7 +6302,7 @@ def _assert_pit_index_ddl_terminal(engine) -> None:
     with engine.connect() as connection:
         for process in connection.execute(text('SHOW FULL PROCESSLIST')).mappings():
             statement=' '.join(str(process.get('Info') or '').replace('`','').lower().split())
-            if re.match(r'alter table (?:\w+\.)?st_pit_source_coverage\b',statement):
+            if re.match(r'alter table (?:\w+\.)?(?:st_pit_source_coverage|st_strategy_governance_audit)\b',statement):
                 failure=RuntimeError('NATIVE_SCHEMA_PREVIOUS_PIT_DDL_NOT_TERMINAL')
                 failure.blocking_ddl_owner={
                     'connection_id':int(process['Id']), 'elapsed_seconds':int(process['Time']),
@@ -6318,13 +6327,17 @@ def _prepare_native_replay_schema() -> dict[str, Any]:
             if probe.execute(text('SELECT IS_USED_LOCK(:name)'),{'name':native_schema_lock}).scalar() is not None:
                 raise RuntimeError('NATIVE_SCHEMA_PREVIOUS_DDL_NOT_TERMINAL')
         from server.common.pit_source_coverage_index import ensure_pit_source_coverage_date_index
+        from server.common.strategy_audit_heads import ensure_strategy_governance_audit_recent_index
         if boundary.migrator_engine is None:raise RuntimeError('native job migrator unavailable')
         _assert_pit_index_ddl_terminal(boundary.migrator_engine)
         inventory_index=ensure_pit_source_coverage_date_index(boundary.migrator_engine)
+        audit_recent_index=ensure_strategy_governance_audit_recent_index(boundary.migrator_engine)
         try:
             detail=validate_native_job_schema(boundary.runtime_engine)
-            return {'status':'ok','phase':'native-replay','migration_required':inventory_index['created'],
-                    'announcement_inventory_index':inventory_index,**detail}
+            return {'status':'ok','phase':'native-replay',
+                    'migration_required':bool(inventory_index['created'] or audit_recent_index['created']),
+                    'announcement_inventory_index':inventory_index,
+                    'audit_recent_index':audit_recent_index,**detail}
         except (RuntimeError,KeyError):
             pass
         if boundary.migrator_engine is None:raise RuntimeError('native job migrator unavailable')
@@ -6344,7 +6357,8 @@ def _prepare_native_replay_schema() -> dict[str, Any]:
                 connection.execute(text("SELECT RELEASE_LOCK('probiga:native-strategy-research')"))
         return {'status':'ok','phase':'native-replay','migration_required':True,'runtime_privileges_changed':False,
                 'global_trust_changed':False,'automatic_real_order_submission':False,
-                'announcement_inventory_index':inventory_index,**detail}
+                'announcement_inventory_index':inventory_index,
+                'audit_recent_index':audit_recent_index,**detail}
     finally:
         if locked and admin is not None:_release_lock(admin)
         _close_quietly(admin)

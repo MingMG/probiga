@@ -26,7 +26,7 @@ from server.trading_v3.intraday_pair_features import snapshot
 from server.trading_v3.sleeves import sleeve_required_features
 
 ENTITY = "INTRADAY_ENTRY_PAIR"
-VERSION = "intraday_surprise.entry_pair.v1"
+VERSION = "intraday_surprise.entry_pair.v2"
 D = Decimal
 QUOTE_FIELDS = """quote_event_id,stock_code,quote_at,received_at,source_provider,source_batch_id,
     bid1,ask1,bid1_volume,ask1_volume,last_price,pre_close,upper_limit,lower_limit,suspended"""

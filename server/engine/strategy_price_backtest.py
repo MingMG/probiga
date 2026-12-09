@@ -218,7 +218,7 @@ def _validate_group(connection, group, cutoff):
     join, params = daily_input_catalog_join({"sessions": days, "catalog_batches_by_session": bindings})
     predicate, scope_params, expanding = _scope_filters(scopes, days)
     force = " FORCE INDEX (idx_date_ktype) " if connection.dialect.name == "mysql" else " "
-    counts = {str(r[0])[:10]: int(r[1]) for r in connection.execute(text("""SELECT /*+ MAX_EXECUTION_TIME(12000) */
+    counts = {str(r[0])[:10]: int(r[1]) for r in connection.execute(text("""SELECT /*+ MAX_EXECUTION_TIME(30000) */
         k.trade_date,COUNT(*) FROM sm_stock_kline k """ + force + join + """ WHERE k.k_type=1 AND k.adjust_type=0
         AND k.trade_date BETWEEN :start AND :end AND k.received_at<=:cutoff """ + predicate + " GROUP BY k.trade_date").bindparams(*expanding),
         {**params, **scope_params, "start": days[0], "end": days[-1], "cutoff": cutoff})}
@@ -240,13 +240,13 @@ def _frozen_native_bars(connection, proofs, cutoff):
     identities = sorted(hashes)
     seen = set()
     for offset in range(0, len(identities), 2):
-        sizes = dict(connection.execute(text(f"""SELECT /*+ MAX_EXECUTION_TIME(12000) */
+        sizes = dict(connection.execute(text(f"""SELECT /*+ MAX_EXECUTION_TIME(30000) */
             manifest_hash,LENGTH(manifest_json) FROM {MANIFEST_TABLE}
             WHERE manifest_hash IN :hashes LIMIT 3""").bindparams(bindparam('hashes', expanding=True)),
             {'hashes': identities[offset:offset + 2]}).tuples().all())
         if set(sizes) != set(identities[offset:offset + 2]) or any(size > 8 * 1024 * 1024 for size in sizes.values()):
             raise ValueError('冻结日线清单缺失或超过8MiB读取上限')
-        records = connection.execute(text(f"""SELECT /*+ MAX_EXECUTION_TIME(12000) */
+        records = connection.execute(text(f"""SELECT /*+ MAX_EXECUTION_TIME(30000) */
             manifest_hash,manifest_json,schema_version,dataset,provider,trade_date,status,
             strategy_eligible,run_id,captured_at,catalog_batch_id,catalog_manifest_hash,
             calendar_batch_id,calendar_manifest_hash FROM {MANIFEST_TABLE}
@@ -359,7 +359,7 @@ def _read_bars(connection, days, inputs, cutoff):
     # Four cold catalog snapshots exceeded 12s; each read still covers a full stock catalog.
     for offset in range(0, len(missing)):
         batch_ids = missing[offset:offset + 1]
-        members = connection.execute(text("""SELECT /*+ MAX_EXECUTION_TIME(12000) */
+        members = connection.execute(text("""SELECT /*+ MAX_EXECUTION_TIME(30000) */
             batch_id,stock_code,list_date,expire_date FROM qmt_stock_catalog_member
             WHERE batch_id IN :batches AND instrument_type='STOCK' LIMIT 40001""").bindparams(bindparam('batches', expanding=True)),
             {'batches': batch_ids}).mappings().all()
@@ -395,7 +395,7 @@ def _read_bars(connection, days, inputs, cutoff):
     def read_chunk(chunk):
         if time.monotonic() >= deadline:
             raise TimeoutError('历史行情目录读取超过600秒总时限')
-        directory = connection.execute(text("""SELECT /*+ MAX_EXECUTION_TIME(12000) */ k.id,k.trade_date
+        directory = connection.execute(text("""SELECT /*+ MAX_EXECUTION_TIME(30000) */ k.id,k.trade_date
             FROM sm_stock_kline k """ + force + """ WHERE k.k_type=1 AND k.adjust_type=0
             AND k.trade_date IN :days ORDER BY k.trade_date,k.id LIMIT 60001""").bindparams(bindparam('days', expanding=True)),
             {'days': chunk}).mappings().all()
@@ -405,7 +405,7 @@ def _read_bars(connection, days, inputs, cutoff):
             ids = [r['id'] for r in directory if str(r['trade_date'])[:10] == day]
             # Even a cold single-day secondary-index payload range exceeded 12s.
             def fetch(group):
-                batch = connection.execute(text("""SELECT /*+ MAX_EXECUTION_TIME(12000) */
+                batch = connection.execute(text("""SELECT /*+ MAX_EXECUTION_TIME(30000) */
                     k.id,SUBSTR(k.stock_code,1,6) stock_code,k.trade_date,k.`open`,k.high,k.low,k.`close`,k.pre_close,k.volume,k.amount
                     FROM sm_stock_kline k """ + primary + """ WHERE k.id IN :ids
                     AND k.k_type=1 AND k.adjust_type=0 AND k.trade_date=:day
@@ -475,7 +475,7 @@ def _identity_rows(connection, day):
     if len(ids) > 60000 or len(ids) != int(run['industry_relation_count']):
         raise ValueError(day + ' 证券身份快照目录覆盖不一致或超过60000行')
     def fetch(batch):
-        records = [dict(r) for r in connection.execute(text("""SELECT /*+ MAX_EXECUTION_TIME(12000) */ *
+        records = [dict(r) for r in connection.execute(text("""SELECT /*+ MAX_EXECUTION_TIME(30000) */ *
             FROM qmt_industry_member_snapshot WHERE id IN :ids""").bindparams(bindparam('ids', expanding=True)),
             {'ids': batch}).mappings()]
         if len(records) != len(batch) or {r['id'] for r in records} != set(batch):

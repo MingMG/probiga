@@ -3475,10 +3475,23 @@ def _authoritative_empty_coverage(
                         str, dict[str, list[dict[str, Any]]]
                     ] = defaultdict(lambda: defaultdict(list))
                     if indexed_event:
-                        rows = nullcontext(_read_indexed_event_coverage_rows(
+                        by_scope_segments, scope_errors = _read_indexed_event_coverage_chains(
                             connection, codes=code_batch, source=source, decision_at=decision_at,
                             deadline=deadline, stage=f"event-empty-coverage:{offset}",
-                        ))
+                        )
+                        cursors_map: dict[str, tuple[int, str | None, datetime | None]] = {}
+                        envelope_err_by_code: dict[str, str] = {}
+                        for err_code, err_msg in scope_errors.values():
+                            envelope_err_by_code[err_code] = f"PIT_EVENT_BAD_COVERAGE_CHAIN:{err_msg}"
+                        for scope_hash, segments in by_scope_segments.items():
+                            first_rev, prev_id, prev_known, seg_rows = segments[-1]
+                            row_code = str(seg_rows[0].get("stock_code") or "").zfill(6)
+                            by_code_scope[row_code][scope_hash] = seg_rows
+                            cursors_map[scope_hash] = (first_rev, prev_id, prev_known)
+                        for code in code_batch:
+                            yield code, by_code_scope.get(code, {}), cursors_map, envelope_err_by_code.get(code), mysql
+                        by_code_scope.clear()
+                        continue
                     elif indexed_finance:
                         rows = nullcontext(_read_pit_payload_rows(
                             connection, table_name=SOURCE_COVERAGE_TABLE, statement=statement,
@@ -5311,7 +5324,7 @@ def _read_indexed_event_coverage_inventory(
     code_by_scope = {_source_coverage_scope_hash("event", code, source): code for code in codes}
     inventory_stage = f"{stage}:inventory"
     hint = _live_announcement_read_hint(mysql=True, deadline=deadline, stage=inventory_stage)
-    columns = "coverage_id, stock_code, scope_hash, revision_no"
+    columns = "coverage_id, stock_code, scope_hash, revision_no, known_at, received_at"
     inventory = text(
         f"SELECT {hint}{columns} "
         f"FROM {SOURCE_COVERAGE_TABLE} FORCE INDEX (idx_pit_coverage_scope_rev_envelope) "
@@ -5516,6 +5529,129 @@ def _read_unbounded_event_coverage_chains(
             code = str(row["stock_code"]).zfill(6)
             by_code_scope[code][str(row["scope_hash"])].append(row)
     return by_code_scope, cursors, scope_errors
+
+
+def _read_indexed_event_coverage_batch_ids(
+    connection: Connection, *, codes: list[str], source: str, batch_id: str,
+    deadline: float, stage: str,
+) -> set[str]:
+    from server.common.qmt_announcement_pit import (
+        _live_announcement_read_hint,
+        _live_announcement_reply_budget,
+    )
+
+    batch_stage = f"{stage}:batch"
+    hint = _live_announcement_read_hint(mysql=True, deadline=deadline, stage=batch_stage)
+    statement = text(
+        f"SELECT {hint}coverage_id "
+        f"FROM {SOURCE_COVERAGE_TABLE} FORCE INDEX (idx_pit_coverage_batch_stock) "
+        "WHERE fact_kind='event' AND source=:source AND batch_id=:batch_id "
+        "AND stock_code IN :codes"
+    ).bindparams(bindparam("codes", expanding=True))
+    with _live_announcement_reply_budget(connection, deadline=deadline, stage=batch_stage):
+        return {
+            str(row[0])
+            for row in connection.execute(
+                statement, {"source": source, "batch_id": batch_id, "codes": codes},
+            ).all()
+        }
+
+
+def _read_indexed_event_coverage_chains(
+    connection: Connection, *, codes: list[str], source: str, decision_at: datetime,
+    deadline: float, stage: str, sealed_batch_id: str = "",
+) -> tuple[
+    dict[str, list[tuple[int, str | None, datetime | None, list[dict[str, Any]]]]],
+    dict[str, tuple[str, str]],
+]:
+    """Verify 1..N event envelope links via covering index and load bounded payloads."""
+    expected = _read_indexed_event_coverage_inventory(
+        connection, codes=codes, source=source, decision_at=decision_at, deadline=deadline, stage=stage,
+    )
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for item in expected.values():
+        grouped[str(item["scope_hash"])].append(item)
+
+    sealed_ids: set[str] | None = None
+    selected_expected: dict[str, dict[str, Any]] = {}
+    scope_specs: dict[str, list[tuple[int, str | None, datetime | None, list[str]]]] = {}
+    scope_errors: dict[str, tuple[str, str]] = {}
+    for scope, chain in grouped.items():
+        chain.sort(key=lambda item: int(item["revision_no"]))
+        code = str(chain[0]["stock_code"]).zfill(6)
+        prev_known: datetime | None = None
+        bad_reason: str | None = None
+        for expected_no, item in enumerate(chain, 1):
+            rev = item.get("revision_no")
+            if type(rev) is not int or rev != expected_no:
+                bad_reason = "PIT coverage chain has a sequence gap"
+                break
+            known = _row_datetime(item.get("known_at"))
+            received = _row_datetime(item.get("received_at"))
+            if received > known or (prev_known is not None and known < prev_known):
+                bad_reason = "PIT coverage knowledge/watermark chain is invalid"
+                break
+            prev_known = known
+        if bad_reason is not None:
+            scope_errors[scope] = (code, bad_reason)
+            continue
+        if len(chain) <= _UNBOUNDED_EVENT_FULL_CHAIN_MAX_ROWS:
+            indices = list(range(len(chain)))
+        else:
+            # Earlier append-only rows are trigger-immutable and were validated on append;
+            # verify contiguous 1..N envelope links and load full payloads only for head+parent
+            # plus the sealed batch row and its parent when distinct.
+            wanted = {len(chain) - 2, len(chain) - 1}
+            if sealed_batch_id:
+                if sealed_ids is None:
+                    sealed_ids = _read_indexed_event_coverage_batch_ids(
+                        connection, codes=codes, source=source, batch_id=sealed_batch_id,
+                        deadline=deadline, stage=stage,
+                    )
+                for idx, item in enumerate(chain):
+                    if str(item["coverage_id"]) in sealed_ids:
+                        wanted.add(idx)
+                        if idx > 0:
+                            wanted.add(idx - 1)
+            indices = sorted(wanted)
+        segments: list[tuple[int, str | None, datetime | None, list[str]]] = []
+        run_start = indices[0]
+        run_ids: list[str] = []
+        prev_idx: int | None = None
+        for idx in indices:
+            if prev_idx is not None and idx != prev_idx + 1:
+                cursor = (
+                    (run_start + 1, str(chain[run_start - 1]["coverage_id"]), _row_datetime(chain[run_start - 1]["known_at"]))
+                    if run_start > 0 else (1, None, None)
+                )
+                segments.append((*cursor, run_ids))
+                run_start = idx
+                run_ids = []
+            cid = str(chain[idx]["coverage_id"])
+            selected_expected[cid] = chain[idx]
+            run_ids.append(cid)
+            prev_idx = idx
+        cursor = (
+            (run_start + 1, str(chain[run_start - 1]["coverage_id"]), _row_datetime(chain[run_start - 1]["known_at"]))
+            if run_start > 0 else (1, None, None)
+        )
+        segments.append((*cursor, run_ids))
+        scope_specs[scope] = segments
+
+    payloads_by_id: dict[str, dict[str, Any]] = {}
+    if selected_expected:
+        for row in _read_indexed_event_coverage_payloads(
+            connection, expected=selected_expected, source=source, deadline=deadline, stage=stage,
+        ):
+            payloads_by_id[str(row["coverage_id"])] = row
+
+    by_scope_segments: dict[str, list[tuple[int, str | None, datetime | None, list[dict[str, Any]]]]] = {}
+    for scope, segments in scope_specs.items():
+        by_scope_segments[scope] = [
+            (first_rev, prev_id, prev_known, [payloads_by_id[cid] for cid in seg_ids])
+            for first_rev, prev_id, prev_known, seg_ids in segments
+        ]
+    return by_scope_segments, scope_errors
 
 
 def _read_indexed_event_coverage_rows(
@@ -7197,26 +7333,31 @@ def resolve_common_fact_cutoff(
                             "codes": normalized_codes[offset:offset + batch_size],
                         }
                         stage = f"common-cutoff-coverage:{offset}"
-                        chains: dict[
-                            tuple[str, str, str], list[dict[str, Any]]
-                        ] = defaultdict(list)
-                        rows = (
-                            nullcontext(_read_indexed_event_coverage_rows(
+                        if compressed:
+                            by_scope_segments, scope_errors = _read_indexed_event_coverage_chains(
                                 connection, codes=parameters["codes"], source=parameters["event_source"],
                                 decision_at=decision, deadline=deadline, stage=stage,
-                            ))
-                            if compressed else connection.execute(statement, parameters)
-                        )
-                        with rows as result:
-                            for raw in result if compressed else result.mappings():
-                                row = dict(raw)
-                                chains[(
-                                    str(row.get("fact_kind") or "").lower(),
-                                    str(row.get("stock_code") or "").zfill(6),
-                                    str(row.get("scope_hash") or ""),
-                                )].append(row)
-                        for key, chain in chains.items():
-                            yield key, chain, compressed, False
+                                sealed_batch_id=str(event_batch.get("batch_id") or ""),
+                            )
+                            for err_scope, (err_code, _err_msg) in scope_errors.items():
+                                yield ("event", err_code, err_scope), [], True, False, True
+                            for scope_hash, segments in by_scope_segments.items():
+                                row_code = str(segments[0][3][0].get("stock_code") or "").zfill(6)
+                                yield ("event", row_code, scope_hash), segments, True, False, False
+                        else:
+                            chains: dict[
+                                tuple[str, str, str], list[dict[str, Any]]
+                            ] = defaultdict(list)
+                            with connection.execute(statement, parameters) as result:
+                                for raw in result.mappings():
+                                    row = dict(raw)
+                                    chains[(
+                                        str(row.get("fact_kind") or "").lower(),
+                                        str(row.get("stock_code") or "").zfill(6),
+                                        str(row.get("scope_hash") or ""),
+                                    )].append(row)
+                            for key, chain in chains.items():
+                                yield key, [(1, None, None, chain)], False, False, False
                         if coverage_progress is not None:
                             coverage_progress(offset + len(parameters["codes"]), len(normalized_codes))
                     if compressed:
@@ -7238,18 +7379,32 @@ def resolve_common_fact_cutoff(
         windows["finance"][1]
     ).minimum_report_date
     chains = () if exact_event_selection is not None and finance_batch else coverage_chains()
-    for (kind, code, _scope), chain, compressed, verified in chains:
+    for (kind, code, _scope), segments, compressed, verified, envelope_bad in chains:
+        if envelope_bad:
+            bad.add((kind, code))
+            continue
+        decoded_chain: list[dict[str, Any]] = []
         try:
-            if compressed:
-                chain = [
-                    _coverage_payload_row(row, mysql=True, stage="common_cutoff_event_coverage")
-                    for row in chain
-                ]
-            if not verified:
-                _validate_coverage_chain(chain)
+            for first_rev, prev_id, prev_known, seg_rows in segments:
+                if compressed:
+                    seg_rows = [
+                        _coverage_payload_row(row, mysql=True, stage="common_cutoff_event_coverage")
+                        for row in seg_rows
+                    ]
+                if not verified:
+                    _validate_coverage_chain(
+                        seg_rows,
+                        first_revision=first_rev,
+                        previous_id=prev_id,
+                        previous_known=prev_known,
+                    )
+                decoded_chain.extend(seg_rows)
         except ValueError:
             bad.add((kind, code))
             continue
+        if not decoded_chain:
+            continue
+        chain = decoded_chain
         latest = chain[-1]
         if kind == "event" and event_batch:
             sealed_batch_id = str(event_batch.get("batch_id") or "")

@@ -2874,12 +2874,30 @@ def validate_governance_table_schema(connection) -> dict[str, int]:
             and str(row.get("index_type") or "").upper() == "BTREE"
         )
         entry["columns"].append(str(row.get("column_name") or ""))
+    from server.common.strategy_audit_heads import (
+        STRATEGY_GOVERNANCE_AUDIT_RECENT_INDEX_COLUMNS,
+        STRATEGY_GOVERNANCE_AUDIT_RECENT_INDEX_NAME,
+        STRATEGY_GOVERNANCE_AUDIT_TABLE,
+    )
+    physical_access_indexes = {
+        STRATEGY_GOVERNANCE_AUDIT_TABLE: {
+            STRATEGY_GOVERNANCE_AUDIT_RECENT_INDEX_NAME: (
+                1,
+                STRATEGY_GOVERNANCE_AUDIT_RECENT_INDEX_COLUMNS,
+            ),
+        },
+    }
     for table_name, contract in contracts.items():
         normalized = {
             name: (entry["non_unique"], tuple(entry["columns"]))
             for name, entry in observed_indexes[table_name].items()
             if entry["valid"]
         }
+        for access_name, access_shape in physical_access_indexes.get(
+            table_name, {}
+        ).items():
+            if normalized.get(access_name) == access_shape:
+                normalized.pop(access_name, None)
         if normalized != contract["indexes"]:
             raise RuntimeError(f"生产治理索引契约漂移：{table_name}")
     return {

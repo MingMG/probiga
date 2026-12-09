@@ -2672,9 +2672,9 @@ def _mysql_seal_transport(engine, *, corrupt=None):
                 " FORCE INDEX (idx_pit_coverage_source_known_batch)", "",
             ).replace(
                 " FORCE INDEX (idx_pit_coverage_batch_stock)", "",
-            ).replace(
-                " FORCE INDEX (idx_pit_coverage_scope_rev_envelope)", "",
             )
+            if "sources" in statement._bindparams:
+                sql = sql.replace(" FORCE INDEX (idx_pit_coverage_scope_rev_envelope)", "")
             if "row_ids" in statement._bindparams:
                 sql = sql.replace(" FORCE INDEX (PRIMARY)", "")
             if sql != statement.text:
@@ -4431,4 +4431,113 @@ def test_unbounded_event_empty_coverage_uses_envelope_index_for_long_chains():
     assert gap_result.reason_by_code["000001"] == (
         "PIT_EVENT_BAD_COVERAGE_CHAIN:PIT coverage chain has a sequence gap"
     )
+    engine.dispose()
+
+
+def test_indexed_event_coverage_chains_bounds_payloads_for_long_chains():
+    from time import monotonic
+    from sqlalchemy import bindparam
+
+    engine = _engine()
+    receipts = {}
+    for minute in range(1, 13):
+        known = f"2026-08-30 01:{minute:02d}:00"
+        receipts["000001", minute] = append_source_coverage(
+            engine,
+            fact_kind="event",
+            stock_code="000001",
+            window_start="1900-01-01",
+            window_end="2026-08-30",
+            known_at=known,
+            covered_through_at=known,
+            watermark_kind="CAPTURED_AT",
+            watermark_evidence={"source_call": "success"},
+            source_rows=[],
+            fact_bindings=[],
+            source=pit_module.CNINFO_EVENT_SOURCE,
+            batch_id=f"ev-indexed-000001-{minute}",
+        )
+
+    def run_reader(sealed_batch_id):
+        payload_ids = []
+        reader = _mysql_seal_transport(engine)
+        orig_connect = reader.connect
+
+        def tracked_connect():
+            conn = orig_connect()
+            orig_exec = conn.execute
+
+            def tracked_exec(statement, params=None):
+                sql = statement.text if hasattr(statement, "text") else str(statement)
+                stripped = (
+                    sql.replace(" FORCE INDEX (idx_pit_coverage_batch_stock)", "")
+                    .replace(" FORCE INDEX (idx_pit_coverage_scope_rev_envelope)", "")
+                    .replace(" FORCE INDEX (PRIMARY)", "")
+                )
+                if stripped != sql:
+                    statement = text(stripped)
+                    if params and "codes" in params:
+                        statement = statement.bindparams(bindparam("codes", expanding=True))
+                    if params and "scope_hashes" in params:
+                        statement = statement.bindparams(bindparam("scope_hashes", expanding=True))
+                    if params and "coverage_ids" in params:
+                        statement = statement.bindparams(bindparam("coverage_ids", expanding=True))
+                if params and "coverage_ids" in params and "COMPRESS(payload_json)" in sql:
+                    payload_ids.extend(params["coverage_ids"])
+                return orig_exec(statement, params)
+
+            conn.execute = tracked_exec
+            return conn
+
+        reader.connect = tracked_connect
+        with reader.connect() as conn:
+            segments, errors = pit_module._read_indexed_event_coverage_chains(
+                conn,
+                codes=["000001"],
+                source=pit_module.CNINFO_EVENT_SOURCE,
+                decision_at=datetime(2026, 8, 30, 1, 15, 0),
+                deadline=monotonic() + 30.0,
+                stage="common-cutoff-coverage:0",
+                sealed_batch_id=sealed_batch_id,
+            )
+        return segments, errors, payload_ids
+
+    # Case 1: sealed batch is head (rev 12) -> only parent + head (revs 11, 12) fetched.
+    segs_head, errs_head, ids_head = run_reader("ev-indexed-000001-12")
+    assert errs_head == {}
+    assert set(ids_head) == {
+        receipts["000001", 11].coverage_id,
+        receipts["000001", 12].coverage_id,
+    }
+    scope = next(iter(segs_head))
+    assert len(segs_head[scope]) == 1
+    first_rev, prev_id, _prev_known, rows = segs_head[scope][0]
+    assert first_rev == 11 and prev_id == receipts["000001", 10].coverage_id
+    decoded = [pit_module._coverage_payload_row(r, mysql=True, stage="test") for r in rows]
+    pit_module._validate_coverage_chain(decoded, first_revision=first_rev, previous_id=prev_id, previous_known=_prev_known)
+
+    # Case 2: sealed batch is earlier (rev 5) -> fetches revs 4, 5 AND head pair 11, 12.
+    segs_mid, errs_mid, ids_mid = run_reader("ev-indexed-000001-5")
+    assert errs_mid == {}
+    assert set(ids_mid) == {
+        receipts["000001", 4].coverage_id,
+        receipts["000001", 5].coverage_id,
+        receipts["000001", 11].coverage_id,
+        receipts["000001", 12].coverage_id,
+    }
+    assert len(segs_mid[scope]) == 2
+    for f_rev, p_id, p_known, seg_rows in segs_mid[scope]:
+        dec = [pit_module._coverage_payload_row(r, mysql=True, stage="test") for r in seg_rows]
+        pit_module._validate_coverage_chain(dec, first_revision=f_rev, previous_id=p_id, previous_known=p_known)
+
+    # Case 3: sequence gap in middle of chain fails closed via envelope check without payload reads.
+    with engine.begin() as connection:
+        connection.execute(text("DROP TRIGGER trg_pit_source_coverage_immutable_bd"))
+        connection.execute(
+            text(f"DELETE FROM {SOURCE_COVERAGE_TABLE} WHERE coverage_id=:cid"),
+            {"cid": receipts["000001", 6].coverage_id},
+        )
+    segs_gap, errs_gap, ids_gap = run_reader("ev-indexed-000001-12")
+    assert segs_gap == {} and ids_gap == []
+    assert errs_gap[scope] == ("000001", "PIT coverage chain has a sequence gap")
     engine.dispose()
