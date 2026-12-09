@@ -274,6 +274,7 @@ _WINDOWS_RUNTIME_FILES = (
     "tools/sync_qmt_announcement_pit.py",
     "server/common/announcement_provider.py",
     "server/common/qmt_announcement_pit.py",
+    "server/common/pit_facts.py",
     "server/common/collection_alert.py",
     # The Windows scheduler validates its active release and captures bootstrap evidence.
     "server/common/qmt_edge_release_receipt.py",
