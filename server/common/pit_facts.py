@@ -6328,6 +6328,7 @@ def _load_certified_initial_event_selection(
     engine: Engine, required: FrozenInitialAnnouncement, *, codes: list[str],
     decision: datetime, data_date: date, window_start: date, window_end: date,
     event_progress: Callable[[int, int], None] | None = None, binding_units: int = 0,
+    require_initial_slot: bool = True,
 ) -> _SignedLiveEventSelection | HistoricalAnnouncementSelection:
     from server.common.authoritative_market_clock import STRATEGY_POOL_INITIAL_TIME
     from server.common.daily_delivery_control import (
@@ -6343,7 +6344,7 @@ def _load_certified_initial_event_selection(
     if (
         not signed_initial_announcement_window_matches(receipt, data_date)
         or not data_date == cutoff.date() == window_end
-        or decision < datetime.combine(data_date, STRATEGY_POOL_INITIAL_TIME)
+        or (require_initial_slot and decision < datetime.combine(data_date, STRATEGY_POOL_INITIAL_TIME))
         or not cutoff <= received <= completion <= decision
     ):
         raise ValueError("initial announcement source or completion scope differs")
@@ -7134,6 +7135,7 @@ def resolve_common_fact_cutoff(
     finance_observation_at: datetime | str | None = None,
     required_premarket_announcement: FrozenPremarketAnnouncement | None = None,
     required_initial_announcement: FrozenInitialAnnouncement | None = None,
+    require_initial_announcement_slot: bool = True,
     _dataset_cutoffs: bool = False,
 ) -> dict[str, Any]:
     """Resolve one immutable COMPLETE-coverage cutoff (T) for a live batch (E)."""
@@ -7210,7 +7212,8 @@ def resolve_common_fact_cutoff(
         try:
             initial_progress = (
                 {"event_progress": event_progress,
-                 "binding_units": len(normalized_codes) if capture_historical_selection is not None else 0}
+                 "binding_units": len(normalized_codes) if capture_historical_selection is not None else 0,
+                 **({"require_initial_slot": False} if not require_initial_announcement_slot else {})}
                 if required_initial_announcement is not None else {}
             )
             signed_selection = read_signed_selection(

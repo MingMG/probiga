@@ -3611,3 +3611,65 @@ def test_validate_complete_qmt_announcement_batch_uses_pk_order_and_bounded_batc
     assert proof["batch_root_hash"] == sync_result["batch_root_hash"]
     assert observed == [(True, None)]
     engine.dispose()
+
+
+def test_uncommitted_prepared_retry_reseals_after_newer_interleaved_coverage(
+    monkeypatch, tmp_path,
+):
+    from server.common import qmt_announcement_pit as qap
+
+    engine = _engine()
+    catalog = _install_catalog(engine, _catalog(
+        ("000001", "000001.SZ"),
+        ("000002", "000002.SZ"),
+    ))
+    _patch_catalog(monkeypatch, catalog)
+    cutoff = datetime(2026, 8, 25, 18, 20)
+    stale_received = datetime(2026, 8, 25, 18, 30)
+    interleaved_known = datetime(2026, 8, 25, 22, 12)
+    retry_received = datetime(2026, 8, 26, 0, 15)
+    frames = {
+        "000001.SZ": _frame("000001"),
+        "000002.SZ": _frame("000002"),
+    }
+
+    def fail_before_commit(*_args, **_kwargs):
+        raise QMTAnnouncementBlocked("QMT_ANNOUNCEMENT_PUBLISH_DATABASE_ERROR", "simulated-precommit-failure")
+
+    with monkeypatch.context() as first_attempt:
+        first_attempt.setattr(qap, "_publish_batch", fail_before_commit)
+        first = synchronize_qmt_announcements(
+            engine, xtdata=_XtData(frames), checkpoint_root=tmp_path,
+            now_fn=_Clock(cutoff, stale_received),
+        )
+    assert first["status"] == "DATA_BLOCKED"
+    assert first["reason_code"] == "QMT_ANNOUNCEMENT_PUBLISH_DATABASE_ERROR"
+
+    # Interleaved watch appends a newer known_at before the full-market retry runs.
+    _insert_existing_coverage_envelope(
+        engine,
+        source=QMT_ANNOUNCEMENT_SOURCE,
+        batch_id="exposure-risk-" + "d" * 48,
+        codes=("000001",),
+        fact_cutoff_at=datetime(2026, 8, 25, 22, 10),
+        received_at=interleaved_known,
+        window_start=date(2026, 8, 1),
+        window_end=date(2026, 8, 25),
+        event_count=1,
+    )
+
+    retried = synchronize_qmt_announcements(
+        engine, xtdata=_XtData(frames), checkpoint_root=tmp_path,
+        now_fn=_Clock(retry_received, retry_received),
+    )
+    assert retried["status"] == "COMPLETE"
+    assert retried["received_at"] == retry_received.isoformat(timespec="microseconds")
+    with engine.connect() as conn:
+        rows = conn.execute(text("""
+            SELECT revision_no, known_at FROM st_pit_source_coverage
+            WHERE fact_kind='event' AND stock_code='000001'
+            ORDER BY revision_no
+        """)).all()
+    assert len(rows) == 2
+    assert rows[0][1] <= rows[1][1]
+    engine.dispose()

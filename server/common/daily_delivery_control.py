@@ -397,6 +397,7 @@ def signed_initial_announcement_window_matches(
 def _read_signed_announcement_completion(
     engine, *, target: str, decision_at: datetime, batch: Mapping[str, Any] | None,
     required_run_uid: str | None = None, consumer_release_id: str | None = None,
+    require_initial_slot: bool = True,
 ) -> FrozenInitialAnnouncement | None:
     from server.common.analysis_pool_receipt import FROZEN_INITIAL_ANNOUNCEMENT_SCHEMA
     from server.common.qmt_announcement_pit import QMT_ANNOUNCEMENT_TASK_SCHEMA, validate_task_result
@@ -406,7 +407,7 @@ def _read_signed_announcement_completion(
     if decision_at.tzinfo is not None:
         decision_at = decision_at.astimezone(CONTROL_TIMEZONE).replace(tzinfo=None)
     if batch is None:
-        if decision_at < datetime.combine(session, STRATEGY_POOL_INITIAL_TIME):
+        if require_initial_slot and decision_at < datetime.combine(session, STRATEGY_POOL_INITIAL_TIME):
             raise ValueError("initial announcement selection precedes its scheduled slot")
         not_before = datetime.combine(session, time.min)
     else:
@@ -576,11 +577,13 @@ def load_signed_announcement_source(
 def select_frozen_initial_announcement_source(
     engine, *, trade_date: str, decision_at: datetime,
     required_run_uid: str | None = None, consumer_release_id: str | None = None,
+    require_initial_slot: bool = True,
 ) -> FrozenInitialAnnouncement | None:
     """Choose the compatible source snapshot at the actual initial cutoff."""
     return _read_signed_announcement_completion(
         engine, target=_normalized_trade_date(trade_date), decision_at=decision_at, batch=None,
         required_run_uid=required_run_uid, consumer_release_id=consumer_release_id,
+        require_initial_slot=require_initial_slot,
     )
 
 

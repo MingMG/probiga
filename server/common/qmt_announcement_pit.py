@@ -4750,6 +4750,33 @@ def synchronize_qmt_announcements(
                 raise QMTAnnouncementBlocked("QMT_ANNOUNCEMENT_PREPARED_ROOT_MISMATCH")
             superseded_root = prepared["batch_root_hash"]
             prepared = None
+        if prepared is not None:
+            # Reseal an uncommitted retry if a newer coverage row (e.g. exposure-risk)
+            # already wrote a later known_at, preserving strict chain monotonicity.
+            prepared_received = _dt(prepared["received_at"])
+            try:
+                with engine.connect() as connection:
+                    hint = "/*+ MAX_EXECUTION_TIME(8000) */ " if connection.dialect.name == "mysql" else ""
+                    newer_known = connection.execute(text(f"""
+                        SELECT {hint}1 FROM st_pit_source_coverage
+                        WHERE fact_kind='event' AND source=:source
+                          AND watermark_kind='QUERY_CUTOFF' AND known_at > :prepared_received
+                        LIMIT 1
+                    """), {"source": source_name, "prepared_received": prepared_received}).first()
+                    if newer_known is not None:
+                        committed = connection.execute(text(f"""
+                            SELECT {hint}1 FROM st_pit_source_coverage
+                            WHERE fact_kind='event' AND source=:source AND batch_id=:batch_id
+                            LIMIT 1
+                        """), {"source": source_name, "batch_id": batch_id}).first()
+                        if committed is None:
+                            superseded_root = prepared["batch_root_hash"]
+                            prepared = None
+            except SQLAlchemyError as exc:
+                raise QMTAnnouncementBlocked(
+                    "QMT_ANNOUNCEMENT_PUBLISH_DATABASE_ERROR",
+                    _publish_error_detail("verify_prepared_monotonicity", exc, commit_state="unknown"),
+                ) from None
         received_at = _dt(prepared["received_at"]) if prepared is not None else _dt(now_fn())
         if source_name != QMT_ANNOUNCEMENT_SOURCE and any(
             _dt(receipt["captured_at"]) > received_at

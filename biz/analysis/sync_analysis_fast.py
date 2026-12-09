@@ -5745,6 +5745,18 @@ def _prepare_batch_outputs(
             )
             if initial_announcement is None:
                 raise RuntimeError("ANALYSIS_INITIAL_SIGNED_ANNOUNCEMENT_UNAVAILABLE")
+        elif pool_decision_phase is None and isinstance(engine, Engine):
+            from sqlalchemy import inspect as sa_inspect
+            from server.common.daily_delivery_control import ATTEMPT_TABLE, SESSION_TABLE
+            inspector = sa_inspect(engine)
+            if inspector.has_table(ATTEMPT_TABLE) and inspector.has_table(SESSION_TABLE):
+                signed_scope = {}
+                if str(os.environ.get("PROBIGA_DEPLOYMENT_MODE") or "").strip().lower() == "production":
+                    signed_scope["consumer_release_id"] = runtime_contract_build_sha(expected_build_sha=publisher_build_sha)
+                initial_announcement = select_frozen_initial_announcement_source(
+                    engine, trade_date=trade_date, decision_at=decision_at,
+                    require_initial_slot=False, **signed_scope,
+                )
 
         def announcement_progress(completed: int, total: int) -> None:
             _emit_progress(
@@ -5753,8 +5765,11 @@ def _prepare_batch_outputs(
                 total=total, trade_date=trade_date,
             )
 
+        use_signed_preliminary = pool_decision_phase is None and initial_announcement is not None
         resolve_cutoffs = (
-            resolve_strategy_fact_cutoffs if pool_decision_phase else resolve_common_fact_cutoff
+            resolve_strategy_fact_cutoffs
+            if (pool_decision_phase or use_signed_preliminary)
+            else resolve_common_fact_cutoff
         )
         common_cutoff = resolve_cutoffs(
             engine,
@@ -5769,12 +5784,14 @@ def _prepare_batch_outputs(
             require_qmt_event_batch=True,
             capture_historical_selection=historical_event_reads.append,
             event_progress=announcement_progress if progress_callback is not None else None,
-            **({"event_trade_date": trade_date} if pool_decision_phase is None else {}),
+            **({"event_trade_date": trade_date} if pool_decision_phase is None and initial_announcement is None else {}),
             **({"capture_finance_selection": finance_reads.append} if require_complete_pit_sources else {}),
             **({"required_premarket_announcement": required_premarket_announcement}
                if required_premarket_announcement is not None else {}),
             **({"required_initial_announcement": initial_announcement}
                if initial_announcement is not None else {}),
+            **({"require_initial_announcement_slot": False}
+               if use_signed_preliminary else {}),
         )
     fact_cutoff_at: datetime | str | None = (
         common_cutoff.get("fact_cutoff_at")

@@ -2087,6 +2087,51 @@ class SyncAnalysisFastTest(unittest.TestCase):
 
         self.assertEqual(captured.get("event_trade_date"), "2026-12-09")
 
+    def test_preliminary_prepare_binds_signed_announcement_before_initial_slot(self):
+        from sqlalchemy import create_engine, text
+        from biz.analysis.sync_analysis_fast import _prepare_batch_outputs
+        from server.common.daily_delivery_control import (
+            ATTEMPT_TABLE, SESSION_TABLE, FrozenInitialAnnouncement,
+        )
+
+        engine = create_engine("sqlite:///:memory:")
+        with engine.begin() as conn:
+            conn.execute(text(f"CREATE TABLE {SESSION_TABLE} (session_uid TEXT)"))
+            conn.execute(text(f"CREATE TABLE {ATTEMPT_TABLE} (attempt_uid TEXT)"))
+        evidence = build_turnover_evidence({
+            "status": "DATA_BLOCKED", "stock_code": "600001",
+            "trade_date": "2026-12-09", "decision_known_at": "2026-12-09 22:10:00",
+            "source_table": "st_market_field_capture_row", "reason": "DATA_BLOCKED: test",
+        })
+        frame = pd.DataFrame([{"stock_code": "600001", "turnover_evidence_json": evidence}])
+        signed = FrozenInitialAnnouncement({"batch_id": "cninfo-ann-20261209"}, {})
+        captured = {}
+        select_calls = []
+
+        def fake_select(*_args, **kwargs):
+            select_calls.append(kwargs)
+            return signed
+
+        def fake_resolve(*_args, **kwargs):
+            captured.update(kwargs)
+            return {"status": "DATA_BLOCKED", "reason": "STOP_AFTER_SIGNED"}
+
+        with patch("biz.analysis.sync_analysis_fast.load_kline_features", return_value=frame), \
+             patch("biz.analysis.sync_analysis_fast.select_frozen_initial_announcement_source", side_effect=fake_select), \
+             patch("biz.analysis.sync_analysis_fast.resolve_strategy_fact_cutoffs", side_effect=fake_resolve):
+            with self.assertRaisesRegex(RuntimeError, "STOP_AFTER_SIGNED"):
+                _prepare_batch_outputs(
+                    engine, "2026-12-09", 62, 80,
+                    news_cutoff_time="2026-12-09 22:10:00",
+                    pool_decision_phase=None, progress_callback=lambda _: None,
+                )
+
+        self.assertEqual(select_calls[0].get("require_initial_slot"), False)
+        self.assertIs(captured.get("required_initial_announcement"), signed)
+        self.assertEqual(captured.get("require_initial_announcement_slot"), False)
+        self.assertNotIn("event_trade_date", captured)
+        engine.dispose()
+
 
 if __name__ == "__main__":
     unittest.main()
