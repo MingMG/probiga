@@ -369,3 +369,35 @@ def test_sealed_v1_page_recovers_exact_scale_or_rereads_ambiguous_decimal(eviden
                                               deadline=time.monotonic() + 10)
     assert fetched == ["000002"]
     assert {row["stock_code"]: row["attested_amount"] for row in restored} == amounts
+
+
+def test_partition_hashes_uses_wider_single_day_budget_after_bisection():
+    from sqlalchemy.exc import DBAPIError
+
+    seen_limits = []
+
+    class FakeMySQLConn:
+        dialect = SimpleNamespace(name="mysql")
+
+        def execute(self, stmt, params):
+            sql = str(stmt)
+            days = list(params["days"])
+            seen_limits.append((days, "MAX_EXECUTION_TIME(12000)" in sql, "MAX_EXECUTION_TIME(45000)" in sql))
+            if len(days) > 1:
+                raise DBAPIError(sql, params, Exception(3024, "Query execution was interrupted"))
+            day = days[0]
+            return [(day, 1, "a" * 64, 64)]
+
+    digests = market._partition_hashes(
+        FakeMySQLConn(),
+        source="sm_stock_kline s",
+        fields="s.stock_code",
+        condition="1=1",
+        params={"days": ["2026-07-15", "2026-07-16"], "deadline": time.monotonic() + 120},
+    )
+    assert digests == {"2026-07-15": "a" * 64, "2026-07-16": "a" * 64}
+    assert seen_limits == [
+        (["2026-07-15", "2026-07-16"], True, False),
+        (["2026-07-15"], False, True),
+        (["2026-07-16"], False, True),
+    ]

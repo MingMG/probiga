@@ -42,8 +42,10 @@ def _partition_hashes(connection, *, source, fields, condition, params):
         remaining_ms = int(1000 * (params["deadline"] - time.monotonic()))
         if remaining_ms <= 0:
             raise TimeoutError(f"QMT source fingerprint deadline: {source.split()[0]} {params['days']}")
+        # Keep multi-day batches at 12s to bisect promptly, but give a single cold-disk day up to 45s.
+        max_ms = 45000 if len(params["days"]) == 1 else 12000
         sql = f"""
-            SELECT /*+ MAX_EXECUTION_TIME({min(12000, remaining_ms)}) SET_VAR(group_concat_max_len=16777216) */
+            SELECT /*+ MAX_EXECUTION_TIME({min(max_ms, remaining_ms)}) SET_VAR(group_concat_max_len=16777216) */
                 s.trade_date, COUNT(*) AS n, SHA2({leaves},256) AS digest, LENGTH({leaves}) AS size
             FROM {source} WHERE s.trade_date IN :days AND {condition}
             GROUP BY s.trade_date
