@@ -647,17 +647,35 @@ def _fallback_announcement_delta_parts(
         if not isinstance(row, Mapping) or row.get("stock_code") != stock_code:
             raise ValueError("fallback announcement delta stock differs")
         event_key = row.get("event_key")
+        raw_event_date = row.get("event_date")
+        if not isinstance(raw_event_date, str):
+            raise ValueError("fallback announcement delta publication differs")
+        try:
+            event_date = date.fromisoformat(raw_event_date)
+        except ValueError as exc:
+            raise ValueError("fallback announcement delta publication differs") from exc
         raw_published_at = row.get("published_at")
-        published_at, _, _ = normalize_published_at(raw_published_at)
         if (
             not isinstance(event_key, str) or not event_key or event_key in seen
-            or published_at is None or raw_published_at != _dt_text(published_at)
-            or published_at.date().isoformat() != row.get("event_date")
-            or not start_at <= published_at <= cutoff
+            or event_date.isoformat() != raw_event_date
         ):
             raise ValueError("fallback announcement delta publication differs")
+        if raw_published_at is None:
+            # CNInfo date-only / midnight announcements store published_at=None with canonical event_date.
+            if not coverage_start <= event_date <= cutoff.date():
+                raise ValueError("fallback announcement delta publication differs")
+            in_prefix = event_date < capture_start
+        else:
+            published_at, _, _ = normalize_published_at(raw_published_at)
+            if (
+                published_at is None or raw_published_at != _dt_text(published_at)
+                or published_at.date() != event_date
+                or not start_at <= published_at <= cutoff
+            ):
+                raise ValueError("fallback announcement delta publication differs")
+            in_prefix = published_at < capture_at
         seen.add(event_key)
-        (prefix if published_at < capture_at else delta).append(row)
+        (prefix if in_prefix else delta).append(row)
     return prefix, delta
 
 

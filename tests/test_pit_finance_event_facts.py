@@ -4541,3 +4541,53 @@ def test_indexed_event_coverage_chains_bounds_payloads_for_long_chains():
     assert segs_gap == {} and ids_gap == []
     assert errs_gap[scope] == ("000001", "PIT coverage chain has a sequence gap")
     engine.dispose()
+
+
+def test_fallback_announcement_delta_parts_accepts_date_only_cninfo_rows():
+    from server.common.pit_facts import _fallback_announcement_delta_parts, canonical_hash
+
+    chain = {
+        "schema": "probiga.qmt-announcement-incremental-chain.v1",
+        "mode": "DELTA_OVER_PARENT",
+        "coverage_window_start": "2026-11-09",
+        "capture_window_start": "2026-12-07",
+        "window_end": "2026-12-09",
+        "parent_batch_id": "cninfo-ann-20261208T191152-7f4b499ed40a254c",
+        "parent_batch_root_hash": "a" * 64,
+        "parent_received_at": "2026-12-08T19:35:26.119526",
+        "delta_root_hash": "b" * 64,
+        "prefix_root_hash": "c" * 64,
+        "result_batch_root_hash": "d" * 64,
+    }
+    chain["chain_root_hash"] = canonical_hash(chain)
+    evidence = {
+        "window_start": "2026-11-09",
+        "window_end": "2026-12-09",
+        "fact_cutoff_at": "2026-12-09T18:03:29.000000",
+        "query_end_time": "20261209180329",
+        "global_batch_root_hash": "d" * 64,
+        "incremental_proof": chain,
+    }
+    rows = [
+        {"stock_code": "000001", "event_key": "cninfo:1", "event_date": "2026-11-18", "published_at": None},
+        {"stock_code": "000001", "event_key": "cninfo:2", "event_date": "2026-12-05", "published_at": "2026-12-05T16:30:00.000000"},
+        {"stock_code": "000001", "event_key": "cninfo:3", "event_date": "2026-12-09", "published_at": None},
+        {"stock_code": "000001", "event_key": "cninfo:4", "event_date": "2026-12-09", "published_at": "2026-12-09T17:45:00.000000"},
+    ]
+    prefix, delta = _fallback_announcement_delta_parts(evidence, rows, stock_code="000001")
+    assert [r["event_key"] for r in prefix] == ["cninfo:1", "cninfo:2"]
+    assert [r["event_key"] for r in delta] == ["cninfo:3", "cninfo:4"]
+
+    # Out-of-window date-only row and non-canonical published_at string still fail closed.
+    with pytest.raises(ValueError, match="publication differs"):
+        _fallback_announcement_delta_parts(
+            evidence,
+            [{"stock_code": "000001", "event_key": "cninfo:5", "event_date": "2026-12-10", "published_at": None}],
+            stock_code="000001",
+        )
+    with pytest.raises(ValueError, match="publication differs"):
+        _fallback_announcement_delta_parts(
+            evidence,
+            [{"stock_code": "000001", "event_key": "cninfo:6", "event_date": "2026-12-09", "published_at": "2026-12-09T00:00:00.000000"}],
+            stock_code="000001",
+        )
