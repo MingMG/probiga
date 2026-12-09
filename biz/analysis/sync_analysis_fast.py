@@ -1822,26 +1822,38 @@ def _load_kline_features_from_snapshot(
                   AND k.received_at<=:decision_known_at
                 LIMIT {_KLINE_ROLLING_REBUILD_CODE_LIMIT + 1}
             """
-            revisions = _read_kline_feature_frame(
-                engine,
-                revisions_sql,
-                params={
-                    "window_start": start_date,
-                    "previous_trade_date": previous_session_text,
-                    "previous_decision": previous_decision,
-                    "decision_known_at": decision_cutoff,
-                },
-                trade_date=trade_date,
-                stage="rolling_revision_probe",
-                query_timeout_seconds=query_timeout_seconds,
-            )
-            repaired_codes = sorted({
-                str(code).strip().zfill(6)
-                for code in revisions.get(
-                    "stock_code", pd.Series(dtype=str)
-                ).tolist()
-                if str(code).strip()
-            })
+            # Probe prior sessions in the same bounded date windows as full
+            # reads so cold-disk MySQL partitions never exceed one query timeout.
+            revision_dates = [day for day in ordered_dates if day != trade_date]
+            revision_chunks = [
+                revision_dates[index:index + chunk_days]
+                for index in range(0, len(revision_dates), chunk_days)
+            ]
+            repaired_set: set[str] = set()
+            for index, revision_chunk in enumerate(revision_chunks, start=1):
+                revisions = _read_kline_feature_frame(
+                    engine,
+                    revisions_sql,
+                    params={
+                        "window_start": revision_chunk[0],
+                        "previous_trade_date": revision_chunk[-1],
+                        "previous_decision": previous_decision,
+                        "decision_known_at": decision_cutoff,
+                    },
+                    trade_date=trade_date,
+                    stage=f"rolling_revision_probe_{index}_of_{len(revision_chunks)}",
+                    query_timeout_seconds=query_timeout_seconds,
+                )
+                repaired_set.update(
+                    str(code).strip().zfill(6)
+                    for code in revisions.get(
+                        "stock_code", pd.Series(dtype=str)
+                    ).tolist()
+                    if str(code).strip()
+                )
+                if len(repaired_set) > _KLINE_ROLLING_REBUILD_CODE_LIMIT:
+                    break
+            repaired_codes = sorted(repaired_set)
             if len(repaired_codes) <= _KLINE_ROLLING_REBUILD_CODE_LIMIT:
                 cached["trade_date"] = pd.to_datetime(
                     cached["trade_date"]
@@ -5757,6 +5769,7 @@ def _prepare_batch_outputs(
             require_qmt_event_batch=True,
             capture_historical_selection=historical_event_reads.append,
             event_progress=announcement_progress if progress_callback is not None else None,
+            **({"event_trade_date": trade_date} if pool_decision_phase is None else {}),
             **({"capture_finance_selection": finance_reads.append} if require_complete_pit_sources else {}),
             **({"required_premarket_announcement": required_premarket_announcement}
                if required_premarket_announcement is not None else {}),

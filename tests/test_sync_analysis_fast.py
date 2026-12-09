@@ -2004,6 +2004,89 @@ class SyncAnalysisFastTest(unittest.TestCase):
         self.assertIn("strict_date_missing", stages)
         self.assertIn("strict_date_ready", stages)
 
+    def test_rolling_revision_probe_uses_bounded_date_chunks(self):
+        from biz.analysis import sync_analysis_fast as analysis
+
+        days = [day.date().isoformat() for day in pd.bdate_range(end="2026-12-09", periods=60)]
+        prev_day = days[-2]
+        cached = pd.DataFrame([
+            {
+                "stock_code": "000001", "short_name": "Example", "trade_date": day,
+                "open": 10.0, "high": 11.0, "low": 9.5, "close": 10.2,
+                "pre_close": 10.0, "volume": 1000.0, "amount": 10000.0,
+                "change_pct": 2.0, "turnover_ratio": 1.5,
+                "data_source": "gj_big_qmt_inner", "batch_id": "b1",
+                "data_version": "v1", "quality_status": "QMT_ATTESTED",
+                "permission_status": "SUPPORTED", "received_at": f"{day} 17:00:00",
+            }
+            for day in days[:-1]
+        ])
+        state_header = {
+            "trade_date": prev_day,
+            "decision_known_at": f"{prev_day} 22:20:00",
+            "daily_partition_roots": {day: "a" * 64 for day in days[:-1]},
+        }
+        target_row = cached.iloc[[-1]].copy()
+        target_row["trade_date"] = days[-1]
+        target_row["received_at"] = f"{days[-1]} 17:00:00"
+        probe_calls = []
+
+        def fake_read(_engine, _sql, *, params, stage, **_kwargs):
+            if stage.startswith("rolling_revision_probe"):
+                probe_calls.append((stage, params["window_start"], params["previous_trade_date"]))
+                return pd.DataFrame(columns=["stock_code"])
+            if stage == "rolling_target_day":
+                return target_row.copy()
+            raise AssertionError(f"unexpected stage: {stage}")
+
+        with patch.object(analysis, "daily_input_snapshot", nullcontext), \
+             patch.object(analysis, "load_daily_input_window", return_value={
+                 "sessions": days,
+                 "catalog_batches_by_session": {day: "cat" for day in days},
+                 "daily_partition_roots": {day: "a" * 64 for day in days},
+             }), \
+             patch.object(analysis, "daily_input_catalog_join", return_value=("", {})), \
+             patch.object(analysis, "_kline_rolling_state_path", return_value=Path("dummy.parquet")), \
+             patch.object(analysis, "_load_kline_rolling_state", return_value=(state_header, cached.copy())), \
+             patch.object(analysis, "_write_kline_rolling_state"), \
+             patch.object(analysis, "_attach_canonical_chase_risk_evidence", side_effect=lambda frame, *_a, **_k: frame), \
+             patch.object(analysis, "_read_kline_feature_frame", side_effect=fake_read):
+            result = load_kline_features(
+                object(), days[-1], decision_known_at=datetime(2026, 12, 9, 22, 20),
+            )
+
+        self.assertEqual(len(result), 1)
+        # 59 prior sessions split by default 5-day chunk -> 12 bounded probes, never 1 monolithic 59-day scan.
+        self.assertEqual(len(probe_calls), 12)
+        self.assertEqual(probe_calls[0][1], days[0])
+        self.assertEqual(probe_calls[-1][2], prev_day)
+
+    def test_preliminary_prepare_passes_exact_event_trade_date(self):
+        from biz.analysis.sync_analysis_fast import _prepare_batch_outputs
+
+        evidence = build_turnover_evidence({
+            "status": "DATA_BLOCKED", "stock_code": "600001",
+            "trade_date": "2026-12-09", "decision_known_at": "2026-12-09 22:10:00",
+            "source_table": "st_market_field_capture_row", "reason": "DATA_BLOCKED: test",
+        })
+        frame = pd.DataFrame([{"stock_code": "600001", "turnover_evidence_json": evidence}])
+        captured = {}
+
+        def fake_resolve(*_args, **kwargs):
+            captured.update(kwargs)
+            return {"status": "DATA_BLOCKED", "reason": "STOP_AFTER_CAPTURE"}
+
+        with patch("biz.analysis.sync_analysis_fast.load_kline_features", return_value=frame), \
+             patch("biz.analysis.sync_analysis_fast.resolve_common_fact_cutoff", side_effect=fake_resolve):
+            with self.assertRaisesRegex(RuntimeError, "STOP_AFTER_CAPTURE"):
+                _prepare_batch_outputs(
+                    object(), "2026-12-09", 62, 80,
+                    news_cutoff_time="2026-12-09 22:10:00",
+                    pool_decision_phase=None, progress_callback=lambda _: None,
+                )
+
+        self.assertEqual(captured.get("event_trade_date"), "2026-12-09")
+
 
 if __name__ == "__main__":
     unittest.main()
