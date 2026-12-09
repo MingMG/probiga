@@ -286,6 +286,55 @@ def test_bounded_stream_queue_merges_unread_components():
     assert queue.get_nowait()["components"] == {"snapshot": {"version": "c"}, "heatmap": {"version": "b"}}
 
 
+def test_snapshot_hub_single_flights_slow_bundle_across_timeouts(monkeypatch):
+    import asyncio
+    import threading
+    from server.api import market_dashboard_stream as stream
+
+    started = threading.Event()
+    release = threading.Event()
+    calls = 0
+    in_flight = 0
+    max_concurrent = 0
+
+    def slow_bundle(day):
+        nonlocal calls, in_flight, max_concurrent
+        calls += 1
+        in_flight += 1
+        max_concurrent = max(max_concurrent, in_flight)
+        try:
+            started.set()
+            assert release.wait(5), "slow bundle release deadline"
+            return {"snapshot": None, "heatmap": None, "liquidity": None, "events": None}, {"state": "COMPLETE"}
+        finally:
+            in_flight -= 1
+
+    monkeypatch.setattr(stream, "bundle", slow_bundle)
+    real_wait_for = asyncio.wait_for
+    monkeypatch.setattr(stream.asyncio, "wait_for", lambda aw, timeout=5: real_wait_for(aw, timeout=0.02))
+
+    async def exercise():
+        hub = stream.SnapshotHub(interval=0.01, heartbeat=10)
+        queue = hub.subscribe(DAY)
+        try:
+            err1 = await real_wait_for(queue.get(), timeout=1.0)
+            err2 = await real_wait_for(queue.get(), timeout=1.0)
+            assert err1["error"] == "TimeoutError"
+            assert err2["error"] == "TimeoutError"
+            assert started.is_set()
+            assert calls == 1
+            release.set()
+            msg = await real_wait_for(queue.get(), timeout=1.0)
+            assert msg["type"] == "update"
+            assert max_concurrent == 1
+        finally:
+            release.set()
+            await hub.unsubscribe(DAY, queue)
+            await hub.stop()
+
+    asyncio.run(exercise())
+
+
 def test_external_observation_publishes_its_own_receipt_without_main_calendar(snapshots, monkeypatch):
     from types import SimpleNamespace
     from server.common import market_dashboard_worker as worker

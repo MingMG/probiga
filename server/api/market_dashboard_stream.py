@@ -50,6 +50,7 @@ class SnapshotHub:
         self.interval, self.heartbeat = interval, heartbeat
         self.max_clients, self.max_days = max_clients, max_days
         self.clients, self.latest, self.versions = {}, {}, {}
+        self._inflight: dict[str, asyncio.Task] = {}
         self.task = None
 
     def total_clients(self) -> int:
@@ -84,6 +85,7 @@ class SnapshotHub:
                 self.clients.pop(day, None)
                 self.latest.pop(day, None)
                 self.versions.pop(day, None)
+                self._inflight.pop(day, None)
         if not self.clients and self.task:
             self.task.cancel()
             try:
@@ -92,12 +94,27 @@ class SnapshotHub:
                 pass
             self.task = None
 
+    async def _read_day(self, day):
+        # Single-flight per day: a wait_for timeout must not pile up overlapping bundle() threads.
+        inflight = self._inflight.get(day)
+        if inflight is None or inflight.done():
+            inflight = asyncio.create_task(asyncio.to_thread(bundle, day))
+            inflight.add_done_callback(
+                lambda task: task.exception() if not task.cancelled() else None
+            )
+            self._inflight[day] = inflight
+        try:
+            return await asyncio.wait_for(asyncio.shield(inflight), timeout=5)
+        finally:
+            if inflight.done() and self._inflight.get(day) is inflight:
+                self._inflight.pop(day, None)
+
     async def poll(self):
         last_heartbeat = 0
         while self.clients:
             for day in list(self.clients):
                 try:
-                    data, runtime = await asyncio.wait_for(asyncio.to_thread(bundle, day), timeout=5)
+                    data, runtime = await self._read_day(day)
                     before = self.versions.get(day, {})
                     versions = {key: canonical_digest({"version": value.get("version"),
                         "errors": value.get("source_errors"),
@@ -133,6 +150,7 @@ class SnapshotHub:
             except asyncio.CancelledError:
                 pass
             self.task = None
+        self._inflight.clear()
 
 
 hub = SnapshotHub()

@@ -572,7 +572,7 @@ def capture_once(token):
         with store.database(write=True) as db, db:
             store._authorized(db, token, store.clock())
             db.execute("UPDATE dashboard_owner SET next_capture_at=? WHERE slot=1 AND token=?",
-                       (store.iso(store.clock()+timedelta(seconds=60) if retry else next_open), token))
+                       (store.iso(store.clock()+timedelta(seconds=300) if retry else next_open), token))
 
 
 if __name__ == "__main__":
