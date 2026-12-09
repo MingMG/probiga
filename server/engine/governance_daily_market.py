@@ -43,12 +43,16 @@ def _partition_hashes(connection, *, source, fields, condition, params):
         if remaining_ms <= 0:
             raise TimeoutError(f"QMT source fingerprint deadline: {source.split()[0]} {params['days']}")
         # Keep multi-day batches at 12s to bisect promptly, but give a single cold-disk day up to 45s.
+        # Compute GROUP_CONCAT once in a derived table so MySQL does not sort and hash every row twice.
         max_ms = 45000 if len(params["days"]) == 1 else 12000
         sql = f"""
             SELECT /*+ MAX_EXECUTION_TIME({min(max_ms, remaining_ms)}) SET_VAR(group_concat_max_len=16777216) */
-                s.trade_date, COUNT(*) AS n, SHA2({leaves},256) AS digest, LENGTH({leaves}) AS size
-            FROM {source} WHERE s.trade_date IN :days AND {condition}
-            GROUP BY s.trade_date
+                g.trade_date, g.n, SHA2(g.leaves, 256) AS digest, LENGTH(g.leaves) AS size
+            FROM (
+                SELECT s.trade_date, COUNT(*) AS n, {leaves} AS leaves
+                FROM {source} WHERE s.trade_date IN :days AND {condition}
+                GROUP BY s.trade_date
+            ) g
         """
     else:
         sql = f"SELECT s.trade_date,{row_json} FROM {source} WHERE s.trade_date IN :days AND {condition}"
