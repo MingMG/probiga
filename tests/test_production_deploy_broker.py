@@ -1028,3 +1028,21 @@ def test_broker_uses_clean_git_and_rejects_git_extension_points() -> None:
     assert "local hooks are forbidden" in broker
     assert "diff\\..*\\.command" in broker
     assert "! -user root -o ! -group root -o -perm /022" in broker
+
+
+def test_engine_reuses_verified_donor_venv_and_adata_without_mutating_hardlinks() -> None:
+    engine = (ROOT / "deploy" / "production_deploy.sh").read_text(encoding="utf-8")
+    adata_body = _normalized_shell(_shell_function_body(engine, "prepare_adata_release"))
+    donor_body = _normalized_shell(_shell_function_body(engine, "find_reusable_release_venv"))
+    prepare_body = _normalized_shell(_shell_function_body(engine, "prepare_release_venv"))
+    cleanup_body = _normalized_shell(_last_shell_function_body(engine, "cleanup_prepare_artifacts"))
+
+    assert 'Reusing verified adata source: $ADATA_SOURCE' in adata_body
+    assert 'adata_release.py" verify' in adata_body
+    assert 'controlled_guard_assert_immutable_venv_tree "$donor_target"' in donor_body
+    assert 'assert_service_cannot_write_tree "$donor_target"' in donor_body
+    assert 'cp -al -- "$donor_venv/lib/python3.14/site-packages"' in prepare_body
+    assert 'verify_venv_dependency_lock "$EXPECTED_BUILD"' in prepare_body
+    assert 'assert_service_cannot_write_tree "$EXPECTED_BUILD"' in prepare_body
+    assert 'find "$EXPECTED_BUILD" -type d -exec chmod u+rwx' in cleanup_body
+    assert 'chmod -R u+rwX "$EXPECTED_BUILD"' not in cleanup_body

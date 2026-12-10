@@ -2970,7 +2970,14 @@ def validate_forward_exit_allocation_schema(
             1, ("account_id", "stock_code", "exit_filled_at"),
         ),
     }
-    if observed_indexes != expected_indexes:
+    if any(
+        observed_indexes.get(name) != shape
+        for name, shape in expected_indexes.items()
+    ) or any(
+        non_unique != 1
+        for name, (non_unique, _cols) in observed_indexes.items()
+        if name not in expected_indexes
+    ):
         raise RuntimeError("V3 forward exit-allocation indexes drifted")
 
     foreign_keys = tuple(connection.execute(text(

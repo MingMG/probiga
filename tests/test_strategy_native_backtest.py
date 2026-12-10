@@ -701,3 +701,20 @@ def test_submit_native_experiments_reuses_single_read_runs_scan(monkeypatch):
     assert out['status'] == 'COMPLETE' and len(out['jobs']) == 4
     assert read_calls == [32]
     assert all(item is seen_existing[0] for item in seen_existing) and len(seen_existing[0]) == 3
+
+
+def test_announcement_batch_read_reason_logs_traceback_on_bare_fallback(caplog):
+    import logging
+    from server.common.pit_facts import _announcement_batch_read_reason
+
+    try:
+        raise ValueError("cninfo date-only published_at boom")
+    except ValueError as err:
+        with caplog.at_level(logging.WARNING, logger="server.common.pit_facts"):
+            reason = _announcement_batch_read_reason(err)
+
+    assert reason == "PIT_QMT_EVENT_BATCH_UNAVAILABLE:ValueError"
+    assert any(
+        "cninfo date-only published_at boom" in rec.getMessage() and rec.exc_info is not None
+        for rec in caplog.records
+    )

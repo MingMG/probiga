@@ -19,6 +19,8 @@ from server.engine.strategy_price_backtest import _group_inputs, _validate_group
 ENTITY = 'NATIVE_REPLAY'
 SCHEMA = 'probiga.native-strategy-research.v1'
 LOCK = 'probiga:native-strategy-research'
+CHECKPOINT_INTERVAL_SECONDS = 120
+MAX_TRANSIENT_SOURCE_RETRIES = 3
 logger=logging.getLogger(__name__)
 timing = logging.getLogger("server.native_replay.timing")
 
@@ -209,6 +211,11 @@ def _failure_reason(state,exc):
         chain=chain.__cause__
     database_error=database_error or any(token in str(exc) for token in ('[SQL:','[parameters:','(pymysql.err.'))
     state['diagnostic_error']=f'{type(exc).__name__}: {exc}'[:4000]
+    logger.warning(
+        'Native replay failure run=%s unit=%s: %s',
+        state.get('run_id'), state.get('current_unit', state['phase']), state['diagnostic_error'],
+        exc_info=(type(exc), exc, exc.__traceback__),
+    )
     detail=('数据库读取或写入失败，原断点保留；详见运行诊断' if database_error else str(exc))
     return f"{state.get('current_unit',state['phase'])}: {type(exc).__name__}: {detail}"[:1000]
 
@@ -632,8 +639,8 @@ def _step(connection,state,owner,*,prepare_budget=None):
             dirty=True
         _progress(state)
         immediate=(state['phase']=='FINISHED' or phase_changed or published_manifest
-            or failed_reconciliation or phase_before in ('FEATURES','REPLAY'))
-        if immediate or (dirty and time.monotonic()-last_checkpoint>=20):
+            or failed_reconciliation)
+        if immediate or (dirty and time.monotonic()-last_checkpoint>=CHECKPOINT_INTERVAL_SECONDS):
             _save(connection,state,owner)
             dirty=False;last_checkpoint=time.monotonic()
         if failed_reconciliation:
@@ -872,9 +879,9 @@ def _native_tick(engine):
             else:
                 key=state.get('current_unit',state['phase'])
                 retries=state.setdefault('source_error_retries',{})
-                if _transient_source_error(exc) and retries.get(key,0)<1:
+                if _transient_source_error(exc) and retries.get(key,0)<MAX_TRANSIENT_SOURCE_RETRIES:
                     retries[key]=retries.get(key,0)+1
-                    state.update(status='RUNNING',retry_after=str(now_shanghai()+timedelta(minutes=1)))
+                    state.update(status='RUNNING',retry_after=str(now_shanghai()+timedelta(minutes=retries[key])))
                     _save(connection,state,owner,yield_job=True)
                 else:
                     state['status']='BLOCKED' if isinstance(exc,DailyPriceSourceUnavailable) else 'FAILED'

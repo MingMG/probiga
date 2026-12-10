@@ -382,7 +382,7 @@ def test_partition_hashes_uses_wider_single_day_budget_after_bisection():
         def execute(self, stmt, params):
             sql = str(stmt)
             days = list(params["days"])
-            seen_limits.append((days, "MAX_EXECUTION_TIME(12000)" in sql, "MAX_EXECUTION_TIME(45000)" in sql))
+            seen_limits.append((days, "MAX_EXECUTION_TIME(12000)" in sql, "MAX_EXECUTION_TIME(60000)" in sql))
             if len(days) > 1:
                 raise DBAPIError(sql, params, Exception(3024, "Query execution was interrupted"))
             day = days[0]

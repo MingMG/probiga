@@ -6263,7 +6263,15 @@ def _announcement_batch_read_reason(error: Exception) -> str:
         detail,
     ):
         return f"{reason}:{detail}"
-    return reason or f"PIT_QMT_EVENT_BATCH_UNAVAILABLE:{type(error).__name__}"
+    if reason:
+        return reason
+    logger.warning(
+        "PIT announcement batch read failed (%s): %s",
+        type(error).__name__,
+        error,
+        exc_info=(type(error), error, error.__traceback__),
+    )
+    return f"PIT_QMT_EVENT_BATCH_UNAVAILABLE:{type(error).__name__}"
 
 
 def _bind_signed_live_event_selection(
@@ -7189,6 +7197,7 @@ def resolve_common_fact_cutoff(
             coverage_store=finance_coverage_store, coverage_progress=finance_coverage_progress,
         )
     except Exception as exc:
+        logger.warning("PIT finance atomic batch load failed: %s", exc, exc_info=True)
         diagnostic = type(exc).__name__
         if isinstance(exc, OperationalError):
             args = getattr(getattr(exc, "orig", None), "args", ())
@@ -7269,6 +7278,7 @@ def resolve_common_fact_cutoff(
                     coverage_store=finance_coverage_store, coverage_progress=finance_coverage_progress,
                 )
             except Exception as exc:
+                logger.warning("PIT historical finance atomic batch reload failed: %s", exc, exc_info=True)
                 return {**blocked,"reason":"PIT_FINANCE_ATOMIC_BATCH_INVALID:"+type(exc).__name__}
             if not finance_batch:
                 return {**blocked,"reason":"PIT_HISTORICAL_FINANCE_BATCH_NOT_FOUND"}
@@ -7804,6 +7814,7 @@ def load_finance_facts(
             engine, codes=normalized_codes, decision_at=decision, as_of_date=end_date,
         )
     except Exception as exc:
+        logger.warning("PIT finance exclusion manifest load failed: %s", exc, exc_info=True)
         return _blocked_batch(
             table_name=FINANCE_REVISION_TABLE, codes=normalized_codes,
             decision_at=decision, fact_cutoff_at=fact_cutoff,
@@ -8101,6 +8112,7 @@ def load_finance_history_facts(
             engine, codes=normalized_codes, decision_at=decision, as_of_date=end_date,
         )
     except Exception as exc:
+        logger.warning("PIT finance exclusion manifest load failed: %s", exc, exc_info=True)
         return _blocked_batch(
             table_name=FINANCE_REVISION_TABLE, codes=normalized_codes,
             decision_at=decision, fact_cutoff_at=fact_cutoff,
@@ -8119,6 +8131,7 @@ def load_finance_history_facts(
             end_date=end_date,
         )
     except Exception as exc:
+        logger.warning("PIT finance revision query failed: %s", exc, exc_info=True)
         return _blocked_batch(
             table_name=FINANCE_REVISION_TABLE,
             codes=normalized_codes,
@@ -8145,6 +8158,7 @@ def load_finance_history_facts(
             end_date=end_date,
         )
     except Exception as exc:
+        logger.warning("PIT finance empty coverage query failed: %s", exc, exc_info=True)
         empty_coverage = {}
         coverage_errors = {
             code: f"PIT_FINANCE_COVERAGE_SCHEMA_UNAVAILABLE:{type(exc).__name__}"
@@ -8164,6 +8178,7 @@ def load_finance_history_facts(
             )
         )
     except Exception as exc:
+        logger.warning("PIT finance expected-unavailable query failed: %s", exc, exc_info=True)
         expected_unavailable = {}
         unavailable_errors = {
             code: (
@@ -8615,6 +8630,7 @@ def load_event_facts(
                 read_deadline=read_deadline,
             )
     except Exception as exc:
+        logger.warning("PIT event revision query failed: %s", exc, exc_info=True)
         diagnostic = type(exc).__name__
         stage = str(getattr(exc, "_pit_read_stage", "") or getattr(exc, "detail", ""))
         if re.fullmatch(
@@ -8675,6 +8691,7 @@ def load_event_facts(
                 )
             }
     except Exception as exc:
+        logger.warning("PIT event coverage query failed: %s", exc, exc_info=True)
         empty_coverage = {}
         reason = str(getattr(exc, "reason_code", "") or "")
         detail = str(getattr(exc, "detail", "") or "")

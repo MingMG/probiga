@@ -832,7 +832,12 @@ def _validate_table(connection, table_name: str) -> dict[str, int]:
             raise RuntimeError(f"资金事实索引结构无效：{table_name}.{name}")
         indexes[name] = (int(rows[0].get("non_unique") or 0),
                          tuple(str(r.get("column_name") or "") for r in rows))
-    if indexes != contract["indexes"]:
+    required = contract["indexes"]
+    if any(indexes.get(name) != shape for name, shape in required.items()) or any(
+        non_unique != 1
+        for name, (non_unique, _cols) in indexes.items()
+        if name not in required
+    ):
         raise RuntimeError(f"资金事实索引契约漂移：{table_name}")
     foreign_rows = _rows(connection,
         "SELECT tc.CONSTRAINT_NAME AS constraint_name,kcu.ORDINAL_POSITION AS ordinal_position,"

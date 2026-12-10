@@ -980,8 +980,25 @@ def _assess_dynamic_schema(
 
         expected_indexes = _DYNAMIC_INDEX_CONTRACTS[table_name]
         observed_indexes = indexes_by_table[table_name]
-        if set(observed_indexes) - set(expected_indexes):
-            errors.append(f"dynamic index-name set drift: {table_name}")
+        for extra_name in set(observed_indexes) - set(expected_indexes):
+            extra_rows = sorted(
+                observed_indexes[extra_name],
+                key=lambda row: int(row.get("seq_in_index") or 0),
+            )
+            extra_valid = bool(
+                extra_rows
+                and [int(row.get("seq_in_index") or 0) for row in extra_rows]
+                == list(range(1, len(extra_rows) + 1))
+                and all(
+                    int(row.get("non_unique") or 0) == 1
+                    and row.get("sub_part") is None
+                    and str(row.get("index_type") or "").upper() == "BTREE"
+                    for row in extra_rows
+                )
+            )
+            if not extra_valid:
+                errors.append(f"dynamic index-name set drift: {table_name}")
+                break
         for name, (unique, columns, _ddl) in expected_indexes.items():
             index_rows = sorted(
                 observed_indexes.get(name, []),

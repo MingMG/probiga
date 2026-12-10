@@ -2012,7 +2012,14 @@ def validate_coverage_schema(
             ("stock_code", "manifest_hash"),
         ),
     }
-    if observed_indexes != expected_indexes:
+    if any(not value["valid"] for value in index_parts.values()) or any(
+        observed_indexes.get(key) != shape
+        for key, shape in expected_indexes.items()
+    ) or any(
+        non_unique != 1
+        for key, (non_unique, _cols) in observed_indexes.items()
+        if key not in expected_indexes
+    ):
         raise QmtHistoryCoverageError("coverage index contract differs")
     foreign_rows = connection.execute(
         text(

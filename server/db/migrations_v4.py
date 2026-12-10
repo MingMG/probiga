@@ -2137,11 +2137,15 @@ def _validate_schema_on_connection(
                 for name, details in JOB_LEASE_INDEX_CONTRACT.items()
             }
         missing_indexes = set(expected_indexes) - set(actual_indexes)
-        unexpected_indexes = (
-            set(actual_indexes)
-            - set(expected_indexes)
-            - set(allowed_forward_indexes)
-        )
+        unexpected_indexes = {
+            name
+            for name in (
+                set(actual_indexes)
+                - set(expected_indexes)
+                - set(allowed_forward_indexes)
+            )
+            if actual_indexes[name]["unique"] or not actual_indexes[name]["columns"]
+        }
         index_mismatches = {
             name: (details, actual_indexes.get(name))
             for name, details in expected_indexes.items()

@@ -2084,6 +2084,10 @@ def _download_and_read(
                         reason_code,
                         str(getattr(exc, "detail", "") or type(exc).__name__),
                     ) from exc
+                logger.warning(
+                    "Announcement capture failed (source=%s op=%s): %s",
+                    source, operation, exc, exc_info=True,
+                )
                 raise QMTAnnouncementBlocked(
                     "QMT_ANNOUNCEMENT_CAPTURE_RUNTIME_FAILED",
                     type(exc).__name__,
@@ -2129,6 +2133,10 @@ def _download_and_read(
                 except QMTAnnouncementBlocked:
                     raise
                 except Exception as exc:
+                    logger.warning(
+                        "Announcement row parse failed (%s): %s",
+                        qmt_code, exc, exc_info=True,
+                    )
                     raise QMTAnnouncementBlocked(
                         "QMT_ANNOUNCEMENT_ROW_INVALID",
                         f"{qmt_code}:{type(exc).__name__}",
@@ -3138,6 +3146,10 @@ def validate_complete_qmt_announcement_batch(
                     _live_announcement_read_hint(mysql=False, deadline=deadline, stage="candidate-read")
                     failure_codes.append(exc.reason_code)
                 except Exception as exc:
+                    logger.warning(
+                        "Announcement candidate batch validation failed: %s",
+                        exc, exc_info=True,
+                    )
                     _live_announcement_read_hint(mysql=False, deadline=deadline, stage="candidate-read")
                     failure_codes.append(type(exc).__name__)
             if failure_codes and set(failure_codes) == {
@@ -3154,6 +3166,9 @@ def validate_complete_qmt_announcement_batch(
     except QMTAnnouncementBlocked:
         raise
     except Exception as exc:
+        logger.warning(
+            "Announcement batch validation failed: %s", exc, exc_info=True,
+        )
         raise QMTAnnouncementBlocked(
             "QMT_ANNOUNCEMENT_BATCH_VALIDATION_FAILED", type(exc).__name__
         ) from exc
@@ -3701,6 +3716,10 @@ def validate_complete_historical_reconstruction_batch(
                     # Transport failure is not evidence that the batch is absent.
                     raise
                 except Exception as exc:
+                    logger.warning(
+                        "Historical announcement candidate validation failed: %s",
+                        exc, exc_info=True,
+                    )
                     failure_codes.append(type(exc).__name__)
                 else:
                     if capture_historical_selection is not None:
@@ -3720,6 +3739,9 @@ def validate_complete_historical_reconstruction_batch(
     except QMTAnnouncementBlocked:
         raise
     except Exception as exc:
+        logger.warning(
+            "Announcement batch validation failed: %s", exc, exc_info=True,
+        )
         raise QMTAnnouncementBlocked(
             "QMT_ANNOUNCEMENT_BATCH_VALIDATION_FAILED", type(exc).__name__
         ) from exc

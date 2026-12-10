@@ -13509,7 +13509,9 @@ cleanup_prepare_artifacts() {
     fi
     case "$EXPECTED_BUILD:$venv_in_use" in
       "$RELEASE_VENV_ROOT"/build-*:0)
-        chmod -R u+rwX "$EXPECTED_BUILD" 2>/dev/null || true
+        # Only directories need u+rwx to unlink children; regular files may be
+        # hardlinked to an immutable donor venv and must never gain write bits.
+        find "$EXPECTED_BUILD" -type d -exec chmod u+rwx {} + 2>/dev/null || true
         rm -rf -- "$EXPECTED_BUILD"
         ;;
     esac
@@ -14117,6 +14119,22 @@ prepare_adata_release() {
   local sealed_tree_sha
   test ! -L "$(dirname "$ADATA_GIT_CACHE")"
   test ! -L "$ADATA_RUNTIME_ROOT"
+  ADATA_SOURCE="$ADATA_RUNTIME_ROOT/$EXPECTED_ADATA_SHA-$EXPECTED_ADATA_TREE_SHA256"
+  if [ -d "$ADATA_SOURCE" ] && [ ! -L "$ADATA_SOURCE" ] && \
+    [ "$(readlink -f "$ADATA_SOURCE")" = "$ADATA_SOURCE" ] && \
+    [ "$(stat -c '%U:%G' "$ADATA_SOURCE")" = root:root ] && \
+    sudo -u "$SERVICE_USER" test ! -w "$ADATA_RUNTIME_ROOT" && \
+    sudo -u "$SERVICE_USER" test ! -w "$(dirname "$ADATA_RUNTIME_ROOT")" && \
+    sudo -u "$SERVICE_USER" test ! -w "$ADATA_SOURCE" && \
+    sudo -u "$SERVICE_USER" test -x "$ADATA_SOURCE" && \
+    sudo -u "$SERVICE_USER" test -r "$ADATA_SOURCE/.probiga-adata.gitsha" && \
+    sudo -u "$SERVICE_USER" test -r "$ADATA_SOURCE/.probiga-adata.tree.sha256" && \
+    "$BOOTSTRAP_PYTHON" -I "$CODE_VALIDATION_ROOT/server/common/adata_release.py" verify \
+      --source "$ADATA_SOURCE" --git-sha "$EXPECTED_ADATA_SHA" \
+      --tree-sha256 "$EXPECTED_ADATA_TREE_SHA256" >/dev/null 2>&1; then
+    echo "Reusing verified adata source: $ADATA_SOURCE" >&2
+    return 0
+  fi
   install -d -o root -g root -m 0755 "$(dirname "$ADATA_GIT_CACHE")"
   test ! -L "$ADATA_GIT_CACHE"
   if [ ! -d "$ADATA_GIT_CACHE" ]; then
@@ -14178,10 +14196,53 @@ prepare_adata_release() {
     --source "$ADATA_SOURCE" --git-sha "$EXPECTED_ADATA_SHA" \
     --tree-sha256 "$EXPECTED_ADATA_TREE_SHA256"
 }
+find_reusable_release_venv() {
+  local donor_sha="${PREVIOUS_SHA:-}"
+  local donor_link=""
+  local donor_target=""
+  local donor_wheel_sha=""
+  [[ "$donor_sha" =~ ^[0-9a-f]{40}$ ]] || return 1
+  donor_link="$RELEASE_VENV_ROOT/$donor_sha"
+  test -L "$donor_link" || return 1
+  donor_target="$(readlink -f -- "$donor_link")" || return 1
+  case "$donor_target" in
+    "$RELEASE_VENV_ROOT"/build-*) ;;
+    *) return 1 ;;
+  esac
+  test "$(dirname -- "$donor_target")" = "$RELEASE_VENV_ROOT" || return 1
+  test -d "$donor_target/lib/python3.14/site-packages" || return 1
+  test ! -L "$donor_target/lib/python3.14/site-packages" || return 1
+  test -f "$donor_target/.requirements.input" || return 1
+  test -f "$donor_target/.requirements.input.sha256" || return 1
+  test -f "$donor_target/.requirements.freeze" || return 1
+  test -f "$donor_target/.requirements.freeze.sha256" || return 1
+  test -f "$donor_target/.wheel-manifest.sha256" || return 1
+  test -f "$donor_target/.adata.gitsha" || return 1
+  test -f "$donor_target/.adata.tree.sha256" || return 1
+  test "$(cat "$donor_target/.requirements.input.sha256")" = "$EXPECTED_INPUT_LOCK_SHA256" || return 1
+  test "$(sha256sum "$donor_target/.requirements.input" | cut -d' ' -f1)" = "$EXPECTED_INPUT_LOCK_SHA256" || return 1
+  test "$(cat "$donor_target/.adata.gitsha")" = "$EXPECTED_ADATA_SHA" || return 1
+  test "$(cat "$donor_target/.adata.tree.sha256")" = "$EXPECTED_ADATA_TREE_SHA256" || return 1
+  if [ "$DEPLOY_ARTIFACT_MODE" = ci-resolved-freeze-v1 ]; then
+    test -f "$donor_target/.artifact-mode" || return 1
+    grep -Fx ci-resolved-freeze-v1 "$donor_target/.artifact-mode" >/dev/null || return 1
+    test -f "$donor_target/.wheel-manifest" || return 1
+    donor_wheel_sha="$(cat "$donor_target/.wheel-manifest.sha256")" || return 1
+    [[ "$donor_wheel_sha" =~ ^[0-9a-f]{64}$ ]] || return 1
+    test "$(sha256sum "$donor_target/.wheel-manifest" | cut -d' ' -f1)" = "$donor_wheel_sha" || return 1
+  else
+    test "$(cat "$donor_target/.wheel-manifest.sha256")" = "$EXPECTED_WHEEL_MANIFEST_SHA256" || return 1
+  fi
+  controlled_guard_assert_immutable_venv_tree "$donor_target" || return 1
+  assert_service_cannot_write_tree "$donor_target" "donor release virtual environment" >/dev/null 2>&1 || return 1
+  printf '%s\n' "$donor_target"
+}
 prepare_release_venv() {
   local -a adata_wheels=()
   local adata_lock
   local adata_wheel_sha
+  local donor_venv=""
+  local reused_donor_venv=0
   test ! -L "$RELEASE_VENV_ROOT"
   install -d -o root -g root -m 0755 "$RELEASE_VENV_ROOT"
   test "$(readlink -f "$RELEASE_VENV_ROOT")" = "$RELEASE_VENV_ROOT"
@@ -14246,55 +14307,72 @@ prepare_release_venv() {
       "$RELEASE_VENV_ROOT/$EXPECTED_SHA/.requirements.freeze.sha256")"
     [[ "$EXPECTED_RESOLVED_FREEZE_SHA256" =~ ^[0-9a-f]{64}$ ]]
   else
-    if [ "$DEPLOY_ARTIFACT_MODE" = ci-resolved-freeze-v1 ]; then
-      prepare_ci_resolved_wheelhouse
+    donor_venv="$(find_reusable_release_venv 2>/dev/null || true)"
+    if [ -n "$donor_venv" ]; then
+      if [ "$DEPLOY_ARTIFACT_MODE" = ci-resolved-freeze-v1 ]; then
+        EXPECTED_WHEEL_MANIFEST_SHA256="$(cat "$donor_venv/.wheel-manifest.sha256")"
+        TRUSTED_WHEEL_MANIFEST="$(mktemp)"
+        cp -- "$donor_venv/.wheel-manifest" "$TRUSTED_WHEEL_MANIFEST"
+      fi
+      [[ "$EXPECTED_WHEEL_MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]]
+      EXPECTED_BUILD="$RELEASE_VENV_ROOT/build-$EXPECTED_SHA-$RANDOM"
+      "$BOOTSTRAP_PYTHON" -I -m venv --without-pip "$EXPECTED_BUILD"
+      rm -rf -- "$EXPECTED_BUILD/lib/python3.14/site-packages"
+      cp -al -- "$donor_venv/lib/python3.14/site-packages" \
+        "$EXPECTED_BUILD/lib/python3.14/site-packages"
+      reused_donor_venv=1
+      echo "Reusing verified release venv site-packages from $donor_venv" >&2
     else
-      prepare_trusted_wheelhouse
-    fi
-    [[ "$EXPECTED_WHEEL_MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]]
-    EXPECTED_BUILD="$RELEASE_VENV_ROOT/build-$EXPECTED_SHA-$RANDOM"
-    "$BOOTSTRAP_PYTHON" -I -m venv "$EXPECTED_BUILD"
-    if [ "$DEPLOY_ARTIFACT_MODE" = ci-resolved-freeze-v1 ]; then
+      if [ "$DEPLOY_ARTIFACT_MODE" = ci-resolved-freeze-v1 ]; then
+        prepare_ci_resolved_wheelhouse
+      else
+        prepare_trusted_wheelhouse
+      fi
+      [[ "$EXPECTED_WHEEL_MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]]
+      EXPECTED_BUILD="$RELEASE_VENV_ROOT/build-$EXPECTED_SHA-$RANDOM"
+      "$BOOTSTRAP_PYTHON" -I -m venv "$EXPECTED_BUILD"
+      if [ "$DEPLOY_ARTIFACT_MODE" = ci-resolved-freeze-v1 ]; then
+        clean_root_pip "$EXPECTED_BUILD/bin/python" install \
+          --no-index --only-binary=:all: \
+          --find-links "$TRUSTED_WHEELHOUSE" -r "$RESOLVED_LOCK" --quiet
+      else
+        clean_root_pip "$EXPECTED_BUILD/bin/python" install \
+          --require-hashes --no-index --only-binary=:all: \
+          --find-links "$TRUSTED_WHEELHOUSE" -r "$RESOLVED_LOCK" --quiet
+      fi
+      sudo -u "$BUILD_USER" test -x "$EXPECTED_BUILD/bin/python"
+      sudo -u "$BUILD_USER" test ! -w "$EXPECTED_BUILD"
+      ADATA_BUILD_SOURCE="$(mktemp -d \
+        /var/lib/probiga/release-artifacts/.adata-source.XXXXXX)"
+      ADATA_WHEEL_DIR="$(mktemp -d \
+        /var/lib/probiga/release-artifacts/.adata-wheel.XXXXXX)"
+      git --git-dir="$ADATA_GIT_CACHE" archive "$EXPECTED_ADATA_SHA" \
+        | tar -xf - -C "$ADATA_BUILD_SOURCE"
+      chown -R "$BUILD_USER:$BUILD_USER" "$ADATA_BUILD_SOURCE" "$ADATA_WHEEL_DIR"
+      # Build with the backend version carried by the CI-resolved freeze.  The
+      # bootstrap interpreter intentionally has no mutable build packages.
+      sudo -u "$BUILD_USER" /usr/bin/env -i \
+        PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+        HOME=/var/empty LANG=C.UTF-8 LC_ALL=C.UTF-8 \
+        PIP_CONFIG_FILE=/dev/null PIP_DISABLE_PIP_VERSION_CHECK=1 \
+        PIP_NO_INPUT=1 PIP_NO_CACHE_DIR=1 PYTHONNOUSERSITE=1 \
+        "$EXPECTED_BUILD/bin/python" -I -m pip wheel --no-deps \
+          --no-build-isolation --no-index \
+          --wheel-dir "$ADATA_WHEEL_DIR" "$ADATA_BUILD_SOURCE" --quiet
+      mapfile -t adata_wheels < <(find "$ADATA_WHEEL_DIR" -maxdepth 1 \
+        -type f -name '*.whl' -print)
+      test "${#adata_wheels[@]}" -eq 1
+      chown -R root:root "$ADATA_BUILD_SOURCE" "$ADATA_WHEEL_DIR"
+      chmod -R a+rX,a-w "$ADATA_BUILD_SOURCE" "$ADATA_WHEEL_DIR"
+      adata_wheel_sha="$(sha256sum "${adata_wheels[0]}" | cut -d' ' -f1)"
+      [[ "$adata_wheel_sha" =~ ^[0-9a-f]{64}$ ]]
+      adata_lock="$(mktemp)"
+      printf 'adata @ file://%s --hash=sha256:%s\n' \
+        "${adata_wheels[0]}" "$adata_wheel_sha" > "$adata_lock"
       clean_root_pip "$EXPECTED_BUILD/bin/python" install \
-        --no-index --only-binary=:all: \
-        --find-links "$TRUSTED_WHEELHOUSE" -r "$RESOLVED_LOCK" --quiet
-    else
-      clean_root_pip "$EXPECTED_BUILD/bin/python" install \
-        --require-hashes --no-index --only-binary=:all: \
-        --find-links "$TRUSTED_WHEELHOUSE" -r "$RESOLVED_LOCK" --quiet
+        --require-hashes --no-index --no-deps -r "$adata_lock" --quiet
+      rm -f -- "$adata_lock"
     fi
-    sudo -u "$BUILD_USER" test -x "$EXPECTED_BUILD/bin/python"
-    sudo -u "$BUILD_USER" test ! -w "$EXPECTED_BUILD"
-    ADATA_BUILD_SOURCE="$(mktemp -d \
-      /var/lib/probiga/release-artifacts/.adata-source.XXXXXX)"
-    ADATA_WHEEL_DIR="$(mktemp -d \
-      /var/lib/probiga/release-artifacts/.adata-wheel.XXXXXX)"
-    git --git-dir="$ADATA_GIT_CACHE" archive "$EXPECTED_ADATA_SHA" \
-      | tar -xf - -C "$ADATA_BUILD_SOURCE"
-    chown -R "$BUILD_USER:$BUILD_USER" "$ADATA_BUILD_SOURCE" "$ADATA_WHEEL_DIR"
-    # Build with the backend version carried by the CI-resolved freeze.  The
-    # bootstrap interpreter intentionally has no mutable build packages.
-    sudo -u "$BUILD_USER" /usr/bin/env -i \
-      PATH=/usr/sbin:/usr/bin:/sbin:/bin \
-      HOME=/var/empty LANG=C.UTF-8 LC_ALL=C.UTF-8 \
-      PIP_CONFIG_FILE=/dev/null PIP_DISABLE_PIP_VERSION_CHECK=1 \
-      PIP_NO_INPUT=1 PIP_NO_CACHE_DIR=1 PYTHONNOUSERSITE=1 \
-      "$EXPECTED_BUILD/bin/python" -I -m pip wheel --no-deps \
-        --no-build-isolation --no-index \
-        --wheel-dir "$ADATA_WHEEL_DIR" "$ADATA_BUILD_SOURCE" --quiet
-    mapfile -t adata_wheels < <(find "$ADATA_WHEEL_DIR" -maxdepth 1 \
-      -type f -name '*.whl' -print)
-    test "${#adata_wheels[@]}" -eq 1
-    chown -R root:root "$ADATA_BUILD_SOURCE" "$ADATA_WHEEL_DIR"
-    chmod -R a+rX,a-w "$ADATA_BUILD_SOURCE" "$ADATA_WHEEL_DIR"
-    adata_wheel_sha="$(sha256sum "${adata_wheels[0]}" | cut -d' ' -f1)"
-    [[ "$adata_wheel_sha" =~ ^[0-9a-f]{64}$ ]]
-    adata_lock="$(mktemp)"
-    printf 'adata @ file://%s --hash=sha256:%s\n' \
-      "${adata_wheels[0]}" "$adata_wheel_sha" > "$adata_lock"
-    clean_root_pip "$EXPECTED_BUILD/bin/python" install \
-      --require-hashes --no-index --no-deps -r "$adata_lock" --quiet
-    rm -f -- "$adata_lock"
     install -o root -g root -m 0444 "$RESOLVED_LOCK" \
       "$EXPECTED_BUILD/.requirements.input"
     "$EXPECTED_BUILD/bin/python" -m pip freeze --all --exclude-editable \
@@ -14326,8 +14404,19 @@ prepare_release_venv() {
     printf '%s\n' "$EXPECTED_ADATA_TREE_SHA256" \
       > "$EXPECTED_BUILD/.adata.tree.sha256"
     verify_venv_dependency_lock "$EXPECTED_BUILD"
-    chown -R root:root "$EXPECTED_BUILD"
-    chmod -R a+rX,a-w "$EXPECTED_BUILD"
+    if [ "$reused_donor_venv" -eq 1 ]; then
+      chown -R root:root "$EXPECTED_BUILD/bin" "$EXPECTED_BUILD/include"
+      chown root:root "$EXPECTED_BUILD" "$EXPECTED_BUILD/lib" \
+        "$EXPECTED_BUILD/lib/python3.14" "$EXPECTED_BUILD/pyvenv.cfg" \
+        "$EXPECTED_BUILD"/.[a-z]*
+      chmod -R a+rX,a-w "$EXPECTED_BUILD/bin" "$EXPECTED_BUILD/include"
+      chmod a+rX,a-w "$EXPECTED_BUILD" "$EXPECTED_BUILD/lib" \
+        "$EXPECTED_BUILD/lib/python3.14" "$EXPECTED_BUILD/pyvenv.cfg" \
+        "$EXPECTED_BUILD"/.[a-z]*
+    else
+      chown -R root:root "$EXPECTED_BUILD"
+      chmod -R a+rX,a-w "$EXPECTED_BUILD"
+    fi
     sudo -u "$SERVICE_USER" test -x "$EXPECTED_BUILD/bin/python"
     sudo -u "$SERVICE_USER" "$EXPECTED_BUILD/bin/python" -I -c \
       'import sys; assert sys.version_info[:2] == (3, 14)'

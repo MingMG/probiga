@@ -124,7 +124,7 @@ def test_disconnected_finance_read_retries_each_verified_partition_once(queue, t
     monkeypatch.setattr(identity, 'algorithm_identity', lambda _config: {'sha256': 'math'})
     monkeypatch.setattr(pit, 'FINANCE_ATOMIC_BATCH_QUERY_CODE_LIMIT', 1)
     state = experiment()
-    state.update(phase='PREPARE_DAYS', current_unit=unit, source_error_retries={unit: 1})
+    state.update(phase='PREPARE_DAYS', current_unit=unit, source_error_retries={unit: native.MAX_TRANSIENT_SOURCE_RETRIES})
     with queue.begin() as connection:
         jobs.enqueue(connection, state)
 
@@ -144,13 +144,18 @@ def test_disconnected_finance_read_retries_each_verified_partition_once(queue, t
         assert native.native_tick(queue)['status'] == 'RUNNING'
         artifacts = store.list_members(generation, 'finance_issuer_facts')
         assert len(artifacts) == 1
-        later = jobs.now_shanghai() + timedelta(seconds=61)
-        monkeypatch.setattr(jobs, 'now_shanghai', lambda: later)
+        clock = jobs.now_shanghai()
+        for attempt in range(2, native.MAX_TRANSIENT_SOURCE_RETRIES + 1):
+            clock = clock + timedelta(minutes=attempt, seconds=1)
+            monkeypatch.setattr(jobs, 'now_shanghai', lambda c=clock: c)
+            assert native.native_tick(queue)['status'] == 'RUNNING'
+        clock = clock + timedelta(minutes=native.MAX_TRANSIENT_SOURCE_RETRIES + 1, seconds=1)
+        monkeypatch.setattr(jobs, 'now_shanghai', lambda c=clock: c)
         assert native.native_tick(queue)['status'] == 'FAILED'
         assert store.list_members(generation, 'finance_issuer_facts') == artifacts
         with queue.connect() as connection:
             saved = native.read_runs(connection)[0]
-            assert saved['source_progress']['completed'] == 1 and saved['source_error_retries'][unit] == 1
+            assert saved['source_progress']['completed'] == 1 and saved['source_error_retries'][unit] == native.MAX_TRANSIENT_SOURCE_RETRIES
             assert saved['requested_at'] == state['requested_at']
     finally:
         event.remove(source, 'before_cursor_execute', disconnect)
@@ -166,7 +171,7 @@ def test_explicit_recovery_renews_one_retry_without_resetting_progress_or_idempo
     state,owner=start(queue)
     unit='PREPARE selection 2026-11-19'
     prefix={'dataset':'event_metadata','completed':128,'total':15223}
-    state.update(status='FAILED',current_unit=unit,source_progress=prefix,source_error_retries={unit:1})
+    state.update(status='FAILED',current_unit=unit,source_progress=prefix,source_error_retries={unit:native.MAX_TRANSIENT_SOURCE_RETRIES})
     with queue.connect() as connection:jobs.checkpoint(connection,state,owner)
     result_id='native:'+state['run_id']+':'+('d'*64)
     request=control.request_retry(queue,result_id,'7'*32)
@@ -181,8 +186,13 @@ def test_explicit_recovery_renews_one_retry_without_resetting_progress_or_idempo
         for key in ('requested_at','price_cutoff','source_progress','job_id'):
             assert saved[key]==state[key]
         assert connection.execute(text('SELECT COUNT(*) FROM st_job_v2')).scalar()==1
-    later=jobs.now_shanghai()+timedelta(seconds=61)
-    monkeypatch.setattr(jobs,'now_shanghai',lambda:later)
+    clock=jobs.now_shanghai()
+    for attempt in range(2,native.MAX_TRANSIENT_SOURCE_RETRIES+1):
+        clock=clock+timedelta(minutes=attempt,seconds=1)
+        monkeypatch.setattr(jobs,'now_shanghai',lambda c=clock:c)
+        assert native.native_tick(queue)['status']=='RUNNING'
+    clock=clock+timedelta(minutes=native.MAX_TRANSIENT_SOURCE_RETRIES+1,seconds=1)
+    monkeypatch.setattr(jobs,'now_shanghai',lambda c=clock:c)
     assert native.native_tick(queue)['status']=='FAILED'
 
 
@@ -214,8 +224,13 @@ def test_pit_connection_loss_uses_one_existing_retry_and_keeps_source_checkpoint
         assert saved['completed_units'] == 78 and saved['source_progress'] == state['source_progress']
         assert saved['requested_at'] == state['requested_at'] and saved['price_cutoff'] == state['price_cutoff']
         assert saved['source_error_retries'] == {state['current_unit']: 1}
-    later = jobs.now_shanghai() + timedelta(seconds=61)
-    monkeypatch.setattr(jobs, 'now_shanghai', lambda: later)
+    clock = jobs.now_shanghai()
+    for attempt in range(2, native.MAX_TRANSIENT_SOURCE_RETRIES + 1):
+        clock = clock + timedelta(minutes=attempt, seconds=1)
+        monkeypatch.setattr(jobs, 'now_shanghai', lambda c=clock: c)
+        assert native.native_tick(queue)['status'] == 'RUNNING'
+    clock = clock + timedelta(minutes=native.MAX_TRANSIENT_SOURCE_RETRIES + 1, seconds=1)
+    monkeypatch.setattr(jobs, 'now_shanghai', lambda c=clock: c)
     assert native.native_tick(queue)['status'] == 'FAILED'
 
 

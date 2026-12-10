@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, time as wall_time
 import json
+import logging
 import os
 import socket
 import time
@@ -35,6 +36,7 @@ POLICY = {"schema": SCHEMA, "maximum_proposals": 3, "historical_sessions": 120,
 ENTITY = "AUTO_RESEARCH"
 LOCK = "probiga:autonomous-strategy-research"
 OPERATOR = "autonomous-strategy-research"
+logger = logging.getLogger(__name__)
 
 
 def now_shanghai():
@@ -53,7 +55,7 @@ def _read_states(connection, limit=12, run_id=None):
     records = []
     for item in heads:
         records.extend(connection.execute(text("""
-            SELECT /*+ MAX_EXECUTION_TIME(10000) */ payload_json,audit_hash,after_json
+            SELECT /*+ MAX_EXECUTION_TIME(30000) */ payload_json,audit_hash,after_json
             FROM st_strategy_governance_audit WHERE audit_id=:id
         """), {"id": item["audit_id"]}).mappings().all())
     states = []
@@ -621,6 +623,11 @@ def research_tick(engine):
             state = _step(connection, state, owner)
             return {key: state.get(key) for key in ("status", "run_id", "stage", "completed_units", "total_units", "reason")}
         except Exception as exc:
+            logger.exception(
+                "autonomous_research tick failed (run_id=%s stage=%s)",
+                state.get("run_id") if state else None,
+                state.get("stage") if state else None,
+            )
             from biz.review.market_decision import ResearchError
             reason = str(exc)[:600] if isinstance(exc, (ValueError, ResearchError, TimeoutError, RuntimeError)) else type(exc).__name__
             if state is not None:
