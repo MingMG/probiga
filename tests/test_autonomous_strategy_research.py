@@ -704,3 +704,136 @@ def test_mysql_audit_state_and_retry_reads_force_entity_index():
     assert 'FORCE INDEX (idx_strategy_governance_audit_type_created)' in seen[0]
     assert 'ORDER BY created_at DESC,entity_key DESC LIMIT :page_size' in seen[0]
     assert seen[1].count('FORCE INDEX (idx_strategy_governance_audit_entity)') == 2
+
+
+def test_newly_proposed_research_rule_awaits_forward_session_without_blocking_governance(monkeypatch, rule):
+    from server.engine import strategy_center as sc
+    from server.engine import strategy_governance as sg
+
+    strategy = {
+        "strategy_key": "auto_cd3cf2d8d75aa89d05b7c81e",
+        "current_version": "research-rule-v1:cd3cf2d8d75aa89d05b7c81e",
+        "version_hash": "a" * 64,
+        "source_kind": "runtime_registry",
+        "evaluator_type": "declarative_daily_research",
+        "enabled": True,
+        "current_status": "SHADOW",
+        "parameters": {"rule_spec": rule, "max_holding_days": 5, "label_horizon_days": 5},
+        "evaluator_config": {
+            "autonomous_research": {"proposed_at": "2026-12-10 07:44:17"},
+        },
+        "execution_adapter": {
+            "status": "RESEARCH_READY",
+            "status_label": "研究就绪",
+            "reason": "ok",
+            "executable": True,
+            "execution_binding_hash": "b" * 64,
+            "artifact_sha256": "c" * 64,
+            "cost_model_hash": "d" * 64,
+            "funding_pipeline_ready": False,
+        },
+    }
+    monkeypatch.setattr(sg, "load_registry", lambda: [strategy])
+    monkeypatch.setattr(sc, "current_bound_sql_connection", lambda: object())
+    monkeypatch.setattr(
+        sc, "_dynamic_shadow_trade_session_ordinal", lambda _conn, *, trade_date: 4113,
+    )
+    monkeypatch.setattr(
+        "server.engine.shadow_capacity_queue.capacity_queue_for_run",
+        lambda *_args, **_kwargs: {
+            "selected": {},
+            "inventories": [{"strategy_key": strategy["strategy_key"], "capacity_status": "CANDIDATE_SUPPLY_INSUFFICIENT"}],
+            "authorized_plan_ids": [],
+            "queue_hash": "e" * 64,
+        },
+    )
+    called = []
+    monkeypatch.setattr(
+        "server.engine.strategy_execution_adapters.execute_dynamic_adapter_candidate_batch",
+        lambda *_args, **_kwargs: called.append(True),
+    )
+
+    for trade_date in ("2026-12-09", "2026-12-10"):
+        signals, statuses = sc._dynamic_execution_signals(
+            trade_date=trade_date,
+            recommendation_rows=[],
+            market={"trade_date": trade_date},
+            configs={},
+            metrics={},
+            persist_receipts=True,
+        )
+        assert not called
+        assert signals == []
+        assert len(statuses) == 1
+        assert statuses[0]["status"] == "AWAITING_FORWARD_SESSION"
+        assert statuses[0]["proposed_at"] == "2026-12-10 07:44:17"
+        assert statuses[0]["run_receipt_valid"] is False
+
+        pub_proof = {
+            "schema": "probiga.strategy-candidate-publication-proof.v1",
+            "status": "COMPLETED",
+            "trade_date": trade_date,
+            "publisher_run_uid": "f" * 32,
+            "source_row_count": 0,
+            "decision_known_at": f"{trade_date}T18:00:00",
+            "reason": "ok",
+        }
+        source = sc._candidate_source_contract(
+            trade_date, [], [], dynamic_adapter_statuses=statuses, fixed_publication_proof=pub_proof,
+        )
+        assert source["status"] == "COMPLETED"
+        assert source["query_completed"] is True
+
+        ready, reason = sg.governance_input_ready({
+            "source_status": "fresh",
+            "is_stale": False,
+            "trade_date": trade_date,
+            "data_date": trade_date,
+            "candidates": [],
+            "candidate_source": source,
+            "dynamic_adapter_statuses": statuses,
+        })
+        assert ready is True, reason
+
+        # Fail closed if an awaiting rule claims to emit candidates or is spoofed past its proposal date.
+        bad_ready, _ = sg.governance_input_ready({
+            "source_status": "fresh",
+            "is_stale": False,
+            "trade_date": trade_date,
+            "data_date": trade_date,
+            "candidates": [{"stock_code": "000001", "dominant_strategy": strategy["strategy_key"]}],
+            "candidate_source": {**source, "candidate_count": 1, "candidate_identity": ["000001"]},
+            "dynamic_adapter_statuses": statuses,
+        })
+        assert bad_ready is False
+
+    # Past proposal date (2026-12-11 > 2026-12-10), AWAITING_FORWARD_SESSION must NOT bypass receipt validation.
+    assert sg.is_awaiting_forward_research_item(statuses[0], "2026-12-11") is False
+    next_day_proof = {
+        "schema": "probiga.strategy-candidate-publication-proof.v1",
+        "status": "COMPLETED",
+        "trade_date": "2026-12-11",
+        "publisher_run_uid": "f" * 32,
+        "source_row_count": 0,
+        "decision_known_at": "2026-12-11T18:00:00",
+        "reason": "ok",
+    }
+    next_day_source = sc._candidate_source_contract(
+        "2026-12-11", [], [], dynamic_adapter_statuses=statuses, fixed_publication_proof=next_day_proof,
+    )
+    assert next_day_source["status"] == "INCOMPLETE"
+
+
+def test_governance_orchestrator_incident_log_includes_safe_code_location(caplog):
+    from server.engine import strategy_governance_orchestrator as orch
+
+    try:
+        raise ValueError("secret://user:pass@host/db")
+    except ValueError as exc:
+        with caplog.at_level("ERROR", logger=orch.logger.name):
+            orch._log_incident(level="error", stage="GOVERNANCE_PROGRAM", exc=exc)
+    assert any(
+        "code_location=test_autonomous_strategy_research.py:" in rec.message
+        and "secret://" not in rec.message
+        for rec in caplog.records
+    )

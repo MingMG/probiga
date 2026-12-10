@@ -673,6 +673,8 @@ def _candidate_source_contract(
                 }
             else:
                 reason = str(publication_proof.get("reason") or reason)
+    from server.engine.strategy_governance import is_awaiting_forward_research_item
+
     dynamic_statuses = [
         dict(item) for item in (dynamic_adapter_statuses or [])
         if isinstance(item, dict) and str(item.get("strategy_key") or "")
@@ -683,6 +685,7 @@ def _candidate_source_contract(
         item for item in dynamic_statuses
         if item.get("enabled") is True
         and item.get("strategy_key") not in deferred_keys
+        and not is_awaiting_forward_research_item(item, target)
         and str(item.get("lifecycle_status") or "")
         not in {"RETIRED", "SUSPENDED"}
         and str(item.get("adapter_capability_status") or "")
@@ -4177,6 +4180,24 @@ def _dynamic_execution_signals(
             })
             continue
         if adapter.get("executable") is not True:
+            continue
+        from server.engine.strategy_governance import research_rule_proposed_date
+
+        proposed_date = research_rule_proposed_date(strategy)
+        if proposed_date and trade_date <= proposed_date:
+            proposed_at = str(
+                ((strategy.get("evaluator_config") or {}).get("autonomous_research") or {}).get("proposed_at") or ""
+            )
+            status.update({
+                "evaluator_type": str(strategy.get("evaluator_type") or ""),
+                "status": "AWAITING_FORWARD_SESSION",
+                "status_label": "等待首个前向交易日",
+                "reason": (
+                    f"研究规则提出日期为{proposed_date}，"
+                    "仅在其后的权威交易日开始前向观测，本交易日不回填候选"
+                ),
+                "proposed_at": proposed_at,
+            })
             continue
         try:
             if source_kind == "runtime_registry":

@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import re
 import uuid
 from contextlib import nullcontext
@@ -62,13 +63,21 @@ def _log_incident(*, level: str, stage: str, exc: BaseException) -> str:
     from server.engine.strategy_governance import governance_database_diagnostic
 
     diagnostic = governance_database_diagnostic(exc) or {}
+    tb = exc.__traceback__
+    while tb is not None and tb.tb_next is not None:
+        tb = tb.tb_next
+    code_location = (
+        f"{os.path.basename(tb.tb_frame.f_code.co_filename)}:{tb.tb_lineno}"
+        if tb is not None else "unknown"
+    )
     log_method(
-        "strategy-governance incident_id=%s error_type=%s stage=%s db_phase=%s db_errno=%s connection_invalidated=%s",
+        "strategy-governance incident_id=%s error_type=%s stage=%s db_phase=%s db_errno=%s connection_invalidated=%s code_location=%s",
         incident_id,
         type(exc).__name__,
         str(stage or "UNKNOWN")[:64],
         diagnostic.get("phase") or (stage if diagnostic else None),
         diagnostic.get("db_errno"), diagnostic.get("connection_invalidated"),
+        code_location,
     )
     return incident_id
 

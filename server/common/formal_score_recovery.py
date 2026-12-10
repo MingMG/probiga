@@ -115,7 +115,7 @@ _VALIDATION_ONLY_BODIES = {
         "_daily_delivery_runtime_health", "_build_daily_result_delivery_receipt",
         "_strategy_pipeline_dependencies_ready", "_release_build_catchup_allowed",
     ),
-    "server/engine/strategy_center.py": ("_dynamic_execution_signals",),
+    "server/engine/strategy_center.py": ("_dynamic_execution_signals", "_candidate_source_contract"),
     "server/engine/strategy_shadow_trials.py": ("native_trial_candidate_batch",),
 }
 _COMPONENT_LINEAGE_TIMEOUT_SECONDS = 60

@@ -21601,6 +21601,52 @@ def _validate_deferred_shadow_outcome(result: dict[str, Any]) -> None:
         raise RuntimeError("治理V3影子来源缺口产生了候选、生命周期变更或模拟执行授权")
 
 
+def research_rule_proposed_date(strategy: Mapping[str, Any] | None) -> str:
+    """Return the ISO proposal date for an immutable declarative research rule."""
+
+    if (
+        not isinstance(strategy, Mapping)
+        or str(strategy.get("source_kind") or "") != "runtime_registry"
+        or str(strategy.get("evaluator_type") or "") != "declarative_daily_research"
+    ):
+        return ""
+    research = (strategy.get("evaluator_config") or {}).get("autonomous_research")
+    if not isinstance(research, Mapping):
+        return ""
+    raw = str(research.get("proposed_at") or "").strip()[:10]
+    try:
+        return _trade_date(raw, default_today=False) if len(raw) == 10 else ""
+    except ValueError:
+        return ""
+
+
+def is_awaiting_forward_research_item(
+    item: Mapping[str, Any] | None, trade_date: str,
+) -> bool:
+    """True when a declarative research rule was proposed on or after trade_date."""
+
+    if not isinstance(item, Mapping):
+        return False
+    proposed = str(item.get("proposed_at") or "").strip()[:10]
+    try:
+        target = _trade_date(trade_date, default_today=False)
+        proposed_day = _trade_date(proposed, default_today=False) if len(proposed) == 10 else ""
+    except ValueError:
+        return False
+    return (
+        item.get("source_kind") == "runtime_registry"
+        and item.get("evaluator_type") == "declarative_daily_research"
+        and item.get("status") == "AWAITING_FORWARD_SESSION"
+        and item.get("run_receipt_valid") is False
+        and not any(item.get(field) for field in (
+            "candidate_run_receipt", "candidate_run_uid", "candidate_receipt_hash",
+            "candidate_count", "shadow_trial_plan_count",
+        ))
+        and bool(proposed_day)
+        and target <= proposed_day
+    )
+
+
 def governance_input_ready(snapshot: dict[str, Any]) -> tuple[bool, str]:
     source_status = str(snapshot.get("source_status") or "")
     if source_status != "fresh":
@@ -21783,10 +21829,21 @@ def governance_input_ready(snapshot: dict[str, Any]) -> tuple[bool, str]:
             return False, "待补V3影子来源不得生成候选"
     else:
         deferred_keys = set()
+    awaiting_keys = {
+        str(item.get("strategy_key") or "")
+        for item in adapter_statuses
+        if is_awaiting_forward_research_item(item, trade_day)
+    }
+    if awaiting_keys and any(
+        item.get("dominant_strategy") in awaiting_keys or awaiting_keys.intersection(item.get("strategies") or ())
+        for item in candidates if isinstance(item, dict)
+    ):
+        return False, "待前向观测研究规则不得在提出日及之前生成候选"
     required_capability_statuses = {"RESEARCH_READY", "READY"} if deferred else {"RESEARCH_READY"}
     runtime_statuses = [
         item for item in adapter_statuses
         if item.get("strategy_key") not in deferred_keys
+        and item.get("strategy_key") not in awaiting_keys
         and item.get("adapter_capability_status") in required_capability_statuses
         and item.get("enabled") is True
         and str(item.get("lifecycle_status") or "")
@@ -28059,6 +28116,22 @@ def governance_snapshot(
     } if input_ready else {}
     if not deferred_by_key.keys() <= {row["strategy_key"] for row in registry}:
         raise GovernanceEvidenceNotReady("待补V3影子策略已不在当前注册表")
+    registry_by_key = {row["strategy_key"]: row for row in registry}
+    for item in (strategy_snapshot.get("dynamic_adapter_statuses") or []):
+        if isinstance(item, Mapping) and item.get("status") == "AWAITING_FORWARD_SESSION":
+            reg_row = registry_by_key.get(str(item.get("strategy_key") or ""))
+            proposed_day = research_rule_proposed_date(reg_row)
+            reg_proposed_at = str(
+                (((reg_row or {}).get("evaluator_config") or {}).get("autonomous_research") or {}).get("proposed_at") or ""
+            )
+            if (
+                reg_row is None
+                or str(reg_row.get("current_version") or "") != str(item.get("strategy_version") or "")
+                or not proposed_day
+                or target > proposed_day
+                or reg_proposed_at != str(item.get("proposed_at") or "")
+            ):
+                raise GovernanceEvidenceNotReady("待前向观测研究规则与注册版本或提出日期不一致")
     # The immutable run identity is allocated before ledger construction so
     # addressable daily-fact IDs and their branch chain are deterministic.
     # Economic fact/state hashes deliberately exclude the later result/audit
