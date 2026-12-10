@@ -1963,6 +1963,8 @@ def screener_candidates(
         if selection and len(rows) > 500:
             return {"status": "degraded", "data": [], "total": 0,
                     "error": "DAILY_POOL_PARTITION_EXCEEDS_LIMIT", **selection}
+        from server.common.pool_decision_card import build_pool_decision_card
+
         for row in rows:
             try:
                 row["payload"] = json.loads(row.pop("payload_json") or "{}")
@@ -1971,6 +1973,7 @@ def screener_candidates(
             row["decision_scope"] = "RESEARCH_ONLY"
             row["action"] = "WATCH"
             row["actionable"] = False
+            row["decision_card"] = build_pool_decision_card(row)
         return {"status": "ok", "data": rows, "total": len(rows), **selection}
     except Exception:
         return {
@@ -2079,6 +2082,10 @@ def screener_candidate_center(trade_date: str = Query(default=""), limit: int = 
         item["action"], item["new_buy_eligible"], item["action_reason"] = _candidate_new_buy_action(item)
     candidates = _attach_correlation_clusters(candidates, target)
     candidates = rank_production_candidates(candidates)[:limit]
+    from server.common.pool_decision_card import build_pool_decision_card
+
+    for row in candidates:
+        row["decision_card"] = build_pool_decision_card(row)
     strategy_counts: dict[str, int] = {}
     for row in candidates:
         key = str(row.get("primary_strategy") or row.get("strategy_profile") or "综合")
@@ -2104,6 +2111,8 @@ def screener_candidate_center(trade_date: str = Query(default=""), limit: int = 
             **selector_run_summary(candidates),
             "candidate_count": len(candidates),
             "buy_ready_count": sum(1 for row in candidates if row.get("new_buy_eligible") is True),
+            "worth_tracking_count": sum(1 for row in candidates if (row.get("decision_card") or {}).get("worth_tracking") is True),
+            "worth_trading_count": sum(1 for row in candidates if (row.get("decision_card") or {}).get("worth_trading") is True),
             "watch_count": sum(1 for row in candidates if "WATCH" in str(row.get("action")).upper()),
             "risk_count": sum(1 for row in candidates if any(x in str(row.get("action")).upper() for x in ("BLOCK", "SELL", "RISK"))),
             "strategy_counts": strategy_counts,

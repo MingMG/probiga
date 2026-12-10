@@ -613,6 +613,18 @@ def build_final_pool_markdown(prepared: Mapping[str, Any]) -> str:
             else "—"
         )
         reasons = assessment.get("reasons") or item.get("reasons") or []
+        from server.common.pool_decision_card import (
+            build_pool_decision_card,
+            format_decision_card_markdown,
+        )
+
+        run_info = dict(prepared.get("run") or {})
+        card = build_pool_decision_card(
+            item,
+            market_risk_cap=run_info.get("risk_asset_cap"),
+            market_state=run_info.get("dominant_regime"),
+            assessment=assessment,
+        )
         lines.extend([
             "",
             f"### #{_display(item.get('rank_no'))} {code} "
@@ -621,6 +633,7 @@ def build_final_pool_markdown(prepared: Mapping[str, Any]) -> str:
             f"竞价 #{_display(assessment.get('decision_rank'))}",
             f"- 角色/主题：dynamic_role={_display(item.get('dynamic_role'))}；"
             f"theme={_display(item.get('primary_theme'))}",
+            *format_decision_card_markdown(card),
             f"- 买入条件（模拟）：{_display(action.get('label'))}；"
             f"buy_range={buy_text}；reference={_display(target.get('reference_price'))}；"
             f"protective_stop={_display(action.get('protective_stop'))}；"
