@@ -14318,7 +14318,9 @@ prepare_release_venv() {
       EXPECTED_BUILD="$RELEASE_VENV_ROOT/build-$EXPECTED_SHA-$RANDOM"
       "$BOOTSTRAP_PYTHON" -I -m venv --without-pip "$EXPECTED_BUILD"
       rm -rf -- "$EXPECTED_BUILD/lib/python3.14/site-packages"
-      cp -al -- "$donor_venv/lib/python3.14/site-packages" \
+      # Copy with reflink=auto (not hardlinks) so donor files retain st_nlink==1
+      # required by retained-contract attestation while still skipping pip/adata builds.
+      cp -a --reflink=auto -- "$donor_venv/lib/python3.14/site-packages" \
         "$EXPECTED_BUILD/lib/python3.14/site-packages"
       reused_donor_venv=1
       echo "Reusing verified release venv site-packages from $donor_venv" >&2
