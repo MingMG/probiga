@@ -35,7 +35,7 @@ class BrokerExposurePolicyWiring(unittest.TestCase):
         migrate = _body("migrate_probiga_job_log_legacy_modes")
         self.assertEqual(prepare.count("validate_exposure_risk_job_checkpoint_tree live || return 2"), 2)
         self.assertEqual(migrate.count("validate_exposure_risk_job_checkpoint_tree quiescent || return 2"), 2)
-        self.assertIn("--kill-after=2s 30s", _body("validate_exposure_risk_job_checkpoint_tree"))
+        self.assertIn("--kill-after=2s 180s", _body("validate_exposure_risk_job_checkpoint_tree"))
         self.assertIn("stage=exposure_risk_checkpoint_validation", _body("validate_exposure_risk_job_checkpoint_tree"))
 
 

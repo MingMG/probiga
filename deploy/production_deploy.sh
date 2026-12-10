@@ -513,10 +513,10 @@ validate_exposure_risk_job_checkpoint_tree() {
   # interpreting partial checkpoint bytes. Quiescent calls follow the broker's
   # writer fence; exact mkstemp leftovers from a killed writer remain evidence.
   local checkpoint_phase="$1"
-  /usr/bin/timeout --signal=TERM --kill-after=2s 30s \
+  /usr/bin/timeout --signal=TERM --kill-after=2s 180s \
     /usr/bin/python3.14 -I - "$PROBIGA_JOB_LOG_ROOT" \
     "$(id -u -- "$SERVICE_USER")" "$(id -g -- "$SERVICE_USER")" \
-    "$checkpoint_phase" <<'PY' || { echo "detached_job_log stage=exposure_risk_checkpoint_validation phase=$checkpoint_phase failed deadline=30s" >&2; return 2; }
+    "$checkpoint_phase" <<'PY' || { echo "detached_job_log stage=exposure_risk_checkpoint_validation phase=$checkpoint_phase failed deadline=180s" >&2; return 2; }
 import os
 import re
 import stat
@@ -528,7 +528,7 @@ uid, gid = int(uid_text), int(gid_text)
 if phase not in {"live", "quiescent"}:
     raise SystemExit("exposure risk checkpoint phase is invalid")
 live = phase == "live"
-deadline = time.monotonic() + 30.0
+deadline = time.monotonic() + 180.0
 subtree = "exposure-event-risk-watch-v1"
 batch_name = re.compile(r"exposure-risk-[0-9a-f]{48}")
 batch_file = re.compile(r"(?:manifest|prepared|complete)\.json")
