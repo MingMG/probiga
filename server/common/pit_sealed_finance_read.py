@@ -545,49 +545,100 @@ def load_sealed_finance_facts(
             coverage[code] = exclusion
 
     if any(code not in statuses for code in requested):
-        with engine.connect() as connection:
-            with _live_announcement_reply_budget(connection, deadline=deadline, stage="finance-sealed-isolation"):
-                if connection.dialect.name == "mysql" and str(connection.get_isolation_level()).upper() not in {
-                    "REPEATABLE READ", "SERIALIZABLE",
-                }:
-                    raise ValueError("PIT_SEALED_FINANCE_REQUIRES_REPEATABLE_READ")
-            configured = max(1, int(pit.FINANCE_ATOMIC_BATCH_QUERY_CODE_LIMIT))
-            # Preserve narrow test batch limits (<10) while using the 40-code
-            # finance revision batch size in production to cut round-trips 4x.
-            batch_size = configured if configured < 10 else max(configured, int(pit.FINANCE_REVISION_MYSQL_CODE_LIMIT))
-            chunks = [
-                (offset, requested[offset:offset + batch_size])
-                for offset in range(0, len(requested), batch_size)
-            ]
-            window_size = 8
-            with connection.begin():
-                if formal_store is None:
-                    for offset, chunk in chunks:
-                        load_chunk(connection, chunk)
-                        if read_progress is not None:
-                            read_progress(offset + len(chunk), len(requested))
-                else:
-                    for start in range(0, len(chunks), window_size):
-                        window = [(offset, chunk, *_chunk_keys(chunk)) for offset, chunk in chunks[start:start + window_size]]
-                        saved = _read_many_cached(
-                            formal_generation_sha256, [key for _, _, _, key, _ in window if key is not None],
-                        )
-                        missing_baseline_keys = [
-                            bkey for _, _, _, key, bkey in window
-                            if key is not None and key not in saved and bkey is not None
-                        ]
-                        baselines = _read_many_cached(baseline_generation, missing_baseline_keys)
-                        try:
-                            for offset, chunk, active_codes, key, bkey in window:
-                                load_checkpointed_chunk(
-                                    connection, chunk, active_codes, key, bkey,
-                                    saved.get(key) if key is not None else None,
-                                    baselines.get(bkey) if bkey is not None else None,
-                                )
-                                if read_progress is not None:
-                                    read_progress(offset + len(chunk), len(requested))
-                        finally:
-                            _flush_checkpoints()
+        snapshot_hit = None
+        if formal_store is not None:
+            from server.common.pit_daily_snapshot import (
+                load_verified_daily_finance_snapshot,
+                save_verified_daily_finance_snapshot,
+            )
+
+            snapshot_hit = load_verified_daily_finance_snapshot(
+                engine,
+                as_of_date=target,
+                seal_id=selection.seal_id,
+                batch_root_sha256=selection.batch_root_sha256,
+                codes=requested,
+                decision_at=decision,
+                fact_cutoff_at=fact_cutoff,
+                store=formal_store,
+            )
+        if snapshot_hit is not None:
+            facts.update(snapshot_hit["facts"])
+            coverage.update(snapshot_hit["coverage"])
+            statuses.update(snapshot_hit["statuses"])
+            reasons.update(snapshot_hit["reasons"])
+            if read_progress is not None:
+                read_progress(len(requested), len(requested))
+        else:
+            with engine.connect() as connection:
+                with _live_announcement_reply_budget(connection, deadline=deadline, stage="finance-sealed-isolation"):
+                    if connection.dialect.name == "mysql" and str(connection.get_isolation_level()).upper() not in {
+                        "REPEATABLE READ", "SERIALIZABLE",
+                    }:
+                        raise ValueError("PIT_SEALED_FINANCE_REQUIRES_REPEATABLE_READ")
+                configured = max(1, int(pit.FINANCE_ATOMIC_BATCH_QUERY_CODE_LIMIT))
+                # Preserve narrow test batch limits (<10) while using the 40-code
+                # finance revision batch size in production to cut round-trips 4x.
+                batch_size = configured if configured < 10 else max(configured, int(pit.FINANCE_REVISION_MYSQL_CODE_LIMIT))
+                chunks = [
+                    (offset, requested[offset:offset + batch_size])
+                    for offset in range(0, len(requested), batch_size)
+                ]
+                window_size = 8
+                with connection.begin():
+                    if formal_store is None:
+                        for offset, chunk in chunks:
+                            load_chunk(connection, chunk)
+                            if read_progress is not None:
+                                read_progress(offset + len(chunk), len(requested))
+                    else:
+                        for start in range(0, len(chunks), window_size):
+                            window = [(offset, chunk, *_chunk_keys(chunk)) for offset, chunk in chunks[start:start + window_size]]
+                            saved = _read_many_cached(
+                                formal_generation_sha256, [key for _, _, _, key, _ in window if key is not None],
+                            )
+                            missing_baseline_keys = [
+                                bkey for _, _, _, key, bkey in window
+                                if key is not None and key not in saved and bkey is not None
+                            ]
+                            baselines = _read_many_cached(baseline_generation, missing_baseline_keys)
+                            try:
+                                for offset, chunk, active_codes, key, bkey in window:
+                                    load_checkpointed_chunk(
+                                        connection, chunk, active_codes, key, bkey,
+                                        saved.get(key) if key is not None else None,
+                                        baselines.get(bkey) if bkey is not None else None,
+                                    )
+                                    if read_progress is not None:
+                                        read_progress(offset + len(chunk), len(requested))
+                            finally:
+                                _flush_checkpoints()
+            if (
+                formal_store is not None
+                and len(requested) >= 10
+                and len(requested) == len(selection.members)
+            ):
+                max_known = max(
+                    (
+                        pit._row_datetime(selection.members[c]["known_at"])
+                        for c in requested
+                        if c not in selection.exclusions and selection.members[c].get("known_at") is not None
+                    ),
+                    default=fact_cutoff,
+                )
+                save_verified_daily_finance_snapshot(
+                    engine,
+                    as_of_date=target,
+                    seal_id=selection.seal_id,
+                    batch_root_sha256=selection.batch_root_sha256,
+                    known_at=max(max_known, fact_cutoff),
+                    fact_cutoff_at=fact_cutoff,
+                    facts=facts,
+                    coverage=coverage,
+                    statuses=statuses,
+                    reasons=reasons,
+                    store=formal_store,
+                )
 
     manifest = {
         "schema": "probiga.pit-finance-selection.v1", "fact_cutoff_at": pit._dt_text(fact_cutoff),

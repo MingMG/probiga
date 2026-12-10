@@ -40,11 +40,24 @@ def read_runs(connection, run_id=None, *, limit=8):
             FROM st_strategy_governance_audit WHERE audit_id=:id"""),
             {'id':head['audit_id']}).mappings().all())
     result=[]
+    store=None
     for r in records:
         payload,after=json.loads(r['payload_json']),json.loads(r['after_json'])
         if _digest(payload)!=r['audit_hash'] or payload['after']!=after or after['schema']!=SCHEMA:
             raise ValueError('native research audit integrity differs')
-        result.append(after)
+        state_digest = after.get('_state_artifact_sha256')
+        if state_digest is not None:
+            if store is None:
+                from server.common.formal_analysis_store import FormalAnalysisStore
+                store = FormalAnalysisStore(connection.engine)
+            loaded = store.load_artifacts([state_digest])[state_digest]
+            if (loaded.get('schema') != SCHEMA
+                    or loaded.get('run_id') != after.get('run_id')
+                    or loaded.get('checkpoint_sequence') != after.get('checkpoint_sequence')):
+                raise ValueError('native research state artifact identity differs')
+            result.append(loaded)
+        else:
+            result.append(after)
     return result
 
 
@@ -243,13 +256,40 @@ def _transient_source_error(exc):
 
 def _append_state(connection,state,events=()):
     """No commits here: queue CAS, references and head share the caller transaction."""
+    from sqlalchemy import inspect as sa_inspect
+    from server.common.formal_analysis_store import FormalAnalysisStore
     from server.engine.strategy_governance import _append_audit_connection
     for event in events:
         _append_audit_connection(connection,**event,reason='原生历史研究分区已处理',
             operator='native-strategy-research',before=None,evidence={'run_id':state['run_id'],'owner':state.get('owner')})
+    # Persist full growing state compressed in FormalAnalysisStore and record only
+    # a compact pointer in st_strategy_governance_audit to prevent O(N^2) audit bloat.
+    use_external = (
+        connection.dialect.name == 'mysql'
+        or sa_inspect(connection).has_table('st_formal_analysis_artifact')
+    )
+    if use_external:
+        state_digest = FormalAnalysisStore(connection.engine).put(
+            state['run_id'], 'native_replay_state_v1', f"seq_{int(state['checkpoint_sequence']):08d}", state,
+        )
+        stored_after = {
+            'schema': SCHEMA,
+            '_state_artifact_sha256': state_digest,
+            'run_id': state['run_id'],
+            'job_id': state.get('job_id'),
+            'status': state.get('status'),
+            'phase': state.get('phase'),
+            'checkpoint_sequence': state.get('checkpoint_sequence'),
+            'completed_units': state.get('completed_units'),
+            'total_units': state.get('total_units'),
+            'current_unit': state.get('current_unit'),
+            'updated_at': state.get('updated_at'),
+        }
+    else:
+        stored_after = state
     _append_audit_connection(connection,entity_type=ENTITY,entity_key=state['run_id'],
         action=f"CHECKPOINT_{state['checkpoint_sequence']:08d}",operator='native-strategy-research',
-        reason=state.get('reason') or state['phase'],before=None,after=state,
+        reason=state.get('reason') or state['phase'],before=None,after=stored_after,
         evidence={'owner':state.get('owner'),'request_identity':state.get('request_identity'),
                   'real_order_authority':False})
 

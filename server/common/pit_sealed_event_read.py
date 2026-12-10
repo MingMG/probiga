@@ -31,6 +31,33 @@ def load_sealed_event_facts(engine, *, selection, codes, formal_store, read_prog
         raise ValueError('PIT_SEALED_EVENT_SCOPE_DIFFERS')
     decision = pit._dt_text(proof.decision_at)
     cutoff = pit._dt_text(selection.fact_cutoff_at)
+    from server.common.pit_daily_snapshot import (
+        load_verified_daily_event_snapshot,
+        save_verified_daily_event_snapshot,
+    )
+
+    snapshot_hit = load_verified_daily_event_snapshot(
+        engine,
+        batch=proof.batch,
+        window_start=proof.window_start,
+        window_end=proof.window_end,
+        codes=requested,
+        decision_at=proof.decision_at,
+        fact_cutoff_at=selection.fact_cutoff_at,
+        store=formal_store,
+    )
+    if snapshot_hit is not None:
+        batch = pit.PITFactBatch(
+            **snapshot_hit,
+            decision_at=decision,
+            fact_cutoff_at=cutoff,
+            table_name=pit.EVENT_REVISION_TABLE,
+            global_status=pit.PIT_AVAILABLE,
+        )
+        batch.manifest_hash = event_fact_manifest(batch, selection)
+        if read_progress is not None:
+            read_progress(len(requested), len(requested), '', False)
+        return batch
     generation = pit.canonical_hash({
         'schema':'probiga.sealed-event-facts.v1', 'decision_at':decision, 'fact_cutoff_at':cutoff,
         'window_start':proof.window_start, 'window_end':proof.window_end, 'batch':dict(proof.batch),
@@ -72,4 +99,18 @@ def load_sealed_event_facts(engine, *, selection, codes, formal_store, read_prog
     batch=pit.PITFactBatch(**merged,decision_at=decision,
         fact_cutoff_at=cutoff,table_name=pit.EVENT_REVISION_TABLE,global_status=pit.PIT_AVAILABLE)
     batch.manifest_hash=event_fact_manifest(batch,selection)
+    if len(requested) == len(proof.members):
+        save_verified_daily_event_snapshot(
+            engine,
+            batch=proof.batch,
+            window_start=proof.window_start,
+            window_end=proof.window_end,
+            received_at=proof.batch.get('received_at') or selection.fact_cutoff_at,
+            fact_cutoff_at=selection.fact_cutoff_at,
+            facts=batch.facts,
+            coverage_by_code=batch.coverage_by_code,
+            status_by_code=batch.status_by_code,
+            reason_by_code=batch.reason_by_code,
+            store=formal_store,
+        )
     return batch
