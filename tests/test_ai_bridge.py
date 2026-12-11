@@ -425,3 +425,22 @@ def test_decisions_score_signal_endpoint(monkeypatch, tmp_path):
         client.close()
         engine.dispose()
         get_settings.cache_clear()
+
+
+def test_gemini_usage_endpoint_and_ui_widget(monkeypatch, tmp_path):
+    client, engine = _client(monkeypatch, tmp_path)
+    try:
+        assert is_admin_protected_path("/api/ai-bridge/gemini/usage", "GET") is True
+        monkeypatch.setenv("GEMINI_USAGE_FILE", str(tmp_path / "gemini_usage.json"))
+        get_settings.cache_clear()
+        resp = client.get("/api/ai-bridge/gemini/usage")
+        assert resp.status_code == 200
+        usage = resp.json()["usage"]
+        assert "daily" in usage and "window_5h" in usage and "models" in usage
+        script = (ROOT / "server" / "static" / "js" / "ai-chat.js").read_text(encoding="utf-8")
+        assert "查看用量" in script
+        assert "/gemini/usage" in script
+    finally:
+        client.close()
+        engine.dispose()
+        get_settings.cache_clear()

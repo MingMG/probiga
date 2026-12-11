@@ -8,10 +8,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from datetime import datetime, timedelta, timezone
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+from threading import Lock
 from typing import Any, Mapping
 
 from server.common.config import get_gemini_config
@@ -22,6 +25,18 @@ DEFAULT_TTS_VOICE = "Kore"
 DEFAULT_DECISION_MODEL = "gemini-decision-1"
 
 _VALID_DECISION_TYPES = {"noul", "choice", "score"}
+_CST = timezone(timedelta(hours=8))
+_USAGE_LOCK = Lock()
+_USAGE_RETENTION_SECONDS = 7 * 86400
+_DEFAULT_USAGE_PATH = Path(__file__).resolve().parents[2] / "data" / "gemini_usage.json"
+_MODEL_LABELS = {
+    DEFAULT_TEXT_MODEL: "Gemini 4 Hydrogen",
+    "gemini-4-neon": "Gemini 4 Neon",
+    "gemini-4-carbon": "Gemini 4 Carbon",
+    DEFAULT_TTS_MODEL: "Gemini 3.8 Flash TTS",
+    "gemini-3.8-flash-lite-tts": "Gemini 3.8 Flash-Lite TTS",
+    DEFAULT_DECISION_MODEL: "Gemini Decision 1",
+}
 
 
 class GeminiNotConfiguredError(RuntimeError):
@@ -35,6 +50,187 @@ class GeminiAPIError(RuntimeError):
 def is_gemini_configured() -> bool:
     """Return True when GEMINI_API_KEY is configured."""
     return bool(get_gemini_config()["enabled"])
+
+
+def _usage_file_path() -> Path:
+    configured = get_gemini_config().get("usage_file")
+    return Path(str(configured)) if configured else _DEFAULT_USAGE_PATH
+
+
+def _extract_usage_tokens(response: Any) -> tuple[int, int, int]:
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        return 0, 0, 0
+    if isinstance(usage, Mapping):
+        get = usage.get
+    else:
+        get = lambda k, d=0: getattr(usage, k, d)
+    inp = int(get("total_input_tokens", None) or get("input_tokens", None) or get("prompt_token_count", 0) or 0)
+    out = int(get("total_output_tokens", None) or get("output_tokens", None) or get("candidates_token_count", 0) or 0)
+    total = int(get("total_tokens", None) or get("total_token_count", 0) or (inp + out))
+    return max(0, inp), max(0, out), max(0, total)
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    if status == 429:
+        return True
+    msg = str(exc).lower()
+    return "429" in msg or "resource_exhausted" in msg or "rate limit" in msg or "quota" in msg
+
+
+def _read_usage_events(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        events = raw.get("events", []) if isinstance(raw, dict) else []
+        return [e for e in events if isinstance(e, dict) and isinstance(e.get("ts"), (int, float))]
+    except Exception:
+        return []
+
+
+def record_gemini_usage(
+    *,
+    model: str,
+    feature: str,
+    ok: bool,
+    rate_limited: bool = False,
+    input_tokens: int = 0,
+    output_tokens: int = 0,
+    total_tokens: int = 0,
+    now_ts: float | None = None,
+) -> None:
+    """Persist one Gemini API call to the local rolling usage ledger (best-effort)."""
+    ts = float(now_ts if now_ts is not None else datetime.now(timezone.utc).timestamp())
+    cutoff = ts - _USAGE_RETENTION_SECONDS
+    event = {
+        "ts": round(ts, 3),
+        "model": str(model),
+        "feature": str(feature),
+        "ok": bool(ok),
+        "rate_limited": bool(rate_limited),
+        "input_tokens": max(0, int(input_tokens)),
+        "output_tokens": max(0, int(output_tokens)),
+        "total_tokens": max(0, int(total_tokens or (input_tokens + output_tokens))),
+    }
+    path = _usage_file_path()
+    try:
+        with _USAGE_LOCK:
+            events = [e for e in _read_usage_events(path) if float(e["ts"]) >= cutoff]
+            events.append(event)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+            tmp.write_text(json.dumps({"events": events}, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(path)
+    except Exception:
+        # Never break an API call if the local usage file cannot be written.
+        pass
+
+
+def _format_countdown(seconds: int) -> str:
+    secs = max(0, int(seconds))
+    days, rem = divmod(secs, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes = max(1, rem // 60) if secs > 0 else 0
+    if days > 0:
+        return f"{days} 天 {hours} 小时后重置"
+    if hours > 0:
+        return f"{hours} 小时 {minutes} 分钟后重置"
+    return f"{minutes} 分钟后重置" if minutes > 0 else "即将重置"
+
+
+def get_gemini_usage_summary(*, now: datetime | None = None) -> dict[str, Any]:
+    """Summarize tracked Gemini API usage, remaining budget %, and reset countdowns."""
+    cfg = get_gemini_config()
+    now_utc = (now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc))
+    now_ts = now_utc.timestamp()
+    now_cst = now_utc.astimezone(_CST)
+    day_start_cst = now_cst.replace(hour=0, minute=0, second=0, microsecond=0)
+    next_day_cst = day_start_cst + timedelta(days=1)
+    day_start_ts = day_start_cst.timestamp()
+    daily_reset_sec = max(0, int(next_day_cst.timestamp() - now_ts))
+
+    window_5h_start_ts = now_ts - 5 * 3600
+
+    with _USAGE_LOCK:
+        events = _read_usage_events(_usage_file_path())
+
+    today_events = [e for e in events if float(e["ts"]) >= day_start_ts]
+    win5h_events = [e for e in events if float(e["ts"]) >= window_5h_start_ts]
+
+    daily_req_limit = int(cfg["daily_request_limit"])
+    win5h_req_limit = int(cfg["window_5h_request_limit"])
+    daily_tok_limit = int(cfg["daily_token_limit"])
+
+    today_req = len(today_events)
+    today_tok = sum(int(e.get("total_tokens") or 0) for e in today_events)
+    win5h_req = len(win5h_events)
+
+    if win5h_events:
+        oldest_5h = min(float(e["ts"]) for e in win5h_events)
+        win5h_reset_sec = max(0, int((oldest_5h + 5 * 3600) - now_ts))
+    else:
+        win5h_reset_sec = 5 * 3600
+
+    def _rem_pct(used: int, limit: int) -> int:
+        if limit <= 0:
+            return 0
+        return max(0, min(100, round((1.0 - used / limit) * 100)))
+
+    tracked_models: list[str] = [
+        str(cfg["model"]),
+        str(cfg["tts_model"]),
+        str(cfg["decision_model"]),
+    ]
+    for e in today_events:
+        m = str(e.get("model") or "")
+        if m and m not in tracked_models:
+            tracked_models.append(m)
+
+    model_rows: list[dict[str, Any]] = []
+    for model_id in tracked_models:
+        m_events = [e for e in today_events if str(e.get("model") or "") == model_id]
+        rl_events = [e for e in m_events if e.get("rate_limited")]
+        last_rl = (
+            datetime.fromtimestamp(max(float(e["ts"]) for e in rl_events), tz=_CST).strftime("%H:%M:%S")
+            if rl_events
+            else None
+        )
+        model_rows.append(
+            {
+                "model": model_id,
+                "label": _MODEL_LABELS.get(model_id, model_id),
+                "today_requests": len(m_events),
+                "today_tokens": sum(int(e.get("total_tokens") or 0) for e in m_events),
+                "rate_limited_count": len(rl_events),
+                "last_rate_limited_at": last_rl,
+            }
+        )
+
+    return {
+        "enabled": bool(cfg["enabled"]),
+        "default_model": str(cfg["model"]),
+        "daily": {
+            "used_requests": today_req,
+            "limit_requests": daily_req_limit,
+            "remaining_pct": _rem_pct(today_req, daily_req_limit),
+            "used_tokens": today_tok,
+            "limit_tokens": daily_tok_limit,
+            "token_remaining_pct": _rem_pct(today_tok, daily_tok_limit),
+            "reset_in_seconds": daily_reset_sec,
+            "reset_label": _format_countdown(daily_reset_sec),
+        },
+        "window_5h": {
+            "used_requests": win5h_req,
+            "limit_requests": win5h_req_limit,
+            "remaining_pct": _rem_pct(win5h_req, win5h_req_limit),
+            "reset_in_seconds": win5h_reset_sec,
+            "reset_label": _format_countdown(win5h_reset_sec),
+        },
+        "models": model_rows,
+        "note": "基于本系统实测调用与本地配额预算统计（Google API 不提供官方余额查询，可在 .env 调整限额）",
+    }
 
 
 def _build_client(
@@ -94,12 +290,35 @@ def generate_text(
     try:
         interaction = sdk_client.interactions.create(**kwargs)
     except Exception as exc:
+        record_gemini_usage(
+            model=resolved_model,
+            feature="text",
+            ok=False,
+            rate_limited=_is_rate_limit_error(exc),
+        )
         raise GeminiAPIError(f"Gemini text generation failed: {exc}") from exc
 
+    inp_tok, out_tok, tot_tok = _extract_usage_tokens(interaction)
     output_text = getattr(interaction, "output_text", None)
     if not isinstance(output_text, str) or not output_text.strip():
+        record_gemini_usage(
+            model=resolved_model,
+            feature="text",
+            ok=False,
+            input_tokens=inp_tok,
+            output_tokens=out_tok,
+            total_tokens=tot_tok,
+        )
         raise GeminiAPIError("Gemini returned an empty text response")
 
+    record_gemini_usage(
+        model=resolved_model,
+        feature="text",
+        ok=True,
+        input_tokens=inp_tok,
+        output_tokens=out_tok,
+        total_tokens=tot_tok,
+    )
     return {
         "text": output_text.strip(),
         "interaction_id": getattr(interaction, "id", None),
@@ -139,11 +358,26 @@ def synthesize_speech_wav(
             generation_config={"speech_config": [{"voice": resolved_voice}]},
         )
     except Exception as exc:
+        record_gemini_usage(
+            model=resolved_model,
+            feature="tts",
+            ok=False,
+            rate_limited=_is_rate_limit_error(exc),
+        )
         raise GeminiAPIError(f"Gemini TTS synthesis failed: {exc}") from exc
 
+    inp_tok, out_tok, tot_tok = _extract_usage_tokens(interaction)
     output_audio = getattr(interaction, "output_audio", None)
     raw_b64 = getattr(output_audio, "data", None) if output_audio is not None else None
     if not raw_b64:
+        record_gemini_usage(
+            model=resolved_model,
+            feature="tts",
+            ok=False,
+            input_tokens=inp_tok,
+            output_tokens=out_tok,
+            total_tokens=tot_tok,
+        )
         raise GeminiAPIError("Gemini TTS returned no audio data")
 
     try:
@@ -158,6 +392,14 @@ def synthesize_speech_wav(
     tmp_path = target.with_name(f".{target.name}.tmp-{os.getpid()}")
     tmp_path.write_bytes(audio_bytes)
     tmp_path.replace(target)
+    record_gemini_usage(
+        model=resolved_model,
+        feature="tts",
+        ok=True,
+        input_tokens=inp_tok,
+        output_tokens=out_tok,
+        total_tokens=tot_tok,
+    )
     return target
 
 
@@ -292,13 +534,36 @@ def evaluate_decisions(
             questions=validated_questions,
         )
     except Exception as exc:
+        record_gemini_usage(
+            model=resolved_model,
+            feature="decisions",
+            ok=False,
+            rate_limited=_is_rate_limit_error(exc),
+        )
         raise GeminiAPIError(f"Gemini Decisions API call failed: {exc}") from exc
 
+    inp_tok, out_tok, tot_tok = _extract_usage_tokens(result)
     feedback = getattr(result, "prompt_feedback", None)
     block_reason = getattr(feedback, "block_reason", None) if feedback is not None else None
     if block_reason:
+        record_gemini_usage(
+            model=resolved_model,
+            feature="decisions",
+            ok=False,
+            input_tokens=inp_tok,
+            output_tokens=out_tok,
+            total_tokens=tot_tok,
+        )
         raise GeminiAPIError(f"Gemini Decisions input was blocked: {block_reason}")
 
+    record_gemini_usage(
+        model=resolved_model,
+        feature="decisions",
+        ok=True,
+        input_tokens=inp_tok,
+        output_tokens=out_tok,
+        total_tokens=tot_tok,
+    )
     raw_answers = getattr(result, "answers", None) or {}
     answers = {str(k): _normalize_decision_answer(v) for k, v in dict(raw_answers).items()}
     return {
