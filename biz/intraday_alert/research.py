@@ -77,6 +77,10 @@ def _select(engine, sql):
     return text(sql + (" FOR UPDATE" if engine.dialect.name == "mysql" else ""))
 
 
+def _select_skip_locked(engine, sql):
+    return text(sql + (" FOR UPDATE SKIP LOCKED" if engine.dialect.name == "mysql" else ""))
+
+
 def _prepare(connection):
     if connection.dialect.name == "mysql":
         connection.execute(text("SET SESSION innodb_lock_wait_timeout=5"))
@@ -255,14 +259,37 @@ def expire_research_batches(engine, *, now: datetime, limit: int = 10) -> int:
     """Terminate lost old owners at their deadline; never claim or regenerate."""
     engine = get_research_engine(engine)
     current = _time(now)
+    bounded_limit = max(1, min(int(limit), 10))
+    # Lock-free pre-check prevents full-table FOR UPDATE gap locks when idle.
+    with engine.connect() as connection:
+        _prepare(connection)
+        candidate_ids = [
+            str(r[0])
+            for r in connection.execute(
+                text(
+                    f"SELECT /*+ MAX_EXECUTION_TIME(5000) */ outbox_id FROM {OUTBOX_TABLE} "
+                    "WHERE status='ANALYZING' ORDER BY created_at,outbox_id LIMIT :limit"
+                ),
+                {"limit": bounded_limit},
+            ).fetchall()
+            if r and r[0]
+        ]
+    if not candidate_ids:
+        return 0
     changed = 0
     with engine.begin() as connection:
         _prepare(connection)
-        rows = connection.execute(_select(engine,
-            f"SELECT /*+ MAX_EXECUTION_TIME(15000) */ outbox_id,evidence_json FROM {OUTBOX_TABLE} "
-            "WHERE status='ANALYZING' ORDER BY created_at,outbox_id LIMIT :limit"),
-            {"limit": max(1, min(int(limit), 10))}).mappings().all()
-        for row in rows:
+        for outbox_id in candidate_ids:
+            row = connection.execute(
+                _select_skip_locked(
+                    engine,
+                    f"SELECT /*+ MAX_EXECUTION_TIME(5000) */ outbox_id,evidence_json FROM {OUTBOX_TABLE} "
+                    "WHERE outbox_id=:id AND status='ANALYZING'",
+                ),
+                {"id": outbox_id},
+            ).mappings().one_or_none()
+            if row is None:
+                continue
             snapshot = _object(row["evidence_json"])
             if snapshot.get("schema_version") != SCHEMA:
                 continue

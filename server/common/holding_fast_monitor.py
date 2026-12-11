@@ -556,6 +556,8 @@ def _monitor_loop() -> None:
         return
 
     premarket_sent_date = ""
+    event_premarket_sent_date = ""
+    event_premarket_last_check: float | None = None
     try:
         while not _STOP_EVENT.is_set():
             started = monotonic()
@@ -574,6 +576,19 @@ def _monitor_loop() -> None:
                     pm_res = scan_holding_t0_premarket_plan(main_eng, kline_eng, mode="live", now=now)
                     if pm_res.get("status") == "already_sent" or int(pm_res.get("delivered") or 0) > 0:
                         premarket_sent_date = today_iso
+                if (
+                    now.weekday() < 5
+                    and 908 <= hhmm <= 925
+                    and event_premarket_sent_date != today_iso
+                    and (event_premarket_last_check is None or (started - event_premarket_last_check) >= 300.0)
+                    and _is_trade_day_cached(main_eng, now.date())
+                ):
+                    from server.common.pattern_theme_alert import scan_overnight_event_concept_premarket
+
+                    event_premarket_last_check = started
+                    ev_res = scan_overnight_event_concept_premarket(main_eng, mode="live", now=now)
+                    if ev_res.get("status") == "already_sent" or int(ev_res.get("delivered") or 0) > 0:
+                        event_premarket_sent_date = today_iso
                 if is_fast_monitor_window(now) and _is_trade_day_cached(main_eng, now.date()):
                     run_holding_fast_cycle(main_eng, kline_eng, now=now, mode="live")
             except Exception as exc:

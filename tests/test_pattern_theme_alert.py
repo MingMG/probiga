@@ -183,12 +183,12 @@ def test_intraday_theme_ignition_and_bottom_probe_throttle_dedup_escalation():
         sent.append({"webhook": webhook, "body": body, **kwargs})
 
     try:
-        # 0) Before 09:40 -> skipped
+        # 0) Before 09:33 -> skipped
         r0 = pta.scan_pattern_theme_intraday_alerts(
             eng,
             eng,
             mode="live",
-            now=datetime(2026, 12, 7, 9, 34),
+            now=datetime(2026, 12, 7, 9, 32),
             delivery_fn=_fake_deliver,
             webhook_getter=lambda *_a, **_k: "https://mock.invalid",
             quote_fetcher=_fake_ohlc,
@@ -434,3 +434,150 @@ def test_fetch_tencent_stock_ohlc_enforces_trade_date(monkeypatch):
     assert out["300641"]["high"] == 14.94
     assert out["300641"]["volume"] == 47_491_600.0
     assert out["300641"]["amount"] == 672_140_000.0
+
+
+def test_overnight_event_concept_premarket_catches_deepseek_and_blocks_lookahead():
+    eng = _sqlite_engine()
+    _setup_tables(eng)
+    with eng.begin() as conn:
+        conn.exec_driver_sql("CREATE TABLE si_concept_code_ths (index_code TEXT, name TEXT)")
+        conn.exec_driver_sql("CREATE TABLE si_concept_constituent_ths (query_key TEXT, stock_code TEXT, short_name TEXT)")
+        conn.exec_driver_sql(
+            "CREATE TABLE st_news_flash (source TEXT, title TEXT, content TEXT, publish_time TEXT, first_seen_at TEXT)"
+        )
+        days = ["2026-12-04", "2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10"]
+        for d in days:
+            conn.execute(text("INSERT INTO sm_index_kline VALUES ('000001', :d)"), {"d": d})
+            conn.execute(text("INSERT INTO si_trade_calendar VALUES (:d, 1)"), {"d": d})
+        conn.execute(text("INSERT INTO si_trade_calendar VALUES ('2026-12-11', 1)"))
+        conn.execute(text("INSERT INTO si_concept_code_ths VALUES ('886100', 'DeepSeek概念'), ('886999', '可控核聚变')"))
+
+        # 5 members in DeepSeek概念 + 5 in 可控核聚变 (min_members=5)
+        ds_stocks = [
+            ("300766", "每日互动"),
+            ("000999", "暴涨追高"),
+            ("000888", "资金流出"),
+            ("600126", "杭钢股份"),
+            ("600797", "浙大网新"),
+        ]
+        for c, n in ds_stocks:
+            conn.execute(text("INSERT INTO si_all_code VALUES (:c, :n)"), {"c": c, "n": n})
+            conn.execute(text("INSERT INTO si_concept_constituent_ths VALUES ('886100', :c, :n)"), {"c": c, "n": n})
+        for idx in range(5):
+            c = f"60100{idx}"
+            conn.execute(text("INSERT INTO si_all_code VALUES (:c, :n)"), {"c": c, "n": f"核聚变{idx}"})
+            conn.execute(text("INSERT INTO si_concept_constituent_ths VALUES ('886999', :c, :n)"), {"c": c, "n": f"核聚变{idx}"})
+
+        # 300766: steady 3-day accumulation near 10d high 20.88, not overextended
+        prices_300766 = [18.7, 18.6, 19.18, 19.90, 20.20]
+        highs_300766 = [20.88, 19.0, 19.4, 20.2, 20.5]
+        chgs_300766 = [0.5, -0.5, 3.12, 3.97, 1.51]
+        amts_300766 = [2.1e8, 1.8e8, 2.02e8, 4.70e8, 3.92e8]
+        flows_300766 = [0.0, 0.0, 0.22e8, 0.90e8, 0.27e8]
+        for d, p, h, chg, amt, fl in zip(days, prices_300766, highs_300766, chgs_300766, amts_300766, flows_300766):
+            conn.execute(
+                text("INSERT INTO sm_stock_kline VALUES ('300766',:d,1,0,:p,:h,:p,:p,:chg,1000000,:amt,3.0)"),
+                {"d": d, "p": p, "h": h, "chg": chg, "amt": amt},
+            )
+            conn.execute(text("INSERT INTO sm_stock_capital_flow_daily VALUES ('300766',:d,:fl)"), {"d": d, "fl": fl})
+
+        # 000999: overextended +30% in 5 days -> rejected
+        for d, p in zip(days, [10.0, 10.5, 11.2, 12.1, 13.0]):
+            conn.execute(
+                text("INSERT INTO sm_stock_kline VALUES ('000999',:d,1,0,:p,:p,:p,:p,7.4,1000000,400000000,5.0)"),
+                {"d": d, "p": p},
+            )
+            conn.execute(text("INSERT INTO sm_stock_capital_flow_daily VALUES ('000999',:d,50000000)"), {"d": d})
+
+        # 000888: negative 3-day flow -> rejected
+        for d in days:
+            conn.execute(
+                text("INSERT INTO sm_stock_kline VALUES ('000888',:d,1,0,15.0,15.3,14.8,15.1,0.5,1000000,300000000,2.0)"),
+                {"d": d},
+            )
+            conn.execute(text("INSERT INTO sm_stock_capital_flow_daily VALUES ('000888',:d,-30000000)"), {"d": d})
+
+        # Overnight breaking news (12-10 evening -> 12-11 08:11) + future news after 09:08 (must be ignored!)
+        flashes = [
+            ("eastmoney", "知情人士：DeepSeek目标IPO估值约2500亿美元", "计划提交上海IPO文件", "2026-12-10 17:00:00", "2026-12-10 17:15:00"),
+            ("cls", "【电报解读】估值约2500亿美元！DeepSeek计划在明年2月初前提交IPO文件", "最新梳理参股DeepSeek标的包括每日互动等", "2026-12-10 19:01:00", "2026-12-10 19:04:00"),
+            ("sina", "", "市场消息：DeepSeek计划在2月初前提交IPO文件估值约2500亿美元", "2026-12-10 17:13:00", "2026-12-10 17:15:00"),
+            ("cls", "【电报解读】可控核聚变重大突破！", "盘中突发未来消息不可泄露", "2026-12-11 09:35:00", "2026-12-11 09:35:05"),
+            ("eastmoney", "可控核聚变重大突破引发大涨", "盘中未来消息", "2026-12-11 09:36:00", "2026-12-11 09:36:05"),
+        ]
+        for row in flashes:
+            conn.execute(
+                text("INSERT INTO st_news_flash VALUES (:s,:t,:c,:pt,:fs)"),
+                dict(zip(("s", "t", "c", "pt", "fs"), row)),
+            )
+
+    sent: list[dict[str, Any]] = []
+    try:
+        res = pta.scan_overnight_event_concept_premarket(
+            eng,
+            mode="live",
+            now=datetime(2026, 12, 11, 9, 8),
+            delivery_fn=lambda wh, body, **kw: sent.append({"wh": wh, "body": body, **kw}),
+            webhook_getter=lambda *_a, **_k: "https://mock.invalid",
+        )
+        assert res["status"] == "ok"
+        assert res["concepts"] == ["DeepSeek概念"]  # 可控核聚变 future news excluded!
+        assert res["stocks"] == ["300766"]
+        assert res["delivered"] == 1
+        assert len(sent) == 1
+        assert "每日互动（300766）" in sent[0]["body"]
+        assert "20.88" in sent[0]["body"]
+        assert "暴涨追高" not in sent[0]["body"]
+        assert "资金流出" not in sent[0]["body"]
+
+        # Second call same morning -> strictly idempotent
+        res2 = pta.scan_overnight_event_concept_premarket(
+            eng,
+            mode="live",
+            now=datetime(2026, 12, 11, 9, 15),
+            delivery_fn=lambda wh, body, **kw: sent.append({"wh": wh, "body": body, **kw}),
+            webhook_getter=lambda *_a, **_k: "https://mock.invalid",
+        )
+        assert res2["status"] == "already_sent"
+        assert len(sent) == 1
+    finally:
+        eng.dispose()
+
+
+def test_close_summary_miss_audit_detects_morning_outage_and_missed_leader():
+    eng = _sqlite_engine()
+    _setup_tables(eng)
+    _seed_market_fixture(eng, today_str="2026-12-07")
+    # Simulate 15:00 snapshot where 300766 surged +20% (18亿) while NO morning tick ever ran
+    with eng.begin() as conn:
+        conn.execute(text("INSERT INTO si_all_code VALUES ('300766', '每日互动')"))
+        conn.execute(text("INSERT INTO si_industry_sw VALUES ('300766', 'IT服务', '申万二级')"))
+        for row in (
+            ("300766", "每日互动", 24.24, 20.00, 800000, 1840000000.0, "2026-12-07 15:00:02"),
+            ("300570", "太辰光", 33.20, 10.30, 400000, 1200000000.0, "2026-12-07 15:00:02"),
+            ("688027", "国盾量子", 32.50, 8.00, 350000, 1100000000.0, "2026-12-07 15:00:02"),
+            ("002281", "光迅科技", 31.90, 6.00, 300000, 950000000.0, "2026-12-07 15:00:02"),
+            ("002261", "拓维信息", 21.80, 1.87, 380000, 820000000.0, "2026-12-07 15:00:02"),
+        ):
+            conn.execute(
+                text("INSERT INTO sm_stock_current VALUES (:c,:n,:p,:chg,:v,:a,:t)"),
+                dict(zip(("c", "n", "p", "chg", "v", "a", "t"), row)),
+            )
+
+    try:
+        res = pta.scan_pattern_theme_close_alerts(
+            eng,
+            eng,
+            trade_date="2026-12-07",
+            mode="shadow",
+            now=datetime(2026, 12, 7, 15, 3),
+            quote_fetcher=lambda *_a, **_k: {},
+            min_snapshot_rows=5,
+        )
+        audit = res["miss_audit"]
+        assert audit["morning_scan_delayed"] is True
+        assert any(m["stock_code"] == "300766" for m in audit["missed_leaders"])
+        assert "今日漏抓自检（自动复盘）" in res["markdown"]
+        assert "每日互动（300766）" in res["markdown"]
+    finally:
+        eng.dispose()

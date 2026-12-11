@@ -477,3 +477,59 @@ def test_load_validated_snapshot_scopes_latest_receipt_by_source_provider_index(
     assert len(snapshot.rows) == 100
     assert any("SELECT DISTINCT source_provider" in s for s in sqls)
     assert any("WHERE source_provider = " in s for s in sqls)
+
+
+def test_expire_research_batches_timeout_does_not_block_pattern_or_holding_scans(monkeypatch):
+    from biz.intraday_alert import core as alert_core
+    from biz.intraday_alert import research as alert_research
+    from server.common import pattern_theme_alert as pta
+
+    called: list[str] = []
+    monkeypatch.setattr(alert_core, "_is_trade_day", lambda *_a, **_k: True)
+    monkeypatch.setattr(alert_core, "ensure_intraday_alert_tables", lambda *_a, **_k: None)
+
+    def _boom_expire(*_a, **_k):
+        raise RuntimeError("Lost connection to MySQL server during query (2013)")
+
+    monkeypatch.setattr(alert_research, "expire_research_batches", _boom_expire)
+    monkeypatch.setattr(
+        alert_core,
+        "scan_holding_t0_pullback_alerts",
+        lambda *_a, **_k: called.append("holding_t0") or {"checked": 1, "triggered": 0, "delivered": 0},
+    )
+    monkeypatch.setattr(
+        pta,
+        "scan_pattern_theme_intraday_alerts",
+        lambda *_a, **_k: called.append("pattern_theme") or {"status": "ok", "delivered": 1},
+    )
+
+    with pytest.raises(RuntimeError, match="2013"):
+        alert_core.run_intraday_scan(object(), object(), mode="shadow", now=datetime(2026, 12, 11, 9, 45))
+
+    assert called == ["holding_t0", "pattern_theme"]
+
+
+def test_expire_research_batches_idle_skips_write_transaction():
+    from sqlalchemy import create_engine, event
+    from biz.intraday_alert import research as alert_research
+
+    eng = create_engine("sqlite:///:memory:")
+    with eng.begin() as conn:
+        conn.exec_driver_sql(
+            f"CREATE TABLE {alert_research.OUTBOX_TABLE} ("
+            "outbox_id TEXT PRIMARY KEY, status TEXT, evidence_json TEXT, "
+            "claimed_at TEXT, error_message TEXT, created_at TEXT, updated_at TEXT)"
+        )
+        conn.exec_driver_sql(
+            f"INSERT INTO {alert_research.OUTBOX_TABLE} VALUES "
+            "('ob-1', 'SENT', '{}', NULL, NULL, '2026-12-11 09:30:00', '2026-12-11 09:30:00')"
+        )
+    stmts: list[str] = []
+    event.listen(eng, "before_cursor_execute", lambda _c, _cur, stmt, *_a: stmts.append(stmt))
+    try:
+        assert alert_research.expire_research_batches(eng, now=datetime(2026, 12, 11, 9, 45)) == 0
+        assert len(stmts) == 1
+        assert "SELECT" in stmts[0].upper()
+        assert "FOR UPDATE" not in stmts[0].upper()
+    finally:
+        eng.dispose()

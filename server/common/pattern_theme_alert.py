@@ -29,11 +29,13 @@ from server.common.config import get_wecom_webhook
 from server.common.mysql_lock import mysql_named_lock
 from server.engine.pattern_screener import (
     _A_SHARE_RE,
+    _detect_concept_bursts,
     _is_st_name,
     _limit_up_threshold,
     _load_kline_history_chunked,
     _load_short_names,
     _load_sw_l2_map,
+    _load_ths_concept_map,
     _recent_trade_dates,
     _safe_float,
     _sql_in,
@@ -47,7 +49,9 @@ STATE_TABLE = "st_intraday_alert_state"
 PATTERN_ALERT_LOCK_NAME = "probiga:pattern_theme_alert_dispatch"
 _PATTERN_ALERT_DISPATCH_LOCK = threading.Lock()
 
-INTRADAY_START_MINUTE = 9 * 60 + 40
+EVENT_PREMARKET_START_MINUTE = 9 * 60 + 8
+EVENT_PREMARKET_END_MINUTE = 9 * 60 + 29
+INTRADAY_START_MINUTE = 9 * 60 + 33
 INTRADAY_END_MINUTE = 15 * 60
 CLOSE_WINDOW_START_MINUTE = 15 * 60 + 1
 CLOSE_WINDOW_END_MINUTE = 15 * 60 + 10
@@ -60,6 +64,32 @@ EVENT_TYPE_TICK = "PATTERN_ALERT_TICK"
 EVENT_TYPE_THEME_IGNITE = "PATTERN_THEME_IGNITE"
 EVENT_TYPE_BOTTOM_PROBE = "PATTERN_BOTTOM_PROBE"
 EVENT_TYPE_CLOSE_SUMMARY = "PATTERN_CLOSE_SUMMARY"
+EVENT_TYPE_EVENT_PREMARKET = "PATTERN_EVENT_PREMARKET"
+
+_EVENT_EDITORIAL_TRIGGERS = ("电报解读", "九点特供")
+_EVENT_HIGH_TRIGGERS = (
+    "电报解读", "九点特供", "IPO", "提交上市", "上市文件", "上市申请",
+    "估值", "参股", "重大突破", "重磅发布", "断供", "停产",
+)
+_EVENT_STD_TRIGGERS = (
+    "上市", "并购", "重组", "涨价", "提价", "开源", "首发", "量产", "获批",
+    "中标", "签单", "大单", "暴涨", "飙升", "大涨", "翻倍", "超预期",
+    "重磅", "战略合作", "纳入", "补贴", "政策", "规划", "订单",
+)
+_EVENT_NEGATIVE_TITLE_TOKENS = (
+    "立案", "调查", "退市", "暴雷", "减持", "处罚", "违规",
+    "跌停", "暴跌", "大跌", "业绩预亏", "亏损",
+)
+_EVENT_ROUNDUP_TITLE_TOKENS = (
+    "新闻精选", "早报", "晚报", "盘前必读", "投资避雷针", "主题前瞻", "一周回顾", "每日复盘",
+)
+_SHORT_ASCII_CONCEPT_ALLOWLIST = frozenset({"cpo", "hbm", "aidc", "evtol", "bci"})
+_GENERIC_EVENT_CONCEPT_TOKENS = frozenset({
+    "人工智能", "新能源", "新能源汽车", "数字经济", "电子信息", "先进制造",
+    "国产替代", "自主可控", "智能制造", "互联网", "云计算", "大数据",
+    "消费电子", "半导体", "新能源车", "汽车电子", "信息技术", "绿色电力",
+    "网络安全", "物联网", "锂电池", "英伟达", "特斯拉", "比亚迪",
+})
 
 
 def _china_now() -> datetime:
@@ -299,6 +329,7 @@ def _detect_live_theme_signals(
     min_theme_members: int = 3,
     min_theme_amount_yi: float = 30.0,
     min_stock_amount_yi: float = 5.0,
+    catalyzed_concepts: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Detect newly ignited Day-1 themes (and optional Day-2/3 relay candidates) from live quotes."""
     prev_cutoff = (date.fromisoformat(trade_date) - timedelta(days=1)).isoformat()
@@ -319,6 +350,7 @@ def _detect_live_theme_signals(
 
     names = _load_short_names(main_engine)
     sw_map = _load_sw_l2_map(main_engine)
+    concept_to_codes, code_to_concepts = _load_ths_concept_map(main_engine)
     by_day: dict[str, dict[str, dict[str, Any]]] = {d1: {}, d2: {}}
     for row in k_prev:
         td = str(row["trade_date"])[:10]
@@ -331,17 +363,23 @@ def _detect_live_theme_signals(
     prev_active: dict[str, dict[str, Any]] = {}
     for prev_day in (d1, d2):
         grouped: dict[str, list[tuple[str, float, float]]] = defaultdict(list)
+        strong_prev: dict[str, dict[str, Any]] = {}
         for code, r in by_day[prev_day].items():
             name = names.get(code) or code
             if _is_st_name(name):
                 continue
-            ind = sw_map.get(code)
-            if not ind:
-                continue
             chg = _safe_float(r.get("change_pct"))
             amt = _safe_float(r.get("amount"))
             if chg >= 5.0 and amt >= eod_stock_amt:
-                grouped[ind].append((code, chg, amt))
+                ind = sw_map.get(code)
+                if ind:
+                    grouped[ind].append((code, chg, amt))
+                strong_prev[code] = {
+                    "stock_code": code,
+                    "change_pct": chg,
+                    "amount": amt,
+                    "limit_up_locked": chg >= _limit_up_threshold(code),
+                }
         for ind, vals in grouped.items():
             total_amt = sum(v[2] for v in vals)
             if len(vals) >= min_theme_members and total_amt >= eod_theme_amt:
@@ -349,37 +387,57 @@ def _detect_live_theme_signals(
                 if not existing or len(vals) > existing["strong_count"]:
                     prev_active[ind] = {
                         "theme_name": ind,
+                        "theme_kind": "industry",
                         "ignite_date": prev_day,
                         "strong_count": len(vals),
                         "total_amount_yi": round(total_amt / 1e8, 1),
                     }
+        for tname, cinfo in _detect_concept_bursts(
+            strong_prev,
+            concept_to_codes,
+            sw_map,
+            min_theme_members=min_theme_members,
+            min_theme_amt=eod_theme_amt,
+            dedup_overlap=False,
+        ).items():
+            existing = prev_active.get(tname)
+            if not existing or cinfo["strong_count"] > existing["strong_count"]:
+                prev_active[tname] = {
+                    "theme_name": tname,
+                    "theme_kind": "concept",
+                    "concept_name": cinfo["concept_name"],
+                    "ignite_date": prev_day,
+                    "strong_count": cinfo["strong_count"],
+                    "limit_up_count": cinfo["limit_up_count"],
+                    "total_amount_yi": round(cinfo["total_amt"] / 1e8, 1),
+                }
 
     ratio = max(0.25, min(1.0, float(elapsed_ratio)))
     live_stock_amt = max(1.5e8, eod_stock_amt * ratio)
     live_theme_amt = max(10.0e8, eod_theme_amt * ratio)
 
     today_grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    today_strong_map: dict[str, dict[str, Any]] = {}
     for code, r in live_rows.items():
         name = str(r.get("short_name") or names.get(code) or code)
         if _is_st_name(name):
             continue
-        ind = sw_map.get(code)
-        if not ind:
-            continue
         chg = _safe_float(r.get("change_pct"))
         amt = _safe_float(r.get("amount"))
         if chg >= 5.0 and amt >= live_stock_amt:
-            today_grouped[ind].append(
-                {
-                    "stock_code": code,
-                    "short_name": name,
-                    "price": round(_safe_float(r.get("price")), 2),
-                    "change_pct": round(chg, 2),
-                    "amount": amt,
-                    "amount_yi": round(amt / 1e8, 1),
-                    "limit_up_locked": chg >= _limit_up_threshold(code),
-                }
-            )
+            member_item = {
+                "stock_code": code,
+                "short_name": name,
+                "price": round(_safe_float(r.get("price")), 2),
+                "change_pct": round(chg, 2),
+                "amount": amt,
+                "amount_yi": round(amt / 1e8, 1),
+                "limit_up_locked": chg >= _limit_up_threshold(code),
+            }
+            today_strong_map[code] = member_item
+            ind = sw_map.get(code)
+            if ind:
+                today_grouped[ind].append(member_item)
 
     day1_new_themes: list[dict[str, Any]] = []
     for ind, members in today_grouped.items():
@@ -391,19 +449,71 @@ def _detect_live_theme_signals(
             day1_new_themes.append(
                 {
                     "theme_name": ind,
+                    "theme_kind": "industry",
                     "ignite_date": trade_date,
                     "strong_count": len(members),
                     "total_amount_yi": round(total_amt / 1e8, 1),
                     "leaders": leaders,
                 }
             )
+
+    catalyzed_set = {str(c or "").strip() for c in catalyzed_concepts if str(c or "").strip()}
+    concept_today = _detect_concept_bursts(
+        today_strong_map,
+        concept_to_codes,
+        sw_map,
+        min_theme_members=min_theme_members,
+        min_theme_amt=live_theme_amt,
+        dedup_overlap=True,
+    )
+    concept_added = 0
+    for tname, cinfo in concept_today.items():
+        cname = cinfo["concept_name"]
+        is_catalyzed = cname in catalyzed_set
+        prev_info = prev_active.get(tname)
+        if prev_info is not None:
+            prev_lu = int(prev_info.get("limit_up_count") or 0)
+            # Re-allow a broad concept when an overnight catalyst confirms live OR limit-ups jump sharply.
+            lu_jump = cinfo["limit_up_count"] >= max(4, prev_lu + 2)
+            if not (is_catalyzed or lu_jump):
+                continue
+        leaders = sorted(cinfo["hits"], key=lambda x: (-int(bool(x["limit_up_locked"])), -x["amount"], -x["change_pct"]))[:4]
+        day1_new_themes.append(
+            {
+                "theme_name": tname,
+                "theme_kind": "concept",
+                "concept_name": cname,
+                "catalyzed": is_catalyzed,
+                "distinct_industry_count": cinfo["distinct_industry_count"],
+                "limit_up_count": cinfo["limit_up_count"],
+                "ignite_date": trade_date,
+                "strong_count": cinfo["strong_count"],
+                "total_amount_yi": round(cinfo["total_amt"] / 1e8, 1),
+                "leaders": leaders,
+            }
+        )
+        concept_added += 1
+        if concept_added >= 3:
+            break
     day1_new_themes.sort(key=lambda x: (-x["strong_count"], -x["total_amount_yi"], x["theme_name"]))
 
     relay_candidates: list[dict[str, Any]] = []
     if include_relay and prev_active:
         for code, r0 in live_rows.items():
             ind = sw_map.get(code)
-            if not ind or ind not in prev_active:
+            matched_theme = ind if (ind and ind in prev_active) else None
+            if matched_theme is None and code_to_concepts:
+                c_matches = [
+                    f"概念·{cname}"
+                    for cname in code_to_concepts.get(code, ())
+                    if f"概念·{cname}" in prev_active
+                ]
+                if c_matches:
+                    matched_theme = max(
+                        c_matches,
+                        key=lambda t: (prev_active[t]["strong_count"], prev_active[t]["total_amount_yi"]),
+                    )
+            if not matched_theme:
                 continue
             name = str(r0.get("short_name") or names.get(code) or code)
             if _is_st_name(name):
@@ -425,7 +535,7 @@ def _detect_live_theme_signals(
             ref_mid = (_safe_float(strong_ref.get("open")) + _safe_float(strong_ref.get("close"))) / 2.0
             if ref_mid > 0 and c0 < ref_mid * 0.96:
                 continue
-            tinfo = prev_active[ind]
+            tinfo = prev_active[matched_theme]
             invalidation = round(max(ref_mid * 0.97, c0 * 0.94), 2)
             confirm_low = round(min(c0, max(ref_mid, c0 * 0.985)), 2)
             confirm_high = round(c0 * 1.015, 2)
@@ -433,7 +543,7 @@ def _detect_live_theme_signals(
                 {
                     "stock_code": code,
                     "short_name": name,
-                    "theme_name": ind,
+                    "theme_name": matched_theme,
                     "theme_role": "次日分歧接力",
                     "theme_ignite_date": tinfo["ignite_date"],
                     "theme_strong_count": tinfo["strong_count"],
@@ -830,8 +940,9 @@ def format_close_pattern_wecom_markdown(
     probes: Sequence[Mapping[str, Any]],
     trade_date: str,
     source_label: str,
+    miss_audit: Mapping[str, Any] | None = None,
 ) -> str:
-    """Render concise post-close WeCom summary covering Day-1 themes, next-day relays, and bottom probes."""
+    """Render concise post-close WeCom summary covering Day-1 themes, next-day relays, bottom probes, and miss audit."""
     lines = [
         f"## 收盘主线发酵与底部试盘汇总（{trade_date}）",
         "",
@@ -879,7 +990,669 @@ def format_close_pattern_wecom_markdown(
             )
         lines.append("")
 
+    if miss_audit:
+        missed_themes = list(miss_audit.get("missed_themes") or [])
+        missed_leaders = list(miss_audit.get("missed_leaders") or [])
+        delayed = bool(miss_audit.get("morning_scan_delayed"))
+        first_tick = str(miss_audit.get("first_tick_at") or "无记录")
+        if delayed or missed_themes or missed_leaders:
+            lines.append("### 今日漏抓自检（自动复盘）")
+            if delayed:
+                lines.append(f"- **早盘扫描异常**：盘中主线扫描首次落盘 `{first_tick}`（晚于 09:45），请核查早盘链路")
+            for mt in missed_themes[:3]:
+                lines.append(
+                    f"- 漏抓主线 **{mt['theme_name']}**（{mt['strong_count']}只/{mt['total_amount_yi']}亿）｜归因：{mt['reason']}"
+                )
+            for ml in missed_leaders[:4]:
+                concept_tag = f"·{ml['concept']}" if ml.get("concept") else ""
+                lines.append(
+                    f"- 漏抓强势股 **{ml['short_name']}（{ml['stock_code']}）**{concept_tag} "
+                    f"({ml['change_pct']:+.1f}%/{ml['amount_yi']}亿)｜归因：{ml['reason']}"
+                )
+            lines.append("")
+        elif day1_themes:
+            lines.append(f"### 今日漏抓自检：早盘扫描正常（首检 {first_tick}），核心首日主线均已盘前/盘中覆盖。")
+            lines.append("")
+
     return "\n".join(lines).strip()
+
+
+def _extract_concept_match_tokens(concept_name: str) -> list[str]:
+    """Derive high-signal lowercase tokens for matching overnight news to a THS concept."""
+    raw = str(concept_name or "").strip()
+    if not raw:
+        return []
+    parts: list[str] = []
+    paren_items = re.findall(r"[（(]([^()（）]+)[）)]", raw)
+    base = re.sub(r"[（(][^()（）]+[）)]", "", raw).strip()
+    for candidate in [base, *paren_items]:
+        cleaned = re.sub(r"(?:概念股|概念|板块|产业链|主题)$", "", candidate.strip()).strip()
+        if not cleaned or cleaned in _GENERIC_EVENT_CONCEPT_TOKENS:
+            continue
+        low = cleaned.casefold()
+        if re.fullmatch(r"[a-z0-9_+.-]+", low):
+            if len(low) >= 4 or low in _SHORT_ASCII_CONCEPT_ALLOWLIST:
+                parts.append(low)
+        else:
+            if len(cleaned) >= 3:
+                parts.append(low)
+    return list(dict.fromkeys(parts))
+
+
+def _token_in_text(token: str, text_lower: str) -> bool:
+    if re.fullmatch(r"[a-z0-9_+.-]+", token):
+        return bool(re.search(rf"(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])", text_lower))
+    return token in text_lower
+
+
+def format_premarket_event_concept_wecom_markdown(
+    *,
+    events: Sequence[Mapping[str, Any]],
+    trade_date: str,
+    as_of: str,
+) -> str:
+    """Render concise premarket WeCom card for overnight event-driven concept watchlists."""
+    lines = [
+        f"## 盘前突发事件与概念共振观察（{trade_date} {as_of}）",
+        "",
+        "> 严格基于盘前隔夜资讯与昨收前量价资金数据，不自动下单；开盘须等高开 +1%~+4% 且放量站稳突破位确认，高开 >7% 不盲追。",
+        "",
+    ]
+    for ev in events:
+        lines.append(
+            f"### 概念·{ev['concept_name']}（隔夜 {ev['hit_count']} 条催化 / {ev['source_count']} 个信源）"
+        )
+        for hl in (ev.get("headlines") or [])[:2]:
+            lines.append(f"- 催化：`{hl['publish_time']}` [{hl['source']}] {hl['title']}")
+        for st in (ev.get("stocks") or [])[:5]:
+            flow_yi = st.get("flow_3d_yi")
+            flow_rate = st.get("flow_3d_rate_pct")
+            if flow_yi is not None and flow_rate is not None:
+                flow_txt = f"近3日主力 {flow_yi:+.2f}亿({flow_rate:+.1f}%/{st['pos_flow_days']}日净入)"
+            elif flow_yi is not None:
+                flow_txt = f"近3日主力 {flow_yi:+.2f}亿({st['pos_flow_days']}日净入)"
+            else:
+                flow_txt = "资金未知"
+            mention_tag = "·电报点名" if st.get("direct_mentioned") else ""
+            lines.append(
+                f"- **{st['short_name']}（{st['stock_code']}）**{mention_tag}："
+                f"昨收 {st['prev_close']:.2f}({st['prev_change_pct']:+.1f}%/{st['prev_amount_yi']:.1f}亿)｜"
+                f"{flow_txt}｜突破参考位 `{st['breakout_level']:.2f}`"
+            )
+        lines.append("")
+    return "\n".join(lines).strip()
+
+
+def scan_overnight_event_concept_premarket(
+    main_engine: Engine,
+    *,
+    mode: str = "shadow",
+    now: datetime | None = None,
+    delivery_fn: Callable[..., Any] | None = None,
+    webhook_getter: Callable[..., str] | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Detect overnight breaking event -> THS concept resonance & pre-positioned core stocks (strictly as-of premarket)."""
+    observed_at = _as_naive_cn(now or _china_now())
+    assert observed_at is not None
+    hhmm = observed_at.hour * 60 + observed_at.minute
+    if not force and not (EVENT_PREMARKET_START_MINUTE <= hhmm <= EVENT_PREMARKET_END_MINUTE):
+        return {"status": "skipped", "reason": "outside_event_premarket_window", "delivered": 0}
+
+    trade_day = observed_at.date()
+    trade_date = trade_day.isoformat()
+    event_key = f"PATTERN_EVENT_PREMARKET:{trade_date}"
+    is_mysql = getattr(getattr(main_engine, "dialect", None), "name", "") == "mysql"
+    lock_cm = mysql_named_lock(main_engine, PATTERN_ALERT_LOCK_NAME, timeout_seconds=1) if is_mysql else nullcontext()
+
+    with _PATTERN_ALERT_DISPATCH_LOCK:
+        with lock_cm:
+            with main_engine.connect() as conn:
+                existing = _load_existing_states(conn, trade_day, (EVENT_TYPE_EVENT_PREMARKET,))
+            prev = existing.get(event_key) or {}
+            if str(prev.get("last_sent_state") or "") == "SENT":
+                return {"status": "already_sent", "trade_date": trade_date, "delivered": 0}
+
+            prev_cutoff = (trade_day - timedelta(days=1)).isoformat()
+            prev_dates = _recent_trade_dates(main_engine, prev_cutoff, 3)
+            if not prev_dates:
+                return {"status": "skipped", "reason": "prior_trade_date_missing", "trade_date": trade_date, "delivered": 0}
+            d1 = prev_dates[0]
+            news_start = datetime.combine(date.fromisoformat(d1), datetime.min.time()).replace(hour=15, minute=0, second=0)
+
+            concept_to_codes, _ = _load_ths_concept_map(main_engine, max_members=850)
+            if not concept_to_codes:
+                return {"status": "empty", "reason": "concept_map_unavailable", "trade_date": trade_date, "delivered": 0}
+
+            token_to_concepts: list[tuple[str, str]] = []
+            for cname in concept_to_codes:
+                for tok in _extract_concept_match_tokens(cname):
+                    token_to_concepts.append((tok, cname))
+            if not token_to_concepts:
+                return {"status": "empty", "reason": "no_concept_tokens", "trade_date": trade_date, "delivered": 0}
+
+            try:
+                with main_engine.connect() as conn:
+                    news_rows = conn.execute(
+                        text(
+                            "SELECT source, title, content, publish_time "
+                            "FROM st_news_flash "
+                            "WHERE publish_time >= :t0 AND publish_time <= :t1 "
+                            "AND (first_seen_at IS NULL OR first_seen_at <= :t1) "
+                            "ORDER BY publish_time DESC "
+                            "LIMIT 4000"
+                        ),
+                        {"t0": news_start, "t1": observed_at},
+                    ).mappings().all()
+            except Exception as exc:
+                LOGGER.warning("overnight news query failed: %s", type(exc).__name__)
+                return {"status": "skipped", "reason": "news_query_failed", "trade_date": trade_date, "delivered": 0}
+
+            concept_hits: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            seen_news_keys: set[tuple[str, str, str]] = set()
+            for row in news_rows:
+                source = str(row.get("source") or "").strip().lower() or "wire"
+                title = str(row.get("title") or "").strip()
+                content = str(row.get("content") or "").strip()
+                if any(neg in title for neg in _EVENT_NEGATIVE_TITLE_TOKENS):
+                    continue
+                if any(rt in title for rt in _EVENT_ROUNDUP_TITLE_TOKENS):
+                    continue
+                # Match concepts strictly on headline (or lead clause for title-less flashes)
+                # so multi-topic digests never falsely trigger unrelated footnotes.
+                if title:
+                    match_text = title.split("；", 1)[0] if "九点特供" in title else title
+                else:
+                    match_text = content[:160]
+                if not match_text:
+                    continue
+                trigger_text = f"{match_text} {content[:180]}".strip()
+                match_low = match_text.casefold()
+                trigger_low = trigger_text.casefold()
+                high_hit = any(t.casefold() in trigger_low for t in _EVENT_HIGH_TRIGGERS)
+                std_hit = any(t.casefold() in trigger_low for t in _EVENT_STD_TRIGGERS)
+                if not (high_hit or std_hit):
+                    continue
+                is_editorial = any(t in title for t in _EVENT_EDITORIAL_TRIGGERS)
+                weight = 3.0 if high_hit else 1.5
+                if is_editorial:
+                    weight += 2.0
+                pub_dt = _as_naive_cn(row.get("publish_time"))
+                pub_txt = pub_dt.strftime("%m-%d %H:%M") if pub_dt else str(row.get("publish_time") or "")[:16]
+                dedup_sig = (title[:28] or content[:28]).strip()
+                headline_display = (title or content[:52]).replace("\n", " ").strip()[:68]
+                full_text = f"{title} {content[:3000]}".strip()
+                for tok, cname in token_to_concepts:
+                    if not _token_in_text(tok, match_low):
+                        continue
+                    ukey = (cname, source, dedup_sig)
+                    if ukey in seen_news_keys:
+                        continue
+                    seen_news_keys.add(ukey)
+                    concept_hits[cname].append(
+                        {
+                            "source": source,
+                            "title": headline_display,
+                            "full_text": full_text,
+                            "publish_time": pub_txt,
+                            "weight": weight,
+                            "is_editorial": is_editorial,
+                            "sig": dedup_sig,
+                        }
+                    )
+
+            ranked_concepts: list[dict[str, Any]] = []
+            for cname, hits in concept_hits.items():
+                sources = {h["source"] for h in hits}
+                editorial_cnt = sum(1 for h in hits if h["is_editorial"])
+                total_weight = sum(h["weight"] for h in hits)
+                if not ((len(sources) >= 2 and len(hits) >= 3) or (editorial_cnt >= 1 and len(hits) >= 2)):
+                    continue
+                ranked_concepts.append(
+                    {
+                        "concept_name": cname,
+                        "hit_count": len(hits),
+                        "source_count": len(sources),
+                        "editorial_count": editorial_cnt,
+                        "total_weight": total_weight,
+                        "hits": hits,
+                        "sigs": {h["sig"] for h in hits},
+                    }
+                )
+            ranked_concepts.sort(
+                key=lambda x: (x["editorial_count"], x["source_count"], x["total_weight"], x["hit_count"]),
+                reverse=True,
+            )
+
+            selected_concepts: list[dict[str, Any]] = []
+            for rc in ranked_concepts:
+                if any(
+                    len(rc["sigs"] & prev_c["sigs"]) / max(1, len(rc["sigs"])) >= 0.80
+                    for prev_c in selected_concepts
+                ):
+                    continue
+                selected_concepts.append(rc)
+                if len(selected_concepts) >= 2:
+                    break
+
+            if not selected_concepts:
+                return {"status": "empty", "trade_date": trade_date, "concepts": [], "delivered": 0}
+
+            ph_d, dparams = _sql_in("pd", prev_dates)
+            with main_engine.connect() as conn:
+                k_prev = conn.execute(
+                    text(
+                        f"SELECT trade_date, stock_code, open, high, low, close, change_pct, amount "
+                        f"FROM sm_stock_kline "
+                        f"WHERE trade_date IN ({ph_d}) AND k_type = 1 AND adjust_type = 0"
+                    ),
+                    dparams,
+                ).mappings().all()
+                try:
+                    f_prev = conn.execute(
+                        text(
+                            f"SELECT trade_date, stock_code, main_net_inflow "
+                            f"FROM sm_stock_capital_flow_daily "
+                            f"WHERE trade_date IN ({ph_d})"
+                        ),
+                        dparams,
+                    ).mappings().all()
+                except Exception:
+                    f_prev = []
+
+            names = _load_short_names(main_engine)
+            k_by_day: dict[str, dict[str, dict[str, Any]]] = {d: {} for d in prev_dates}
+            for row in k_prev:
+                td = str(row["trade_date"])[:10]
+                code = str(row["stock_code"] or "").strip().zfill(6)
+                if td in k_by_day and _A_SHARE_RE.fullmatch(code):
+                    k_by_day[td][code] = dict(row)
+
+            flow_by_code: dict[str, list[float]] = defaultdict(list)
+            for row in f_prev:
+                code = str(row["stock_code"] or "").strip().zfill(6)
+                if _A_SHARE_RE.fullmatch(code):
+                    flow_by_code[code].append(_safe_float(row.get("main_net_inflow")))
+            has_market_flow = bool(flow_by_code)
+
+            events_payload: list[dict[str, Any]] = []
+            start_hist = (date.fromisoformat(d1) - timedelta(days=45)).isoformat()
+            concept_shortlists: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+            all_hist_codes: list[str] = []
+            seen_hist_codes: set[str] = set()
+            for rc in selected_concepts:
+                cname = rc["concept_name"]
+                members = concept_to_codes.get(cname) or set()
+                combined_news_text = " ".join(h["full_text"] for h in rc["hits"])
+                pre_cands: list[dict[str, Any]] = []
+                for code in members:
+                    if code.startswith(("92", "8", "4")):
+                        continue
+                    r1 = k_by_day[d1].get(code)
+                    if not r1:
+                        continue
+                    sname = names.get(code) or code
+                    if _is_st_name(sname):
+                        continue
+                    c1 = _safe_float(r1.get("close"))
+                    chg1 = _safe_float(r1.get("change_pct"))
+                    amt1 = _safe_float(r1.get("amount"))
+                    if c1 <= 0 or chg1 >= _limit_up_threshold(code) or chg1 < -4.0:
+                        continue
+                    amts_3d = [_safe_float(k_by_day[d].get(code, {}).get("amount")) for d in prev_dates if code in k_by_day[d]]
+                    sum_amt_3d = sum(amts_3d) if amts_3d else amt1
+                    avg_amt_3d = sum_amt_3d / len(amts_3d) if amts_3d else amt1
+                    direct_mentioned = len(sname) >= 2 and sname in combined_news_text
+                    if amt1 < 2.0e8 and avg_amt_3d < 1.5e8 and not (direct_mentioned and amt1 >= 1.2e8):
+                        continue
+                    flows = flow_by_code.get(code) or []
+                    sum_flow = sum(flows) if flows else 0.0
+                    pos_days = sum(1 for v in flows if v > 0)
+                    flow_rate_pct = (sum_flow / sum_amt_3d * 100.0) if (flows and sum_amt_3d > 0) else None
+                    if has_market_flow and not direct_mentioned and (sum_flow <= 0 or (flow_rate_pct is not None and flow_rate_pct < 3.0)):
+                        continue
+                    # Quick 3-day momentum from already-loaded k_by_day (zero extra SQL!)
+                    oldest_d = prev_dates[-1]
+                    c_old = _safe_float(k_by_day[oldest_d].get(code, {}).get("open"), c1)
+                    mom_3d = ((c1 / c_old) - 1.0) * 100.0 if c_old > 0 else chg1
+                    pre_cands.append(
+                        {
+                            "stock_code": code,
+                            "short_name": sname,
+                            "prev_close": round(c1, 2),
+                            "prev_change_pct": round(chg1, 2),
+                            "prev_amount_yi": round(amt1 / 1e8, 2),
+                            "flow_3d": sum_flow,
+                            "flow_3d_yi": round(sum_flow / 1e8, 2) if flows else None,
+                            "flow_3d_rate_pct": round(flow_rate_pct, 1) if flow_rate_pct is not None else None,
+                            "pos_flow_days": pos_days,
+                            "mom_3d": round(mom_3d, 2),
+                            "direct_mentioned": direct_mentioned,
+                        }
+                    )
+
+                if not pre_cands:
+                    continue
+                # Rank shortlist by inflow intensity + multi-day persistence + active momentum
+                # so high-elasticity pre-positioned leaders stay in top 20 ahead of passive mega-caps.
+                pre_cands.sort(
+                    key=lambda x: (
+                        1 if x["direct_mentioned"] else 0,
+                        (x["flow_3d_rate_pct"] or 0.0)
+                        + x["pos_flow_days"] * 2.5
+                        + (5.0 if 2.0 <= x["mom_3d"] <= 14.0 else 0.0)
+                        + (3.0 if x["stock_code"].startswith(("30", "68")) else 0.0),
+                        x["flow_3d"],
+                    ),
+                    reverse=True,
+                )
+                shortlist = pre_cands[:20]
+                concept_shortlists.append((rc, shortlist))
+                for item in shortlist:
+                    sc = item["stock_code"]
+                    if sc not in seen_hist_codes:
+                        seen_hist_codes.add(sc)
+                        all_hist_codes.append(sc)
+
+            hist_map = (
+                _load_kline_history_chunked(
+                    main_engine,
+                    all_hist_codes,
+                    start_hist,
+                    d1,
+                    chunk_size=10,
+                    max_exec_ms=10000,
+                )
+                if all_hist_codes
+                else {}
+            )
+
+            for rc, shortlist in concept_shortlists:
+                cname = rc["concept_name"]
+                scored_stocks: list[dict[str, Any]] = []
+                for cand in shortlist:
+                    code = cand["stock_code"]
+                    bars = hist_map.get(code) or []
+                    closes = [_safe_float(b.get("close")) for b in bars if _safe_float(b.get("close")) > 0]
+                    highs = [_safe_float(b.get("high")) for b in bars if _safe_float(b.get("high")) > 0]
+                    c1 = cand["prev_close"]
+                    if len(closes) >= 2:
+                        ma5 = sum(closes[: min(5, len(closes))]) / min(5, len(closes))
+                        ma20 = sum(closes[: min(20, len(closes))]) / min(20, len(closes))
+                        base_5d = closes[min(5, len(closes) - 1)]
+                        ret_5d = ((c1 / base_5d) - 1.0) * 100.0 if base_5d > 0 else 0.0
+                        base_3d = closes[min(3, len(closes) - 1)]
+                        ret_3d = ((c1 / base_3d) - 1.0) * 100.0 if base_3d > 0 else 0.0
+                        high_10d = max(highs[: min(10, len(highs))]) if highs else c1
+                        if ret_5d > 18.0:
+                            continue
+                        if c1 < ma20 * 0.96:
+                            continue
+                        if high_10d > 0 and c1 < high_10d * 0.85:
+                            continue
+                    else:
+                        ma5 = ma20 = c1
+                        ret_3d = cand["prev_change_pct"]
+                        high_10d = round(c1 * 1.03, 2)
+
+                    flow_rate = cand["flow_3d_rate_pct"] or 0.0
+                    flow_yi = cand["flow_3d_yi"] or 0.0
+                    score = 0.0
+                    score += min(36.0, max(0.0, flow_rate * 2.2)) + min(10.0, max(0.0, flow_yi * 4.0)) + cand["pos_flow_days"] * 5.0
+                    if 2.0 <= ret_3d <= 12.0:
+                        score += 14.0
+                    elif 0.0 < ret_3d < 2.0:
+                        score += 6.0
+                    if c1 >= ma5 and ma5 >= ma20 * 0.99:
+                        score += 8.0
+                    prox = c1 / high_10d if high_10d > 0 else 0.95
+                    if prox >= 0.95:
+                        score += 12.0
+                    elif prox >= 0.90:
+                        score += 6.0
+                    score += min(8.0, cand["prev_amount_yi"] * 1.5)
+                    if code.startswith(("30", "68")):
+                        score += 6.0
+                    if cand["direct_mentioned"]:
+                        score += 24.0
+
+                    breakout_lvl = round(max(high_10d, c1 * 1.02), 2)
+                    scored_stocks.append(
+                        {
+                            "stock_code": code,
+                            "short_name": cand["short_name"],
+                            "prev_close": c1,
+                            "prev_change_pct": cand["prev_change_pct"],
+                            "prev_amount_yi": cand["prev_amount_yi"],
+                            "flow_3d_yi": cand["flow_3d_yi"],
+                            "flow_3d_rate_pct": cand["flow_3d_rate_pct"],
+                            "pos_flow_days": cand["pos_flow_days"],
+                            "direct_mentioned": cand["direct_mentioned"],
+                            "breakout_level": breakout_lvl,
+                            "score": round(score, 1),
+                        }
+                    )
+
+                if not scored_stocks:
+                    continue
+                scored_stocks.sort(key=lambda x: (-x["score"], -x["prev_amount_yi"], x["stock_code"]))
+                headlines = sorted(rc["hits"], key=lambda h: (-int(h["is_editorial"]), -h["weight"], h["publish_time"]))[:2]
+                events_payload.append(
+                    {
+                        "concept_name": cname,
+                        "hit_count": rc["hit_count"],
+                        "source_count": rc["source_count"],
+                        "headlines": [
+                            {"publish_time": h["publish_time"], "source": h["source"], "title": h["title"]}
+                            for h in headlines
+                        ],
+                        "stocks": scored_stocks[:5],
+                    }
+                )
+
+            if not events_payload:
+                return {"status": "empty", "trade_date": trade_date, "concepts": [], "delivered": 0}
+
+            markdown = format_premarket_event_concept_wecom_markdown(
+                events=events_payload,
+                trade_date=trade_date,
+                as_of=observed_at.strftime("%H:%M"),
+            )
+            delivered = 0
+            delivered_ok = False
+            try:
+                if mode == "live" and markdown:
+                    resolve_wh = webhook_getter or get_wecom_webhook
+                    send_fn = delivery_fn or deliver_markdown
+                    webhook = resolve_wh("intraday", required=True)
+                    send_fn(
+                        webhook,
+                        markdown,
+                        engine=main_engine,
+                        delivery_kind="premarket_event_concept_alert",
+                        title="盘前突发事件与概念共振观察",
+                        webhook_kind="intraday",
+                    )
+                    delivered = 1
+                    delivered_ok = True
+            finally:
+                with main_engine.begin() as conn:
+                    _upsert_alert_state(
+                        conn,
+                        trade_day,
+                        {
+                            "event_key": event_key,
+                            "event_type": EVENT_TYPE_EVENT_PREMARKET,
+                            "subject_code": trade_date,
+                            "subject_name": "盘前突发事件与概念共振观察",
+                            "direction": "UP",
+                            "state": "SENT" if delivered_ok else "READY",
+                            "severity": 3,
+                            "hit_count": int(prev.get("hit_count") or 0) + 1,
+                            "first_seen_at": prev.get("first_seen_at") or observed_at,
+                            "last_seen_at": observed_at,
+                            "last_sent_state": "SENT" if delivered_ok else prev.get("last_sent_state"),
+                            "last_sent_at": observed_at if delivered_ok else prev.get("last_sent_at"),
+                            "cooldown_until": None,
+                            "evidence": {
+                                "concepts": [e["concept_name"] for e in events_payload],
+                                "stocks": [
+                                    s["stock_code"]
+                                    for e in events_payload
+                                    for s in e["stocks"]
+                                ],
+                                "events": events_payload,
+                            },
+                            "updated_at": observed_at,
+                        },
+                    )
+
+            return {
+                "status": "ok",
+                "phase": "premarket",
+                "mode": mode,
+                "trade_date": trade_date,
+                "concepts": [e["concept_name"] for e in events_payload],
+                "stocks": [s["stock_code"] for e in events_payload for s in e["stocks"]],
+                "events": events_payload,
+                "delivered": delivered,
+                "markdown": markdown if mode != "live" else "",
+            }
+
+
+def _audit_daily_misses(
+    main_engine: Engine,
+    *,
+    trade_day: date,
+    day1_themes: Sequence[Mapping[str, Any]],
+    market_rows: Mapping[str, Mapping[str, Any]],
+    sw_map: Mapping[str, str],
+    code_to_concepts: Mapping[str, set[str]],
+) -> dict[str, Any]:
+    """Compare today's actual strong themes/leaders against premarket & intraday alerts to flag misses."""
+    with main_engine.connect() as conn:
+        states = _load_existing_states(
+            conn,
+            trade_day,
+            (
+                EVENT_TYPE_TICK,
+                EVENT_TYPE_EVENT_PREMARKET,
+                EVENT_TYPE_THEME_IGNITE,
+                EVENT_TYPE_BOTTOM_PROBE,
+            ),
+        )
+
+    first_tick: datetime | None = None
+    alerted_themes: set[str] = set()
+    premarket_concepts: set[str] = set()
+    premarket_stocks: set[str] = set()
+    for row in states.values():
+        etype = str(row.get("event_type") or "")
+        if etype == EVENT_TYPE_TICK:
+            seen = _as_naive_cn(row.get("first_seen_at"))
+            if seen is not None and (first_tick is None or seen < first_tick):
+                first_tick = seen
+        elif etype == EVENT_TYPE_THEME_IGNITE and row.get("last_sent_at"):
+            alerted_themes.add(str(row.get("subject_name") or "").strip())
+        elif etype == EVENT_TYPE_EVENT_PREMARKET and row.get("last_sent_at"):
+            try:
+                ev = json.loads(row.get("evidence_json") or "{}")
+            except Exception:
+                ev = {}
+            for cname in ev.get("concepts") or []:
+                premarket_concepts.add(str(cname).strip())
+            for scode in ev.get("stocks") or []:
+                premarket_stocks.add(str(scode).strip().zfill(6))
+
+    morning_scan_delayed = (
+        first_tick is None or (first_tick.hour * 60 + first_tick.minute) > (9 * 60 + 45)
+    )
+    first_tick_str = first_tick.strftime("%H:%M") if first_tick else ""
+
+    missed_themes: list[dict[str, Any]] = []
+    for t in day1_themes[:5]:
+        tname = str(t.get("theme_name") or "").strip()
+        bare_name = tname.removeprefix("概念·")
+        if tname in alerted_themes or bare_name in premarket_concepts:
+            continue
+        reason = "早盘扫描延迟/缺失" if morning_scan_delayed else "盘中未达阈值或尾盘启动"
+        missed_themes.append(
+            {
+                "theme_name": tname,
+                "strong_count": int(t.get("strong_count") or 0),
+                "total_amount_yi": _safe_float(t.get("total_amount_yi")),
+                "reason": reason,
+            }
+        )
+
+    # Identify top liquid limit-up / >=15% leaders today
+    names = _load_short_names(main_engine)
+    big_leaders: list[dict[str, Any]] = []
+    for code, r in market_rows.items():
+        sname = str(r.get("short_name") or names.get(code) or code)
+        if _is_st_name(sname):
+            continue
+        chg = _safe_float(r.get("change_pct"))
+        amt = _safe_float(r.get("amount"))
+        if amt < 8.0e8:
+            continue
+        if chg >= _limit_up_threshold(code) or chg >= 15.0:
+            big_leaders.append(
+                {
+                    "stock_code": code,
+                    "short_name": sname,
+                    "change_pct": round(chg, 1),
+                    "amount": amt,
+                    "amount_yi": round(amt / 1e8, 1),
+                }
+            )
+    big_leaders.sort(key=lambda x: (-x["amount"], -x["change_pct"]))
+
+    missed_leaders: list[dict[str, Any]] = []
+    for ld in big_leaders[:6]:
+        code = ld["stock_code"]
+        ind = sw_map.get(code, "")
+        concepts = code_to_concepts.get(code) or set()
+        covered = (
+            code in premarket_stocks
+            or (ind and ind in alerted_themes)
+            or any((f"概念·{c}" in alerted_themes or c in premarket_concepts) for c in concepts)
+        )
+        if covered:
+            continue
+        matched_day1_concept = next(
+            (
+                str(t.get("theme_name") or "").removeprefix("概念·")
+                for t in day1_themes
+                if str(t.get("theme_name") or "").removeprefix("概念·") in concepts
+            ),
+            "",
+        )
+        if morning_scan_delayed:
+            reason = "早盘扫描延迟/缺失"
+        elif matched_day1_concept:
+            reason = f"概念·{matched_day1_concept}盘中未触发或尾盘爆发"
+        else:
+            reason = "无板块集群共振（单票或新题材未映射）"
+        missed_leaders.append(
+            {
+                "stock_code": code,
+                "short_name": ld["short_name"],
+                "change_pct": ld["change_pct"],
+                "amount_yi": ld["amount_yi"],
+                "concept": matched_day1_concept or ind,
+                "reason": reason,
+            }
+        )
+
+    return {
+        "first_tick_at": first_tick_str,
+        "morning_scan_delayed": morning_scan_delayed,
+        "alerted_themes": sorted(alerted_themes),
+        "premarket_concepts": sorted(premarket_concepts),
+        "missed_themes": missed_themes,
+        "missed_leaders": missed_leaders,
+    }
 
 
 def _parse_theme_count(state_str: str) -> int:
@@ -918,8 +1691,16 @@ def scan_pattern_theme_intraday_alerts(
                 prev_states = _load_existing_states(
                     conn,
                     trade_day,
-                    (EVENT_TYPE_TICK, EVENT_TYPE_THEME_IGNITE, EVENT_TYPE_BOTTOM_PROBE),
+                    (EVENT_TYPE_TICK, EVENT_TYPE_THEME_IGNITE, EVENT_TYPE_BOTTOM_PROBE, EVENT_TYPE_EVENT_PREMARKET),
                 )
+            catalyzed_concepts: list[str] = []
+            pm_ev_row = prev_states.get(f"PATTERN_EVENT_PREMARKET:{trade_date}")
+            if pm_ev_row:
+                try:
+                    pm_ev = json.loads(pm_ev_row.get("evidence_json") or "{}")
+                    catalyzed_concepts = [str(c).strip() for c in (pm_ev.get("concepts") or []) if str(c).strip()]
+                except Exception:
+                    catalyzed_concepts = []
             tick_key = f"PATTERN_ALERT_TICK:{str(mode or 'shadow').strip().upper()}"
             tick_row = prev_states.get(tick_key)
             if not force and tick_row and scan_interval_minutes > 0:
@@ -943,6 +1724,7 @@ def scan_pattern_theme_intraday_alerts(
                 trade_date=trade_date,
                 elapsed_ratio=elapsed_ratio,
                 include_relay=False,
+                catalyzed_concepts=catalyzed_concepts,
             )
             probes = _detect_live_bottom_probes(
                 main_engine,
@@ -1118,6 +1900,7 @@ def scan_pattern_theme_close_alerts(
                 }
 
             use_formal_kline = _has_today_kline_rows(main_engine, target_date, min_rows=min_snapshot_rows)
+            audit_market_rows: dict[str, dict[str, Any]] = {}
             if use_formal_kline:
                 theme_scan = scan_theme_ignition_relay(main_engine, trade_date=target_date, top=12)
                 probe_scan = scan_bottom_volume_probe(main_engine, trade_date=target_date, top=8)
@@ -1143,6 +1926,18 @@ def scan_pattern_theme_close_alerts(
                 relay_candidates = [r for r in all_data if str(r.get("theme_role") or "") == "次日分歧接力"][:5]
                 probes = list(probe_scan.get("data") or [])[:6]
                 source_label = "收盘正式日线"
+                with main_engine.connect() as conn:
+                    k_day = conn.execute(
+                        text(
+                            "SELECT stock_code, change_pct, amount FROM sm_stock_kline "
+                            "WHERE trade_date = :d AND k_type = 1 AND adjust_type = 0 AND amount >= 800000000"
+                        ),
+                        {"d": target_date},
+                    ).mappings().all()
+                for kr in k_day:
+                    kc = str(kr.get("stock_code") or "").strip().zfill(6)
+                    if _A_SHARE_RE.fullmatch(kc):
+                        audit_market_rows[kc] = dict(kr)
             else:
                 if current_engine is None:
                     return {
@@ -1183,6 +1978,18 @@ def scan_pattern_theme_close_alerts(
                     quote_fetcher=quote_fetcher,
                 )
                 source_label = "15:00 收盘快照"
+                audit_market_rows = live_rows
+
+            sw_map = _load_sw_l2_map(main_engine)
+            _, code_to_concepts = _load_ths_concept_map(main_engine)
+            miss_audit = _audit_daily_misses(
+                main_engine,
+                trade_day=trade_day,
+                day1_themes=day1_themes,
+                market_rows=audit_market_rows,
+                sw_map=sw_map,
+                code_to_concepts=code_to_concepts,
+            )
 
             has_signal = bool(day1_themes or relay_candidates or probes)
             markdown = ""
@@ -1193,6 +2000,7 @@ def scan_pattern_theme_close_alerts(
                     probes=probes,
                     trade_date=target_date,
                     source_label=source_label,
+                    miss_audit=miss_audit,
                 )
 
             delivered = 0
@@ -1237,6 +2045,7 @@ def scan_pattern_theme_close_alerts(
                                 "day1_themes": [t["theme_name"] for t in day1_themes],
                                 "relay_codes": [r["stock_code"] for r in relay_candidates],
                                 "probe_codes": [p["stock_code"] for p in probes],
+                                "miss_audit": miss_audit,
                             },
                             "updated_at": observed_at,
                         },
@@ -1251,6 +2060,7 @@ def scan_pattern_theme_close_alerts(
                 "day1_themes": [t["theme_name"] for t in day1_themes],
                 "relay_count": len(relay_candidates),
                 "probe_codes": [p["stock_code"] for p in probes],
+                "miss_audit": miss_audit,
                 "delivered": delivered,
                 "markdown": markdown if mode != "live" else "",
             }
@@ -1259,11 +2069,15 @@ def scan_pattern_theme_close_alerts(
 __all__ = [
     "CLOSE_WINDOW_END_MINUTE",
     "CLOSE_WINDOW_START_MINUTE",
+    "EVENT_PREMARKET_END_MINUTE",
+    "EVENT_PREMARKET_START_MINUTE",
     "INTRADAY_END_MINUTE",
     "INTRADAY_START_MINUTE",
     "fetch_tencent_stock_ohlc",
     "format_close_pattern_wecom_markdown",
     "format_intraday_pattern_wecom_markdown",
+    "format_premarket_event_concept_wecom_markdown",
+    "scan_overnight_event_concept_premarket",
     "scan_pattern_theme_close_alerts",
     "scan_pattern_theme_intraday_alerts",
 ]
