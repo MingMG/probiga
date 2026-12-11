@@ -9,10 +9,18 @@ from sqlalchemy import and_, insert, or_, select, update
 from sqlalchemy.engine import Engine
 
 from server.ai_bridge.schema import ai_bridge_job, ensure_ai_bridge_schema
+from server.common.gemini_api import GeminiAPIError, GeminiNotConfiguredError, generate_text
 
 CHANNELS = {"stock", "general"}
-SOURCES = {"antigravity_agy", "codex_gpt", "deepseek_web"}
+SOURCES = {"antigravity_agy", "codex_gpt", "deepseek_web", "gemini_api"}
 TERMINAL_STATUSES = {"completed", "failed"}
+_GEMINI_SYSTEM_INSTRUCTIONS = {
+    "stock": (
+        "你是 ProBigA 的 A 股研究助手。仅基于问题与给定事实回答，明确区分已知事实与未知信息，"
+        "不编造行情、公告或业绩数据，并在结论中提示关键失效条件与风险。"
+    ),
+    "general": "你是 ProBigA 的通用研究助手，请用简洁、准确的中文直接回答用户问题。",
+}
 
 
 def utcnow() -> datetime:
@@ -235,3 +243,80 @@ def complete_job(
             )
         )
     return bool(result.rowcount)
+
+
+def answer_job_with_gemini(
+    engine: Engine,
+    *,
+    owner_user_id: int,
+    request_uid: str,
+    model: str | None = None,
+    client: Any | None = None,
+) -> dict[str, Any]:
+    """Answer an owner's queued AI bridge job directly via the Gemini Interactions API."""
+    ensure_ai_bridge_schema(engine)
+    now = utcnow()
+    worker_id = "gemini-api-direct"
+    with engine.begin() as conn:
+        row = conn.execute(
+            select(ai_bridge_job)
+            .where(
+                and_(
+                    ai_bridge_job.c.request_uid == request_uid,
+                    ai_bridge_job.c.owner_user_id == int(owner_user_id),
+                    ai_bridge_job.c.status == "queued",
+                )
+            )
+            .with_for_update()
+        ).mappings().first()
+        if row is None:
+            raise ValueError("queued job not found for owner")
+        conn.execute(
+            update(ai_bridge_job)
+            .where(ai_bridge_job.c.id == row["id"])
+            .values(
+                status="processing",
+                provider_attempt="gemini_api",
+                worker_id=worker_id,
+                attempts=int(row["attempts"] or 0) + 1,
+                started_at=row["started_at"] or now,
+                lease_expires_at=now + timedelta(seconds=120),
+                updated_at=now,
+            )
+        )
+        channel = str(row["channel"])
+        question = str(row["question"])
+
+    try:
+        result = generate_text(
+            question,
+            system_instruction=_GEMINI_SYSTEM_INSTRUCTIONS.get(channel, _GEMINI_SYSTEM_INSTRUCTIONS["general"]),
+            model=model,
+            client=client,
+        )
+        complete_job(
+            engine,
+            request_uid=request_uid,
+            worker_id=worker_id,
+            status="completed",
+            answer=result["text"],
+            source="gemini_api",
+            source_label=f"Gemini API ({result['model']})",
+            error_message=None,
+        )
+    except (GeminiNotConfiguredError, GeminiAPIError, ValueError) as exc:
+        complete_job(
+            engine,
+            request_uid=request_uid,
+            worker_id=worker_id,
+            status="failed",
+            answer=None,
+            source=None,
+            source_label=None,
+            error_message=str(exc)[:1000],
+        )
+
+    updated = get_job(engine, owner_user_id=owner_user_id, request_uid=request_uid)
+    if updated is None:
+        raise RuntimeError("job disappeared after Gemini execution")
+    return updated

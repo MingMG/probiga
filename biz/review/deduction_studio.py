@@ -757,36 +757,18 @@ def build_subtitle_files(
 def _synthesize_slide_audio(
     text_val: str, out_base: Path, *, voice: str = "zh-CN-YunxiNeural", rate: str = "+18%"
 ) -> Path:
-    """Synthesize speech using edge-tts, with Windows SAPI5 offline fallback."""
-    mp3_path = out_base.with_suffix(".mp3")
-    try:
-        import edge_tts
+    """Synthesize speech with optional Gemini 3.8 TTS, falling back to edge-tts and SAPI5."""
+    from server.common.gemini_api import synthesize_slide_audio_with_fallback
 
-        async def _run() -> None:
-            comm = edge_tts.Communicate(text_val, voice=voice, rate=rate)
-            await comm.save(str(mp3_path))
-
-        asyncio.run(_run())
-        if mp3_path.is_file() and mp3_path.stat().st_size > 1000:
-            return mp3_path
-    except Exception:
-        pass
-
-    if sys.platform == "win32":
-        wav_path = out_base.with_suffix(".wav")
-        escaped = text_val.replace("'", "''")
-        ps_script = (
-            "Add-Type -AssemblyName System.Speech; "
-            "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-            "$s.Rate = 1; "
-            f"$s.SetOutputToWaveFile('{str(wav_path).replace(chr(39), chr(39)*2)}'); "
-            f"$s.Speak('{escaped}'); "
-            "$s.Dispose()"
-        )
-        subprocess.run(["powershell", "-NoProfile", "-Command", ps_script], check=True)
-        if wav_path.is_file() and wav_path.stat().st_size > 1000:
-            return wav_path
-    raise RuntimeError("TTS_FAILED: neither edge-tts nor Windows SpeechSynthesizer succeeded")
+    prefer_gemini = os.environ.get("PROBIGA_DEDUCTION_GEMINI_TTS", "").strip() == "1"
+    return synthesize_slide_audio_with_fallback(
+        text_val,
+        out_base,
+        prefer_gemini=prefer_gemini,
+        gemini_style="calm and clear financial news anchor",
+        edge_voice=voice,
+        rate=rate,
+    )
 
 
 def _render_slide_png(

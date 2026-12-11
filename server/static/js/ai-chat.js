@@ -44,7 +44,7 @@
     if (job.status === 'completed') {
       return {
         code: job.source || 'waiting',
-        label: job.source_label || ({antigravity_agy:'Antigravity',deepseek_web:'DeepSeek 网页',codex_gpt:'GPT（Codex）'}[job.source]) || '来源未确认',
+        label: job.source_label || ({antigravity_agy:'Antigravity',deepseek_web:'DeepSeek 网页',codex_gpt:'GPT（Codex）',gemini_api:'Gemini API'}[job.source]) || '来源未确认',
         state: '回答已完成，请结合系统行情和证据日期核对'
       };
     }
@@ -53,6 +53,9 @@
     }
     if (job.provider_attempt === 'antigravity_agy') {
       return { code: 'antigravity_agy', label: '正在回答：Antigravity', state: 'Antigravity 正在结合系统行情与持仓推演预期' };
+    }
+    if (job.provider_attempt === 'gemini_api') {
+      return { code: 'gemini_api', label: '正在回答：Gemini API', state: '正在通过 Gemini API 生成分析' };
     }
     if (job.provider_attempt === 'deepseek_web') {
       return { code: 'deepseek_web', label: '正在尝试：DeepSeek 网页', state: '正在等待回答' };
