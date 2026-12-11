@@ -138,6 +138,7 @@ def test_frontend_displays_source_and_never_injects_answer_html():
     assert "Antigravity" in script
     assert "GPT（Codex）" in script
     assert "DeepSeek 网页" in script
+    assert "Gemini API" in script
     assert "answer.textContent" in script
     assert "answer.innerHTML" not in script
 
@@ -225,6 +226,43 @@ def test_stock_claim_attaches_live_stock_context_and_supports_antigravity_source
         assert fetched["source"] == "antigravity_agy"
         assert fetched["source_label"] == "Antigravity"
         assert fetched["status"] == "completed"
+    finally:
+        client.close()
+        engine.dispose()
+        get_settings.cache_clear()
+
+
+def test_gemini_api_provider_round_trip_and_unconfigured_503(monkeypatch, tmp_path):
+    client, engine = _client(monkeypatch, tmp_path)
+    try:
+        monkeypatch.setenv("GEMINI_API_KEY", "")
+        get_settings.cache_clear()
+        unconfigured = client.post(
+            "/api/ai-bridge/questions",
+            json={"channel": "stock", "question": "分析 600519", "provider": "gemini_api"},
+        )
+        assert unconfigured.status_code == 503
+
+        monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
+        get_settings.cache_clear()
+        monkeypatch.setattr(
+            "server.ai_bridge.service.generate_text",
+            lambda prompt, **kwargs: {
+                "text": "Gemini 实事求是回答",
+                "interaction_id": "int_1",
+                "model": "gemini-4-hydrogen",
+            },
+        )
+        resp = client.post(
+            "/api/ai-bridge/questions",
+            json={"channel": "stock", "question": "分析 600519", "provider": "gemini_api"},
+        )
+        assert resp.status_code == 202
+        job = resp.json()["job"]
+        assert job["status"] == "completed"
+        assert job["source"] == "gemini_api"
+        assert job["source_label"] == "Gemini API (gemini-4-hydrogen)"
+        assert job["answer"] == "Gemini 实事求是回答"
     finally:
         client.close()
         engine.dispose()
@@ -348,6 +386,41 @@ def test_general_claim_attaches_portfolio_etf_indices_review_and_t0_context(monk
         assert etf_ctx["stock_code"] == "159915"
         assert etf_ctx["quote"]["data_source"] == "sm_etf_kline"
         assert len(etf_ctx["daily_kline"]) == 1
+    finally:
+        client.close()
+        engine.dispose()
+        get_settings.cache_clear()
+
+
+def test_decisions_score_signal_endpoint(monkeypatch, tmp_path):
+    client, engine = _client(monkeypatch, tmp_path)
+    try:
+        assert is_admin_protected_path("/api/ai-bridge/decisions/score-signal", "POST") is True
+        monkeypatch.setattr(
+            ai_bridge_router,
+            "score_announcement_signal",
+            lambda text, **kwargs: {
+                "model": "gemini-decision-1",
+                "answers": {
+                    "is_material": {"type": "noul", "noul": 0.88, "confidence": 0.88},
+                    "sentiment": {
+                        "type": "choice",
+                        "choice": "positive",
+                        "confidence": 0.82,
+                        "probabilities": {"positive": 0.82, "neutral": 0.14, "negative": 0.04},
+                    },
+                },
+            },
+        )
+        resp = client.post(
+            "/api/ai-bridge/decisions/score-signal",
+            json={"evidence_text": "公司拟回购 5 亿元股份用于注销。", "stock_label": "600519"},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "ok"
+        assert body["decision"]["model"] == "gemini-decision-1"
+        assert body["decision"]["answers"]["sentiment"]["choice"] == "positive"
     finally:
         client.close()
         engine.dispose()

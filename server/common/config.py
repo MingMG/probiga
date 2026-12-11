@@ -47,6 +47,12 @@ class Settings(BaseSettings):
     probiga_briefing_tools_max_rows: int = 200
     probiga_ai_bridge_token: str | None = None
     probiga_ai_bridge_lease_seconds: int = 900
+    gemini_api_key: str | None = None
+    gemini_model: str = "gemini-4-hydrogen"
+    gemini_tts_model: str = "gemini-3.8-flash-tts"
+    gemini_tts_voice: str = "Kore"
+    gemini_decision_model: str = "gemini-decision-1"
+    gemini_timeout_seconds: int = 60
     probiga_auth_session_hours: int = 24
     probiga_auth_refresh_after_hours: int = 20
     probiga_auth_max_failures: int = 5
@@ -291,6 +297,25 @@ def get_ai_bridge_config() -> dict[str, str | int | None]:
             settings.probiga_ai_bridge_lease_seconds,
             default=900,
             minimum=60,
+        ),
+    }
+
+
+def get_gemini_config() -> dict[str, str | int | bool | None]:
+    """Return optional Gemini API settings; disabled when GEMINI_API_KEY is unset."""
+    settings = get_settings()
+    api_key = (settings.gemini_api_key or "").strip()
+    return {
+        "enabled": bool(api_key),
+        "api_key": api_key or None,
+        "model": (settings.gemini_model or "").strip() or "gemini-4-hydrogen",
+        "tts_model": (settings.gemini_tts_model or "").strip() or "gemini-3.8-flash-tts",
+        "tts_voice": (settings.gemini_tts_voice or "").strip() or "Kore",
+        "decision_model": (settings.gemini_decision_model or "").strip() or "gemini-decision-1",
+        "timeout_seconds": _bounded_int(
+            settings.gemini_timeout_seconds,
+            default=60,
+            minimum=5,
         ),
     }
 

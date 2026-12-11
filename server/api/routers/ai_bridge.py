@@ -8,6 +8,7 @@ from fastapi import APIRouter, Header, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from server.ai_bridge.service import (
+    answer_job_with_gemini,
     claim_job,
     complete_job,
     create_job,
@@ -22,6 +23,12 @@ from server.ai_bridge.research import (
 from server.ai_bridge.stock_context import build_stock_expectation_context
 from server.api.routers._engine import get_engine
 from server.common.config import get_ai_bridge_config
+from server.common.gemini_api import (
+    GeminiAPIError,
+    GeminiNotConfiguredError,
+    is_gemini_configured,
+    score_announcement_signal,
+)
 
 router = APIRouter(prefix="/ai-bridge", tags=["ai-bridge"])
 
@@ -29,6 +36,8 @@ router = APIRouter(prefix="/ai-bridge", tags=["ai-bridge"])
 class QuestionCreate(BaseModel):
     channel: Literal["stock", "general"]
     question: str = Field(min_length=1, max_length=8000)
+    provider: Literal["auto", "gemini_api"] = "auto"
+    model: str | None = Field(default=None, max_length=80)
 
     @field_validator("question")
     @classmethod
@@ -38,20 +47,33 @@ class QuestionCreate(BaseModel):
         return value
 
 
+class SignalDecisionRequest(BaseModel):
+    evidence_text: str = Field(min_length=1, max_length=20000)
+    stock_label: str | None = Field(default=None, max_length=80)
+    model: str | None = Field(default=None, max_length=80)
+
+    @field_validator("evidence_text")
+    @classmethod
+    def evidence_must_contain_text(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("evidence_text cannot be blank")
+        return value
+
+
 class WorkerClaim(BaseModel):
     worker_id: str = Field(min_length=1, max_length=120)
 
 
 class WorkerProgress(BaseModel):
     worker_id: str = Field(min_length=1, max_length=120)
-    provider_attempt: Literal["antigravity_agy", "codex_gpt", "deepseek_web"]
+    provider_attempt: Literal["antigravity_agy", "codex_gpt", "deepseek_web", "gemini_api"]
 
 
 class WorkerComplete(BaseModel):
     worker_id: str = Field(min_length=1, max_length=120)
     status: Literal["completed", "failed"]
     answer: str | None = Field(default=None, max_length=200000)
-    source: Literal["antigravity_agy", "codex_gpt", "deepseek_web"] | None = None
+    source: Literal["antigravity_agy", "codex_gpt", "deepseek_web", "gemini_api"] | None = None
     source_label: str | None = Field(default=None, max_length=80)
     error_message: str | None = Field(default=None, max_length=1000)
 
@@ -73,13 +95,39 @@ def _require_worker_token(supplied: str | None) -> dict[str, object]:
 
 @router.post("/questions", status_code=202)
 def submit_question(payload: QuestionCreate, request: Request):
+    owner_id = _owner_user_id(request)
+    if payload.provider == "gemini_api" and not is_gemini_configured():
+        raise HTTPException(status_code=503, detail="Gemini API is not configured (set GEMINI_API_KEY)")
+    engine = get_engine()
     job = create_job(
-        get_engine(),
-        owner_user_id=_owner_user_id(request),
+        engine,
+        owner_user_id=owner_id,
         channel=payload.channel,
         question=payload.question,
     )
+    if payload.provider == "gemini_api":
+        job = answer_job_with_gemini(
+            engine,
+            owner_user_id=owner_id,
+            request_uid=str(job["request_id"]),
+            model=payload.model,
+        )
     return {"status": "ok", "job": job}
+
+
+@router.post("/decisions/score-signal")
+def score_signal_decision(payload: SignalDecisionRequest):
+    try:
+        decision = score_announcement_signal(
+            payload.evidence_text,
+            stock_label=payload.stock_label,
+            model=payload.model,
+        )
+    except GeminiNotConfiguredError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except GeminiAPIError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {"status": "ok", "decision": decision}
 
 
 @router.get("/questions")
