@@ -53,6 +53,10 @@ class Settings(BaseSettings):
     gemini_tts_voice: str = "Kore"
     gemini_decision_model: str = "gemini-decision-1"
     gemini_timeout_seconds: int = 60
+    gemini_daily_request_limit: int = 1000
+    gemini_5h_request_limit: int = 200
+    gemini_daily_token_limit: int = 1000000
+    gemini_usage_file: str | None = None
     probiga_auth_session_hours: int = 24
     probiga_auth_refresh_after_hours: int = 20
     probiga_auth_max_failures: int = 5
@@ -317,6 +321,22 @@ def get_gemini_config() -> dict[str, str | int | bool | None]:
             default=60,
             minimum=5,
         ),
+        "daily_request_limit": _bounded_int(
+            settings.gemini_daily_request_limit,
+            default=1000,
+            minimum=1,
+        ),
+        "window_5h_request_limit": _bounded_int(
+            settings.gemini_5h_request_limit,
+            default=200,
+            minimum=1,
+        ),
+        "daily_token_limit": _bounded_int(
+            settings.gemini_daily_token_limit,
+            default=1000000,
+            minimum=1000,
+        ),
+        "usage_file": (settings.gemini_usage_file or "").strip() or None,
     }
 
 

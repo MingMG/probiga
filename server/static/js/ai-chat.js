@@ -349,8 +349,192 @@
     }
   });
 
+  function makeUsageRing(pct) {
+    var val = Math.max(0, Math.min(100, Number(pct) || 0));
+    var r = 8;
+    var circ = 2 * Math.PI * r;
+    var dash = (val / 100) * circ;
+    var tone = val <= 15 ? 'low' : (val <= 40 ? 'mid' : 'ok');
+    var ns = 'http://www.w3.org/2000/svg';
+    var svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('class', 'usage-ring ' + tone);
+    svg.setAttribute('viewBox', '0 0 22 22');
+    svg.setAttribute('aria-hidden', 'true');
+    var bg = document.createElementNS(ns, 'circle');
+    bg.setAttribute('class', 'usage-ring-bg');
+    bg.setAttribute('cx', '11');
+    bg.setAttribute('cy', '11');
+    bg.setAttribute('r', String(r));
+    var fg = document.createElementNS(ns, 'circle');
+    fg.setAttribute('class', 'usage-ring-fg');
+    fg.setAttribute('cx', '11');
+    fg.setAttribute('cy', '11');
+    fg.setAttribute('r', String(r));
+    fg.setAttribute('stroke-dasharray', dash.toFixed(2) + ' ' + circ.toFixed(2));
+    svg.appendChild(bg);
+    svg.appendChild(fg);
+    return svg;
+  }
+
+  function makeQuotaRow(title, subtitle, pct, detail) {
+    var row = document.createElement('div');
+    row.className = 'usage-quota-row';
+    var left = document.createElement('div');
+    left.className = 'usage-quota-left';
+    var titleEl = document.createElement('div');
+    titleEl.className = 'usage-quota-title';
+    titleEl.textContent = title;
+    var subEl = document.createElement('div');
+    subEl.className = 'usage-quota-sub';
+    subEl.textContent = subtitle + (detail ? ' · ' + detail : '');
+    left.appendChild(titleEl);
+    left.appendChild(subEl);
+
+    var right = document.createElement('div');
+    right.className = 'usage-quota-right';
+    var pctEl = document.createElement('span');
+    pctEl.className = 'usage-quota-pct' + (pct <= 15 ? ' low' : '');
+    pctEl.textContent = '剩余 ' + pct + '%';
+    right.appendChild(pctEl);
+    right.appendChild(makeUsageRing(pct));
+
+    row.appendChild(left);
+    row.appendChild(right);
+    return row;
+  }
+
+  function fmtTokens(n) {
+    var num = Number(n) || 0;
+    if (num >= 1000000) return (num / 1000000).toFixed(2) + 'M';
+    if (num >= 1000) return (num / 1000).toFixed(1) + 'K';
+    return String(num);
+  }
+
+  function mountGeminiUsageWidget() {
+    var anchor = document.querySelector('.source-panel');
+    if (!anchor || document.getElementById('geminiUsageToggle')) return;
+    var wrap = document.createElement('div');
+    wrap.className = 'gemini-usage-wrap';
+
+    var btn = document.createElement('button');
+    btn.type = 'button';
+    btn.id = 'geminiUsageToggle';
+    btn.className = 'gemini-usage-btn';
+    btn.textContent = '查看用量';
+
+    var card = document.createElement('div');
+    card.id = 'geminiUsagePopover';
+    card.className = 'gemini-usage-popover';
+    card.hidden = true;
+
+    wrap.appendChild(btn);
+    wrap.appendChild(card);
+    anchor.appendChild(wrap);
+
+    function renderUsage(u) {
+      card.textContent = '';
+      var head = document.createElement('div');
+      head.className = 'usage-head';
+      var heading = document.createElement('span');
+      heading.className = 'usage-heading';
+      heading.textContent = 'Gemini API 用量';
+      var badge = document.createElement('span');
+      badge.className = 'usage-badge ' + (u.enabled ? 'on' : 'off');
+      badge.textContent = u.enabled ? '已配置 Key' : '未配置 Key';
+      head.appendChild(heading);
+      head.appendChild(badge);
+      card.appendChild(head);
+
+      var sec = document.createElement('div');
+      sec.className = 'usage-section-label';
+      sec.textContent = 'Gemini 模型';
+      card.appendChild(sec);
+
+      var d = u.daily || {};
+      var w = u.window_5h || {};
+      card.appendChild(makeQuotaRow(
+        '日限额（请求）',
+        d.reset_label || '每日 00:00 重置',
+        d.remaining_pct != null ? d.remaining_pct : 100,
+        (d.used_requests || 0) + ' / ' + (d.limit_requests || 0) + ' 次'
+      ));
+      card.appendChild(makeQuotaRow(
+        '5 小时限额',
+        w.reset_label || '5 小时滚动重置',
+        w.remaining_pct != null ? w.remaining_pct : 100,
+        (w.used_requests || 0) + ' / ' + (w.limit_requests || 0) + ' 次'
+      ));
+      card.appendChild(makeQuotaRow(
+        '日 Token 预算',
+        d.reset_label || '每日 00:00 重置',
+        d.token_remaining_pct != null ? d.token_remaining_pct : 100,
+        fmtTokens(d.used_tokens) + ' / ' + fmtTokens(d.limit_tokens)
+      ));
+
+      var models = u.models || [];
+      if (models.length) {
+        var mHead = document.createElement('div');
+        mHead.className = 'usage-section-label';
+        mHead.textContent = '今日分模型明细';
+        card.appendChild(mHead);
+        models.forEach(function (m) {
+          var mRow = document.createElement('div');
+          mRow.className = 'usage-model-row';
+          var nameEl = document.createElement('span');
+          nameEl.className = 'usage-model-name';
+          nameEl.textContent = m.label || m.model;
+          var statEl = document.createElement('span');
+          statEl.className = 'usage-model-stat';
+          var rl = m.rate_limited_count ? (' · 限流 ' + m.rate_limited_count) : '';
+          statEl.textContent = (m.today_requests || 0) + ' 次 · ' + fmtTokens(m.today_tokens) + ' tok' + rl;
+          mRow.appendChild(nameEl);
+          mRow.appendChild(statEl);
+          card.appendChild(mRow);
+        });
+      }
+
+      if (u.note) {
+        var noteEl = document.createElement('div');
+        noteEl.className = 'usage-note';
+        noteEl.textContent = u.note;
+        card.appendChild(noteEl);
+      }
+    }
+
+    function loadUsage() {
+      card.textContent = '';
+      var loading = document.createElement('div');
+      loading.className = 'usage-note';
+      loading.textContent = '正在加载 Gemini 用量……';
+      card.appendChild(loading);
+      requestJson(API + '/gemini/usage')
+        .then(function (data) { renderUsage(data.usage || {}); })
+        .catch(function (err) {
+          card.textContent = '';
+          var errEl = document.createElement('div');
+          errEl.className = 'usage-note';
+          errEl.textContent = '用量读取失败：' + err.message;
+          card.appendChild(errEl);
+        });
+    }
+
+    btn.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      var opening = card.hidden;
+      card.hidden = !opening;
+      if (opening) loadUsage();
+    });
+    document.addEventListener('click', function (ev) {
+      if (!card.hidden && !wrap.contains(ev.target)) card.hidden = true;
+    });
+    document.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Escape' && !card.hidden) card.hidden = true;
+    });
+  }
+
   applyPrefill();
   bindQuickTemplates();
+  mountGeminiUsageWidget();
   resizeInput();
   loadHistory();
 })();

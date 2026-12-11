@@ -15,6 +15,8 @@ from server.common.gemini_api import (
     GeminiNotConfiguredError,
     evaluate_decisions,
     generate_text,
+    get_gemini_usage_summary,
+    record_gemini_usage,
     score_announcement_signal,
     synthesize_slide_audio_with_fallback,
     synthesize_speech_wav,
@@ -203,3 +205,50 @@ def test_evaluate_decisions_raises_on_blocked_input():
             {"q1": {"type": "noul", "instructions": "Is this valid?"}},
             client=client,
         )
+
+
+def test_gemini_usage_summary_tracks_daily_5h_tokens_and_rate_limits(monkeypatch, tmp_path):
+    from datetime import datetime, timezone
+
+    usage_file = tmp_path / "usage.json"
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("GEMINI_USAGE_FILE", str(usage_file))
+    monkeypatch.setenv("GEMINI_DAILY_REQUEST_LIMIT", "10")
+    monkeypatch.setenv("GEMINI_5H_REQUEST_LIMIT", "4")
+    monkeypatch.setenv("GEMINI_DAILY_TOKEN_LIMIT", "10000")
+    get_settings.cache_clear()
+    try:
+        now = datetime(2026, 12, 12, 6, 0, 0, tzinfo=timezone.utc)  # 14:00 CST
+        record_gemini_usage(
+            model=DEFAULT_TEXT_MODEL,
+            feature="text",
+            ok=True,
+            input_tokens=800,
+            output_tokens=200,
+            total_tokens=1000,
+            now_ts=now.timestamp() - 3600,  # 1h ago (in 5h + today)
+        )
+        record_gemini_usage(
+            model=DEFAULT_DECISION_MODEL,
+            feature="decisions",
+            ok=False,
+            rate_limited=True,
+            input_tokens=500,
+            total_tokens=500,
+            now_ts=now.timestamp() - 600,  # 10m ago
+        )
+        summary = get_gemini_usage_summary(now=now)
+        assert summary["enabled"] is True
+        assert summary["daily"]["used_requests"] == 2
+        assert summary["daily"]["remaining_pct"] == 80
+        assert summary["daily"]["used_tokens"] == 1500
+        assert summary["daily"]["token_remaining_pct"] == 85
+        assert summary["window_5h"]["used_requests"] == 2
+        assert summary["window_5h"]["remaining_pct"] == 50
+        assert "小时" in summary["daily"]["reset_label"]
+        by_model = {m["model"]: m for m in summary["models"]}
+        assert by_model[DEFAULT_TEXT_MODEL]["today_requests"] == 1
+        assert by_model[DEFAULT_TEXT_MODEL]["today_tokens"] == 1000
+        assert by_model[DEFAULT_DECISION_MODEL]["rate_limited_count"] == 1
+    finally:
+        get_settings.cache_clear()

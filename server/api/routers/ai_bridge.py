@@ -26,6 +26,7 @@ from server.common.config import get_ai_bridge_config
 from server.common.gemini_api import (
     GeminiAPIError,
     GeminiNotConfiguredError,
+    get_gemini_usage_summary,
     is_gemini_configured,
     score_announcement_signal,
 )
@@ -113,6 +114,11 @@ def submit_question(payload: QuestionCreate, request: Request):
             model=payload.model,
         )
     return {"status": "ok", "job": job}
+
+
+@router.get("/gemini/usage")
+def gemini_usage():
+    return {"status": "ok", "usage": get_gemini_usage_summary()}
 
 
 @router.post("/decisions/score-signal")
