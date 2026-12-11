@@ -26,6 +26,4 @@ jqdatasdk>=1.9.8
 # 可选：仅 QMT 盘中数据链路需要；需先安装 QMT 客户端，xtquant 通常随 QMT 自带
 # pip install xtquant  或从 QMT 安装目录复制 xtquant 到 site-packages
 # xtquant
-# 可选：仅启用 Gemini API 问答/TTS/校准评分时需要；未安装时主站正常启动
-# google-genai>=3.8.0
 pytest>=8.0.0
