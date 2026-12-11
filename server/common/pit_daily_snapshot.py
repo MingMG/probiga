@@ -21,7 +21,7 @@ from server.common.formal_analysis_store import FormalAnalysisStore
 
 FINANCE_SNAPSHOT_STAGE = "pit_verified_daily_finance_v1"
 EVENT_SNAPSHOT_STAGE = "pit_verified_daily_events_v1"
-_CHUNK_CODES = 500
+_CHUNK_CODES = 250
 
 
 def finance_daily_snapshot_generation(
@@ -93,17 +93,20 @@ def save_verified_daily_finance_snapshot(
         batch_root_sha256=batch_root_sha256,
     )
     active_store = store or FormalAnalysisStore(engine)
-    chunks: dict[str, Any] = {}
+    chunk_digests: dict[str, str] = {}
     for offset in range(0, len(codes), _CHUNK_CODES):
         group = codes[offset:offset + _CHUNK_CODES]
-        chunks[f"c{offset}"] = pit._json_safe({
+        chunk_key = f"c{offset}"
+        chunk_payload = pit._json_safe({
             "codes": group,
             "facts": {c: facts[c] for c in group if c in facts},
             "coverage": {c: coverage[c] for c in group if c in coverage},
             "statuses": {c: statuses[c] for c in group},
             "reasons": {c: reasons.get(c, "") for c in group},
         })
-    chunk_digests = active_store.put_many(generation, FINANCE_SNAPSHOT_STAGE, chunks)
+        chunk_digests[chunk_key] = active_store.put(
+            generation, FINANCE_SNAPSHOT_STAGE, chunk_key, chunk_payload,
+        )
     header = pit._json_safe({
         "schema": "probiga.pit-verified-daily-finance.v1",
         "as_of_date": target.isoformat(),
@@ -243,17 +246,20 @@ def save_verified_daily_event_snapshot(
         window_end=end,
     )
     active_store = store or FormalAnalysisStore(engine)
-    chunks: dict[str, Any] = {}
+    chunk_digests: dict[str, str] = {}
     for offset in range(0, len(codes), _CHUNK_CODES):
         group = codes[offset:offset + _CHUNK_CODES]
-        chunks[f"c{offset}"] = pit._json_safe({
+        chunk_key = f"c{offset}"
+        chunk_payload = pit._json_safe({
             "codes": group,
             "facts": {c: facts[c] for c in group if c in facts},
             "coverage_by_code": {c: coverage_by_code[c] for c in group if c in coverage_by_code},
             "status_by_code": {c: status_by_code[c] for c in group},
             "reason_by_code": {c: reason_by_code.get(c, "") for c in group},
         })
-    chunk_digests = active_store.put_many(generation, EVENT_SNAPSHOT_STAGE, chunks)
+        chunk_digests[chunk_key] = active_store.put(
+            generation, EVENT_SNAPSHOT_STAGE, chunk_key, chunk_payload,
+        )
     header = pit._json_safe({
         "schema": "probiga.pit-verified-daily-events.v1",
         "source": source,

@@ -87,6 +87,11 @@ _PERMITTED_VALIDATION_FILES = frozenset({
     "server/static/js/market-home.js",
     "server/static/css/research-tools.css",
     "tools/run_ai_recommendation_premarket.py",
+    "server/common/pool_decision_card.py",
+    "server/common/canonical_decision_bridge.py",
+    "biz/analysis/final_pool_wecom.py",
+    "server/api/routers/screener.py",
+    "tools/archive_duplicate_bloat.py",
 })
 _SCORER_FILES = (
     "biz/analysis/sync_analysis_fast.py",
@@ -199,7 +204,7 @@ def _git(root: Path, *args: str, output_limit: int = 256 * 1024) -> bytes:
                 "-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}",
                 "-c", "protocol.allow=never", "-C", str(root), *args,
             ],
-            env=safe_env, stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=5,
+            env=safe_env, stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=30,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise FormalScoreContractError("formal recovery retained Git proof is unavailable") from exc
