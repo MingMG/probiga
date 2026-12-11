@@ -7648,17 +7648,32 @@
                 return;
             }
             h += '<div class="sc-table-wrap"><table class="sc-table"><thead><tr>'
-                + '<th>#</th><th>代码</th><th>名称</th><th>评分</th><th>数据日</th><th>入选理由</th>'
+                + '<th>#</th><th>代码</th><th>名称</th><th>评分</th><th>逻辑与量价匹配</th><th>跟踪/交易结论</th><th>建议仓位</th><th>入选理由 / 触发与失效</th>'
                 + '</tr></thead><tbody>';
             view.forEach(function (row, index) {
                 var code = String(row.stock_code || '');
+                var card = row.decision_card || {};
+                var match = card.logic_price_match || {};
+                var sizing = card.position_sizing || {};
+                var calTag = card.calibration_status === 'CALIBRATED' ? '已校准' : '未校准先验';
+                var trackText = card.worth_tracking ? '值得跟踪' : '不跟踪';
+                var tradeText = card.worth_trading ? '值得交易' : '暂不交易';
+                var posPct = card.suggested_position_pct == null ? '0.00%' : Number(card.suggested_position_pct).toFixed(2) + '%';
+                var detailParts = [
+                    row.reason ? '初筛：' + String(row.reason) : '',
+                    (card.logic && card.logic.summary) ? '逻辑：' + String(card.logic.summary) : '',
+                    (card.triggers && card.triggers.length) ? '触发：' + card.triggers.slice(0, 2).join('；') : '',
+                    (card.invalidations && card.invalidations.length) ? '失效：' + card.invalidations.slice(0, 2).join('；') : '',
+                ].filter(Boolean).join(' ｜ ');
                 h += '<tr><td>' + (index + 1) + '</td>'
                     + '<td><a href="javascript:void(0)" onclick="window.openStockDetail(\''
                     + escAttr(code) + '\')">' + escHtml(code) + '</a></td>'
                     + '<td>' + escHtml(String(row.stock_name || '-')) + '</td>'
                     + '<td>' + (row.score == null ? '-' : Number(row.score).toFixed(2)) + '</td>'
-                    + '<td>' + escHtml(String(row.as_of_date || '-')) + '</td>'
-                    + '<td>' + escHtml(String(row.reason || '-')) + '</td></tr>';
+                    + '<td>' + escHtml(String(match.label || '-')) + (match.reason ? '<div class="sc-hint">' + escHtml(String(match.reason)) + '</div>' : '') + '</td>'
+                    + '<td>' + escHtml(trackText + ' · ' + tradeText) + '<div class="sc-hint">' + escHtml(String(card.verdict_label || '-') + '（' + calTag + '）') + '</div></td>'
+                    + '<td><strong>' + escHtml(posPct) + '</strong>' + (sizing.reason ? '<div class="sc-hint">' + escHtml(String(sizing.reason)) + '</div>' : '') + '</td>'
+                    + '<td>' + escHtml(detailParts || '-') + '</td></tr>';
             });
             h += '</tbody></table></div></div>';
             c.innerHTML = h;
