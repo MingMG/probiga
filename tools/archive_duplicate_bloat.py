@@ -166,10 +166,9 @@ def prune_expired_formal_analysis_cache(
         "DELETE FROM st_formal_analysis_checkpoint "
         "WHERE generation_sha256=:g AND stage=:s AND unit_key=:u"
     )
-    orphan_select = text(
-        "SELECT a.artifact_sha256 FROM st_formal_analysis_artifact a "
-        "LEFT JOIN st_formal_analysis_checkpoint c ON c.artifact_sha256 = a.artifact_sha256 "
-        "WHERE c.artifact_sha256 IS NULL AND a.artifact_sha256 IN :ids"
+    still_referenced_select = text(
+        "SELECT DISTINCT artifact_sha256 FROM st_formal_analysis_checkpoint "
+        "WHERE artifact_sha256 IN :ids"
     ).bindparams(bindparam("ids", expanding=True))
     delete_art = text(
         "DELETE FROM st_formal_analysis_artifact WHERE artifact_sha256 IN :ids"
@@ -224,7 +223,8 @@ def prune_expired_formal_analysis_cache(
                     ).rowcount
                     or 0
                 )
-            orphans = list(conn.execute(orphan_select, {"ids": art_ids}).scalars())
+            still_referenced = set(conn.execute(still_referenced_select, {"ids": art_ids}).scalars())
+            orphans = [aid for aid in art_ids if aid not in still_referenced]
             if orphans:
                 deleted_arts += int(conn.execute(delete_art, {"ids": orphans}).rowcount or 0)
         if len(rows) < chunk_size:
@@ -239,35 +239,187 @@ def prune_expired_formal_analysis_cache(
     }
 
 
+def archive_superseded_native_replay_audit(
+    engine: Engine,
+    *,
+    archive_dir: Path,
+    chunk_size: int = 50,
+    max_chunks: int = 200,
+    execute: bool = False,
+    drop_and_restore_trigger: bool = False,
+) -> dict[str, Any]:
+    """Archive superseded NATIVE_REPLAY checkpoint rows from st_strategy_governance_audit.
+
+    Strictly preserves:
+    - Every non-NATIVE_REPLAY entity_type row (STRATEGY, COMBINATION, AUTO_RESEARCH, etc.).
+    - The latest head row (created_at DESC, action DESC, audit_id DESC) for every NATIVE_REPLAY run_id.
+    When ``drop_and_restore_trigger=True`` on MySQL (requires probiga_migrator privilege),
+    temporarily drops ``trg_strategy_governance_audit_immutable_bd`` and unconditionally
+    recreates the exact contract trigger in a ``finally`` block.
+    """
+    with engine.connect() as conn:
+        keys = list(
+            conn.execute(
+                text(
+                    "SELECT DISTINCT entity_key FROM st_strategy_governance_audit "
+                    "WHERE entity_type='NATIVE_REPLAY' ORDER BY entity_key ASC"
+                )
+            ).scalars()
+        )
+        head_by_key: dict[str, str] = {}
+        for key in keys:
+            head_id = conn.execute(
+                text(
+                    "SELECT audit_id FROM st_strategy_governance_audit "
+                    "WHERE entity_type='NATIVE_REPLAY' AND entity_key=:key "
+                    "ORDER BY created_at DESC, action DESC, audit_id DESC LIMIT 1"
+                ),
+                {"key": key},
+            ).scalar()
+            if head_id:
+                head_by_key[str(key)] = str(head_id)
+
+        if not execute:
+            superseded = 0
+            for key, head_id in head_by_key.items():
+                superseded += int(
+                    conn.execute(
+                        text(
+                            "SELECT COUNT(*) FROM st_strategy_governance_audit "
+                            "WHERE entity_type='NATIVE_REPLAY' AND entity_key=:key AND audit_id <> :head"
+                        ),
+                        {"key": key, "head": head_id},
+                    ).scalar()
+                    or 0
+                )
+            return {
+                "table": "st_strategy_governance_audit",
+                "mode": "dry_run",
+                "run_count": len(head_by_key),
+                "preserved_head_rows": len(head_by_key),
+                "candidate_superseded_rows": superseded,
+                "deleted_rows": 0,
+                "archives": [],
+            }
+
+    delete_stmt = text(
+        "DELETE FROM st_strategy_governance_audit WHERE audit_id IN :ids"
+    ).bindparams(bindparam("ids", expanding=True))
+    select_rows = text(
+        "SELECT audit_id, entity_type, entity_key, action, reason, operator_name, "
+        "before_json, after_json, evidence_json, payload_json, audit_hash, created_at "
+        "FROM st_strategy_governance_audit "
+        "WHERE entity_type='NATIVE_REPLAY' AND entity_key=:key AND audit_id <> :head "
+        "ORDER BY created_at ASC, audit_id ASC LIMIT :limit"
+    )
+
+    trigger_dropped = False
+    trigger_restored = False
+    deleted_total = 0
+    archives: list[dict[str, Any]] = []
+    chunks_used = 0
+
+    try:
+        if drop_and_restore_trigger and engine.dialect.name == "mysql":
+            with engine.begin() as conn:
+                conn.execute(text("DROP TRIGGER IF EXISTS trg_strategy_governance_audit_immutable_bd"))
+            trigger_dropped = True
+
+        for key, head_id in head_by_key.items():
+            while chunks_used < max(1, int(max_chunks)):
+                with engine.connect() as conn:
+                    rows = [
+                        dict(r)
+                        for r in conn.execute(
+                            select_rows,
+                            {"key": key, "head": head_id, "limit": max(1, int(chunk_size))},
+                        ).mappings()
+                    ]
+                if not rows:
+                    break
+                ids = [str(r["audit_id"]) for r in rows]
+                if head_id in ids:
+                    raise RuntimeError("SAFETY_ABORT: refused to delete NATIVE_REPLAY head row")
+                archive_file = (
+                    archive_dir
+                    / f"st_strategy_governance_audit_{key[:12]}_{chunks_used:05d}_{ids[0][:8]}.jsonl.gz"
+                )
+                digest = _write_verified_archive(archive_file, rows)
+                with engine.begin() as conn:
+                    deleted = int(conn.execute(delete_stmt, {"ids": ids}).rowcount or 0)
+                deleted_total += deleted
+                chunks_used += 1
+                archives.append({"file": str(archive_file), "rows": len(rows), "sha256": digest})
+                if len(rows) < chunk_size:
+                    break
+            if chunks_used >= max(1, int(max_chunks)):
+                break
+    finally:
+        if trigger_dropped:
+            from server.engine.strategy_governance import GOVERNANCE_APPEND_ONLY_TRIGGER_STATEMENTS
+
+            stmt = GOVERNANCE_APPEND_ONLY_TRIGGER_STATEMENTS[
+                "trg_strategy_governance_audit_immutable_bd"
+            ]
+            with engine.begin() as conn:
+                conn.execute(text("DROP TRIGGER IF EXISTS trg_strategy_governance_audit_immutable_bd"))
+                conn.execute(text(stmt))
+            trigger_restored = True
+
+    return {
+        "table": "st_strategy_governance_audit",
+        "mode": "execute",
+        "run_count": len(head_by_key),
+        "preserved_head_rows": len(head_by_key),
+        "deleted_rows": deleted_total,
+        "chunks_used": chunks_used,
+        "trigger_dropped": trigger_dropped,
+        "trigger_restored": trigger_restored,
+        "archives": archives,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Archive and prune non-immutable duplicate bloat.")
+    parser = argparse.ArgumentParser(description="Archive and prune duplicate bloat.")
     parser.add_argument("--archive-dir", default="/var/lib/probiga/archives")
     parser.add_argument("--retention-days", type=int, default=14)
     parser.add_argument("--chunk-size", type=int, default=500)
     parser.add_argument("--max-chunks", type=int, default=40)
     parser.add_argument("--execute", action="store_true", help="Actually archive & delete (default: dry-run).")
+    parser.add_argument("--archive-native-replay-audit", action="store_true", help="Also archive superseded NATIVE_REPLAY audit checkpoints.")
+    parser.add_argument("--drop-and-restore-trigger", action="store_true", help="Temporarily drop and restore audit delete trigger (requires probiga_migrator).")
+    parser.add_argument("--skip-default-tables", action="store_true", help="Skip history/formal-cache and only run selected extra archivers.")
     args = parser.parse_args(argv)
 
     from server.db.session import get_engine
 
     engine = get_engine()
-    result = {
-        "history": archive_task_history(
+    result: dict[str, Any] = {}
+    if not args.skip_default_tables:
+        result["history"] = archive_task_history(
             engine,
             archive_dir=Path(args.archive_dir),
             retention_days=args.retention_days,
             chunk_size=args.chunk_size,
             max_chunks=args.max_chunks,
             execute=args.execute,
-        ),
-        "formal_cache": prune_expired_formal_analysis_cache(
+        )
+        result["formal_cache"] = prune_expired_formal_analysis_cache(
             engine,
             retention_days=args.retention_days,
             chunk_size=args.chunk_size,
             max_chunks=args.max_chunks,
             execute=args.execute,
-        ),
-    }
+        )
+    if args.archive_native_replay_audit:
+        result["native_replay_audit"] = archive_superseded_native_replay_audit(
+            engine,
+            archive_dir=Path(args.archive_dir),
+            chunk_size=min(args.chunk_size, 100),
+            max_chunks=args.max_chunks,
+            execute=args.execute,
+            drop_and_restore_trigger=args.drop_and_restore_trigger,
+        )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 
