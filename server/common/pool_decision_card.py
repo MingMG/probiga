@@ -395,6 +395,51 @@ def _compute_dynamic_position(
     }
 
 
+def load_active_pool_calibrations(engine: Any = None) -> dict[str, Any]:
+    """Load OOS-validated active V3 CalibrationTables for pool cards; fail soft to empty."""
+    try:
+        from server.db.session import get_engine
+        from server.trading_v3.repository import TradingV3Repository
+
+        repo = TradingV3Repository(engine if engine is not None else get_engine())
+        return dict(repo.active_calibrations() or {})
+    except Exception:
+        return {}
+
+
+def _resolve_calibration_bucket(
+    item: Mapping[str, Any],
+    payload: Mapping[str, Any],
+    strategies: list[str],
+    calibrations: Mapping[str, Any] | None,
+) -> Any | None:
+    if not calibrations:
+        return None
+    score = _num(
+        item.get("raw_score")
+        if item.get("raw_score") is not None
+        else item.get("score")
+        if item.get("score") is not None
+        else item.get("composite_score")
+        if item.get("composite_score") is not None
+        else item.get("final_score")
+        if item.get("final_score") is not None
+        else item.get("rank_score")
+        if item.get("rank_score") is not None
+        else payload.get("score")
+    )
+    if score is None:
+        return None
+    for key in strategies:
+        table = calibrations.get(key)
+        if table is None or not hasattr(table, "bucket_for"):
+            continue
+        bucket = table.bucket_for(score)
+        if bucket is not None:
+            return bucket
+    return None
+
+
 def build_pool_decision_card(
     item: Mapping[str, Any],
     *,
@@ -402,6 +447,7 @@ def build_pool_decision_card(
     market_state: str | None = None,
     reference_capital_cny: float | None = None,
     assessment: Mapping[str, Any] | None = None,
+    calibrations: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a unified, evidence-backed decision card for one pool stock."""
     payload = item.get("payload") if isinstance(item.get("payload"), Mapping) else {}
@@ -416,6 +462,20 @@ def build_pool_decision_card(
     sample_count = int(item.get("sample_count") or 0)
     prob = _num(item.get("probability_positive"))
     exp_ret = _num(item.get("expected_return_net_pct"))
+    cal_payoff: float | None = None
+    if sample_count < 20 or prob is None or exp_ret is None:
+        bucket = _resolve_calibration_bucket(item, payload, logic["strategies"], calibrations)
+        if bucket is not None:
+            b_samples = int(getattr(bucket, "sample_count", 0) or 0)
+            b_prob = _num(getattr(bucket, "probability_positive", None))
+            b_ret = _num(getattr(bucket, "expected_return_net_pct", None))
+            b_payoff = _num(getattr(bucket, "payoff_ratio", None))
+            if b_samples > sample_count and b_prob is not None and b_ret is not None:
+                sample_count = b_samples
+                prob = b_prob
+                exp_ret = b_ret
+                if b_payoff is not None and b_payoff > 0.2:
+                    cal_payoff = b_payoff
     calibrated = bool(sample_count >= 20 and prob is not None and exp_ret is not None)
     calibration_status = "CALIBRATED" if calibrated else "UNCALIBRATED_PRIOR"
 
@@ -462,7 +522,7 @@ def build_pool_decision_card(
         or target.get("stop_loss_price")
         or item.get("stop_loss_price")
     )
-    payoff = _num(item.get("payoff_ratio") or target.get("planned_risk_reward_ratio"))
+    payoff = cal_payoff if cal_payoff is not None else _num(item.get("payoff_ratio") or target.get("planned_risk_reward_ratio"))
     if payoff is None and ref_price and stop_price and ref_price > stop_price:
         tp1 = _num(target.get("take_profit_1") or item.get("take_profit_1"))
         if tp1 and tp1 > ref_price:

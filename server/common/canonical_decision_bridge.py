@@ -575,8 +575,12 @@ def canonical_governance_decision(
     risk_cap = _number(
         gate.get("market_risk_cap_pct", summary.get("market_risk_cap_pct"))
     ) / 100.0
-    from server.common.pool_decision_card import build_pool_decision_card
+    from server.common.pool_decision_card import (
+        build_pool_decision_card,
+        load_active_pool_calibrations,
+    )
 
+    calibrations = load_active_pool_calibrations()
     ref_capital = _number(
         (plan.get("policy") or {}).get("reference_capital_cny"), 1_000_000.0,
     )
@@ -586,6 +590,7 @@ def canonical_governance_decision(
             market_risk_cap=risk_cap,
             market_state=market_state,
             reference_capital_cny=ref_capital,
+            calibrations=calibrations,
         )
     target_count = len(targets)
     decision_status = "CANDIDATE_AVAILABLE" if pool_items else "EMPTY"

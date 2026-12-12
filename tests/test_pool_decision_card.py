@@ -176,3 +176,49 @@ def test_wecom_markdown_renders_decision_card_sections():
     assert "- 触发条件：" in md
     assert "- 失效条件：" in md
     assert any("未校准先验" in line for line in format_decision_card_markdown(build_pool_decision_card(prepared["items"][0])))
+
+
+def test_pool_decision_card_upgrades_to_calibrated_from_active_calibration_table():
+    from server.trading_v3.calibration import CalibrationBucket, CalibrationTable
+
+    table = CalibrationTable(
+        strategy_key="right_side_trend",
+        model_version="v3-test",
+        dataset_hash="a" * 64,
+        buckets=(
+            CalibrationBucket(
+                lower_score=0.5,
+                upper_score=1.0,
+                sample_count=35,
+                expected_return_net_pct=2.4,
+                q10_pct=-3.0,
+                q50_pct=2.1,
+                q90_pct=8.5,
+                probability_positive=0.68,
+                expected_mae_pct=-2.2,
+                expected_mfe_pct=6.1,
+                profit_factor=2.3,
+                payoff_ratio=2.1,
+            ),
+        ),
+    )
+    item = {
+        "stock_code": "000001",
+        "stock_name": "平安银行",
+        "primary_theme": "大金融",
+        "strategy_keys": ["right_side_trend"],
+        "raw_score": 0.78,
+        "change_pct": 2.8,
+        "close_position": 0.85,
+        "amount_ratio_1_20": 1.5,
+        "recommend_status": "ALLOW",
+        "signal_status": "BUY_READY",
+        "entry_price_high": 10.0,
+        "stop_loss_price": 9.5,
+    }
+    uncalibrated = build_pool_decision_card(item, market_risk_cap=0.6)
+    calibrated = build_pool_decision_card(item, market_risk_cap=0.6, calibrations={"right_side_trend": table})
+    assert uncalibrated["calibration_status"] == "UNCALIBRATED_PRIOR"
+    assert calibrated["calibration_status"] == "CALIBRATED"
+    assert calibrated["suggested_position_pct"] > uncalibrated["suggested_position_pct"]
+    assert "半凯利" in calibrated["position_sizing"]["reason"]

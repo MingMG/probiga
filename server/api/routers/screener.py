@@ -1963,8 +1963,12 @@ def screener_candidates(
         if selection and len(rows) > 500:
             return {"status": "degraded", "data": [], "total": 0,
                     "error": "DAILY_POOL_PARTITION_EXCEEDS_LIMIT", **selection}
-        from server.common.pool_decision_card import build_pool_decision_card
+        from server.common.pool_decision_card import (
+            build_pool_decision_card,
+            load_active_pool_calibrations,
+        )
 
+        calibrations = load_active_pool_calibrations()
         for row in rows:
             try:
                 row["payload"] = json.loads(row.pop("payload_json") or "{}")
@@ -1973,7 +1977,7 @@ def screener_candidates(
             row["decision_scope"] = "RESEARCH_ONLY"
             row["action"] = "WATCH"
             row["actionable"] = False
-            row["decision_card"] = build_pool_decision_card(row)
+            row["decision_card"] = build_pool_decision_card(row, calibrations=calibrations)
         return {"status": "ok", "data": rows, "total": len(rows), **selection}
     except Exception:
         return {
@@ -2082,10 +2086,14 @@ def screener_candidate_center(trade_date: str = Query(default=""), limit: int = 
         item["action"], item["new_buy_eligible"], item["action_reason"] = _candidate_new_buy_action(item)
     candidates = _attach_correlation_clusters(candidates, target)
     candidates = rank_production_candidates(candidates)[:limit]
-    from server.common.pool_decision_card import build_pool_decision_card
+    from server.common.pool_decision_card import (
+        build_pool_decision_card,
+        load_active_pool_calibrations,
+    )
 
+    calibrations = load_active_pool_calibrations()
     for row in candidates:
-        row["decision_card"] = build_pool_decision_card(row)
+        row["decision_card"] = build_pool_decision_card(row, calibrations=calibrations)
     strategy_counts: dict[str, int] = {}
     for row in candidates:
         key = str(row.get("primary_strategy") or row.get("strategy_profile") or "综合")
