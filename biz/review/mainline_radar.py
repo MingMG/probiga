@@ -57,7 +57,7 @@ EASTMONEY_MACRO_ENDPOINTS: tuple[tuple[str, str, str], ...] = (
     ("pmi", "制造业PMI", "https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_ECONOMY_PMI&columns=REPORT_DATE,MAKE_INDEX&pageSize=2&sortColumns=REPORT_DATE&sortTypes=-1"),
     ("cpi", "CPI同比(%)", "https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_ECONOMY_CPI&columns=REPORT_DATE,NATIONAL_SAME&pageSize=2&sortColumns=REPORT_DATE&sortTypes=-1"),
     ("retail", "社零总额同比(%)", "https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_ECONOMY_TOTAL_RETAIL&columns=REPORT_DATE,SAME_RATIO&pageSize=2&sortColumns=REPORT_DATE&sortTypes=-1"),
-    ("fai", "固定资产投资累计同比(%)", "https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_ECONOMY_ASSET_INVEST&columns=REPORT_DATE,BASE_ACCUMULATE&pageSize=2&sortColumns=REPORT_DATE&sortTypes=-1"),
+    ("fai", "固定资产投资累计同比(%)", "https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_ECONOMY_ASSET_INVEST&columns=REPORT_DATE,BASE_SAME&pageSize=2&sortColumns=REPORT_DATE&sortTypes=-1"),
     ("industry", "工业增加值同比(%)", "https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_ECONOMY_INDUSTRIAL_GROWTH&columns=REPORT_DATE,SAME_RATIO&pageSize=2&sortColumns=REPORT_DATE&sortTypes=-1"),
 )
 
@@ -475,6 +475,190 @@ def build_retail_sentiment_brief(
         "rumor_count": len(rumors),
         "top_rumors": rumors,
     }
+
+
+def classify_theme_leaders_and_ebb(
+    constituents: Sequence[Mapping[str, Any]],
+    *,
+    theme_name: str,
+    cum_5d_pct: float | None = None,
+    today_avg_pct: float | None = None,
+) -> dict[str, Any]:
+    """Identify 空间龙, 领涨龙一/二/三, 容量中军 and evaluate 4 objective ebb/retreat warning signals."""
+    rows: list[dict[str, Any]] = []
+    for r in constituents:
+        name = str(r.get("short_name") or "")
+        if "ST" in name.upper() or "退" in name:
+            continue
+        chg = _num(r.get("change_pct"))
+        amt = _num(r.get("amount_yi")) or 0.0
+        dd = _num(r.get("drawdown_pct")) or 0.0
+        ret5 = _num(r.get("return_5d_pct"))
+        streak = int(r.get("streak_days") or 0)
+        rows.append(
+            {
+                "stock_code": str(r.get("stock_code") or ""),
+                "short_name": name,
+                "change_pct": round(chg, 2) if chg is not None else 0.0,
+                "amount_yi": round(amt, 2),
+                "drawdown_pct": round(dd, 2),
+                "return_5d_pct": round(ret5, 2) if ret5 is not None else None,
+                "streak_days": streak,
+                "above_ma5": r.get("above_ma5"),
+            }
+        )
+
+    if not rows:
+        return {
+            "theme_name": theme_name,
+            "leaders": [],
+            "sample_count": 0,
+            "ebb_alert": {
+                "level": "UNKNOWN",
+                "badge": "待连接行情库",
+                "triggers": [],
+                "action_hint": "当前未拉取到板块成分股行情，连接生产库后自动识别龙一/龙二/龙三、空间龙、容量中军与退潮预警。",
+            },
+        }
+
+    # 1) 空间龙 (highest streak_days, tiebreak return_5d_pct then change_pct)
+    space_dragon = max(rows, key=lambda x: (x["streak_days"], x["return_5d_pct"] or -999.0, x["change_pct"]))
+    # 2) 容量中军 (highest amount_yi)
+    capacity_core = max(rows, key=lambda x: x["amount_yi"])
+    # 3) 领涨龙一 / 龙二 / 龙三 (sorted by today change_pct then amount_yi)
+    lead_sorted = sorted(rows, key=lambda x: (x["change_pct"], x["amount_yi"]), reverse=True)
+
+    tagged: list[dict[str, Any]] = []
+    seen_roles: set[tuple[str, str]] = set()
+
+    def _add(role: str, item: dict[str, Any]) -> None:
+        key = (role, item["stock_code"])
+        if key not in seen_roles:
+            seen_roles.add(key)
+            tagged.append({"role": role, **item})
+
+    _add("空间龙", space_dragon)
+    for idx, label in enumerate(("领涨龙一", "领涨龙二", "领涨龙三")):
+        if idx < len(lead_sorted):
+            _add(label, lead_sorted[idx])
+    _add("容量中军", capacity_core)
+
+    # 4) Evaluate 4 objective ebb / retreat warning signals (退潮四重预警灯)
+    triggers: list[str] = []
+    if space_dragon["drawdown_pct"] > 7.0 or space_dragon["change_pct"] <= -3.0:
+        triggers.append(
+            f"空间龙 {space_dragon['short_name']} 冲高回落/大跌（今日 {space_dragon['change_pct']:+.2f}%，日内回撤 {space_dragon['drawdown_pct']:.1f}%）"
+        )
+    eff_avg = today_avg_pct if today_avg_pct is not None else (sum(x["change_pct"] for x in rows) / len(rows))
+    if (cum_5d_pct is not None and cum_5d_pct >= 6.0 and eff_avg <= -1.2) or eff_avg <= -2.5:
+        triggers.append(f"板块高热后整体转弱（均幅 {eff_avg:+.2f}%，触发“强不过三天”退潮警戒）")
+    big_losers = [x for x in rows if x["change_pct"] <= -5.0]
+    if len(big_losers) >= 3 or (len(rows) >= 4 and len(big_losers) / len(rows) >= 0.25):
+        triggers.append(f"梯队掉队扩散（板块内 {len(big_losers)} 只个股跌幅 ≤ -5%）")
+    if capacity_core.get("above_ma5") is False and capacity_core["change_pct"] <= -1.5:
+        triggers.append(f"容量中军 {capacity_core['short_name']} 放量跌破 MA5（{capacity_core['change_pct']:+.2f}%）")
+
+    if len(triggers) >= 2:
+        level, badge = "RED", "🔴 退潮警告"
+        action = "停止新开追高单，持仓按 MA5/启动低点严格止盈止损，防亏钱效应扩散。"
+    elif len(triggers) == 1:
+        level, badge = "YELLOW", "⚠️ 高位分歧预警"
+        action = "板块出现分歧信号，只留核心龙一/中军观察，淘汰弱势跟风，不盲目加仓。"
+    else:
+        level, badge = "GREEN", "🟢 趋势健康"
+        action = "核心梯队承接正常，按既定确认与失效边界跟踪。"
+
+    return {
+        "theme_name": theme_name,
+        "leaders": tagged,
+        "sample_count": len(rows),
+        "ebb_alert": {
+            "level": level,
+            "badge": badge,
+            "triggers": triggers,
+            "action_hint": action,
+        },
+    }
+
+
+def fetch_theme_leaders_from_db(engine: Engine | None, family_key: str, trade_date: str) -> dict[str, Any]:
+    """Load real constituent leaders and ebb alerts for a canonical theme family from MySQL."""
+    fam = _FAMILY_BY_KEY.get(family_key)
+    theme_name = fam.name if fam else family_key
+    if engine is None or fam is None:
+        return {**classify_theme_leaders_and_ebb([], theme_name=theme_name), "family_key": family_key, "db_connected": False}
+
+    try:
+        from sqlalchemy import bindparam
+
+        with engine.connect() as conn:
+            cal = conn.execute(
+                text("SELECT trade_date FROM si_trade_calendar WHERE trade_status=1 AND trade_date<=:d ORDER BY trade_date DESC LIMIT 6"),
+                {"d": trade_date},
+            ).scalars().all()
+            dates = sorted(str(d)[:10] for d in cal if d)
+            if not dates:
+                return {**classify_theme_leaders_and_ebb([], theme_name=theme_name), "family_key": family_key, "db_connected": True}
+            eff = dates[-1]
+            # Match stocks by SW industry keywords or fused hot-rank names/industries
+            sw_rows = conn.execute(
+                text("SELECT stock_code, industry_name FROM si_industry_sw WHERE industry_type IN ('申万一级','申万二级')")
+            ).mappings().all()
+            matched_codes: set[str] = set()
+            kws_lower = tuple(k.lower() for k in fam.keywords)
+            for r in sw_rows:
+                ind = str(r.get("industry_name") or "").lower()
+                if any(k in ind for k in kws_lower):
+                    matched_codes.add(str(r["stock_code"]))
+            if not matched_codes:
+                return {**classify_theme_leaders_and_ebb([], theme_name=theme_name), "family_key": family_key, "db_connected": True}
+
+            k_rows = conn.execute(
+                text(
+                    "SELECT /*+ MAX_EXECUTION_TIME(6000) */ stock_code, short_name, trade_date, high, close, change_pct, amount "
+                    "FROM sm_stock_kline WHERE trade_date IN :ds AND stock_code IN :cs AND k_type=1 AND adjust_type=0 "
+                    "ORDER BY stock_code ASC, trade_date ASC"
+                ).bindparams(bindparam("ds", expanding=True), bindparam("cs", expanding=True)),
+                {"ds": dates, "cs": sorted(matched_codes)[:400]},
+            ).mappings().all()
+
+            by_code: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for kr in k_rows:
+                by_code[str(kr["stock_code"])].append(dict(kr))
+
+            constituents: list[dict[str, Any]] = []
+            for code, bars in by_code.items():
+                latest = bars[-1]
+                if str(latest.get("trade_date") or "")[:10] != eff:
+                    continue
+                hi, cl = _num(latest.get("high")), _num(latest.get("close"))
+                dd = ((hi - cl) / hi * 100.0) if (hi and cl and hi > 0) else 0.0
+                closes = [_num(b.get("close")) for b in bars if _num(b.get("close"))]
+                ma5 = sum(closes[-5:]) / len(closes[-5:]) if closes else None
+                ret5 = ((closes[-1] - closes[0]) / closes[0] * 100.0) if len(closes) >= 2 and closes[0] else None
+                streak = 0
+                thresh = 19.5 if code.startswith(("300", "301", "688", "689")) else 9.7
+                for b in reversed(bars):
+                    if (_num(b.get("change_pct")) or 0) >= thresh:
+                        streak += 1
+                    else:
+                        break
+                constituents.append(
+                    {
+                        "stock_code": code,
+                        "short_name": str(latest.get("short_name") or ""),
+                        "change_pct": _num(latest.get("change_pct")) or 0.0,
+                        "amount_yi": (_num(latest.get("amount")) or 0.0) / 1e8,
+                        "drawdown_pct": dd,
+                        "return_5d_pct": ret5,
+                        "streak_days": streak,
+                        "above_ma5": (cl >= ma5) if (cl and ma5) else None,
+                    }
+                )
+            res = classify_theme_leaders_and_ebb(constituents, theme_name=theme_name)
+            return {**res, "family_key": family_key, "db_connected": True}
+    except Exception:
+        return {**classify_theme_leaders_and_ebb([], theme_name=theme_name), "family_key": family_key, "db_connected": False}
 
 
 def _fetch_recent_concept_history(engine: Engine, trade_date: str, *, days: int = 10) -> tuple[list[str], list[dict[str, Any]]]:

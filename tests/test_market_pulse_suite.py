@@ -191,3 +191,30 @@ def test_market_pulse_router_endpoints(monkeypatch, tmp_path):
 
     brief = client.get("/api/market-pulse/intraday-brief?observed_yi=8550&drawdown_gt7=120&fetch_live=false")
     assert brief.status_code == 200 and "120" in brief.json()["markdown"]
+
+    tl = client.get("/api/market-pulse/theme-leaders/huawei_chain")
+    assert tl.status_code == 200
+    assert tl.json()["theme_name"] == "华为全产业链与鸿蒙生态"
+
+
+def test_classify_theme_leaders_and_ebb_red_warning():
+    from biz.review.mainline_radar import classify_theme_leaders_and_ebb
+
+    res = classify_theme_leaders_and_ebb(
+        [
+            {"stock_code": "000001", "short_name": "空间老龙", "change_pct": -5.8, "amount_yi": 25.0, "drawdown_pct": 9.2, "return_5d_pct": 42.0, "streak_days": 4, "above_ma5": False},
+            {"stock_code": "000002", "short_name": "容量大中军", "change_pct": -2.4, "amount_yi": 88.0, "drawdown_pct": 4.1, "return_5d_pct": 12.0, "streak_days": 0, "above_ma5": False},
+            {"stock_code": "000003", "short_name": "抗跌新龙", "change_pct": 6.5, "amount_yi": 18.0, "drawdown_pct": 1.2, "return_5d_pct": 10.0, "streak_days": 1, "above_ma5": True},
+            {"stock_code": "000004", "short_name": "跟风大跌A", "change_pct": -6.2, "amount_yi": 9.0, "drawdown_pct": 7.5, "return_5d_pct": 3.0, "streak_days": 0, "above_ma5": False},
+        ],
+        theme_name="华为全产业链与鸿蒙生态",
+        cum_5d_pct=9.5,
+        today_avg_pct=-2.0,
+    )
+    roles = {x["role"]: x["short_name"] for x in res["leaders"]}
+    assert roles["空间龙"] == "空间老龙"
+    assert roles["容量中军"] == "容量大中军"
+    assert roles["领涨龙一"] == "抗跌新龙"
+    assert res["ebb_alert"]["level"] == "RED"
+    assert "退潮警告" in res["ebb_alert"]["badge"]
+    assert len(res["ebb_alert"]["triggers"]) >= 3

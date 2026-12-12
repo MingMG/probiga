@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 from biz.review.mainline_radar import fetch_global_index_futures
@@ -24,6 +24,7 @@ def build_intraday_pulse_markdown(
     limit_up_count: int | None = None,
     limit_down_count: int | None = None,
     sector_extremes: Mapping[str, Any] | None = None,
+    ebb_alerts: Sequence[Mapping[str, Any]] | None = None,
     futures: Mapping[str, Any] | None = None,
     now_cst: datetime | None = None,
 ) -> str:
@@ -54,6 +55,10 @@ def build_intraday_pulse_markdown(
             hot_txt = "、".join(f"{x['name']}({x['heat_score']})" for x in hot[:2]) or "—"
             cold_txt = "、".join(f"{x['name']}({x['heat_score']})" for x in cold[:2]) or "—"
             lines.append(f"- **板块两头极值**：过热防回落 `{hot_txt}`｜冰点反切候选 `{cold_txt}`")
+    for alert in (ebb_alerts or []):
+        if alert.get("level") in {"RED", "YELLOW"}:
+            reasons = "；".join(alert.get("triggers") or [])
+            lines.append(f"- **{alert.get('badge')}（{alert.get('theme_name', '主线')}）**：{reasons} → {alert.get('action_hint', '')}")
     return "\n".join(lines)
 
 

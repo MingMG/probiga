@@ -16,6 +16,7 @@ from biz.review.mainline_radar import (
     fetch_china_macro_snapshot,
     fetch_global_index_futures,
     fetch_multi_source_flash,
+    fetch_theme_leaders_from_db,
     summarize_external_content_with_gemini,
 )
 from biz.review.market_pulse_metrics import (
@@ -173,6 +174,13 @@ def stock_pattern_detail(stock_code: str):
             bars = []
     pattern = detect_bottom_volume_upturn(bars)
     return {"status": "ok", "stock_code": code, "bars": bars[-25:], "pattern": pattern}
+
+
+@router.get("/theme-leaders/{family_key}")
+def theme_leaders_detail(family_key: str, trade_date: str | None = Query(default=None, max_length=10)):
+    target_date = (trade_date or "").strip()[:10] or datetime.now(TZ).date().isoformat()
+    detail = fetch_theme_leaders_from_db(_optional_engine(), family_key.strip(), target_date)
+    return {"status": "ok", "trade_date": target_date, **detail}
 
 
 @router.get("/turnover-estimate")

@@ -29,6 +29,15 @@
     .tag.rumor{background:rgba(251,191,36,.18);color:var(--gold)}
     .tag.ok{background:rgba(52,211,153,.18);color:var(--green)}
     .tag.hot{background:rgba(248,113,113,.18);color:var(--red)}
+    .theme-item{cursor:pointer;transition:border-color .15s}
+    .theme-item:hover{border-color:rgba(96,165,250,.45)}
+    .theme-drawer{margin-top:6px;padding-top:6px;border-top:1px dashed rgba(255,255,255,.12);font-size:11px;display:flex;flex-direction:column;gap:4px}
+    .ebb-bar{padding:4px 7px;border-radius:6px;font-weight:600}
+    .ebb-bar.RED{background:rgba(248,113,113,.16);color:#fca5a5;border:1px solid rgba(248,113,113,.35)}
+    .ebb-bar.YELLOW{background:rgba(251,191,36,.15);color:#fde68a;border:1px solid rgba(251,191,36,.32)}
+    .ebb-bar.GREEN{background:rgba(52,211,153,.13);color:#6ee7b7}
+    .leader-chip{display:flex;justify-content:space-between;align-items:center;padding:3px 6px;border-radius:6px;background:rgba(255,255,255,.03);cursor:pointer}
+    .leader-chip:hover{background:rgba(96,165,250,.12)}
     input,textarea,select{width:100%;min-width:0;margin-top:6px;padding:7px 9px;border-radius:8px;border:1px solid var(--line);background:#0c1018;color:var(--text);font-size:12px}
     .form-row{display:flex;gap:6px;margin-top:6px;align-items:center}
     pre{white-space:pre-wrap;font-size:12px;color:#cbd5e1;background:#0c1018;padding:8px;border-radius:8px;margin-top:8px;max-height:200px;overflow:auto}
@@ -123,9 +132,9 @@
         </div>
         <textarea id="lgSummary" rows="2" placeholder="调研纪要要点 / 逻辑与量价匹配备注"></textarea>
         <div class="form-row">
-          <select id="lgCheck" style="width:92px"><option value="已核对">已核对</option><option value="待核对">待核对</option><option value="传闻待证">传闻待证</option></select>
-          <select id="lgStage"><option value="聚焦Top5">聚焦Top5</option><option value="观察池50">观察池50</option><option value="已排除">已排除</option></select>
-          <button class="btn primary" id="saveLogicBtn" style="width:110px">保存标星</button>
+          <select id="lgCheck" style="width:auto;min-width:86px;flex:0 0 auto"><option value="已核对">已核对</option><option value="待核对">待核对</option><option value="传闻待证">传闻待证</option></select>
+          <select id="lgStage" style="flex:1;min-width:92px"><option value="聚焦Top5">聚焦Top5</option><option value="观察池50">观察池50</option><option value="已排除">已排除</option></select>
+          <button class="btn primary" id="saveLogicBtn" style="width:auto">保存标星</button>
         </div>
       </section>
 
@@ -245,12 +254,45 @@
 
         var ml = document.getElementById('mainlineList'); ml.textContent = '';
         var rad = d.mainline_radar || {};
-        (rad.current_mainlines || []).forEach(function (m) {
-          var li = el('li'); li.appendChild(el('span', 'tag ok', '当前主线')); li.appendChild(document.createTextNode(m.name + '（' + m.stage + '）— ' + m.evidence)); ml.appendChild(li);
-        });
-        (rad.emerging_candidates || []).forEach(function (e) {
-          var li = el('li'); li.appendChild(el('span', 'tag', '潜在新主线')); li.appendChild(document.createTextNode(e.name + '〔' + e.stage + '〕— ' + e.evidence)); ml.appendChild(li);
-        });
+        function mountClickableTheme(badgeCls, badgeTxt, item) {
+          var li = el('li', 'theme-item');
+          li.appendChild(el('span', 'tag ' + badgeCls, badgeTxt));
+          li.appendChild(document.createTextNode(item.name + '〔' + item.stage + '〕— ' + item.evidence + ' '));
+          li.appendChild(el('span', 'muted', '▸ 点开看龙一/二/三、空间龙与退潮预警'));
+          var drawer = el('div', 'theme-drawer'); drawer.hidden = true;
+          li.appendChild(drawer);
+          li.addEventListener('click', function () {
+            drawer.hidden = !drawer.hidden;
+            if (!drawer.hidden && !drawer.dataset.loaded) {
+              drawer.dataset.loaded = '1';
+              drawer.textContent = '正在识别空间龙、领涨龙一/二/三、容量中军与退潮预警……';
+              api('/api/market-pulse/theme-leaders/' + encodeURIComponent(item.family_key)).then(function (det) {
+                drawer.textContent = '';
+                var eb = det.ebb_alert || {};
+                var bar = el('div', 'ebb-bar ' + (eb.level || 'GREEN'), (eb.badge || '状态') + '：' + (eb.triggers && eb.triggers.length ? eb.triggers.join('；') : (eb.action_hint || '—')));
+                drawer.appendChild(bar);
+                if (eb.triggers && eb.triggers.length && eb.action_hint) {
+                  drawer.appendChild(el('div', 'muted', '建议应对：' + eb.action_hint));
+                }
+                (det.leaders || []).forEach(function (st) {
+                  var row = el('div', 'leader-chip');
+                  row.appendChild(el('span', '', '[' + st.role + '] ' + st.stock_code + ' ' + st.short_name + (st.streak_days >= 2 ? (' · ' + st.streak_days + '连板') : '')));
+                  row.appendChild(el('span', st.change_pct >= 0 ? 'up' : 'dn', (st.change_pct >= 0 ? '+' : '') + st.change_pct + '% · ' + st.amount_yi + '亿'));
+                  row.addEventListener('click', function (ev) {
+                    ev.stopPropagation();
+                    document.getElementById('lgCode').value = st.stock_code;
+                    document.getElementById('lgName').value = st.short_name;
+                    document.getElementById('inspectKlineBtn').click();
+                  });
+                  drawer.appendChild(row);
+                });
+              }).catch(function (err) { drawer.textContent = '加载龙头失败：' + err.message; });
+            }
+          });
+          ml.appendChild(li);
+        }
+        (rad.current_mainlines || []).forEach(function (m) { mountClickableTheme('ok', '当前主线', m); });
+        (rad.emerging_candidates || []).forEach(function (e) { mountClickableTheme('', '潜在新主线', e); });
         (rad.rumor_watch || []).forEach(function (rm) {
           var li = el('li'); li.appendChild(el('span', 'tag rumor', '未证实小作文')); li.appendChild(document.createTextNode(rm.title + '（' + rm.tape_resonance + '）')); ml.appendChild(li);
         });
