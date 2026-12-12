@@ -31,9 +31,25 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 from biz.premarket.theme_forecast import THEME_FAMILIES
+from server.common.knowledge_base import list_upcoming_calendar_events
 
 logger = logging.getLogger(__name__)
 TZ = ZoneInfo("Asia/Shanghai")
+
+# Sina Finance free 24h global index futures endpoints (domestic-reachable, no proxy needed).
+GLOBAL_FUTURES_SYMBOLS: tuple[tuple[str, str], ...] = (
+    ("hf_NQ", "纳斯达克100期货"),
+    ("hf_ES", "标普500期货"),
+    ("hf_YM", "道琼斯期货"),
+    ("hf_NKD", "日经225期货"),
+    ("hf_HSI", "恒生指数期货"),
+    ("hf_CHA50CFD", "富时A50期货"),
+)
+
+WALLSTREETCN_GLOBAL_API = (
+    "https://api-one-wscn.awtmt.com/apiv1/content/lives"
+    "?channel=global-channel&client=pc&limit=20"
+)
 
 # Public overseas financial & tech RSS feeds (bounded timeout, fail-open).
 OVERSEAS_RSS_FEEDS: tuple[tuple[str, str], ...] = (
@@ -211,6 +227,111 @@ def fetch_overseas_rss_headlines(
     return items
 
 
+def fetch_wallstreetcn_global_flash(*, timeout_seconds: float = 5.0, limit: int = 15) -> list[dict[str, Any]]:
+    """Fetch domestic-reachable WallstreetCN global live flash as overseas catalyst fallback."""
+    items: list[dict[str, Any]] = []
+    try:
+        req = Request(WALLSTREETCN_GLOBAL_API, headers={"User-Agent": "Mozilla/5.0 ProBigA/1.0"})
+        with urlopen(req, timeout=timeout_seconds) as resp:
+            payload = json.loads(resp.read(300_000).decode("utf-8", errors="ignore"))
+        raw_items = ((payload.get("data") or {}).get("items") or [])[:limit]
+        for row in raw_items:
+            text_val = str(row.get("content_text") or row.get("title") or "").strip()
+            if len(text_val) < 10:
+                continue
+            ts = row.get("display_time")
+            pub = datetime.fromtimestamp(float(ts), tz=TZ).strftime("%Y-%m-%d %H:%M") if ts else ""
+            item = classify_catalyst_item(text_val[:160], source="华尔街见闻全球", published_at=pub, origin="overseas")
+            if item["families"] or item["has_catalyst"] or item["is_rumor"]:
+                items.append(item)
+    except Exception as exc:
+        logger.debug("WallstreetCN global flash skipped: %s", exc)
+    return items
+
+
+def fetch_global_index_futures(*, timeout_seconds: float = 5.0) -> dict[str, Any]:
+    """Fetch 24h global equity index futures via Sina Finance for pre-open / midday gap forecasting."""
+    symbols = ",".join(sym for sym, _ in GLOBAL_FUTURES_SYMBOLS)
+    url = f"https://hq.sinajs.cn/list={symbols}"
+    rows: list[dict[str, Any]] = []
+    try:
+        req = Request(
+            url,
+            headers={
+                "User-Agent": "Mozilla/5.0 ProBigA/1.0",
+                "Referer": "https://finance.sina.com.cn/",
+            },
+        )
+        with urlopen(req, timeout=timeout_seconds) as resp:
+            body = resp.read(120_000).decode("gbk", errors="ignore")
+        name_map = dict(GLOBAL_FUTURES_SYMBOLS)
+        for line in body.splitlines():
+            m = re.match(r'^var hq_str_([^=]+)="([^"]*)";', line.strip())
+            if not m:
+                continue
+            sym, csv_val = m.group(1), m.group(2)
+            parts = csv_val.split(",")
+            if len(parts) < 8:
+                continue
+            price = _num(parts[0])
+            prev_close = _num(parts[7])
+            if price is None or prev_close is None or prev_close <= 0:
+                continue
+            chg_pct = round(((price - prev_close) / prev_close) * 100.0, 2)
+            rows.append(
+                {
+                    "symbol": sym,
+                    "name": name_map.get(sym, sym),
+                    "price": round(price, 2),
+                    "change_pct": chg_pct,
+                }
+            )
+    except Exception as exc:
+        logger.debug("Global index futures fetch skipped: %s", exc)
+
+    if not rows:
+        return {"status": "UNAVAILABLE", "rows": [], "open_bias": "外盘期货实时报价暂不可用"}
+
+    a50 = next((r["change_pct"] for r in rows if r["symbol"] == "hf_CHA50CFD"), None)
+    nq = next((r["change_pct"] for r in rows if r["symbol"] == "hf_NQ"), None)
+    avg_chg = sum(r["change_pct"] for r in rows) / len(rows)
+    ref = a50 if a50 is not None else avg_chg
+    if ref >= 0.6 or (nq is not None and nq >= 1.0):
+        bias = "外盘期货偏强，预期 A 股/科技方向偏高开修复"
+    elif ref <= -0.6 or (nq is not None and nq <= -1.0):
+        bias = "外盘期货跳水承压，警惕 A 股低开或科技硬件情绪受抑"
+    else:
+        bias = "外盘期货窄幅震荡，开盘以平开结构分化为主"
+
+    return {"status": "OK", "rows": rows, "open_bias": bias}
+
+
+def summarize_external_content_with_gemini(
+    content_text: str,
+    *,
+    source_name: str = "海外媒体/直播",
+    detail_level: str = "brief",
+    client: Any | None = None,
+) -> dict[str, Any]:
+    """Summarize overseas broadcast/article into a quick brief or deep read via Gemini API."""
+    body = str(content_text or "").strip()
+    if not body:
+        raise ValueError("content_text cannot be blank")
+    from server.common.gemini_api import generate_text
+
+    mode_prompt = (
+        "请用 3–5 条精炼中文要点提炼核心事实、涉及行业与潜在 A 股映射（150字内）。"
+        if detail_level == "brief"
+        else "请做深度精读：1) 核心观点与数据；2) 对应 A 股产业链映射；3) 哪些属于已确认事实、哪些属于未证实预期；4) 观察与证伪条件。"
+    )
+    res = generate_text(
+        f"来源：{source_name}\n\n原文内容：\n{body[:12000]}\n\n{mode_prompt}",
+        system_instruction="你是 A 股跨市场投研编辑，只忠实提炼原文，绝不编造数字或结论。",
+        client=client,
+    )
+    return {"source_name": source_name, "detail_level": detail_level, "summary": res["text"], "model": res["model"]}
+
+
 def _fetch_recent_concept_history(engine: Engine, trade_date: str, *, days: int = 10) -> tuple[list[str], list[dict[str, Any]]]:
     """Read last N trading days of THS hot concepts (read-only, bounded)."""
     try:
@@ -330,8 +451,23 @@ def analyze_mainlines_and_emerging(
                 )
             )
     elif fetch_live_overseas:
+        for item in fetch_wallstreetcn_global_flash():
+            _add_cat(item)
         for item in fetch_overseas_rss_headlines():
             _add_cat(item)
+
+    upcoming_calendar = list_upcoming_calendar_events(as_of_date=trade_date, horizon_days=14)
+    for ev in upcoming_calendar:
+        ev_text = f"{ev.get('title', '')} {' '.join(ev.get('themes') or [])}"
+        item = classify_catalyst_item(
+            f"[未来{ev['days_until']}天·{ev['event_date']}] {ev.get('title', '')}",
+            source=f"前瞻日历({ev.get('region', '国内')})",
+            published_at=str(ev.get("event_date") or ""),
+            origin="overseas" if str(ev.get("region") or "") in {"海外", "美国", "全球"} else "domestic",
+        )
+        if not item["families"] and ev.get("themes"):
+            item["families"] = match_theme_families(ev_text)
+        _add_cat(item)
 
     catalysts_by_family: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for item in catalysts:
@@ -560,6 +696,7 @@ def analyze_mainlines_and_emerging(
         "current_mainlines": current_mainlines[:3],
         "emerging_candidates": emerging_candidates[:3],
         "overseas_highlights": overseas_highlights,
+        "upcoming_calendar": upcoming_calendar[:6],
         "rumor_watch": rumor_watch,
     }
 
@@ -607,5 +744,11 @@ def render_mainline_radar_markdown(radar: Mapping[str, Any], *, mode: str = "rev
             lines.append(
                 f"- 〔{rm['verification_label']}〕{rm['title']} → 对应：**{themes}**｜{rm['tape_resonance']}｜{rm['invalidation']}"
             )
+
+    calendar = radar.get("upcoming_calendar") or []
+    if calendar:
+        lines.extend(["", "### 5. 未来 14 天前瞻催化日历"])
+        for ev in calendar[:5]:
+            lines.append(f"- **{ev['event_date']}（{ev['days_until']}天后）**〔{ev.get('region', '国内')}〕{ev['title']}")
 
     return "\n".join(lines)

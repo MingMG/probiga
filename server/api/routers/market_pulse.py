@@ -1,0 +1,201 @@
+# -*- coding: utf-8 -*-
+"""Unified Market Pulse, Global Futures, Knowledge Coach & Stock Logic Desk API."""
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Literal
+from zoneinfo import ZoneInfo
+
+from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel, Field
+
+from biz.intraday_alert.intraday_pulse_push import build_intraday_pulse_markdown
+from biz.review.mainline_radar import (
+    analyze_mainlines_and_emerging,
+    fetch_global_index_futures,
+    summarize_external_content_with_gemini,
+)
+from biz.review.market_pulse_metrics import (
+    collect_market_pulse_snapshot,
+    compute_fear_greed_index,
+    compute_sector_heat_extremes,
+    estimate_full_day_turnover,
+    evaluate_downward_spiral_conditions,
+)
+from server.api.routers._engine import get_engine
+from server.common.gemini_api import GeminiAPIError, GeminiNotConfiguredError
+from server.common.knowledge_base import (
+    add_calendar_event,
+    ask_knowledge_coach,
+    list_knowledge_docs,
+    list_stock_logic_notes,
+    list_upcoming_calendar_events,
+    save_knowledge_doc,
+    upsert_stock_logic_note,
+)
+
+TZ = ZoneInfo("Asia/Shanghai")
+router = APIRouter(prefix="/market-pulse", tags=["market-pulse"])
+
+
+class LogicNoteUpsert(BaseModel):
+    stock_code: str = Field(min_length=1, max_length=20)
+    short_name: str = Field(default="", max_length=40)
+    logic_summary: str = Field(default="", max_length=1000)
+    official_check: Literal["已核对", "待核对", "传闻待证"] = "待核对"
+    starred: bool = False
+    funnel_stage: Literal["初选500", "观察池50", "聚焦Top5", "已排除"] = "观察池50"
+    exclude_reason: str = Field(default="", max_length=200)
+
+
+class KnowledgeDocCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    content: str = Field(min_length=10, max_length=100000)
+    category: str = Field(default="复盘体系", max_length=40)
+
+
+class KnowledgeAskRequest(BaseModel):
+    question: str = Field(min_length=2, max_length=2000)
+    use_gemini: bool = True
+
+
+class CalendarEventCreate(BaseModel):
+    event_date: str = Field(min_length=10, max_length=10)
+    title: str = Field(min_length=2, max_length=160)
+    themes: list[str] = Field(default_factory=list)
+    region: Literal["国内", "海外", "全球"] = "国内"
+    importance: Literal["高", "中", "低"] = "高"
+
+
+class ExternalSummaryRequest(BaseModel):
+    content_text: str = Field(min_length=20, max_length=20000)
+    source_name: str = Field(default="海外媒体/直播", max_length=80)
+    detail_level: Literal["brief", "deep"] = "brief"
+
+
+@router.get("/overview")
+def market_pulse_overview(
+    trade_date: str | None = Query(default=None, max_length=10),
+    fetch_live: bool = Query(default=True),
+):
+    target_date = (trade_date or "").strip()[:10] or datetime.now(TZ).date().isoformat()
+    engine = get_engine()
+    snapshot = collect_market_pulse_snapshot(engine, target_date)
+    futures = fetch_global_index_futures() if fetch_live else {"status": "SKIPPED", "rows": [], "open_bias": "已跳过实时拉取"}
+    radar = analyze_mainlines_and_emerging(engine, target_date, fetch_live_overseas=fetch_live)
+    dd_count = (snapshot.get("intraday_drawdown_gt7") or {}).get("count")
+    breadth_score = (snapshot.get("market_breadth") or {}).get("score")
+    fear_greed = compute_fear_greed_index(
+        up_coverage_pct=None,
+        breadth_score=breadth_score,
+        drawdown_gt7_count=dd_count,
+        limit_up_count=None,
+        limit_down_count=None,
+    )
+    sector_extremes = compute_sector_heat_extremes([])
+    spiral = evaluate_downward_spiral_conditions(
+        sh_sz_trillion=None,
+        prev_trillion=None,
+        index_change_pct=None,
+        breadth_score=breadth_score,
+        prev_strength_mean_pct=None,
+        hot_money_win_rate_pct=(snapshot.get("hot_money_win_rate") or {}).get("overall_win_rate_pct"),
+        national_team_net_yi=None,
+        us_tech_change_pct=next(
+            (r["change_pct"] for r in futures.get("rows", []) if r.get("symbol") == "hf_NQ"),
+            None,
+        ),
+    )
+    return {
+        "status": "ok",
+        "trade_date": target_date,
+        "snapshot": snapshot,
+        "fear_greed": fear_greed,
+        "global_futures": futures,
+        "sector_extremes": sector_extremes,
+        "downward_spiral": spiral,
+        "mainline_radar": radar,
+        "upcoming_calendar": list_upcoming_calendar_events(as_of_date=target_date, horizon_days=14),
+    }
+
+
+@router.get("/turnover-estimate")
+def turnover_estimate(observed_yi: float = Query(ge=0.0)):
+    return {"status": "ok", "estimate": estimate_full_day_turnover(observed_yi)}
+
+
+@router.get("/intraday-brief")
+def intraday_brief(
+    observed_yi: float = Query(default=0.0, ge=0.0),
+    drawdown_gt7: int | None = Query(default=None, ge=0),
+    fetch_live: bool = Query(default=False),
+):
+    futures = fetch_global_index_futures() if fetch_live else {"status": "SKIPPED", "rows": [], "open_bias": "未启用实时期货"}
+    md = build_intraday_pulse_markdown(
+        observed_turnover_yi=observed_yi,
+        drawdown_gt7_count=drawdown_gt7,
+        futures=futures,
+    )
+    return {"status": "ok", "markdown": md}
+
+
+@router.get("/logic-notes")
+def get_logic_notes(starred_only: bool = Query(default=False)):
+    return {"status": "ok", "notes": list_stock_logic_notes(starred_only=starred_only)}
+
+
+@router.post("/logic-notes")
+def save_logic_note(payload: LogicNoteUpsert):
+    try:
+        note = upsert_stock_logic_note(**payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"status": "ok", "note": note}
+
+
+@router.get("/knowledge")
+def get_knowledge_docs():
+    return {"status": "ok", "docs": list_knowledge_docs()}
+
+
+@router.post("/knowledge")
+def create_knowledge_doc(payload: KnowledgeDocCreate):
+    try:
+        doc = save_knowledge_doc(payload.title, payload.content, category=payload.category)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"status": "ok", "doc": doc}
+
+
+@router.post("/knowledge/ask")
+def ask_knowledge(payload: KnowledgeAskRequest):
+    return {"status": "ok", **ask_knowledge_coach(payload.question, use_gemini=payload.use_gemini)}
+
+
+@router.get("/calendar")
+def get_calendar(as_of_date: str | None = Query(default=None, max_length=10), horizon_days: int = Query(default=14, ge=1, le=90)):
+    return {"status": "ok", "events": list_upcoming_calendar_events(as_of_date=as_of_date, horizon_days=horizon_days)}
+
+
+@router.post("/calendar")
+def create_calendar_event(payload: CalendarEventCreate):
+    try:
+        ev = add_calendar_event(**payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"status": "ok", "event": ev}
+
+
+@router.post("/external-summary")
+def summarize_external(payload: ExternalSummaryRequest):
+    try:
+        res = summarize_external_content_with_gemini(
+            payload.content_text,
+            source_name=payload.source_name,
+            detail_level=payload.detail_level,
+        )
+    except GeminiNotConfiguredError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except GeminiAPIError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {"status": "ok", "result": res}

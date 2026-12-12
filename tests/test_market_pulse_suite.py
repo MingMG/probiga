@@ -1,0 +1,193 @@
+# -*- coding: utf-8 -*-
+from __future__ import annotations
+
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from biz.intraday_alert.intraday_pulse_push import build_intraday_pulse_markdown
+from biz.review.market_pulse_metrics import (
+    build_margin_and_bond_risk_card,
+    build_oversold_tech_hardware_screen,
+    compute_fear_greed_index,
+    compute_hot_money_win_rate,
+    compute_intraday_drawdown_stats,
+    compute_market_breadth_index,
+    compute_sector_heat_extremes,
+    detect_bottom_volume_upturn,
+    detect_index_chan_structure,
+    estimate_full_day_turnover,
+    evaluate_downward_spiral_conditions,
+)
+from server.api.routers import market_pulse as mp_router
+from server.common.knowledge_base import (
+    add_calendar_event,
+    ask_knowledge_coach,
+    list_stock_logic_notes,
+    list_upcoming_calendar_events,
+    save_knowledge_doc,
+    search_knowledge_base,
+    upsert_stock_logic_note,
+)
+
+TZ = ZoneInfo("Asia/Shanghai")
+
+
+def test_intraday_drawdown_breadth_and_fear_greed():
+    dd = compute_intraday_drawdown_stats(
+        [
+            {"stock_code": "000001", "short_name": "测试A", "high": 10.0, "close": 9.1, "change_pct": -1.0},  # 9% > 7%
+            {"stock_code": "000002", "short_name": "测试B", "high": 10.0, "close": 9.6, "change_pct": 1.0},   # 4%
+            {"stock_code": "000003", "short_name": "ST测试", "high": 10.0, "close": 8.0, "change_pct": -5.0}, # excluded ST
+        ]
+    )
+    assert dd["count"] == 1
+    assert dd["sample_count"] == 2
+    assert dd["top_samples"][0]["drawdown_pct"] == 9.0
+
+    bars = {
+        "000001": [{"close": 10.0}] * 29 + [{"close": 11.0}],  # above MA30
+        "000002": [{"close": 10.0}] * 29 + [{"close": 8.0}],   # below MA30
+    }
+    br = compute_market_breadth_index(bars, ma_window=30)
+    assert br["score"] == 50.0
+    assert br["sample_count"] == 2
+
+    fg = compute_fear_greed_index(
+        up_coverage_pct=20.0,
+        breadth_score=15.0,
+        drawdown_gt7_count=200,
+        limit_up_count=20,
+        limit_down_count=80,
+    )
+    assert fg["score"] is not None and fg["score"] <= 25.0
+    assert fg["label"] in {"极度恐慌", "恐慌"}
+
+
+def test_sector_heat_extremes_failed_mainline_and_oversold_tech_screen():
+    res = compute_sector_heat_extremes(
+        [
+            {"name": "银行", "change_pct": 3.5, "cum_5d_pct": 10.0, "rank_percentile": 98},
+            {"name": "有色金属", "change_pct": -3.0, "cum_5d_pct": -11.0, "rank_percentile": 2},
+            {"name": "机器人", "change_pct": -2.5, "cum_5d_pct": 8.0, "recent_peak_limit_ups": 70},
+        ]
+    )
+    assert res["overheated"][0]["name"] == "银行"
+    assert res["ice_cold"][0]["name"] == "有色金属"
+    assert any(x["name"] == "机器人" for x in res["failed_prior_mainlines"])
+
+    tech = build_oversold_tech_hardware_screen(
+        [
+            {"stock_code": "688525", "short_name": "佰维存储", "sw_industry": "电子", "period_amount_yi": 500, "drawdown_from_high_pct": 75},
+            {"stock_code": "600183", "short_name": "生益科技", "sw_industry": "电子", "period_amount_yi": 420, "drawdown_from_high_pct": 62},
+            {"stock_code": "300308", "short_name": "中际旭创", "sw_industry": "通信", "period_amount_yi": 800, "drawdown_from_high_pct": 60, "starred": True},
+        ]
+    )
+    assert any(x["short_name"] == "佰维存储" for x in tech["excluded_cyclical"])
+    golden_names = [x["short_name"] for x in tech["golden_candidates"]]
+    assert "中际旭创" in golden_names and "生益科技" in golden_names
+
+
+def test_hot_money_win_rate_turnover_estimate_spiral_chan_margin_and_bottom_pattern():
+    hm = compute_hot_money_win_rate(
+        [
+            {"seat_name": "国泰君安宜昌沿江大道", "stock_code": "300133", "short_name": "华策影视", "trade_date": "2026-12-10", "next_day_return_pct": -3.2},
+            {"seat_name": "国泰君安宜昌沿江大道", "stock_code": "000001", "short_name": "平安", "trade_date": "2026-12-11", "next_day_return_pct": 6.1},
+            {"seat_name": "中信北京呼家楼", "stock_code": "300133", "short_name": "华策影视", "trade_date": "2026-12-10", "next_day_return_pct": -3.2},
+        ]
+    )
+    assert hm["sample_count"] == 3
+    assert hm["overall_win_rate_pct"] == 33.3
+    assert hm["seat_links"][0]["pair"] == ["呼家楼", "消闲派"]
+
+    est = estimate_full_day_turnover(8550.0, now_cst=datetime(2026, 12, 12, 11, 30, tzinfo=TZ))
+    assert est["elapsed_minutes"] == 120
+    assert est["estimated_full_day_yi"] == 15000.0
+
+    sp = evaluate_downward_spiral_conditions(
+        sh_sz_trillion=1.05,
+        prev_trillion=1.40,
+        index_change_pct=0.2,
+        breadth_score=14.0,
+        prev_strength_mean_pct=1.2,
+        hot_money_win_rate_pct=60.0,
+        national_team_net_yi=100.0,
+        us_tech_change_pct=0.8,
+    )
+    assert sp["met_count"] >= 3
+
+    # Alternating waves for Chan structure
+    klines = [
+        {"trade_date": f"2026-11-{i+1:02d}", "high": v + 0.5, "low": v - 0.5, "close": v}
+        for i, v in enumerate([10, 11, 12, 13, 12, 11, 10, 11, 12, 14, 13, 12, 11, 12, 13])
+    ]
+    ch = detect_index_chan_structure(klines)
+    assert ch["status"] == "OK"
+    assert len(ch["strokes"]) >= 2
+
+    mb = build_margin_and_bond_risk_card(margin_latest_yi=21000, margin_peak_yi=29000, maintenance_ratio_pct=250.0, bond_etf_10d_change_pct=-1.8)
+    assert mb["margin_drop_from_peak_yi"] == 8000.0
+    assert mb["bond_redemption_risk"] is True
+
+    # Bottom small volume burst + upturn
+    bot_bars = [{"close": 15.0 - i * 0.25, "volume": 100} for i in range(18)] + [
+        {"close": 10.6, "volume": 240},
+        {"close": 11.1, "volume": 260},
+    ]
+    pat = detect_bottom_volume_upturn(bot_bars)
+    assert pat["matched"] is True
+    assert pat["label"] == "底部小爆量+翘头"
+
+
+def test_knowledge_base_logic_notes_calendar_and_intraday_brief(tmp_path):
+    kb_dir = tmp_path / "kb"
+    save_knowledge_doc("冰点止跌复盘", "当市场出现缩量地量见地价且指数横盘时，空方抛压衰减匹配多方承接，2018年和2023年均如此止跌。", kb_dir=kb_dir)
+    hits = search_knowledge_base("缩量地量见地价 2018年 止跌", kb_dir=kb_dir)
+    assert len(hits) == 1
+    ans = ask_knowledge_coach("缩量地量见地价怎么看", kb_dir=kb_dir, use_gemini=False)
+    assert "地量见地价" in ans["answer"]
+
+    logic_file = tmp_path / "logic.json"
+    upsert_stock_logic_note("300308", short_name="中际旭创", logic_summary="光通信核心，FCC利空已计价", official_check="已核对", starred=True, funnel_stage="聚焦Top5", file_path=logic_file)
+    notes = list_stock_logic_notes(file_path=logic_file, starred_only=True)
+    assert len(notes) == 1 and notes[0]["stock_code"] == "300308"
+
+    cal_file = tmp_path / "cal.json"
+    add_calendar_event("2026-12-18", "华为鸿蒙新品发布会", themes=["华为", "鸿蒙"], region="国内", file_path=cal_file)
+    upcoming = list_upcoming_calendar_events(as_of_date="2026-12-12", horizon_days=14, file_path=cal_file)
+    assert len(upcoming) == 1 and upcoming[0]["days_until"] == 6
+
+    md = build_intraday_pulse_markdown(
+        observed_turnover_yi=8550.0,
+        drawdown_gt7_count=190,
+        futures={"rows": [{"name": "纳斯达克100期货", "change_pct": -1.2}], "open_bias": "外盘期货跳水承压"},
+        now_cst=datetime(2026, 12, 12, 11, 30, tzinfo=TZ),
+    )
+    assert "15000.0" in md
+    assert "190" in md
+    assert "纳斯达克100期货" in md
+
+
+def test_market_pulse_router_endpoints(monkeypatch, tmp_path):
+    monkeypatch.setattr("server.common.knowledge_base.DEFAULT_KB_DIR", tmp_path / "kb")
+    monkeypatch.setattr("server.common.knowledge_base.DEFAULT_LOGIC_FILE", tmp_path / "logic.json")
+    monkeypatch.setattr("server.common.knowledge_base.DEFAULT_CALENDAR_FILE", tmp_path / "cal.json")
+
+    app = FastAPI()
+    app.include_router(mp_router.router, prefix="/api")
+    client = TestClient(app)
+
+    assert client.post("/api/market-pulse/calendar", json={"event_date": "2026-12-20", "title": "FOMC议息", "region": "海外"}).status_code == 200
+    assert len(client.get("/api/market-pulse/calendar?as_of_date=2026-12-12").json()["events"]) == 1
+
+    assert client.post("/api/market-pulse/logic-notes", json={"stock_code": "600519", "short_name": "贵州茅台", "logic_summary": "大消费核心", "starred": True}).status_code == 200
+    assert len(client.get("/api/market-pulse/logic-notes?starred_only=true").json()["notes"]) == 1
+
+    assert client.post("/api/market-pulse/knowledge", json={"title": "周期心法", "content": "冰点期重在缩量地量见地价与游资胜率观察。"}).status_code == 200
+    ask = client.post("/api/market-pulse/knowledge/ask", json={"question": "冰点期怎么看缩量地量", "use_gemini": False})
+    assert ask.status_code == 200 and "地量见地价" in ask.json()["answer"]
+
+    brief = client.get("/api/market-pulse/intraday-brief?observed_yi=8550&drawdown_gt7=120&fetch_live=false")
+    assert brief.status_code == 200 and "120" in brief.json()["markdown"]

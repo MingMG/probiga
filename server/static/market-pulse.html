@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <title>全能复盘与情绪脉搏｜ProBigA</title>
+  <script src="/static/js/auth.js?v=2"></script>
+  <style>
+    :root{--bg:#090c14;--card:#121723;--line:rgba(255,255,255,.09);--text:#f1f5f9;--muted:#94a3b8;--green:#34d399;--red:#f87171;--gold:#fbbf24;--blue:#60a5fa}
+    *{box-sizing:border-box;margin:0;padding:0}
+    body{background:var(--bg);color:var(--text);font-family:"PingFang SC","Microsoft YaHei",system-ui,sans-serif;line-height:1.55;padding:14px}
+    .wrap{max-width:1240px;margin:0 auto}
+    header{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px;padding-bottom:10px;border-bottom:1px solid var(--line)}
+    h1{font-size:18px;font-weight:800} h1 span{color:var(--gold)}
+    .nav{display:flex;gap:8px;flex-wrap:wrap}
+    .nav a,.btn{padding:6px 11px;border-radius:8px;border:1px solid var(--line);background:rgba(255,255,255,.04);color:var(--text);text-decoration:none;font-size:12px;cursor:pointer}
+    .btn.primary{background:var(--blue);color:#0b1120;border:0;font-weight:700}
+    .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:12px}
+    .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px}
+    .card h2{font-size:14px;margin-bottom:10px;display:flex;justify-content:space-between;align-items:center}
+    .kpi-row{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-bottom:8px}
+    .kpi{background:rgba(255,255,255,.03);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+    .kpi .lbl{font-size:11px;color:var(--muted)} .kpi .val{font-size:18px;font-weight:800;margin-top:2px}
+    .up{color:var(--red)} .dn{color:var(--green)} .warn{color:var(--gold)}
+    .list{list-style:none;display:flex;flex-direction:column;gap:6px;font-size:12px}
+    .list li{padding:6px 8px;border-radius:8px;background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.05)}
+    .tag{display:inline-block;padding:1px 6px;border-radius:999px;font-size:10px;background:rgba(96,165,250,.18);color:var(--blue);margin-right:5px}
+    .tag.rumor{background:rgba(251,191,36,.18);color:var(--gold)}
+    .tag.ok{background:rgba(52,211,153,.18);color:var(--green)}
+    input,textarea,select{width:100%;margin-top:6px;padding:7px 9px;border-radius:8px;border:1px solid var(--line);background:#0c1018;color:var(--text);font-size:12px}
+    .form-row{display:flex;gap:6px;margin-top:6px}
+    pre{white-space:pre-wrap;font-size:12px;color:#cbd5e1;background:#0c1018;padding:8px;border-radius:8px;margin-top:8px;max-height:220px;overflow:auto}
+    @media (max-width:640px){body{padding:10px}.grid{grid-template-columns:1fr}.kpi-row{grid-template-columns:1fr 1fr}}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>Pro<span>Big</span>A · 全能复盘与情绪脉搏（桌面/手机自适应）</h1>
+      <div class="nav">
+        <a href="/">返回主站</a>
+        <a href="/ai-stock">股票问答</a>
+        <button class="btn primary" id="refreshBtn">刷新实时数据</button>
+      </div>
+    </header>
+
+    <div class="grid">
+      <section class="card">
+        <h2>情绪宽度、大幅回撤与 24h 全球期货</h2>
+        <div class="kpi-row">
+          <div class="kpi"><div class="lbl">恐慌贪婪指数</div><div class="val" id="fgScore">—</div></div>
+          <div class="kpi"><div class="lbl">日内大幅回撤 &gt;7%</div><div class="val" id="ddCount">—</div></div>
+          <div class="kpi"><div class="lbl">全市场宽度(MA30)</div><div class="val" id="breadthScore">—</div></div>
+          <div class="kpi"><div class="lbl">头部游资次日胜率</div><div class="val" id="hmWin">—</div></div>
+        </div>
+        <ul class="list" id="futuresList"><li>正在加载 24h 全球股指期货……</li></ul>
+      </section>
+
+      <section class="card">
+        <h2>当前主线、潜在新主线与小作文核验</h2>
+        <ul class="list" id="mainlineList"><li>正在加载主线雷达……</li></ul>
+      </section>
+
+      <section class="card">
+        <h2>向下螺旋五重止跌条件 &amp; 两融/固收+风险</h2>
+        <ul class="list" id="spiralList"><li>正在加载止跌清单……</li></ul>
+      </section>
+
+      <section class="card">
+        <h2>未来 14 天前瞻催化日历</h2>
+        <ul class="list" id="calendarList"><li>暂无日历事件</li></ul>
+        <div class="form-row">
+          <input id="calDate" type="date" style="flex:1">
+          <select id="calRegion" style="width:88px"><option value="国内">国内</option><option value="海外">海外</option><option value="全球">全球</option></select>
+        </div>
+        <input id="calTitle" placeholder="新增催化事件（如：华为鸿蒙新品发布会 / FOMC 议息）">
+        <button class="btn primary" id="addCalBtn" style="margin-top:6px">添加到催化日历</button>
+      </section>
+
+      <section class="card">
+        <h2>个股逻辑 / 调研纪要 &amp; 星号漏斗池</h2>
+        <ul class="list" id="logicList"><li>暂无已记录个股逻辑</li></ul>
+        <div class="form-row">
+          <input id="lgCode" placeholder="代码 如 300133" style="width:110px">
+          <input id="lgName" placeholder="名称">
+          <select id="lgCheck" style="width:96px"><option value="已核对">已核对</option><option value="待核对">待核对</option><option value="传闻待证">传闻待证</option></select>
+        </div>
+        <textarea id="lgSummary" rows="2" placeholder="调研纪要要点 / 逻辑与量价匹配备注"></textarea>
+        <div class="form-row">
+          <select id="lgStage"><option value="聚焦Top5">聚焦Top5</option><option value="观察池50">观察池50</option><option value="已排除">已排除</option></select>
+          <button class="btn primary" id="saveLogicBtn" style="width:120px">保存并标星</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>个人复盘知识库（「电子复盘教练」）</h2>
+        <input id="kbTitle" placeholder="导入笔记标题（如：2018-2026冰点止跌复盘心法）">
+        <textarea id="kbBody" rows="2" placeholder="粘贴复盘文章或历史周期笔记……"></textarea>
+        <button class="btn" id="saveKbBtn" style="margin-top:6px">存入本地知识库</button>
+        <div class="form-row" style="margin-top:10px">
+          <input id="kbAsk" placeholder="向知识库提问：连续阴跌冰点期怎么应对？">
+          <button class="btn primary" id="askKbBtn" style="width:84px">提问</button>
+        </div>
+        <pre id="kbAnswer">导入历史复盘资料后即可按历史案例检索推演。</pre>
+      </section>
+    </div>
+  </div>
+  <script>
+  (function () {
+    function api(url, opts) {
+      return fetch(url, Object.assign({ credentials: 'same-origin', headers: { 'Content-Type': 'application/json' } }, opts || {}))
+        .then(function (r) { return r.json().then(function (d) { if (!r.ok) throw new Error(d.detail || r.status); return d; }); });
+    }
+    function el(tag, cls, txt) { var n = document.createElement(tag); if (cls) n.className = cls; if (txt != null) n.textContent = txt; return n; }
+
+    function loadAll() {
+      api('/api/market-pulse/overview?fetch_live=true').then(function (d) {
+        var snap = d.snapshot || {};
+        var fg = d.fear_greed || {};
+        var dd = snap.intraday_drawdown_gt7 || {};
+        var br = snap.market_breadth || {};
+        var hm = snap.hot_money_win_rate || {};
+        document.getElementById('fgScore').textContent = fg.score != null ? (fg.score + ' · ' + fg.label) : '—';
+        document.getElementById('ddCount').textContent = dd.count != null ? (dd.count + ' 家') : '—';
+        document.getElementById('breadthScore').textContent = br.score != null ? (br.score + ' 分') : '—';
+        document.getElementById('hmWin').textContent = hm.overall_win_rate_pct != null ? (hm.overall_win_rate_pct + '%') : '—';
+
+        var fl = document.getElementById('futuresList'); fl.textContent = '';
+        var fut = d.global_futures || {};
+        fl.appendChild(el('li', '', '开盘前瞻：' + (fut.open_bias || '—')));
+        (fut.rows || []).forEach(function (r) {
+          fl.appendChild(el('li', r.change_pct >= 0 ? 'up' : 'dn', r.name + '：' + r.price + ' (' + (r.change_pct >= 0 ? '+' : '') + r.change_pct + '%)'));
+        });
+
+        var ml = document.getElementById('mainlineList'); ml.textContent = '';
+        var rad = d.mainline_radar || {};
+        (rad.current_mainlines || []).forEach(function (m) {
+          var li = el('li'); li.appendChild(el('span', 'tag ok', '当前主线')); li.appendChild(document.createTextNode(m.name + '（' + m.stage + '）— ' + m.evidence)); ml.appendChild(li);
+        });
+        (rad.emerging_candidates || []).forEach(function (e) {
+          var li = el('li'); li.appendChild(el('span', 'tag', '潜在新主线')); li.appendChild(document.createTextNode(e.name + '〔' + e.stage + '〕— ' + e.evidence)); ml.appendChild(li);
+        });
+        (rad.rumor_watch || []).forEach(function (rm) {
+          var li = el('li'); li.appendChild(el('span', 'tag rumor', '未证实小作文')); li.appendChild(document.createTextNode(rm.title + '（' + rm.tape_resonance + '）')); ml.appendChild(li);
+        });
+        if (!ml.children.length) ml.appendChild(el('li', '', '暂无新增主线或小作文线索'));
+
+        var sl = document.getElementById('spiralList'); sl.textContent = '';
+        var sp = d.downward_spiral || {};
+        sl.appendChild(el('li', '', '止跌判定（' + (sp.met_count || 0) + '/5）：' + (sp.verdict || '—')));
+        (sp.conditions || []).forEach(function (c) {
+          sl.appendChild(el('li', '', (c.met ? '✅ ' : '⬜ ') + c.name + '：' + c.detail));
+        });
+        var mb = snap.margin_and_bond_risk || {};
+        if (mb.summary) sl.appendChild(el('li', '', '两融/债市风险：' + mb.summary));
+        var ch = snap.index_chan_structure || {};
+        if (ch.summary) sl.appendChild(el('li', '', '上证缠论结构：' + ch.summary));
+
+        renderCalendar(d.upcoming_calendar || []);
+      }).catch(function (err) { document.getElementById('futuresList').textContent = '加载失败：' + err.message; });
+
+      api('/api/market-pulse/logic-notes').then(function (d) {
+        var ll = document.getElementById('logicList'); ll.textContent = '';
+        (d.notes || []).slice(0, 8).forEach(function (n) {
+          var li = el('li');
+          li.appendChild(el('span', 'tag', (n.starred ? '★ ' : '') + n.funnel_stage));
+          li.appendChild(el('span', 'tag ' + (n.official_check === '已核对' ? 'ok' : 'rumor'), n.official_check));
+          li.appendChild(document.createTextNode(n.stock_code + ' ' + n.short_name + '：' + (n.logic_summary || '—')));
+          ll.appendChild(li);
+        });
+        if (!ll.children.length) ll.appendChild(el('li', '', '暂无个股逻辑笔记'));
+      });
+    }
+
+    function renderCalendar(events) {
+      var cl = document.getElementById('calendarList'); cl.textContent = '';
+      events.forEach(function (ev) {
+        cl.appendChild(el('li', '', ev.event_date + '（' + ev.days_until + '天后）[' + ev.region + '] ' + ev.title));
+      });
+      if (!cl.children.length) cl.appendChild(el('li', '', '未来 14 天暂无已录入催化日历'));
+    }
+
+    document.getElementById('refreshBtn').addEventListener('click', loadAll);
+    document.getElementById('addCalBtn').addEventListener('click', function () {
+      var d = document.getElementById('calDate').value, t = document.getElementById('calTitle').value.trim();
+      if (!d || !t) return;
+      api('/api/market-pulse/calendar', { method: 'POST', body: JSON.stringify({ event_date: d, title: t, region: document.getElementById('calRegion').value }) })
+        .then(function () { document.getElementById('calTitle').value = ''; loadAll(); });
+    });
+    document.getElementById('saveLogicBtn').addEventListener('click', function () {
+      var c = document.getElementById('lgCode').value.trim();
+      if (!c) return;
+      api('/api/market-pulse/logic-notes', { method: 'POST', body: JSON.stringify({ stock_code: c, short_name: document.getElementById('lgName').value.trim(), logic_summary: document.getElementById('lgSummary').value.trim(), official_check: document.getElementById('lgCheck').value, funnel_stage: document.getElementById('lgStage').value, starred: true }) })
+        .then(function () { document.getElementById('lgSummary').value = ''; loadAll(); });
+    });
+    document.getElementById('saveKbBtn').addEventListener('click', function () {
+      var t = document.getElementById('kbTitle').value.trim(), b = document.getElementById('kbBody').value.trim();
+      if (!t || !b) return;
+      api('/api/market-pulse/knowledge', { method: 'POST', body: JSON.stringify({ title: t, content: b }) })
+        .then(function (r) { document.getElementById('kbAnswer').textContent = '已存入知识库：' + r.doc.doc_id; document.getElementById('kbBody').value = ''; });
+    });
+    document.getElementById('askKbBtn').addEventListener('click', function () {
+      var q = document.getElementById('kbAsk').value.trim();
+      if (!q) return;
+      document.getElementById('kbAnswer').textContent = '正在检索个人知识库并推演……';
+      api('/api/market-pulse/knowledge/ask', { method: 'POST', body: JSON.stringify({ question: q, use_gemini: true }) })
+        .then(function (r) { document.getElementById('kbAnswer').textContent = r.answer; })
+        .catch(function (err) { document.getElementById('kbAnswer').textContent = '提问失败：' + err.message; });
+    });
+    loadAll();
+  })();
+  </script>
+</body>
+</html>
