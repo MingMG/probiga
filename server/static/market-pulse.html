@@ -14,7 +14,7 @@
     header{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px;padding-bottom:10px;border-bottom:1px solid var(--line)}
     h1{font-size:18px;font-weight:800} h1 span{color:var(--gold)}
     .nav{display:flex;gap:8px;flex-wrap:wrap}
-    .nav a,.btn{padding:6px 11px;border-radius:8px;border:1px solid var(--line);background:rgba(255,255,255,.04);color:var(--text);text-decoration:none;font-size:12px;cursor:pointer}
+    .nav a,.btn{padding:6px 11px;border-radius:8px;border:1px solid var(--line);background:rgba(255,255,255,.04);color:var(--text);text-decoration:none;font-size:12px;cursor:pointer;white-space:nowrap;flex-shrink:0}
     .btn.primary{background:var(--blue);color:#0b1120;border:0;font-weight:700}
     .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px}
     .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px}
@@ -29,8 +29,8 @@
     .tag.rumor{background:rgba(251,191,36,.18);color:var(--gold)}
     .tag.ok{background:rgba(52,211,153,.18);color:var(--green)}
     .tag.hot{background:rgba(248,113,113,.18);color:var(--red)}
-    input,textarea,select{width:100%;margin-top:6px;padding:7px 9px;border-radius:8px;border:1px solid var(--line);background:#0c1018;color:var(--text);font-size:12px}
-    .form-row{display:flex;gap:6px;margin-top:6px}
+    input,textarea,select{width:100%;min-width:0;margin-top:6px;padding:7px 9px;border-radius:8px;border:1px solid var(--line);background:#0c1018;color:var(--text);font-size:12px}
+    .form-row{display:flex;gap:6px;margin-top:6px;align-items:center}
     pre{white-space:pre-wrap;font-size:12px;color:#cbd5e1;background:#0c1018;padding:8px;border-radius:8px;margin-top:8px;max-height:200px;overflow:auto}
     .kline-box{margin-top:8px;background:#0c1018;border:1px solid var(--line);border-radius:8px;padding:8px}
     @media (max-width:640px){body{padding:10px}.grid{grid-template-columns:1fr}}

@@ -77,14 +77,31 @@ class ExternalSummaryRequest(BaseModel):
     detail_level: Literal["brief", "deep"] = "brief"
 
 
+def _optional_engine():
+    try:
+        return get_engine()
+    except Exception:
+        return None
+
+
 @router.get("/overview")
 def market_pulse_overview(
     trade_date: str | None = Query(default=None, max_length=10),
     fetch_live: bool = Query(default=True),
 ):
     target_date = (trade_date or "").strip()[:10] or datetime.now(TZ).date().isoformat()
-    engine = get_engine()
-    snapshot = collect_market_pulse_snapshot(engine, target_date)
+    engine = _optional_engine()
+    snapshot = collect_market_pulse_snapshot(engine, target_date) if engine is not None else {
+        "trade_date": target_date,
+        "digest_facts": {},
+        "intraday_drawdown_gt7": {"count": None, "sample_count": 0, "signal": "未连接行情库", "top_samples": []},
+        "market_breadth": {"score": None, "zone": "未连接行情库", "sample_count": 0},
+        "sector_extremes": {"overheated": [], "ice_cold": [], "failed_prior_mainlines": [], "seesaw_hint": "未连接行情库，待连生产库后自动展示"},
+        "index_chan_structure": {"status": "INSUFFICIENT_DATA", "strokes": [], "pivot": None, "summary": "未连接行情库"},
+        "margin_and_bond_risk": {"summary": "未连接行情库，待连生产库后展示两融与国债ETF风险"},
+        "hot_money_win_rate": {"overall_win_rate_pct": None, "sample_count": 0, "verdict": "未连接龙虎榜库", "seats": [], "seat_links": []},
+        "oversold_tech_hardware": {"golden_candidates": [], "excluded_cyclical": [], "secondary_watch": []},
+    }
     df = snapshot.get("digest_facts") or {}
     futures = fetch_global_index_futures() if fetch_live else {"status": "SKIPPED", "rows": [], "open_bias": "已跳过实时拉取"}
     radar = analyze_mainlines_and_emerging(engine, target_date, fetch_live_overseas=fetch_live)
@@ -138,21 +155,22 @@ def stock_pattern_detail(stock_code: str):
     code = str(stock_code or "").strip()[:12]
     if not code:
         raise HTTPException(status_code=422, detail="stock_code is required")
-    engine = get_engine()
+    engine = _optional_engine()
     bars: list[dict] = []
-    try:
-        with engine.connect() as conn:
-            rows = conn.execute(
-                text(
-                    "SELECT /*+ MAX_EXECUTION_TIME(4000) */ trade_date, open, high, low, close, volume, amount "
-                    "FROM sm_stock_kline WHERE stock_code = :c AND k_type = 1 AND adjust_type = 0 "
-                    "ORDER BY trade_date DESC LIMIT 35"
-                ),
-                {"c": code},
-            ).mappings().all()
-            bars = list(reversed([dict(r) for r in rows]))
-    except Exception:
-        bars = []
+    if engine is not None:
+        try:
+            with engine.connect() as conn:
+                rows = conn.execute(
+                    text(
+                        "SELECT /*+ MAX_EXECUTION_TIME(4000) */ trade_date, open, high, low, close, volume, amount "
+                        "FROM sm_stock_kline WHERE stock_code = :c AND k_type = 1 AND adjust_type = 0 "
+                        "ORDER BY trade_date DESC LIMIT 35"
+                    ),
+                    {"c": code},
+                ).mappings().all()
+                bars = list(reversed([dict(r) for r in rows]))
+        except Exception:
+            bars = []
     pattern = detect_bottom_volume_upturn(bars)
     return {"status": "ok", "stock_code": code, "bars": bars[-25:], "pattern": pattern}
 
