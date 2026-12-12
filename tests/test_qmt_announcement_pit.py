@@ -1124,7 +1124,7 @@ def test_next_daily_batch_reuses_validated_baseline_and_queries_short_overlap(
     assert prior_payload_batch_sizes == [1, 2]  # First-member probe, then one bounded member read.
     assert second["capture_window_start"] == "2026-08-23"
     assert xtdata.reads[0]["start_time"] == "20260823000000"
-    assert second["event_count"] == 2
+    assert second["event_count"] == 1  # v2 DELTA_ONLY persists only the new delta event.
     proof = validate_complete_qmt_announcement_batch(
         engine,
         codes=["000001"],
@@ -1212,7 +1212,7 @@ def test_premarket_announcement_uses_exact_signed_parent_and_cutoff(
     else:
         assert result["status"] == "COMPLETE"
         assert result["publish_completed_at"] == "2026-08-26T07:05:00.000000"
-        assert result["event_count"] == 2
+        assert result["event_count"] == 1  # v2 DELTA_ONLY persists only the new premarket event.
         assert persisted == 1 and persisted_events == 1  # The prefix revision is reused from its parent.
         facts = load_event_facts(
             engine, codes=["000001"], decision_at=datetime(2026, 8, 26, 7, 5),

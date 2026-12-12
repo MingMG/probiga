@@ -609,6 +609,11 @@ def _cninfo_shard_rounds_valid(
     )
 
 
+ANNOUNCEMENT_INCREMENTAL_CHAIN_SCHEMA_V1 = "probiga.qmt-announcement-incremental-chain.v1"
+ANNOUNCEMENT_INCREMENTAL_CHAIN_SCHEMA_V2 = "probiga.qmt-announcement-incremental-chain.v2"
+ANNOUNCEMENT_INCREMENTAL_MAX_CHAIN_DEPTH = 7
+
+
 def _fallback_announcement_delta_parts(
     evidence: Mapping[str, Any], source_rows: Iterable[Mapping[str, Any]],
     *, stock_code: str,
@@ -617,11 +622,24 @@ def _fallback_announcement_delta_parts(
     chain = evidence.get("incremental_proof")
     if not isinstance(chain, Mapping) or chain.get("mode") != "DELTA_OVER_PARENT":
         raise ValueError("fallback announcement delta proof is missing")
+    schema = chain.get("schema")
+    is_v2_delta_only = (
+        schema == ANNOUNCEMENT_INCREMENTAL_CHAIN_SCHEMA_V2
+        and chain.get("storage_mode") == "DELTA_ONLY"
+    )
     coverage_start = date.fromisoformat(chain["coverage_window_start"])
     capture_start = date.fromisoformat(chain["capture_window_start"])
     cutoff = normalize_decision_at(evidence["fact_cutoff_at"])
+    required_chain_hashes = (
+        ("parent_batch_root_hash", "delta_root_hash")
+        if is_v2_delta_only
+        else ("parent_batch_root_hash", "delta_root_hash", "prefix_root_hash")
+    )
+    chain_depth = chain.get("chain_depth")
     if (
-        chain.get("schema") != "probiga.qmt-announcement-incremental-chain.v1"
+        schema not in {ANNOUNCEMENT_INCREMENTAL_CHAIN_SCHEMA_V1, ANNOUNCEMENT_INCREMENTAL_CHAIN_SCHEMA_V2}
+        or (schema == ANNOUNCEMENT_INCREMENTAL_CHAIN_SCHEMA_V2 and not is_v2_delta_only)
+        or (is_v2_delta_only and (type(chain_depth) is not int or not 1 <= chain_depth <= ANNOUNCEMENT_INCREMENTAL_MAX_CHAIN_DEPTH))
         or coverage_start.isoformat() != evidence.get("window_start")
         or capture_start.isoformat() != chain.get("capture_window_start")
         or cutoff.date().isoformat() != chain.get("window_end")
@@ -629,9 +647,7 @@ def _fallback_announcement_delta_parts(
         or cutoff.strftime("%Y%m%d%H%M%S") != evidence.get("query_end_time")
         or not coverage_start < capture_start <= cutoff.date()
         or not chain.get("parent_batch_id")
-        or not all(_HASH_RE.fullmatch(str(chain.get(field) or "")) for field in (
-            "parent_batch_root_hash", "delta_root_hash", "prefix_root_hash",
-        ))
+        or not all(_HASH_RE.fullmatch(str(chain.get(field) or "")) for field in required_chain_hashes)
         or normalize_decision_at(chain["parent_received_at"]) >= cutoff
         or chain.get("result_batch_root_hash") != evidence.get("global_batch_root_hash")
         or canonical_hash({key: value for key, value in chain.items() if key != "chain_root_hash"})
@@ -674,6 +690,8 @@ def _fallback_announcement_delta_parts(
             ):
                 raise ValueError("fallback announcement delta publication differs")
             in_prefix = published_at < capture_at
+        if is_v2_delta_only and in_prefix:
+            raise ValueError("fallback announcement delta-only batch contains prefix row")
         seen.add(event_key)
         (prefix if in_prefix else delta).append(row)
     return prefix, delta
@@ -8475,9 +8493,19 @@ def _read_bound_event_revisions(connection, selection, bindings_by_code):
             )
             if selection.window_start <= day <= selection.window_end:
                 identity = row["identity_hash"]
+                rev_no = int(row["revision_no"])
                 if identity in selected:
-                    raise ValueError("signed announcement identity has conflicting bindings")
-                selected[identity] = row["revision_id"], int(row["revision_no"])
+                    prev_id, prev_no = selected[identity]
+                    if (
+                        selection.batch.get("incremental_storage_mode") == "DELTA_ONLY"
+                        and rev_no != prev_no
+                    ):
+                        if rev_no > prev_no:
+                            selected[identity] = row["revision_id"], rev_no
+                    else:
+                        raise ValueError("signed announcement identity has conflicting bindings")
+                else:
+                    selected[identity] = row["revision_id"], rev_no
     history_statement = text(f"""
             SELECT /*+ MAX_EXECUTION_TIME(15000) */ * FROM {EVENT_REVISION_TABLE}
             WHERE identity_hash IN :ids AND source=:source

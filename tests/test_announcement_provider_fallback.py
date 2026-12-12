@@ -1607,8 +1607,8 @@ def test_cninfo_delta_validates_frozen_source_window_and_merged_parent(
     assert child["status"] == "COMPLETE"
     assert child["parent_batch_id"] == parent["batch_id"]
     assert child["capture_window_start"] == "2026-08-23"
-    assert child["event_count"] == len(eligible_delta) + len(codes)
-    assert child["empty_stock_count"] == 0
+    assert child["event_count"] == len(eligible_delta)
+    assert child["empty_stock_count"] == 1
 
     with engine.connect() as connection:
         payloads = {
@@ -1622,7 +1622,7 @@ def test_cninfo_delta_validates_frozen_source_window_and_merged_parent(
         receipt = evidence["provider_receipt"]
         assert receipt["requested_start_time"] == "20260823000000"
         assert receipt["result_count"] == retained_count
-        assert payload["result_count"] == retained_count + 1
+        assert payload["result_count"] == retained_count
         assert _fallback_event_receipt_valid(
             evidence, source=CNINFO_ANNOUNCEMENT_SOURCE, stock_code=code,
             result_count=payload["result_count"], source_rows=payload["source_rows"],
@@ -1652,10 +1652,16 @@ def test_cninfo_delta_validates_frozen_source_window_and_merged_parent(
         stock_code=codes[0], result_count=payload["result_count"], source_rows=bad_rows,
     )
 
+    # v2 DELTA_ONLY: unchanged stock stores 0 duplicated rows in child coverage,
+    # while load_event_facts still returns its full 30-day history via the parent chain.
+    assert payloads[codes[1]]["result_count"] == 0
+    assert payloads[codes[1]]["source_rows"] == []
+    assert payloads[codes[0]]["watermark"]["evidence"]["incremental_proof"]["storage_mode"] == "DELTA_ONLY"
+
     from server.common import qmt_announcement_pit as announcement_pit
 
     decode = announcement_pit._live_announcement_payload_evidence
-    for field in ("delta_root_hash", "prefix_root_hash"):
+    for field in ("delta_root_hash", "parent_batch_root_hash"):
         def altered_proof(row):
             payload, evidence = decode(row)
             if row.get("batch_id") == child["batch_id"]:

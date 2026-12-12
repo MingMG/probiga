@@ -1797,6 +1797,11 @@ class _IncrementalBaselineCapture:
     accept: Callable[[dict[str, list[dict[str, Any]]]], None]
 
 
+ANNOUNCEMENT_INCREMENTAL_CHAIN_SCHEMA_V1 = "probiga.qmt-announcement-incremental-chain.v1"
+ANNOUNCEMENT_INCREMENTAL_CHAIN_SCHEMA_V2 = "probiga.qmt-announcement-incremental-chain.v2"
+ANNOUNCEMENT_INCREMENTAL_MAX_CHAIN_DEPTH = 7
+
+
 def _load_incremental_announcement_baseline(
     engine: Engine,
     *,
@@ -1867,7 +1872,14 @@ def _load_incremental_announcement_baseline(
                     or required_parent["window_end"] != prior_end.isoformat()
                 ):
                     continue
-                accepted: list[dict[str, list[dict[str, Any]]]] = []
+                prior_inc = evidence.get("incremental_proof") or {}
+                parent_depth = int(prior_inc.get("chain_depth") or 0) if isinstance(prior_inc, dict) else 0
+                if (
+                    required_parent is None
+                    and parent_depth + 1 >= ANNOUNCEMENT_INCREMENTAL_MAX_CHAIN_DEPTH
+                ):
+                    # Periodically anchor a FULL_BASELINE so chain walks stay bounded <= 7.
+                    continue
                 proof = validate_complete_qmt_announcement_batch(
                     engine,
                     codes=[catalog.codes[0]],
@@ -1877,23 +1889,24 @@ def _load_incremental_announcement_baseline(
                     window_end=min(capture_window_start, prior_end),
                     source=source,
                     _deadline_monotonic=deadline_monotonic,
-                    _baseline_capture=_IncrementalBaselineCapture(
-                        batch_id, coverage_window_start, capture_window_start, accepted.append,
-                    ),
+                    _required_batch_id=batch_id,
                 )
-                if str(proof.get("batch_id") or "") != batch_id or len(accepted) != 1:
+                if str(proof.get("batch_id") or "") != batch_id:
                     continue
-                baseline = accepted[0]
-                if list(baseline) != list(catalog.codes):
+                if (
+                    str(proof.get("catalog_member_set_hash") or "") != catalog.member_set_hash
+                    or int(proof.get("catalog_member_count") or 0) != len(catalog.codes)
+                ):
                     # Catalog additions/removals require a complete rebuild so
                     # a newly listed symbol never inherits an empty history.
                     continue
-                return baseline, {
+                return {}, {
                     "parent_batch_id": batch_id,
                     "parent_batch_root_hash": str(
                         proof.get("batch_root_hash") or ""
                     ),
                     "parent_received_at": _dt_text(prior_received),
+                    "parent_chain_depth": parent_depth,
                 }
             except QMTAnnouncementBlocked as exc:
                 if required_parent is not None and exc.reason_code in {
@@ -2753,11 +2766,28 @@ def validate_complete_qmt_announcement_batch(
                         for key, value in incremental_proof.items()
                         if key != "chain_root_hash"
                     }
+                    inc_schema = incremental_proof.get("schema")
+                    is_v2_delta_only = (
+                        inc_schema == ANNOUNCEMENT_INCREMENTAL_CHAIN_SCHEMA_V2
+                        and incremental_proof.get("mode") == "DELTA_OVER_PARENT"
+                        and incremental_proof.get("storage_mode") == "DELTA_ONLY"
+                    )
                     if (
-                        incremental_proof.get("schema")
-                        != "probiga.qmt-announcement-incremental-chain.v1"
+                        inc_schema not in {
+                            ANNOUNCEMENT_INCREMENTAL_CHAIN_SCHEMA_V1,
+                            ANNOUNCEMENT_INCREMENTAL_CHAIN_SCHEMA_V2,
+                        }
                         or incremental_proof.get("mode")
                         not in {"FULL_BASELINE", "DELTA_OVER_PARENT"}
+                        or (
+                            inc_schema == ANNOUNCEMENT_INCREMENTAL_CHAIN_SCHEMA_V2
+                            and incremental_proof.get("mode") == "DELTA_OVER_PARENT"
+                            and (
+                                not is_v2_delta_only
+                                or type(incremental_proof.get("chain_depth")) is not int
+                                or not 1 <= int(incremental_proof["chain_depth"]) <= ANNOUNCEMENT_INCREMENTAL_MAX_CHAIN_DEPTH
+                            )
+                        )
                         or not _SHA256_RE.fullmatch(str(
                             incremental_proof.get("delta_root_hash") or ""
                         ))
@@ -2984,8 +3014,11 @@ def validate_complete_qmt_announcement_batch(
                             window_end=persisted_end, catalog_batch_id=catalog.batch_id,
                             entries=delta_entries,
                         ) != incremental_proof["delta_root_hash"]
-                        or _announcement_prefix_root(incremental_proof, prefix_entries)
-                        != incremental_proof.get("prefix_root_hash")
+                        or (
+                            not is_v2_delta_only
+                            and _announcement_prefix_root(incremental_proof, prefix_entries)
+                            != incremental_proof.get("prefix_root_hash")
+                        )
                     ):
                         raise ValueError("fallback announcement delta or parent prefix root differs")
                     if (
@@ -3076,6 +3109,7 @@ def validate_complete_qmt_announcement_batch(
                             raise ValueError("fallback announcement parent window differs")
                     if (
                         source_name == QMT_ANNOUNCEMENT_SOURCE
+                        and not is_v2_delta_only
                         and len(catalog_codes) >= 100
                         and sum(
                             int(entry.get("result_count") or 0)
@@ -3103,7 +3137,36 @@ def validate_complete_qmt_announcement_batch(
                     if _capture_bound_members is not None:
                         if set(bound_members) != requested_set:
                             raise ValueError("bound event coverage is incomplete")
-                        _capture_bound_members(bound_members)
+                        if is_v2_delta_only:
+                            parent_bound: dict[str, tuple[dict[str, Any], list[dict[str, str]]]] = {}
+                            parent_cutoff_dt = _dt(parent_evidence.get("fact_cutoff_at"))
+                            parent_start_dt = date.fromisoformat(str(parent_evidence.get("window_start"))[:10])
+                            parent_end_dt = date.fromisoformat(str(parent_evidence.get("window_end"))[:10])
+                            validate_complete_qmt_announcement_batch(
+                                engine,
+                                codes=requested_codes,
+                                decision_at=parent_received,
+                                fact_cutoff_at=parent_cutoff_dt,
+                                window_start=max(persisted_start, parent_start_dt),
+                                window_end=min(capture_start, parent_end_dt),
+                                source=source_name,
+                                _deadline_monotonic=deadline,
+                                _required_batch_id=parent_batch_id,
+                                _capture_bound_members=parent_bound.update,
+                            )
+                            merged_bound: dict[str, tuple[dict[str, Any], list[dict[str, str]]]] = {}
+                            for code, (cov_row, child_bindings) in bound_members.items():
+                                seen_rev: set[str] = set()
+                                combined: list[dict[str, str]] = []
+                                for item in list((parent_bound.get(code) or (None, []))[1]) + list(child_bindings):
+                                    rid = str(item["revision_id"])
+                                    if rid not in seen_rev:
+                                        seen_rev.add(rid)
+                                        combined.append(item)
+                                merged_bound[code] = (cov_row, combined)
+                            _capture_bound_members(merged_bound)
+                        else:
+                            _capture_bound_members(bound_members)
                     return {
                         "schema": QMT_ANNOUNCEMENT_BATCH_SCHEMA,
                         "status": "COMPLETE",
@@ -3119,6 +3182,9 @@ def validate_complete_qmt_announcement_batch(
                         "incremental_chain_root_hash": incremental_proof[
                             "chain_root_hash"
                         ],
+                        "incremental_storage_mode": (
+                            "DELTA_ONLY" if is_v2_delta_only else "FULL"
+                        ),
                         "parent_batch_id": incremental_proof[
                             "parent_batch_id"
                         ],
@@ -4131,8 +4197,10 @@ def _publish_batch(
         }
         incremental["chain_root_hash"] = canonical_hash(incremental)
     if (
-        incremental.get("schema")
-        != "probiga.qmt-announcement-incremental-chain.v1"
+        incremental.get("schema") not in {
+            ANNOUNCEMENT_INCREMENTAL_CHAIN_SCHEMA_V1,
+            ANNOUNCEMENT_INCREMENTAL_CHAIN_SCHEMA_V2,
+        }
         or not _SHA256_RE.fullmatch(
             str(incremental.get("chain_root_hash") or "")
         )
@@ -4747,11 +4815,7 @@ def synchronize_qmt_announcements(
             window_end=window_end, catalog_batch_id=catalog.batch_id,
             entries=[_announcement_response_entry(code, delta_results[code]) for code in catalog.codes],
         )
-        results = _merge_announcement_results(
-            catalog=catalog,
-            baseline=baseline_results,
-            delta=delta_results,
-        )
+        results = delta_results
         superseded_root = ""
         if prepared is not None and source_name == CNINFO_ANNOUNCEMENT_SOURCE and frozen_receipts is None:
             # Earlier checkpoints kept the root but lost the sealed directory
@@ -4826,11 +4890,21 @@ def synchronize_qmt_announcements(
             provider_receipts=provider_receipts,
         )
         incremental_proof = {
-            "schema": "probiga.qmt-announcement-incremental-chain.v1",
+            "schema": ANNOUNCEMENT_INCREMENTAL_CHAIN_SCHEMA_V2,
             "mode": (
                 "DELTA_OVER_PARENT"
                 if parent_proof is not None
                 else "FULL_BASELINE"
+            ),
+            "storage_mode": (
+                "DELTA_ONLY"
+                if parent_proof is not None
+                else "FULL"
+            ),
+            "chain_depth": (
+                int((parent_proof or {}).get("parent_chain_depth") or 0) + 1
+                if parent_proof is not None
+                else 0
             ),
             "coverage_window_start": window_start.isoformat(),
             "capture_window_start": capture_window_start.isoformat(),
@@ -4847,17 +4921,6 @@ def synchronize_qmt_announcements(
             "delta_root_hash": delta_root_hash,
             "result_batch_root_hash": batch_root,
         }
-        if parent_proof is not None and source_name != QMT_ANNOUNCEMENT_SOURCE:
-            prefix_entries = []
-            for code in catalog.codes:
-                replaced_keys = {row["event_key"] for row in delta_results[code]}
-                retained_prefix = [
-                    row for row in baseline_results[code] if row["event_key"] not in replaced_keys
-                ]
-                prefix_entries.append(_announcement_response_entry(code, retained_prefix))
-            incremental_proof["prefix_root_hash"] = _announcement_prefix_root(
-                incremental_proof, prefix_entries,
-            )
         incremental_proof["chain_root_hash"] = canonical_hash(incremental_proof)
         if prepared is not None:
             if prepared["batch_root_hash"] != batch_root:
