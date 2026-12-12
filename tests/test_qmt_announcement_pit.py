@@ -3673,3 +3673,43 @@ def test_uncommitted_prepared_retry_reseals_after_newer_interleaved_coverage(
     assert len(rows) == 2
     assert rows[0][1] <= rows[1][1]
     engine.dispose()
+
+
+def test_v2_delta_only_chain_resets_to_full_baseline_at_max_depth(monkeypatch, tmp_path: Path):
+    from server.common import qmt_announcement_pit as core
+
+    engine = _engine()
+    catalog = _catalog(("000001", "000001.SZ"))
+    _install_catalog(engine, catalog, captured_at="2026-08-24 18:00:00")
+    monkeypatch.setattr(core, "ANNOUNCEMENT_INCREMENTAL_MAX_CHAIN_DEPTH", 2)
+
+    day1 = _XtData({"000001.SZ": _frame("000001", "2026-08-20 10:00:00").assign(announcement_id="A-d1")})
+    first = synchronize_qmt_announcements(
+        engine, xtdata=day1, checkpoint_root=tmp_path / "d1",
+        now_fn=_Clock(datetime(2026, 8, 24, 18, 20), datetime(2026, 8, 24, 18, 22)),
+    )
+    assert first["status"] == "COMPLETE" and first["parent_batch_id"] == ""
+
+    day2 = _XtData({"000001.SZ": _frame("000001", "2026-08-25 10:00:00").assign(announcement_id="A-d2")})
+    second = synchronize_qmt_announcements(
+        engine, xtdata=day2, checkpoint_root=tmp_path / "d2",
+        now_fn=_Clock(datetime(2026, 8, 25, 18, 20), datetime(2026, 8, 25, 18, 22)),
+    )
+    assert second["status"] == "COMPLETE" and second["parent_batch_id"] == first["batch_id"]
+    assert second["event_count"] == 1
+
+    # On 2026-08-28 (overlap_days=3 -> capture_start=2026-08-25), day1 (08-24) is outside
+    # the overlap window and day2 (08-25) reaches max chain depth (1 + 1 >= 2),
+    # so publisher must anchor a fresh FULL_BASELINE.
+    day3 = _XtData({"000001.SZ": pd.concat([
+        _frame("000001", "2026-08-20 10:00:00").assign(announcement_id="A-d1"),
+        _frame("000001", "2026-08-25 10:00:00").assign(announcement_id="A-d2"),
+        _frame("000001", "2026-08-28 10:00:00").assign(announcement_id="A-d3"),
+    ], ignore_index=True)})
+    third = synchronize_qmt_announcements(
+        engine, xtdata=day3, checkpoint_root=tmp_path / "d3",
+        now_fn=_Clock(datetime(2026, 8, 28, 18, 20), datetime(2026, 8, 28, 18, 22)),
+    )
+    assert third["status"] == "COMPLETE" and third["parent_batch_id"] == ""
+    assert third["event_count"] == 3
+    engine.dispose()
