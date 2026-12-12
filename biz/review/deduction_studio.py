@@ -351,6 +351,46 @@ def _render_slide_body(plan: Mapping[str, Any], slide_idx: int) -> str:
         )
 
     if slide_idx == 3:
+        radar = plan.get("mainline_radar") or {}
+        ml_rows = []
+        for item in (radar.get("current_mainlines") or [])[:3]:
+            ml_rows.append(
+                f'<tr><td><strong>{_esc(item.get("name"))}</strong></td>'
+                f'<td><span class="tag">{_esc(item.get("stage"))}</span></td>'
+                f'<td>{int(item.get("days_in_5d") or 0)}/5日</td>'
+                f'<td>{_esc(item.get("evidence"))}</td></tr>'
+            )
+        em_rows = []
+        for item in (radar.get("emerging_candidates") or [])[:3]:
+            em_rows.append(
+                f'<tr><td><strong>{_esc(item.get("name"))}</strong><div class="sub">{_esc(item.get("stage"))}</div></td>'
+                f'<td>{_esc(item.get("evidence"))}</td>'
+                f'<td class="inv">{_esc(item.get("invalidation_condition"))}</td></tr>'
+            )
+        ov_items = "".join(
+            f'<li><span class="tag">{_esc(ov.get("source"))}</span> {_esc(ov.get("title"))}</li>'
+            for ov in (radar.get("overseas_highlights") or [])[:3]
+        )
+        rm_items = "".join(
+            f'<li><span class="tag">未证实小作文</span> {_esc(rm.get("title"))} <span class="inv">（{_esc(rm.get("tape_resonance"))}）</span></li>'
+            for rm in (radar.get("rumor_watch") or [])[:3]
+        )
+        return (
+            f'<div class="grid-2">'
+            f'<div class="panel"><h3>当前主线（近5–10日持续性判定）</h3>'
+            f'<table class="tbl"><thead><tr><th>主线方向</th><th>阶段</th><th>持续</th><th>客观依据</th></tr></thead>'
+            f'<tbody>{"".join(ml_rows) or "<tr><td colspan=4>近5–10日以快速轮动为主，暂无单一绝对主线</td></tr>"}</tbody></table>'
+            f'<div class="prev-box" style="margin-top:10px"><div class="lbl">海外财经与科技催化：</div>'
+            f'<ul style="margin:6px 0 0 16px;font-size:12px;line-height:1.55">{ov_items or "<li>今日暂无新增海外高权重映射快讯</li>"}</ul></div></div>'
+            f'<div class="panel"><h3>可能走出的潜在新主线（潜伏/高低切候选）</h3>'
+            f'<table class="tbl"><thead><tr><th>候选方向</th><th>驱动与盘面依据</th><th>客观失效条件</th></tr></thead>'
+            f'<tbody>{"".join(em_rows) or "<tr><td colspan=3>暂无满足低位放量+催化共振的新主线候选</td></tr>"}</tbody></table>'
+            f'<div class="warn-box" style="margin-top:10px"><strong>市场热议 / 小作文核验（未证实）：</strong>'
+            f'<ul style="margin:6px 0 0 16px;font-size:12px;line-height:1.55">{rm_items or "<li>今日无显著未证实小作文线索</li>"}</ul></div></div>'
+            f'</div>'
+        )
+
+    if slide_idx == 4:
         rows_html = []
         for g in (plan.get("top_gainers") or [])[:9]:
             lhb_txt = "—"
@@ -375,7 +415,7 @@ def _render_slide_body(plan: Mapping[str, Any], slide_idx: int) -> str:
             f'</div>'
         )
 
-    if slide_idx == 4:
+    if slide_idx == 5:
         hot_rows = []
         for h in (plan.get("prev_hot_feedback") or [])[:9]:
             v_cls = "up" if "晋级" in h["verdict"] or "上板" in h["verdict"] or "反核" in h["verdict"] or "延续" in h["verdict"] else "dn"
@@ -409,7 +449,7 @@ def _render_slide_body(plan: Mapping[str, Any], slide_idx: int) -> str:
             f'</div></div>'
         )
 
-    if slide_idx == 5:
+    if slide_idx == 6:
         cards_html = []
         idx_min = plan.get("index_minute") or []
         for card in (plan.get("chart_cards") or [])[:4]:
