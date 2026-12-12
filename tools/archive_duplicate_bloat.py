@@ -159,8 +159,8 @@ def prune_expired_formal_analysis_cache(
     select_cp = text(
         "SELECT generation_sha256, stage, unit_key, artifact_sha256 "
         "FROM st_formal_analysis_checkpoint "
-        "WHERE created_at < :cutoff AND stage IN :stages "
-        "ORDER BY created_at ASC LIMIT :limit"
+        "WHERE stage IN :stages AND created_at < :cutoff "
+        "LIMIT :limit"
     ).bindparams(bindparam("stages", expanding=True))
     delete_cp = text(
         "DELETE FROM st_formal_analysis_checkpoint "

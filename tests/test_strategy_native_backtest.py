@@ -718,3 +718,58 @@ def test_announcement_batch_read_reason_logs_traceback_on_bare_fallback(caplog):
         "cninfo date-only published_at boom" in rec.getMessage() and rec.exc_info is not None
         for rec in caplog.records
     )
+
+
+def test_reconcile_native_corporate_action_nav_none_reports_data_blocked_not_reconciliation_failure(tmp_path):
+    from server.common.formal_analysis_store import FormalAnalysisStore
+    from server.db.formal_analysis_schema import privileged_migrate_formal_analysis_schema
+    from server.engine.native_research_dataset import PreparedDataset
+    from server.engine.strategy_native_reporting import reconcile_native
+
+    days, bars, strategy, signal = fixture()
+    ex_div_day = days[22]
+    for bar in bars:
+        if bar["trade_date"] == ex_div_day and bar["stock_code"] == signal["stock_code"]:
+            # Simulate an A-share ex-dividend pre_close jump while holding the stock.
+            bar["pre_close"] = round(float(bar["pre_close"]) - 0.50, 2)
+
+    raw = replay_native(strategy, [signal], bars, days[:24], evaluation_start=days[20], source_gaps=[])
+    assert raw["status"] == "BLOCKED"
+    assert any(
+        d.get("status") == "DATA_BLOCKED" and d.get("reason") == "公司行动或价格版本变化缺少现金流证据"
+        for d in raw["dispositions"]
+    )
+    assert any(row["trade_date"] == ex_div_day and row["nav_cny"] is None for row in raw["nav"])
+
+    engine = create_engine("sqlite://")
+    privileged_migrate_formal_analysis_schema(engine)
+    store = FormalAnalysisStore(engine)
+    dataset = PreparedDataset(tmp_path / "writer")
+    state = {
+        "run_id": "a" * 64, "cursor": 0, "completed_units": 0, "reports": {}, "bars": {},
+        "proposals": [{"validation": {"status": "RUNNING"}}], "prepared_references": {},
+    }
+    tree = native._put(dataset, store, state, "replay-ledger:exdiv", raw)
+    for day in days[20:24]:
+        state["bars"][day] = {
+            "tree": native._put(dataset, store, state, "bar:" + day, [b for b in bars if b["trade_date"] == day])
+        }
+    state["pending_report"] = {
+        "strategy_key": "quality_momentum", "tree": tree,
+        "validation": {"status": raw["status"], "evaluation_sessions": days[20:24], "signal_counts": {}},
+    }
+    native._reconcile_report(state, PreparedDataset(tmp_path / "reader"), store)
+    validation = state["proposals"][0]["validation"]
+    assert validation["reconciliation"]["status"] == "PASSED"
+    assert validation["reconciliation"]["differences"] == []
+    assert validation["reconciliation"]["nav_unknown_from"] == ex_div_day
+    assert validation["status"] == "BLOCKED" and "report" not in validation
+    assert "公司行动或价格版本变化缺少现金流证据" in validation["reason"]
+    assert "净值对账未通过" not in validation["reason"]
+
+    # An unexcused None NAV (when report is not DATA_BLOCKED) must still fail reconciliation.
+    broken = {**raw, "status": "COMPLETE", "dispositions": []}
+    prices = {(b["trade_date"], b["stock_code"]): {"open": b["open"], "close": b["close"]} for b in bars}
+    failed = reconcile_native(broken, prices)
+    assert failed["status"] == "FAILED"
+    assert any(diff["check"] == "NAV" and diff["difference_cny"] is None for diff in failed["differences"])

@@ -783,19 +783,32 @@ def _reconcile_report(state,dataset,store):
     signal_counts = validation.pop('signal_counts')
     validation['reconciliation'] = {**receipt, 'raw_evidence': tree}
     if receipt['status'] == 'PASSED':
-        validation['report'] = {name: value for name, value in raw.items() if name != 'ledger'}
-        validation['report'].update(native_report_metrics(raw,receipt,signal_counts))
-        if validation['evaluation_sessions'] == [
-                '2026-11-16', '2026-11-17', '2026-11-18', '2026-11-19', '2026-11-20']:
-            validation['report']['window_notes'] = [
-                '本轮为五个交易日的管道验证，不构成策略有效性结论。夏普、回撤和盈亏比仅作口径演示。',
-                '本轮参考候选上限为 4,750 只，实际评估数以逐日信号回执为准。',
-                '北交所 356 只因历史行业映射缺失未进入候选池；历史映射补齐后可参加候选资格检查。',
-                '公告空结果原批抽查 20/73。同口径另补查科创板 1 只、北交所 3 只，四个板块合计 24 只，未发现静默失败。',
-                '本区间适用 0.05% 卖出印花税。五日窗口无法量化幸存者偏差。',
-            ]
-            validation['report']['long_window_note'] = (
-                '长窗口预查的 485 个交易日中，16 天同时具备行业与财务前置回执。公告和行情待核验。')
+        if raw.get('status') == 'BLOCKED':
+            blocked = next(
+                (item for item in (raw.get('dispositions') or [])
+                 if item.get('status') == 'DATA_BLOCKED'
+                 and item.get('reason') in ('公司行动或价格版本变化缺少现金流证据', '持仓估值缺少行情')),
+                None,
+            )
+            reason = (
+                f"持仓 {blocked['stock_code']} 于 {blocked['trade_date']} 触发{blocked['reason']}，无法计算此后净值。"
+                if blocked else '回放数据阻断，无法计算完整净值。'
+            )
+            validation.update(status='BLOCKED', reason=reason)
+        else:
+            validation['report'] = {name: value for name, value in raw.items() if name != 'ledger'}
+            validation['report'].update(native_report_metrics(raw,receipt,signal_counts))
+            if validation['evaluation_sessions'] == [
+                    '2026-11-16', '2026-11-17', '2026-11-18', '2026-11-19', '2026-11-20']:
+                validation['report']['window_notes'] = [
+                    '本轮为五个交易日的管道验证，不构成策略有效性结论。夏普、回撤和盈亏比仅作口径演示。',
+                    '本轮参考候选上限为 4,750 只，实际评估数以逐日信号回执为准。',
+                    '北交所 356 只因历史行业映射缺失未进入候选池；历史映射补齐后可参加候选资格检查。',
+                    '公告空结果原批抽查 20/73。同口径另补查科创板 1 只、北交所 3 只，四个板块合计 24 只，未发现静默失败。',
+                    '本区间适用 0.05% 卖出印花税。五日窗口无法量化幸存者偏差。',
+                ]
+                validation['report']['long_window_note'] = (
+                    '长窗口预查的 485 个交易日中，16 天同时具备行业与财务前置回执。公告和行情待核验。')
     else:
         validation.update(status='BLOCKED', reason='净值对账未通过，正式报告暂停发布。')
     state['proposals'][state['cursor']]['validation'] = validation

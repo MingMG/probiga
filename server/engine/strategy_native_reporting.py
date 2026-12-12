@@ -16,6 +16,12 @@ def _money(value):
     return value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
+_NAV_BLOCKING_REASONS = (
+    "公司行动或价格版本变化缺少现金流证据",
+    "持仓估值缺少行情",
+)
+
+
 def reconcile_native(report, frozen_prices):
     cash = _decimal(report["initial_cash_cny"])
     positions = Counter()
@@ -24,6 +30,14 @@ def reconcile_native(report, frozen_prices):
     dates = [row["trade_date"] for row in nav]
     if not dates or dates != sorted(set(dates)) or dates != [row["trade_date"] for row in ledger]:
         return {"status": "FAILED", "differences": [{"check": "DAILY_NAV_COVERAGE"}], "days": []}
+    blocked_nav_dates = [
+        item["trade_date"]
+        for item in (report.get("dispositions") or [])
+        if item.get("status") == "DATA_BLOCKED"
+        and item.get("reason") in _NAV_BLOCKING_REASONS
+        and item.get("trade_date")
+    ]
+    nav_unknown_from = min(blocked_nav_dates) if report.get("status") == "BLOCKED" and blocked_nav_dates else None
 
     for day, observed, equity in zip(dates, ledger, nav):
         issues, fees = [], Decimal(0)
@@ -71,6 +85,8 @@ def reconcile_native(report, frozen_prices):
             ("CASH", cash, observed["cash_cny"]), ("HOLDINGS", marked_value, observed["holdings_cny"]),
             ("NAV", cash + marked_value, equity["nav_cny"]),
         ]:
+            if check == "NAV" and saved is None and nav_unknown_from is not None and day >= nav_unknown_from:
+                continue
             if saved is None or not _decimal(saved).is_finite():
                 issues.append({"check": check, "difference_cny": None})
             elif (delta := _money(computed - _decimal(saved))) != 0:
@@ -80,8 +96,11 @@ def reconcile_native(report, frozen_prices):
                      "holdings_cny": float(_money(marked_value)), "fees_cny": float(_money(fees)),
                      "nav_cny": float(_money(cash + marked_value)), "buy_fills": sides["BUY"],
                      "sell_fills": sides["SELL"]})
-    return {"status": "FAILED" if differences else "PASSED", "differences": differences,
-            "currency_precision_cny": 0.01, "days": days}
+    receipt = {"status": "FAILED" if differences else "PASSED", "differences": differences,
+               "currency_precision_cny": 0.01, "days": days}
+    if nav_unknown_from is not None:
+        receipt["nav_unknown_from"] = nav_unknown_from
+    return receipt
 
 
 def native_report_metrics(report, receipt, signal_counts):
