@@ -55,3 +55,61 @@ def build_intraday_pulse_markdown(
             cold_txt = "、".join(f"{x['name']}({x['heat_score']})" for x in cold[:2]) or "—"
             lines.append(f"- **板块两头极值**：过热防回落 `{hot_txt}`｜冰点反切候选 `{cold_txt}`")
     return "\n".join(lines)
+
+
+def send_intraday_pulse_wecom(
+    *,
+    observed_turnover_yi: float,
+    up_coverage_pct: float | None = None,
+    breadth_score: float | None = None,
+    drawdown_gt7_count: int | None = None,
+    limit_up_count: int | None = None,
+    limit_down_count: int | None = None,
+    sector_extremes: Mapping[str, Any] | None = None,
+    webhook_url: str | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Send scheduled intraday pulse brief via existing ProBigA WeCom webhook."""
+    import httpx
+    from server.common.config import get_wecom_webhook
+
+    markdown = build_intraday_pulse_markdown(
+        observed_turnover_yi=observed_turnover_yi,
+        up_coverage_pct=up_coverage_pct,
+        breadth_score=breadth_score,
+        drawdown_gt7_count=drawdown_gt7_count,
+        limit_up_count=limit_up_count,
+        limit_down_count=limit_down_count,
+        sector_extremes=sector_extremes,
+    )
+    if dry_run:
+        return {"status": "dry_run", "sent": False, "markdown": markdown}
+
+    target_url = (webhook_url or "").strip() or (get_wecom_webhook("briefing", required=False) or "").strip()
+    if not target_url:
+        return {"status": "unconfigured", "sent": False, "markdown": markdown}
+
+    resp = httpx.post(
+        target_url,
+        json={"msgtype": "markdown", "markdown": {"content": markdown}},
+        timeout=10.0,
+    )
+    resp.raise_for_status()
+    return {"status": "sent", "sent": True, "http_status": resp.status_code, "markdown": markdown}
+
+
+if __name__ == "__main__":
+    import argparse
+    import json
+
+    parser = argparse.ArgumentParser(description="Send ProBigA intraday market pulse brief to WeCom")
+    parser.add_argument("--turnover-yi", type=float, default=0.0)
+    parser.add_argument("--drawdown-gt7", type=int, default=None)
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+    result = send_intraday_pulse_wecom(
+        observed_turnover_yi=args.turnover_yi,
+        drawdown_gt7_count=args.drawdown_gt7,
+        dry_run=args.dry_run,
+    )
+    print(json.dumps(result, ensure_ascii=False))

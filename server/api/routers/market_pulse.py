@@ -12,16 +12,20 @@ from pydantic import BaseModel, Field
 from biz.intraday_alert.intraday_pulse_push import build_intraday_pulse_markdown
 from biz.review.mainline_radar import (
     analyze_mainlines_and_emerging,
+    build_retail_sentiment_brief,
+    fetch_china_macro_snapshot,
     fetch_global_index_futures,
+    fetch_multi_source_flash,
     summarize_external_content_with_gemini,
 )
 from biz.review.market_pulse_metrics import (
     collect_market_pulse_snapshot,
     compute_fear_greed_index,
-    compute_sector_heat_extremes,
+    detect_bottom_volume_upturn,
     estimate_full_day_turnover,
     evaluate_downward_spiral_conditions,
 )
+from sqlalchemy import text
 from server.api.routers._engine import get_engine
 from server.common.gemini_api import GeminiAPIError, GeminiNotConfiguredError
 from server.common.knowledge_base import (
@@ -81,24 +85,30 @@ def market_pulse_overview(
     target_date = (trade_date or "").strip()[:10] or datetime.now(TZ).date().isoformat()
     engine = get_engine()
     snapshot = collect_market_pulse_snapshot(engine, target_date)
+    df = snapshot.get("digest_facts") or {}
     futures = fetch_global_index_futures() if fetch_live else {"status": "SKIPPED", "rows": [], "open_bias": "已跳过实时拉取"}
     radar = analyze_mainlines_and_emerging(engine, target_date, fetch_live_overseas=fetch_live)
+    multi_flash = fetch_multi_source_flash(engine, target_date, fetch_live=fetch_live, limit=18)
+    macro = fetch_china_macro_snapshot() if fetch_live else {"status": "SKIPPED", "indicators": []}
+    retail = build_retail_sentiment_brief(engine, target_date, radar=radar)
+
     dd_count = (snapshot.get("intraday_drawdown_gt7") or {}).get("count")
     breadth_score = (snapshot.get("market_breadth") or {}).get("score")
     fear_greed = compute_fear_greed_index(
-        up_coverage_pct=None,
+        up_coverage_pct=df.get("up_coverage_pct"),
         breadth_score=breadth_score,
         drawdown_gt7_count=dd_count,
-        limit_up_count=None,
-        limit_down_count=None,
+        limit_up_count=df.get("limit_up_count"),
+        limit_down_count=df.get("limit_down_count"),
     )
-    sector_extremes = compute_sector_heat_extremes([])
+    sector_extremes = snapshot.get("sector_extremes") or {"overheated": [], "ice_cold": [], "failed_prior_mainlines": []}
+    turnover_est = estimate_full_day_turnover((df.get("sh_sz_trillion") or 0.0) * 10000.0)
     spiral = evaluate_downward_spiral_conditions(
-        sh_sz_trillion=None,
-        prev_trillion=None,
-        index_change_pct=None,
+        sh_sz_trillion=df.get("sh_sz_trillion"),
+        prev_trillion=df.get("prev_trillion"),
+        index_change_pct=df.get("index_change_pct"),
         breadth_score=breadth_score,
-        prev_strength_mean_pct=None,
+        prev_strength_mean_pct=df.get("prev_strength_mean_pct"),
         hot_money_win_rate_pct=(snapshot.get("hot_money_win_rate") or {}).get("overall_win_rate_pct"),
         national_team_net_yi=None,
         us_tech_change_pct=next(
@@ -111,12 +121,40 @@ def market_pulse_overview(
         "trade_date": target_date,
         "snapshot": snapshot,
         "fear_greed": fear_greed,
+        "turnover_estimate": turnover_est,
         "global_futures": futures,
         "sector_extremes": sector_extremes,
         "downward_spiral": spiral,
         "mainline_radar": radar,
+        "multi_source_flash": multi_flash,
+        "macro_snapshot": macro,
+        "retail_sentiment": retail,
         "upcoming_calendar": list_upcoming_calendar_events(as_of_date=target_date, horizon_days=14),
     }
+
+
+@router.get("/stock-pattern/{stock_code}")
+def stock_pattern_detail(stock_code: str):
+    code = str(stock_code or "").strip()[:12]
+    if not code:
+        raise HTTPException(status_code=422, detail="stock_code is required")
+    engine = get_engine()
+    bars: list[dict] = []
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    "SELECT /*+ MAX_EXECUTION_TIME(4000) */ trade_date, open, high, low, close, volume, amount "
+                    "FROM sm_stock_kline WHERE stock_code = :c AND k_type = 1 AND adjust_type = 0 "
+                    "ORDER BY trade_date DESC LIMIT 35"
+                ),
+                {"c": code},
+            ).mappings().all()
+            bars = list(reversed([dict(r) for r in rows]))
+    except Exception:
+        bars = []
+    pattern = detect_bottom_volume_upturn(bars)
+    return {"status": "ok", "stock_code": code, "bars": bars[-25:], "pattern": pattern}
 
 
 @router.get("/turnover-estimate")

@@ -36,7 +36,7 @@ from server.common.knowledge_base import list_upcoming_calendar_events
 logger = logging.getLogger(__name__)
 TZ = ZoneInfo("Asia/Shanghai")
 
-# Sina Finance free 24h global index futures endpoints (domestic-reachable, no proxy needed).
+# Sina Finance free 24h global index futures & Asian benchmark endpoints (domestic-reachable).
 GLOBAL_FUTURES_SYMBOLS: tuple[tuple[str, str], ...] = (
     ("hf_NQ", "纳斯达克100期货"),
     ("hf_ES", "标普500期货"),
@@ -44,11 +44,21 @@ GLOBAL_FUTURES_SYMBOLS: tuple[tuple[str, str], ...] = (
     ("hf_NKD", "日经225期货"),
     ("hf_HSI", "恒生指数期货"),
     ("hf_CHA50CFD", "富时A50期货"),
+    ("b_KOSPI", "韩国综合指数(韩指)"),
+    ("b_TWSE", "台湾加权指数(台指)"),
 )
 
 WALLSTREETCN_GLOBAL_API = (
     "https://api-one-wscn.awtmt.com/apiv1/content/lives"
     "?channel=global-channel&client=pc&limit=20"
+)
+JIN10_FLASH_API = "https://flash-api.jin10.com/get_flash_list?channel=-8200&vip=1"
+EASTMONEY_MACRO_ENDPOINTS: tuple[tuple[str, str, str], ...] = (
+    ("pmi", "制造业PMI", "https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_ECONOMY_PMI&columns=REPORT_DATE,MAKE_INDEX&pageSize=2&sortColumns=REPORT_DATE&sortTypes=-1"),
+    ("cpi", "CPI同比(%)", "https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_ECONOMY_CPI&columns=REPORT_DATE,NATIONAL_SAME&pageSize=2&sortColumns=REPORT_DATE&sortTypes=-1"),
+    ("retail", "社零总额同比(%)", "https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_ECONOMY_TOTAL_RETAIL&columns=REPORT_DATE,SAME_RATIO&pageSize=2&sortColumns=REPORT_DATE&sortTypes=-1"),
+    ("fai", "固定资产投资累计同比(%)", "https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_ECONOMY_ASSET_INVEST&columns=REPORT_DATE,BASE_ACCUMULATE&pageSize=2&sortColumns=REPORT_DATE&sortTypes=-1"),
+    ("industry", "工业增加值同比(%)", "https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_ECONOMY_INDUSTRIAL_GROWTH&columns=REPORT_DATE,SAME_RATIO&pageSize=2&sortColumns=REPORT_DATE&sortTypes=-1"),
 )
 
 # Public overseas financial & tech RSS feeds (bounded timeout, fail-open).
@@ -271,6 +281,13 @@ def fetch_global_index_futures(*, timeout_seconds: float = 5.0) -> dict[str, Any
                 continue
             sym, csv_val = m.group(1), m.group(2)
             parts = csv_val.split(",")
+            if sym.startswith("b_") and len(parts) >= 4:
+                price = _num(parts[1])
+                chg_pct = _num(parts[3])
+                if price is None or chg_pct is None:
+                    continue
+                rows.append({"symbol": sym, "name": name_map.get(sym, sym), "price": round(price, 2), "change_pct": round(chg_pct, 2)})
+                continue
             if len(parts) < 8:
                 continue
             price = _num(parts[0])
@@ -330,6 +347,134 @@ def summarize_external_content_with_gemini(
         client=client,
     )
     return {"source_name": source_name, "detail_level": detail_level, "summary": res["text"], "model": res["model"]}
+
+
+def fetch_jin10_flash(*, timeout_seconds: float = 5.0, limit: int = 12) -> list[dict[str, Any]]:
+    """Fetch Jin10 real-time financial flash headlines (domestic-reachable, fail-open)."""
+    items: list[dict[str, Any]] = []
+    try:
+        req = Request(
+            JIN10_FLASH_API,
+            headers={
+                "User-Agent": "Mozilla/5.0 ProBigA/1.0",
+                "x-app-id": "bVBF4FyRTn5NJF5n",
+                "x-version": "1.0.0",
+            },
+        )
+        with urlopen(req, timeout=timeout_seconds) as resp:
+            payload = json.loads(resp.read(300_000).decode("utf-8", errors="ignore"))
+        for row in (payload.get("data") or [])[:limit]:
+            content = str(((row.get("data") or {}).get("content")) or "").strip()
+            content = re.sub(r"<[^>]+>", "", content).strip()
+            if len(content) < 8:
+                continue
+            pub = str(row.get("time") or "")[:19]
+            items.append(classify_catalyst_item(content[:160], source="金十数据", published_at=pub, origin="domestic"))
+    except Exception as exc:
+        logger.debug("Jin10 flash skipped: %s", exc)
+    return items
+
+
+def fetch_multi_source_flash(engine: Engine | None, trade_date: str, *, fetch_live: bool = True, limit: int = 24) -> list[dict[str, Any]]:
+    """Aggregate unified flash stream across 财联社(DB), 华尔街见闻全球, and 金十数据."""
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _push(rows: Sequence[dict[str, Any]]) -> None:
+        for r in rows:
+            t = r.get("title") or ""
+            if t and t not in seen:
+                seen.add(t)
+                merged.append(r)
+
+    if engine is not None:
+        _push(_fetch_recent_news_and_chatter(engine, trade_date, limit=15))
+    if fetch_live:
+        _push(fetch_wallstreetcn_global_flash(limit=10))
+        _push(fetch_jin10_flash(limit=10))
+    return merged[:limit]
+
+
+def fetch_china_macro_snapshot(*, timeout_seconds: float = 5.0) -> dict[str, Any]:
+    """Fetch latest China macro indicators (PMI/CPI/Retail/FAI/Industrial) from Eastmoney public API."""
+    indicators: list[dict[str, Any]] = []
+    for key, label, url in EASTMONEY_MACRO_ENDPOINTS:
+        try:
+            req = Request(url, headers={"User-Agent": "Mozilla/5.0 ProBigA/1.0"})
+            with urlopen(req, timeout=timeout_seconds) as resp:
+                payload = json.loads(resp.read(120_000).decode("utf-8", errors="ignore"))
+            rows = ((payload.get("result") or {}).get("data")) or []
+            if not rows:
+                continue
+            latest = rows[0]
+            prev = rows[1] if len(rows) >= 2 else {}
+            val_col = next((k for k in latest.keys() if k != "REPORT_DATE"), None)
+            val = _num(latest.get(val_col)) if val_col else None
+            prev_val = _num(prev.get(val_col)) if val_col else None
+            indicators.append(
+                {
+                    "key": key,
+                    "label": label,
+                    "period": str(latest.get("REPORT_DATE") or "")[:10],
+                    "value": round(val, 2) if val is not None else None,
+                    "prev_value": round(prev_val, 2) if prev_val is not None else None,
+                    "delta": round(val - prev_val, 2) if (val is not None and prev_val is not None) else None,
+                }
+            )
+        except Exception:
+            continue
+    return {
+        "status": "OK" if indicators else "UNAVAILABLE",
+        "indicators": indicators,
+    }
+
+
+def build_retail_sentiment_brief(
+    engine: Engine | None,
+    trade_date: str,
+    *,
+    radar: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build retail attention & social chatter brief from hot-rank fused stocks, concepts & rumors."""
+    hot_stocks: list[dict[str, Any]] = []
+    hot_concepts: list[dict[str, Any]] = []
+    if engine is not None:
+        try:
+            with engine.connect() as conn:
+                s_rows = conn.execute(
+                    text(
+                        "SELECT /*+ MAX_EXECUTION_TIME(4000) */ fused_rank, stock_code, short_name, change_pct, industry_name "
+                        "FROM st_hot_rank_fused WHERE snapshot_date <= :d ORDER BY snapshot_date DESC, fused_rank ASC LIMIT 10"
+                    ),
+                    {"d": trade_date},
+                ).mappings().all()
+                hot_stocks = [dict(r) for r in s_rows]
+                c_rows = conn.execute(
+                    text(
+                        "SELECT /*+ MAX_EXECUTION_TIME(4000) */ `rank`, concept_name, change_pct "
+                        "FROM st_hot_concept_ths_daily WHERE snapshot_date <= :d AND plate_type = 1 "
+                        "ORDER BY snapshot_date DESC, `rank` ASC LIMIT 6"
+                    ),
+                    {"d": trade_date},
+                ).mappings().all()
+                hot_concepts = [dict(r) for r in c_rows]
+        except Exception:
+            pass
+
+    rumors = list((radar or {}).get("rumor_watch") or [])[:4]
+    pos_hot = sum(1 for s in hot_stocks if (_num(s.get("change_pct")) or 0) > 0)
+    mood = (
+        f"散户最关注前 {len(hot_stocks)} 股中 {pos_hot} 只收红"
+        if hot_stocks
+        else "散户热股榜数据待同步"
+    )
+    return {
+        "mood_summary": mood,
+        "hot_stocks": hot_stocks[:8],
+        "hot_concepts": hot_concepts[:6],
+        "rumor_count": len(rumors),
+        "top_rumors": rumors,
+    }
 
 
 def _fetch_recent_concept_history(engine: Engine, trade_date: str, *, days: int = 10) -> tuple[list[str], list[dict[str, Any]]]:

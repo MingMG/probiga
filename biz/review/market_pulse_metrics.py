@@ -6,12 +6,13 @@ All metrics are strictly computed from real database/market observations (zero f
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import datetime, time as day_time
+from datetime import datetime, time as day_time, timedelta
+import json
 import math
 from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 from sqlalchemy.engine import Engine
 
 TZ = ZoneInfo("Asia/Shanghai")
@@ -670,53 +671,288 @@ def detect_bottom_volume_upturn(klines: Sequence[Mapping[str, Any]]) -> dict[str
     }
 
 
+def _json_obj(value: Any) -> dict[str, Any]:
+    if isinstance(value, Mapping):
+        return dict(value)
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = json.loads(value)
+            return dict(parsed) if isinstance(parsed, Mapping) else {}
+        except Exception:
+            return {}
+    return {}
+
+
 def collect_market_pulse_snapshot(engine: Engine, trade_date: str) -> dict[str, Any]:
-    """Read-only collector assembling all pulse metrics from existing ProBigA MySQL tables."""
+    """Read-only collector assembling ALL pulse metrics from real ProBigA MySQL tables."""
     dd_stats: dict[str, Any] = {"count": None, "sample_count": 0, "signal": "数据待补", "top_samples": []}
     breadth: dict[str, Any] = {"score": None, "zone": "数据待补", "sample_count": 0}
     chan: dict[str, Any] = {"status": "INSUFFICIENT_DATA", "strokes": [], "pivot": None, "summary": "指数K线待补"}
     margin_card = build_margin_and_bond_risk_card(margin_latest_yi=None, margin_peak_yi=None)
     hot_money = compute_hot_money_win_rate([])
     oversold_tech = build_oversold_tech_hardware_screen([])
+    sector_extremes = compute_sector_heat_extremes([])
+    digest_facts: dict[str, Any] = {
+        "up_coverage_pct": None,
+        "limit_up_count": None,
+        "limit_down_count": None,
+        "sh_sz_trillion": None,
+        "prev_trillion": None,
+        "index_change_pct": None,
+        "prev_strength_mean_pct": None,
+    }
 
     try:
         with engine.connect() as conn:
-            day_rows = conn.execute(
+            # 0) Recent 35 trading dates from calendar
+            cal_rows = conn.execute(
                 text(
-                    "SELECT /*+ MAX_EXECUTION_TIME(6000) */ stock_code, short_name, high, close, change_pct "
-                    "FROM sm_stock_kline WHERE trade_date = :d AND k_type = 1 AND adjust_type = 0"
+                    "SELECT /*+ MAX_EXECUTION_TIME(4000) */ trade_date FROM si_trade_calendar "
+                    "WHERE trade_status = 1 AND trade_date <= :d ORDER BY trade_date DESC LIMIT 35"
                 ),
                 {"d": trade_date},
+            ).scalars().all()
+            recent_dates = sorted(str(d)[:10] for d in cal_rows if d)
+            eff_date = recent_dates[-1] if recent_dates else trade_date
+
+            # 1) Intraday drawdown > 7% on eff_date + limit up/down counts
+            day_rows = conn.execute(
+                text(
+                    "SELECT /*+ MAX_EXECUTION_TIME(6000) */ stock_code, short_name, high, close, change_pct, amount "
+                    "FROM sm_stock_kline WHERE trade_date = :d AND k_type = 1 AND adjust_type = 0"
+                ),
+                {"d": eff_date},
             ).mappings().all()
             if day_rows:
-                dd_stats = compute_intraday_drawdown_stats([dict(r) for r in day_rows])
+                day_dicts = [dict(r) for r in day_rows]
+                dd_stats = compute_intraday_drawdown_stats(day_dicts)
+                non_st = [r for r in day_dicts if _is_non_st(r.get("short_name"))]
+                if non_st:
+                    up_cnt = sum(1 for r in non_st if (_num(r.get("change_pct")) or 0) > 0)
+                    digest_facts["up_coverage_pct"] = round((up_cnt / len(non_st)) * 100.0, 1)
+                    digest_facts["limit_up_count"] = sum(
+                        1 for r in non_st
+                        if (_num(r.get("change_pct")) or 0) >= (19.5 if str(r.get("stock_code") or "").startswith(("300", "301", "688", "689")) else 9.7)
+                    )
+                    digest_facts["limit_down_count"] = sum(
+                        1 for r in non_st
+                        if (_num(r.get("change_pct")) or 0) <= (-19.5 if str(r.get("stock_code") or "").startswith(("300", "301", "688", "689")) else -9.7)
+                    )
+                    tot_amt = sum(float(_num(r.get("amount")) or 0.0) for r in day_dicts)
+                    if tot_amt > 0:
+                        digest_facts["sh_sz_trillion"] = round(tot_amt / 1e12, 2)
 
+            # 2) Whole-market MA20 / MA30 breadth index
+            if len(recent_dates) >= 20:
+                d_start = recent_dates[-min(30, len(recent_dates))]
+                k_rows = conn.execute(
+                    text(
+                        "SELECT /*+ MAX_EXECUTION_TIME(8000) */ stock_code, close "
+                        "FROM sm_stock_kline "
+                        "WHERE trade_date >= :d0 AND trade_date <= :d1 AND k_type = 1 AND adjust_type = 0 "
+                        "ORDER BY stock_code ASC, trade_date ASC"
+                    ),
+                    {"d0": d_start, "d1": eff_date},
+                ).mappings().all()
+                bars_by_stock: dict[str, list[dict[str, Any]]] = defaultdict(list)
+                for r in k_rows:
+                    bars_by_stock[str(r["stock_code"])].append({"close": r["close"]})
+                if bars_by_stock:
+                    breadth = compute_market_breadth_index(bars_by_stock, ma_window=30)
+
+            # 3) SH Index 60-day Klines for Chan structure + index change
             idx_rows = conn.execute(
                 text(
-                    "SELECT /*+ MAX_EXECUTION_TIME(4000) */ trade_date, high, low, close "
+                    "SELECT /*+ MAX_EXECUTION_TIME(4000) */ trade_date, high, low, close, change_pct "
                     "FROM sm_index_kline WHERE index_code = '000001' AND k_type = 1 AND trade_date <= :d "
                     "ORDER BY trade_date DESC LIMIT 60"
                 ),
-                {"d": trade_date},
+                {"d": eff_date},
             ).mappings().all()
             if idx_rows:
-                chan = detect_index_chan_structure(list(reversed([dict(r) for r in idx_rows])))
+                idx_list = list(reversed([dict(r) for r in idx_rows]))
+                chan = detect_index_chan_structure(idx_list)
+                digest_facts["index_change_pct"] = _num(idx_list[-1].get("change_pct"))
 
+            # 4) Digest facts (prev_strength_mean_pct & industry rotation leaders/laggards)
+            try:
+                dig = conn.execute(
+                    text(
+                        "SELECT /*+ MAX_EXECUTION_TIME(4000) */ market_structure_json, industry_rotation_json "
+                        "FROM st_quant_review_digest WHERE review_date <= :d AND adjust_type = 0 "
+                        "ORDER BY review_date DESC LIMIT 1"
+                    ),
+                    {"d": eff_date},
+                ).mappings().first()
+                if dig:
+                    ms = _json_obj(dig.get("market_structure_json"))
+                    rot = _json_obj(dig.get("industry_rotation_json"))
+                    ps = ((ms.get("decision_facts") or {}).get("previous_strength") or {})
+                    digest_facts["prev_strength_mean_pct"] = _num(ps.get("mean_return_pct"))
+                    # Sector heat extremes from concepts (last 5 days) + SW leaders/laggards
+                    sec_inputs: list[dict[str, Any]] = []
+                    for grp in (rot.get("leaders") or []) + (rot.get("laggards") or []):
+                        sec_inputs.append(
+                            {
+                                "name": grp.get("industry_name"),
+                                "change_pct": _num(grp.get("median_return_pct")),
+                            }
+                        )
+                    c_rows = conn.execute(
+                        text(
+                            "SELECT /*+ MAX_EXECUTION_TIME(5000) */ concept_name, "
+                            "SUM(change_pct) AS cum5, "
+                            "SUBSTRING_INDEX(GROUP_CONCAT(change_pct ORDER BY snapshot_date DESC), ',', 1) AS latest_chg "
+                            "FROM st_hot_concept_ths_daily "
+                            "WHERE snapshot_date >= :d0 AND snapshot_date <= :d1 AND plate_type = 1 "
+                            "GROUP BY concept_name LIMIT 60"
+                        ),
+                        {"d0": recent_dates[-min(5, len(recent_dates))] if recent_dates else eff_date, "d1": eff_date},
+                    ).mappings().all()
+                    for cr in c_rows:
+                        sec_inputs.append(
+                            {
+                                "name": cr["concept_name"],
+                                "change_pct": _num(cr["latest_chg"]),
+                                "cum_5d_pct": _num(cr["cum5"]),
+                            }
+                        )
+                    if sec_inputs:
+                        sector_extremes = compute_sector_heat_extremes(sec_inputs)
+            except Exception:
+                pass
+
+            # 5) Margin balance latest vs 120d peak + Bond ETF 10d change (511260 / 511090)
+            margin_latest, margin_peak, bond_10d = None, None, None
             try:
                 m_rows = conn.execute(
                     text(
-                        "SELECT /*+ MAX_EXECUTION_TIME(4000) */ trade_date, rzye "
+                        "SELECT /*+ MAX_EXECUTION_TIME(4000) */ rzye "
                         "FROM st_securities_margin WHERE trade_date <= :d ORDER BY trade_date DESC LIMIT 120"
                     ),
-                    {"d": trade_date},
-                ).mappings().all()
-                vals = [_num(r.get("rzye")) for r in m_rows]
+                    {"d": eff_date},
+                ).scalars().all()
+                vals = [_num(v) for v in m_rows]
                 vals = [v / 1e8 if v > 1e6 else v for v in vals if v is not None and v > 0]
                 if vals:
-                    margin_card = build_margin_and_bond_risk_card(
-                        margin_latest_yi=round(vals[0], 1),
-                        margin_peak_yi=round(max(vals), 1),
+                    margin_latest, margin_peak = round(vals[0], 1), round(max(vals), 1)
+            except Exception:
+                pass
+            try:
+                b_rows = conn.execute(
+                    text(
+                        "SELECT /*+ MAX_EXECUTION_TIME(4000) */ close FROM sm_etf_kline "
+                        "WHERE etf_code IN ('511260', '511090') AND trade_date <= :d "
+                        "ORDER BY etf_code ASC, trade_date DESC LIMIT 12"
+                    ),
+                    {"d": eff_date},
+                ).scalars().all()
+                b_closes = [_num(v) for v in b_rows if _num(v)]
+                if len(b_closes) >= 2 and b_closes[-1]:
+                    bond_10d = round(((b_closes[0] - b_closes[-1]) / b_closes[-1]) * 100.0, 2)
+            except Exception:
+                pass
+            margin_card = build_margin_and_bond_risk_card(
+                margin_latest_yi=margin_latest,
+                margin_peak_yi=margin_peak,
+                bond_etf_10d_change_pct=bond_10d,
+            )
+
+            # 6) Top hot-money seat next-day win-rate from st_a_list_info + next-day sm_stock_kline
+            try:
+                if len(recent_dates) >= 3:
+                    d_hm0 = recent_dates[-min(20, len(recent_dates))]
+                    next_day_map = {recent_dates[i]: recent_dates[i + 1] for i in range(len(recent_dates) - 1)}
+                    seat_rows = conn.execute(
+                        text(
+                            "SELECT /*+ MAX_EXECUTION_TIME(5000) */ trade_date, stock_code, operate_name, a_net_amount "
+                            "FROM st_a_list_info WHERE trade_date >= :d0 AND trade_date < :d1 AND a_buy_amount > 0 "
+                            "LIMIT 600"
+                        ),
+                        {"d0": d_hm0, "d1": eff_date},
+                    ).mappings().all()
+                    matched_seats = []
+                    need_codes: set[str] = set()
+                    need_dates: set[str] = set()
+                    for sr in seat_rows:
+                        sname = str(sr.get("operate_name") or "")
+                        if any(any(k in sname for k in kws) for kws in KNOWN_HOT_SEAT_ALIASES.values()):
+                            td = str(sr["trade_date"])[:10]
+                            nxt = next_day_map.get(td)
+                            if nxt:
+                                code = str(sr["stock_code"])
+                                matched_seats.append((td, nxt, code, sname, _num(sr.get("a_net_amount"))))
+                                need_codes.add(code)
+                                need_dates.add(nxt)
+                    if matched_seats and need_codes and need_dates:
+                        ret_rows = conn.execute(
+                            text(
+                                "SELECT /*+ MAX_EXECUTION_TIME(5000) */ trade_date, stock_code, short_name, change_pct "
+                                "FROM sm_stock_kline WHERE trade_date IN :ds AND stock_code IN :cs "
+                                "AND k_type = 1 AND adjust_type = 0"
+                            ).bindparams(bindparam("ds", expanding=True), bindparam("cs", expanding=True)),
+                            {"ds": sorted(need_dates), "cs": sorted(need_codes)},
+                        ).mappings().all()
+                        ret_map = {(str(r["trade_date"])[:10], str(r["stock_code"])): (str(r.get("short_name") or ""), _num(r.get("change_pct"))) for r in ret_rows}
+                        trades_for_calc = []
+                        for td, nxt, code, sname, net_amt in matched_seats:
+                            nm, nret = ret_map.get((nxt, code), ("", None))
+                            if nret is not None:
+                                trades_for_calc.append(
+                                    {
+                                        "seat_name": sname,
+                                        "stock_code": code,
+                                        "short_name": nm,
+                                        "trade_date": td,
+                                        "next_day_return_pct": nret,
+                                        "net_buy_wan": round((net_amt or 0.0) / 1e4, 1),
+                                    }
+                                )
+                        if trades_for_calc:
+                            hot_money = compute_hot_money_win_rate(trades_for_calc)
+            except Exception:
+                pass
+
+            # 7) Oversold Tech Hardware Top100 Golden Drawdown Band (120d lookback)
+            try:
+                d_120 = (datetime.fromisoformat(eff_date) - timedelta(days=120)).date().isoformat()
+                sw_rows = conn.execute(
+                    text(
+                        "SELECT /*+ MAX_EXECUTION_TIME(5000) */ stock_code, industry_name "
+                        "FROM si_industry_sw WHERE industry_type = '申万一级'"
                     )
+                ).mappings().all()
+                sw_map = {str(r["stock_code"]): str(r["industry_name"]) for r in sw_rows}
+                tmt_codes = [c for c, ind in sw_map.items() if any(t in ind for t in _TMT_HARDWARE_INDUSTRIES)]
+                if tmt_codes:
+                    agg_rows = conn.execute(
+                        text(
+                            "SELECT /*+ MAX_EXECUTION_TIME(8000) */ stock_code, "
+                            "MAX(short_name) AS short_name, "
+                            "SUM(amount) / 1e8 AS period_amount_yi, "
+                            "MAX(close) AS peak_close, "
+                            "SUBSTRING_INDEX(GROUP_CONCAT(close ORDER BY trade_date DESC), ',', 1) AS latest_close "
+                            "FROM sm_stock_kline "
+                            "WHERE trade_date >= :d0 AND trade_date <= :d1 AND k_type = 1 AND adjust_type = 0 "
+                            "AND stock_code IN :cs GROUP BY stock_code ORDER BY period_amount_yi DESC LIMIT 120"
+                        ).bindparams(bindparam("cs", expanding=True)),
+                        {"d0": d_120, "d1": eff_date, "cs": tmt_codes[:800]},
+                    ).mappings().all()
+                    tech_inputs = []
+                    for ar in agg_rows:
+                        pk, lt = _num(ar.get("peak_close")), _num(ar.get("latest_close"))
+                        if pk and lt and pk > 0:
+                            tech_inputs.append(
+                                {
+                                    "stock_code": str(ar["stock_code"]),
+                                    "short_name": str(ar.get("short_name") or ""),
+                                    "sw_industry": sw_map.get(str(ar["stock_code"]), ""),
+                                    "period_amount_yi": _num(ar.get("period_amount_yi")) or 0.0,
+                                    "drawdown_from_high_pct": round(((pk - lt) / pk) * 100.0, 1),
+                                }
+                            )
+                    if tech_inputs:
+                        oversold_tech = build_oversold_tech_hardware_screen(tech_inputs)
             except Exception:
                 pass
     except Exception:
@@ -724,8 +960,10 @@ def collect_market_pulse_snapshot(engine: Engine, trade_date: str) -> dict[str, 
 
     return {
         "trade_date": trade_date,
+        "digest_facts": digest_facts,
         "intraday_drawdown_gt7": dd_stats,
         "market_breadth": breadth,
+        "sector_extremes": sector_extremes,
         "index_chan_structure": chan,
         "margin_and_bond_risk": margin_card,
         "hot_money_win_rate": hot_money,
