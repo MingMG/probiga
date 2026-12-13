@@ -291,7 +291,9 @@ def load_sealed_finance_facts(
         # This index starts with the exact issuer/report pair. The same narrow
         # inventory supplies predecessor IDs for each chosen report identity.
         chain_inventory = []
-        metadata_limit = pit.FINANCE_REVISION_MYSQL_CODE_LIMIT
+        # Cold-disk InnoDB lookups on idx_pit_finance_decision average ~0.28s/code;
+        # cap each IN-list to 10 codes so every chunk stays well under the 60s query timeout.
+        metadata_limit = min(pit.FINANCE_REVISION_MYSQL_CODE_LIMIT, 10)
         for report_date, report_codes in sorted(codes_by_report.items()):
             for offset in range(0, len(report_codes), metadata_limit):
                 codes_for_query = report_codes[offset:offset + metadata_limit]
