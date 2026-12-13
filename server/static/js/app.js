@@ -7920,6 +7920,17 @@
         screen: function (d, c) {
             loadScreenerWorkbench(d, c);
         },
+        'strategy-today': function (d, c) {
+            return window.StrategyToday.load(c, {
+                tradeDate: recommendationDateValue() || d,
+                request: fetchRawJsonWithTimeout,
+                navigate: function (tab) { window.switchTab(tab); },
+                openStock: function (code) { window.openStockDetail(code); },
+                status: setStatus,
+                poolTruth: candidateCenterStockPoolTruth,
+                holdingRisks: filterBattleHoldingRisks
+            });
+        },
         'daily-pool': function (d, c) {
             loadDailyPoolPage(d, c);
         },
@@ -9255,19 +9266,14 @@
             {id:'research-radar', icon:'🧭', label:'研报雷达'},
             {id:'commentary', icon:'🧠', label:'股评监控'}
         ]},
-        {id:'picks', group:'选股与交易计划', items:[
-            {id:'daily-pool', icon:'📋', label:'每日研究票池'},
-            {id:'trading-v3-candidates', icon:'03', label:'策略选股结果', tradingView:'candidates', modulePage:'v3'},
-            {id:'trading-v3-overview', icon:'01', label:'今日策略', tradingView:'overview', modulePage:'v3'},
-            {id:'recommended', icon:'💎', label:'AI 研究建议'},
-            {id:'screen', icon:'🎯', label:'条件选股（研究）'},
-            {id:'jq-picks', icon:'🤖', label:'聚宽策略'}
-        ]},
-        {id:'research', group:'策略研究与回测', items:[
-            {id:'strategy-center', icon:'🏆', label:'策略研究与竞技'},
-            {id:'strategy-backtest', icon:'📊', label:'策略回测'},
-            {id:'trading-v3-hypotheses', icon:'05', label:'连续跟踪', tradingView:'hypotheses', modulePage:'v3'},
-            {id:'quant-workbench', icon:'🧪', label:'量化工作台'}
+        {id:'picks', group:'选股与策略', items:[
+            {id:'strategy-today', icon:'📋', label:'今天看什么',
+                aliases:['daily-pool','trading-v3-overview','trading-v3-candidates','recommended','jq-picks'],
+                aliasViews:{'trading-v3-overview':{tradingView:'overview', label:'今日策略'}, 'trading-v3-candidates':{tradingView:'candidates', label:'策略选股结果'}}},
+            {id:'screen', icon:'🎯', label:'自己选股'},
+            {id:'strategy-center', icon:'🏆', label:'策略灵不灵',
+                aliases:['strategy-backtest','trading-v3-hypotheses'],
+                aliasViews:{'trading-v3-hypotheses':{tradingView:'hypotheses', label:'之前的判断对没对'}}}
         ]},
         {id:'accounts', group:'持仓与模拟执行', items:[
             {id:'trading-v3-positions', icon:'02', label:'我的持仓', tradingView:'positions', modulePage:'v3'},
@@ -9287,6 +9293,7 @@
         ]},
         {id:'ops', group:'调度、权限与部署', items:[
             {id:'scheduler', icon:'⚙️', label:'调度管理'},
+            {id:'quant-workbench', icon:'🧪', label:'量化工作台'},
             {id:'engineering-acceptance', icon:'✓', label:'工程验收'}
         ]}
     ];
@@ -9295,6 +9302,11 @@
         group.items.forEach(function(item) {
             sidebarRouteByTab[item.id] = item.id;
             (item.aliases || []).forEach(function(alias) { sidebarRouteByTab[alias] = item.id; });
+            Object.keys(item.aliasViews || {}).forEach(function(alias) {
+                var view = {id:alias, label:item.aliasViews[alias].label, tradingView:item.aliasViews[alias].tradingView, modulePage:'v3'};
+                LOADERS[alias] = function(d, container) { return loadTradingModulePage(container, view, d); };
+                if (typeof PAGE_TITLES !== 'undefined') PAGE_TITLES[alias] = item.icon + ' ' + view.label;
+            });
             if (item.tradingView) {
                 LOADERS[item.id] = function(d, container) { return loadTradingModulePage(container, item, d); };
             }

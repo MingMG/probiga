@@ -84,16 +84,29 @@
             label: '选股与策略',
             icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2l3 7h7l-5.5 4.2L18.5 21 12 16.5 5.5 21l2-7.8L2 9h7z"/></svg>',
             items: [
-                { id: 'daily-pool', label: '每日研究票池', keywords: '票池 候选 今日票池' },
-                { id: 'trading-v3-overview', label: '今日策略', tradingView: 'overview', keywords: '策略总览 决策 v3' },
-                { id: 'trading-v3-candidates', label: '策略选股结果', tradingView: 'candidates', keywords: '选股结果 策略池 候选 v3' },
-                { id: 'recommended', label: 'AI 研究建议', keywords: 'AI推荐 建议 买入' },
-                { id: 'screen', label: '条件选股', keywords: '条件 筛选 选股器' },
-                { id: 'jq-picks', label: '聚宽策略', keywords: '聚宽 joinquant' },
-                { id: 'strategy-center', label: '策略研究与竞技', keywords: '竞技 策略中心 排名' },
-                { id: 'strategy-backtest', label: '策略回测', keywords: '回测 验证 validation' },
-                { id: 'trading-v3-hypotheses', label: '连续跟踪', tradingView: 'hypotheses', keywords: '假设 跟踪 复盘 v3' },
-                { id: 'quant-workbench', label: '量化工作台', keywords: '量化 能力 证据' }
+                {
+                    id: 'strategy-today', label: '今天看什么',
+                    keywords: '票池 今日策略 策略选股结果 候选 AI推荐 建议 聚宽 joinquant 持仓 v3',
+                    viewsLabel: '完整明细',
+                    views: [
+                        { id: 'strategy-today', label: '汇总' },
+                        { id: 'daily-pool', label: '研究票池', keywords: '票池 候选 今日票池' },
+                        { id: 'trading-v3-overview', label: '今日策略', keywords: '策略总览 决策 v3' },
+                        { id: 'trading-v3-candidates', label: '策略选股结果', keywords: '选股结果 策略池 候选 v3' },
+                        { id: 'recommended', label: 'AI 研究建议', keywords: 'AI推荐 建议 买入' },
+                        { id: 'jq-picks', label: '聚宽策略', keywords: '聚宽 joinquant' }
+                    ]
+                },
+                { id: 'screen', label: '自己选股', keywords: '条件 筛选 选股器' },
+                {
+                    id: 'strategy-center', label: '策略灵不灵',
+                    keywords: '竞技 策略中心 排名 回测 验证 跟踪',
+                    views: [
+                        { id: 'strategy-center', label: '哪个策略准', keywords: '竞技 策略中心 排名' },
+                        { id: 'strategy-backtest', label: '历史回测', keywords: '回测 验证 validation' },
+                        { id: 'trading-v3-hypotheses', label: '之前的判断对没对', keywords: '假设 连续跟踪 复盘 v3' }
+                    ]
+                }
             ]
         },
         {
@@ -128,6 +141,7 @@
             items: [
                 { id: 'datasource', label: '数据获取监控', keywords: '数据源 监控 采集 覆盖率' },
                 { id: 'scheduler', label: '调度管理', keywords: '调度 定时任务 cron' },
+                { id: 'quant-workbench', label: '量化工作台', keywords: '量化 能力 证据' },
                 { id: 'engineering-acceptance', label: '工程验收', keywords: '验收 发布 版本 部署' }
             ]
         }
@@ -135,10 +149,19 @@
 
     var workspaceByTab = Object.create(null);
     var itemByTab = Object.create(null);
+    // A view is a page shown under one menu item; it keeps its own tab id so old links still work.
+    var canonicalByTab = Object.create(null);
+    var viewByTab = Object.create(null);
     WORKSPACES.forEach(function (ws) {
         ws.items.forEach(function (it) {
             workspaceByTab[it.id] = ws;
             itemByTab[it.id] = it;
+            canonicalByTab[it.id] = it.id;
+            (it.views || []).forEach(function (view) {
+                workspaceByTab[view.id] = ws;
+                canonicalByTab[view.id] = it.id;
+                viewByTab[view.id] = view;
+            });
         });
     });
 
@@ -201,8 +224,9 @@
     }
 
     function cleanDisplayTitle(tabId, rawTitle) {
-        var item = itemByTab[tabId] || itemByTab[activeCanonicalId];
-        if (item && item.label) return item.label;
+        var item = itemByTab[canonicalByTab[tabId]] || itemByTab[activeCanonicalId];
+        var view = viewByTab[tabId];
+        if (item && item.label) return view && view.id !== item.id ? item.label + ' · ' + view.label : item.label;
         var text = String(rawTitle || tabId || '').trim();
         return text.replace(/^[^\u4e00-\u9fa5A-Za-z0-9]+/, '').trim() || text;
     }
@@ -304,6 +328,25 @@
         bar.innerHTML = html;
     }
 
+    function renderViewTabs() {
+        if (typeof document === 'undefined') return;
+        var bar = document.getElementById('shellViewTabs');
+        if (!bar) return;
+        var item = itemByTab[activeCanonicalId];
+        if (!item || !item.views) {
+            bar.hidden = true;
+            bar.innerHTML = '';
+            return;
+        }
+        var html = item.viewsLabel ? '<span class="shell-view-label">' + esc(item.viewsLabel) + '</span>' : '';
+        item.views.forEach(function (view) {
+            var isCurrent = view.id === activeTabId;
+            html += '<button type="button" role="tab" aria-selected="' + (isCurrent ? 'true' : 'false') + '" class="shell-view-btn' + (isCurrent ? ' active' : '') + '" data-shell-view="' + esc(view.id) + '" onclick="ProBigAUiShell.navigate(\'' + esc(view.id) + '\')">' + esc(view.label) + '</button>';
+        });
+        bar.innerHTML = html;
+        bar.hidden = false;
+    }
+
     function filterCommandItems(rawQuery) {
         var q = String(rawQuery || '').trim().toLowerCase();
         var items = [];
@@ -317,15 +360,18 @@
         }
         WORKSPACES.forEach(function (ws) {
             ws.items.forEach(function (it) {
-                var hay = [it.label, ws.label, it.id, it.keywords || ''].join(' ').toLowerCase();
-                if (!q || q.split(/\s+/).every(function (tok) { return hay.indexOf(tok) !== -1; })) {
-                    items.push({
-                        kind: 'tab',
-                        id: it.id,
-                        label: it.label,
-                        meta: ws.label + (PRESERVED_TABS[it.id] ? ' · 保留原页' : '')
-                    });
-                }
+                var entries = [it].concat((it.views || []).filter(function (view) { return view.id !== it.id; }));
+                entries.forEach(function (entry) {
+                    var hay = [entry.label, it.label, ws.label, entry.id, entry.keywords || '', it.keywords || ''].join(' ').toLowerCase();
+                    if (!q || q.split(/\s+/).every(function (tok) { return hay.indexOf(tok) !== -1; })) {
+                        items.push({
+                            kind: 'tab',
+                            id: entry.id,
+                            label: entry === it ? it.label : it.label + ' · ' + entry.label,
+                            meta: ws.label + (PRESERVED_TABS[entry.id] ? ' · 保留原页' : '')
+                        });
+                    }
+                });
             });
         });
         return items.slice(0, 20);
@@ -432,6 +478,7 @@
             renderModernRail();
             renderModernSubTabs();
         }
+        renderViewTabs();
         refreshTitle(activeTabId);
         if (typeof window !== 'undefined' && typeof Event === 'function') {
             try { window.dispatchEvent(new Event('resize')); } catch (e) {}
@@ -454,11 +501,12 @@
 
     function syncActiveTab(tabId, canonicalId) {
         activeTabId = String(tabId || activeTabId || 'workbench');
-        activeCanonicalId = String(canonicalId || tabId || activeCanonicalId || 'workbench');
+        activeCanonicalId = String(canonicalByTab[activeTabId] || canonicalId || tabId || activeCanonicalId || 'workbench');
         if (currentMode === 'modern') {
             renderModernRail();
             renderModernSubTabs();
         }
+        renderViewTabs();
         refreshTitle(activeTabId);
     }
 

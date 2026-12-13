@@ -15,6 +15,7 @@
 <link rel="stylesheet" href="/static/css/qmt-strategy-results.css?v=1">
 <link rel="stylesheet" href="/static/css/project-workflow.css?v=1">
 <link rel="stylesheet" href="/static/css/ui-shell.css?v=20261205a">
+<link rel="stylesheet" href="/static/css/strategy-today.css?v=a7d4b2cd10f4ec44">
 <link rel="stylesheet" href="/static/css/ai-float.css?v=1">
 <script src="/static/js/vendor/chart.umd.min.js?v=4.4.0" defer></script>
 <script src="/static/js/auth.js?v=3"></script>
@@ -37,6 +38,7 @@
     <button type="button" id="uiShellToggleBtn" class="ui-shell-toggle" onclick="toggleUiShellMode()" aria-pressed="true" title="切换新版或旧版整体页面"><span class="ui-shell-toggle-dot" aria-hidden="true"></span><span class="ui-shell-toggle-tag">新版</span><span>切回旧版</span></button>
   </header>
   <nav class="modern-subtabs" id="modernSubTabs" aria-label="当前工作区子页面"></nav>
+  <nav class="shell-view-tabs" id="shellViewTabs" role="tablist" aria-label="当前栏目的页面" hidden></nav>
 
   <main class="content" id="contentArea" tabindex="-1">
     <div id="tab-intraday-flow" class="tab-content"><div class="loading">正在读取盘中资金轮动…</div></div>
@@ -45,6 +47,7 @@
     <div id="tab-trading-day" class="tab-content"><div class="loading">正在读取今日观察…</div></div>
     <div id="tab-market-context" class="tab-content"><div class="loading">正在读取市场证据…</div></div>
     <div id="tab-quant-workbench" class="tab-content"><div class="loading">正在读取量化能力与运行证据…</div></div>
+    <div id="tab-strategy-today" class="tab-content"><div class="loading">正在汇总今天值得看的股票…</div></div>
     <div id="tab-daily-pool" class="tab-content"><div class="loading">正在读取每日票池…</div></div>
     <div id="tab-market-outlook" class="tab-content"><div class="loading">正在生成下一交易日推演…</div></div>
     <div id="tab-market-stage" class="tab-content"><div class="loading">正在读取市场阶段…</div></div>
@@ -281,8 +284,9 @@ var PAGE_TITLES = {
     <script src="/static/js/weekly-strategy.js?v=1"></script>
     <script src="/static/js/research-tools.js?v=f70e7796203e2241"></script>
     <script src="/static/js/quant-strategy-workspace.js?v=4a35578884b1d48d"></script>
-    <script src="/static/js/ui-shell.js?v=b0a86b5cd094e159"></script>
-    <script src="/static/js/app.js?v=8e736d7d104f71a5"></script>
+    <script src="/static/js/strategy-today.js?v=601f4ee80d1a4290"></script>
+    <script src="/static/js/ui-shell.js?v=6e42efc7c6f65e9f"></script>
+    <script src="/static/js/app.js?v=9ba56024c4db74f1"></script>
     <script src="/static/js/ai-float.js?v=1"></script>
 </body>
 </html>

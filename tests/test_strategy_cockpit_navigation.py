@@ -20,7 +20,7 @@ def test_product_navigation_keeps_trading_views_and_defaults_to_market_board():
     assert 'id="navigationToggle"' in index
     assert "var initialTab = routeTab || 'workbench';" in app
     for route in ("overview", "positions", "candidates", "intraday", "hypotheses"):
-        assert f"id:'trading-v3-{route}'" in app
+        assert f"'trading-v3-{route}'" in app.split("var APP_NAV = [", 1)[1].split("var sidebarRouteByTab", 1)[0]
     for label in ["今日策略", "我的持仓", "盘中应急", "连续跟踪"]:
         assert label in desk
     assert "策略池" in desk

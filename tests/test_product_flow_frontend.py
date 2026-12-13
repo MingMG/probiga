@@ -555,10 +555,10 @@ assert.deepStrictEqual(calls,[['portfolio',false]]);
 def test_navigation_preserves_original_research_and_portfolio_labels():
     script = _script()
     layout = script.split("var APP_NAV = [", 1)[1].split("var sidebarRouteByTab", 1)[0]
-    for text in ("策略选股结果", "我的持仓", "条件选股（研究）", "策略研究与竞技", "交易与复盘"):
+    for text in ("今天看什么", "自己选股", "策略灵不灵", "策略选股结果", "我的持仓", "交易与复盘"):
         assert text in layout
-    for tab in ("trading-v3-candidates", "screen", "strategy-center", "portfolio"):
-        assert "id:'" + tab + "'" in layout
+    for tab in ("strategy-today", "trading-v3-candidates", "screen", "strategy-center", "portfolio"):
+        assert "'" + tab + "'" in layout
     assert "label:'市场情绪与风格'" in layout
 
 
@@ -572,7 +572,7 @@ const ids=items.map(item=>item.id);
 assert.strictEqual(new Set(ids).size,ids.length);
 assert.deepStrictEqual(APP_NAV.map(group=>group.group),[
  '今日工作台','大盘与外围','板块与题材','盘中监控与风险','资金与龙虎榜','个股与自选','资讯公告与事件',
- '选股与交易计划','策略研究与回测','持仓与模拟执行','复盘、早报与日志','AI 问答','数据中心','调度、权限与部署'
+ '选股与策略','持仓与模拟执行','复盘、早报与日志','AI 问答','数据中心','调度、权限与部署'
 ]);
 assert.deepStrictEqual(APP_NAV[0].items.map(item=>item.id),['early-briefing','review','intraday-flow','workbench','trading-day','command','trading']);
 for(const item of items){
@@ -585,7 +585,7 @@ for(const item of items){
 }
 const prior = 'ai-general ai-stock alist broad-etf-flow capital capital-rt command commentary concept concept3 concept5 daily-pool datasource east fused industry3 industry5 intraday-alert intraday-battle mainforce market-outlook market-radar market-stage monitor multi3 multi5 news notice portfolio qmt-strategy-results quant-workbench recommended research-radar review scheduler screen sector sector-heat sector-movement sector-rotation sentiment sim-trade sina stock-list strategy-backtest strategy-center strong ths trading trading-day trading-v3-candidates trading-v3-hypotheses trading-v3-intraday trading-v3-overview trading-v3-positions xq'.split(' ');
 assert.equal(prior.length,56);
-assert.deepStrictEqual(Object.keys(sidebarRouteByTab).sort(),[...prior,'workbench','market-overview','market-context','hunter','jq-picks','engineering-acceptance','weekly-strategy','review-deduction','industry-breadth','period-drawdowns','macro-release','global-context','global-futures','seat-observation','early-briefing','intraday-flow'].sort());
+assert.deepStrictEqual(Object.keys(sidebarRouteByTab).sort(),[...prior,'workbench','market-overview','market-context','hunter','jq-picks','engineering-acceptance','weekly-strategy','review-deduction','industry-breadth','period-drawdowns','macro-release','global-context','global-futures','seat-observation','early-briefing','intraday-flow','strategy-today'].sort());
 assert.match(items.find(item=>item.id==='sim-trade').label,/可操作/);
 """
     result = subprocess.run([shutil.which("node"), "-"], input=harness, text=True, encoding="utf-8", capture_output=True, timeout=10)

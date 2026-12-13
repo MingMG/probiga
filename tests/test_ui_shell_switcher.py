@@ -78,6 +78,19 @@ assert.ok(boardHits.some(x => x.id === 'workbench'));
 const hunterHits = shell.filterCommandItems('狩猎场');
 assert.ok(hunterHits.some(x => x.id === 'hunter'));
 
+// Every merged page stays reachable: classic aliases == shell views of the same menu item.
+for (const item of APP_NAV.flatMap(g => g.items)) {
+  const wsItem = shell.WORKSPACES.flatMap(w => w.items).find(it => it.id === item.id);
+  if (!wsItem.views) continue;
+  const viewIds = wsItem.views.map(v => v.id).filter(id => id !== item.id);
+  assert.deepEqual([...viewIds].sort(), [...(item.aliases || [])].sort(), item.id + ' views must match aliases');
+}
+const strategyWs = shell.WORKSPACES.find(w => w.id === 'strategy');
+assert.deepEqual(strategyWs.items.map(it => it.label), ['今天看什么', '自己选股', '策略灵不灵']);
+assert.equal(shell.findWorkspaceForTab('quant-workbench').id, 'ops');
+assert.ok(shell.filterCommandItems('回测').some(x => x.id === 'strategy-backtest'), 'old page names stay searchable');
+assert.ok(shell.filterCommandItems('聚宽').some(x => x.id === 'jq-picks'));
+
 // DOM toggle roundtrip (modern <-> classic) + persistence + title normalization
 const storage = new Map();
 const classes = new Set();
@@ -90,6 +103,7 @@ const nodes = {
   },
   modernRail: { innerHTML: '' },
   modernSubTabs: { innerHTML: '' },
+  shellViewTabs: { innerHTML: '', hidden: true },
   pageTitle: { textContent: '' },
 };
 let resizeEvents = 0;
@@ -138,6 +152,19 @@ assert.match(nodes.modernSubTabs.innerHTML, /盘中资金轮动/);
 
 live.syncActiveTab('intraday-flow', 'intraday-flow');
 assert.equal(nodes.pageTitle.textContent, '盘中资金轮动', 'modern title strips emoji prefix');
+assert.equal(nodes.shellViewTabs.hidden, true, 'pages without views hide the view bar');
+
+live.syncActiveTab('daily-pool', 'strategy-today');
+assert.equal(nodes.pageTitle.textContent, '今天看什么 · 研究票池');
+assert.equal(nodes.shellViewTabs.hidden, false);
+assert.match(nodes.shellViewTabs.innerHTML, /class="shell-view-btn active" data-shell-view="daily-pool"/);
+assert.match(nodes.modernSubTabs.innerHTML, /class="modern-subtab-btn active" data-modern-subtab="strategy-today"/);
+
+live.syncActiveTab('strategy-backtest', 'strategy-center');
+assert.equal(nodes.pageTitle.textContent, '策略灵不灵 · 历史回测');
+assert.match(nodes.shellViewTabs.innerHTML, /哪个策略准/);
+
+live.syncActiveTab('intraday-flow', 'intraday-flow');
 
 live.toggleMode();
 assert.equal(live.getMode(), 'classic');
