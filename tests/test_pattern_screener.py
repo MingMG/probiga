@@ -204,3 +204,48 @@ def test_screener_catalog_and_pattern_scan_endpoint(monkeypatch):
         bad = client.get("/api/screener/pattern-scan", params={"preset": "unknown"})
         assert bad.status_code == 400
     engine.dispose()
+
+
+def test_theme_ignition_relay_detects_cross_industry_ths_concept_and_filters_noise():
+    engine = _make_engine()
+    d2, d1, d0 = "2026-12-09", "2026-12-10", "2026-12-11"
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE si_concept_code_ths (index_code TEXT, name TEXT)"))
+        conn.execute(text("CREATE TABLE si_concept_constituent_ths (query_key TEXT, stock_code TEXT, short_name TEXT)"))
+        for d in (d2, d1, d0):
+            conn.execute(text("INSERT INTO sm_index_kline VALUES ('000001', :d, 3600)"), {"d": d})
+        conn.execute(text("INSERT INTO si_concept_code_ths VALUES ('886100', 'DeepSeek概念'), ('885338', '融资融券')"))
+
+        # 4 strong stocks across 4 distinct SW-L2 industries (no single SW industry reaches 3!)
+        members = [
+            ("300766", "每日互动", "IT服务", 20.0, 18.4e8),
+            ("600126", "杭钢股份", "普钢", 10.0, 12.0e8),
+            ("000818", "航锦科技", "化学原料", 10.0, 11.5e8),
+            ("002432", "九安医疗", "医疗器械", 10.0, 10.5e8),
+            ("600986", "浙文互联", "广告营销", 2.0, 4.0e8),
+            ("600797", "浙大网新", "软件开发", 1.5, 3.0e8),
+        ]
+        for code, name, ind, chg0, amt0 in members:
+            conn.execute(text("INSERT INTO si_all_code VALUES (:c, :n)"), {"c": code, "n": name})
+            conn.execute(text("INSERT INTO si_industry_sw VALUES (:c, :i, '申万二级')"), {"c": code, "i": ind})
+            conn.execute(text("INSERT INTO si_concept_constituent_ths VALUES ('886100', :c, :n)"), {"c": code, "n": name})
+            conn.execute(text("INSERT INTO si_concept_constituent_ths VALUES ('885338', :c, :n)"), {"c": code, "n": name})
+            for d in (d2, d1):
+                conn.execute(
+                    text("INSERT INTO sm_stock_kline VALUES (:c, :d, 1, 0, 10.0, 10.2, 9.9, 10.1, 1.0, 200000, 200000000, 1.5)"),
+                    {"c": code, "d": d},
+                )
+            close0 = round(10.1 * (1.0 + chg0 / 100.0), 2)
+            conn.execute(
+                text("INSERT INTO sm_stock_kline VALUES (:c, :d, 1, 0, 10.4, :h, 10.3, :cl, :chg, 800000, :amt, 8.0)"),
+                {"c": code, "d": d0, "h": close0, "cl": close0, "chg": chg0, "amt": amt0},
+            )
+            conn.execute(text("INSERT INTO sm_stock_capital_flow_daily VALUES (:c, :d, 200000000)"), {"c": code, "d": d0})
+
+    res = scan_theme_ignition_relay(engine, trade_date=d0)
+    theme_names = [t["theme_name"] for t in res["themes"]["day1_ignited"]]
+    assert "概念·DeepSeek概念" in theme_names
+    assert "概念·融资融券" not in theme_names
+    codes = {r["stock_code"] for r in res["data"]}
+    assert {"300766", "600126", "000818", "002432"} <= codes
+    engine.dispose()

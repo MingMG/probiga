@@ -48,7 +48,22 @@ MATERIAL_NOTICE_KEYWORDS = ("业绩", "预增", "预亏", "快报", "重组", "�
 ROUTINE_NOTICE_KEYWORDS = ("股东大会", "股东会", "董事会", "监事会", "募集资金", "闲置", "现金管理", "核查意见", "鉴证报告", "法律意见书", "独立董事", "章程", "管理办法", "制度", "保荐")
 
 
-def _update_report(engine, digest, *, review=None, briefing=None, expected_briefing=None, disclosure_facts=None):
+from biz.review.mainline_radar import (
+    analyze_mainlines_and_emerging,
+    render_mainline_radar_markdown,
+)
+
+
+def _update_report(
+    engine,
+    digest,
+    *,
+    review=None,
+    briefing=None,
+    expected_briefing=None,
+    disclosure_facts=None,
+    mainline_radar=None,
+):
     """Attach to the exact facts used by the producer and preserve the other report."""
     with engine.begin() as conn:
         suffix = " FOR UPDATE" if conn.dialect.name == "mysql" else ""
@@ -73,6 +88,8 @@ def _update_report(engine, digest, *, review=None, briefing=None, expected_brief
             factors["dragon_tiger_evidence"] = disclosure_facts
             if disclosure_facts["content"]:
                 compact += "\n\n" + disclosure_facts["content"]
+        if mainline_radar is not None:
+            factors["mainline_radar"] = mainline_radar
             compact += "\n\n" + FACTS_NOTE
         if briefing is not None:
             previous = factors.get("early_briefing") or {}
@@ -196,7 +213,21 @@ def publish_review(engine, target, *, force=False):
                  if fact.get("metric") in {"stock_prices", "dragon_tiger_disclosure"}}
         disclosures = {"trade_date": target, "asof_at": now.isoformat(), "entities": packet["entities"],
                        "facts": facts, "sources": packet["sources"], "content": render_dragon_tiger(packet)}
-        _update_report(engine, existing, disclosure_facts=disclosures)
+        mainline_radar = None
+        try:
+            rot = existing.get("industry_rotation_json") or {}
+            mainline_radar = analyze_mainlines_and_emerging(
+                engine,
+                target,
+                ths_sectors=(context.get("theme_evidence") or {}).get("sectors") or [],
+                leaders=rot.get("leaders") or [],
+                laggards=rot.get("laggards") or [],
+                existing_events=(context.get("events") or {}).get("rows") or [],
+                external_market_rows=(context.get("external_market") or {}).get("rows") or [],
+            )
+        except Exception as exc:
+            log.warning("Mainline radar unavailable for review %s: %s", target, str(exc)[:200])
+        _update_report(engine, existing, disclosure_facts=disclosures, mainline_radar=mainline_radar)
         existing = load_digest(engine, target)
         interpretation = _optional_interpretation(
             engine, existing, kind="review", target=next_session(engine, target), context=context, now=now,
@@ -442,6 +473,10 @@ def _briefing_body(digest, target, context) -> list[str]:
 
     lines.extend(["", *_briefing_yesterday_anchor(digest, context)])
 
+    mainline_radar = context.get("mainline_radar") or (digest.get("factor_validation_json") or {}).get("mainline_radar")
+    if isinstance(mainline_radar, dict):
+        lines.extend(["", render_mainline_radar_markdown(mainline_radar, mode="briefing")])
+
     watchlist = context.get("watchlist") or {}
     watch_pool_md = str(watchlist.get("watch_pool_table") or "").strip()
     if watch_pool_md:
@@ -544,8 +579,10 @@ def published_review_content(digest):
     if not facts_only and research.get("mode") != "codex":
         return None
     facts = render_compact_review(digest)
+    radar = (digest.get("factor_validation_json") or {}).get("mainline_radar")
+    radar_md = ("\n\n" + render_mainline_radar_markdown(radar, mode="review")) if isinstance(radar, dict) else ""
     if facts_only and content == facts + "\n\n" + FACTS_NOTE:
-        return content
+        return content + radar_md
     if (research.get("status") != "COMPLETE" or research.get("report_kind") != "review"
             or research.get("review_date") != digest["review_date"]
             or research.get("base_digest_sha256") != source_digest_identity(digest)):
@@ -555,7 +592,7 @@ def published_review_content(digest):
     interpretation = render_draft(draft, packet, {})
     if interpretation != research["content"] or content != facts + "\n\n## Codex 解读\n\n" + interpretation:
         raise RuntimeError("DATA_BLOCKED stage=review_publication: Codex content differs")
-    return content
+    return content + radar_md
 
 
 def _briefing_us_close(engine, digest, target, opening, now):
@@ -605,6 +642,19 @@ def publish_briefing(engine, review_date, *, persist=True):
     context = collect_context(engine, review_date, now=cutoff, overnight=True, include_research=False)
     us_close = _merge_us_close_from_external(us_close, context)
     context["us_market_close"] = us_close
+    try:
+        rot = digest.get("industry_rotation_json") or {}
+        context["mainline_radar"] = analyze_mainlines_and_emerging(
+            engine,
+            review_date,
+            ths_sectors=(context.get("theme_evidence") or {}).get("sectors") or [],
+            leaders=rot.get("leaders") or [],
+            laggards=rot.get("laggards") or [],
+            existing_events=(context.get("events") or {}).get("rows") or [],
+            external_market_rows=(context.get("external_market") or {}).get("rows") or [],
+        )
+    except Exception as exc:
+        log.warning("Mainline radar unavailable for briefing %s: %s", target, str(exc)[:200])
     review_packet = ((digest.get("factor_validation_json") or {}).get("market_decision") or {}).get("input_packet")
     theme_stocks = [
         {"stock_code": e.get("code"), "short_name": e.get("name")}

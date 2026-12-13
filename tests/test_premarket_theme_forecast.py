@@ -536,3 +536,14 @@ def test_markdown_states_frozen_cutoff_and_candidates():
     assert "数据截止 2026-08-13 09:07:59" in markdown
     assert "结果已冻结" in markdown
     assert "测试电池(300999)" in markdown
+
+
+def test_classify_catalyst_recognizes_deepseek_ipo_valuation():
+    res = classify_catalyst(
+        "【电报解读】估值约2500亿美元！DeepSeek计划在明年2月初前提交IPO文件",
+        "最新梳理参股DeepSeek及算力租赁相关标的",
+    )
+    assert res["qualified"] is True
+    assert "ai_compute" in res["family_keys"]
+    assert "CAPITAL_IPO" in res["trigger_types"]
+    assert res["trigger_weight"] >= 15.0

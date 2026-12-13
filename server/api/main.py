@@ -29,7 +29,7 @@ from server.api.routers._engine import (
     get_engine as get_api_engine,
 )
 from server.api.routers import ai_bridge, auth, broad_etf_flow, commentary, datasource, deploy, health, hot_data, jq_minute, notify, project_workflow, qmt_ingest, qmt_strategy_results, quant_workbench, scheduler, sim_trade, strategy_center, screener, trading_v2, trading_v3
-from server.api.routers import market_home, market_outlook, market_radar, market_stage, trading_day, research_tools, research_context, research_futures
+from server.api.routers import market_home, market_outlook, market_pulse, market_radar, market_stage, trading_day, research_tools, research_context, research_futures
 from server.briefing_tools.router import router as briefing_tools_router
 from server.api.scheduler_runtime import (
     start_embedded_scheduler,
@@ -257,6 +257,7 @@ async def strategy_governance_request_too_large_handler(
 app.include_router(health.router, prefix="/api")
 app.include_router(auth.router, prefix="/api")
 app.include_router(ai_bridge.router, prefix="/api")
+app.include_router(market_pulse.router, prefix="/api")
 app.include_router(qmt_ingest.router, prefix="/api")
 app.include_router(notify.router, prefix="/api")
 app.include_router(hot_data.router, prefix="/api")
@@ -483,6 +484,11 @@ def ai_stock_page():
 @app.get("/ai-general", response_class=HTMLResponse)
 def ai_general_page():
     return _ai_page("ai-general.html", "General AI")
+
+
+@app.get("/market-pulse", response_class=HTMLResponse)
+def market_pulse_page():
+    return _ai_page("market-pulse.html", "Market Pulse")
 
 
 @app.get("/trading-v2", response_class=RedirectResponse)

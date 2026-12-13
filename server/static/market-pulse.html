@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <title>全能复盘与情绪脉搏｜ProBigA</title>
+  <script src="/static/js/auth.js?v=2"></script>
+  <style>
+    :root{--bg:#090c14;--card:#121723;--line:rgba(255,255,255,.09);--text:#f1f5f9;--muted:#94a3b8;--green:#34d399;--red:#f87171;--gold:#fbbf24;--blue:#60a5fa}
+    *{box-sizing:border-box;margin:0;padding:0}
+    body{background:var(--bg);color:var(--text);font-family:"PingFang SC","Microsoft YaHei",system-ui,sans-serif;line-height:1.55;padding:14px}
+    .wrap{max-width:1320px;margin:0 auto}
+    header{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px;padding-bottom:10px;border-bottom:1px solid var(--line)}
+    h1{font-size:18px;font-weight:800} h1 span{color:var(--gold)}
+    .nav{display:flex;gap:8px;flex-wrap:wrap}
+    .nav a,.btn{padding:6px 11px;border-radius:8px;border:1px solid var(--line);background:rgba(255,255,255,.04);color:var(--text);text-decoration:none;font-size:12px;cursor:pointer;white-space:nowrap;flex-shrink:0}
+    .btn.primary{background:var(--blue);color:#0b1120;border:0;font-weight:700}
+    .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px}
+    .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px}
+    .card h2{font-size:14px;margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;gap:8px}
+    .kpi-row{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-bottom:8px}
+    .kpi{background:rgba(255,255,255,.03);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+    .kpi .lbl{font-size:11px;color:var(--muted)} .kpi .val{font-size:17px;font-weight:800;margin-top:2px}
+    .up{color:var(--red)} .dn{color:var(--green)} .warn{color:var(--gold)} .muted{color:var(--muted);font-size:11px}
+    .list{list-style:none;display:flex;flex-direction:column;gap:6px;font-size:12px;max-height:260px;overflow:auto}
+    .list li{padding:6px 8px;border-radius:8px;background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.05)}
+    .tag{display:inline-block;padding:1px 6px;border-radius:999px;font-size:10px;background:rgba(96,165,250,.18);color:var(--blue);margin-right:5px}
+    .tag.rumor{background:rgba(251,191,36,.18);color:var(--gold)}
+    .tag.ok{background:rgba(52,211,153,.18);color:var(--green)}
+    .tag.hot{background:rgba(248,113,113,.18);color:var(--red)}
+    .theme-item{cursor:pointer;transition:border-color .15s}
+    .theme-item:hover{border-color:rgba(96,165,250,.45)}
+    .theme-drawer{margin-top:6px;padding-top:6px;border-top:1px dashed rgba(255,255,255,.12);font-size:11px;display:flex;flex-direction:column;gap:4px}
+    .ebb-bar{padding:4px 7px;border-radius:6px;font-weight:600}
+    .ebb-bar.RED{background:rgba(248,113,113,.16);color:#fca5a5;border:1px solid rgba(248,113,113,.35)}
+    .ebb-bar.YELLOW{background:rgba(251,191,36,.15);color:#fde68a;border:1px solid rgba(251,191,36,.32)}
+    .ebb-bar.GREEN{background:rgba(52,211,153,.13);color:#6ee7b7}
+    .leader-chip{display:flex;justify-content:space-between;align-items:center;padding:3px 6px;border-radius:6px;background:rgba(255,255,255,.03);cursor:pointer}
+    .leader-chip:hover{background:rgba(96,165,250,.12)}
+    input,textarea,select{width:100%;min-width:0;margin-top:6px;padding:7px 9px;border-radius:8px;border:1px solid var(--line);background:#0c1018;color:var(--text);font-size:12px}
+    .form-row{display:flex;gap:6px;margin-top:6px;align-items:center}
+    pre{white-space:pre-wrap;font-size:12px;color:#cbd5e1;background:#0c1018;padding:8px;border-radius:8px;margin-top:8px;max-height:200px;overflow:auto}
+    .kline-box{margin-top:8px;background:#0c1018;border:1px solid var(--line);border-radius:8px;padding:8px}
+    @media (max-width:640px){body{padding:10px}.grid{grid-template-columns:1fr}}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>Pro<span>Big</span>A · 全能复盘与情绪脉搏（桌面/手机自适应）</h1>
+      <div class="nav">
+        <a href="/">返回主站</a>
+        <a href="/ai-stock">股票问答</a>
+        <button class="btn primary" id="refreshBtn">刷新实时数据</button>
+      </div>
+    </header>
+
+    <div class="grid">
+      <section class="card">
+        <h2>情绪宽度、大幅回撤、成交预估与 24h 全球期货</h2>
+        <div class="kpi-row">
+          <div class="kpi"><div class="lbl">恐慌贪婪指数</div><div class="val" id="fgScore">—</div></div>
+          <div class="kpi"><div class="lbl">日内大幅回撤 &gt;7%</div><div class="val" id="ddCount">—</div></div>
+          <div class="kpi"><div class="lbl">全市场宽度(MA30)</div><div class="val" id="breadthScore">—</div></div>
+          <div class="kpi"><div class="lbl">预计全天成交额</div><div class="val" id="turnoverEst">—</div></div>
+        </div>
+        <ul class="list" id="futuresList"><li>正在加载 24h 全球股指期货（含韩指/台指/纳指/A50）……</li></ul>
+      </section>
+
+      <section class="card">
+        <h2>板块两头极值（强不过三天 vs 冰点反切）&amp; 失败主线排除</h2>
+        <ul class="list" id="sectorExtremesList"><li>正在加载板块热度温度计……</li></ul>
+      </section>
+
+      <section class="card">
+        <h2>头部游资席位次日胜率温度计 &amp; 席位联动</h2>
+        <div class="kpi-row">
+          <div class="kpi"><div class="lbl">游资次日胜率</div><div class="val" id="hmWin">—</div></div>
+          <div class="kpi"><div class="lbl">近20日样本数</div><div class="val" id="hmSamples">—</div></div>
+        </div>
+        <ul class="list" id="hotMoneyList"><li>正在统计龙虎榜游资胜率……</li></ul>
+      </section>
+
+      <section class="card">
+        <h2>当前主线、潜在新主线与小作文核验</h2>
+        <ul class="list" id="mainlineList"><li>正在加载主线雷达……</li></ul>
+      </section>
+
+      <section class="card">
+        <h2>向下螺旋五重止跌清单 &amp; 两融/固收+风险 &amp; 上证缠论</h2>
+        <ul class="list" id="spiralList"><li>正在加载止跌清单……</li></ul>
+      </section>
+
+      <section class="card">
+        <h2>高成交额 Top100 超跌科技硬件「黄金回撤带」</h2>
+        <ul class="list" id="oversoldTechList"><li>正在筛选 55%–72% 黄金超跌区间……</li></ul>
+      </section>
+
+      <section class="card">
+        <h2>财联社 + 华尔街见闻 + 金十三源快讯流</h2>
+        <ul class="list" id="flashList"><li>正在聚合三源快讯……</li></ul>
+      </section>
+
+      <section class="card">
+        <h2>国内宏观经济快照 &amp; 散户舆情简报</h2>
+        <ul class="list" id="macroRetailList"><li>正在加载 PMI/CPI/社零/固投/工业产出与散户热度……</li></ul>
+      </section>
+
+      <section class="card">
+        <h2>未来 14 天前瞻催化日历</h2>
+        <ul class="list" id="calendarList"><li>暂无日历事件</li></ul>
+        <div class="form-row">
+          <input id="calDate" type="date" style="flex:1">
+          <select id="calRegion" style="width:88px"><option value="国内">国内</option><option value="海外">海外</option><option value="全球">全球</option></select>
+        </div>
+        <input id="calTitle" placeholder="新增催化事件（如：华为鸿蒙新品发布会 / FOMC 议息）">
+        <button class="btn primary" id="addCalBtn" style="margin-top:6px">添加到催化日历</button>
+      </section>
+
+      <section class="card">
+        <h2>个股逻辑/调研纪要 + 5/20日均线量价图 &amp; 星号漏斗池</h2>
+        <ul class="list" id="logicList" style="max-height:130px"><li>暂无已记录个股逻辑</li></ul>
+        <div class="form-row">
+          <input id="lgCode" placeholder="代码 如 300308" style="width:110px">
+          <input id="lgName" placeholder="名称">
+          <button class="btn" id="inspectKlineBtn" style="width:92px">看5/20线</button>
+        </div>
+        <div class="kline-box" id="klineBox" hidden>
+          <div class="muted" id="klineMeta"></div>
+          <svg id="klineSvg" viewBox="0 0 320 96" style="width:100%;height:96px;display:block;margin-top:4px"></svg>
+        </div>
+        <textarea id="lgSummary" rows="2" placeholder="调研纪要要点 / 逻辑与量价匹配备注"></textarea>
+        <div class="form-row">
+          <select id="lgCheck" style="width:auto;min-width:86px;flex:0 0 auto"><option value="已核对">已核对</option><option value="待核对">待核对</option><option value="传闻待证">传闻待证</option></select>
+          <select id="lgStage" style="flex:1;min-width:92px"><option value="聚焦Top5">聚焦Top5</option><option value="观察池50">观察池50</option><option value="已排除">已排除</option></select>
+          <button class="btn primary" id="saveLogicBtn" style="width:auto">保存标星</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>个人复盘知识库（「电子复盘教练」）</h2>
+        <input id="kbTitle" placeholder="导入笔记标题（如：2018-2026冰点止跌复盘心法）">
+        <textarea id="kbBody" rows="2" placeholder="粘贴复盘文章或历史周期笔记……"></textarea>
+        <button class="btn" id="saveKbBtn" style="margin-top:6px">存入本地知识库</button>
+        <div class="form-row" style="margin-top:8px">
+          <input id="kbAsk" placeholder="向知识库提问：连续阴跌冰点期怎么应对？">
+          <button class="btn primary" id="askKbBtn" style="width:78px">提问</button>
+        </div>
+        <pre id="kbAnswer">导入历史复盘资料后即可按历史案例检索推演。</pre>
+      </section>
+
+      <section class="card">
+        <h2>外围媒体 / 直播长文 AI 摘要（梗概 / 精读）</h2>
+        <div class="form-row">
+          <input id="extSrc" placeholder="来源（如：Bloomberg 直播 / X 热帖）">
+          <select id="extMode" style="width:90px"><option value="brief">梗概</option><option value="deep">精读</option></select>
+        </div>
+        <textarea id="extBody" rows="3" placeholder="粘贴英文/海外财经报道、直播字幕或长文……"></textarea>
+        <button class="btn primary" id="extSumBtn" style="margin-top:6px">Gemini AI 提炼 A股映射</button>
+        <pre id="extAnswer">提交后生成中文要点与 A 股产业链映射。</pre>
+      </section>
+    </div>
+  </div>
+  <script>
+  (function () {
+    function api(url, opts) {
+      return fetch(url, Object.assign({ credentials: 'same-origin', headers: { 'Content-Type': 'application/json' } }, opts || {}))
+        .then(function (r) { return r.json().then(function (d) { if (!r.ok) throw new Error(d.detail || r.status); return d; }); });
+    }
+    function el(tag, cls, txt) { var n = document.createElement(tag); if (cls) n.className = cls; if (txt != null) n.textContent = txt; return n; }
+
+    function renderMiniKline(code, bars, pat) {
+      var box = document.getElementById('klineBox');
+      var meta = document.getElementById('klineMeta');
+      var svg = document.getElementById('klineSvg');
+      box.hidden = false;
+      svg.textContent = '';
+      meta.textContent = code + ' · ' + (pat.label || '—') + ' | MA5=' + (pat.ma5 || '—') + ' | 黄线MA20=' + (pat.ma20 || '—') + ' | 放量倍数=' + (pat.vol_burst_ratio || '—');
+      if (!bars || bars.length < 2) return;
+      var closes = bars.map(function (b) { return Number(b.close || 0); });
+      var vols = bars.map(function (b) { return Number(b.volume || b.amount || 0); });
+      var minC = Math.min.apply(null, closes), maxC = Math.max.apply(null, closes);
+      var maxV = Math.max.apply(null, vols) || 1;
+      var ns = 'http://www.w3.org/2000/svg';
+      var step = 300 / Math.max(1, bars.length - 1);
+      function yC(v) { return 66 - ((v - minC) / Math.max(maxC - minC, 1e-6)) * 56; }
+      bars.forEach(function (b, i) {
+        var vh = (vols[i] / maxV) * 20;
+        var rect = document.createElementNS(ns, 'rect');
+        rect.setAttribute('x', (10 + i * step - 2).toFixed(1));
+        rect.setAttribute('y', (92 - vh).toFixed(1));
+        rect.setAttribute('width', '4');
+        rect.setAttribute('height', vh.toFixed(1));
+        rect.setAttribute('fill', 'rgba(96,165,250,0.45)');
+        svg.appendChild(rect);
+      });
+      var pts = closes.map(function (c, i) { return (10 + i * step).toFixed(1) + ',' + yC(c).toFixed(1); }).join(' ');
+      var line = document.createElementNS(ns, 'polyline');
+      line.setAttribute('fill', 'none'); line.setAttribute('stroke', '#f8fafc'); line.setAttribute('stroke-width', '1.6'); line.setAttribute('points', pts);
+      svg.appendChild(line);
+      if (pat.ma20) {
+        var m20 = document.createElementNS(ns, 'line');
+        var y20 = yC(pat.ma20).toFixed(1);
+        m20.setAttribute('x1', '10'); m20.setAttribute('x2', '310'); m20.setAttribute('y1', y20); m20.setAttribute('y2', y20);
+        m20.setAttribute('stroke', '#fbbf24'); m20.setAttribute('stroke-width', '1.2'); m20.setAttribute('stroke-dasharray', '3 3');
+        svg.appendChild(m20);
+      }
+    }
+
+    function loadAll() {
+      api('/api/market-pulse/overview?fetch_live=true').then(function (d) {
+        var snap = d.snapshot || {};
+        var fg = d.fear_greed || {};
+        var dd = snap.intraday_drawdown_gt7 || {};
+        var br = snap.market_breadth || {};
+        var hm = snap.hot_money_win_rate || {};
+        var te = d.turnover_estimate || {};
+        document.getElementById('fgScore').textContent = fg.score != null ? (fg.score + ' · ' + fg.label) : '—';
+        document.getElementById('ddCount').textContent = dd.count != null ? (dd.count + ' 家') : '—';
+        document.getElementById('breadthScore').textContent = br.score != null ? (br.score + ' 分') : '—';
+        document.getElementById('turnoverEst').textContent = te.estimated_full_day_yi != null ? (te.estimated_full_day_yi + ' 亿') : '—';
+        document.getElementById('hmWin').textContent = hm.overall_win_rate_pct != null ? (hm.overall_win_rate_pct + '%') : '—';
+        document.getElementById('hmSamples').textContent = (hm.sample_count || 0) + ' 笔';
+
+        var fl = document.getElementById('futuresList'); fl.textContent = '';
+        var fut = d.global_futures || {};
+        fl.appendChild(el('li', '', '开盘前瞻：' + (fut.open_bias || '—')));
+        (fut.rows || []).forEach(function (r) {
+          fl.appendChild(el('li', r.change_pct >= 0 ? 'up' : 'dn', r.name + '：' + r.price + ' (' + (r.change_pct >= 0 ? '+' : '') + r.change_pct + '%)'));
+        });
+
+        var sel = document.getElementById('sectorExtremesList'); sel.textContent = '';
+        var se = d.sector_extremes || {};
+        if (se.seesaw_hint) sel.appendChild(el('li', '', se.seesaw_hint));
+        (se.overheated || []).slice(0, 4).forEach(function (x) {
+          var li = el('li'); li.appendChild(el('span', 'tag hot', '极热 ' + x.heat_score)); li.appendChild(document.createTextNode(x.name + '（今日 ' + x.change_pct + '%，防强不过三天）')); sel.appendChild(li);
+        });
+        (se.ice_cold || []).slice(0, 4).forEach(function (x) {
+          var li = el('li'); li.appendChild(el('span', 'tag ok', '冰点 ' + x.heat_score)); li.appendChild(document.createTextNode(x.name + '（今日 ' + x.change_pct + '%，反切候选）')); sel.appendChild(li);
+        });
+        (se.failed_prior_mainlines || []).forEach(function (x) {
+          var li = el('li'); li.appendChild(el('span', 'tag rumor', '前序失败排除')); li.appendChild(document.createTextNode(x.name + '：' + x.warning)); sel.appendChild(li);
+        });
+
+        var hml = document.getElementById('hotMoneyList'); hml.textContent = '';
+        hml.appendChild(el('li', '', hm.verdict || '—'));
+        (hm.seats || []).slice(0, 5).forEach(function (s) {
+          hml.appendChild(el('li', '', s.alias + '：胜率 ' + (s.win_rate_pct != null ? s.win_rate_pct + '%' : '—') + '（' + s.trade_count + '笔，均 ' + (s.avg_next_return_pct || 0) + '%）'));
+        });
+        (hm.seat_links || []).slice(0, 3).forEach(function (lk) {
+          hml.appendChild(el('li', '', '席位联动：' + lk.pair.join(' + ') + '（共同上榜 ' + lk.count + ' 次）'));
+        });
+
+        var ml = document.getElementById('mainlineList'); ml.textContent = '';
+        var rad = d.mainline_radar || {};
+        function mountClickableTheme(badgeCls, badgeTxt, item) {
+          var li = el('li', 'theme-item');
+          li.appendChild(el('span', 'tag ' + badgeCls, badgeTxt));
+          li.appendChild(document.createTextNode(item.name + '〔' + item.stage + '〕— ' + item.evidence + ' '));
+          li.appendChild(el('span', 'muted', '▸ 点开看龙一/二/三、空间龙与退潮预警'));
+          var drawer = el('div', 'theme-drawer'); drawer.hidden = true;
+          li.appendChild(drawer);
+          li.addEventListener('click', function () {
+            drawer.hidden = !drawer.hidden;
+            if (!drawer.hidden && !drawer.dataset.loaded) {
+              drawer.dataset.loaded = '1';
+              drawer.textContent = '正在识别空间龙、领涨龙一/二/三、容量中军与退潮预警……';
+              api('/api/market-pulse/theme-leaders/' + encodeURIComponent(item.family_key)).then(function (det) {
+                drawer.textContent = '';
+                var eb = det.ebb_alert || {};
+                var bar = el('div', 'ebb-bar ' + (eb.level || 'GREEN'), (eb.badge || '状态') + '：' + (eb.triggers && eb.triggers.length ? eb.triggers.join('；') : (eb.action_hint || '—')));
+                drawer.appendChild(bar);
+                if (eb.triggers && eb.triggers.length && eb.action_hint) {
+                  drawer.appendChild(el('div', 'muted', '建议应对：' + eb.action_hint));
+                }
+                (det.leaders || []).forEach(function (st) {
+                  var row = el('div', 'leader-chip');
+                  row.appendChild(el('span', '', '[' + st.role + '] ' + st.stock_code + ' ' + st.short_name + (st.streak_days >= 2 ? (' · ' + st.streak_days + '连板') : '')));
+                  row.appendChild(el('span', st.change_pct >= 0 ? 'up' : 'dn', (st.change_pct >= 0 ? '+' : '') + st.change_pct + '% · ' + st.amount_yi + '亿'));
+                  row.addEventListener('click', function (ev) {
+                    ev.stopPropagation();
+                    document.getElementById('lgCode').value = st.stock_code;
+                    document.getElementById('lgName').value = st.short_name;
+                    document.getElementById('inspectKlineBtn').click();
+                  });
+                  drawer.appendChild(row);
+                });
+              }).catch(function (err) { drawer.textContent = '加载龙头失败：' + err.message; });
+            }
+          });
+          ml.appendChild(li);
+        }
+        (rad.current_mainlines || []).forEach(function (m) { mountClickableTheme('ok', '当前主线', m); });
+        (rad.emerging_candidates || []).forEach(function (e) { mountClickableTheme('', '潜在新主线', e); });
+        (rad.rumor_watch || []).forEach(function (rm) {
+          var li = el('li'); li.appendChild(el('span', 'tag rumor', '未证实小作文')); li.appendChild(document.createTextNode(rm.title + '（' + rm.tape_resonance + '）')); ml.appendChild(li);
+        });
+        if (!ml.children.length) ml.appendChild(el('li', '', '暂无新增主线或小作文线索'));
+
+        var sl = document.getElementById('spiralList'); sl.textContent = '';
+        var sp = d.downward_spiral || {};
+        sl.appendChild(el('li', '', '止跌判定（' + (sp.met_count || 0) + '/5）：' + (sp.verdict || '—')));
+        (sp.conditions || []).forEach(function (c) { sl.appendChild(el('li', '', (c.met ? '✅ ' : '⬜ ') + c.name + '：' + c.detail)); });
+        var mb = snap.margin_and_bond_risk || {};
+        if (mb.summary) sl.appendChild(el('li', '', '两融/固收+风险：' + mb.summary));
+        var ch = snap.index_chan_structure || {};
+        if (ch.summary) sl.appendChild(el('li', '', '上证缠论结构：' + ch.summary));
+
+        var otl = document.getElementById('oversoldTechList'); otl.textContent = '';
+        var ot = snap.oversold_tech_hardware || {};
+        (ot.golden_candidates || []).slice(0, 8).forEach(function (g) {
+          otl.appendChild(el('li', '', g.stock_code + ' ' + g.short_name + '（' + g.sw_industry + '）｜回撤 -' + g.drawdown_pct + '%｜成交 ' + g.period_amount_yi + '亿'));
+        });
+        if (!otl.children.length) otl.appendChild(el('li', '', '当前无落入 55%–72% 黄金超跌带的 Top100 科技硬件标的'));
+
+        var fsl = document.getElementById('flashList'); fsl.textContent = '';
+        (d.multi_source_flash || []).slice(0, 12).forEach(function (f) {
+          var li = el('li'); li.appendChild(el('span', 'tag' + (f.is_rumor ? ' rumor' : ''), f.source)); li.appendChild(document.createTextNode(f.title)); fsl.appendChild(li);
+        });
+        if (!fsl.children.length) fsl.appendChild(el('li', '', '暂无三源快讯'));
+
+        var mrl = document.getElementById('macroRetailList'); mrl.textContent = '';
+        var mac = d.macro_snapshot || {};
+        (mac.indicators || []).forEach(function (ind) {
+          mrl.appendChild(el('li', '', ind.label + '（' + ind.period + '）：' + ind.value + (ind.delta != null ? ('（环比 ' + (ind.delta >= 0 ? '+' : '') + ind.delta + '）') : '')));
+        });
+        var ret = d.retail_sentiment || {};
+        mrl.appendChild(el('li', '', '散户舆情：' + (ret.mood_summary || '—') + '｜小作文 ' + (ret.rumor_count || 0) + ' 条'));
+        if (ret.hot_concepts && ret.hot_concepts.length) {
+          mrl.appendChild(el('li', '', '散户热搜概念：' + ret.hot_concepts.map(function (c) { return c.concept_name; }).join('、')));
+        }
+
+        renderCalendar(d.upcoming_calendar || []);
+      }).catch(function (err) { document.getElementById('futuresList').textContent = '加载失败：' + err.message; });
+
+      api('/api/market-pulse/logic-notes').then(function (d) {
+        var ll = document.getElementById('logicList'); ll.textContent = '';
+        (d.notes || []).slice(0, 8).forEach(function (n) {
+          var li = el('li');
+          li.appendChild(el('span', 'tag', (n.starred ? '★ ' : '') + n.funnel_stage));
+          li.appendChild(el('span', 'tag ' + (n.official_check === '已核对' ? 'ok' : 'rumor'), n.official_check));
+          li.appendChild(document.createTextNode(n.stock_code + ' ' + n.short_name + '：' + (n.logic_summary || '—')));
+          ll.appendChild(li);
+        });
+        if (!ll.children.length) ll.appendChild(el('li', '', '暂无个股逻辑笔记'));
+      });
+    }
+
+    function renderCalendar(events) {
+      var cl = document.getElementById('calendarList'); cl.textContent = '';
+      events.forEach(function (ev) { cl.appendChild(el('li', '', ev.event_date + '（' + ev.days_until + '天后）[' + ev.region + '] ' + ev.title)); });
+      if (!cl.children.length) cl.appendChild(el('li', '', '未来 14 天暂无已录入催化日历'));
+    }
+
+    document.getElementById('refreshBtn').addEventListener('click', loadAll);
+    document.getElementById('inspectKlineBtn').addEventListener('click', function () {
+      var c = document.getElementById('lgCode').value.trim(); if (!c) return;
+      api('/api/market-pulse/stock-pattern/' + encodeURIComponent(c)).then(function (r) { renderMiniKline(r.stock_code, r.bars, r.pattern || {}); });
+    });
+    document.getElementById('addCalBtn').addEventListener('click', function () {
+      var d = document.getElementById('calDate').value, t = document.getElementById('calTitle').value.trim();
+      if (!d || !t) return;
+      api('/api/market-pulse/calendar', { method: 'POST', body: JSON.stringify({ event_date: d, title: t, region: document.getElementById('calRegion').value }) })
+        .then(function () { document.getElementById('calTitle').value = ''; loadAll(); });
+    });
+    document.getElementById('saveLogicBtn').addEventListener('click', function () {
+      var c = document.getElementById('lgCode').value.trim(); if (!c) return;
+      api('/api/market-pulse/logic-notes', { method: 'POST', body: JSON.stringify({ stock_code: c, short_name: document.getElementById('lgName').value.trim(), logic_summary: document.getElementById('lgSummary').value.trim(), official_check: document.getElementById('lgCheck').value, funnel_stage: document.getElementById('lgStage').value, starred: true }) })
+        .then(function () { document.getElementById('lgSummary').value = ''; loadAll(); });
+    });
+    document.getElementById('saveKbBtn').addEventListener('click', function () {
+      var t = document.getElementById('kbTitle').value.trim(), b = document.getElementById('kbBody').value.trim();
+      if (!t || !b) return;
+      api('/api/market-pulse/knowledge', { method: 'POST', body: JSON.stringify({ title: t, content: b }) })
+        .then(function (r) { document.getElementById('kbAnswer').textContent = '已存入知识库：' + r.doc.doc_id; document.getElementById('kbBody').value = ''; });
+    });
+    document.getElementById('askKbBtn').addEventListener('click', function () {
+      var q = document.getElementById('kbAsk').value.trim(); if (!q) return;
+      document.getElementById('kbAnswer').textContent = '正在检索个人知识库并推演……';
+      api('/api/market-pulse/knowledge/ask', { method: 'POST', body: JSON.stringify({ question: q, use_gemini: true }) })
+        .then(function (r) { document.getElementById('kbAnswer').textContent = r.answer; })
+        .catch(function (err) { document.getElementById('kbAnswer').textContent = '提问失败：' + err.message; });
+    });
+    document.getElementById('extSumBtn').addEventListener('click', function () {
+      var b = document.getElementById('extBody').value.trim(); if (!b) return;
+      document.getElementById('extAnswer').textContent = '正在用 Gemini AI 提炼……';
+      api('/api/market-pulse/external-summary', { method: 'POST', body: JSON.stringify({ content_text: b, source_name: document.getElementById('extSrc').value.trim() || '海外媒体/直播', detail_level: document.getElementById('extMode').value }) })
+        .then(function (r) { document.getElementById('extAnswer').textContent = (r.result || {}).summary || '—'; })
+        .catch(function (err) { document.getElementById('extAnswer').textContent = '摘要失败：' + err.message; });
+    });
+    loadAll();
+  })();
+  </script>
+</body>
+</html>

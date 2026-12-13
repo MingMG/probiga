@@ -1014,7 +1014,8 @@ def _state_rows(connection: Connection, trade_date: date) -> dict[str, dict[str,
             "AND event_type NOT IN ("
             "'HOLDING_T0_PULLBACK', 'HOLDING_T0_BUYBACK', 'HOLDING_NEWS_ALERT', "
             "'HOLDING_T0_PREMARKET', 'HOLDING_T0_EOD_BUYBACK', "
-            "'PATTERN_ALERT_TICK', 'PATTERN_THEME_IGNITE', 'PATTERN_BOTTOM_PROBE', 'PATTERN_CLOSE_SUMMARY')"
+            "'PATTERN_ALERT_TICK', 'PATTERN_THEME_IGNITE', 'PATTERN_BOTTOM_PROBE', "
+            "'PATTERN_CLOSE_SUMMARY', 'PATTERN_EVENT_PREMARKET')"
         ),
         {"trade_date": trade_date},
     ).mappings().all()
@@ -1364,6 +1365,20 @@ def run_intraday_scan(
         hhmm = observed_at.hour * 60 + observed_at.minute
         pattern_close = None
         holding_premarket = None
+        event_premarket = None
+        if 9 * 60 + 8 <= hhmm <= 9 * 60 + 29:
+            try:
+                if _is_trade_day(main_engine, observed_at.date()):
+                    ensure_intraday_alert_tables(main_engine)
+                    from server.common.pattern_theme_alert import scan_overnight_event_concept_premarket
+
+                    event_premarket = scan_overnight_event_concept_premarket(
+                        main_engine,
+                        mode=normalized_mode,
+                        now=observed_at,
+                    )
+            except Exception as exc:
+                LOGGER.warning("pattern event premarket scan skipped: %s", type(exc).__name__)
         if 9 * 60 + 25 <= hhmm <= 9 * 60 + 29:
             try:
                 if _is_trade_day(main_engine, observed_at.date()):
@@ -1392,6 +1407,8 @@ def run_intraday_scan(
             except Exception as exc:
                 LOGGER.warning("pattern theme close scan skipped: %s", type(exc).__name__)
         out = {"status": "skipped", "reason": "outside_intraday_window", "mode": normalized_mode}
+        if event_premarket is not None:
+            out["event_premarket"] = event_premarket
         if holding_premarket is not None:
             out["holding_t0_premarket"] = holding_premarket
         if pattern_close is not None:
@@ -1402,7 +1419,8 @@ def run_intraday_scan(
 
     ensure_intraday_alert_tables(main_engine)
     from .research import expire_research_batches
-    expired_batches = expire_research_batches(main_engine, now=observed_at, limit=10)
+
+    expired_batches = 0
     emissions_count = 0
     research_batch = None
     duplicate = False
@@ -1415,6 +1433,7 @@ def run_intraday_scan(
     holding_t0 = {"checked": 0, "triggered": 0, "delivered": 0}
     pattern_theme: dict[str, Any] = {"status": "skipped", "delivered": 0}
     try:
+        expired_batches = expire_research_batches(main_engine, now=observed_at, limit=10)
         snapshot = _load_validated_snapshot_with_retry(
             current_engine,
             now=observed_at,

@@ -15,6 +15,7 @@ import httpx
 from sqlalchemy import bindparam, text
 from sqlalchemy.engine import Engine
 
+from biz.review.mainline_radar import analyze_mainlines_and_emerging
 from biz.review.research_flow import collect_context, load_digest
 from biz.review.theme_evidence import collect_theme_evidence
 from server.common.authoritative_market_clock import authoritative_closed_trade_date
@@ -743,6 +744,25 @@ def collect_deduction_data(
         "index_minute": index_minute,
         "headlines": headlines,
         "theme_stocks": theme_ev.get("stocks") or [],
+        "mainline_radar": analyze_mainlines_and_emerging(
+            engine,
+            target,
+            ths_sectors=[
+                {
+                    "plate_type": s.get("plate_type"),
+                    "rank": s.get("rank"),
+                    "name": s.get("name"),
+                    "change_pct": _num(s.get("change_pct")),
+                    "cum_5d_pct": _num(s.get("cumulative_return_5d_pct")),
+                }
+                for s in (theme_ev.get("sectors") or [])
+                if s.get("plate_type") == 1
+            ][:9],
+            leaders=rotation.get("leaders") or [],
+            laggards=rotation.get("laggards") or [],
+            existing_events=(ctx.get("events") or {}).get("rows") or [],
+            external_market_rows=(ctx.get("external_market") or {}).get("rows") or [],
+        ),
     }
 
 
@@ -976,6 +996,23 @@ def build_deduction_plan(data: Mapping[str, Any]) -> dict[str, Any]:
         f"第三严格执行屏幕右下角的 MA5 客观失效线——任何标的一旦放量跌破 MA5 或昨收支撑，立刻按分歧转弱处理，不靠信仰硬扛。以上基于公开收盘数据客观分析，不构成投资建议。"
     )
 
+    radar = data.get("mainline_radar") or {}
+    cur_mainlines = radar.get("current_mainlines") or []
+    em_candidates = radar.get("emerging_candidates") or []
+    ov_highlights = radar.get("overseas_highlights") or []
+    rm_watch = radar.get("rumor_watch") or []
+
+    cur_ml_txt = "；".join(f"{m['name']}（{m['stage']}，近5日上榜{m['days_in_5d']}天）" for m in cur_mainlines[:2]) or "近5到10日尚无单一绝对主线，市场处于轮动切换期"
+    em_ml_txt = "；".join(f"{e['name']}（{e['stage']}，{e['evidence']}）" for e in em_candidates[:2]) or "暂未出现明确的低位放量共振新主线候选"
+    ov_txt = f"海外方面重点关注 {ov_highlights[0]['source']} 快讯：{ov_highlights[0]['title'][:48]}。" if ov_highlights else ""
+    rm_txt = f"另外市场流传未证实小作文共 {len(rm_watch)} 条，请务必结合次日盘面量价验证，防澄清回落。" if rm_watch else ""
+    s_mainline_narration = (
+        f"第三看最近真正的主线与可能走出的潜在新主线。"
+        f"按近5到10个交易日持续性统计，当前主线是：{cur_ml_txt}。"
+        f"而在可能走出的新方向上，结合低位启动、高低切换与海内外催化，重点跟踪：{em_ml_txt}。"
+        f"{ov_txt}{rm_txt}"
+    )
+
     slides = [
         {
             "id": "slide_1",
@@ -996,31 +1033,39 @@ def build_deduction_plan(data: Mapping[str, Any]) -> dict[str, Any]:
         {
             "id": "slide_3",
             "index": 3,
-            "tag": "03 · 主线梯队与龙虎榜披露",
+            "tag": "03 · 当前主线与潜在新主线预判",
+            "title": "近5–10日持续主线 · 潜在新方向 · 海内外催化与小作文核验",
+            "subtitle": "区分已确认持续主线与低位酝酿候选，所有未证实传闻显式标注防证伪",
+            "narration": s_mainline_narration,
+        },
+        {
+            "id": "slide_4",
+            "index": 4,
+            "tag": "04 · 主线梯队与龙虎榜披露",
             "title": f"空间高度与低位启动并存 · 昨强反馈 {prev_mean:+.2f}%",
             "subtitle": f"±7%极端家数 {ext_up} / {ext_dn} · 严守真实代码、板数与同日披露净买",
             "narration": s3_narration,
         },
         {
-            "id": "slide_4",
-            "index": 4,
-            "tag": "04 · 昨日热门共识客观回检",
+            "id": "slide_5",
+            "index": 5,
+            "tag": "05 · 昨日热门共识客观回检",
             "title": f"不吹不黑：回看 {prev_date} 高热阵营今日真实去留",
             "subtitle": f"昨日热度前{len(prev_hot)}只中今日收红 {prev_pos_cnt} 只、收绿 {prev_neg_cnt} 只，多股盘中深水巨震或跌破MA5",
             "narration": s4_narration,
         },
         {
-            "id": "slide_5",
-            "index": 5,
-            "tag": "05 · 分时承接与 20 日均线结构",
+            "id": "slide_6",
+            "index": 6,
+            "tag": "06 · 分时承接与 20 日均线结构",
             "title": "四类代表标的：分时相对强度 vs 20日K线位置",
             "subtitle": "实线=个股分时涨跌幅 · 虚线=上证指数(000001)基准 · 下方为近20日K线与MA5/MA20",
             "narration": s5_narration,
         },
         {
-            "id": "slide_6",
-            "index": 6,
-            "tag": "06 · 明日三情景与客观失效线",
+            "id": "slide_7",
+            "index": 7,
+            "tag": "07 · 明日三情景与客观失效线",
             "title": "条件剧本、三盯点与最强反证边界",
             "subtitle": "只做可观察验证的条件应对，不输出无失效边界的情绪口号",
             "narration": s6_narration,
@@ -1063,6 +1108,7 @@ def build_deduction_plan(data: Mapping[str, Any]) -> dict[str, Any]:
         "watch_items": watch_items,
         "scenarios": scenarios,
         "counter_evidence": counter_evidence,
+        "mainline_radar": radar,
         "quality_warnings": data.get("quality_warnings") or [],
         "slides": slides,
     }

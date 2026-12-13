@@ -114,6 +114,155 @@ def _load_short_names(engine: Engine) -> dict[str, str]:
         return {}
 
 
+_NOISE_CONCEPT_EXACT = frozenset({
+    "融资融券", "转融券标的", "深股通", "沪股通", "国企改革", "央企国企改革", "地方国资改革",
+    "专精特新", "一带一路", "西部大开发", "人民币贬值受益", "粤港澳大湾区", "长三角一体化",
+    "京津冀一体化", "雄安新区", "成渝特区", "东北振兴", "新疆振兴", "海南自贸区", "上海国企改革",
+    "深圳国企改革", "同花顺漂亮100", "富时罗素概念", "富时罗素概念股", "标普道琼斯A股",
+    "MSCI概念", "证金持股", "汇金持股", "证金汇金", "高股息精选", "破净股", "低价股",
+    "百元股", "中字头股票", "股权转让", "并购重组", "回购增持再贷款概念", "增持回购",
+    "参股券商", "参股银行", "参股保险", "参股新三板", "创投", "举牌", "定增", "ST板块",
+    "昨日涨停", "昨日连板", "昨日首板", "昨日触板", "次新股", "注册制次新股", "高送转",
+    "分拆上市意愿", "债转股", "可转债标的", "养老金持股", "社保重仓", "基金重仓", "机构重仓",
+})
+
+_NOISE_CONCEPT_SUBSTRINGS = (
+    "融资融券", "转融券", "深股通", "沪股通", "预增", "预盈", "季报", "中报", "年报",
+    "昨日", "连板", "涨停", "跌停", "首板", "触板", "重仓", "持股", "漂亮100", "MSCI",
+    "富时罗素", "标普道琼斯", "国企改革", "国资改革", "专精特新", "大湾区", "自贸区",
+    "一带一路", "西部大开发", "人民币贬值", "破净", "高股息", "次新", "高送转", "退市", "ST",
+)
+
+
+def _is_noise_concept_name(name: str) -> bool:
+    clean = str(name or "").strip()
+    if not clean or clean in _NOISE_CONCEPT_EXACT:
+        return True
+    return any(tok in clean for tok in _NOISE_CONCEPT_SUBSTRINGS)
+
+
+def _load_ths_concept_map(
+    engine: Engine,
+    *,
+    max_members: int = 850,
+    min_members: int = 5,
+) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    """Load non-noise THS concept memberships (concept -> codes, code -> concepts)."""
+    concept_to_codes: dict[str, set[str]] = defaultdict(set)
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    "SELECT c.name AS concept_name, m.stock_code "
+                    "FROM si_concept_code_ths c "
+                    "JOIN si_concept_constituent_ths m ON m.query_key = c.index_code"
+                )
+            ).mappings().all()
+            for r in rows:
+                cname = str(r.get("concept_name") or "").strip()
+                code = str(r.get("stock_code") or "").strip().zfill(6)
+                if cname and _A_SHARE_RE.fullmatch(code) and not _is_noise_concept_name(cname):
+                    concept_to_codes[cname].add(code)
+    except Exception:
+        concept_to_codes.clear()
+
+    if not concept_to_codes:
+        try:
+            with engine.connect() as conn:
+                rows = conn.execute(
+                    text(
+                        "SELECT name AS concept_name, stock_code "
+                        "FROM si_stock_concept_map "
+                        "WHERE source = 'ths'"
+                    )
+                ).mappings().all()
+                for r in rows:
+                    cname = str(r.get("concept_name") or "").strip()
+                    code = str(r.get("stock_code") or "").strip().zfill(6)
+                    if cname and _A_SHARE_RE.fullmatch(code) and not _is_noise_concept_name(cname):
+                        concept_to_codes[cname].add(code)
+        except Exception:
+            return {}, {}
+
+    filtered_c2s: dict[str, set[str]] = {}
+    code_to_concepts: dict[str, set[str]] = defaultdict(set)
+    for cname, codes in concept_to_codes.items():
+        if min_members <= len(codes) <= max_members:
+            filtered_c2s[cname] = codes
+            for code in codes:
+                code_to_concepts[code].add(cname)
+    return filtered_c2s, dict(code_to_concepts)
+
+
+def _detect_concept_bursts(
+    strong_rows: dict[str, dict[str, Any]],
+    concept_to_codes: dict[str, set[str]],
+    sw_map: dict[str, str],
+    *,
+    min_theme_members: int = 3,
+    min_theme_amt: float = 30.0e8,
+    dedup_overlap: bool = True,
+) -> dict[str, dict[str, Any]]:
+    """Detect cross-industry THS concept bursts without duplicating single-industry alerts."""
+    if not strong_rows or not concept_to_codes:
+        return {}
+    candidates: list[dict[str, Any]] = []
+    for cname, members in concept_to_codes.items():
+        hits = [strong_rows[c] for c in members if c in strong_rows]
+        if len(hits) < min_theme_members:
+            continue
+        distinct_inds = {sw_map[h["stock_code"]] for h in hits if sw_map.get(h["stock_code"])}
+        if len(distinct_inds) < 2:
+            continue
+        member_cnt = len(members)
+        limit_up_cnt = sum(1 for h in hits if h.get("limit_up_locked"))
+        total_amt = sum(_safe_float(h.get("amount")) for h in hits)
+        if member_cnt <= 250:
+            need_cnt = max(min_theme_members, 4)
+            need_amt = min_theme_amt * 1.2
+            need_lu = 1
+        else:
+            need_cnt = 6 if limit_up_cnt >= 4 else 8
+            need_amt = min_theme_amt * 1.5
+            need_lu = 3
+        if len(hits) < need_cnt or total_amt < need_amt or limit_up_cnt < need_lu:
+            continue
+        candidates.append(
+            {
+                "theme_name": f"概念·{cname}",
+                "concept_name": cname,
+                "theme_kind": "concept",
+                "member_count": member_cnt,
+                "distinct_industry_count": len(distinct_inds),
+                "limit_up_count": limit_up_cnt,
+                "strong_count": len(hits),
+                "total_amt": total_amt,
+                "hit_codes": {h["stock_code"] for h in hits},
+                "hits": hits,
+            }
+        )
+
+    candidates.sort(
+        key=lambda x: (
+            x["limit_up_count"],
+            round(x["strong_count"] / max(x["member_count"], 50), 4),
+            x["strong_count"],
+            x["total_amt"],
+        ),
+        reverse=True,
+    )
+    accepted: dict[str, dict[str, Any]] = {}
+    accepted_code_sets: list[set[str]] = []
+    for cand in candidates:
+        if dedup_overlap:
+            cset = cand["hit_codes"]
+            if any(len(cset & prev) / max(1, len(cset)) >= 0.70 for prev in accepted_code_sets):
+                continue
+        accepted[cand["theme_name"]] = cand
+        accepted_code_sets.append(cand["hit_codes"])
+    return accepted
+
+
 def _load_sw_l2_map(engine: Engine) -> dict[str, str]:
     try:
         with engine.connect() as conn:
@@ -468,6 +617,7 @@ def scan_theme_ignition_relay(
 
     names = _load_short_names(engine)
     sw_map = _load_sw_l2_map(engine)
+    concept_to_codes, code_to_concepts = _load_ths_concept_map(engine)
     flow_map = {str(r["stock_code"]).strip().zfill(6): _safe_float(r.get("main_net_inflow")) for r in f0}
     by_day: dict[str, dict[str, dict[str, Any]]] = {d0: {}, d1: {}, d2: {}}
     for row in k3:
@@ -479,34 +629,54 @@ def scan_theme_ignition_relay(
     min_stock_amt = min_stock_amount_yi * 1e8
     min_theme_amt = min_theme_amount_yi * 1e8
 
-    def detect_bursts(day: str) -> dict[str, list[tuple[str, float, float]]]:
+    def detect_bursts(day: str, *, dedup_concepts: bool = True) -> dict[str, list[tuple[str, float, float]]]:
         grouped: dict[str, list[tuple[str, float, float]]] = defaultdict(list)
+        strong_rows: dict[str, dict[str, Any]] = {}
         for code, r in by_day[day].items():
             name = names.get(code) or code
             if exclude_st and _is_st_name(name):
                 continue
-            ind = sw_map.get(code)
-            if not ind:
-                continue
             chg = _safe_float(r.get("change_pct"))
             amt = _safe_float(r.get("amount"))
             if chg >= 5.0 and amt >= min_stock_amt:
-                grouped[ind].append((code, chg, amt))
-        return {
+                ind = sw_map.get(code)
+                if ind:
+                    grouped[ind].append((code, chg, amt))
+                c_px = _safe_float(r.get("close"))
+                h_px = _safe_float(r.get("high"))
+                strong_rows[code] = {
+                    "stock_code": code,
+                    "change_pct": chg,
+                    "amount": amt,
+                    "limit_up_locked": chg >= _limit_up_threshold(code) and (h_px <= 0 or abs(h_px - c_px) <= 0.01),
+                }
+        bursts: dict[str, list[tuple[str, float, float]]] = {
             ind: vals
             for ind, vals in grouped.items()
             if len(vals) >= min_theme_members and sum(v[2] for v in vals) >= min_theme_amt
         }
+        concept_bursts = _detect_concept_bursts(
+            strong_rows,
+            concept_to_codes,
+            sw_map,
+            min_theme_members=min_theme_members,
+            min_theme_amt=min_theme_amt,
+            dedup_overlap=dedup_concepts,
+        )
+        for tname, cinfo in concept_bursts.items():
+            bursts[tname] = [(h["stock_code"], h["change_pct"], h["amount"]) for h in cinfo["hits"]]
+        return bursts
 
-    ign_today = detect_bursts(d0)
+    ign_today = detect_bursts(d0, dedup_concepts=True)
     ign_prev: dict[str, dict[str, Any]] = {}
     for prev_day in (d1, d2):
-        for ind, vals in detect_bursts(prev_day).items():
+        for ind, vals in detect_bursts(prev_day, dedup_concepts=False).items():
             total_amt = sum(v[2] for v in vals)
             existing = ign_prev.get(ind)
             if not existing or len(vals) > existing["strong_count"]:
                 ign_prev[ind] = {
                     "theme_name": ind,
+                    "theme_kind": "concept" if ind.startswith("概念·") else "industry",
                     "ignite_date": prev_day,
                     "strong_count": len(vals),
                     "total_amount_yi": round(total_amt / 1e8, 1),
@@ -515,6 +685,7 @@ def scan_theme_ignition_relay(
     day1_themes = [
         {
             "theme_name": ind,
+            "theme_kind": "concept" if ind.startswith("概念·") else "industry",
             "ignite_date": d0,
             "strong_count": len(vals),
             "total_amount_yi": round(sum(v[2] for v in vals) / 1e8, 1),
@@ -529,7 +700,19 @@ def scan_theme_ignition_relay(
     # 1) Day 2/3 pullback-relay candidates inside recently ignited hot themes (first priority!)
     for code, r0 in by_day[d0].items():
         ind = sw_map.get(code)
-        if not ind or ind not in ign_prev:
+        matched_theme = ind if (ind and ind in ign_prev) else None
+        if matched_theme is None and code_to_concepts:
+            c_matches = [
+                f"概念·{cname}"
+                for cname in code_to_concepts.get(code, ())
+                if f"概念·{cname}" in ign_prev
+            ]
+            if c_matches:
+                matched_theme = max(
+                    c_matches,
+                    key=lambda t: (ign_prev[t]["strong_count"], ign_prev[t]["total_amount_yi"]),
+                )
+        if not matched_theme:
             continue
         name = names.get(code) or code
         if exclude_st and _is_st_name(name):
@@ -555,7 +738,7 @@ def scan_theme_ignition_relay(
         ref_mid = (_safe_float(strong_ref.get("open")) + _safe_float(strong_ref.get("close"))) / 2.0
         if ref_mid > 0 and c0 < ref_mid * 0.96:
             continue
-        tinfo = ign_prev[ind]
+        tinfo = ign_prev[matched_theme]
         flow0 = flow_map.get(code, 0.0)
         invalidation = round(max(ref_mid * 0.97, c0 * 0.94), 2)
         confirm_low = round(min(c0, max(ref_mid, c0 * 0.985)), 2)
@@ -564,8 +747,8 @@ def scan_theme_ignition_relay(
             "stock_code": code,
             "short_name": name,
             "stock_name": name,
-            "industry_name": ind,
-            "theme_name": ind,
+            "industry_name": ind or matched_theme,
+            "theme_name": matched_theme,
             "theme_role": "次日分歧接力",
             "theme_ignite_date": tinfo["ignite_date"],
             "theme_strong_count": tinfo["strong_count"],
@@ -580,7 +763,7 @@ def scan_theme_ignition_relay(
             "confirm_zone": f"{confirm_low:.2f}~{confirm_high:.2f}",
             "invalidation_price": invalidation,
             "pattern_summary": (
-                f"【次日分歧接力·{ind}】{tinfo['ignite_date']}主线爆发({tinfo['strong_count']}只大涨/{tinfo['total_amount_yi']}亿)，"
+                f"【次日分歧接力·{matched_theme}】{tinfo['ignite_date']}主线爆发({tinfo['strong_count']}只大涨/{tinfo['total_amount_yi']}亿)，"
                 f"今分歧换手{chg0:+.1f}%/成交{amt0/1e8:.1f}亿；关注承接区 {confirm_low:.2f}~{confirm_high:.2f}，破 {invalidation:.2f} 防守"
             ),
             "pattern_hit": True,
@@ -606,7 +789,7 @@ def scan_theme_ignition_relay(
                 "stock_code": code,
                 "short_name": name,
                 "stock_name": name,
-                "industry_name": ind,
+                "industry_name": sw_map.get(code) or ind,
                 "theme_name": ind,
                 "theme_role": "首日主线发酵（次日盯分歧）" if limit_locked else "首日主线发酵",
                 "theme_ignite_date": d0,
