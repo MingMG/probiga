@@ -963,6 +963,10 @@ class ScreenerDataBlocked(ValueError):
     """A missing daily publication is one failed batch, never stock rejection."""
 
 
+_DECODED_SCORE_SNAPSHOT_CACHE: dict[tuple[str, str], tuple[str, dict[str, dict], dict[str, dict]]] = {}
+_CORRELATION_RETURNS_CACHE: dict[tuple[str, tuple[str, ...]], tuple[float, dict[str, dict[str, float]]]] = {}
+
+
 def _enrich_selector_evidence(
     rows: list[dict], target_date: str, *, decision_at: datetime | str | None = None,
 ) -> list[dict]:
@@ -976,13 +980,24 @@ def _enrich_selector_evidence(
             raise ScreenerDataBlocked("ANALYSIS_PUBLICATION_MISSING")
         if not publication_receipt_is_valid(receipt):
             raise ScreenerDataBlocked("ANALYSIS_PUBLICATION_INVALID")
-        snapshot = decode_score_snapshot(receipt.get("score_snapshot") or {}, trade_date=target_date)
+        score_snap = receipt.get("score_snapshot") or {}
+        cache_key = (target_date, str(score_snap.get("payload_sha256") or ""))
+        cached = _DECODED_SCORE_SNAPSHOT_CACHE.get(cache_key) if cache_key[1] else None
+        if cached is not None:
+            snapshot_decision_at, frozen, analysis = cached
+        else:
+            snapshot = decode_score_snapshot(score_snap, trade_date=target_date)
+            snapshot_decision_at = snapshot["decision_at"]
+            frozen = {str(row["stock_code"]): row for row in snapshot["scored_rows"]}
+            analysis = {str(row["stock_code"]): row for row in snapshot["analysis_rows"]}
+            if cache_key[1]:
+                if len(_DECODED_SCORE_SNAPSHOT_CACHE) >= 2:
+                    _DECODED_SCORE_SNAPSHOT_CACHE.clear()
+                _DECODED_SCORE_SNAPSHOT_CACHE[cache_key] = (snapshot_decision_at, frozen, analysis)
     except ScreenerDataBlocked:
         raise
     except Exception as exc:
         raise ScreenerDataBlocked("ANALYSIS_PUBLICATION_UNAVAILABLE:" + type(exc).__name__) from exc
-    frozen = {str(row["stock_code"]): row for row in snapshot["scored_rows"]}
-    analysis = {str(row["stock_code"]): row for row in snapshot["analysis_rows"]}
     result = []
     for raw in rows:
         code = str(raw.get("stock_code") or "").zfill(6)
@@ -998,7 +1013,7 @@ def _enrich_selector_evidence(
             "stock_code": code, "data_date": target_date,
             "analysis_run_uid": receipt["run_uid"],
             "score_snapshot_sha256": receipt["score_snapshot"]["payload_sha256"],
-            "score_decision_at": snapshot["decision_at"],
+            "score_decision_at": snapshot_decision_at,
             "analysis_data_quality_flags": analysis[code].get("data_quality_flags"),
             "analysis_event_risk_detail": analysis[code].get("event_risk_detail"),
             "finance_pit_verified": item.get("finance_pit_status") == PIT_AVAILABLE,
@@ -1060,40 +1075,50 @@ def _attach_correlation_clusters(rows: list[dict], target_date: str) -> list[dic
         row["correlation_cluster_status"] = "DATA_BLOCKED"
     if not codes:
         return items
-    params: dict[str, Any] = {"target_date": target_date}
-    placeholders = []
-    for index, code in enumerate(codes):
-        key = f"corr_code_{index}"
-        params[key] = code
-        placeholders.append(f":{key}")
-    try:
-        price_rows = _engine_rows(
-            f"""
-            SELECT /*+ MAX_EXECUTION_TIME(15000) INDEX(sm_stock_kline uk_sm_stock_kline_business) */
-                   stock_code, trade_date, close, pre_close
-            FROM sm_stock_kline
-            WHERE k_type = 1 AND adjust_type = 0
-              AND trade_date <= :target_date
-              AND trade_date >= DATE_SUB(:target_date, INTERVAL 60 DAY)
-              AND stock_code IN ({','.join(placeholders)})
-            """,
-            params,
-            context="screener_selector_correlation_history",
-        )
-    except Exception as exc:
-        logger.warning("selector correlation evidence unavailable for %s: %s", target_date, exc)
-        return items
-    returns: dict[str, dict[str, float]] = {}
-    for row in price_rows:
-        code = str(row.get("stock_code") or "").zfill(6)
-        close = _number(row.get("close"))
-        pre_close = _number(row.get("pre_close"))
-        trade_date = _clean_date(row.get("trade_date"))
-        if close is None or pre_close is None or pre_close <= 0 or not trade_date:
-            continue
-        value = close / pre_close - 1.0
-        if math.isfinite(value):
-            returns.setdefault(code, {})[trade_date] = value
+    from time import monotonic as _monotonic
+
+    corr_key = (target_date, tuple(sorted(codes)))
+    cached_corr = _CORRELATION_RETURNS_CACHE.get(corr_key)
+    if cached_corr is not None and (_monotonic() - cached_corr[0]) < 300.0:
+        returns = cached_corr[1]
+    else:
+        params: dict[str, Any] = {"target_date": target_date}
+        placeholders = []
+        for index, code in enumerate(codes):
+            key = f"corr_code_{index}"
+            params[key] = code
+            placeholders.append(f":{key}")
+        try:
+            price_rows = _engine_rows(
+                f"""
+                SELECT /*+ MAX_EXECUTION_TIME(15000) INDEX(sm_stock_kline uk_sm_stock_kline_business) */
+                       stock_code, trade_date, close, pre_close
+                FROM sm_stock_kline
+                WHERE k_type = 1 AND adjust_type = 0
+                  AND trade_date <= :target_date
+                  AND trade_date >= DATE_SUB(:target_date, INTERVAL 60 DAY)
+                  AND stock_code IN ({','.join(placeholders)})
+                """,
+                params,
+                context="screener_selector_correlation_history",
+            )
+        except Exception as exc:
+            logger.warning("selector correlation evidence unavailable for %s: %s", target_date, exc)
+            return items
+        returns = {}
+        for row in price_rows:
+            code = str(row.get("stock_code") or "").zfill(6)
+            close = _number(row.get("close"))
+            pre_close = _number(row.get("pre_close"))
+            trade_date = _clean_date(row.get("trade_date"))
+            if close is None or pre_close is None or pre_close <= 0 or not trade_date:
+                continue
+            value = close / pre_close - 1.0
+            if math.isfinite(value):
+                returns.setdefault(code, {})[trade_date] = value
+        if len(_CORRELATION_RETURNS_CACHE) >= 2:
+            _CORRELATION_RETURNS_CACHE.clear()
+        _CORRELATION_RETURNS_CACHE[corr_key] = (_monotonic(), returns)
 
     representatives: list[str] = []
     assignments: dict[str, tuple[str, float]] = {}
