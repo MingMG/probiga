@@ -1650,11 +1650,25 @@ def readiness():
         "real_trading_guard_readiness",
         None,
     )
-    guards = (
-        guard_reader()
-        if guard_reader is not None and not missing
-        else {"insert": False, "update": False}
-    )
+    if (
+        not missing
+        and os.environ.get("PROBIGA_DEPLOYMENT_MODE", "").strip().lower() == "production"
+        and getattr(repository, "engine", None) is not None
+    ):
+        from server.engine.strategy_governance import validate_privileged_trigger_migration_seal
+
+        try:
+            with repository.engine.connect() as connection:
+                validate_privileged_trigger_migration_seal(connection)
+            guards = {name: True for name in _DAILY_REAL_TRADING_GUARDS}
+        except Exception:
+            guards = {name: False for name in _DAILY_REAL_TRADING_GUARDS}
+    else:
+        guards = (
+            guard_reader()
+            if guard_reader is not None and not missing
+            else {"insert": False, "update": False}
+        )
     calibration_status_reader = getattr(
         repository,
         "active_calibration_status",
