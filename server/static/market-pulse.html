@@ -160,6 +160,46 @@
         <button class="btn primary" id="extSumBtn" style="margin-top:6px">Gemini AI 提炼 A股映射</button>
         <pre id="extAnswer">提交后生成中文要点与 A 股产业链映射。</pre>
       </section>
+
+      <section class="card">
+        <h2>业绩会/路演语音转写（Gemini 3.5 Transcribe）</h2>
+        <div class="row" style="gap:8px;flex-wrap:wrap">
+          <input type="file" id="audioFileInput" accept="audio/*">
+          <select id="audioMode">
+            <option value="smart">智能整理（去口水词/自动分段）</option>
+            <option value="verbatim">逐字原稿（Verbatim）</option>
+          </select>
+          <label style="font-size:12px;display:inline-flex;align-items:center;gap:4px">
+            <input type="checkbox" id="audioSaveKb" checked> 自动存入知识库
+          </label>
+        </div>
+        <div class="row" style="margin-top:6px;gap:8px">
+          <input id="audioTitle" placeholder="纪要标题（选填，默认文件名）" style="flex:1">
+          <button class="btn primary" id="audioTranscribeBtn">开始语音转写</button>
+        </div>
+        <pre id="audioAnswer">上传 mp3/wav/m4a 等业绩会或盘中语音笔记，使用 Gemini 3.5 Transcribe 自动转写。</pre>
+      </section>
+
+      <section class="card">
+        <h2>复盘简报封面图生成（Nano Banana 2.1）</h2>
+        <div class="row" style="gap:8px;flex-wrap:wrap">
+          <input id="coverTitle" placeholder="主标题（如：2026-12-13 A股盘后复盘）" style="flex:2;min-width:180px">
+          <input id="coverSubtitle" placeholder="副标题（选填，如：AI算力回流 · 量能放大）" style="flex:2;min-width:180px">
+          <select id="coverRatio">
+            <option value="16:9">16:9 宽屏</option>
+            <option value="4:3">4:3 幻灯片</option>
+            <option value="1:1">1:1 方图</option>
+            <option value="3:4">3:4 竖版</option>
+          </select>
+        </div>
+        <textarea id="coverHighlights" rows="2" placeholder="核心要点（每行一条，最多 5 条，选填）" style="margin-top:6px;width:100%"></textarea>
+        <div class="row" style="margin-top:6px;gap:8px;align-items:center">
+          <button class="btn primary" id="genCoverBtn">生成封面图</button>
+          <span id="coverStatus" style="font-size:12px;opacity:.8"></span>
+          <a id="coverDownload" hidden download="briefing-cover.png" style="font-size:12px">下载图片</a>
+        </div>
+        <img id="coverPreview" hidden alt="复盘封面图预览" style="margin-top:8px;max-width:100%;border-radius:8px;border:1px solid rgba(148,163,184,0.25)">
+      </section>
     </div>
   </div>
   <script>
@@ -388,6 +428,59 @@
       api('/api/market-pulse/external-summary', { method: 'POST', body: JSON.stringify({ content_text: b, source_name: document.getElementById('extSrc').value.trim() || '海外媒体/直播', detail_level: document.getElementById('extMode').value }) })
         .then(function (r) { document.getElementById('extAnswer').textContent = (r.result || {}).summary || '—'; })
         .catch(function (err) { document.getElementById('extAnswer').textContent = '摘要失败：' + err.message; });
+    });
+    document.getElementById('audioTranscribeBtn').addEventListener('click', function () {
+      var fileEl = document.getElementById('audioFileInput');
+      var outEl = document.getElementById('audioAnswer');
+      if (!fileEl || !fileEl.files || !fileEl.files.length) { outEl.textContent = '请先选择音频文件。'; return; }
+      var file = fileEl.files[0];
+      outEl.textContent = '正在读取音频并调用 Gemini 3.5 Transcribe 转写……';
+      var reader = new FileReader();
+      reader.onload = function () {
+        var dataUrl = String(reader.result || '');
+        api('/api/market-pulse/audio-transcribe', {
+          method: 'POST',
+          body: JSON.stringify({
+            audio_base64: dataUrl,
+            mime_type: file.type || 'audio/mpeg',
+            filename: file.name || 'audio.mp3',
+            mode: document.getElementById('audioMode').value,
+            save_to_kb: document.getElementById('audioSaveKb').checked,
+            title: document.getElementById('audioTitle').value.trim() || null
+          })
+        }).then(function (d) {
+          var suffix = d.saved_doc ? ('\n\n[已自动存入知识库：' + d.saved_doc.doc_id + ']') : '';
+          outEl.textContent = ((d.result || {}).transcript || '—') + suffix;
+        }).catch(function (err) { outEl.textContent = '转写失败：' + err.message; });
+      };
+      reader.onerror = function () { outEl.textContent = '音频读取失败。'; };
+      reader.readAsDataURL(file);
+    });
+    document.getElementById('genCoverBtn').addEventListener('click', function () {
+      var title = document.getElementById('coverTitle').value.trim();
+      var statusEl = document.getElementById('coverStatus');
+      var imgEl = document.getElementById('coverPreview');
+      var dlEl = document.getElementById('coverDownload');
+      if (!title) { statusEl.textContent = '请先填写主标题'; return; }
+      var highlights = document.getElementById('coverHighlights').value.split('\n').map(function (s) { return s.trim(); }).filter(Boolean).slice(0, 5);
+      statusEl.textContent = '正在生成封面图（Nano Banana 2.1）……';
+      imgEl.hidden = true; dlEl.hidden = true;
+      api('/api/market-pulse/briefing-cover', {
+        method: 'POST',
+        body: JSON.stringify({
+          title: title,
+          subtitle: document.getElementById('coverSubtitle').value.trim() || null,
+          highlights: highlights,
+          aspect_ratio: document.getElementById('coverRatio').value
+        })
+      }).then(function (r) {
+        var cover = r.cover || {};
+        imgEl.src = cover.data_url;
+        imgEl.hidden = false;
+        dlEl.href = cover.data_url;
+        dlEl.hidden = false;
+        statusEl.textContent = '已生成（' + (cover.model || '') + ' · ' + (cover.aspect_ratio || '') + '）';
+      }).catch(function (err) { statusEl.textContent = '生成失败：' + err.message; });
     });
     loadAll();
   })();

@@ -1,13 +1,16 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+import json
 import secrets
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from server.ai_bridge.service import (
+    _GEMINI_SYSTEM_INSTRUCTIONS,
     answer_job_with_gemini,
     claim_job,
     complete_job,
@@ -28,7 +31,14 @@ from server.common.gemini_api import (
     GeminiNotConfiguredError,
     get_gemini_usage_summary,
     is_gemini_configured,
+    run_quant_assistant,
     score_announcement_signal,
+    stream_text,
+)
+from server.common.knowledge_base import (
+    list_stock_logic_notes,
+    list_upcoming_calendar_events,
+    search_knowledge_base,
 )
 
 router = APIRouter(prefix="/ai-bridge", tags=["ai-bridge"])
@@ -59,6 +69,85 @@ class SignalDecisionRequest(BaseModel):
         if not value.strip():
             raise ValueError("evidence_text cannot be blank")
         return value
+
+
+class GeminiStreamRequest(BaseModel):
+    channel: Literal["stock", "general"] = "stock"
+    question: str = Field(min_length=1, max_length=8000)
+    previous_interaction_id: str | None = Field(default=None, max_length=160)
+    model: str | None = Field(default=None, max_length=80)
+
+    @field_validator("question")
+    @classmethod
+    def stream_question_must_contain_text(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("question cannot be blank")
+        return value
+
+
+class QuantAssistantRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=8000)
+    previous_interaction_id: str | None = Field(default=None, max_length=160)
+    model: str | None = Field(default=None, max_length=80)
+    max_rounds: int = Field(default=4, ge=1, le=6)
+
+    @field_validator("question")
+    @classmethod
+    def assistant_question_must_contain_text(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("question cannot be blank")
+        return value
+
+
+_QUANT_ASSISTANT_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "name": "get_stock_context",
+        "description": "Query ProBigA's live read-only stock fact pack (latest market overview, K-line, volume/capital, and announcements) for an A-share stock code or name.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Stock code (e.g. 600519) or company name"},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "search_knowledge",
+        "description": "Search the user's ProBigA personal review knowledge base for historical notes and trading playbooks.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search keywords or topic"},
+                "top_k": {"type": "integer", "description": "Max passages to return (1-6)"},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "list_stock_notes",
+        "description": "List saved stock logic cards and funnel stages from ProBigA's research desk.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "starred_only": {"type": "boolean", "description": "If true, return only starred focus stocks"},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "name": "get_upcoming_calendar",
+        "description": "Get upcoming A-share/global macro and theme catalyst calendar events.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "horizon_days": {"type": "integer", "description": "Days ahead to look (1-90, default 14)"},
+            },
+        },
+    },
+]
 
 
 class WorkerClaim(BaseModel):
@@ -134,6 +223,83 @@ def score_signal_decision(payload: SignalDecisionRequest):
     except GeminiAPIError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     return {"status": "ok", "decision": decision}
+
+
+@router.post("/gemini/stream")
+def gemini_stream_chat(payload: GeminiStreamRequest):
+    if not is_gemini_configured():
+        raise HTTPException(status_code=503, detail="Gemini API is not configured (set GEMINI_API_KEY)")
+
+    sys_inst = _GEMINI_SYSTEM_INSTRUCTIONS.get(payload.channel, _GEMINI_SYSTEM_INSTRUCTIONS["general"])
+
+    def _event_stream():
+        try:
+            for item in stream_text(
+                payload.question,
+                system_instruction=sys_inst,
+                model=payload.model,
+                previous_interaction_id=payload.previous_interaction_id,
+                store=True,
+            ):
+                yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
+        except (GeminiNotConfiguredError, GeminiAPIError, ValueError) as exc:
+            yield f"data: {json.dumps({'type': 'error', 'detail': str(exc)}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        _event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.post("/quant-assistant")
+def quant_research_assistant(payload: QuantAssistantRequest):
+    if not is_gemini_configured():
+        raise HTTPException(status_code=503, detail="Gemini API is not configured (set GEMINI_API_KEY)")
+
+    def _tool_stock_context(query: str) -> dict[str, Any]:
+        try:
+            engine = get_engine()
+        except Exception as exc:
+            return {"error": f"database unavailable: {exc}"}
+        return build_stock_expectation_context(engine, str(query), channel="stock")
+
+    def _tool_search_kb(query: str, top_k: int = 4) -> list[dict[str, Any]]:
+        return search_knowledge_base(str(query), top_k=max(1, min(6, int(top_k or 4))))
+
+    def _tool_stock_notes(starred_only: bool = False) -> list[dict[str, Any]]:
+        return list_stock_logic_notes(starred_only=bool(starred_only))
+
+    def _tool_calendar(horizon_days: int = 14) -> list[dict[str, Any]]:
+        return list_upcoming_calendar_events(horizon_days=max(1, min(90, int(horizon_days or 14))))
+
+    handlers = {
+        "get_stock_context": _tool_stock_context,
+        "search_knowledge": _tool_search_kb,
+        "list_stock_notes": _tool_stock_notes,
+        "get_upcoming_calendar": _tool_calendar,
+    }
+    sys_inst = (
+        "你是 ProBigA 量化投研工具助手。优先调用可用工具获取系统真实行情、个股逻辑笔记、"
+        "个人复盘知识库和催化日历后再作答；严格区分工具返回事实与未知项，禁止编造价格、公告或财务数据。"
+    )
+    try:
+        result = run_quant_assistant(
+            payload.question,
+            tool_declarations=_QUANT_ASSISTANT_TOOLS,
+            tool_handlers=handlers,
+            system_instruction=sys_inst,
+            previous_interaction_id=payload.previous_interaction_id,
+            model=payload.model,
+            max_rounds=payload.max_rounds,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except GeminiNotConfiguredError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except GeminiAPIError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {"status": "ok", "result": result}
 
 
 @router.get("/questions")

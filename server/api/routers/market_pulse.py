@@ -2,6 +2,7 @@
 """Unified Market Pulse, Global Futures, Knowledge Coach & Stock Logic Desk API."""
 from __future__ import annotations
 
+import base64
 from datetime import datetime
 from typing import Literal
 from zoneinfo import ZoneInfo
@@ -28,7 +29,12 @@ from biz.review.market_pulse_metrics import (
 )
 from sqlalchemy import text
 from server.api.routers._engine import get_engine
-from server.common.gemini_api import GeminiAPIError, GeminiNotConfiguredError
+from server.common.gemini_api import (
+    GeminiAPIError,
+    GeminiNotConfiguredError,
+    generate_briefing_cover,
+    transcribe_audio,
+)
 from server.common.knowledge_base import (
     add_calendar_event,
     ask_knowledge_coach,
@@ -76,6 +82,26 @@ class ExternalSummaryRequest(BaseModel):
     content_text: str = Field(min_length=20, max_length=20000)
     source_name: str = Field(default="海外媒体/直播", max_length=80)
     detail_level: Literal["brief", "deep"] = "brief"
+
+
+class AudioTranscribeRequest(BaseModel):
+    audio_base64: str = Field(min_length=4, max_length=28_000_000)
+    mime_type: str = Field(default="audio/mpeg", max_length=80)
+    filename: str | None = Field(default=None, max_length=160)
+    mode: Literal["smart", "verbatim"] = "smart"
+    save_to_kb: bool = False
+    title: str | None = Field(default=None, max_length=120)
+    category: str = Field(default="业绩会/语音纪要", max_length=40)
+    language_codes: list[str] = Field(default_factory=list, max_length=6)
+
+
+class BriefingCoverRequest(BaseModel):
+    title: str = Field(min_length=2, max_length=120)
+    subtitle: str | None = Field(default=None, max_length=200)
+    highlights: list[str] = Field(default_factory=list, max_length=5)
+    aspect_ratio: Literal["16:9", "4:3", "1:1", "3:4"] = "16:9"
+    style: str | None = Field(default=None, max_length=300)
+    model: str | None = Field(default=None, max_length=80)
 
 
 def _optional_engine():
@@ -263,3 +289,54 @@ def summarize_external(payload: ExternalSummaryRequest):
     except GeminiAPIError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     return {"status": "ok", "result": res}
+
+
+@router.post("/audio-transcribe")
+def transcribe_earnings_audio(payload: AudioTranscribeRequest):
+    raw_b64 = payload.audio_base64.strip()
+    if "," in raw_b64 and raw_b64.startswith("data:"):
+        raw_b64 = raw_b64.split(",", 1)[1].strip()
+    try:
+        raw_bytes = base64.b64decode(raw_b64, validate=True)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid base64 audio payload: {exc}") from exc
+
+    try:
+        res = transcribe_audio(
+            raw_bytes,
+            payload.mime_type or "audio/mpeg",
+            mode=payload.mode,
+            language_codes=payload.language_codes or None,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except GeminiNotConfiguredError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except GeminiAPIError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    saved_doc = None
+    if payload.save_to_kb and len(res["transcript"]) >= 10:
+        doc_title = (payload.title or "").strip() or (payload.filename or "语音转写纪要")
+        saved_doc = save_knowledge_doc(doc_title[:120], res["transcript"], category=payload.category[:40])
+    return {"status": "ok", "result": res, "saved_doc": saved_doc}
+
+
+@router.post("/briefing-cover")
+def create_briefing_cover(payload: BriefingCoverRequest):
+    try:
+        cover = generate_briefing_cover(
+            payload.title,
+            subtitle=payload.subtitle,
+            highlights=payload.highlights,
+            style=payload.style,
+            aspect_ratio=payload.aspect_ratio,
+            model=payload.model,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except GeminiNotConfiguredError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except GeminiAPIError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {"status": "ok", "cover": cover}

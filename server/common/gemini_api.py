@@ -15,7 +15,7 @@ from pathlib import Path
 import subprocess
 import sys
 from threading import Lock
-from typing import Any, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 from server.common.config import get_gemini_config
 
@@ -23,8 +23,26 @@ DEFAULT_TEXT_MODEL = "gemini-4-hydrogen"
 DEFAULT_TTS_MODEL = "gemini-3.8-flash-tts"
 DEFAULT_TTS_VOICE = "Kore"
 DEFAULT_DECISION_MODEL = "gemini-decision-1"
+DEFAULT_TRANSCRIBE_MODEL = "gemini-3.5-transcribe"
+DEFAULT_IMAGE_MODEL = "gemini-nano-banana-2.1"
 
 _VALID_DECISION_TYPES = {"noul", "choice", "score"}
+_VALID_TRANSCRIBE_MODES = {"smart", "verbatim"}
+_VALID_COVER_ASPECT_RATIOS = {"16:9", "4:3", "1:1", "3:4"}
+_ALLOWED_AUDIO_MIMES = {
+    "audio/mpeg",
+    "audio/mp3",
+    "audio/wav",
+    "audio/x-wav",
+    "audio/ogg",
+    "audio/flac",
+    "audio/mp4",
+    "audio/m4a",
+    "audio/x-m4a",
+    "audio/aac",
+    "audio/webm",
+}
+_MAX_INLINE_AUDIO_BYTES = 20 * 1024 * 1024
 _CST = timezone(timedelta(hours=8))
 _USAGE_LOCK = Lock()
 _USAGE_RETENTION_SECONDS = 7 * 86400
@@ -36,6 +54,10 @@ _MODEL_LABELS = {
     DEFAULT_TTS_MODEL: "Gemini 3.8 Flash TTS",
     "gemini-3.8-flash-lite-tts": "Gemini 3.8 Flash-Lite TTS",
     DEFAULT_DECISION_MODEL: "Gemini Decision 1",
+    DEFAULT_TRANSCRIBE_MODEL: "Gemini 3.5 Transcribe",
+    DEFAULT_IMAGE_MODEL: "Nano Banana 2.1",
+    "gemini-nano-banana-3": "Nano Banana 3",
+    "gemini-3.1-flash-lite-image": "Nano Banana 2 Lite",
 }
 
 
@@ -622,3 +644,449 @@ def score_announcement_signal(
         timeout_seconds=timeout_seconds,
         client=client,
     )
+
+
+def _field(obj: Any, name: str, default: Any = None) -> Any:
+    if isinstance(obj, Mapping):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def stream_text(
+    prompt: str,
+    *,
+    system_instruction: str | None = None,
+    model: str | None = None,
+    previous_interaction_id: str | None = None,
+    store: bool = True,
+    timeout_seconds: int | None = None,
+    client: Any | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Stream text deltas from the Gemini Interactions API (`v1`) with optional multi-turn memory."""
+    text_in = str(prompt or "").strip()
+    if not text_in:
+        raise ValueError("prompt cannot be blank")
+
+    cfg = get_gemini_config()
+    resolved_model = (model or "").strip() or str(cfg["model"] or DEFAULT_TEXT_MODEL)
+    sdk_client = client or _build_client(timeout_seconds=timeout_seconds)
+
+    kwargs: dict[str, Any] = {
+        "model": resolved_model,
+        "input": text_in,
+        "stream": True,
+        "store": bool(store),
+    }
+    if system_instruction and system_instruction.strip():
+        kwargs["system_instruction"] = system_instruction.strip()
+    if previous_interaction_id and previous_interaction_id.strip():
+        kwargs["previous_interaction_id"] = previous_interaction_id.strip()
+
+    interaction_id: str | None = None
+    chunks: list[str] = []
+    inp_tok = out_tok = tot_tok = 0
+
+    try:
+        stream = sdk_client.interactions.create(**kwargs)
+        for event in stream:
+            etype = str(_field(event, "event_type") or "")
+            if etype == "interaction.created":
+                inter = _field(event, "interaction")
+                interaction_id = _field(inter, "id") or interaction_id
+                yield {
+                    "type": "start",
+                    "interaction_id": interaction_id,
+                    "model": resolved_model,
+                }
+            elif etype == "step.delta":
+                delta = _field(event, "delta")
+                if str(_field(delta, "type") or "") == "text":
+                    piece = str(_field(delta, "text") or "")
+                    if piece:
+                        chunks.append(piece)
+                        yield {"type": "delta", "text": piece}
+            elif etype == "interaction.completed":
+                inter = _field(event, "interaction")
+                interaction_id = _field(inter, "id") or interaction_id
+                inp_tok, out_tok, tot_tok = _extract_usage_tokens(inter)
+            elif etype == "error":
+                err_obj = _field(event, "error") or "unknown stream error"
+                raise GeminiAPIError(f"Gemini stream error: {err_obj}")
+    except GeminiAPIError:
+        record_gemini_usage(
+            model=resolved_model,
+            feature="text_stream",
+            ok=False,
+            input_tokens=inp_tok,
+            output_tokens=out_tok,
+            total_tokens=tot_tok,
+        )
+        raise
+    except Exception as exc:
+        record_gemini_usage(
+            model=resolved_model,
+            feature="text_stream",
+            ok=False,
+            rate_limited=_is_rate_limit_error(exc),
+        )
+        raise GeminiAPIError(f"Gemini streaming request failed: {exc}") from exc
+
+    full_text = "".join(chunks).strip()
+    if not full_text:
+        record_gemini_usage(
+            model=resolved_model,
+            feature="text_stream",
+            ok=False,
+            input_tokens=inp_tok,
+            output_tokens=out_tok,
+            total_tokens=tot_tok,
+        )
+        raise GeminiAPIError("Gemini stream returned empty text output")
+
+    record_gemini_usage(
+        model=resolved_model,
+        feature="text_stream",
+        ok=True,
+        input_tokens=inp_tok,
+        output_tokens=out_tok,
+        total_tokens=tot_tok,
+    )
+    yield {
+        "type": "done",
+        "interaction_id": interaction_id,
+        "model": resolved_model,
+        "text": full_text,
+        "usage": {
+            "input_tokens": inp_tok,
+            "output_tokens": out_tok,
+            "total_tokens": tot_tok,
+        },
+    }
+
+
+def transcribe_audio(
+    audio_bytes: bytes,
+    mime_type: str,
+    *,
+    mode: str = "smart",
+    language_codes: list[str] | None = None,
+    model: str | None = None,
+    timeout_seconds: int | None = None,
+    client: Any | None = None,
+) -> dict[str, Any]:
+    """Transcribe earnings call, roadshow, or voice memo audio with `gemini-3.5-transcribe` (`v1beta`)."""
+    if not audio_bytes:
+        raise ValueError("audio_bytes cannot be empty")
+    if len(audio_bytes) > _MAX_INLINE_AUDIO_BYTES:
+        raise ValueError("Audio file exceeds 20 MiB inline limit")
+
+    mime = str(mime_type or "").split(";", 1)[0].strip().lower()
+    if mime not in _ALLOWED_AUDIO_MIMES:
+        raise ValueError(f"Unsupported audio MIME type: {mime or 'unknown'}")
+
+    resolved_mode = str(mode or "smart").strip().lower()
+    if resolved_mode not in _VALID_TRANSCRIBE_MODES:
+        raise ValueError(f"Unsupported transcription mode: {resolved_mode!r}")
+
+    cfg = get_gemini_config()
+    resolved_model = (model or "").strip() or str(cfg.get("transcribe_model") or DEFAULT_TRANSCRIBE_MODEL)
+    sdk_client = client or _build_client(
+        api_version="v1beta",
+        timeout_seconds=timeout_seconds or max(120, int(cfg["timeout_seconds"])),
+    )
+
+    trans_cfg: dict[str, Any] = {"mode": resolved_mode}
+    cleaned_langs = [str(code).strip() for code in (language_codes or []) if str(code).strip()]
+    if cleaned_langs:
+        trans_cfg["language_codes"] = cleaned_langs
+
+    b64_audio = base64.b64encode(audio_bytes).decode("ascii")
+    try:
+        interaction = sdk_client.interactions.create(
+            model=resolved_model,
+            input=[{"type": "audio", "mime_type": mime, "data": b64_audio}],
+            generation_config={"transcription_config": trans_cfg},
+            store=False,
+        )
+    except Exception as exc:
+        record_gemini_usage(
+            model=resolved_model,
+            feature="audio_transcribe",
+            ok=False,
+            rate_limited=_is_rate_limit_error(exc),
+        )
+        raise GeminiAPIError(f"Gemini audio transcription failed: {exc}") from exc
+
+    inp_tok, out_tok, tot_tok = _extract_usage_tokens(interaction)
+    transcript = str(getattr(interaction, "output_text", None) or "").strip()
+    if not transcript:
+        record_gemini_usage(
+            model=resolved_model,
+            feature="audio_transcribe",
+            ok=False,
+            input_tokens=inp_tok,
+            output_tokens=out_tok,
+            total_tokens=tot_tok,
+        )
+        raise GeminiAPIError("Gemini transcription returned empty text")
+
+    record_gemini_usage(
+        model=resolved_model,
+        feature="audio_transcribe",
+        ok=True,
+        input_tokens=inp_tok,
+        output_tokens=out_tok,
+        total_tokens=tot_tok,
+    )
+    return {
+        "transcript": transcript,
+        "interaction_id": getattr(interaction, "id", None),
+        "model": resolved_model,
+        "mode": resolved_mode,
+    }
+
+
+def run_quant_assistant(
+    question: str,
+    *,
+    tool_declarations: list[dict[str, Any]],
+    tool_handlers: Mapping[str, Callable[..., Any]],
+    system_instruction: str | None = None,
+    previous_interaction_id: str | None = None,
+    model: str | None = None,
+    max_rounds: int = 4,
+    timeout_seconds: int | None = None,
+    client: Any | None = None,
+) -> dict[str, Any]:
+    """Run a bounded Interactions API function-calling loop over local ProBigA read-only tools."""
+    q = str(question or "").strip()
+    if not q:
+        raise ValueError("question cannot be blank")
+    rounds_limit = max(1, min(6, int(max_rounds)))
+
+    cfg = get_gemini_config()
+    resolved_model = (model or "").strip() or str(cfg["model"] or DEFAULT_TEXT_MODEL)
+    sdk_client = client or _build_client(timeout_seconds=timeout_seconds)
+
+    current_input: Any = q
+    prev_id = previous_interaction_id.strip() if previous_interaction_id and previous_interaction_id.strip() else None
+    tool_trace: list[dict[str, Any]] = []
+    total_inp = total_out = total_tok = 0
+    interaction: Any = None
+    rounds_used = 0
+
+    for round_idx in range(1, rounds_limit + 1):
+        rounds_used = round_idx
+        kwargs: dict[str, Any] = {
+            "model": resolved_model,
+            "input": current_input,
+            "tools": tool_declarations,
+            "store": True,
+        }
+        if system_instruction and system_instruction.strip():
+            kwargs["system_instruction"] = system_instruction.strip()
+        if prev_id:
+            kwargs["previous_interaction_id"] = prev_id
+
+        try:
+            interaction = sdk_client.interactions.create(**kwargs)
+        except Exception as exc:
+            record_gemini_usage(
+                model=resolved_model,
+                feature="quant_assistant",
+                ok=False,
+                rate_limited=_is_rate_limit_error(exc),
+                input_tokens=total_inp,
+                output_tokens=total_out,
+                total_tokens=total_tok,
+            )
+            raise GeminiAPIError(f"Gemini quant assistant failed: {exc}") from exc
+
+        i_tok, o_tok, t_tok = _extract_usage_tokens(interaction)
+        total_inp += i_tok
+        total_out += o_tok
+        total_tok += t_tok
+        prev_id = getattr(interaction, "id", None) or prev_id
+
+        steps = getattr(interaction, "steps", None) or []
+        function_results: list[dict[str, Any]] = []
+        for step in steps:
+            if str(_field(step, "type") or "") != "function_call":
+                continue
+            fn_name = str(_field(step, "name") or "").strip()
+            call_id = str(_field(step, "id") or "").strip()
+            raw_args = _field(step, "arguments") or {}
+            fn_args = dict(raw_args) if isinstance(raw_args, Mapping) else {}
+            handler = tool_handlers.get(fn_name)
+            if handler is None:
+                result_payload: Any = {"error": f"unknown tool: {fn_name}"}
+                ok_call = False
+            else:
+                try:
+                    result_payload = handler(**fn_args)
+                    ok_call = True
+                except Exception as exc:
+                    result_payload = {"error": str(exc)}
+                    ok_call = False
+
+            serialized = json.dumps(result_payload, ensure_ascii=False, default=str)
+            if len(serialized) > 12000:
+                serialized = serialized[:12000] + "...(truncated)"
+            tool_trace.append(
+                {
+                    "name": fn_name,
+                    "arguments": fn_args,
+                    "ok": ok_call,
+                    "result_preview": serialized[:240],
+                }
+            )
+            function_results.append(
+                {
+                    "type": "function_result",
+                    "name": fn_name,
+                    "call_id": call_id,
+                    "result": [{"type": "text", "text": serialized}],
+                }
+            )
+
+        if not function_results:
+            break
+        current_input = function_results
+
+    answer = str(getattr(interaction, "output_text", None) or "").strip()
+    if not answer:
+        record_gemini_usage(
+            model=resolved_model,
+            feature="quant_assistant",
+            ok=False,
+            input_tokens=total_inp,
+            output_tokens=total_out,
+            total_tokens=total_tok,
+        )
+        raise GeminiAPIError("Gemini quant assistant did not produce a final answer within max rounds")
+
+    record_gemini_usage(
+        model=resolved_model,
+        feature="quant_assistant",
+        ok=True,
+        input_tokens=total_inp,
+        output_tokens=total_out,
+        total_tokens=total_tok,
+    )
+    return {
+        "answer": answer,
+        "interaction_id": prev_id,
+        "model": resolved_model,
+        "tool_calls": tool_trace,
+        "rounds": rounds_used,
+    }
+
+
+def generate_briefing_cover(
+    title: str,
+    *,
+    subtitle: str | None = None,
+    highlights: list[str] | None = None,
+    style: str | None = None,
+    aspect_ratio: str = "16:9",
+    model: str | None = None,
+    output_path: str | Path | None = None,
+    timeout_seconds: int | None = None,
+    client: Any | None = None,
+) -> dict[str, Any]:
+    """Generate a visual daily review / briefing slide cover card via Nano Banana (`gemini-nano-banana-2.1`)."""
+    clean_title = str(title or "").strip()
+    if not clean_title:
+        raise ValueError("title cannot be blank")
+
+    ratio = str(aspect_ratio or "16:9").strip()
+    if ratio not in _VALID_COVER_ASPECT_RATIOS:
+        raise ValueError(f"Unsupported aspect_ratio: {ratio!r}")
+
+    cfg = get_gemini_config()
+    resolved_model = (model or "").strip() or str(cfg.get("image_model") or DEFAULT_IMAGE_MODEL)
+    sdk_client = client or _build_client(
+        timeout_seconds=timeout_seconds or max(120, int(cfg["timeout_seconds"])),
+    )
+
+    lines = [
+        "Design a crisp, editorial A-share daily market briefing cover card.",
+        f"Main title: {clean_title}",
+    ]
+    if subtitle and subtitle.strip():
+        lines.append(f"Subtitle: {subtitle.strip()}")
+    clean_points = [str(item).strip() for item in (highlights or []) if str(item).strip()][:5]
+    if clean_points:
+        lines.append("Key highlights:\n" + "\n".join(f"- {pt}" for pt in clean_points))
+    visual_style = (
+        str(style).strip()
+        if style and style.strip()
+        else "clean dark navy financial editorial layout, subtle gold & cyan data grid accents, generous whitespace, legible typography, no cluttered watermarks"
+    )
+    lines.append(f"Visual style: {visual_style}")
+    prompt = "\n".join(lines)
+
+    try:
+        interaction = sdk_client.interactions.create(
+            model=resolved_model,
+            input=prompt,
+            response_modalities=["text", "image"],
+            response_format={"type": "image", "aspect_ratio": ratio},
+            store=False,
+        )
+    except Exception as exc:
+        record_gemini_usage(
+            model=resolved_model,
+            feature="briefing_cover",
+            ok=False,
+            rate_limited=_is_rate_limit_error(exc),
+        )
+        raise GeminiAPIError(f"Gemini briefing cover generation failed: {exc}") from exc
+
+    inp_tok, out_tok, tot_tok = _extract_usage_tokens(interaction)
+    output_image = getattr(interaction, "output_image", None)
+    b64_data = str(_field(output_image, "data") or "").strip() if output_image is not None else ""
+    mime = str(_field(output_image, "mime_type") or "image/png").strip() if output_image is not None else "image/png"
+    if not b64_data:
+        record_gemini_usage(
+            model=resolved_model,
+            feature="briefing_cover",
+            ok=False,
+            input_tokens=inp_tok,
+            output_tokens=out_tok,
+            total_tokens=tot_tok,
+        )
+        raise GeminiAPIError("Gemini image generation returned no image data")
+
+    try:
+        raw_bytes = base64.b64decode(b64_data, validate=True)
+    except Exception as exc:
+        raise GeminiAPIError(f"Gemini returned invalid base64 image payload: {exc}") from exc
+
+    saved_path: str | None = None
+    if output_path is not None:
+        dest = Path(output_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(f".{dest.name}.tmp-{os.getpid()}")
+        tmp.write_bytes(raw_bytes)
+        tmp.replace(dest)
+        saved_path = str(dest)
+
+    record_gemini_usage(
+        model=resolved_model,
+        feature="briefing_cover",
+        ok=True,
+        input_tokens=inp_tok,
+        output_tokens=out_tok,
+        total_tokens=tot_tok,
+    )
+    return {
+        "model": resolved_model,
+        "mime_type": mime,
+        "aspect_ratio": ratio,
+        "image_base64": b64_data,
+        "data_url": f"data:{mime};base64,{b64_data}",
+        "bytes_size": len(raw_bytes),
+        "output_path": saved_path,
+        "caption": str(getattr(interaction, "output_text", None) or "").strip() or None,
+    }

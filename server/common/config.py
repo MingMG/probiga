@@ -52,6 +52,8 @@ class Settings(BaseSettings):
     gemini_tts_model: str = "gemini-3.8-flash-tts"
     gemini_tts_voice: str = "Kore"
     gemini_decision_model: str = "gemini-decision-1"
+    gemini_transcribe_model: str = "gemini-3.5-transcribe"
+    gemini_image_model: str = "gemini-nano-banana-2.1"
     gemini_timeout_seconds: int = 60
     gemini_daily_request_limit: int = 1000
     gemini_5h_request_limit: int = 200
@@ -316,6 +318,8 @@ def get_gemini_config() -> dict[str, str | int | bool | None]:
         "tts_model": (settings.gemini_tts_model or "").strip() or "gemini-3.8-flash-tts",
         "tts_voice": (settings.gemini_tts_voice or "").strip() or "Kore",
         "decision_model": (settings.gemini_decision_model or "").strip() or "gemini-decision-1",
+        "transcribe_model": (settings.gemini_transcribe_model or "").strip() or "gemini-3.5-transcribe",
+        "image_model": (settings.gemini_image_model or "").strip() or "gemini-nano-banana-2.1",
         "timeout_seconds": _bounded_int(
             settings.gemini_timeout_seconds,
             default=60,

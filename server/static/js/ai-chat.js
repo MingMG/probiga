@@ -13,6 +13,9 @@
   var bridgeDiagnostics = document.getElementById('bridgeDiagnostics');
   var jobs = new Map();
   var pollTimer = null;
+  var geminiMode = 'bridge';
+  var geminiLastInteractionId = null;
+  var localSeq = 0;
 
   function requestJson(url, options) {
     var init = Object.assign({
@@ -315,11 +318,171 @@
     });
   }
 
+  function submitGeminiStream(question) {
+    localSeq += 1;
+    var reqId = 'gemini-stream-' + Date.now() + '-' + localSeq;
+    var job = {
+      request_id: reqId,
+      channel: channel,
+      question: question,
+      status: 'processing',
+      provider_attempt: 'gemini_api',
+      source: 'gemini_api',
+      source_label: 'Gemini API（流式追问）',
+      answer: '',
+      created_at: new Date().toISOString()
+    };
+    var exchange = upsertJob(job, false);
+    var answerEl = exchange.querySelector('.answer-text');
+    answerEl.className = 'answer-text';
+    answerEl.textContent = '';
+    input.value = '';
+    resizeInput();
+    exchange.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    bridgeState.textContent = 'Gemini 正在流式生成回答……';
+
+    return fetch(API + '/gemini/stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream' },
+      cache: 'no-store',
+      body: JSON.stringify({
+        channel: channel,
+        question: question,
+        previous_interaction_id: geminiLastInteractionId
+      })
+    }).then(function (response) {
+      if (!response.ok) {
+        return response.json().catch(function () { return {}; }).then(function (d) {
+          throw new Error(d.detail || ('流式请求失败（' + response.status + '）'));
+        });
+      }
+      if (!response.body || typeof response.body.getReader !== 'function') {
+        throw new Error('当前浏览器不支持流式读取');
+      }
+      var reader = response.body.getReader();
+      var decoder = new TextDecoder('utf-8');
+      var buffer = '';
+
+      function handleLine(line) {
+        if (!line.startsWith('data:')) return;
+        var raw = line.slice(5).trim();
+        if (!raw) return;
+        var evt = JSON.parse(raw);
+        if (evt.type === 'start' && evt.interaction_id) {
+          geminiLastInteractionId = evt.interaction_id;
+        } else if (evt.type === 'delta' && evt.text) {
+          job.answer += evt.text;
+          answerEl.textContent = job.answer;
+        } else if (evt.type === 'done') {
+          if (evt.interaction_id) geminiLastInteractionId = evt.interaction_id;
+          job.answer = evt.text || job.answer;
+          job.status = 'completed';
+          job.completed_at = new Date().toISOString();
+          job.source_label = 'Gemini 流式 (' + (evt.model || 'gemini-4-hydrogen') + ')';
+          updateExchange(job, exchange);
+          setHeadline(job);
+        } else if (evt.type === 'error') {
+          throw new Error(evt.detail || 'Gemini 流式生成中断');
+        }
+      }
+
+      function pump() {
+        return reader.read().then(function (res) {
+          if (res.done) {
+            if (buffer.trim()) buffer.split('\n').forEach(handleLine);
+            if (job.status !== 'completed') {
+              job.status = job.answer ? 'completed' : 'failed';
+              job.completed_at = new Date().toISOString();
+              if (!job.answer) job.error_message = '未收到有效流式内容';
+              updateExchange(job, exchange);
+              setHeadline(job);
+            }
+            return;
+          }
+          buffer += decoder.decode(res.value, { stream: true });
+          var parts = buffer.split('\n');
+          buffer = parts.pop() || '';
+          parts.forEach(handleLine);
+          return pump();
+        });
+      }
+      return pump();
+    }).catch(function (error) {
+      job.status = 'failed';
+      job.error_message = error.message;
+      updateExchange(job, exchange);
+      setHeadline(job);
+    });
+  }
+
+  function submitQuantAssistant(question) {
+    localSeq += 1;
+    var reqId = 'gemini-tools-' + Date.now() + '-' + localSeq;
+    var job = {
+      request_id: reqId,
+      channel: channel,
+      question: question,
+      status: 'processing',
+      provider_attempt: 'gemini_api',
+      source: 'gemini_api',
+      source_label: 'Gemini 量化工具助手',
+      answer: '',
+      created_at: new Date().toISOString()
+    };
+    var exchange = upsertJob(job, false);
+    input.value = '';
+    resizeInput();
+    exchange.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    bridgeState.textContent = 'Gemini 正在调用 ProBigA 工具检索行情/知识库/日历……';
+
+    return requestJson(API + '/quant-assistant', {
+      method: 'POST',
+      body: JSON.stringify({
+        question: question,
+        previous_interaction_id: geminiLastInteractionId
+      })
+    }).then(function (data) {
+      var res = data.result || {};
+      if (res.interaction_id) geminiLastInteractionId = res.interaction_id;
+      var calls = Array.isArray(res.tool_calls) ? res.tool_calls : [];
+      var toolSummary = calls.length
+        ? ('【已调用工具】' + calls.map(function (c) { return c.name + (c.ok ? '✓' : '✗'); }).join('、') + '\n\n')
+        : '';
+      job.status = 'completed';
+      job.completed_at = new Date().toISOString();
+      job.source_label = 'Gemini 工具助手 (' + (res.model || 'gemini-4-hydrogen') + ')';
+      job.answer = toolSummary + (res.answer || '');
+      updateExchange(job, exchange);
+      setHeadline(job);
+    }).catch(function (error) {
+      job.status = 'failed';
+      job.error_message = error.message;
+      updateExchange(job, exchange);
+      setHeadline(job);
+    });
+  }
+
   form.addEventListener('submit', function (event) {
     event.preventDefault();
     var question = input.value;
     if (!question.trim() || sendButton.disabled) return;
     sendButton.disabled = true;
+
+    if (geminiMode === 'gemini_stream') {
+      submitGeminiStream(question).finally(function () {
+        sendButton.disabled = false;
+        input.focus();
+      });
+      return;
+    }
+    if (geminiMode === 'gemini_tools') {
+      submitQuantAssistant(question).finally(function () {
+        sendButton.disabled = false;
+        input.focus();
+      });
+      return;
+    }
+
     bridgeState.textContent = '正在提交问题……';
     requestJson(API + '/questions', {
       method: 'POST',
@@ -427,6 +590,37 @@
     card.className = 'gemini-usage-popover';
     card.hidden = true;
 
+    var modeSelect = document.createElement('select');
+    modeSelect.id = 'geminiChatMode';
+    modeSelect.className = 'gemini-usage-btn';
+    modeSelect.title = '切换回答模式';
+    [
+      ['bridge', '模式：默认桥接'],
+      ['gemini_stream', '模式：Gemini 流式追问'],
+      ['gemini_tools', '模式：Gemini 量化工具助手']
+    ].forEach(function (pair) {
+      var opt = document.createElement('option');
+      opt.value = pair[0];
+      opt.textContent = pair[1];
+      modeSelect.appendChild(opt);
+    });
+    modeSelect.addEventListener('change', function () {
+      geminiMode = modeSelect.value;
+    });
+
+    var resetBtn = document.createElement('button');
+    resetBtn.type = 'button';
+    resetBtn.id = 'geminiResetSessionBtn';
+    resetBtn.className = 'gemini-usage-btn';
+    resetBtn.textContent = '新对话';
+    resetBtn.title = '清空 Gemini 多轮上下文记忆';
+    resetBtn.addEventListener('click', function () {
+      geminiLastInteractionId = null;
+      bridgeState.textContent = '已重置 Gemini 多轮对话上下文';
+    });
+
+    wrap.appendChild(modeSelect);
+    wrap.appendChild(resetBtn);
     wrap.appendChild(btn);
     wrap.appendChild(card);
     anchor.appendChild(wrap);
