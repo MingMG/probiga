@@ -241,8 +241,8 @@ def test_strategy_performance_version_sqlite_and_mysql_sql():
         def execute(self, stmt, _params=None):
             sql = str(stmt)
             mysql_sqls.append(sql)
-            if "GROUP BY entity_key" in sql:
-                return _FakeRes([{"entity_key": "exp-1", "min_at": "2026-12-04 10:00:00", "max_at": "2026-12-04 10:05:00"}])
+            if "ORDER BY created_at DESC" in sql and "LIMIT 16" in sql:
+                return _FakeRes([{"entity_key": "exp-1", "created_at": "2026-12-04 10:05:00", "audit_id": "a1"}])
             if "COUNT(*)" in sql:
                 return _FakeRes(scalar_val=2)
             return _FakeRes([{"latest_at": "2026-12-04 10:05:00", "action": "DONE"}])
@@ -253,7 +253,7 @@ def test_strategy_performance_version_sqlite_and_mysql_sql():
 
     mv = strategy_performance.read_performance_version(_FakeEngine(), experiment_id="exp-1")
     assert mv["experiment_id"] == "exp-1"
-    assert any("FORCE INDEX (idx_strategy_governance_audit_entity)" in s for s in mysql_sqls)
+    assert any("FORCE INDEX (idx_strategy_governance_audit_type_created)" in s for s in mysql_sqls)
     assert any("COUNT(*)" in s and "entity_key=:key" in s for s in mysql_sqls)
 
 
