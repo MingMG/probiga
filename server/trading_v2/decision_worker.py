@@ -288,6 +288,38 @@ def run_daily_decision(
         target_date,
         sector_snapshot,
     )
+    if "QMT_DAILY_KLINE_NOT_ATTESTED" in blocked_capabilities:
+        # Post-2026-10-21 sessions are attested via qmt_datadir_daily_coverage
+        # full-market manifests rather than the legacy qmt_kline_attestation_run table.
+        try:
+            from server.common.qmt_datadir_daily_coverage import load_daily_manifest
+
+            manifest = load_daily_manifest(
+                engine,
+                target_date.isoformat(),
+                decision_known_at=decision_at,
+                verify_rows=True,
+            )
+        except Exception:
+            manifest = None
+        if manifest is not None:
+            runs = list(qmt_attestation.get("runs") or [])
+            runs.insert(0, {
+                "run_id": manifest.get("run_id") or "",
+                "status": "COMPLETED",
+                "start_date": target_date.isoformat(),
+                "end_date": target_date.isoformat(),
+                "coverage_pct": 100.0,
+                "source": "qmt_datadir_daily_coverage",
+            })
+            qmt_attestation = {**qmt_attestation, "runs": runs}
+            quality_status, blocked_capabilities = _data_quality(
+                legacy_snapshot,
+                qmt_attestation,
+                code_sha,
+                target_date,
+                sector_snapshot,
+            )
     source_manifest = {
         "decision_at": decision_at.isoformat(sep=" ", timespec="seconds"),
         "available_at_rule": "available_at <= decision_at",

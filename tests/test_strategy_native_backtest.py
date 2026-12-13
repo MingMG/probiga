@@ -773,3 +773,41 @@ def test_reconcile_native_corporate_action_nav_none_reports_data_blocked_not_rec
     failed = reconcile_native(broken, prices)
     assert failed["status"] == "FAILED"
     assert any(diff["check"] == "NAV" and diff["difference_cny"] is None for diff in failed["differences"])
+
+
+def test_append_state_shares_transaction_and_survives_orphaned_seq_member(monkeypatch):
+    from server.common.formal_analysis_store import FormalAnalysisStore, MEMBER_TABLE
+    from server.db.formal_analysis_schema import privileged_migrate_formal_analysis_schema
+    from server.engine import strategy_governance
+
+    engine = create_engine("sqlite://")
+    privileged_migrate_formal_analysis_schema(engine)
+    recorded = []
+    monkeypatch.setattr(strategy_governance, "_append_audit_connection", lambda _c, **kw: recorded.append(kw))
+
+    run_id = "f" * 64
+    # Pre-seed an orphaned seq_00000001 member left by a rolled-back commit.
+    FormalAnalysisStore(engine).put(run_id, "native_replay_state_v1", "seq_00000001", {"stale": True})
+
+    state = {
+        "schema": native.SCHEMA, "run_id": run_id, "job_id": "job-1", "status": "RUNNING",
+        "phase": "PREPARE", "checkpoint_sequence": 1, "completed_units": 1, "total_units": 10,
+        "current_unit": "PLAN", "updated_at": "2026-12-14T07:30:00+08:00",
+    }
+    # If the caller transaction rolls back, no new member row is left behind.
+    try:
+        with engine.begin() as conn:
+            native._append_state(conn, state)
+            raise RuntimeError("simulate rollback")
+    except RuntimeError:
+        pass
+    with engine.connect() as conn:
+        count_after_rb = conn.execute(text(f"SELECT COUNT(*) FROM {MEMBER_TABLE}")).scalar_one()
+    assert count_after_rb == 1
+
+    # Retrying with a new updated_at succeeds despite the orphaned seq_00000001 row.
+    state2 = {**state, "updated_at": "2026-12-14T07:31:00+08:00"}
+    with engine.begin() as conn:
+        native._append_state(conn, state2)
+    assert recorded[-1]["after"]["_state_artifact_sha256"]
+    engine.dispose()
