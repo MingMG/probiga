@@ -21,13 +21,12 @@ const navigation=[
  ['资金与龙虎榜',[['capital','个股资金'],['broad-etf-flow','宽基 ETF 资金'],['mainforce','主力行为'],['alist','龙虎榜']]],
  ['个股与自选',[['stock-list','全市场股票'],['portfolio','自选股'],['strong','强势股'],['fused','个股热榜']]],
  ['资讯公告与事件',[['news','财经快讯'],['notice','个股公告'],['research-radar','研报雷达'],['commentary','股评监控']]],
- ['选股与交易计划',[['daily-pool','每日研究票池'],['trading-v3-candidates','策略选股结果'],['trading-v3-overview','今日策略'],['recommended','AI 研究建议'],['screen','条件选股（研究）'],['jq-picks','聚宽策略']]],
- ['策略研究与回测',[['strategy-center','策略研究与竞技'],['strategy-backtest','策略回测'],['trading-v3-hypotheses','连续跟踪'],['quant-workbench','量化工作台']]],
+ ['选股与策略',[['strategy-today','今天看什么'],['screen','自己选股'],['strategy-center','策略灵不灵']]],
  ['持仓与模拟执行',[['trading-v3-positions','我的持仓'],['sim-trade','旧模拟盘（可操作）'],['qmt-strategy-results','QMT每日模拟']]],
  ['复盘、早报与日志',[['review','每日复盘与早报']]],
  ['AI 问答',[['ai-stock','股票问答'],['ai-general','通用问答']]],
  ['数据中心',[['datasource','数据获取监控']]],
- ['调度、权限与部署',[['scheduler','调度管理']]]
+ ['调度、权限与部署',[['scheduler','调度管理'],['quant-workbench','量化工作台']]]
 ];
 async function assertNavigation(page,expected){
  const groups=await page.locator('#sidebar .sidebar-group').evaluateAll(nodes=>nodes.map(group=>({
@@ -40,7 +39,7 @@ async function assertNavigation(page,expected){
   for(let j=0;j<expected[i][1].length;j++)assert.ok(groups[i].items[j].text.endsWith(expected[i][1][j][1]),groups[i].items[j].text+' should retain '+expected[i][1][j][1]);
  }
  const ids=groups.flatMap(group=>group.items.map(item=>item.id));assert.equal(new Set(ids).size,ids.length);
- for(const view of ['overview','positions','candidates','intraday','hypotheses']){
+ for(const view of ['positions','intraday']){
   const item=page.locator('#sidebar [data-tab="trading-v3-'+view+'"]');
   assert.equal(await item.getAttribute('data-trading-view'),view);assert.equal(await item.getAttribute('data-module-page'),'v3');
  }
