@@ -1945,3 +1945,52 @@ def test_v3_research_api_does_not_label_hypothesis_or_target_as_buy():
     assert target["display_action"] == "WATCH"
     assert target["decision_scope"] == "RESEARCH_ONLY"
     assert target["new_buy_eligible"] is False
+
+
+def test_readiness_uses_privileged_trigger_seal_in_production(monkeypatch):
+    from contextlib import nullcontext
+    from server.engine import strategy_governance
+
+    class DummyEngine:
+        def connect(self):
+            return nullcontext(object())
+
+    class DummyRepo:
+        engine = DummyEngine()
+
+        def table_readiness(self):
+            return {"st_execution_plan_v3": True, "st_trade_account_v2": True}
+
+        def production_column_readiness(self):
+            return {"col": True}
+
+        def real_trading_guard_readiness(self):
+            # Least-privilege MySQL user sees 0 rows in information_schema.TRIGGERS.
+            return {name: False for name in trading_v3._DAILY_REAL_TRADING_GUARDS}
+
+        def active_calibrations(self):
+            return {}
+
+        def latest_horizon_research(self):
+            return None
+
+    from server.api.routers import trading_v2
+
+    monkeypatch.setenv("PROBIGA_DEPLOYMENT_MODE", "production")
+    monkeypatch.setattr(trading_v3, "_repo", DummyRepo)
+    monkeypatch.setattr(trading_v3, "strategy_governance_database_deferred", lambda: False)
+    monkeypatch.setattr(trading_v2, "readiness", lambda: {"data": {"paper_ready": True, "paper_blocks": []}})
+    monkeypatch.setattr(
+        strategy_governance,
+        "validate_privileged_trigger_migration_seal",
+        lambda _conn: {"attested_build_sha": "a" * 40, "trigger_inventory_contract_hash": "b" * 64},
+    )
+    payload = trading_v3.readiness()["data"]
+    assert "REAL_TRADING_DATABASE_GUARD_MISSING" not in payload["blocks"]
+
+    def _fail_seal(_conn):
+        raise RuntimeError("seal invalid")
+
+    monkeypatch.setattr(strategy_governance, "validate_privileged_trigger_migration_seal", _fail_seal)
+    failed = trading_v3.readiness()["data"]
+    assert "REAL_TRADING_DATABASE_GUARD_MISSING" in failed["blocks"]
