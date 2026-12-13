@@ -12933,7 +12933,17 @@ def run_scheduler_forever(
         runtime["poll_seconds"],
     )
     if _scheduler_executor_role("standalone") != "qmt_windows_edge":
+        prep_stop = stop_event if stop_event is not None else threading.Event()
+        def _qmt_input_prep_loop() -> None:
+            from server.api.qmt_strategy_results import drain_pending_preparations
+            while not prep_stop.wait(5.0):
+                try:
+                    drain_pending_preparations(limit=1)
+                except Exception as exc:
+                    logger.warning("QMT input preparation drain error: %s", exc)
+        threading.Thread(target=_qmt_input_prep_loop, name="qmt-input-prep-drain", daemon=True).start()
         _check_and_run_tasks(mode="standalone", stop_event=stop_event)
+        prep_stop.set()
         return
     owner_stop = stop_event if stop_event is not None else threading.Event()
     with _windows_scheduler_lease_lock:

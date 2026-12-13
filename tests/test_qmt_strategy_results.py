@@ -451,6 +451,22 @@ def test_preparation_poll_rejects_binding_scalar_tampering(database, monkeypatch
         service.prepare_strategy_inputs(request_payload())
 
 
+def test_web_process_delegates_preparation_to_standalone_scheduler(database, monkeypatch):
+    deferred = DeferredExecutor()
+    monkeypatch.setattr(service, "_PREPARE_EXECUTOR", deferred)
+    monkeypatch.setenv("API_EMBEDDED_SCHEDULER_ENABLED", "false")
+    monkeypatch.delenv("PROBIGA_SCHEDULER_EXECUTOR_ROLE", raising=False)
+    queued = service.prepare_strategy_inputs(request_payload())
+    assert queued["status"] == "QUEUED"
+    assert len(deferred.calls) == 0, "probiga.service must not run prepare_inputs in-process"
+    assert service.drain_pending_preparations(database, limit=1) == 1
+    assert len(deferred.calls) == 1
+    fn, args = deferred.calls.pop(0)
+    fn(*args)
+    issued = service.prepare_strategy_inputs(request_payload())
+    assert issued["status"] == "ISSUED"
+
+
 def test_default_date_comes_from_authoritative_calendar_not_latest_rows(database):
     issued = issue("")
     assert issued["trade_date"] == TARGET
