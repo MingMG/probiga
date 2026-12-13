@@ -269,8 +269,14 @@ def _append_state(connection,state,events=()):
         or sa_inspect(connection).has_table('st_formal_analysis_artifact')
     )
     if use_external:
-        state_digest = FormalAnalysisStore(connection.engine).put(
-            state['run_id'], 'native_replay_state_v1', f"seq_{int(state['checkpoint_sequence']):08d}", state,
+        from server.common.daily_delivery_control import canonical_sha256
+
+        # Share the caller's transaction so rollbacks never leave orphaned
+        # checkpoint members, and suffix with content digest so pre-existing
+        # orphaned seq_XXXXXXXX rows cannot wedge retries forever.
+        member_key = f"seq_{int(state['checkpoint_sequence']):08d}_{canonical_sha256(state)[:12]}"
+        state_digest = FormalAnalysisStore(connection).put(
+            state['run_id'], 'native_replay_state_v1', member_key, state,
         )
         stored_after = {
             'schema': SCHEMA,
