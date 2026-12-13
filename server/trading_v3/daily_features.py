@@ -980,8 +980,25 @@ def build_daily_feature_universe(
             raise ValueError('PIT_DAILY_FEATURE_SNAPSHOT_DIFFERS')
         common_cutoff=dict(fact_inputs.cutoff)
     elif context_cutoff_at is not None:
+        from sqlalchemy import inspect as sa_inspect
+        from server.common.daily_delivery_control import (
+            ATTEMPT_TABLE, SESSION_TABLE, select_frozen_initial_announcement_source,
+        )
+        from server.common.pit_facts import resolve_strategy_fact_cutoffs
         finances,events=[],[]
-        common_cutoff = resolve_common_fact_cutoff(
+        initial_announcement = None
+        inspector = sa_inspect(primary_engine)
+        if inspector.has_table(ATTEMPT_TABLE) and inspector.has_table(SESSION_TABLE):
+            initial_announcement = select_frozen_initial_announcement_source(
+                primary_engine, trade_date=as_of.isoformat(), decision_at=context_cutoff_at,
+                require_initial_slot=False,
+            )
+        resolve_cutoffs = (
+            resolve_strategy_fact_cutoffs
+            if initial_announcement is not None
+            else resolve_common_fact_cutoff
+        )
+        common_cutoff = resolve_cutoffs(
             primary_engine,
             codes=list(state['base']),
             decision_at=context_cutoff_at,
@@ -991,6 +1008,9 @@ def build_daily_feature_universe(
             event_end_date=as_of,
             require_qmt_event_batch=True,
             capture_finance_selection=finances.append,capture_historical_selection=events.append,
+            **({"required_initial_announcement": initial_announcement,
+                "require_initial_announcement_slot": False}
+               if initial_announcement is not None else {}),
         )
         if common_cutoff.get('status')==PIT_AVAILABLE:
             if len(finances)!=1 or len(events)!=1:raise ValueError('PIT_DAILY_FEATURE_SNAPSHOT_INCOMPLETE')

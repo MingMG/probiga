@@ -568,3 +568,12 @@ def test_preparation_explicit_replay_uses_historical_cutoff_even_for_latest_clos
     assert value["mode"] == "REPLAY"
     assert value["decision_at"] == TARGET + "T23:59:59"
     assert [cutoff.isoformat() for cutoff in cutoffs] == [TARGET + "T23:59:59"] * 2
+
+
+def test_snapshot_budget_exceeded_records_specific_error_code(database, monkeypatch):
+    assert service._MAX_SNAPSHOT_BYTES == 128 * 1024 * 1024
+    monkeypatch.setattr(service, "_MAX_SNAPSHOT_BYTES", 64)
+    res = service.prepare_strategy_inputs(request_payload("4" * 32))
+    assert res["status"] == "FAILED"
+    assert res["error_code"] == "INPUT_SNAPSHOT_TOO_LARGE"
+    assert "超过单次上限" in res["reason"]
