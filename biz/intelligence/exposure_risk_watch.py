@@ -814,6 +814,41 @@ def run_exposure_event_risk_watch(
         )
         if rebuilt_root != batch_root_hash:
             raise ExposureRiskWatchError("checkpoint", "PREPARED_ROOT_DRIFT")
+        # Reseal an uncommitted retry if another writer already recorded a later
+        # known_at, preserving strict st_pit_source_coverage monotonicity.
+        reseal = False
+        with engine.connect() as connection:
+            newer_known = connection.execute(text("""
+                SELECT 1 FROM st_pit_source_coverage
+                WHERE fact_kind='event' AND source=:source
+                  AND watermark_kind='QUERY_CUTOFF' AND known_at > :received_at
+                LIMIT 1
+            """), {"source": CNINFO_EVENT_SOURCE, "received_at": received_at}).first()
+            if newer_known is not None:
+                committed = connection.execute(text("""
+                    SELECT 1 FROM st_pit_source_coverage
+                    WHERE fact_kind='event' AND source=:source AND batch_id=:batch_id
+                    LIMIT 1
+                """), {"source": CNINFO_EVENT_SOURCE, "batch_id": batch_id}).first()
+                reseal = committed is None
+        if reseal:
+            received_at = _now_shanghai(now_fn())
+            if received_at > deadline_at:
+                raise ExposureRiskWatchError("capture", "CAPTURE_DEADLINE_EXPIRED")
+            batch_root_hash, entries = _build_batch_root(
+                batch_id=batch_id,
+                fact_cutoff_at=fact_cutoff,
+                received_at=received_at,
+                window_start=window_start,
+                catalog=catalog,
+                results=results,
+                receipts=receipts,
+                scope=scope,
+            )
+            checkpoint.prepare_publish(
+                batch_root_hash=batch_root_hash,
+                received_at=received_at,
+            )
 
     check_stage("database_publish_start")
     try:

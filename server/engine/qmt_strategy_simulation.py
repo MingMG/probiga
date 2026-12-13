@@ -232,27 +232,51 @@ def _require_target_daily_truth(engine: Any, target: str, decision_at: datetime,
 
 def _prepare_v2(engine: Any, target: str, decision_at: datetime) -> dict[str, Any]:
     import pandas as pd
+    from sqlalchemy import inspect as sa_inspect
     from biz.analysis import sync_analysis_fast as production
-    from server.common.pit_facts import PIT_AVAILABLE, resolve_common_fact_cutoff
+    from server.common.daily_delivery_control import (
+        ATTEMPT_TABLE, SESSION_TABLE, select_frozen_initial_announcement_source,
+    )
+    from server.common.pit_facts import (
+        PIT_AVAILABLE, resolve_common_fact_cutoff, resolve_strategy_fact_cutoffs,
+    )
 
     _require_target_daily_truth(engine, target, decision_at, "V2_PRIMARY")
     kline = production.load_kline_features(engine, target, decision_known_at=decision_at)
     if kline.empty:
         raise RuntimeError("DATA_BLOCKED: target-date QMT daily universe is empty")
     codes = sorted(kline["stock_code"].astype(str).str.zfill(6).unique())
-    cutoff = resolve_common_fact_cutoff(
+    initial_announcement = None
+    inspector = sa_inspect(engine)
+    if inspector.has_table(ATTEMPT_TABLE) and inspector.has_table(SESSION_TABLE):
+        initial_announcement = select_frozen_initial_announcement_source(
+            engine, trade_date=target, decision_at=decision_at,
+            require_initial_slot=False,
+        )
+    resolve_cutoffs = (
+        resolve_strategy_fact_cutoffs
+        if initial_announcement is not None
+        else resolve_common_fact_cutoff
+    )
+    cutoff = resolve_cutoffs(
         engine, codes=codes, decision_at=decision_at,
         finance_start_date="1900-01-01", finance_end_date=target,
         event_start_date=date.fromisoformat(target) - timedelta(days=14),
         event_end_date=target, require_qmt_event_batch=True,
+        **({"required_initial_announcement": initial_announcement,
+            "require_initial_announcement_slot": False}
+           if initial_announcement is not None else {}),
     )
     if cutoff.get("status") != PIT_AVAILABLE:
         raise RuntimeError("ANALYSIS_INPUT_BATCH_BLOCKED: " + str(
             cutoff.get("reason") or "PIT_INPUT_BATCH_UNAVAILABLE"))
     fact_cutoff = cutoff["fact_cutoff_at"]
+    source_cutoffs = cutoff.get("source_cutoff_at") or {}
+    finance_cutoff = source_cutoffs.get("finance", fact_cutoff)
+    event_cutoff = source_cutoffs.get("event", fact_cutoff)
     finance = production.load_finance(
         engine, target, decision_at=decision_at,
-        fact_cutoff_at=fact_cutoff, stock_codes=codes,
+        fact_cutoff_at=finance_cutoff, stock_codes=codes,
     )
     for field in ("pit_common_cutoff_status", "pit_common_cutoff_reason",
                   "pit_common_receipt_root_hash"):
@@ -277,7 +301,7 @@ def _prepare_v2(engine: Any, target: str, decision_at: datetime) -> dict[str, An
     hot, hot_date = production.load_hot_rank(engine, target, decision_at=decision_at)
     notices = production.load_notice_features(
         engine, target, decision_at=decision_at,
-        fact_cutoff_at=fact_cutoff, stock_codes=codes,
+        fact_cutoff_at=event_cutoff, stock_codes=codes,
     )
     notices = production.merge_event_features(notices, pd.DataFrame({"stock_code": []}))
     sector = production.load_sector_rotation_features(engine, target, decision_known_at=decision_at)

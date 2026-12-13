@@ -43,7 +43,7 @@ _UID = re.compile(r"[0-9a-f]{32}\Z")
 _CODE = re.compile(r"[0-9]{6}\Z")
 _SAFE = {"simulation_only": True, "real_order_allowed": False,
          "automatic_real_order_submission": False, "real_order_authority": False}
-_MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024
+_MAX_SNAPSHOT_BYTES = 128 * 1024 * 1024
 _LOGGER = logging.getLogger(__name__)
 _ROOT = Path(__file__).resolve().parents[2]
 _PREPARE_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="qmt-input-prepare")
@@ -290,6 +290,7 @@ def _job_response(engine: Any, request_id: str) -> dict[str, Any]:
 def _preparation_reason(job: Mapping[str, Any]) -> str:
     reasons = {"CLOSED_SESSION_ROLLOVER": "固定交易日已跨越下一收盘会话；须新建请求，不会改用新日期",
                "INPUT_PREPARATION_FAILED": "策略事实输入准备失败；本请求失败记录保留，可新建请求重试",
+               "INPUT_SNAPSHOT_TOO_LARGE": "策略事实输入快照超过单次上限；本请求失败记录保留",
                "WINDOWS_RELEASE_CHANGED": "准备请求所属Windows版本已变化；须使用当前版本新建请求"}
     return reasons.get(job["error_code"], "策略事实输入已发出" if job["status"] == "ISSUED" else "策略事实输入排队或准备中")
 
@@ -404,8 +405,11 @@ def _run_preparation(engine: Any, request_id: str, token: str) -> None:
             _publish_preparation(engine, job, token, snapshot)
     except Exception as exc:
         _LOGGER.warning("QMT input preparation failed: exception_type=%s", type(exc).__name__)
+        code = "INPUT_SNAPSHOT_TOO_LARGE" if (
+            isinstance(exc, QmtStrategyResultError) and "exceeds the result budget" in str(exc)
+        ) else "INPUT_PREPARATION_FAILED"
         try:
-            _fail_preparation(engine, request_id, token, "INPUT_PREPARATION_FAILED")
+            _fail_preparation(engine, request_id, token, code)
         except Exception as failed:
             _LOGGER.warning("QMT input failure record unavailable: exception_type=%s", type(failed).__name__)
     finally:
