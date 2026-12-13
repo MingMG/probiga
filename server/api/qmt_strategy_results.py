@@ -9,6 +9,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
+import os
 import re
 import uuid
 from pathlib import Path
@@ -49,6 +50,15 @@ _PREPARE_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="qmt-in
 _PREPARE_SLOTS = BoundedSemaphore(2)
 _LEASE_SECONDS = 120
 _HEARTBEAT_SECONDS = 20
+
+
+def _web_process_delegates_preparation() -> bool:
+    """In production probiga.service (embedded scheduler disabled), never run heavy
+    full-market fact preparation inside the 1.1G web process; probiga-scheduler.service
+    drains st_qmt_strategy_input_job with its 1.7G budget instead."""
+    embedded = str(os.environ.get("API_EMBEDDED_SCHEDULER_ENABLED") or "").strip().lower()
+    role = str(os.environ.get("PROBIGA_SCHEDULER_EXECUTOR_ROLE") or "").strip().lower()
+    return embedded in {"0", "false", "no", "off"} and role != "linux_standalone"
 
 
 class QmtStrategyResultError(ValueError):
@@ -292,10 +302,12 @@ def _preparation_summary(job: Mapping[str, Any]) -> dict[str, Any]:
             "lease_stale": bool(job["status"] == "PREPARING" and job["lease_expires_at"] <= _now().replace(tzinfo=None)), **_SAFE}
 
 
-def _start_preparation(engine: Any, job: Mapping[str, Any]) -> None:
+def _start_preparation(engine: Any, job: Mapping[str, Any], *, from_scheduler: bool = False) -> bool:
     """A database CAS plus local capacity prevents an unbounded web queue."""
+    if not from_scheduler and _web_process_delegates_preparation():
+        return False
     if job["status"] not in {"QUEUED", "PREPARING"} or not _PREPARE_SLOTS.acquire(blocking=False):
-        return
+        return False
     token, current = uuid.uuid4().hex, _now().replace(tzinfo=None)
     try:
         with engine.begin() as connection:
@@ -307,11 +319,34 @@ def _start_preparation(engine: Any, job: Mapping[str, Any]) -> None:
                      updated_at=current, attempt_count=JOBS.c.attempt_count + 1, error_code=None)).rowcount
         if not claimed:
             _PREPARE_SLOTS.release()
-            return
+            return False
         _PREPARE_EXECUTOR.submit(_run_preparation, engine, job["request_id"], token)
+        return True
     except Exception:
         _PREPARE_SLOTS.release()
         raise
+
+
+def drain_pending_preparations(engine: Any = None, *, limit: int = 1) -> int:
+    """Claim and run queued or lease-expired QMT preparation jobs in probiga-scheduler.service."""
+    target_engine = engine if engine is not None else get_engine()
+    current = _now().replace(tzinfo=None)
+    with target_engine.connect() as connection:
+        rows = connection.execute(
+            select(JOBS)
+            .where(or_(JOBS.c.status == "QUEUED", and_(JOBS.c.status == "PREPARING", JOBS.c.lease_expires_at <= current)))
+            .order_by(JOBS.c.created_at.asc())
+            .limit(max(1, int(limit)))
+        ).mappings().all()
+    started = 0
+    for row in rows:
+        try:
+            _read_job(row)
+        except QmtStrategyResultError:
+            continue
+        if _start_preparation(target_engine, row, from_scheduler=True):
+            started += 1
+    return started
 
 
 def _lease_predicate(request_id: str, token: str, current: datetime):
