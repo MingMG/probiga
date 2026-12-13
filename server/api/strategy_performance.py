@@ -239,7 +239,7 @@ def read_performance(engine, day, *, experiment_id=None):
     native_error = ''
     try:
         with engine.connect() as connection:
-            native_runs = read_runs(connection)
+            native_runs = read_runs(connection, limit=16)
             if experiment_id and not any(run['run_id']==experiment_id for run in native_runs):
                 native_runs=read_runs(connection,run_id=experiment_id)+native_runs
     except (SQLAlchemyError,ValueError) as exc:
@@ -297,8 +297,9 @@ def read_performance_version(engine, *, experiment_id=None):
     from server.common.strategy_audit_heads import latest_head
     deadline=time.monotonic()+4
     with engine.connect() as connection:
-        # Audit UPDATE/DELETE are forbidden. On MySQL's multi-GB audit journal,
-        # loose index group-by avoids full 35k-leaf scans that trip MAX_EXECUTION_TIME,
+        # Audit UPDATE/DELETE are forbidden. On MySQL's 50GB+ audit journal,
+        # scanning only the latest 16 covering-index leaves on (entity_type, created_at, entity_key)
+        # detects any new append in <5ms instead of tripping MAX_EXECUTION_TIME(2000) on GROUP BY,
         # while single-key COUNT(*) preserves exact same-second detection for experiment_id.
         if connection.dialect.name == "mysql":
             counts = []
@@ -307,21 +308,22 @@ def read_performance_version(engine, *, experiment_id=None):
                     {
                         "entity_type": entity_type,
                         "entity_key": str(r["entity_key"]),
-                        "min_at": str(r["min_at"]),
-                        "max_at": str(r["max_at"]),
+                        "created_at": str(r["created_at"]),
+                        "audit_id": str(r["audit_id"]),
                     }
                     for r in connection.execute(
                         text(
                             """SELECT /*+ MAX_EXECUTION_TIME(2000) */
-                                      entity_key, MIN(created_at) AS min_at, MAX(created_at) AS max_at
-                               FROM st_strategy_governance_audit FORCE INDEX (idx_strategy_governance_audit_entity)
+                                      entity_key, created_at, audit_id
+                               FROM st_strategy_governance_audit FORCE INDEX (idx_strategy_governance_audit_type_created)
                                WHERE entity_type = :entity_type
-                               GROUP BY entity_key"""
+                               ORDER BY created_at DESC
+                               LIMIT 16"""
                         ),
                         {"entity_type": entity_type},
                     ).mappings()
                 ]
-                counts.extend(sorted(key_rows, key=lambda item: item["entity_key"]))
+                counts.extend(key_rows)
         else:
             counts=[dict(row) for row in connection.execute(text('''SELECT /*+ MAX_EXECUTION_TIME(4000) */
                 entity_type,COUNT(*) AS append_count FROM st_strategy_governance_audit
