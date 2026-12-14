@@ -7537,6 +7537,11 @@ class PortfolioTransact(BaseModel):
     shares: int = 0
 
 
+class PortfolioCashUpdate(BaseModel):
+    available_cash_yuan: float | None = None
+    note: str = ""
+
+
 def _ensure_portfolio_trans_log_table():
     """Compatibility boundary: validate the prepared schema without DDL."""
 
@@ -9308,6 +9313,10 @@ def _build_portfolio_snapshot(*, force_live: bool = False) -> dict:
     if portfolio_mode == "post_close":
         _attach_verified_display_bars(rows, close_trade_date)
 
+    from server.common.account_cash import read_account_cash
+
+    cash_info = read_account_cash()
+
     return {
         "data": rows,
         "total": len(rows),
@@ -9315,6 +9324,8 @@ def _build_portfolio_snapshot(*, force_live: bool = False) -> dict:
             "holding_count": holding_count,
             "total_hold_profit": round(total_hold_profit, 2),
             "today_hold_profit": round(today_hold_profit, 2),
+            "available_cash_yuan": cash_info.get("available_cash_yuan"),
+            "available_cash_source": cash_info.get("source"),
             "today_open_count": today_open_count,
             "today_cleared_count": today_cleared_count,
             "quote_source": (
@@ -9510,6 +9521,27 @@ def _invalidate_market_runtime_caches() -> None:
 def portfolio_list():
     """持仓列表（带实时行情）"""
     return _get_portfolio_snapshot(live_mode=False)
+
+
+@router.get("/portfolio/cash")
+def portfolio_get_cash():
+    """读取用户录入的券商可用资金（零DDL文件持久化，供复盘硬卡名额使用）"""
+    from server.common.account_cash import read_account_cash
+
+    return {"status": "ok", **read_account_cash()}
+
+
+@router.post("/portfolio/cash")
+def portfolio_set_cash(body: PortfolioCashUpdate):
+    """更新或清除用户录入的券商可用资金"""
+    from server.common.account_cash import write_account_cash
+
+    try:
+        saved = write_account_cash(body.available_cash_yuan, note=body.note)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    _invalidate_portfolio_snapshot_cache()
+    return {"status": "ok", **saved}
 
 
 @router.get("/portfolio/codes")

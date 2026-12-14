@@ -69,7 +69,7 @@ def _create_sqlite_fixture(*, include_formal_signals: bool = True):
         conn.execute(text("""
             CREATE TABLE st_screener_candidate_pool (
                 stock_code TEXT, stock_name TEXT, source TEXT, screen_name TEXT,
-                score REAL, as_of_date TEXT, status TEXT, reason TEXT
+                score REAL, as_of_date TEXT, status TEXT, reason TEXT, payload_json TEXT
             )
         """))
         conn.execute(text("""
@@ -141,12 +141,12 @@ def _create_sqlite_fixture(*, include_formal_signals: bool = True):
             # Formal daily pool mechanically picks 比亚迪 (pre-empted!), 汇川技术, 中国西电, 电科网安
             conn.execute(text("""
                 INSERT INTO st_screener_candidate_pool VALUES
-                ('002594', '比亚迪', 'daily_pool', 'close_strength_liquidity', 0.82, '2026-12-14', 'PUBLISHED', '涨幅5.17%'),
-                ('002268', '电科网安', 'daily_pool', 'close_strength_liquidity', 0.79, '2026-12-14', 'PUBLISHED', '涨幅4.68%'),
-                ('300124', '汇川技术', 'daily_pool', 'close_strength_liquidity', 0.69, '2026-12-14', 'PUBLISHED', '涨幅3.63%'),
-                ('601179', '中国西电', 'daily_pool', 'close_strength_liquidity', 0.65, '2026-12-14', 'PUBLISHED', '涨幅3.14%'),
-                ('600839', '四川长虹', 'daily_pool', 'close_strength_liquidity', 0.50, '2026-12-14', 'PUBLISHED', '测试核按钮否决'),
-                ('600089', '特变电工', 'daily_pool', 'close_strength_liquidity', 0.99, '2026-12-15', 'PUBLISHED', '未来日禁止泄漏')
+                ('002594', '比亚迪', 'daily_pool', 'close_strength_liquidity', 0.82, '2026-12-14', 'PUBLISHED', '涨幅5.17%', '{}'),
+                ('002268', '电科网安', 'daily_pool', 'close_strength_liquidity', 0.79, '2026-12-14', 'PUBLISHED', '涨幅4.68%', '{}'),
+                ('300124', '汇川技术', 'daily_pool', 'close_strength_liquidity', 0.69, '2026-12-14', 'PUBLISHED', '涨幅3.63%', '{}'),
+                ('601179', '中国西电', 'daily_pool', 'close_strength_liquidity', 0.65, '2026-12-14', 'PUBLISHED', '涨幅3.14%', '{}'),
+                ('600839', '四川长虹', 'daily_pool', 'close_strength_liquidity', 0.50, '2026-12-14', 'PUBLISHED', '测试核按钮否决', '{}'),
+                ('600089', '特变电工', 'daily_pool', 'close_strength_liquidity', 0.99, '2026-12-15', 'PUBLISHED', '未来日禁止泄漏', '{}')
             """))
 
         base_dt = date(2026, 12, 14)
@@ -262,8 +262,44 @@ def test_single_source_strategy_vetting_hard_slot_cap_and_scouting_isolation(mon
     md = render_tactical_review_markdown(res)
     assert "正式策略信号复盘审查与账户硬卡名额" in md
     assert "🚫 否决" in md
-    assert "非策略盘面生态侦察与策略孵化区（⚠️ 仅看不买 · 0 正式开仓授权）" in md
+    assert "非策略盘面生态侦察与回测拦截观察区（⚠️ 仅看不买 · 0 正式开仓授权）" in md
     assert COMPLIANCE_NOTE in md
+
+
+def test_low_chase_coil_tier1_backtest_watch_quarantine_and_saved_cash_file(tmp_path, monkeypatch):
+    from server.common.account_cash import write_account_cash
+
+    monkeypatch.delenv("PROBIGA_ACCOUNT_CASH", raising=False)
+    cash_file = tmp_path / "cash.json"
+    monkeypatch.setenv("PROBIGA_ACCOUNT_CASH_PATH", str(cash_file))
+    write_account_cash(47200.0)
+
+    eng = _create_sqlite_fixture(include_formal_signals=False)
+    with eng.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO st_screener_candidate_pool VALUES "
+                "('300124', '汇川技术', 'low_chase_coil_flow', 'low_chase_coil_flow', 0.76, '2026-12-14', 'PUBLISHED', '低位温和吸筹', '{}'),"
+                "('000158', '常山北明', 'capacity_hugging_live', 'capacity_hugging_live', 0.88, '2026-12-14', 'BACKTEST_WATCH', '容量抱团', '{}')"
+            )
+        )
+
+    res = build_tactical_review(eng, "2026-12-14")
+    assert res["holdings_review"]["cash_source"] == "saved_account_cash"
+    assert res["holdings_review"]["cash_yuan"] == 47200.0
+    vet = res["strategy_vetting"]
+    assert vet["slot_budget"]["max_new_slots"] == 1
+    assert vet["source_status"]["low_chase_coil_flow"]["count"] == 1
+    assert [x["stock_code"] for x in vet["approved_executable"]] == ["300124"]
+    assert "低位温和吸筹策略(OOS+1.25%):low_chase_coil_flow" in vet["approved_executable"][0]["sources"]
+
+    # BACKTEST_WATCH must NEVER enter approved_executable, and MUST render explicit OOS warning in Section 5!
+    bt_watch = res["ecology_scouting"]["backtest_failed_watch"]
+    assert [x["stock_code"] for x in bt_watch] == ["000158"]
+    assert bt_watch[0]["oos_net_return_pct"] == -22.86
+    md = res["markdown"]
+    assert "回测拦截·缩量容量抱团活口" in md
+    assert "-22.86%" in md
 
 
 def test_ample_cash_allows_dual_track_two_slots_and_empty_formal_pool_gives_zero_buys(monkeypatch):

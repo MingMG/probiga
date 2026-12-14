@@ -315,6 +315,31 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                     candidates=candidates,
                 )
             )
+        short_term_strategies = None
+        if not args.dry_run and hasattr(engine, "connect"):
+            try:
+                from server.engine.short_term_strategies import (
+                    persist_short_term_strategy_pool,
+                    select_short_term_pool_for_date,
+                )
+
+                st_picks = select_short_term_pool_for_date(
+                    engine,
+                    data_date.isoformat(),
+                    flow_by_code=flow or None,
+                )
+                short_term_strategies = persist_short_term_strategy_pool(
+                    engine,
+                    run_uid=run_uid,
+                    pool_date=data_date,
+                    data_date=data_date,
+                    candidates=st_picks,
+                )
+            except Exception as exc:
+                short_term_strategies = {
+                    "status": "skipped",
+                    "reason": f"{type(exc).__name__}:{str(exc)[:120]}",
+                }
         pattern_alert = None
         if not args.dry_run and hasattr(engine, "connect"):
             try:
@@ -342,6 +367,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "flow_status": flow_status,
             "candidate_count": len(candidates) if args.dry_run else written,
             "dry_run": bool(args.dry_run),
+            "short_term_strategies": short_term_strategies,
             "pattern_theme_close_alert": pattern_alert,
             "top": [
                 {

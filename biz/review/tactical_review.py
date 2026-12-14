@@ -181,12 +181,16 @@ def _lot_plan_text(target_amount_yuan: float, ref_price: float | None, *, pct_la
 
 
 def _resolve_account_cash_and_equity(holdings_mv: float) -> tuple[float | None, float, str]:
-    """Read optional configured account cash/equity without ever fabricating balances."""
+    """Read optional configured/saved account cash or equity without ever fabricating balances."""
+    from server.common.account_cash import read_account_cash
+
     env_equity = _num(os.environ.get("PROBIGA_ACCOUNT_EQUITY"))
-    env_cash = _num(os.environ.get("PROBIGA_ACCOUNT_CASH"))
-    if env_cash is not None and env_cash >= 0:
-        equity = max(holdings_mv + env_cash, env_equity or 0.0)
-        return env_cash, equity, "configured_cash"
+    cash_info = read_account_cash()
+    saved_cash = cash_info.get("available_cash_yuan")
+    if saved_cash is not None and saved_cash >= 0:
+        equity = max(holdings_mv + saved_cash, env_equity or 0.0)
+        src = "configured_cash" if cash_info.get("source") == "env" else "saved_account_cash"
+        return float(saved_cash), equity, src
     if env_equity is not None and env_equity > holdings_mv:
         return round(env_equity - holdings_mv, 2), env_equity, "configured_equity"
     return None, holdings_mv, "holdings_mv_only"
@@ -777,26 +781,45 @@ def _load_formal_strategy_candidates(
         )
     source_status["strategy_pool_snapshot"] = {"status": "READY" if sp_rows else "EMPTY", "count": len(sp_rows)}
 
-    # Source 4: Daily Screener Candidate Pool (st_screener_candidate_pool, e.g. daily_pool)
+    # Source 4: Daily Screener Candidate Pool (st_screener_candidate_pool: low_chase_coil_flow + daily_pool)
     dp_rows = _safe_rows(
         engine,
         f"SELECT {_hint(engine, 4000)}stock_code, stock_name, source, screen_name, score, reason "
         "FROM st_screener_candidate_pool "
         "WHERE as_of_date = :d AND status = 'PUBLISHED' "
-        "ORDER BY score DESC LIMIT 30",
+        "ORDER BY CASE WHEN screen_name = 'low_chase_coil_flow' OR source = 'low_chase_coil_flow' THEN 0 ELSE 1 END, "
+        "score DESC LIMIT 40",
         {"d": review_date},
     )
+    coil_count = 0
+    daily_count = 0
     for r in dp_rows:
-        _register(
-            r.get("stock_code") or "",
-            name=str(r.get("stock_name") or ""),
-            source_label="每日策略票池",
-            strategy_key=str(r.get("screen_name") or r.get("source") or "daily_pool"),
-            score=_num(r.get("score"), 3),
-            reason=str(r.get("reason") or ""),
-            tier=2,
-        )
-    source_status["daily_pool"] = {"status": "READY" if dp_rows else "EMPTY", "count": len(dp_rows)}
+        src = str(r.get("source") or "").strip()
+        sname = str(r.get("screen_name") or "").strip()
+        if sname == "low_chase_coil_flow" or src == "low_chase_coil_flow":
+            coil_count += 1
+            _register(
+                r.get("stock_code") or "",
+                name=str(r.get("stock_name") or ""),
+                source_label="低位温和吸筹策略(OOS+1.25%)",
+                strategy_key="low_chase_coil_flow",
+                score=_num(r.get("score"), 3),
+                reason=str(r.get("reason") or ""),
+                tier=1,
+            )
+        else:
+            daily_count += 1
+            _register(
+                r.get("stock_code") or "",
+                name=str(r.get("stock_name") or ""),
+                source_label="每日策略票池",
+                strategy_key=sname or src or "daily_pool",
+                score=_num(r.get("score"), 3),
+                reason=str(r.get("reason") or ""),
+                tier=2,
+            )
+    source_status["low_chase_coil_flow"] = {"status": "READY" if coil_count else "EMPTY", "count": coil_count}
+    source_status["daily_pool"] = {"status": "READY" if daily_count else "EMPTY", "count": daily_count}
 
     ordered = sorted(
         by_code.values(),
@@ -1665,11 +1688,68 @@ def _vet_formal_strategy_candidates(
     }
 
 
+def _load_backtest_watch_candidates(
+    engine: Engine,
+    review_date: str,
+    snap_by_code: Mapping[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Read OOS-failed short-term strategy hits quarantined under ``status='BACKTEST_WATCH'``."""
+    from server.engine.short_term_strategies import BACKTEST_AUDITS_2026, SHORT_TERM_STRATEGY_SPECS
+
+    rows = _safe_rows(
+        engine,
+        f"SELECT {_hint(engine, 4000)}stock_code, stock_name, source, screen_name, score, reason, payload_json "
+        "FROM st_screener_candidate_pool "
+        "WHERE as_of_date = :d AND status = 'BACKTEST_WATCH' "
+        "ORDER BY source ASC, score DESC LIMIT 12",
+        {"d": review_date},
+    )
+    items: list[dict[str, Any]] = []
+    for r in rows:
+        code = str(r.get("stock_code") or "").strip().zfill(6)
+        if not code:
+            continue
+        skey = str(r.get("screen_name") or r.get("source") or "").strip()
+        spec = SHORT_TERM_STRATEGY_SPECS.get(skey)
+        raw_p = r.get("payload_json")
+        payload = {}
+        if isinstance(raw_p, str) and raw_p.strip():
+            try:
+                payload = json.loads(raw_p)
+            except Exception:
+                payload = {}
+        elif isinstance(raw_p, Mapping):
+            payload = dict(raw_p)
+        audit = payload.get("backtest_audit") or BACKTEST_AUDITS_2026.get(skey) or {}
+        snap = snap_by_code.get(code) or {}
+        items.append(
+            {
+                "strategy_key": skey,
+                "strategy_name": spec.name if spec else skey,
+                "stock_code": code,
+                "short_name": str(snap.get("short_name") or r.get("stock_name") or code),
+                "close": snap.get("close") or _num(payload.get("close_price"), 2),
+                "change_pct": snap.get("change_pct") if snap.get("change_pct") is not None else _num(payload.get("change_pct"), 2),
+                "amount_yi": round((snap.get("amount") or _num(payload.get("amount")) or 0.0) / 1e8, 1),
+                "score": _num(r.get("score"), 3),
+                "reason": str(r.get("reason") or "")[:140],
+                "oos_net_return_pct": audit.get("oos_net_return_pct"),
+                "oos_profit_factor": audit.get("oos_profit_factor"),
+                "oos_max_drawdown_pct": audit.get("oos_max_drawdown_pct"),
+                "audit_note": str(audit.get("note") or "样本外回测未通过，禁止授予正式开仓名额"),
+                "authority": "回测未通过·已拦截（0 正式开仓授权）",
+            }
+        )
+    return items
+
+
 def _build_ecology_scouting(
     snapshots: Sequence[dict[str, Any]],
     formal_codes: set[str],
     holding_codes: set[str],
     mainline_ladders: Sequence[dict[str, Any]],
+    *,
+    backtest_failed_watch: Sequence[dict[str, Any]] = (),
 ) -> dict[str, list[dict[str, Any]]]:
     """Watch-only non-strategy tape scouting for emotion tracking & future strategy incubation (0 buy authority)."""
     excluded = formal_codes | holding_codes
@@ -1732,6 +1812,7 @@ def _build_ecology_scouting(
         }
 
     return {
+        "backtest_failed_watch": list(backtest_failed_watch),
         "hugging_leaders": [_pack(s, "容量抱团活口") for s in hugging[:3]],
         "relay_anchors": [_pack(s, "高度换手情绪锚") for s in relay[:2]],
         "uncovered_steady_samples": [_pack(s, "策略未覆盖·主升蓄势样本") for s in missed_coil[:3]],
@@ -1777,7 +1858,14 @@ def build_tactical_review(
     )
     holding_codes = {item["stock_code"] for item in holdings.get("items") or []}
     formal_codes = {c["stock_code"] for c in formal_candidates}
-    scouting = _build_ecology_scouting(snapshots, formal_codes, holding_codes, ladders)
+    bt_watch = _load_backtest_watch_candidates(engine, review_date, snap_by_code)
+    scouting = _build_ecology_scouting(
+        snapshots,
+        formal_codes,
+        holding_codes,
+        ladders,
+        backtest_failed_watch=bt_watch,
+    )
 
     payload: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -1939,6 +2027,7 @@ def render_tactical_review_markdown(tactical: Mapping[str, Any]) -> str:
         for k, lbl in (
             ("qmt_strategy", "QMT策略"),
             ("strategy_center", "策略中心"),
+            ("low_chase_coil_flow", "低位吸筹策略"),
             ("daily_pool", "每日票池"),
         )
     )
@@ -1975,12 +2064,31 @@ def render_tactical_review_markdown(tactical: Mapping[str, Any]) -> str:
             )
 
     # 5. Watch-Only Non-Strategy Ecology Scouting / Strategy Incubation Zone
+    bt_watch_s = scouting.get("backtest_failed_watch") or []
     hug_s = scouting.get("hugging_leaders") or []
     rel_s = scouting.get("relay_anchors") or []
     coil_s = scouting.get("uncovered_steady_samples") or []
-    if hug_s or rel_s or coil_s:
-        lines.extend(["", "### 5. 非策略盘面生态侦察与策略孵化区（⚠️ 仅看不买 · 0 正式开仓授权）"])
-        lines.append("> 以下标的未命中今日正式策略池，仅用于判断短线温度与后续策略回测孵化，**不占开仓名额、不与正式策略混为一谈**。")
+    if bt_watch_s or hug_s or rel_s or coil_s:
+        lines.extend(["", "### 5. 非策略盘面生态侦察与回测拦截观察区（⚠️ 仅看不买 · 0 正式开仓授权）"])
+        lines.append("> 以下标的未进入正式可执行策略池（或所属短线规则2026样本外实测为负已被硬拦截），仅用于观察盘面温度，**不占开仓名额、禁止当作开仓信号**。")
+        if bt_watch_s:
+            grouped_bt: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for x in bt_watch_s:
+                grouped_bt[x.get("strategy_key") or "unknown"].append(x)
+            for _skey, glist in grouped_bt.items():
+                first = glist[0]
+                oos_ret = first.get("oos_net_return_pct")
+                oos_pf = first.get("oos_profit_factor")
+                oos_tag = (
+                    f"2026样本外实测 {float(oos_ret):+.2f}% / PF {float(oos_pf):.2f}，已拦截禁买"
+                    if oos_ret is not None and oos_pf is not None
+                    else "样本外回测未通过，已拦截禁买"
+                )
+                picks_txt = "；".join(
+                    f"{x['stock_code']} {x['short_name']}({(x.get('change_pct') or 0):+.1f}%, {x.get('amount_yi', 0):.0f}亿)"
+                    for x in glist[:3]
+                )
+                lines.append(f"- **🚫 回测拦截·{first.get('strategy_name', _skey)}（{oos_tag}）**：{picks_txt}")
         if hug_s:
             lines.append(
                 "- **容量抱团活口（情绪温度）**："

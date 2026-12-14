@@ -1689,6 +1689,35 @@
             return pfReloadAfterMutation();
         }).catch(function(e){ alert('添加失败: ' + (e.message || '网络请求异常')); });
     };
+    window.pfFmtCash = function(v) {
+        var n = Number(v);
+        if (v == null || v === '' || !Number.isFinite(n) || n < 0) return '<span style="color:#94a3b8">未录入</span>';
+        return '<span style="color:#38bdf8;font-weight:700">' + (n >= 10000 ? (n / 10000).toFixed(2) + '万' : n.toFixed(0) + '元') + '</span>';
+    };
+    window.pfEditCash = function() {
+        var cur = window._pfAvailableCashYuan;
+        var defStr = (cur != null && Number.isFinite(Number(cur))) ? String(cur) : '';
+        var raw = prompt('请输入券商账户当前可用资金（单位：元，如 47200；留空确认则清除）', defStr);
+        if (raw === null) return;
+        raw = raw.trim();
+        var val = null;
+        if (raw !== '') {
+            val = Number(raw.replace(/,/g, ''));
+            if (!Number.isFinite(val) || val < 0) { alert('请输入大于等于 0 的有效金额（元）'); return; }
+        }
+        return fetchRawJsonWithTimeout('/api/portfolio/cash', 10000, {
+            method: 'POST',
+            cache: 'no-store',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ available_cash_yuan: val })
+        }).then(function(res) {
+            if (!res || res.status !== 'ok') throw new Error((res && (res.error || res.detail)) || '保存失败');
+            window._pfAvailableCashYuan = res.available_cash_yuan;
+            var elCash = document.getElementById('pfAvailableCash');
+            if (elCash) elCash.innerHTML = window.pfFmtCash(res.available_cash_yuan);
+            return pfReloadAfterMutation();
+        }).catch(function(e) { alert('保存可用资金失败: ' + (e.message || '网络请求异常')); });
+    };
     window.pfRemove = function(code) {
         if (!confirm('确认删除?')) return;
         return fetchRawJsonWithTimeout('/api/portfolio/remove/' + encodeURIComponent(code), 10000, {
@@ -8777,6 +8806,9 @@
                 if (elOpen) elOpen.textContent = String(s.today_open_count != null ? s.today_open_count : 0);
                 if (elCleared) elCleared.textContent = String(s.today_cleared_count != null ? s.today_cleared_count : 0);
                 if (elDrawdown) elDrawdown.textContent = String(s.drawdown_guard_alerts != null ? s.drawdown_guard_alerts : 0);
+                window._pfAvailableCashYuan = s.available_cash_yuan != null ? Number(s.available_cash_yuan) : null;
+                var elCash = document.getElementById('pfAvailableCash');
+                if (elCash) elCash.innerHTML = window.pfFmtCash(s.available_cash_yuan);
             }
             function pfFmtTodayCell(r) {
                 var td = pfNumberOrNull(r.today_profit);
@@ -8876,6 +8908,7 @@
                     '<span>📊 市场概览加载中...</span></div>';
 
                 var sum = res.summary || {};
+                window._pfAvailableCashYuan = sum.available_cash_yuan != null ? Number(sum.available_cash_yuan) : null;
                 var toolbar = '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:10px">' +
                     '<span id="pfSummaryBar" style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;font-size:13px;color:#ccc">' +
                     '<span>持仓 <span id="pfHoldingCount" style="color:#ff9800;font-weight:700">'+(sum.holding_count||0)+'</span> 只</span>' +
@@ -8884,6 +8917,7 @@
                     '<span title="回撤守门：高/中风险持仓数量">控回撤 <span id="pfDrawdownAlerts" style="color:#dc2626;font-weight:700">'+(sum.drawdown_guard_alerts||0)+'</span> 只</span>' +
                     '<span title="(现价-成本)×股数">持仓盈亏 <span id="pfTotalProfit">'+pfFmtProfit(sum.total_hold_profit)+'</span></span>' +
                     '<span title="昨日持仓×涨跌额 + 今日买入/卖出盈亏">当日盈亏 <span id="pfTodayProfit">'+pfFmtProfit(sum.today_hold_profit)+'</span></span>' +
+                    '<span title="券商当前可用资金（供盘后复盘硬卡新开仓名额）">可用资金 <span id="pfAvailableCash">'+window.pfFmtCash(sum.available_cash_yuan)+'</span> <button onclick="pfEditCash()" style="padding:1px 6px;margin-left:2px;border:1px solid #334155;border-radius:4px;background:#1e293b;color:#93c5fd;cursor:pointer;font-size:11px">改</button></span>' +
                     '</span>' +
                     '<span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">' +
                     '<span style="font-size:14px;font-weight:700;color:#e0e0e0">📈 我的自选股 ('+res.total+'只)</span>' +
