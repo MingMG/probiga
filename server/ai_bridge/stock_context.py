@@ -190,8 +190,48 @@ def _load_latest_quotes_map(conn: Any, codes: list[str]) -> dict[str, dict[str, 
         if c and c not in cur_map:
             cur_map[c] = r
 
+    since = (datetime.now(CST).date() - timedelta(days=45)).isoformat()
     kline_map: dict[str, dict[str, Any]] = {}
+    grouped_stock: dict[str, list[dict[str, Any]]] = {}
+    for r in _safe_rows(
+        conn,
+        f"SELECT * FROM sm_stock_kline WHERE stock_code IN ({binds}) AND k_type = 1 AND adjust_type = 0 "
+        f"AND trade_date >= :since ORDER BY stock_code, trade_date DESC",
+        {**params, "since": since},
+    ):
+        c = str(r.get("stock_code") or "").strip().zfill(6)
+        if c and len(grouped_stock.get(c, ())) < 2:
+            grouped_stock.setdefault(c, []).append(r)
+    for c, rows in grouped_stock.items():
+        row = dict(rows[0])
+        row["_source"] = "sm_stock_kline"
+        if row.get("pre_close") is None and len(rows) > 1:
+            row["pre_close"] = rows[1].get("close")
+        kline_map[c] = row
+
+    missing_codes = [c for c in clean if c not in kline_map]
+    if missing_codes:
+        ebinds, eparams = _in_binds(missing_codes, "ek")
+        grouped_etf: dict[str, list[dict[str, Any]]] = {}
+        for r in _safe_rows(
+            conn,
+            f"SELECT * FROM sm_etf_kline WHERE etf_code IN ({ebinds}) AND k_type = 1 AND adjust_type = 0 "
+            f"AND trade_date >= :since ORDER BY etf_code, trade_date DESC",
+            {**eparams, "since": since},
+        ):
+            c = str(r.get("etf_code") or "").strip().zfill(6)
+            if c and len(grouped_etf.get(c, ())) < 2:
+                grouped_etf.setdefault(c, []).append(r)
+        for c, rows in grouped_etf.items():
+            row = dict(rows[0])
+            row["_source"] = "sm_etf_kline"
+            if row.get("pre_close") is None and len(rows) > 1:
+                row["pre_close"] = rows[1].get("close")
+            kline_map[c] = row
+
     for code in clean:
+        if code in kline_map:
+            continue
         rows = _safe_rows(
             conn,
             "SELECT * FROM sm_stock_kline WHERE stock_code = :code AND k_type = 1 AND adjust_type = 0 "
@@ -619,16 +659,37 @@ def build_stock_expectation_context(
                 "data_source": q.get("data_source"),
             }
 
-        # 2. Recent 10 trading days unadjusted daily K-line (stock first, ETF fallback).
+        # 2. Recent 10 trading days unadjusted daily K-line (bounded 45-day window first, unbounded fallback).
+        recent_since = (datetime.now(CST).date() - timedelta(days=45)).isoformat()
         kline_rows = _safe_rows(
             conn,
             "SELECT trade_date, open, high, low, close, change_pct, volume, amount "
             "FROM sm_stock_kline "
-            "WHERE stock_code = :code AND k_type = 1 AND adjust_type = 0 "
+            "WHERE stock_code = :code AND k_type = 1 AND adjust_type = 0 AND trade_date >= :since "
             "ORDER BY trade_date DESC LIMIT 10",
-            {"code": stock_code},
+            {"code": stock_code, "since": recent_since},
         )
         kline_source = "sm_stock_kline"
+        if not kline_rows:
+            kline_rows = _safe_rows(
+                conn,
+                "SELECT trade_date, open, high, low, close, change_pct, volume, amount "
+                "FROM sm_etf_kline "
+                "WHERE etf_code = :code AND k_type = 1 AND adjust_type = 0 AND trade_date >= :since "
+                "ORDER BY trade_date DESC LIMIT 10",
+                {"code": stock_code, "since": recent_since},
+            )
+            kline_source = "sm_etf_kline"
+        if not kline_rows:
+            kline_rows = _safe_rows(
+                conn,
+                "SELECT trade_date, open, high, low, close, change_pct, volume, amount "
+                "FROM sm_stock_kline "
+                "WHERE stock_code = :code AND k_type = 1 AND adjust_type = 0 "
+                "ORDER BY trade_date DESC LIMIT 10",
+                {"code": stock_code},
+            )
+            kline_source = "sm_stock_kline"
         if not kline_rows:
             kline_rows = _safe_rows(
                 conn,
@@ -680,14 +741,22 @@ def build_stock_expectation_context(
         if context["quote"] is None:
             missing.append("quote")
 
-        # 3. Recent 5 days daily capital flow.
+        # 3. Recent 5 days daily capital flow (bounded 45-day window first, unbounded fallback).
         flow_rows = _safe_rows(
             conn,
             "SELECT trade_date, main_net_inflow, max_net_inflow, lg_net_inflow, data_source "
             "FROM sm_stock_capital_flow_daily "
-            "WHERE stock_code = :code ORDER BY trade_date DESC LIMIT 5",
-            {"code": stock_code},
+            "WHERE stock_code = :code AND trade_date >= :since ORDER BY trade_date DESC LIMIT 5",
+            {"code": stock_code, "since": recent_since},
         )
+        if not flow_rows:
+            flow_rows = _safe_rows(
+                conn,
+                "SELECT trade_date, main_net_inflow, max_net_inflow, lg_net_inflow, data_source "
+                "FROM sm_stock_capital_flow_daily "
+                "WHERE stock_code = :code ORDER BY trade_date DESC LIMIT 5",
+                {"code": stock_code},
+            )
         if flow_rows:
             context["capital_flow"] = [
                 {
