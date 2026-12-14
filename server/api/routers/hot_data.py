@@ -7108,12 +7108,25 @@ def export_daily_review(review_date: str = Query(default_factory=lambda: date.to
                     "error": "量化复盘未通过质量门禁",
                     "quality": quality,
                 }
+            export_text = str(quant_row.get("compact_review") or "")
+            raw_fv = quant_row.get("factor_validation_json")
+            if isinstance(raw_fv, str):
+                try:
+                    raw_fv = json.loads(raw_fv)
+                except (TypeError, json.JSONDecodeError):
+                    raw_fv = {}
+            if isinstance(raw_fv, dict):
+                tactical = raw_fv.get("tactical_review")
+                if isinstance(tactical, dict) and tactical.get("status") == "READY":
+                    tactical_md = str(tactical.get("markdown") or "").strip()
+                    if tactical_md and tactical_md not in export_text:
+                        export_text = (export_text + "\n\n" + tactical_md).strip()
             return {
                 "date": resolved_date,
                 "requested_date": review_date,
                 "fallback": bool(quant_fallback),
                 "publish_status": "ready",
-                "text": str(quant_row.get("compact_review") or ""),
+                "text": export_text,
             }
 
         # The target date has no quant digest (and no earlier ready digest), so
@@ -7522,6 +7535,11 @@ class PortfolioTransact(BaseModel):
     trans_type: str = "buy"
     price: float = 0
     shares: int = 0
+
+
+class PortfolioCashUpdate(BaseModel):
+    available_cash_yuan: float | None = None
+    note: str = ""
 
 
 def _ensure_portfolio_trans_log_table():
@@ -9295,6 +9313,10 @@ def _build_portfolio_snapshot(*, force_live: bool = False) -> dict:
     if portfolio_mode == "post_close":
         _attach_verified_display_bars(rows, close_trade_date)
 
+    from server.common.account_cash import read_account_cash
+
+    cash_info = read_account_cash()
+
     return {
         "data": rows,
         "total": len(rows),
@@ -9302,6 +9324,8 @@ def _build_portfolio_snapshot(*, force_live: bool = False) -> dict:
             "holding_count": holding_count,
             "total_hold_profit": round(total_hold_profit, 2),
             "today_hold_profit": round(today_hold_profit, 2),
+            "available_cash_yuan": cash_info.get("available_cash_yuan"),
+            "available_cash_source": cash_info.get("source"),
             "today_open_count": today_open_count,
             "today_cleared_count": today_cleared_count,
             "quote_source": (
@@ -9497,6 +9521,27 @@ def _invalidate_market_runtime_caches() -> None:
 def portfolio_list():
     """持仓列表（带实时行情）"""
     return _get_portfolio_snapshot(live_mode=False)
+
+
+@router.get("/portfolio/cash")
+def portfolio_get_cash():
+    """读取用户录入的券商可用资金（零DDL文件持久化，供复盘硬卡名额使用）"""
+    from server.common.account_cash import read_account_cash
+
+    return {"status": "ok", **read_account_cash()}
+
+
+@router.post("/portfolio/cash")
+def portfolio_set_cash(body: PortfolioCashUpdate):
+    """更新或清除用户录入的券商可用资金"""
+    from server.common.account_cash import write_account_cash
+
+    try:
+        saved = write_account_cash(body.available_cash_yuan, note=body.note)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    _invalidate_portfolio_snapshot_cache()
+    return {"status": "ok", **saved}
 
 
 @router.get("/portfolio/codes")

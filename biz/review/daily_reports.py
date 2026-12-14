@@ -52,6 +52,10 @@ from biz.review.mainline_radar import (
     analyze_mainlines_and_emerging,
     render_mainline_radar_markdown,
 )
+from biz.review.tactical_review import (
+    build_tactical_review,
+    render_tactical_review_markdown,
+)
 
 
 def _update_report(
@@ -63,6 +67,7 @@ def _update_report(
     expected_briefing=None,
     disclosure_facts=None,
     mainline_radar=None,
+    tactical_review=None,
 ):
     """Attach to the exact facts used by the producer and preserve the other report."""
     with engine.begin() as conn:
@@ -88,9 +93,11 @@ def _update_report(
             factors["dragon_tiger_evidence"] = disclosure_facts
             if disclosure_facts["content"]:
                 compact += "\n\n" + disclosure_facts["content"]
+            compact += "\n\n" + FACTS_NOTE
         if mainline_radar is not None:
             factors["mainline_radar"] = mainline_radar
-            compact += "\n\n" + FACTS_NOTE
+        if tactical_review is not None:
+            factors["tactical_review"] = tactical_review
         if briefing is not None:
             previous = factors.get("early_briefing") or {}
             if expected_briefing is not None and previous != expected_briefing:
@@ -227,7 +234,26 @@ def publish_review(engine, target, *, force=False):
             )
         except Exception as exc:
             log.warning("Mainline radar unavailable for review %s: %s", target, str(exc)[:200])
-        _update_report(engine, existing, disclosure_facts=disclosures, mainline_radar=mainline_radar)
+        tactical_review = None
+        try:
+            tactical_cand = build_tactical_review(
+                engine,
+                target,
+                digest=existing,
+                context=context,
+                mainline_radar=mainline_radar,
+            )
+            if isinstance(tactical_cand, dict) and tactical_cand.get("status") == "READY":
+                tactical_review = tactical_cand
+        except Exception as exc:
+            log.warning("Tactical review unavailable for review %s: %s", target, str(exc)[:200])
+        _update_report(
+            engine,
+            existing,
+            disclosure_facts=disclosures,
+            mainline_radar=mainline_radar,
+            tactical_review=tactical_review,
+        )
         existing = load_digest(engine, target)
         interpretation = _optional_interpretation(
             engine, existing, kind="review", target=next_session(engine, target), context=context, now=now,
@@ -579,10 +605,18 @@ def published_review_content(digest):
     if not facts_only and research.get("mode") != "codex":
         return None
     facts = render_compact_review(digest)
-    radar = (digest.get("factor_validation_json") or {}).get("mainline_radar")
+    fv = digest.get("factor_validation_json") or {}
+    radar = fv.get("mainline_radar")
     radar_md = ("\n\n" + render_mainline_radar_markdown(radar, mode="review")) if isinstance(radar, dict) else ""
+    tactical = fv.get("tactical_review")
+    tactical_text = (
+        str(tactical.get("markdown") or "").strip() or render_tactical_review_markdown(tactical)
+        if isinstance(tactical, dict) and tactical.get("status") == "READY"
+        else ""
+    )
+    tactical_md = ("\n\n" + tactical_text) if tactical_text else ""
     if facts_only and content == facts + "\n\n" + FACTS_NOTE:
-        return content + radar_md
+        return content + radar_md + tactical_md
     if (research.get("status") != "COMPLETE" or research.get("report_kind") != "review"
             or research.get("review_date") != digest["review_date"]
             or research.get("base_digest_sha256") != source_digest_identity(digest)):
@@ -592,7 +626,7 @@ def published_review_content(digest):
     interpretation = render_draft(draft, packet, {})
     if interpretation != research["content"] or content != facts + "\n\n## Codex 解读\n\n" + interpretation:
         raise RuntimeError("DATA_BLOCKED stage=review_publication: Codex content differs")
-    return content + radar_md
+    return content + radar_md + tactical_md
 
 
 def _briefing_us_close(engine, digest, target, opening, now):
