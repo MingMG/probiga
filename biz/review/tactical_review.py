@@ -1,23 +1,25 @@
 # -*- coding: utf-8 -*-
-"""Dual-track tactical daily review: holdings 5D diagnosis, mainline ladders,
-pre-empted vs true-repair checks, and multi-mode action board.
+"""Single-source vetted tactical daily review:
+1) Market ecology & strategy switches (steady vs short-term dual-track budget),
+2) Holdings 5D diagnosis & tomorrow 3 scenarios,
+3) Mainline ladders & pre-empted vs true-repair checks,
+4) Formal strategy pool review vetting & account hard slot cap (0-2 executable buys),
+5) Non-strategy ecology scouting / incubation zone (watch-only, 0 buy authority).
 
 Design principles:
-- Strictly point-in-time (PIT) bounded to ``review_date``; never uses future data
-  or fabricates prices, cash balances, or earnings.
-- Adaptive to market ecology (trend main-wave, capacity hugging-group, board
-  relay, pullback weak-to-strong, event expectation gap, oversold bounce) rather
-  than locking the trader into one rigid style.
-- Separates "watch" from "trade" and splits sizing across a steady core track
-  (heavier, trend/main-wave) and a short-term elastic track (lighter, capped
-  risk) using the four-question yardstick: logic×price-volume match, watch,
-  trade trigger, and position sizing (amount first, shares second).
-- Pure analysis/observation packet; never triggers automated order submission.
+- Strictly point-in-time (PIT) bounded to ``review_date``; zero lookahead and zero
+  fabricated prices, cash balances, or earnings.
+- Single tradeable signal source: ONLY formal strategy / daily-pool outputs may
+  receive executable buy slots after passing review veto gates. Unbacktested
+  tape discoveries are strictly quarantined in ``ecology_scouting`` (watch-only).
+- Always formats sizing with amount FIRST and 100-share lots SECOND.
+- Read-only research/review packet; never triggers automated order submission.
 """
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
+import json
 import logging
 import math
 import os
@@ -30,9 +32,9 @@ from biz.review.mainline_radar import match_theme_families
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = "probiga.tactical-review.v1"
+SCHEMA_VERSION = "probiga.tactical-review.v2"
 COMPLIANCE_NOTE = (
-    "以上为基于已闭市数据的客观复盘与仓位参考，不触发自动下单；"
+    "以上为基于已闭市数据的客观复盘与策略审查参考，不触发自动下单；"
     "实盘委托须人工核对证券代码、方向、金额/股数及价格后确认执行。"
 )
 
@@ -60,8 +62,16 @@ _POST_CLOSE_NEWS_FAMILIES: dict[str, tuple[str, ...]] = {
     "出版": ("语料", "出版", "教材", "冰雪", "传媒"),
 }
 
-_NEGATIVE_NEWS_WORDS = ("下架", "违规", "整改", "立案", "问询", "处罚", "下调目标价", "下调至", "减持", "预亏", "暴雷", "暂停北美部分工厂")
-_DOMESTIC_PRIORITY_WORDS = ("财政部", "发改委", "工信部", "央行", "证监会", "金融监管", "消费税", "苹果", "华为", "人形机器人", "松延动力", "亦庄", "电网", "特高压", "六张网", "微短剧", "deepseek", "昇腾", "算力")
+_NEGATIVE_NEWS_WORDS = (
+    "下架", "违规", "整改", "立案", "问询", "处罚",
+    "下调目标价", "下调至", "减持", "预亏", "暴雷", "暂停北美部分工厂",
+)
+_NOTICE_VETO_WORDS = ("减持", "立案", "问询", "处罚", "退市", "警示", "违规", "预亏", "冻结", "诉讼")
+_DOMESTIC_PRIORITY_WORDS = (
+    "财政部", "发改委", "工信部", "央行", "证监会", "金融监管", "消费税",
+    "苹果", "华为", "人形机器人", "松延动力", "亦庄", "电网", "特高压",
+    "六张网", "微短剧", "deepseek", "昇腾", "算力",
+)
 _US_NOISE_WORDS = ("microsoft 365", "stellantis", "片山皋月", "日本财务大臣")
 
 
@@ -261,7 +271,6 @@ def _load_prev_total_amount(engine: Engine, prev_date: str | None, digest: Mappi
             return prev_val
     if not prev_date:
         return None
-    # Fast path (~40ms): sum Shanghai + Shenzhen composite index daily turnover.
     idx_rows = _safe_rows(
         engine,
         f"SELECT {_hint(engine, 3000)}SUM(amount) AS total_amt FROM sm_index_kline "
@@ -346,7 +355,6 @@ def _load_kline_metrics(
             else None
         )
         ma5, ma10, ma20, ma30, ma60, ma120 = _ma(5), _ma(10), _ma(20), _ma(30), _ma(60), _ma(120)
-        # Classify MA alignment cleanly.
         if ma5 and ma20 and ma60:
             spread_pct = (max(ma5, ma20, ma60) - min(ma5, ma20, ma60)) / latest_c * 100.0
             if ma5 >= ma20 >= ma60 and latest_c >= ma5:
@@ -535,6 +543,9 @@ def _load_day_news(engine: Engine, review_date: str, context: Mapping[str, Any] 
         title = " ".join(str(ev.get("title") or "").split())
         if not title or title in seen:
             continue
+        low = title.lower()
+        if any(nw in low for nw in _US_NOISE_WORDS):
+            continue
         seen.add(title)
         pub = str(ev.get("publish_time") or ev.get("published_at") or "")[:19]
         items.append(
@@ -543,11 +554,10 @@ def _load_day_news(engine: Engine, review_date: str, context: Mapping[str, Any] 
                 "source": str(ev.get("source") or "资讯"),
                 "publish_time": pub,
                 "is_post_close": pub[11:16] >= "15:00" if len(pub) >= 16 else False,
+                "priority": 1 if any(pw in low for pw in _DOMESTIC_PRIORITY_WORDS) else 0,
             }
         )
 
-    # Fetch complete post-close window (15:00..23:59) first so key policy/broker catalysts
-    # at 15:50..20:00 are never truncated by late-night US headlines.
     post_rows = _safe_rows(
         engine,
         f"SELECT {_hint(engine, 5000)}source, title, publish_time "
@@ -582,7 +592,10 @@ def _load_day_news(engine: Engine, review_date: str, context: Mapping[str, Any] 
                 "priority": 1 if any(pw in low for pw in _DOMESTIC_PRIORITY_WORDS) else 0,
             }
         )
-    items.sort(key=lambda x: (x.get("priority", 0), 1 if x.get("is_post_close") else 0, x.get("publish_time", "")), reverse=True)
+    items.sort(
+        key=lambda x: (x.get("priority", 0), 1 if x.get("is_post_close") else 0, x.get("publish_time", "")),
+        reverse=True,
+    )
     return items
 
 
@@ -592,27 +605,29 @@ def _load_stock_notices(
     clean = list(dict.fromkeys(str(c).strip().zfill(6) for c in codes if c))
     if not clean:
         return {}
-    binds, params = _in_binds(clean, "n")
-    params["d"] = review_date
-    rows = _safe_rows(
-        engine,
-        f"SELECT {_hint(engine, 5000)}stock_code, title, column_name, source_time "
-        f"FROM si_notice_eastmoney "
-        f"WHERE notice_date = :d AND stock_code IN ({binds}) "
-        "AND title IS NOT NULL AND title <> '' "
-        "ORDER BY source_time DESC LIMIT 30",
-        params,
-    )
     grouped: dict[str, list[dict[str, str]]] = defaultdict(list)
-    for r in rows:
-        code = str(r.get("stock_code") or "").strip().zfill(6)
-        if len(grouped[code]) < 2:
-            grouped[code].append(
-                {
-                    "title": " ".join(str(r.get("title") or "").split())[:120],
-                    "time": str(r.get("source_time") or "")[:16],
-                }
-            )
+    for idx in range(0, len(clean), 15):
+        chunk = clean[idx : idx + 15]
+        binds, params = _in_binds(chunk, "n")
+        params["d"] = review_date
+        rows = _safe_rows(
+            engine,
+            f"SELECT {_hint(engine, 5000)}stock_code, title, column_name, source_time "
+            f"FROM si_notice_eastmoney "
+            f"WHERE notice_date = :d AND stock_code IN ({binds}) "
+            "AND title IS NOT NULL AND title <> '' "
+            "ORDER BY source_time DESC LIMIT 40",
+            params,
+        )
+        for r in rows:
+            code = str(r.get("stock_code") or "").strip().zfill(6)
+            if len(grouped[code]) < 2:
+                grouped[code].append(
+                    {
+                        "title": " ".join(str(r.get("title") or "").split())[:120],
+                        "time": str(r.get("source_time") or "")[:16],
+                    }
+                )
     return grouped
 
 
@@ -631,6 +646,165 @@ def _match_news_for_industry(industry: str, news_items: Sequence[dict[str, Any]]
     return matched
 
 
+def _load_formal_strategy_candidates(
+    engine: Engine, review_date: str
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Read ProBigA's formal strategy/pool outputs strictly on ``review_date`` (zero lookahead)."""
+    by_code: dict[str, dict[str, Any]] = {}
+    source_status: dict[str, Any] = {}
+
+    def _register(
+        code: str,
+        *,
+        name: str,
+        source_label: str,
+        strategy_key: str,
+        score: float | None,
+        reason: str = "",
+        entry_low: float | None = None,
+        entry_high: float | None = None,
+        stop_loss: float | None = None,
+        tier: int = 1,
+    ) -> None:
+        c = str(code or "").strip().zfill(6)
+        if not c or len(c) != 6 or _is_bse(c):
+            return
+        cur = by_code.get(c)
+        tag = f"{source_label}:{strategy_key}" if strategy_key else source_label
+        if cur is None:
+            by_code[c] = {
+                "stock_code": c,
+                "short_name": str(name or "").strip(),
+                "sources": [tag],
+                "primary_source": source_label,
+                "strategy_key": strategy_key or source_label,
+                "strategy_score": score,
+                "strategy_reason": reason[:140],
+                "strategy_entry_low": entry_low,
+                "strategy_entry_high": entry_high,
+                "strategy_stop_loss": stop_loss,
+                "source_tier": tier,
+            }
+        else:
+            if tag not in cur["sources"]:
+                cur["sources"].append(tag)
+            if not cur["short_name"] and name:
+                cur["short_name"] = str(name).strip()
+            if tier < cur["source_tier"]:
+                cur["primary_source"] = source_label
+                cur["strategy_key"] = strategy_key or source_label
+                cur["source_tier"] = tier
+                if score is not None:
+                    cur["strategy_score"] = score
+            if entry_low is not None and cur["strategy_entry_low"] is None:
+                cur["strategy_entry_low"] = entry_low
+                cur["strategy_entry_high"] = entry_high
+                cur["strategy_stop_loss"] = stop_loss
+
+    # Source 1: QMT formal strategy engine (st_qmt_strategy_result)
+    qmt_rows = _safe_rows(
+        engine,
+        f"SELECT {_hint(engine, 4000)}run_uid, status, result_json "
+        "FROM st_qmt_strategy_result WHERE trade_date = :d ORDER BY run_uid DESC LIMIT 1",
+        {"d": review_date},
+    )
+    if qmt_rows:
+        q_status = str(qmt_rows[0].get("status") or "").upper()
+        q_count = 0
+        if q_status and q_status != "DATA_BLOCKED":
+            raw_rj = qmt_rows[0].get("result_json")
+            rj = json.loads(raw_rj) if isinstance(raw_rj, str) and raw_rj.strip() else (raw_rj or {})
+            for sr in (rj.get("strategy_rows") or []) if isinstance(rj, dict) else []:
+                skey = str(sr.get("strategy_key") or sr.get("name") or "qmt_strategy")
+                for pick in sr.get("selected") or []:
+                    if not isinstance(pick, Mapping):
+                        continue
+                    _register(
+                        pick.get("stock_code") or pick.get("code") or "",
+                        name=str(pick.get("stock_name") or pick.get("short_name") or ""),
+                        source_label="QMT正式策略",
+                        strategy_key=skey,
+                        score=_num(pick.get("score") or pick.get("effective_score"), 2),
+                        reason=str(pick.get("reason") or ""),
+                        tier=1,
+                    )
+                    q_count += 1
+        source_status["qmt_strategy"] = {"status": q_status or "UNKNOWN", "count": q_count}
+    else:
+        source_status["qmt_strategy"] = {"status": "MISSING", "count": 0}
+
+    # Source 2: Strategy Center signals (st_strategy_center_signal)
+    sc_rows = _safe_rows(
+        engine,
+        f"SELECT {_hint(engine, 4000)}stock_code, stock_name, strategy_key, effective_score, "
+        "gate_status, gate_reason, entry_low, entry_high, stop_loss "
+        "FROM st_strategy_center_signal "
+        "WHERE trade_date = :d AND signal_direction = 'BUY' AND signal_status = 'READY' "
+        "ORDER BY effective_score DESC LIMIT 30",
+        {"d": review_date},
+    )
+    for r in sc_rows:
+        _register(
+            r.get("stock_code") or "",
+            name=str(r.get("stock_name") or ""),
+            source_label="策略中心",
+            strategy_key=str(r.get("strategy_key") or ""),
+            score=_num(r.get("effective_score"), 2),
+            reason=str(r.get("gate_reason") or r.get("gate_status") or ""),
+            entry_low=_num(r.get("entry_low"), 2),
+            entry_high=_num(r.get("entry_high"), 2),
+            stop_loss=_num(r.get("stop_loss"), 2),
+            tier=1,
+        )
+    source_status["strategy_center"] = {"status": "READY" if sc_rows else "EMPTY", "count": len(sc_rows)}
+
+    # Source 3: Strategy Pool Snapshot (st_strategy_pool_snapshot)
+    sp_rows = _safe_rows(
+        engine,
+        f"SELECT {_hint(engine, 4000)}stock_code, stock_name, dominant_strategy, opportunity_score, gate_status "
+        "FROM st_strategy_pool_snapshot WHERE trade_date = :d ORDER BY rank_no ASC LIMIT 30",
+        {"d": review_date},
+    )
+    for r in sp_rows:
+        _register(
+            r.get("stock_code") or "",
+            name=str(r.get("stock_name") or ""),
+            source_label="策略快照池",
+            strategy_key=str(r.get("dominant_strategy") or ""),
+            score=_num(r.get("opportunity_score"), 2),
+            reason=str(r.get("gate_status") or ""),
+            tier=2,
+        )
+    source_status["strategy_pool_snapshot"] = {"status": "READY" if sp_rows else "EMPTY", "count": len(sp_rows)}
+
+    # Source 4: Daily Screener Candidate Pool (st_screener_candidate_pool, e.g. daily_pool)
+    dp_rows = _safe_rows(
+        engine,
+        f"SELECT {_hint(engine, 4000)}stock_code, stock_name, source, screen_name, score, reason "
+        "FROM st_screener_candidate_pool "
+        "WHERE as_of_date = :d AND status = 'PUBLISHED' "
+        "ORDER BY score DESC LIMIT 30",
+        {"d": review_date},
+    )
+    for r in dp_rows:
+        _register(
+            r.get("stock_code") or "",
+            name=str(r.get("stock_name") or ""),
+            source_label="每日策略票池",
+            strategy_key=str(r.get("screen_name") or r.get("source") or "daily_pool"),
+            score=_num(r.get("score"), 3),
+            reason=str(r.get("reason") or ""),
+            tier=2,
+        )
+    source_status["daily_pool"] = {"status": "READY" if dp_rows else "EMPTY", "count": len(dp_rows)}
+
+    ordered = sorted(
+        by_code.values(),
+        key=lambda x: (x["source_tier"], -len(x["sources"]), -(x["strategy_score"] or 0.0)),
+    )
+    return ordered, source_status
+
+
 def _analyze_market_regime(
     snapshots: Sequence[dict[str, Any]],
     prev_total_amount: float | None,
@@ -643,7 +817,6 @@ def _analyze_market_regime(
     amt_delta = (total_amt - prev_total_amount) if (prev_total_amount and prev_total_amount > 0) else None
     amt_delta_pct = round(amt_delta / prev_total_amount * 100.0, 1) if (amt_delta is not None and prev_total_amount) else None
 
-    # Meltdown / 核按钮亏钱效应源头
     meltdown_anchors = [
         s
         for s in snapshots
@@ -658,7 +831,6 @@ def _analyze_market_regime(
     ]
     meltdown_anchors.sort(key=lambda x: (-(x["amount"] or 0.0), x["change_pct"] or 0.0))
 
-    # Active hugging-group cores (high turnover + strong multi-day gain + positive close)
     hugging_active = [
         s
         for s in snapshots
@@ -670,14 +842,6 @@ def _analyze_market_regime(
     relay_active = [
         s for s in lu_rows if s["board_style"] != "一字" and (s["change_5d"] or 0.0) >= 18.0 and s["amount"] >= 3e8
     ]
-    pullback_active = [
-        s
-        for s in snapshots
-        if s["amount"] >= 8e8
-        and (s["change_10d"] or 0.0) >= 20.0
-        and -3.5 <= (s["change_pct"] or 0.0) <= 5.0
-        and s["fade_pct"] <= 6.0
-    ]
 
     total_yi = round(total_amt / 1e8, 1)
     delta_yi = round(amt_delta / 1e8, 1) if amt_delta is not None else None
@@ -685,63 +849,62 @@ def _analyze_market_regime(
     expanding = (delta_yi is not None and delta_yi >= 1000.0) or (amt_delta_pct is not None and amt_delta_pct >= 8.0)
     up_ratio = up_cnt / max(1, up_cnt + down_cnt)
 
-    active_playbooks: list[str] = []
-    caution_playbooks: list[str] = []
-
     if len(ld_rows) >= 25 or (up_ratio < 0.25 and len(meltdown_anchors) >= 8):
+        regime_key = "ICE_FREEZE"
         regime_label = "退潮冰点防守期"
-        active_playbooks = ["防守控仓与老仓减负", "盯冰点最先抗跌反核锚"]
-        caution_playbooks = ["高位接力", "无脑左侧抄底", "重仓追突破"]
+        switches = {
+            "steady_trend": "关闭（严禁新开仓，仅管老仓止损）",
+            "short_elastic": "关闭（核按钮扩散，禁止接力/抱团）",
+            "event_repair": "仅观察冰点最先反核锚",
+        }
         allocation = {
             "steady_track_pct": "20%–35%",
             "steady_single_cap_pct": 15,
-            "short_track_pct": "0%–10%",
-            "short_single_cap_pct": 8,
-            "cash_floor_pct": 55,
-            "summary": "冰点控仓为主，仅保留核心防守仓，不开常规激进新仓",
+            "short_track_pct": "0%",
+            "short_single_cap_pct": 0,
+            "cash_floor_pct": 60,
+            "summary": "冰点防守：所有新开仓策略开关关闭，只处理持仓减负与止损",
         }
     elif shrinking and len(hugging_active) >= 4 and len(meltdown_anchors) >= 3:
+        regime_key = "SHRINK_HUGGING"
         regime_label = "缩量分化 · 容量抱团汰弱留强 + 局部主线轮动"
-        active_playbooks = [
-            "稳健轨：主线低位/均线粘合中军分歧低吸（不追高开）",
-            "短线轨：核心容量抱团活口水下/分歧承接 + 断板弱转强",
-            "事件轨：盘中已洗盘+盘后未定价催化修复",
-        ]
-        caution_playbooks = [
-            "早盘追已被抢先手的高开一致票",
-            "高位后排杂毛接力（先看核按钮源头是否止跌）",
-            "缩量硬追无承接的突破口",
-        ]
+        switches = {
+            "steady_trend": "开启（限分歧回踩低吸，严禁缩量追突破）",
+            "short_elastic": "限控开启（只做抱团活口/弱转强，先盯核按钮锚止跌）",
+            "event_repair": "开启（只做盘中洗盘+盘后未定价催化，一票否决抢先手）",
+        }
         allocation = {
             "steady_track_pct": "45%–60%",
             "steady_single_cap_pct": 25,
             "short_track_pct": "15%–25%",
             "short_single_cap_pct": 10,
             "cash_floor_pct": 20,
-            "summary": "主升稳健底仓与短线抱团轻仓双轨并行，保留 ≥20% 机动现金做 T/防缩量回撤",
+            "summary": "稳健主升底仓与短线轻仓并行，严守 ≥20% 机动现金并一票否决抢先手陷阱",
         }
     elif expanding and up_ratio >= 0.55 and len(ld_rows) <= 10:
+        regime_key = "EXPAND_TREND"
         regime_label = "放量增量进攻 · 主升与情绪共振"
-        active_playbooks = [
-            "稳健轨：主线核心中军右侧突破主升（可给重仓）",
-            "短线轨：高度换手连板接力 + 20cm 弹射套利",
-        ]
-        caution_playbooks = ["频繁卖飞核心趋势龙", "逆势死守破位弱票"]
+        switches = {
+            "steady_trend": "全开（允许右侧放量突破主升，可给重仓）",
+            "short_elastic": "开启（换手高度接力 + 20cm 弹射套利）",
+            "event_repair": "开启（新主线首日发酵可顺势参与）",
+        }
         allocation = {
             "steady_track_pct": "55%–70%",
             "steady_single_cap_pct": 25,
             "short_track_pct": "15%–25%",
             "short_single_cap_pct": 12,
             "cash_floor_pct": 10,
-            "summary": "放量环境可提高稳健主升底仓占比，同步配短线弹性仓赚加速段",
+            "summary": "放量增量期可提高稳健主升重仓比例，辅以短线弹性仓吃加速段",
         }
     elif len(relay_active) >= 5 and len(ld_rows) <= 8:
+        regime_key = "RELAY_ACTIVE"
         regime_label = "情绪连板活跃 · 题材高度接力期"
-        active_playbooks = [
-            "短线轨：高度换手龙头晋级 + 断板首阴弱转强",
-            "稳健轨：主线分支核心中军低吸跟随",
-        ]
-        caution_playbooks = ["死守无题材的冷门阴跌票", "盲顶缩量加速一字板"]
+        switches = {
+            "steady_trend": "开启（主线中军低吸跟随）",
+            "short_elastic": "全开（换手高度龙头晋级 + 断板弱转强）",
+            "event_repair": "开启（催化首日快进快出）",
+        }
         allocation = {
             "steady_track_pct": "40%–55%",
             "steady_single_cap_pct": 20,
@@ -751,25 +914,24 @@ def _analyze_market_regime(
             "summary": "适当提高短线弹性轨权重，同时保留稳健主升底仓平滑波动",
         }
     else:
+        regime_key = "STOCK_ROTATION"
         regime_label = "存量结构轮动 · 精选主线分歧与预期差"
-        active_playbooks = [
-            "稳健轨：业绩无雷+主力连买的低位蓄势中军低吸",
-            "短线轨：未定价事件首日套利 / 高辨识度错杀反抽（快进快出）",
-        ]
-        caution_playbooks = ["追一日游高潮后排", "把短线票熬成深套中线"]
+        switches = {
+            "steady_trend": "开启（仅做低位蓄势分歧低吸，控单票上限）",
+            "short_elastic": "限控开启（轻仓快进快出，绝不熬成中线）",
+            "event_repair": "开启（严排已抢先手，只做正预期差）",
+        }
         allocation = {
             "steady_track_pct": "40%–55%",
             "steady_single_cap_pct": 20,
             "short_track_pct": "15%–20%",
             "short_single_cap_pct": 10,
             "cash_floor_pct": 25,
-            "summary": "存量轮动控制总仓，稳健主升低吸为主、短线轻仓快进快出",
+            "summary": "存量轮动控总仓、留现金，策略信号须过复盘排雷再出手",
         }
 
-    if pullback_active and not any("断板" in p for p in active_playbooks):
-        active_playbooks.append("短线轨：高辨识度断板分歧承接博次日弱转强")
-
     return {
+        "regime_key": regime_key,
         "regime_label": regime_label,
         "total_amount_yi": total_yi,
         "amount_delta_yi": delta_yi,
@@ -778,8 +940,7 @@ def _analyze_market_regime(
         "down_count": down_cnt,
         "limit_up_count": len(lu_rows),
         "limit_down_count": len(ld_rows),
-        "active_playbooks": active_playbooks,
-        "caution_playbooks": caution_playbooks,
+        "strategy_switches": switches,
         "track_allocation": allocation,
         "meltdown_anchors": [
             {
@@ -811,15 +972,23 @@ def _build_holdings_review(
         "ORDER BY sort_order ASC, id ASC LIMIT 20",
     )
     if not rows:
-        return {"count": 0, "total_mv_yuan": 0.0, "cash_yuan": None, "total_equity_yuan": 0.0, "cash_source": "empty", "items": []}
+        return {
+            "count": 0,
+            "total_mv_yuan": 0.0,
+            "cash_yuan": None,
+            "total_equity_yuan": 0.0,
+            "holding_ratio_pct": 0.0,
+            "cash_source": "empty",
+            "industry_weights": {},
+            "items": [],
+        }
 
     codes = [str(r["stock_code"]).strip().zfill(6) for r in rows]
-    klines = _load_kline_metrics(engine, codes, review_date)
+    klines = _load_kline_metrics(engine, codes, review_date, calendar_days=190, chunk_size=2, max_exec_ms=15000)
     flows = _load_capital_flows(engine, codes, review_date, days=15)
     finances = _load_finance_profiles(engine, codes, review_date)
     notices = _load_stock_notices(engine, codes, review_date)
 
-    # First pass for market values
     raw_items: list[dict[str, Any]] = []
     total_mv = 0.0
     for r in rows:
@@ -835,6 +1004,8 @@ def _build_holdings_review(
 
     cash_yuan, total_equity, cash_source = _resolve_account_cash_and_equity(total_mv)
     equity_base = total_equity if total_equity > 0 else max(total_mv, 1.0)
+    holding_ratio_pct = round(total_mv / equity_base * 100.0, 1) if cash_yuan is not None else 100.0
+    ind_weights: dict[str, float] = defaultdict(float)
 
     items: list[dict[str, Any]] = []
     for entry in raw_items:
@@ -855,38 +1026,33 @@ def _build_holdings_review(
         pnl_pct = round((close - cost) / cost * 100.0, 2) if cost > 0 else 0.0
         pnl_yuan = round((close - cost) * shares, 2) if cost > 0 else 0.0
         weight_pct = round(mv / equity_base * 100.0, 1)
+        if ind:
+            ind_weights[ind] = round(ind_weights[ind] + weight_pct, 1)
 
-        # Peer comparison in same industry
         peers = [
             s for s in snapshots if ind and s["industry"] == ind and s["stock_code"] != code and s["amount"] >= 2e8
         ]
         peers.sort(key=lambda x: -(x["change_pct"] or -99.0))
         top_peers = [f"{p['short_name']}({p['change_pct']:+.2f}%)" for p in peers[:3]]
 
-        # Direct & industry catalysts
-        direct_news = [
-            n for n in news_items if name in n["title"] or code in n["title"]
-        ][:2]
+        direct_news = [n for n in news_items if name in n["title"] or code in n["title"]][:2]
         ind_news = _match_news_for_industry(ind, news_items) if ind else []
         post_close_pos = [n for n in ind_news if n["is_post_close"] and not any(w in n["title"] for w in _NEGATIVE_NEWS_WORDS)]
         neg_news = [n for n in [*direct_news, *ind_news] if any(w in n["title"] for w in _NEGATIVE_NEWS_WORDS)]
 
         ma5 = kl.get("ma5")
         ma20 = kl.get("ma20")
-        ma60 = kl.get("ma60")
         ma120 = kl.get("ma120")
         ma_state = kl.get("ma_state") or "均线样本不足"
         sum5 = fl.get("sum5_yuan", 0.0)
         today_fl = fl.get("today_yuan", snap.get("main_net_inflow") or 0.0)
-        fade = snap.get("fade_pct") or 0.0
 
-        # Four-question diagnosis
         if ma_state == "标准多头" and sum5 > 0 and (not fin or not fin["has_loss_or_severe_drop"]):
             match_grade = "逻辑量价匹配偏强"
             watch_decision = "必跟"
             trade_decision = "解冻控回撤/趋势持有" if t1_locked else "持有看突破/遇阻锁盈"
             track_role = "短线强势多头" if (snap.get("turnover_ratio") or 0) >= 8.0 else "稳健主升持仓"
-        elif ma_state == "空头压制" or (pnl_pct <= -12.0 and (fin and ("Q3单季失速" in " ".join(fin["flags"]) or "经营现金流连负" in " ".join(fin["flags"])))):
+        elif ma_state == "空头压制" or (pnl_pct <= -12.0 and fin and ("Q3单季失速" in " ".join(fin["flags"]) or "经营现金流连负" in " ".join(fin["flags"]))):
             match_grade = "背离偏弱（均线空头/资金缺主升意愿）"
             watch_decision = "观察减负"
             trade_decision = "借反抽高抛减仓或置换强票（停做微利小T）"
@@ -902,7 +1068,6 @@ def _build_holdings_review(
             trade_decision = "观望不加仓，按支撑/压力执行"
             track_role = "中性观察仓"
 
-        # Support & resistance anchors
         high_today = snap.get("high") or close
         low_today = snap.get("low") or close
         open_today = snap.get("open") or close
@@ -915,12 +1080,11 @@ def _build_holdings_review(
             2,
         )
 
-        # Position sizing advice (amount first, shares second)
         trim_lots = max(1, (shares // 3) // 100) * 100 if shares >= 300 else shares
         t0_lots = max(1, (shares // 3) // 100) * 100 if shares >= 300 else shares
+        stop_lots = max(1, (shares // 2) // 100) * 100 if shares >= 200 else shares
         trim_text = f"约 {trim_lots * res1 / 1e4:.2f} 万元（{trim_lots:,} 股）"
         t0_text = f"约 {t0_lots * sup1 / 1e4:.2f} 万元（{t0_lots:,} 股）"
-        stop_lots = max(1, (shares // 2) // 100) * 100 if shares >= 200 else shares
         stop_text = f"约 {stop_lots * stop_ref / 1e4:.2f} 万元（{stop_lots:,} 股）"
 
         if weight_pct >= 30.0:
@@ -962,7 +1126,7 @@ def _build_holdings_review(
                 "t1_locked": t1_locked,
                 "turnover_ratio": snap.get("turnover_ratio"),
                 "amount_yi": round((snap.get("amount") or 0.0) / 1e8, 2),
-                "fade_pct": fade,
+                "fade_pct": snap.get("fade_pct") or 0.0,
                 "finance": fin,
                 "flow": fl,
                 "kline": kl,
@@ -986,7 +1150,9 @@ def _build_holdings_review(
         "total_mv_yuan": round(total_mv, 2),
         "cash_yuan": cash_yuan,
         "total_equity_yuan": round(total_equity, 2),
+        "holding_ratio_pct": holding_ratio_pct,
         "cash_source": cash_source,
+        "industry_weights": dict(ind_weights),
         "items": items,
     }
 
@@ -1011,8 +1177,7 @@ def _build_mainline_ladders(
         med_chg = chgs[len(chgs) // 2]
         fades = sorted(m["fade_pct"] for m in members)
         med_fade = fades[len(fades) // 2]
-        # Measure top liquid leaders (top 6 by amount/flow) so micro-cap tails don't distort pre-empted vs repair.
-        top_liquid = sorted(members, key=lambda x: (-(x["amount"] or 0.0)))[:6]
+        top_liquid = sorted(members, key=lambda x: -(x["amount"] or 0.0))[:6]
         lead_chgs = sorted((m["change_pct"] or 0.0) for m in top_liquid)
         lead_fades = sorted(m["fade_pct"] for m in top_liquid)
         lead_med_chg = lead_chgs[len(lead_chgs) // 2]
@@ -1022,7 +1187,6 @@ def _build_mainline_ladders(
         ind_news = _match_news_for_industry(ind, news_items)
         post_news = [n for n in ind_news if n["is_post_close"] and not any(w in n["title"] for w in _NEGATIVE_NEWS_WORDS)]
 
-        # Detect sector expectation state: pre-empted vs true repair vs divergence vs oversold anomaly.
         if tot_flow <= -15e8 and med_chg < 0:
             anchors_in = [m for m in members if m["amount"] >= 20e8 and (m["main_net_inflow"] or 0.0) > 1e8]
             expectation = "反常错杀观察（看护盘锚止跌）" if anchors_in else "持续失血退潮（暂避）"
@@ -1124,311 +1288,453 @@ def _build_mainline_ladders(
         )
 
     scored.sort(key=lambda x: x[0], reverse=True)
-    # Ensure diversity: keep up to 5 ladders covering mainlines, repair, pre-empted, and oversold anomaly.
-    picked: list[dict[str, Any]] = []
-    seen_ind: set[str] = set()
-    for _, ind, payload in scored:
-        if ind in seen_ind:
-            continue
-        picked.append(payload)
-        seen_ind.add(ind)
-        if len(picked) >= 5:
-            break
-    return picked
+    return [payload for _, _, payload in scored[:6]]
 
 
-def _build_action_board(
+def _compute_account_slot_budget(
+    regime: Mapping[str, Any],
+    holdings: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Compute hard executable new-buy slot cap from real regime + account holdings/cash."""
+    alloc = regime.get("track_allocation") or {}
+    regime_key = str(regime.get("regime_key") or "STOCK_ROTATION")
+    total_mv = float(holdings.get("total_mv_yuan") or 0.0)
+    cash_yuan = holdings.get("cash_yuan")
+    total_equity = float(holdings.get("total_equity_yuan") or total_mv or 200_000.0)
+    cash_floor_pct = float(alloc.get("cash_floor_pct") or 20.0)
+    steady_probe_pct = min(10.0, float(alloc.get("steady_single_cap_pct") or 20.0) * 0.45)
+    short_probe_pct = min(10.0, float(alloc.get("short_single_cap_pct") or 10.0))
+
+    if regime_key == "ICE_FREEZE":
+        return {
+            "max_new_slots": 0,
+            "deployable_yuan": 0.0,
+            "steady_slot_yuan": 0.0,
+            "short_slot_yuan": 0.0,
+            "steady_probe_pct": 0.0,
+            "short_probe_pct": 0.0,
+            "reason": "退潮冰点防守期，强制关闭所有新增开仓名额（0 笔），专注老仓防守与止损。",
+        }
+
+    if cash_yuan is not None:
+        min_reserve = max(total_equity * (cash_floor_pct / 100.0), cash_yuan * 0.45 if holdings.get("holding_ratio_pct", 0) >= 75 else 0.0)
+        deployable = max(0.0, round(cash_yuan - min_reserve, 2))
+        if cash_yuan >= 30_000 and deployable < 15_000:
+            # Keep at least ~50% cash for T+0/defense, allow 1 small probe (~45-50% of cash) when cash >= 3万.
+            deployable = round(cash_yuan * 0.48, 2)
+        if deployable < 10_000:
+            max_slots = 0
+            reason = f"当前可用现金仅 {_fmt_wan(cash_yuan)}，扣除机动底仓后不足 1 万，硬卡 0 个新开仓名额（先由老仓腾出资金）。"
+        elif deployable < 40_000 or holdings.get("holding_ratio_pct", 0) >= 75:
+            max_slots = 1
+            reason = (
+                f"当前持仓占比 {holdings.get('holding_ratio_pct', 0):.1f}%、可用现金 {_fmt_wan(cash_yuan)}，"
+                f"留足机动/做 T 资金后硬卡最多 **1** 个新开仓名额（单笔上限约 {_fmt_wan(deployable)}）。"
+            )
+        else:
+            max_slots = 2
+            reason = f"当前可用现金 {_fmt_wan(cash_yuan)} 较充裕，硬卡最多 **2** 个新开仓名额（稳健主升 + 短线弹性择优）。"
+        steady_yuan = min(deployable, total_equity * steady_probe_pct / 100.0) if max_slots >= 1 else 0.0
+        short_yuan = min(deployable, total_equity * short_probe_pct / 100.0) if max_slots >= 1 else 0.0
+    else:
+        # Cash not configured in DB; stay disciplined with hard 2-slot cap (<= 1 steady + <= 1 short).
+        max_slots = 2
+        steady_yuan = total_equity * steady_probe_pct / 100.0
+        short_yuan = total_equity * short_probe_pct / 100.0
+        deployable = steady_yuan + short_yuan
+        reason = (
+            f"账户现金未入库（按持仓市值 {_fmt_wan(total_mv)} 折算），"
+            f"严格限制明日最多 **2** 个新开仓名额（单笔试仓 {steady_probe_pct:.0f}%–{short_probe_pct:.0f}%，绝不摊大饼）。"
+        )
+
+    return {
+        "max_new_slots": max_slots,
+        "deployable_yuan": round(deployable, 2),
+        "steady_slot_yuan": round(steady_yuan, 2),
+        "short_slot_yuan": round(short_yuan, 2),
+        "steady_probe_pct": round(steady_probe_pct, 1),
+        "short_probe_pct": round(short_probe_pct, 1),
+        "reason": reason,
+    }
+
+
+def _vet_formal_strategy_candidates(
     engine: Engine,
     review_date: str,
-    snapshots: Sequence[dict[str, Any]],
+    formal_candidates: Sequence[dict[str, Any]],
+    source_status: Mapping[str, Any],
+    snap_by_code: Mapping[str, dict[str, Any]],
     mainline_ladders: Sequence[dict[str, Any]],
     regime: Mapping[str, Any],
-    equity_base: float,
-    holding_codes: set[str],
-) -> dict[str, list[dict[str, Any]]]:
-    """Build dual-track candidates (steady main-wave + short-term elastic + avoid) using 4-question rules."""
-    # 1) Pre-filter steady main-wave candidates (liquid, not limit-up chased, low-chase positive flow)
-    steady_raw = [
-        s
-        for s in snapshots
-        if s["stock_code"] not in holding_codes
-        and not _is_bse(s["stock_code"])
-        and not s["limit_up"]
-        and s["amount"] >= 6e8
-        and 0.8 <= (s["change_pct"] or 0.0) <= 6.5
-        and -2.0 <= (s["change_5d"] or 0.0) <= 9.5
-        and (s["turnover_ratio"] or 99.0) <= 8.5
-        and (s["main_net_inflow"] or 0.0) >= 1.5e7
-        and s["fade_pct"] <= 3.5
-    ]
-    steady_raw.sort(
-        key=lambda x: ((x["main_net_inflow"] or 0.0) / 1e8 * 1.5 + (x["amount"] or 0.0) / 1e9),
-        reverse=True,
-    )
-    steady_pool = steady_raw[:18]
+    holdings: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Single tradeable signal gate: vet formal strategy candidates with review rules & hard slot cap."""
+    slot_budget = _compute_account_slot_budget(regime, holdings)
+    if not formal_candidates:
+        return {
+            "source_status": dict(source_status),
+            "total_input_count": 0,
+            "slot_budget": slot_budget,
+            "approved_executable": [],
+            "watch_only_overflow": [],
+            "vetoed_by_review": [],
+            "already_held": [],
+        }
 
-    # 2) Pre-filter short-term elastic candidates across multiple live playbooks:
-    #    (a) 容量抱团活口  (b) 断板首阴/强分歧弱转强  (c) 换手高度连板
-    hugging_raw = [
+    holding_codes = {item["stock_code"] for item in holdings.get("items") or []}
+    holding_ind_weights = holdings.get("industry_weights") or {}
+    ladder_by_ind = {l["industry"]: l for l in mainline_ladders}
+    meltdown_codes = {m["stock_code"] for m in regime.get("meltdown_anchors") or []}
+    regime_key = str(regime.get("regime_key") or "STOCK_ROTATION")
+    alloc = regime.get("track_allocation") or {}
+
+    # Limit deep DB checks to top 16 formal candidates for bounded <3s latency.
+    top_cands = list(formal_candidates[:16])
+    codes = [c["stock_code"] for c in top_cands if c["stock_code"] not in holding_codes]
+    flows = _load_capital_flows(engine, codes, review_date, days=5)
+    finances = _load_finance_profiles(engine, codes, review_date)
+    notices = _load_stock_notices(engine, codes, review_date)
+
+    # Pre-vet obvious sector/finance/notice rejections BEFORE hitting sm_stock_kline!
+    already_held: list[dict[str, Any]] = []
+    vetoed: list[dict[str, Any]] = []
+    pre_passed: list[tuple[dict[str, Any], dict[str, Any], str]] = []
+
+    for cand in top_cands:
+        code = cand["stock_code"]
+        snap = snap_by_code.get(code)
+        if not snap:
+            continue
+        name = snap["short_name"] or cand["short_name"] or code
+        ind = snap["industry"]
+        if code in holding_codes:
+            already_held.append({"stock_code": code, "short_name": name, "sources": cand["sources"]})
+            continue
+
+        fl = flows.get(code) or {}
+        fin = finances.get(code)
+        nlist = notices.get(code) or []
+        sum5 = fl.get("sum5_yuan", snap.get("main_net_inflow") or 0.0)
+        lad = ladder_by_ind.get(ind)
+        exp_state = lad["expectation_state"] if lad else ""
+
+        # Classify candidate track from actual tape behavior
+        is_short_style = bool(
+            (snap.get("change_10d") or 0.0) >= 20.0
+            or (snap.get("change_5d") or 0.0) >= 15.0
+            or (snap.get("turnover_ratio") or 0.0) >= 12.0
+            or snap["limit_up"]
+        )
+        track = "短线弹性轨" if is_short_style else "稳健主升轨"
+
+        # Review Veto Gates (一票否决)
+        veto_reasons: list[str] = []
+        if regime_key == "ICE_FREEZE":
+            veto_reasons.append("大盘处于退潮冰点防守期，关闭新增开仓")
+        if "抢先手" in exp_state:
+            veto_reasons.append(f"所属{ind}已被盘中抢先手（盘后催化落地，明早高开易兑现）")
+        if "持续失血" in exp_state:
+            veto_reasons.append(f"所属{ind}持续失血退潮")
+        if code in meltdown_codes:
+            veto_reasons.append("属于今日核按钮/剧烈失血源头")
+        risk_notices = [n["title"] for n in nlist if any(w in n["title"] for w in _NOTICE_VETO_WORDS)]
+        if risk_notices:
+            veto_reasons.append(f"当日风险公告：{risk_notices[0][:40]}")
+        if not is_short_style and fin and fin["has_loss_or_severe_drop"]:
+            veto_reasons.append(f"稳健轨排除业绩硬伤（{'/'.join(fin['flags'][:2])}）")
+        if not is_short_style and sum5 <= 0:
+            veto_reasons.append(f"近5日主力净流出（{_fmt_yi(sum5, signed=True)}），量价背离")
+        if is_short_style and snap["fade_pct"] >= 6.5 and (snap.get("main_net_inflow") or 0.0) < 0:
+            veto_reasons.append(f"冲高回落 {snap['fade_pct']:.1f}% 且主力净流出，分歧承接偏弱")
+
+        if veto_reasons:
+            vetoed.append(
+                {
+                    "stock_code": code,
+                    "short_name": name,
+                    "industry": ind,
+                    "track": track,
+                    "close": snap["close"],
+                    "change_pct": snap["change_pct"],
+                    "sources": cand["sources"],
+                    "strategy_score": cand["strategy_score"],
+                    "veto_reason": "；".join(veto_reasons[:2]),
+                    "watch_decision": "降级观察/排雷",
+                    "trade_decision": "复盘一票否决（0 仓位）",
+                    "position_plan": "0 元（0%）",
+                }
+            )
+            continue
+        pre_passed.append((cand, snap, track))
+
+    # Fetch bounded klines ONLY for the pre-passed formal strategy candidates!
+    steady_pass_codes = [c["stock_code"] for c, _, t in pre_passed if t == "稳健主升轨"][:8]
+    short_pass_codes = [c["stock_code"] for c, _, t in pre_passed if t == "短线弹性轨"][:6]
+    klines = _load_kline_metrics(
+        engine, steady_pass_codes, review_date, calendar_days=105, chunk_size=2, max_exec_ms=15000
+    )
+    klines.update(
+        _load_kline_metrics(
+            engine, [c for c in short_pass_codes if c not in klines], review_date, calendar_days=35, chunk_size=3, max_exec_ms=10000
+        )
+    )
+
+    # Second-stage kline/MA gate & ranking
+    qualified: list[tuple[float, dict[str, Any]]] = []
+    meltdown_cnt = len(regime.get("meltdown_anchors") or [])
+    for cand, snap, track in pre_passed:
+        code = cand["stock_code"]
+        name = snap["short_name"] or cand["short_name"] or code
+        ind = snap["industry"]
+        kl = klines.get(code) or {}
+        fl = flows.get(code) or {}
+        fin = finances.get(code)
+        sum5 = fl.get("sum5_yuan", snap.get("main_net_inflow") or 0.0)
+        ma_state = kl.get("ma_state") or "均线样本不足"
+        dist60 = kl.get("dist_hi60_pct")
+        lad = ladder_by_ind.get(ind)
+        exp_state = lad["expectation_state"] if lad else ""
+
+        if track == "稳健主升轨":
+            if ma_state in {"空头压制", "反抽临近MA60压制"}:
+                vetoed.append(
+                    {
+                        "stock_code": code,
+                        "short_name": name,
+                        "industry": ind,
+                        "track": track,
+                        "close": snap["close"],
+                        "change_pct": snap["change_pct"],
+                        "sources": cand["sources"],
+                        "strategy_score": cand["strategy_score"],
+                        "veto_reason": f"均线结构未走顺（{ma_state}），暂不给稳健开仓名额，等站稳 MA60 再右侧看",
+                        "watch_decision": "右侧观察",
+                        "trade_decision": "暂不开仓（0 仓位）",
+                        "position_plan": "0 元（0%）",
+                    }
+                )
+                continue
+            if dist60 is not None and dist60 > 18.0:
+                vetoed.append(
+                    {
+                        "stock_code": code,
+                        "short_name": name,
+                        "industry": ind,
+                        "track": track,
+                        "close": snap["close"],
+                        "change_pct": snap["change_pct"],
+                        "sources": cand["sources"],
+                        "strategy_score": cand["strategy_score"],
+                        "veto_reason": f"距 60 日高点仍差 +{dist60:.1f}%，上方套牢盘偏重",
+                        "watch_decision": "观察",
+                        "trade_decision": "暂不开仓（0 仓位）",
+                        "position_plan": "0 元（0%）",
+                    }
+                )
+                continue
+
+        # Resonance & portfolio correlation scoring
+        res_score = (cand["strategy_score"] or 0.5) * 30.0
+        resonance_note = ""
+        if lad and any(k in exp_state for k in ("主线强化", "真修复", "强分歧")):
+            res_score += 20.0
+            resonance_note = f"与主线{ind}共振"
+        if track == "稳健主升轨" and ma_state in {"标准多头", "均线粘合蓄势"}:
+            res_score += 12.0
+        if dist60 is not None and dist60 <= 5.0:
+            res_score += 8.0
+        if sum5 >= 2e8:
+            res_score += 10.0
+
+        corr_warn = ""
+        if holding_ind_weights.get(ind, 0.0) >= 25.0:
+            res_score -= 10.0
+            corr_warn = f"（注意：与老仓同属{ind}，仓位宜再压半）"
+        else:
+            res_score += 4.0  # diversification bonus
+
+        fin_txt = (
+            f"{fin['report_type']}净利{_fmt_yi(fin['np_yuan'], signed=True)}"
+            f"({fin['np_yoy']:+.0f}%)/负债{fin['debt_ratio']:.0f}%"
+            if fin and fin.get("np_yuan") is not None and fin.get("np_yoy") is not None and fin.get("debt_ratio") is not None
+            else "财报待核对原文"
+        )
+
+        if track == "稳健主升轨":
+            low_buy = round(cand.get("strategy_entry_low") or max(kl.get("ma5") or snap["close"] * 0.985, snap["close"] * 0.98), 2)
+            hi_buy = round(cand.get("strategy_entry_high") or snap["close"] * 0.995, 2)
+            brk = round((kl.get("hi60") or kl.get("hi20") or snap["close"] * 1.03) * 1.002, 2)
+            stop_p = round(cand.get("strategy_stop_loss") or min(kl.get("ma20") or snap["close"] * 0.955, snap["close"] * 0.96), 2)
+            match_txt = (
+                f"策略+复盘共振：{ma_state}，5日主力{_fmt_yi(sum5, signed=True)}（今{_fmt_yi(snap['main_net_inflow'], signed=True)}），{fin_txt}"
+                + (f"，距60日高+{dist60:.1f}%" if dist60 is not None else "")
+                + (f"，{resonance_note}" if resonance_note else "")
+            )
+            trigger_txt = f"缩量回踩 {low_buy:.2f}–{hi_buy:.2f} 低吸（不追高开），或放量站稳 {brk:.2f} 确认主升"
+            invalid_txt = f"跌破 {stop_p:.2f} 止损"
+            slot_yuan = slot_budget["steady_slot_yuan"]
+            pct_lbl = f"试仓 {slot_budget['steady_probe_pct']:.0f}% / 主升上限 {alloc.get('steady_single_cap_pct', 20)}%"
+            pos_txt = (
+                f"{_lot_plan_text(slot_yuan, low_buy, pct_label=pct_lbl)}{corr_warn}"
+                if slot_yuan > 0
+                else "当前现金名额不足，暂只看不买"
+            )
+        else:
+            ma5 = kl.get("ma5") or round(snap["close"] * 0.95, 2)
+            gate_note = "（须核按钮锚止跌后再动手）" if meltdown_cnt >= 3 else ""
+            match_txt = (
+                f"短线策略命中：成交 {snap['amount']/1e8:.1f}亿、换手 {snap['turnover_ratio'] or 0:.1f}%、"
+                f"5日主力{_fmt_yi(sum5, signed=True)}、10日 {snap['change_10d'] or 0:+.1f}%"
+                + (f"，{resonance_note}" if resonance_note else "")
+            )
+            trigger_txt = f"绝不追早盘高开加速，仅等分时承接/回踩 MA5({ma5:.2f}) 企稳或开盘弱转强{gate_note}"
+            invalid_txt = f"跌破 MA5({ma5:.2f}) 或盘中回撤超 -5%/次日不强即止损"
+            slot_yuan = slot_budget["short_slot_yuan"]
+            pct_lbl = f"短线轻仓 {slot_budget['short_probe_pct']:.0f}%"
+            pos_txt = (
+                f"{_lot_plan_text(slot_yuan, snap['close'], pct_label=pct_lbl)}{corr_warn}"
+                if slot_yuan > 0
+                else "当前现金名额不足，暂只看不买"
+            )
+
+        qualified.append(
+            (
+                res_score,
+                {
+                    "stock_code": code,
+                    "short_name": name,
+                    "industry": ind,
+                    "track": track,
+                    "close": snap["close"],
+                    "change_pct": snap["change_pct"],
+                    "amount_yi": round(snap["amount"] / 1e8, 1),
+                    "sum5_yi": round(sum5 / 1e8, 2),
+                    "ma_state": ma_state,
+                    "dist_hi60_pct": dist60,
+                    "sources": cand["sources"],
+                    "strategy_score": cand["strategy_score"],
+                    "logic_price_match": match_txt,
+                    "watch_decision": "重点跟踪",
+                    "trade_decision": "允许执行（通过复盘审查）",
+                    "trigger_condition": trigger_txt,
+                    "invalidation_condition": invalid_txt,
+                    "position_plan": pos_txt,
+                },
+            )
+        )
+
+    qualified.sort(key=lambda x: x[0], reverse=True)
+    max_slots = int(slot_budget["max_new_slots"])
+    approved: list[dict[str, Any]] = []
+    overflow: list[dict[str, Any]] = []
+
+    # When max_slots == 2, prefer 1 steady + 1 short-term (if both exist) so dual-track shines cleanly!
+    if max_slots >= 2:
+        steady_q = [item for _, item in qualified if item["track"] == "稳健主升轨"]
+        short_q = [item for _, item in qualified if item["track"] == "短线弹性轨"]
+        picked_codes: set[str] = set()
+        if steady_q:
+            approved.append(steady_q[0])
+            picked_codes.add(steady_q[0]["stock_code"])
+        if short_q and len(approved) < max_slots:
+            approved.append(short_q[0])
+            picked_codes.add(short_q[0]["stock_code"])
+        for _, item in qualified:
+            if item["stock_code"] in picked_codes:
+                continue
+            if len(approved) < max_slots:
+                approved.append(item)
+                picked_codes.add(item["stock_code"])
+            else:
+                overflow.append({**item, "trade_decision": "名额溢出 · 暂只看不买（老仓腾资再递补）", "position_plan": "0 元（0%，替补队列）"})
+    else:
+        for idx, (_, item) in enumerate(qualified):
+            if idx < max_slots:
+                approved.append(item)
+            else:
+                overflow.append({**item, "trade_decision": "名额溢出 · 暂只看不买（老仓腾资再递补）", "position_plan": "0 元（0%，替补队列）"})
+
+    return {
+        "source_status": dict(source_status),
+        "total_input_count": len(formal_candidates),
+        "slot_budget": slot_budget,
+        "approved_executable": approved,
+        "watch_only_overflow": overflow[:5],
+        "vetoed_by_review": vetoed[:6],
+        "already_held": already_held,
+    }
+
+
+def _build_ecology_scouting(
+    snapshots: Sequence[dict[str, Any]],
+    formal_codes: set[str],
+    holding_codes: set[str],
+    mainline_ladders: Sequence[dict[str, Any]],
+) -> dict[str, list[dict[str, Any]]]:
+    """Watch-only non-strategy tape scouting for emotion tracking & future strategy incubation (0 buy authority)."""
+    excluded = formal_codes | holding_codes
+    preempted_inds = {l["industry"] for l in mainline_ladders if "抢先手" in l["expectation_state"]}
+
+    hugging = [
         s
         for s in snapshots
-        if not _is_bse(s["stock_code"])
+        if s["stock_code"] not in excluded
+        and not _is_bse(s["stock_code"])
         and s["amount"] >= 20e8
         and ((s["change_10d"] or 0.0) >= 12.0 or (s["change_5d"] or 0.0) >= 15.0)
         and (s["change_pct"] or 0.0) >= 3.0
         and (s["main_net_inflow"] or 0.0) >= 8e7
     ]
-    hugging_raw.sort(key=lambda x: -(x["main_net_inflow"] or 0.0) - x["amount"] * 0.1)
+    hugging.sort(key=lambda x: -(x["main_net_inflow"] or 0.0) - x["amount"] * 0.1)
 
-    pullback_raw = [
+    relay = [
         s
         for s in snapshots
-        if not _is_bse(s["stock_code"])
-        and not s["limit_up"]
-        and s["amount"] >= 15e8
-        and (s["change_10d"] or 0.0) >= 25.0
-        and -3.0 <= (s["change_pct"] or 0.0) <= 5.5
-        and s["fade_pct"] <= 6.0
-        and (s["main_net_inflow"] or 0.0) >= -2e8
-    ]
-    pullback_raw.sort(key=lambda x: (-(x["main_net_inflow"] or 0.0), -(x["amount"] or 0.0)))
-
-    relay_raw = [
-        s
-        for s in snapshots
-        if s["limit_up"]
+        if s["stock_code"] not in excluded
+        and s["limit_up"]
         and s["board_style"] != "一字"
         and s["amount"] >= 8e8
         and (s["change_5d"] or 0.0) >= 18.0
         and (s["main_net_inflow"] or 0.0) >= 1.5e8
     ]
-    relay_raw.sort(key=lambda x: (-(x["main_net_inflow"] or 0.0), -(x["change_5d"] or 0.0)))
+    relay.sort(key=lambda x: (-(x["main_net_inflow"] or 0.0), -(x["change_5d"] or 0.0)))
 
-    # Filter steady candidates with fast 5d flow + Q3 finance FIRST, then only hit kline on top 8 finalists!
-    preempted_inds = {l["industry"] for l in mainline_ladders if "抢先手" in l["expectation_state"]}
-    steady_codes_all = [s["stock_code"] for s in steady_pool if s["industry"] not in preempted_inds]
-    short_codes_all = list(
-        dict.fromkeys(
-            [s["stock_code"] for s in hugging_raw[:4]]
-            + [s["stock_code"] for s in pullback_raw[:4]]
-            + [s["stock_code"] for s in relay_raw[:3]]
-        )
-    )
-    flows = _load_capital_flows(engine, steady_codes_all + short_codes_all, review_date, days=5)
-    finances = _load_finance_profiles(engine, steady_codes_all, review_date)
+    missed_coil = [
+        s
+        for s in snapshots
+        if s["stock_code"] not in excluded
+        and s["industry"] not in preempted_inds
+        and not _is_bse(s["stock_code"])
+        and not s["limit_up"]
+        and s["amount"] >= 8e8
+        and 1.0 <= (s["change_pct"] or 0.0) <= 6.5
+        and -2.0 <= (s["change_5d"] or 0.0) <= 8.5
+        and (s["turnover_ratio"] or 99.0) <= 6.5
+        and (s["main_net_inflow"] or 0.0) >= 1.0e8
+        and s["fade_pct"] <= 3.0
+    ]
+    missed_coil.sort(key=lambda x: -(x["main_net_inflow"] or 0.0))
 
-    steady_finalists = []
-    for s in steady_pool:
-        code = s["stock_code"]
-        if s["industry"] in preempted_inds:
-            continue
-        fin = finances.get(code)
-        if fin and fin["has_loss_or_severe_drop"]:
-            continue
-        sum5 = (flows.get(code) or {}).get("sum5_yuan", s["main_net_inflow"] or 0.0)
-        if sum5 <= 0:
-            continue
-        steady_finalists.append(s)
-        if len(steady_finalists) >= 8:
-            break
-
-    # Fetch 105 calendar days (~65 bars for MA5/20/60/hi60) only for the 8 steady finalists,
-    # and 35 calendar days (~22 bars for MA5/20) for short-term elastic names.
-    klines = _load_kline_metrics(
-        engine, [s["stock_code"] for s in steady_finalists], review_date, calendar_days=105, chunk_size=2, max_exec_ms=15000
-    )
-    klines.update(
-        _load_kline_metrics(
-            engine, [c for c in short_codes_all if c not in klines], review_date, calendar_days=35, chunk_size=3, max_exec_ms=10000
-        )
-    )
-
-    steady_cards: list[dict[str, Any]] = []
-    alloc = regime.get("track_allocation") or {}
-    steady_probe_pct = min(10.0, float(alloc.get("steady_single_cap_pct") or 20) * 0.45)
-    short_probe_pct = min(10.0, float(alloc.get("short_single_cap_pct") or 10))
-    ref_equity = equity_base if equity_base > 0 else 200_000.0
-
-    for s in steady_finalists:
-        code = s["stock_code"]
-        kl = klines.get(code) or {}
-        fl = flows.get(code) or {}
-        fin = finances.get(code)
-        sum5 = fl.get("sum5_yuan", s["main_net_inflow"] or 0.0)
-        dist60 = kl.get("dist_hi60_pct")
-        ma_state = kl.get("ma_state") or "均线样本不足"
-        if ma_state in {"空头压制", "反抽临近MA60压制"}:
-            continue
-        if dist60 is not None and dist60 > 15.0:
-            continue
-
-        low_buy = round(max(kl.get("ma5") or s["close"] * 0.985, s["close"] * 0.98), 2)
-        hi_buy = round(s["close"] * 0.995, 2)
-        brk = round((kl.get("hi60") or kl.get("hi20") or s["close"] * 1.03) * 1.002, 2)
-        stop_p = round(min(kl.get("ma20") or s["close"] * 0.955, s["close"] * 0.96), 2)
-        fin_txt = (
-            f"{fin['report_type']}净利{_fmt_yi(fin['np_yuan'], signed=True)}"
-            f"({fin['np_yoy']:+.0f}%)/负债{fin['debt_ratio']:.0f}%"
-            if fin and fin.get("np_yuan") is not None and fin.get("np_yoy") is not None and fin.get("debt_ratio") is not None
-            else "财报需核对原文"
-        )
-        steady_cards.append(
-            {
-                "track": "稳健主升轨",
-                "playbook": "均线蓄势/主升突破",
-                "stock_code": code,
-                "short_name": s["short_name"],
-                "industry": s["industry"],
-                "close": s["close"],
-                "change_pct": s["change_pct"],
-                "amount_yi": round(s["amount"] / 1e8, 1),
-                "sum5_yi": round(sum5 / 1e8, 2),
-                "today_flow_yi": round((s["main_net_inflow"] or 0.0) / 1e8, 2),
-                "ma_state": ma_state,
-                "dist_hi60_pct": dist60,
-                "logic_price_match": f"强匹配：{ma_state}，5日主力{_fmt_yi(sum5, signed=True)}（今{_fmt_yi(s['main_net_inflow'], signed=True)}），{fin_txt}"
-                + (f"，距60日高仅+{dist60:.1f}%" if dist60 is not None else ""),
-                "watch_decision": "重点跟踪",
-                "trade_decision": "值得交易（分歧低吸或放量突破）",
-                "trigger_condition": f"回踩 {low_buy:.2f}–{hi_buy:.2f} 缩量承接低吸，或放量站稳 {brk:.2f} 确认主升",
-                "invalidation_condition": f"跌破 {stop_p:.2f} 止损",
-                "position_plan": f"首笔试仓 {_lot_plan_text(ref_equity * steady_probe_pct / 100.0, low_buy, pct_label=f'{steady_probe_pct:.0f}%')}；确认主升可加至 {alloc.get('steady_single_cap_pct', 20)}%",
-            }
-        )
-        if len(steady_cards) >= 5:
-            break
-
-    # Build Short-Term Elastic track (non-rigid, picks active live playbooks)
-    short_cards: list[dict[str, Any]] = []
-    seen_short: set[str] = set()
-    meltdown_cnt = len(regime.get("meltdown_anchors") or [])
-    relay_gate = "（须确认核按钮锚止跌后再动手）" if meltdown_cnt >= 3 else ""
-
-    for s in hugging_raw[:3]:
-        code = s["stock_code"]
-        seen_short.add(code)
-        kl = klines.get(code) or {}
-        ma5 = kl.get("ma5") or round(s["close"] * 0.95, 2)
-        short_cards.append(
-            {
-                "track": "短线弹性轨",
-                "playbook": "容量抱团活口",
-                "stock_code": code,
-                "short_name": s["short_name"],
-                "industry": s["industry"],
-                "close": s["close"],
-                "change_pct": s["change_pct"],
-                "amount_yi": round(s["amount"] / 1e8, 1),
-                "today_flow_yi": round((s["main_net_inflow"] or 0.0) / 1e8, 2),
-                "logic_price_match": f"高辨识度抱团承接：成交 {s['amount']/1e8:.1f} 亿、换手 {s['turnover_ratio'] or 0:.1f}%、今主力 {_fmt_yi(s['main_net_inflow'], signed=True)}、10日 {s['change_10d'] or 0:+.1f}%",
-                "watch_decision": "重点跟踪",
-                "trade_decision": f"有条件博弈{relay_gate}",
-                "trigger_condition": f"绝不追早盘高开加速，仅等分时急杀承接或回踩 MA5({ma5:.2f}) 企稳低吸",
-                "invalidation_condition": f"跌破 MA5({ma5:.2f}) 或盘中回撤超 -5%/同批抱团核按钮即止损",
-                "position_plan": f"短线轻仓 {_lot_plan_text(ref_equity * short_probe_pct / 100.0, s['close'], pct_label=f'{short_probe_pct:.0f}%')}，次日不强即兑现",
-            }
-        )
-
-    for s in pullback_raw[:3]:
-        code = s["stock_code"]
-        if code in seen_short:
-            continue
-        seen_short.add(code)
-        short_cards.append(
-            {
-                "track": "短线弹性轨",
-                "playbook": "断板分歧弱转强",
-                "stock_code": code,
-                "short_name": s["short_name"],
-                "industry": s["industry"],
-                "close": s["close"],
-                "change_pct": s["change_pct"],
-                "amount_yi": round(s["amount"] / 1e8, 1),
-                "today_flow_yi": round((s["main_net_inflow"] or 0.0) / 1e8, 2),
-                "logic_price_match": f"首分歧强承接：10日 {s['change_10d'] or 0:+.1f}%，今日换手 {s['turnover_ratio'] or 0:.1f}% 收 {s['change_pct']:+.2f}%（日内最低 {s['low'] or s['close']:.2f} 拉回）",
-                "watch_decision": "跟踪",
-                "trade_decision": f"仅开盘弱转强交易{relay_gate}",
-                "trigger_condition": f"竞价不盲追；开盘 15 分钟迅速翻红站稳均价线且突破 {s['high'] or s['close']:.2f} 附近确认弱转强",
-                "invalidation_condition": f"低开补跌破今日低点 {s['low'] or s['close']*0.95:.2f} 放弃；次日冲高不封板即落袋",
-                "position_plan": f"短线轻仓 {_lot_plan_text(ref_equity * (short_probe_pct * 0.8) / 100.0, s['close'], pct_label=f'{short_probe_pct*0.8:.0f}%')}，快进快出 T+1/T+2",
-            }
-        )
-        if len(short_cards) >= 5:
-            break
-
-    for s in relay_raw[:2]:
-        code = s["stock_code"]
-        if code in seen_short or len(short_cards) >= 6:
-            continue
-        seen_short.add(code)
-        short_cards.append(
-            {
-                "track": "短线弹性轨",
-                "playbook": "换手高度情绪锚",
-                "stock_code": code,
-                "short_name": s["short_name"],
-                "industry": s["industry"],
-                "close": s["close"],
-                "change_pct": s["change_pct"],
-                "amount_yi": round(s["amount"] / 1e8, 1),
-                "today_flow_yi": round((s["main_net_inflow"] or 0.0) / 1e8, 2),
-                "logic_price_match": f"高度情绪标尺：{s['board_style']}涨停，5日 {s['change_5d'] or 0:+.1f}%，成交 {s['amount']/1e8:.1f} 亿，主力 {_fmt_yi(s['main_net_inflow'], signed=True)}",
-                "watch_decision": "情绪风向标",
-                "trade_decision": "仅作温度计/高风偏轻仓换手" if meltdown_cnt >= 3 else "换手分歧晋级观察",
-                "trigger_condition": "开盘不核按钮且换手承接转强（核按钮源头同步止跌）",
-                "invalidation_condition": "早盘高开低走翻绿或板块跟风掉队即放弃",
-                "position_plan": "默认 0% 仅作情绪标尺；若情绪转暖最多轻仓 5%–8%",
-            }
-        )
-
-    # Build Avoid / Pre-empted & Meltdown list (0% position)
-    avoid_cards: list[dict[str, Any]] = []
-    seen_avoid: set[str] = set()
-    for l in mainline_ladders:
-        if "抢先手" in l["expectation_state"]:
-            for c in (l.get("limit_up_anchors") or [])[:1] + (l.get("capacity_cores") or [])[:2]:
-                if c["stock_code"] in seen_avoid:
-                    continue
-                seen_avoid.add(c["stock_code"])
-                avoid_cards.append(
-                    {
-                        "track": "排雷轨",
-                        "reason_tag": "已被抢先手/防兑现",
-                        "stock_code": c["stock_code"],
-                        "short_name": c["short_name"],
-                        "industry": l["industry"],
-                        "close": c["close"],
-                        "change_pct": c["change_pct"],
-                        "logic_price_match": f"透支预警：板块盘中已拉升（回落仅 {l['median_fade_pct']:.1f}%）而催化在收盘后集中落地，明早高开易成兑现口",
-                        "watch_decision": "仅作观察",
-                        "trade_decision": "不交易（0 仓位）",
-                        "position_plan": "0 元（0%）",
-                    }
-                )
-    for m in (regime.get("meltdown_anchors") or [])[:4]:
-        if m["stock_code"] in seen_avoid:
-            continue
-        seen_avoid.add(m["stock_code"])
-        avoid_cards.append(
-            {
-                "track": "排雷轨",
-                "reason_tag": "核按钮/主力出逃",
-                "stock_code": m["stock_code"],
-                "short_name": m["short_name"],
-                "industry": m["industry"],
-                "close": None,
-                "change_pct": m["change_pct"],
-                "logic_price_match": f"剧烈失血：今日 {m['change_pct']:+.2f}%、成交 {m['amount_yi']:.1f} 亿、主力 {m['main_yi']:+.2f} 亿，属亏钱效应源头",
-                "watch_decision": "仅作止跌温度计",
-                "trade_decision": "禁止左侧接飞刀（0 仓位）",
-                "position_plan": "0 元（0%）",
-            }
-        )
+    def _pack(s: dict[str, Any], tag: str) -> dict[str, Any]:
+        return {
+            "stock_code": s["stock_code"],
+            "short_name": s["short_name"],
+            "industry": s["industry"],
+            "tag": tag,
+            "close": s["close"],
+            "change_pct": s["change_pct"],
+            "change_5d": s["change_5d"],
+            "change_10d": s["change_10d"],
+            "amount_yi": round(s["amount"] / 1e8, 1),
+            "turnover_ratio": s["turnover_ratio"],
+            "main_yi": round((s["main_net_inflow"] or 0.0) / 1e8, 2),
+            "authority": "仅观察 / 策略孵化样本（0 正式开仓授权）",
+        }
 
     return {
-        "steady_main_wave": steady_cards,
-        "short_term_elastic": short_cards,
-        "avoid_list": avoid_cards[:6],
+        "hugging_leaders": [_pack(s, "容量抱团活口") for s in hugging[:3]],
+        "relay_anchors": [_pack(s, "高度换手情绪锚") for s in relay[:2]],
+        "uncovered_steady_samples": [_pack(s, "策略未覆盖·主升蓄势样本") for s in missed_coil[:3]],
     }
 
 
@@ -1440,7 +1746,7 @@ def build_tactical_review(
     context: Mapping[str, Any] | None = None,
     mainline_radar: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build complete dual-track tactical review packet strictly bounded to ``review_date``."""
+    """Build single-source vetted tactical review strictly bounded to ``review_date``."""
     snapshots = _load_day_snapshots(engine, review_date)
     if not snapshots:
         return {
@@ -1457,16 +1763,21 @@ def build_tactical_review(
     regime = _analyze_market_regime(snapshots, prev_total_amt)
     holdings = _build_holdings_review(engine, review_date, snap_by_code, snapshots, news_items)
     ladders = _build_mainline_ladders(snapshots, news_items)
-    holding_codes = {item["stock_code"] for item in holdings.get("items") or []}
-    action_board = _build_action_board(
+
+    formal_candidates, source_status = _load_formal_strategy_candidates(engine, review_date)
+    vetting = _vet_formal_strategy_candidates(
         engine,
         review_date,
-        snapshots,
+        formal_candidates,
+        source_status,
+        snap_by_code,
         ladders,
         regime,
-        holdings.get("total_equity_yuan") or 0.0,
-        holding_codes,
+        holdings,
     )
+    holding_codes = {item["stock_code"] for item in holdings.get("items") or []}
+    formal_codes = {c["stock_code"] for c in formal_candidates}
+    scouting = _build_ecology_scouting(snapshots, formal_codes, holding_codes, ladders)
 
     payload: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -1475,7 +1786,8 @@ def build_tactical_review(
         "market_regime": regime,
         "holdings_review": holdings,
         "mainline_ladders": ladders,
-        "action_board": action_board,
+        "strategy_vetting": vetting,
+        "ecology_scouting": scouting,
         "compliance_note": COMPLIANCE_NOTE,
     }
     payload["markdown"] = render_tactical_review_markdown(payload)
@@ -1483,40 +1795,43 @@ def build_tactical_review(
 
 
 def render_tactical_review_markdown(tactical: Mapping[str, Any]) -> str:
-    """Render dual-track tactical review into concise, trader-ready Markdown."""
+    """Render 3-layer vetted tactical review into crisp trader-ready Markdown."""
     if not isinstance(tactical, Mapping) or tactical.get("status") != "READY":
         return ""
 
     r_date = str(tactical.get("review_date") or "")
     regime = tactical.get("market_regime") or {}
     alloc = regime.get("track_allocation") or {}
+    switches = regime.get("strategy_switches") or {}
     holdings = tactical.get("holdings_review") or {}
     ladders = tactical.get("mainline_ladders") or []
-    board = tactical.get("action_board") or {}
+    vetting = tactical.get("strategy_vetting") or {}
+    scouting = tactical.get("ecology_scouting") or {}
 
-    lines: list[str] = [f"## 🎯 双轨实战复盘与明日计划（{r_date}）", ""]
+    lines: list[str] = [f"## 🎯 盘后实战总控台：策略审查 · 持仓管家 · 生态侦察（{r_date}）", ""]
 
-    # 1. Market Ecology & Dual-Track Allocation
+    # 1. Market Ecology & Strategy Switches
     delta_txt = (
         f"（较前日 {regime['amount_delta_yi']:+.0f} 亿 / {regime['amount_delta_pct']:+.1f}%）"
         if regime.get("amount_delta_yi") is not None and regime.get("amount_delta_pct") is not None
         else ""
     )
-    lines.append(f"### 1. 市场生态定性与双轨仓位配比：**{regime.get('regime_label', '结构分化')}**")
+    lines.append(f"### 1. 天气定性与策略总开关：**{regime.get('regime_label', '结构分化')}**")
     lines.append(
         f"- **盘面体温**：两市成交 **{regime.get('total_amount_yi', 0):.0f} 亿**{delta_txt}｜"
         f"涨跌 **{regime.get('up_count', 0)} / {regime.get('down_count', 0)}**｜"
         f"涨停 **{regime.get('limit_up_count', 0)}** / 跌停 **{regime.get('limit_down_count', 0)}**"
     )
     lines.append(
-        f"- **双轨建议配比**：稳健主升轨 **{alloc.get('steady_track_pct', '45%–60%')}**（单票上限 `{alloc.get('steady_single_cap_pct', 20)}%`）＋ "
-        f"短线弹性轨 **{alloc.get('short_track_pct', '15%–25%')}**（单票上限 `{alloc.get('short_single_cap_pct', 10)}%`）｜"
-        f"机动现金底线 **`{alloc.get('cash_floor_pct', 20)}%`**（{alloc.get('summary', '')}）"
+        f"- **策略闸门**：稳健主升策略 `{switches.get('steady_trend', '—')}`｜"
+        f"短线弹性策略 `{switches.get('short_elastic', '—')}`｜"
+        f"事件修复 `{switches.get('event_repair', '—')}`"
     )
-    if regime.get("active_playbooks"):
-        lines.append("- **当前生效打法**：" + "；".join(regime["active_playbooks"]))
-    if regime.get("caution_playbooks"):
-        lines.append("- **当前避坑/收缩**：" + "；".join(regime["caution_playbooks"]))
+    lines.append(
+        f"- **双轨目标配比**：稳健主升轨 **{alloc.get('steady_track_pct', '45%–60%')}**（单票上限 `{alloc.get('steady_single_cap_pct', 20)}%`）＋ "
+        f"短线弹性轨 **{alloc.get('short_track_pct', '15%–25%')}**（单票上限 `{alloc.get('short_single_cap_pct', 10)}%`）｜"
+        f"机动现金底线 **`{alloc.get('cash_floor_pct', 20)}%`**"
+    )
     meltdowns = regime.get("meltdown_anchors") or []
     if meltdowns:
         m_txt = "、".join(
@@ -1525,14 +1840,14 @@ def render_tactical_review_markdown(tactical: Mapping[str, Any]) -> str:
         )
         lines.append(f"- **亏钱效应温度计（明日先看是否止跌）**：{m_txt}")
 
-    # 2. Holdings 5-Dimension Diagnosis
+    # 2. Holdings 5D管家
     h_items = holdings.get("items") or []
-    lines.extend(["", "### 2. 实盘持仓逐股五维精拆与明日剧本"])
+    lines.extend(["", "### 2. 实盘持仓逐股五维管家（先管老仓，再动新仓）"])
     if not h_items:
         lines.append("- 当前 `st_user_portfolio` 无在持仓位。")
     else:
         cash_note = (
-            f"可用现金 `{_fmt_wan(holdings.get('cash_yuan'))}`，总资产 `{_fmt_wan(holdings.get('total_equity_yuan'))}`"
+            f"可用现金 `{_fmt_wan(holdings.get('cash_yuan'))}`，总资产 `{_fmt_wan(holdings.get('total_equity_yuan'))}`（仓位 `{holdings.get('holding_ratio_pct', 0):.1f}%`）"
             if holdings.get("cash_yuan") is not None
             else f"持仓总市值 `{_fmt_wan(holdings.get('total_mv_yuan'))}`（账户现金未入库，下方占比按持仓总市值基准计算）"
         )
@@ -1613,24 +1928,74 @@ def render_tactical_review_markdown(tactical: Mapping[str, Any]) -> str:
             if lad.get("post_close_catalysts"):
                 lines.append("  - 盘后催化：" + "；".join(lad["post_close_catalysts"]))
 
-    # 4. Dual-Track Unified Four-Question Action Board
-    steady = board.get("steady_main_wave") or []
-    short_t = board.get("short_term_elastic") or []
-    avoid = board.get("avoid_list") or []
-    lines.extend(["", "### 4. 双轨明日实战决策表（逻辑×量价 · 跟踪 · 交易 · 分轨仓位）"])
-    lines.append("| 轨道 / 打法 | 标的 | 逻辑×量价匹配 | 跟踪 / 交易 | 触发条件与止损 | 建议仓位（金额在前、数量在后） |")
-    lines.append("| :--- | :--- | :--- | :--- | :--- | :--- |")
-    for row in [*steady, *short_t]:
-        lines.append(
-            f"| **{row['track']}** · {row['playbook']} | **{row['stock_code']} {row['short_name']}**（{row['close']:.2f}, {row['change_pct']:+.1f}%） | "
-            f"{row['logic_price_match']} | {row['watch_decision']} / {row['trade_decision']} | "
-            f"触发：{row['trigger_condition']}｜失效：{row['invalidation_condition']} | {row['position_plan']} |"
+    # 4. Single Tradeable Source: Formal Strategy Pool Vetting + Account Hard Slot Cap
+    slot_budget = vetting.get("slot_budget") or {}
+    approved = vetting.get("approved_executable") or []
+    overflow = vetting.get("watch_only_overflow") or []
+    vetoed = vetting.get("vetoed_by_review") or []
+    src_st = vetting.get("source_status") or {}
+    src_summary = " / ".join(
+        f"{lbl}:{src_st.get(k, {}).get('status', '—')}({src_st.get(k, {}).get('count', 0)})"
+        for k, lbl in (
+            ("qmt_strategy", "QMT策略"),
+            ("strategy_center", "策略中心"),
+            ("daily_pool", "每日票池"),
         )
-    for row in avoid:
-        lines.append(
-            f"| **排雷轨** · {row['reason_tag']} | {row['stock_code']} {row['short_name']} | "
-            f"{row['logic_price_match']} | {row['watch_decision']} / {row['trade_decision']} | — | {row['position_plan']} |"
-        )
+    )
+    lines.extend(["", "### 4. 正式策略信号复盘审查与账户硬卡名额（唯一允许新开仓源）"])
+    lines.append(f"- **策略源状态**：{src_summary}｜当日汇总正式候选 **{vetting.get('total_input_count', 0)}** 只")
+    lines.append(f"- **账户名额硬约束**：{slot_budget.get('reason', '最多 2 个名额')}")
+
+    if not vetting.get("total_input_count"):
+        lines.append("- 今日正式策略池暂无有效信号，**新开仓名额 = 0**；明日仅执行第 2 节持仓管理，并参考第 5 节侦察区观察盘面。")
+    else:
+        lines.append("")
+        lines.append("| 审查结论 / 轨道 | 标的（策略来源） | 逻辑×量价匹配 / 否决依据 | 触发条件与硬止损 | 建议仓位（金额在前、数量在后） |")
+        lines.append("| :--- | :--- | :--- | :--- | :--- |")
+        if approved:
+            for row in approved:
+                src_txt = "、".join(row.get("sources") or [])
+                lines.append(
+                    f"| **✅ 通过 · {row['track']}** | **{row['stock_code']} {row['short_name']}**（{row['close']:.2f}, {row['change_pct']:+.1f}%｜{src_txt}） | "
+                    f"{row['logic_price_match']} | 触发：{row['trigger_condition']}｜止损：{row['invalidation_condition']} | **{row['position_plan']}** |"
+                )
+        else:
+            lines.append("| **⏸ 0 可执行单** | — | 今日策略候选未通过审查或受冰点/现金硬卡 | 专注老仓管理 | **0 元（0%）** |")
+        for row in overflow:
+            src_txt = "、".join(row.get("sources") or [])
+            lines.append(
+                f"| **🕒 替补 · {row['track']}** | {row['stock_code']} {row['short_name']}（{row['close']:.2f}, {row['change_pct']:+.1f}%｜{src_txt}） | "
+                f"{row['logic_price_match']} | 触发：{row['trigger_condition']} | {row['position_plan']} |"
+            )
+        for row in vetoed:
+            src_txt = "、".join(row.get("sources") or [])
+            lines.append(
+                f"| **🚫 否决 · {row['track']}** | {row['stock_code']} {row['short_name']}（{row['close']:.2f}, {row['change_pct']:+.1f}%｜{src_txt}） | "
+                f"{row['veto_reason']} | — | **{row['position_plan']}** |"
+            )
+
+    # 5. Watch-Only Non-Strategy Ecology Scouting / Strategy Incubation Zone
+    hug_s = scouting.get("hugging_leaders") or []
+    rel_s = scouting.get("relay_anchors") or []
+    coil_s = scouting.get("uncovered_steady_samples") or []
+    if hug_s or rel_s or coil_s:
+        lines.extend(["", "### 5. 非策略盘面生态侦察与策略孵化区（⚠️ 仅看不买 · 0 正式开仓授权）"])
+        lines.append("> 以下标的未命中今日正式策略池，仅用于判断短线温度与后续策略回测孵化，**不占开仓名额、不与正式策略混为一谈**。")
+        if hug_s:
+            lines.append(
+                "- **容量抱团活口（情绪温度）**："
+                + "；".join(f"{x['stock_code']} {x['short_name']}({x['change_pct']:+.1f}%, {x['amount_yi']:.0f}亿, 主力{x['main_yi']:+.1f}亿, 10日{x['change_10d'] or 0:+.0f}%)" for x in hug_s)
+            )
+        if rel_s:
+            lines.append(
+                "- **高度换手情绪锚**："
+                + "；".join(f"{x['stock_code']} {x['short_name']}({x['change_pct']:+.1f}%, {x['amount_yi']:.0f}亿, 主力{x['main_yi']:+.1f}亿, 5日{x['change_5d'] or 0:+.0f}%)" for x in rel_s)
+            )
+        if coil_s:
+            lines.append(
+                "- **策略未覆盖·低位主升样本（可入回测孵化）**："
+                + "；".join(f"{x['stock_code']} {x['short_name']}({x['industry']}, {x['change_pct']:+.1f}%, {x['amount_yi']:.0f}亿, 主力{x['main_yi']:+.1f}亿)" for x in coil_s)
+            )
 
     lines.extend(["", f"> {tactical.get('compliance_note') or COMPLIANCE_NOTE}"])
     return "\n".join(lines)
