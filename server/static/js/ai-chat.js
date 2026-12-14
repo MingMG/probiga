@@ -320,7 +320,11 @@
     var question = input.value;
     if (!question.trim() || sendButton.disabled) return;
     sendButton.disabled = true;
-    bridgeState.textContent = '正在提交问题……';
+    sourceLabel.className = 'source-value gemini_api';
+    sourceLabel.textContent = '正在生成回答';
+    bridgeState.textContent = channel === 'stock'
+      ? '正在结合系统行情与持仓生成回答，请稍候……'
+      : '正在提交并生成回答，请稍候……';
     requestJson(API + '/questions', {
       method: 'POST',
       body: JSON.stringify({ channel: channel, question: question })

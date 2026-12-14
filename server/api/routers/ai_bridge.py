@@ -106,7 +106,7 @@ def submit_question(payload: QuestionCreate, request: Request):
         channel=payload.channel,
         question=payload.question,
     )
-    if payload.provider == "gemini_api":
+    if payload.provider == "gemini_api" or (payload.provider == "auto" and is_gemini_configured()):
         job = answer_job_with_gemini(
             engine,
             owner_user_id=owner_id,
