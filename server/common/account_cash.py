@@ -15,17 +15,25 @@ from pathlib import Path
 from typing import Any
 
 _SHANGHAI_TZ = timezone(timedelta(hours=8))
-_DEFAULT_PATH = Path(__file__).resolve().parents[2] / "runtime" / "portfolio_account_cash.json"
+_DEFAULT_FILENAME = "portfolio_account_cash.json"
+_DEFAULT_LOCAL_PATH = Path(__file__).resolve().parents[2] / "runtime" / _DEFAULT_FILENAME
+_LINUX_PERSISTENT_ROOT = Path("/var/lib/probiga/data-acceptance")
 _MAX_CASH_YUAN = 100_000_000_000.0
 
 
 def _cash_path(path: Path | str | None = None) -> Path:
+    """Resolve persistent storage outside immutable release checkouts and audited job logs."""
     if path is not None:
         return Path(path)
     override = str(os.environ.get("PROBIGA_ACCOUNT_CASH_PATH") or "").strip()
     if override:
         return Path(override)
-    return _DEFAULT_PATH
+    data_acc = str(os.environ.get("PROBIGA_DATA_ACCEPTANCE_ROOT") or "").strip()
+    if data_acc:
+        return Path(data_acc) / _DEFAULT_FILENAME
+    if os.name != "nt" and _LINUX_PERSISTENT_ROOT.is_dir() and os.access(_LINUX_PERSISTENT_ROOT, os.W_OK | os.X_OK):
+        return _LINUX_PERSISTENT_ROOT / _DEFAULT_FILENAME
+    return _DEFAULT_LOCAL_PATH
 
 
 def _parse_nonneg(value: Any) -> float | None:

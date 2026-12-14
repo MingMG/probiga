@@ -223,3 +223,18 @@ def test_account_cash_zero_ddl_file_and_api_roundtrip(tmp_path, monkeypatch):
     cleared = write_account_cash(None)
     assert cleared["available_cash_yuan"] is None
     assert not cash_file.exists()
+
+
+def test_account_cash_prefers_data_acceptance_root_over_immutable_release_dir(tmp_path, monkeypatch):
+    from server.common import account_cash
+
+    monkeypatch.delenv("PROBIGA_ACCOUNT_CASH", raising=False)
+    monkeypatch.delenv("PROBIGA_ACCOUNT_CASH_PATH", raising=False)
+    monkeypatch.setenv("PROBIGA_DATA_ACCEPTANCE_ROOT", str(tmp_path))
+
+    saved = write_account_cash(47200.0, note="prod_writable")
+    expected_file = tmp_path / "portfolio_account_cash.json"
+    assert expected_file.is_file()
+    assert saved["available_cash_yuan"] == 47200.0
+    assert read_account_cash()["available_cash_yuan"] == 47200.0
+    assert account_cash._cash_path() == expected_file
