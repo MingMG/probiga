@@ -1407,6 +1407,16 @@
         var out = '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;margin-bottom:14px">' + cards.join('') + '</div>';
         out += '<div id="review-sector-flow-card" style="margin-bottom:16px"></div>';
 
+        var tacticalHtml = '';
+        var tactical = factors.tactical_review;
+        if (tactical && tactical.status === 'READY' && typeof tactical.markdown === 'string' && tactical.markdown.trim()) {
+            tacticalHtml = '<div class="review-tactical-card" style="background:#0f172a;border:1px solid #334155;border-radius:8px;padding:20px 24px;margin-bottom:16px;font-size:14px;line-height:1.8;color:#cbd5e1;font-family:system-ui,-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif">'
+                + _renderProReview(tactical.markdown.trim()) + '</div>';
+        }
+        if (tacticalHtml) {
+            out += tacticalHtml;
+        }
+
         var md = factors.market_decision;
         if (md && md.status === 'COMPLETE' && typeof md.content === 'string' && md.content.trim()) {
             var body = md.content.trim();

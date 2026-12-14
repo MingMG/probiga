@@ -7108,12 +7108,25 @@ def export_daily_review(review_date: str = Query(default_factory=lambda: date.to
                     "error": "量化复盘未通过质量门禁",
                     "quality": quality,
                 }
+            export_text = str(quant_row.get("compact_review") or "")
+            raw_fv = quant_row.get("factor_validation_json")
+            if isinstance(raw_fv, str):
+                try:
+                    raw_fv = json.loads(raw_fv)
+                except (TypeError, json.JSONDecodeError):
+                    raw_fv = {}
+            if isinstance(raw_fv, dict):
+                tactical = raw_fv.get("tactical_review")
+                if isinstance(tactical, dict) and tactical.get("status") == "READY":
+                    tactical_md = str(tactical.get("markdown") or "").strip()
+                    if tactical_md and tactical_md not in export_text:
+                        export_text = (export_text + "\n\n" + tactical_md).strip()
             return {
                 "date": resolved_date,
                 "requested_date": review_date,
                 "fallback": bool(quant_fallback),
                 "publish_status": "ready",
-                "text": str(quant_row.get("compact_review") or ""),
+                "text": export_text,
             }
 
         # The target date has no quant digest (and no earlier ready digest), so
