@@ -309,22 +309,41 @@ def _inspect_first_final(raw, packet, reviews,*,schema=None):
                 break
         error = {"type": type(original).__name__, "message": str(original)}
         path = re.search(r"\bpath=([^\s]+)", error["message"])
+        extra = [item for item in _diagnostic(raw, packet) if item != error["message"]]
+        detail = error["message"] + ("" if not extra else " | 全部诊断：" + "; ".join(extra[:12]))
         review = {"schema_version": LOCAL_REVIEW_VERSION, "reviewed_sha256": _body_hash(raw),
                   "verifier": "validate_final", "verdict": "REJECT", "error": error,
                   "findings": [{"id": "LOCAL_CONTRACT", "severity": "blocker", "category": "deterministic_contract",
                       "target": path.group(1) if path else "native_final", "fact_ids": [],
-                      "explanation": "原始定稿未通过本地合同校验：" + error["message"]}]}
+                      "explanation": "原始定稿未通过本地合同校验：" + detail}]}
         return None, review
+
+
+_CONTRACT_REMINDER = "严格合同红线：statement的text字段严禁出现任何阿拉伯或全角数字（如30分钟、5日线、第1段须改写为三十分钟、五日线、第一段，真实数值必须用fact_id+field引用）；每个unit的statement里引用的fact_id必须同时列入该unit的fact_ids。"
 
 
 def _diagnostic(raw,packet):
     try: validate_draft(raw,packet);return []
     except (ValueError,TypeError) as exc: errors=[str(exc)[:1500]]
     try:
-        for unit in json.loads(raw).get("units",[]):
-            for index,span in enumerate(unit.get("statement",[])):
-                if isinstance(span,dict) and isinstance(span.get("text"),str) and re.search(r"\d",span["text"]):
-                    errors.append("free_text_number_requires_reference path=units."+str(unit.get("id"))+".statement["+str(index)+"] text="+span["text"][:200])
+        parsed = json.loads(raw)
+        draft_obj = parsed.get("draft") if isinstance(parsed, dict) and isinstance(parsed.get("draft"), dict) else parsed
+        for unit in (draft_obj.get("units", []) if isinstance(draft_obj, dict) else []):
+            if not isinstance(unit, dict):
+                continue
+            uid = str(unit.get("id"))
+            cited = set(unit.get("fact_ids") or [])
+            for cond in (unit.get("conditions") or []):
+                ref = cond.get("reference") if isinstance(cond, dict) else None
+                if isinstance(ref, dict) and ref.get("kind") == "fact" and ref.get("fact_id"):
+                    cited.add(ref["fact_id"])
+            for index, span in enumerate(unit.get("statement") or []):
+                if not isinstance(span, dict):
+                    continue
+                if isinstance(span.get("text"), str) and re.search(r"\d", span["text"]):
+                    errors.append(f"free_text_number_requires_reference path=units.{uid}.statement[{index}] text={span['text'][:200]}")
+                elif span.get("fact_id") and span["fact_id"] not in cited:
+                    errors.append(f"uncited_fact_span path=units.{uid}.statement[{index}] missing_fact_id={span['fact_id']}")
     except (ValueError,TypeError,AttributeError):
         pass
     return errors[:24]
@@ -332,7 +351,7 @@ def _diagnostic(raw,packet):
 
 def _draft_request(packet,rules):
     schema=_draft_contract(packet,rules)
-    instruction="分别独立完成研究。不预设另一模型意见，也不因部分资料缺失而放弃已有事实分析。"
+    instruction="分别独立完成研究。不预设另一模型意见，也不因部分资料缺失而放弃已有事实分析。" + _CONTRACT_REMINDER
     if packet["task"]["kind"]=="intraday":
         instruction+="这是有时效的盘中快报，简洁说明当时变化及剩余时段的验证；优先十二至十八个研究单元、最多两个方向、一个核心情景。八角色共用单元，不复述日线，不填过去窗口。"
     return _messages(instruction,{"input":packet},schema,rules),schema
@@ -358,7 +377,7 @@ def _final_request(packet,rules,drafts,reviews):
     material={"input":packet,"drafts":drafts,"peer_reviews":reviews,"deterministic_errors":{name:_draft_diagnostic(raw,packet,rules) for name,raw in drafts.items()}}
     schema=_final_schema(reviews,draft_schema=_draft_contract(packet,rules),
         unit_citations=rules.bundle.get("output_profiles",{}).get(packet["task"]["kind"],{}).get("disposition_contract")=="unit_citations")
-    instruction="你是主编。综合两稿、双方审查和程序诊断，一次完成最终draft并逐条处置双方finding。优先以通过程序合同的草稿为结构基线，但仍须修复其被审查发现的事实或语义错误；不把不合格稿的问题带入定稿。程序诊断不是完整语义清单，须自行逐项检查全部单元和报告引用。不要机械拼接，不以多数代替证据；争议要给事实支持，随后还会独立复审。"
+    instruction="你是主编。综合两稿、双方审查和程序诊断，一次完成最终draft并逐条处置双方finding。优先以通过程序合同的草稿为结构基线，但仍须修复其被审查发现的事实或语义错误；不把不合格稿的问题带入定稿。程序诊断不是完整语义清单，须自行逐项检查全部单元和报告引用。不要机械拼接，不以多数代替证据；争议要给事实支持，随后还会独立复审。" + _CONTRACT_REMINDER
     if packet["task"]["kind"]=="intraday":
         instruction+="保持盘中短稿的篇幅，只解释当时变化和剩余时段条件；八角色共享单元，不扩写成长篇复盘。"
     return _messages(instruction,material,schema,rules),schema
@@ -368,7 +387,7 @@ def _revision_request(packet,rules,final_raw,reviews):
     schema=_final_schema(reviews,draft_schema=_draft_contract(packet,rules),
         unit_citations=rules.bundle.get("output_profiles",{}).get(packet["task"]["kind"],{}).get("disposition_contract")=="unit_citations")
     material={"input":packet,"prior_final_raw":final_raw,"peer_reviews":reviews}
-    instruction="这是用户授权的最终证据仲裁，不要求模型一致。逐条核验前轮终审与双方互审发现，完整处置全部finding。真实无据断言必须修复；误报可依据事实反驳，也可自动澄清引发误读的措辞并保留真实证据。不要因审查意见错误而删除有效事实，不机械迎合，也不固守歧义原句。不加入输入之外的证据，不程序修稿；返回完整draft及全部finding处置。未解决问题必须unresolved，程序将阻断；研究解释分歧可retained_disagreement并给证据，误报可disputed_with_evidence；重要分歧将公开，不得冒称共识。"
+    instruction="这是用户授权的最终证据仲裁，不要求模型一致。逐条核验前轮终审与双方互审发现，完整处置全部finding。真实无据断言必须修复；误报可依据事实反驳，也可自动澄清引发误读的措辞并保留真实证据。不要因审查意见错误而删除有效事实，不机械迎合，也不固守歧义原句。不加入输入之外的证据，不程序修稿；返回完整draft及全部finding处置。未解决问题必须unresolved，程序将阻断；研究解释分歧可retained_disagreement并给证据，误报可disputed_with_evidence；重要分歧将公开，不得冒称共识。" + _CONTRACT_REMINDER
     if packet["task"]["kind"]=="intraday":
         instruction+="保持盘中短稿，只解释当时变化与剩余时段条件。"
     return _messages(instruction,material,schema,rules),schema

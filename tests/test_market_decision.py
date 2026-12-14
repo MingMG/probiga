@@ -312,3 +312,19 @@ def test_compact_ledger_keeps_all_real_findings_and_requires_cited_fact_evidence
     changed['dispositions'][key]['unit_ids']=['does_not_exist']
     with pytest.raises(decision.ResearchError,match='unknown_disposition_reference'):
         decision._validate_final(json.dumps(changed),packet,reviews,schema=schema)
+
+
+def test_diagnostic_lists_both_uncited_fact_span_and_free_text_number():
+    from tests.test_research_contract import answer as rc_answer, packet as rc_packet
+
+    p = rc_packet()
+    d = rc_answer(p)
+    d["units"][0]["statement"] = [
+        {"text": "前30分钟确认修复"},
+        {"fact_id": "Fmissing", "field": "value"},
+    ]
+    d["units"][0]["fact_ids"] = []
+    errors = decision._diagnostic(json.dumps({"draft": d}, ensure_ascii=False), p)
+    joined = "\n".join(errors)
+    assert "free_text_number_requires_reference" in joined
+    assert "uncited_fact_span" in joined and "missing_fact_id=Fmissing" in joined
