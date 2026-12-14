@@ -501,3 +501,41 @@ def test_auto_provider_uses_gemini_api_with_stock_context_when_configured(monkey
         client.close()
         engine.dispose()
         get_settings.cache_clear()
+
+
+def test_load_latest_quotes_map_batches_recent_klines_without_n_plus_1(tmp_path):
+    from datetime import date, timedelta
+    from sqlalchemy import create_engine, event, text
+    from server.ai_bridge.stock_context import _load_latest_quotes_map
+
+    eng = create_engine(f"sqlite:///{tmp_path / 'batch_kline.db'}")
+    today = date.today()
+    prev = today - timedelta(days=1)
+    with eng.begin() as conn:
+        conn.execute(text("CREATE TABLE sm_stock_current (stock_code TEXT, short_name TEXT, price REAL, `change` REAL, change_pct REAL, volume REAL, amount REAL, snapshot_at TEXT, data_source TEXT)"))
+        conn.execute(text("CREATE TABLE sm_stock_kline (stock_code TEXT, short_name TEXT, trade_date TEXT, k_type INTEGER, adjust_type INTEGER, open REAL, high REAL, low REAL, close REAL, pre_close REAL, change_pct REAL, volume REAL, amount REAL)"))
+        conn.execute(text("CREATE TABLE sm_etf_kline (etf_code TEXT, short_name TEXT, trade_date TEXT, k_type INTEGER, adjust_type INTEGER, open REAL, high REAL, low REAL, close REAL, pre_close REAL, change_pct REAL, volume REAL, amount REAL)"))
+        conn.execute(text("CREATE TABLE si_all_code (stock_code TEXT, short_name TEXT)"))
+        for code in ("300115", "000001", "600519", "002594"):
+            conn.execute(text("INSERT INTO sm_stock_kline VALUES (:c, :n, :d, 1, 0, 10, 11, 9, 10.5, NULL, 5.0, 1000, 10500)"), {"c": code, "n": f"S{code}", "d": today.isoformat()})
+            conn.execute(text("INSERT INTO sm_stock_kline VALUES (:c, :n, :d, 1, 0, 9.5, 10.2, 9.4, 10.0, NULL, 1.0, 900, 9000)"), {"c": code, "n": f"S{code}", "d": prev.isoformat()})
+        conn.execute(text("INSERT INTO sm_etf_kline VALUES ('159915', '创业板ETF', :d, 1, 0, 2.3, 2.4, 2.2, 2.35, 2.3, 2.17, 5000, 11750)"), {"d": today.isoformat()})
+
+    kline_queries: list[str] = []
+
+    def _capture(conn, cursor, statement, parameters, context, executemany):
+        if "sm_stock_kline" in statement or "sm_etf_kline" in statement:
+            kline_queries.append(statement)
+
+    event.listen(eng, "before_cursor_execute", _capture)
+    try:
+        with eng.connect() as conn:
+            quotes = _load_latest_quotes_map(conn, ["300115", "000001", "600519", "002594", "159915"])
+    finally:
+        event.remove(eng, "before_cursor_execute", _capture)
+        eng.dispose()
+
+    assert set(quotes) == {"300115", "000001", "600519", "002594", "159915"}
+    assert quotes["300115"]["pre_close"] == 10.0
+    assert quotes["159915"]["data_source"] == "sm_etf_kline"
+    assert len(kline_queries) == 2  # 1 batched stock query + 1 batched ETF query (no N+1)
