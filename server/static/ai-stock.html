@@ -32,7 +32,7 @@
           <span class="source-caption">最近回答的来源</span>
           <strong id="sourceLabel" class="source-value waiting">等待提问</strong>
         </div>
-        <div id="bridgeState" class="bridge-state">输入股票代码或名称提问，由本机 Antigravity 结合系统数据回答</div>
+        <div id="bridgeState" class="bridge-state">输入股票代码或名称提问，优先通过 Gemini API 结合系统实时行情与持仓回答</div>
       </section>
 
       <details class="bridge-diagnostics"><summary>查看服务诊断</summary><pre id="bridgeDiagnostics">提问后显示请求状态、实际来源与失败原因。</pre></details>
@@ -67,6 +67,6 @@
       </form>
     </main>
   </div>
-  <script src="/static/js/ai-chat.js?v=5"></script>
+  <script src="/static/js/ai-chat.js?v=6"></script>
 </body>
 </html>

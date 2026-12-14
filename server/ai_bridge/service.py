@@ -9,6 +9,10 @@ from sqlalchemy import and_, insert, or_, select, update
 from sqlalchemy.engine import Engine
 
 from server.ai_bridge.schema import ai_bridge_job, ensure_ai_bridge_schema
+from server.ai_bridge.stock_context import (
+    build_stock_expectation_context,
+    format_stock_context_for_prompt,
+)
 from server.common.gemini_api import GeminiAPIError, GeminiNotConfiguredError, generate_text
 
 CHANNELS = {"stock", "general"}
@@ -16,10 +20,10 @@ SOURCES = {"antigravity_agy", "codex_gpt", "deepseek_web", "gemini_api"}
 TERMINAL_STATUSES = {"completed", "failed"}
 _GEMINI_SYSTEM_INSTRUCTIONS = {
     "stock": (
-        "你是 ProBigA 的 A 股研究助手。仅基于问题与给定事实回答，明确区分已知事实与未知信息，"
-        "不编造行情、公告或业绩数据，并在结论中提示关键失效条件与风险。"
+        "你是 ProBigA 的 A 股研究助手。仅基于用户问题与提供的系统实时事实包回答，先给核心结论与情景应对，"
+        "明确标注数据截止时间与未知项，禁止编造未提供的行情、公告或持仓，并给出关键支撑压力位与失效条件，保持简洁结构化。"
     ),
-    "general": "你是 ProBigA 的通用研究助手，请用简洁、准确的中文直接回答用户问题。",
+    "general": "你是 ProBigA 的通用研究助手，请结合提供的系统事实（如有）用简洁、准确的中文直接回答用户问题，不编造未证实事实。",
 }
 
 
@@ -287,9 +291,19 @@ def answer_job_with_gemini(
         channel = str(row["channel"])
         question = str(row["question"])
 
+    prompt = question
+    if channel in ("stock", "general"):
+        try:
+            ctx = build_stock_expectation_context(engine, question, channel=channel)
+            ctx_text = format_stock_context_for_prompt(ctx)
+            if ctx_text:
+                prompt = f"{ctx_text}\n\n【用户问题】\n{question}"
+        except Exception:
+            pass
+
     try:
         result = generate_text(
-            question,
+            prompt,
             system_instruction=_GEMINI_SYSTEM_INSTRUCTIONS.get(channel, _GEMINI_SYSTEM_INSTRUCTIONS["general"]),
             model=model,
             client=client,

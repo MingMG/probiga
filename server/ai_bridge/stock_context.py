@@ -755,3 +755,110 @@ def build_stock_expectation_context(
                     break
 
     return context
+
+
+def format_stock_context_for_prompt(ctx: dict[str, Any] | None) -> str:
+    """Format a stock expectation fact pack into concise Chinese text for LLM prompts."""
+    if not isinstance(ctx, dict):
+        return ""
+    lines: list[str] = []
+    code = ctx.get("stock_code")
+    name = ctx.get("stock_name")
+    generated_at = ctx.get("generated_at") or ""
+    if code:
+        lines.append(f"【ProBigA 系统实时事实包｜标的：{name or code}（{code}）｜抓取时间：{generated_at}】")
+    else:
+        lines.append(f"【ProBigA 系统实时事实包｜抓取时间：{generated_at}】")
+
+    mkt = ctx.get("market_overview")
+    if isinstance(mkt, dict):
+        lines.append(
+            f"- 大盘环境（{mkt.get('trade_date')}）：涨 {mkt.get('up_cnt')} / 跌 {mkt.get('down_cnt')}（总 {mkt.get('total')}），两市成交 {mkt.get('total_amount_yi')} 亿元"
+        )
+
+    indices = ctx.get("indices") or []
+    if indices:
+        idx_parts = [
+            f"{i.get('name')} {i.get('price')} ({'+' if (i.get('change_pct') or 0) > 0 else ''}{i.get('change_pct')}%)"
+            for i in indices if isinstance(i, dict)
+        ]
+        if idx_parts:
+            idx_date = str(indices[0].get("as_of") or "")
+            lines.append(f"- 主要指数（{idx_date}）：" + "；".join(idx_parts))
+
+    quote = ctx.get("quote")
+    if isinstance(quote, dict):
+        lines.append(
+            f"- 最新行情（{quote.get('snapshot_at')}，来源 {quote.get('data_source')}）："
+            f"现价 {quote.get('price')} 元，涨跌幅 {quote.get('change_pct')}%，分时均价(黄线) {quote.get('vwap')} 元，"
+            f"成交额 {quote.get('amount_yi')} 亿元，成交量 {quote.get('volume_lots')} 手"
+        )
+
+    concepts = ctx.get("concepts") or []
+    if concepts:
+        lines.append("- 所属行业/概念：" + "、".join(str(c) for c in concepts))
+
+    holding = ctx.get("user_holding")
+    if isinstance(holding, dict):
+        lines.append(
+            f"- 用户实盘该股持仓：{holding.get('shares')} 股，成本 {holding.get('cost_price')} 元"
+            + (f"，备注：{holding.get('notes')}" if holding.get("notes") else "")
+        )
+
+    holdings = ctx.get("portfolio_holdings") or []
+    if holdings and not code:
+        lines.append("- 用户实盘持仓：")
+        for h in holdings[:12]:
+            if not isinstance(h, dict):
+                continue
+            parts = [
+                f"  · {h.get('short_name') or h.get('stock_code')}({h.get('stock_code')}): "
+                f"{h.get('shares')}股，成本{h.get('cost_price')}，现价{h.get('price')}({h.get('change_pct')}%)"
+            ]
+            if h.get("vwap") is not None:
+                parts.append(f"黄线{h.get('vwap')}")
+            if h.get("pnl_pct") is not None:
+                parts.append(f"浮盈亏{h.get('pnl_pct')}%")
+            t0 = h.get("t0_alert") if isinstance(h.get("t0_alert"), dict) else {}
+            if t0.get("triggered"):
+                parts.append(f"做T预警：{t0.get('advice_short')}·{t0.get('pattern_label')}")
+            lines.append("；".join(parts))
+
+    sim = ctx.get("mirror_sim")
+    if isinstance(sim, dict):
+        lines.append(
+            f"- 镜像模拟持仓：{sim.get('shares')} 股，成本 {sim.get('cost_price')} 元，账户现金 {sim.get('cash')} 元"
+            + (f"，规则：{sim.get('rule')}" if sim.get("rule") else "")
+        )
+
+    klines = ctx.get("daily_kline") or []
+    if klines:
+        lines.append("- 近10日日线（日期｜开/高/低/收｜涨跌幅｜成交额亿）：")
+        for r in klines[-10:]:
+            lines.append(
+                f"  {r.get('trade_date')} | {r.get('open')}/{r.get('high')}/{r.get('low')}/{r.get('close')} | {r.get('change_pct')}% | {r.get('amount_yi')}亿"
+            )
+
+    flows = ctx.get("capital_flow") or []
+    if flows:
+        lines.append("- 近5日主力资金流（万元）：")
+        for r in flows[-5:]:
+            lines.append(
+                f"  {r.get('trade_date')} | 主力净流入 {r.get('main_net_wan')}万（超大单 {r.get('super_large_wan')}万 / 大单 {r.get('large_wan')}万）"
+            )
+
+    notices = ctx.get("notices") or []
+    if notices:
+        lines.append("- 最新公告：")
+        for n in notices[:5]:
+            lines.append(f"  {n.get('notice_date')} | {n.get('title')}")
+
+    review = ctx.get("daily_review")
+    if isinstance(review, dict) and review.get("summary") and not code:
+        lines.append(f"- 最新盘后量化复盘（{review.get('review_date')}）：\n{str(review.get('summary'))[:800]}")
+
+    missing = ctx.get("missing") or []
+    if missing:
+        lines.append("- 当前缺失字段（禁止编造）：" + "、".join(str(m) for m in missing))
+
+    return "\n".join(lines) if len(lines) > 1 else ""

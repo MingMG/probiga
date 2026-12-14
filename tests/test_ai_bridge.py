@@ -27,6 +27,7 @@ def _client(monkeypatch, tmp_path) -> tuple[TestClient, object]:
     reset_ai_bridge_schema_cache(engine)
     privileged_migrate_ai_bridge_schema(engine)
     monkeypatch.setenv("PROBIGA_AI_BRIDGE_TOKEN", "bridge-secret")
+    monkeypatch.setenv("GEMINI_API_KEY", "")
     get_settings.cache_clear()
     monkeypatch.setattr(ai_bridge_router, "get_engine", lambda: engine)
 
@@ -440,6 +441,62 @@ def test_gemini_usage_endpoint_and_ui_widget(monkeypatch, tmp_path):
         script = (ROOT / "server" / "static" / "js" / "ai-chat.js").read_text(encoding="utf-8")
         assert "查看用量" in script
         assert "/gemini/usage" in script
+    finally:
+        client.close()
+        engine.dispose()
+        get_settings.cache_clear()
+
+
+def test_auto_provider_uses_gemini_api_with_stock_context_when_configured(monkeypatch, tmp_path):
+    from sqlalchemy import text
+
+    client, engine = _client(monkeypatch, tmp_path)
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("CREATE TABLE si_all_code (stock_code TEXT, short_name TEXT)"))
+            conn.execute(
+                text(
+                    "CREATE TABLE sm_stock_current ("
+                    "stock_code TEXT, short_name TEXT, price REAL, change REAL, change_pct REAL, "
+                    "amount REAL, volume REAL, snapshot_at TEXT, data_source TEXT)"
+                )
+            )
+            conn.execute(text("INSERT INTO si_all_code VALUES ('300133', '华策影视')"))
+            conn.execute(
+                text(
+                    "INSERT INTO sm_stock_current VALUES "
+                    "('300133', '华策影视', 8.56, 0.26, 3.12, 420000000, 490000, '2026-12-14 11:20:00', 'qmt')"
+                )
+            )
+
+        monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
+        get_settings.cache_clear()
+        captured: dict[str, str] = {}
+
+        def _fake_generate(prompt: str, **kwargs):
+            captured["prompt"] = prompt
+            return {
+                "text": "华策影视短线情景应对已生成",
+                "interaction_id": "int_auto_1",
+                "model": "gemini-4-hydrogen",
+            }
+
+        monkeypatch.setattr("server.ai_bridge.service.generate_text", _fake_generate)
+
+        # Default submit without explicit provider (same as ai-chat.js) must route directly to Gemini API.
+        resp = client.post(
+            "/api/ai-bridge/questions",
+            json={"channel": "stock", "question": "300133 华策影视明天怎么看？"},
+        )
+        assert resp.status_code == 202
+        job = resp.json()["job"]
+        assert job["status"] == "completed"
+        assert job["source"] == "gemini_api"
+        assert job["source_label"] == "Gemini API (gemini-4-hydrogen)"
+        assert job["answer"] == "华策影视短线情景应对已生成"
+        assert "华策影视" in captured["prompt"]
+        assert "8.56" in captured["prompt"]
+        assert "300133 华策影视明天怎么看？" in captured["prompt"]
     finally:
         client.close()
         engine.dispose()
