@@ -1,0 +1,293 @@
+from __future__ import annotations
+
+from datetime import date, datetime
+from decimal import Decimal
+import json
+
+import pytest
+from sqlalchemy import create_engine, text
+
+from server.trading_v2.execution import _execution_buy_gate_decision
+from server.trading_v2.low_chase_paper import (
+    LOW_CHASE_BUY_REASON_CODE,
+    LOW_CHASE_STRATEGY_VERSION,
+    stage_low_chase_paper_buy_orders,
+    stage_low_chase_paper_exit_orders,
+)
+
+
+def _setup_paper_db():
+    engine = create_engine("sqlite:///:memory:", future=True)
+    ddl = (
+        """
+        CREATE TABLE st_trade_account_v2 (
+            account_id TEXT PRIMARY KEY,
+            status TEXT NOT NULL,
+            initial_cash NUMERIC NOT NULL,
+            cash_balance NUMERIC NOT NULL,
+            real_trading_enabled INTEGER NOT NULL,
+            fee_profile_version TEXT NOT NULL,
+            instrument_rule_version TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE si_trade_calendar (
+            trade_date DATE PRIMARY KEY,
+            trade_status INTEGER NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE st_screener_candidate_pool (
+            as_of_date DATE NOT NULL,
+            source TEXT NOT NULL,
+            status TEXT NOT NULL,
+            stock_code TEXT NOT NULL,
+            stock_name TEXT NOT NULL,
+            score NUMERIC NOT NULL,
+            reason TEXT,
+            payload_json TEXT
+        )
+        """,
+        """
+        CREATE TABLE st_quant_review_digest (
+            review_date DATE NOT NULL,
+            adjust_type INTEGER NOT NULL,
+            factor_validation_json TEXT
+        )
+        """,
+        """
+        CREATE TABLE st_instrument_rule_v2 (
+            stock_code TEXT NOT NULL,
+            effective_from DATE NOT NULL,
+            effective_to DATE,
+            rule_version TEXT NOT NULL,
+            fee_profile_version TEXT NOT NULL,
+            permission_confirmed INTEGER NOT NULL,
+            suspended INTEGER NOT NULL,
+            buy_lot_size INTEGER NOT NULL,
+            sell_lot_size INTEGER NOT NULL,
+            tick_size NUMERIC NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE st_trade_intent_v2 (
+            intent_id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            decision_run_uid TEXT NOT NULL,
+            strategy_version TEXT NOT NULL,
+            stock_code TEXT NOT NULL,
+            theme_code TEXT NOT NULL,
+            action TEXT NOT NULL,
+            current_quantity INTEGER NOT NULL,
+            target_quantity INTEGER NOT NULL,
+            target_weight NUMERIC NOT NULL,
+            earliest_at DATETIME NOT NULL,
+            expires_at DATETIME NOT NULL,
+            limit_price NUMERIC NOT NULL,
+            worst_price NUMERIC NOT NULL,
+            initial_stop NUMERIC NOT NULL,
+            protective_stop NUMERIC NOT NULL,
+            invalidation_condition TEXT NOT NULL,
+            reason_code TEXT NOT NULL,
+            evidence_json TEXT NOT NULL,
+            intent_version INTEGER NOT NULL,
+            idempotency_key TEXT NOT NULL UNIQUE,
+            created_at DATETIME NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE st_risk_decision_v2 (
+            intent_id TEXT PRIMARY KEY,
+            decision_status TEXT NOT NULL,
+            requested_quantity INTEGER NOT NULL,
+            approved_quantity INTEGER NOT NULL,
+            trade_risk NUMERIC NOT NULL,
+            post_single_weight NUMERIC NOT NULL,
+            post_total_weight NUMERIC NOT NULL,
+            post_theme_weight NUMERIC NOT NULL,
+            post_open_risk NUMERIC NOT NULL,
+            post_cash NUMERIC NOT NULL,
+            checks_json TEXT NOT NULL,
+            first_failure TEXT,
+            decision_hash TEXT NOT NULL,
+            created_at DATETIME NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE st_order_v2 (
+            order_id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            intent_id TEXT NOT NULL,
+            stock_code TEXT NOT NULL,
+            side TEXT NOT NULL,
+            order_type TEXT NOT NULL,
+            limit_price NUMERIC NOT NULL,
+            quantity INTEGER NOT NULL,
+            filled_quantity INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL,
+            waiting_reason TEXT,
+            earliest_at DATETIME NOT NULL,
+            expires_at DATETIME NOT NULL,
+            idempotency_key TEXT NOT NULL UNIQUE,
+            created_at DATETIME NOT NULL,
+            updated_at DATETIME NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE st_position_lot_v2 (
+            lot_id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            stock_code TEXT NOT NULL,
+            strategy_version TEXT NOT NULL,
+            remaining_quantity INTEGER NOT NULL,
+            cost_price NUMERIC NOT NULL,
+            opened_trade_date DATE NOT NULL,
+            initial_stop NUMERIC NOT NULL,
+            protective_stop NUMERIC NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE sm_stock_current (
+            stock_code TEXT PRIMARY KEY,
+            price NUMERIC NOT NULL
+        )
+        """,
+    )
+    with engine.begin() as conn:
+        for stmt in ddl:
+            conn.exec_driver_sql(stmt)
+        conn.execute(
+            text(
+                "INSERT INTO st_trade_account_v2 VALUES "
+                "('paper-main-v2', 'ACTIVE', 200000, 200000, 0, 'guojin_fee_v2.0.0', 'paper_instrument_qmt_v2.1.0')"
+            )
+        )
+        for d in ("2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17", "2026-12-18", "2026-12-21", "2026-12-22"):
+            conn.execute(text("INSERT INTO si_trade_calendar VALUES (:d, 1)"), {"d": d})
+        for code in ("300124", "600089", "600150", "601991", "000001"):
+            conn.execute(
+                text(
+                    "INSERT INTO st_instrument_rule_v2 VALUES "
+                    "(:c, '2026-01-01', NULL, 'paper_instrument_qmt_v2.1.0', 'guojin_fee_v2.0.0', 1, 0, 100, 1, 0.01)"
+                ),
+                {"c": code},
+            )
+        # Pool: 1 vetoed (highest score!), 2 approved/overflow PUBLISHED, 1 extra PUBLISHED, 1 BACKTEST_WATCH
+        pool = [
+            ("2026-12-14", "low_chase_coil_flow", "PUBLISHED", "601991", "大唐发电", 95.0, "高分但被否决", json.dumps({"close_price": 4.00})),
+            ("2026-12-14", "low_chase_coil_flow", "PUBLISHED", "600150", "中国船舶", 88.0, "普通候选", json.dumps({"close_price": 35.00})),
+            ("2026-12-14", "low_chase_coil_flow", "PUBLISHED", "600089", "特变电工", 82.0, "替补候选", json.dumps({"close_price": 15.00})),
+            ("2026-12-14", "low_chase_coil_flow", "PUBLISHED", "300124", "汇川技术", 80.0, "复盘通过", json.dumps({"close_price": 56.00})),
+            ("2026-12-14", "capacity_hugging_live", "BACKTEST_WATCH", "000001", "平安银行", 99.0, "回测失败", json.dumps({"close_price": 11.00})),
+        ]
+        for row in pool:
+            conn.execute(
+                text(
+                    "INSERT INTO st_screener_candidate_pool VALUES (:d, :src, :st, :c, :n, :s, :r, :p)"
+                ),
+                {"d": row[0], "src": row[1], "st": row[2], "c": row[3], "n": row[4], "s": row[5], "r": row[6], "p": row[7]},
+            )
+        review_fv = {
+            "tactical_review": {
+                "status": "READY",
+                "strategy_vetting": {
+                    "approved_executable": [{"stock_code": "300124"}],
+                    "watch_only_overflow": [{"stock_code": "600089"}],
+                    "vetoed_by_review": [{"stock_code": "601991"}],
+                },
+            }
+        }
+        conn.execute(
+            text("INSERT INTO st_quant_review_digest VALUES ('2026-12-14', 0, :fv)"),
+            {"fv": json.dumps(review_fv)},
+        )
+    return engine
+
+
+def test_stage_buy_respects_veto_priority_limits_idempotency_and_buy_gate():
+    engine = _setup_paper_db()
+    now = datetime(2026, 12, 15, 8, 30, 0)
+    res = stage_low_chase_paper_buy_orders(engine, signal_date="2026-12-14", now=now)
+    assert res["status"] == "ok"
+    assert res["staged_count"] == 2
+    assert res["automatic_real_order_submission"] is False
+    # 601991 is vetoed; 000001 is BACKTEST_WATCH; 300124 (approved) + 600089 (overflow) must win over 600150!
+    assert [o["stock_code"] for o in res["orders"]] == ["300124", "600089"]
+    assert res["orders"][0]["limit_price"] == pytest.approx(57.12, abs=0.02)
+    assert res["orders"][0]["initial_stop"] == pytest.approx(52.64, abs=0.02)
+    assert res["orders"][0]["quantity"] == 300  # <= 20,000 / (57.12 * 1.005) => 3 lots
+
+    # Idempotency check
+    res2 = stage_low_chase_paper_buy_orders(engine, signal_date="2026-12-14", now=now)
+    assert res2["staged_count"] == 0
+
+    # Verify execution buy gate allows genuine order and rejects BACKTEST_WATCH / tampered order
+    with engine.connect() as conn:
+        order = dict(
+            conn.execute(
+                text(
+                    "SELECT o.*, i.strategy_version FROM st_order_v2 o "
+                    "JOIN st_trade_intent_v2 i ON i.intent_id = o.intent_id "
+                    "WHERE o.stock_code = '300124' LIMIT 1"
+                )
+            ).mappings().one()
+        )
+        ok_gate = _execution_buy_gate_decision(conn, order=order, now=datetime(2026, 12, 15, 9, 35, 0))
+        assert ok_gate.allowed is True
+
+        tampered = dict(order)
+        tampered["stock_code"] = "000001"  # only BACKTEST_WATCH!
+        bad_gate = _execution_buy_gate_decision(conn, order=tampered, now=datetime(2026, 12, 15, 9, 35, 0))
+        assert bad_gate.allowed is False
+        assert bad_gate.reason_code == "LOW_CHASE_PAPER_TRIAL_INVALID"
+
+
+def test_stage_buy_hard_refuses_real_trading_account():
+    engine = _setup_paper_db()
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE st_trade_account_v2 SET real_trading_enabled = 1 WHERE account_id = 'paper-main-v2'"))
+    with pytest.raises(RuntimeError, match="real_trading_enabled"):
+        stage_low_chase_paper_buy_orders(engine, signal_date="2026-12-14", now=datetime(2026, 12, 15, 8, 30, 0))
+
+
+def test_stage_exit_enforces_t_plus_1_hard_stop_and_time_exit():
+    engine = _setup_paper_db()
+    with engine.begin() as conn:
+        # Lot opened today (2026-12-15): T+1 must block exit even below stop!
+        conn.execute(
+            text(
+                "INSERT INTO st_position_lot_v2 VALUES "
+                "('lot-today', 'paper-main-v2', '300124', :sv, 300, 56.00, '2026-12-15', 52.64, 52.64)"
+            ),
+            {"sv": LOW_CHASE_STRATEGY_VERSION},
+        )
+        # Lot opened 2026-12-14: eligible on 2026-12-15 for HARD_STOP
+        conn.execute(
+            text(
+                "INSERT INTO st_position_lot_v2 VALUES "
+                "('lot-stop', 'paper-main-v2', '600089', :sv, 1200, 15.00, '2026-12-14', 14.10, 14.10)"
+            ),
+            {"sv": LOW_CHASE_STRATEGY_VERSION},
+        )
+        # Lot opened 2026-12-14: held 5 sessions by 2026-12-21 for TIME_EXIT
+        conn.execute(
+            text(
+                "INSERT INTO st_position_lot_v2 VALUES "
+                "('lot-time', 'paper-main-v2', '600150', :sv, 500, 35.00, '2026-12-14', 32.90, 32.90)"
+            ),
+            {"sv": LOW_CHASE_STRATEGY_VERSION},
+        )
+        conn.execute(text("INSERT INTO sm_stock_current VALUES ('300124', 50.00), ('600089', 14.00), ('600150', 36.50)"))
+
+    res_d1 = stage_low_chase_paper_exit_orders(engine, now=datetime(2026, 12, 15, 10, 0, 0))
+    assert res_d1["staged_exits"] == 1
+    assert res_d1["orders"][0]["stock_code"] == "600089"
+    assert res_d1["orders"][0]["reason"] == "HARD_STOP"
+
+    # Re-run same day is idempotent
+    assert stage_low_chase_paper_exit_orders(engine, now=datetime(2026, 12, 15, 10, 3, 0))["staged_exits"] == 0
+
+    # Day 5 (2026-12-21): 600150 hits TIME_EXIT (5 sessions after 2026-12-14: 15,16,17,18,21)
+    res_d5 = stage_low_chase_paper_exit_orders(engine, now=datetime(2026, 12, 21, 10, 0, 0))
+    codes_reasons = {(o["stock_code"], o["reason"]) for o in res_d5["orders"]}
+    assert ("600150", "TIME_EXIT") in codes_reasons

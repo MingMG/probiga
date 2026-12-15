@@ -728,6 +728,41 @@ def _execution_buy_gate_decision(
                 str(exc),
             )
         return BuyGateDecision(True)
+    if str(intent_row.get("reason_code") or "") == "LOW_CHASE_COIL_PAPER_TRIAL":
+        try:
+            payload = json.loads(str(intent_row.get("evidence_json") or "{}"))
+            if not isinstance(payload, dict):
+                raise ValueError("low_chase evidence must be an object")
+            signal_date = str(payload.get("signal_date") or "").strip()[:10]
+            if (
+                str(intent_row.get("strategy_version") or "") != "low_chase_coil_flow:v1.0.0"
+                or str(order.get("strategy_version") or "") != "low_chase_coil_flow:v1.0.0"
+                or str(payload.get("source") or "") != "LOW_CHASE_COIL_PAPER_TRIAL"
+                or str(payload.get("strategy_key") or "") != "low_chase_coil_flow"
+                or float(payload.get("oos_net_return_pct") or 0.0) <= 0.0
+                or payload.get("automatic_real_order_submission") is not False
+                or payload.get("real_order_authority") is not False
+                or payload.get("real_trading_enabled") is not False
+                or not signal_date
+            ):
+                raise ValueError("low_chase paper trial evidence mismatch")
+            published = connection.execute(
+                text(
+                    "SELECT status FROM st_screener_candidate_pool "
+                    "WHERE stock_code = :code AND source = 'low_chase_coil_flow' "
+                    "  AND as_of_date = :d AND status = 'PUBLISHED' LIMIT 1"
+                ),
+                {"code": str(order.get("stock_code") or ""), "d": signal_date},
+            ).scalar()
+            if str(published or "") != "PUBLISHED":
+                raise ValueError("stock is not PUBLISHED in low_chase_coil_flow pool")
+        except Exception as exc:
+            return BuyGateDecision(
+                False,
+                "LOW_CHASE_PAPER_TRIAL_INVALID",
+                str(exc),
+            )
+        return BuyGateDecision(True)
     decision_run_uid = str(intent_row.get("decision_run_uid") or "")
     bound = bound_buy_gate(intent_row.get("evidence_json"))
     current_load = load_current_buy_gate(
@@ -1754,6 +1789,17 @@ def run_execution_tick(
             "real_orders": 0,
             "v3_execution_plan_updates": v3_plan_updates,
         }
+    if canonical_cutover is None and market_open:
+        try:
+            from .low_chase_paper import stage_low_chase_paper_exit_orders
+
+            stage_low_chase_paper_exit_orders(
+                engine,
+                now=now,
+                account_id=account_id,
+            )
+        except Exception:
+            pass
     with engine.connect() as connection:
         if canonical_cutover is not None and not market_open:
             rows = connection.execute(

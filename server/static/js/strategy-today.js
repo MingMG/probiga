@@ -5,6 +5,7 @@
     'use strict';
 
     var SOURCES = [
+        { key: 'coil', label: '低位吸筹策略' },
         { key: 'pool', label: '研究票池' },
         { key: 'strat', label: '策略选出' },
         { key: 'ai', label: 'AI 建议' },
@@ -51,6 +52,55 @@
             return { code: r.stock_code, name: r.stock_name, reason: (card.logic && card.logic.summary) || r.reason || '' };
         });
         return { rows: rows, date: res.selected_date || '' };
+    }
+    function extractValidated(res) {
+        if (!res || res.error || (res.status && res.status !== 'ok')) {
+            return { rows: [], date: '' };
+        }
+        var rows = (res.validated_strategy_pool || []).filter(function (r) {
+            return r && r.source === 'low_chase_coil_flow' && String(r.status || '') === 'PUBLISHED';
+        }).map(function (r) {
+            return {
+                code: r.stock_code,
+                name: r.stock_name,
+                reason: r.reason || '低位温和吸筹主升（2026样本外+1.25%）'
+            };
+        });
+        return { rows: rows, date: res.selected_date || '' };
+    }
+    function extractTactical(quantRes) {
+        var item = quantRes && Array.isArray(quantRes.data) && quantRes.data.length ? quantRes.data[0] : null;
+        if (!item) return null;
+        var fv = item.factor_validation_json || {};
+        if (typeof fv === 'string') {
+            try { fv = JSON.parse(fv); } catch (e) { fv = {}; }
+        }
+        var tr = fv && fv.tactical_review;
+        if (!tr || tr.status !== 'READY') return null;
+        var vet = tr.strategy_vetting || {};
+        var byCode = Object.create(null);
+        (vet.approved_executable || []).forEach(function (x) {
+            var c = code6(x && x.stock_code);
+            if (c) byCode[c] = { status: 'approved', rank: 0, label: '✅ 复盘通过', plan: x.position_plan || '', trigger: x.trigger_condition || '', stop: x.invalidation_condition || '', reason: x.logic_price_match || '' };
+        });
+        (vet.watch_only_overflow || []).forEach(function (x) {
+            var c = code6(x && x.stock_code);
+            if (c && !byCode[c]) byCode[c] = { status: 'overflow', rank: 1, label: '🕒 替补', plan: x.position_plan || '', trigger: x.trigger_condition || '', reason: x.logic_price_match || '' };
+        });
+        (vet.vetoed_by_review || []).forEach(function (x) {
+            var c = code6(x && x.stock_code);
+            if (c && !byCode[c]) byCode[c] = { status: 'vetoed', rank: 3, label: '🚫 已否决', plan: '0 元', reason: x.veto_reason || '' };
+        });
+        return {
+            reviewDate: tr.review_date || item.review_date || '',
+            regimeLabel: (tr.market_regime && tr.market_regime.regime_label) || '',
+            slotBudget: vet.slot_budget || {},
+            approved: vet.approved_executable || [],
+            overflow: vet.watch_only_overflow || [],
+            vetoed: vet.vetoed_by_review || [],
+            btWatchCount: ((tr.ecology_scouting || {}).backtest_failed_watch || []).length,
+            byCode: byCode
+        };
     }
     function extractStrategy(envelope, tradeDate, poolTruth) {
         var data = envelope && envelope.data && !Array.isArray(envelope.data) ? envelope.data : null;
@@ -134,6 +184,9 @@
         }).sort(function (a, b) {
             var ca = chg(a), cb = chg(b);
             if (f.sort === 'chg') return (cb == null ? -Infinity : cb) - (ca == null ? -Infinity : ca);
+            var va = a.vetting ? a.vetting.rank : 2;
+            var vb = b.vetting ? b.vetting.rank : 2;
+            if (va !== vb) return va - vb;
             return b.src.length - a.src.length || (cb == null ? -Infinity : cb) - (ca == null ? -Infinity : ca);
         });
     }
@@ -187,22 +240,34 @@
             settle(request('/api/v3/stock-pool?trade_date=' + dateQs, 20000)),
             settle(request('/api/hot-data/recommended-stocks?trade_date=' + dateQs, 30000)),
             fetchJq(request),
-            settle(request('/api/portfolio/list', 15000))
+            settle(request('/api/portfolio/list', 15000)),
+            settle(request('/api/hot-data/daily-review/quant', 15000)),
+            settle(request('/api/v3/paper-ledger', 15000))
         ]).then(function (r) {
             if (seq !== state.seq) return;
             var sources = {
+                coil: extractValidated(r[1]),
                 pool: extractPool(r[1]),
                 strat: extractStrategy(r[2], tradeDate, opts.poolTruth),
                 ai: extractAi(r[3]),
                 jq: extractJq(r[4])
             };
+            var tactical = extractTactical(r[6]);
+            var paperData = (r[7] && !r[7].error && r[7].data) ? r[7].data : null;
             var portfolio = r[5] || {};
             var portfolioOk = !portfolio.error && Array.isArray(portfolio.data);
             var holdings = portfolioOk ? portfolio.data.filter(function (h) { return Number(h && h.shares || 0) > 0; }) : [];
             var risks = portfolioOk && typeof opts.holdingRisks === 'function' ? opts.holdingRisks(portfolio).holdingRisks : [];
             var rows = mergeRows(sources, holdings);
+            if (tactical && tactical.byCode) {
+                rows.forEach(function (m) {
+                    var v = tactical.byCode[m.code];
+                    if (v) m.vetting = v;
+                });
+            }
             state.data = {
                 tradeDate: tradeDate, overview: r[0], sources: sources, rows: rows, quotes: {}, quoteDate: '',
+                tactical: tactical, paper: paperData,
                 portfolio: { ok: portfolioOk, error: portfolio.error || '', holdings: holdings, risks: risks }
             };
             render();
@@ -224,9 +289,19 @@
     function conclusionHtml(d) {
         var env = d.overview || {};
         var run = (env.data && env.data.run) || null;
+        var tac = d.tactical || null;
+        var paper = d.paper || null;
         var multi = d.rows.filter(function (m) { return m.src.length >= 2; }).length;
-        var h = '<section class="st-card st-conclusion"><div class="st-kicker">今日结论</div>';
-        if (!run) {
+        var h = '<section class="st-card st-conclusion"><div class="st-kicker">今日结论（策略池 × 复盘排雷 × 模拟盘）</div>';
+        if (tac) {
+            var appText = tac.approved.length
+                ? tac.approved.map(function (x) { return x.short_name + '(' + x.stock_code + ') ' + (x.position_plan || ''); }).join('；')
+                : '今日无通过审查的可执行单';
+            h += '<div class="st-headline">' + esc(tac.regimeLabel || '结构分化') + '｜✅ 复盘通过：' + esc(appText) + '</div>';
+            h += '<div class="st-muted">硬卡名额：' + esc((tac.slotBudget && tac.slotBudget.reason) || '最多 2 只')
+                + '｜替补 ' + tac.overflow.length + ' 只｜已否决 ' + tac.vetoed.length + ' 只'
+                + (tac.btWatchCount ? '｜回测失败短线已硬拦截 ' + tac.btWatchCount + ' 条（禁买）' : '') + '</div>';
+        } else if (!run) {
             h += '<div class="st-headline">今日策略结论暂不可用</div><div class="st-muted">' + esc(env.error || '没有可用的决策批次') + '，下面的股票仍按各来源实际结果列出。</div>';
         } else {
             var regimeCode = run.dominant_regime || (run.regime && run.regime.dominant_state) || '';
@@ -235,11 +310,29 @@
             var capText = cap == null ? '未给出' : Math.round(cap * 100) + '%';
             h += '<div class="st-headline">市场状态「' + esc(regime) + '」，建议仓位不超过 ' + esc(capText) + '</div>';
         }
+        if (paper) {
+            var pSum = paper.summary || {};
+            var pCash = num(pSum.canonical_cash_balance != null ? pSum.canonical_cash_balance : (pSum.cash_balance != null ? pSum.cash_balance : (paper.account && paper.account.cash_balance)));
+            var pPos = pSum.v2_position_count != null ? Number(pSum.v2_position_count) : (paper.positions || []).length;
+            var activeOrders = (paper.orders || []).filter(function (o) {
+                var st = String((o && o.status) || '').toUpperCase();
+                var srcOk = !o.ledger_source || o.ledger_source === 'V2_CANONICAL';
+                return srcOk && (st === 'RISK_APPROVED' || st === 'QUEUED' || st === 'PARTIALLY_FILLED');
+            });
+            var ordTxt = activeOrders.length
+                ? activeOrders.slice(0, 4).map(function (o) {
+                    var amt = num(o.limit_price) != null && num(o.quantity) != null ? ((Number(o.limit_price) * Number(o.quantity)) / 10000).toFixed(2) + '万' : '';
+                    return esc(o.stock_code) + ' ' + esc(o.side) + (amt ? ' 约' + amt : '') + '（' + esc(o.quantity) + '股@' + esc(o.limit_price) + '）';
+                }).join('、')
+                : '当前无活动挂单';
+            h += '<div style="margin-top:8px;padding:7px 10px;border-radius:6px;background:rgba(15,23,42,0.55);border:1px solid #334155;font-size:12px;color:#cbd5e1">'
+                + '<b>🤖 20万模拟盘（paper-main-v2）</b>：可用 <b>' + (pCash != null ? (pCash / 10000).toFixed(2) + '万' : '—') + '</b>'
+                + '｜持仓 <b>' + pPos + '</b> 只｜有效挂单 <b>' + activeOrders.length + '</b> 笔：' + ordTxt + '</div>';
+        }
         h += '<div class="st-stats">'
             + '<span>共选出 <b>' + d.rows.length + '</b> 只</span>'
             + '<span>2 个以上来源同时选中 <b>' + multi + '</b> 只</span>'
-            + (run ? '<span>决策数据日 <b>' + esc(run.trade_date || '-') + '</b></span>' : '')
-            + (run && run.completed_at ? '<span>生成时间 <b>' + esc(String(run.completed_at).replace('T', ' ').slice(0, 16)) + '</b></span>' : '')
+            + (tac ? '<span>复盘数据日 <b>' + esc(tac.reviewDate) + '</b></span>' : (run ? '<span>决策数据日 <b>' + esc(run.trade_date || '-') + '</b></span>' : ''))
             + '</div></section>';
         return h;
     }
@@ -310,8 +403,17 @@
             var chg = q ? num(q.change_pct) : null;
             var chgCls = chg == null ? '' : chg > 0 ? 'red' : chg < 0 ? 'green' : 'gray';
             var reason = m.reasons.join('；');
+            var v = m.vetting || null;
+            var vetTag = '';
+            if (v) {
+                var vBg = v.status === 'approved' ? '#14532d' : (v.status === 'overflow' ? '#1e3a8a' : '#7f1d1d');
+                var vFg = v.status === 'approved' ? '#86efac' : (v.status === 'overflow' ? '#93c5fd' : '#fecaca');
+                vetTag = '<span style="display:inline-block;margin-left:4px;padding:1px 6px;border-radius:4px;font-size:11px;font-weight:600;background:' + vBg + ';color:' + vFg + '">' + esc(v.label) + '</span>';
+                if (v.status === 'vetoed' && v.reason) reason = '【复盘否决】' + v.reason + (reason ? '｜' + reason : '');
+                else if (v.status === 'approved' && v.plan) reason = '【' + v.plan + '】' + (v.trigger ? v.trigger + '｜' : '') + reason;
+            }
             return '<tr>'
-                + '<td><button type="button" class="st-stock" data-st-stock="' + m.code + '">' + esc(m.name) + ' <small>' + m.code + '</small></button>' + (m.held ? '<span class="st-held">已持有</span>' : '') + '</td>'
+                + '<td><button type="button" class="st-stock" data-st-stock="' + m.code + '">' + esc(m.name) + ' <small>' + m.code + '</small></button>' + (m.held ? '<span class="st-held">已持有</span>' : '') + vetTag + '</td>'
                 + '<td class="st-muted">' + esc(m.sector || '—') + '</td>'
                 + '<td>' + m.src.map(function (k) { return '<span class="st-tag">' + esc(labels[k]) + '</span>'; }).join('') + '</td>'
                 + '<td class="st-reason" title="' + esc(reason) + '">' + esc(reason || '—') + '</td>'
@@ -354,6 +456,8 @@
         mergeRows: mergeRows,
         filterRows: filterRows,
         extractPool: extractPool,
+        extractValidated: extractValidated,
+        extractTactical: extractTactical,
         extractStrategy: extractStrategy,
         extractAi: extractAi,
         extractJq: extractJq
