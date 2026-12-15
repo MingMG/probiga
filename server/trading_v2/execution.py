@@ -321,19 +321,73 @@ def _paper_snapshot_quote(
         except (TypeError, ValueError):
             return None
 
-    row = connection.execute(
-        text(
-            """
-            SELECT stock_code, price, pre_close, volume, snapshot_at,
-                   etl_sync_at, data_source, source_time, received_at,
-                   batch_id
-            FROM sm_stock_current
-            WHERE BINARY stock_code = BINARY :stock_code
-            LIMIT 1
-            """
-        ),
+    current_columns: set[str] = set()
+    try:
+        current_columns = {
+            str(col["name"])
+            for col in inspect(connection).get_columns("sm_stock_current")
+        }
+    except Exception:
+        current_columns = set()
+    desired_cols = (
+        "stock_code",
+        "price",
+        "pre_close",
+        "change",
+        "change_pct",
+        "volume",
+        "amount",
+        "snapshot_at",
+        "etl_sync_at",
+        "data_source",
+        "source_time",
+        "received_at",
+        "batch_id",
+    )
+    selected_cols = [
+        c for c in desired_cols if not current_columns or c in current_columns
+    ]
+    if not current_columns:
+        selected_cols = [c for c in desired_cols if c != "pre_close"]
+    preparer = connection.dialect.identifier_preparer
+    col_sql = ", ".join(preparer.quote(c) for c in selected_cols)
+    where_sql = (
+        "WHERE BINARY stock_code = BINARY :stock_code"
+        if connection.dialect.name == "mysql"
+        else "WHERE stock_code = :stock_code"
+    )
+    raw_row = connection.execute(
+        text(f"SELECT {col_sql} FROM sm_stock_current {where_sql} LIMIT 1"),
         {"stock_code": stock_code},
     ).mappings().first()
+    row: dict[str, Any] | None = dict(raw_row) if raw_row else None
+    if row is not None and row.get("pre_close") is None:
+        px = decimal_value(row.get("price") or 0)
+        if px > 0 and row.get("change") is not None:
+            derived = (px - decimal_value(row["change"])).quantize(Decimal("0.0001"))
+            if derived > 0:
+                row["pre_close"] = derived
+        elif px > 0 and row.get("change_pct") is not None:
+            denom = Decimal("1") + decimal_value(row["change_pct"]) / Decimal("100")
+            if denom > 0:
+                derived = (px / denom).quantize(Decimal("0.0001"))
+                if derived > 0:
+                    row["pre_close"] = derived
+        if row.get("pre_close") is None:
+            try:
+                prev_close = connection.execute(
+                    text(
+                        "SELECT close FROM sm_stock_kline "
+                        "WHERE stock_code = :stock_code AND k_type = 1 "
+                        "  AND adjust_type = 0 AND trade_date < :today "
+                        "ORDER BY trade_date DESC LIMIT 1"
+                    ),
+                    {"stock_code": stock_code, "today": now.date()},
+                ).scalar()
+                if prev_close is not None and decimal_value(prev_close) > 0:
+                    row["pre_close"] = decimal_value(prev_close)
+            except Exception:
+                pass
     source = str((row or {}).get("data_source") or "").strip()
     quote_at = parse_quote_at(row) if row else None
     qmt_age = (
@@ -410,18 +464,31 @@ def _paper_snapshot_quote(
         {
             **dict(row),
             "source_time": quote_at,
-            "received_at": row["received_at"]
-            or row["etl_sync_at"]
+            "received_at": row.get("received_at")
+            or row.get("etl_sync_at")
             or now,
             "data_source": provider,
         }
     )
     if event is None or event["last_price"] is None:
         return None, 0, ""
+    insert_verb = (
+        "INSERT IGNORE INTO st_quote_event_v2"
+        if connection.dialect.name == "mysql"
+        else "INSERT OR IGNORE INTO st_quote_event_v2"
+    )
+    event_params = (
+        {
+            k: (str(v) if isinstance(v, Decimal) else v)
+            for k, v in event.items()
+        }
+        if connection.dialect.name == "sqlite"
+        else event
+    )
     connection.execute(
         text(
-            """
-            INSERT IGNORE INTO st_quote_event_v2
+            f"""
+            {insert_verb}
             (quote_event_id, stock_code, quote_at, received_at,
              bid1, bid1_volume, ask1, ask1_volume, last_price, pre_close,
              upper_limit, lower_limit, suspended, source_provider,
@@ -433,9 +500,14 @@ def _paper_snapshot_quote(
              :source_provider, :source_batch_id, :payload_hash, :created_at)
             """
         ),
-        event,
+        event_params,
     )
-    raw_volume = max(0, int(decimal_value(row["volume"])))
+    raw_volume = max(0, int(decimal_value(row.get("volume") or 0)))
+    price_val = decimal_value(row.get("price") or 0)
+    amount_val = decimal_value(row.get("amount") or 0)
+    if raw_volume > 0 and price_val > 0 and amount_val > 0:
+        if (amount_val / price_val) >= Decimal(raw_volume) * Decimal("50"):
+            raw_volume *= 100
     legal_lot = max(1, int(lot_size))
     participation_cap = int(
         Decimal(raw_volume)
