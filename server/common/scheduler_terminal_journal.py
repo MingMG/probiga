@@ -106,6 +106,11 @@ def _sync_directory(path):
             _close(fd)
 
 
+_PRUNE_LOCK = threading.Lock()
+_LAST_PRUNE_MONO = 0.0
+_PRUNE_INTERVAL_SECONDS = 900.0
+
+
 class TerminalJournal:
     """Fixed child directory of the already validated scheduler job-log root."""
     def __init__(self, job_log_root: Path):
@@ -232,7 +237,21 @@ class TerminalJournal:
             _sync_directory(directory)
             if self.read(uid, name) != raw:
                 _fail()
+            if name == "COMMITTED":
+                self._maybe_prune_committed()
             return raw
+
+    def _maybe_prune_committed(self) -> None:
+        global _LAST_PRUNE_MONO
+        now_mono = time.monotonic()
+        with _PRUNE_LOCK:
+            if now_mono - _LAST_PRUNE_MONO < _PRUNE_INTERVAL_SECONDS:
+                return
+            _LAST_PRUNE_MONO = now_mono
+        try:
+            self.prune_committed(max_age_days=7.0, max_delete=500)
+        except Exception:
+            pass
 
     def records(self, uid, prefix):
         directory = self._directory(uid)

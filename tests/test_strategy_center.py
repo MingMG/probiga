@@ -802,3 +802,47 @@ def test_strategy_center_overview_snapshot_cache_reuses_stamped_ok_and_invalidat
     fifth = strategy_center_router._cached_strategy_center_snapshot("2026-12-04", 250)
     assert fifth["call"] == 3 and len(calls) == 3
     strategy_center_router._invalidate_snapshot_cache()
+
+
+def test_strategy_center_snapshot_bounds_cold_wait_and_serves_disk_cache(monkeypatch, tmp_path):
+    import threading
+    import time
+
+    gate = threading.Event()
+    calls = []
+
+    def slow_build(trade_date="", limit=200):
+        calls.append((trade_date, limit))
+        gate.wait(timeout=2.0)
+        return {"status": "ok", "trade_date": "2026-12-15", "call": len(calls), "candidates": []}
+
+    cache_file = tmp_path / "sc_cache.json"
+    monkeypatch.setattr(strategy_center_router, "_disk_snapshot_cache_path", lambda: cache_file)
+    monkeypatch.setattr(strategy_center_router, "_SNAPSHOT_FOREGROUND_WAIT_SECONDS", 0.15)
+    monkeypatch.setattr(strategy_center_router, "build_strategy_center_snapshot", slow_build)
+    monkeypatch.setattr(strategy_center_router, "_DEFAULT_BUILD_STRATEGY_CENTER_SNAPSHOT", slow_build)
+    monkeypatch.setattr(strategy_center_router, "_snapshot_cache_stamp", lambda: ("2026-12-15", 1, 2, "t1", "t2"))
+    strategy_center_router._invalidate_snapshot_cache()
+
+    t0 = time.monotonic()
+    try:
+        strategy_center_router._cached_strategy_center_snapshot("", 200)
+        assert False, "expected bounded TimeoutError during cold warmup"
+    except TimeoutError:
+        assert time.monotonic() - t0 < 1.0
+
+    # Release background worker; it finishes and persists to disk cache.
+    gate.set()
+    deadline = time.monotonic() + 2.0
+    while not cache_file.is_file() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert cache_file.is_file()
+
+    # Simulate process restart (clear in-memory caches only) -> instant hit from disk!
+    with strategy_center_router._SNAPSHOT_CACHE_LOCK:
+        strategy_center_router._SNAPSHOT_CACHE.clear()
+        strategy_center_router._LAST_GOOD_SNAPSHOT.clear()
+    restarted = strategy_center_router._cached_strategy_center_snapshot("", 200)
+    assert restarted["status"] == "ok" and restarted["call"] == 1
+    assert len(calls) == 1
+    strategy_center_router._invalidate_snapshot_cache()

@@ -212,6 +212,8 @@ async def lifespan(_: FastAPI):
     if _desktop_runtimes_allowed() and start_market_radar_runtime() is not None:
         market_radar_runtime_started = True
     start_dashboard_producer()
+    if os.environ.get("PROBIGA_DEPLOYMENT_MODE", "").strip().lower() == "production":
+        strategy_center.start_background_warmup()
     try:
         yield
     finally:
