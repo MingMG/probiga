@@ -11042,6 +11042,35 @@ prune_release_venvs() {
     echo "Removed stale release venv target: $build_real ($candidate_bytes bytes)" >&2
   done < <(find "$RELEASE_VENV_ROOT" -mindepth 1 -maxdepth 1 \
     -type d -name 'build-*' -print0)
+  declare -A keep_shared_sp=()
+  for kept_build in "${!keep_targets[@]}"; do
+    if [ -f "$kept_build/lib/python3.14/site-packages/_probiga_shared.pth" ]; then
+      local sp_ref=""
+      sp_ref="$(head -n 1 -- "$kept_build/lib/python3.14/site-packages/_probiga_shared.pth" 2>/dev/null || true)"
+      case "$sp_ref" in
+        "$RELEASE_VENV_ROOT"/site-packages-[0-9a-f]*)
+          keep_shared_sp["$sp_ref"]=1
+          ;;
+      esac
+    fi
+  done
+  while IFS= read -r -d '' sp_dir; do
+    local sp_real=""
+    sp_real="$(readlink -f -- "$sp_dir")" || return 2
+    case "$sp_real" in
+      "$RELEASE_VENV_ROOT"/site-packages-[0-9a-f]*) ;;
+      *) continue ;;
+    esac
+    test "$(dirname -- "$sp_real")" = "$RELEASE_VENV_ROOT" || return 2
+    [ -n "${keep_shared_sp[$sp_real]:-}" ] && continue
+    if path_is_runtime_referenced "$sp_real"; then
+      continue
+    fi
+    find "$sp_real" -type d -exec chmod u+rwx -- {} + 2>/dev/null || true
+    rm -rf -- "$sp_real" || return 2
+    echo "Removed unreferenced shared site-packages: $sp_real" >&2
+  done < <(find "$RELEASE_VENV_ROOT" -mindepth 1 -maxdepth 1 \
+    -type d -name 'site-packages-*' -print0)
   echo "Release venv cleanup reclaimed $removed_bytes bytes" >&2
 }
 
@@ -14196,6 +14225,35 @@ prepare_adata_release() {
     --source "$ADATA_SOURCE" --git-sha "$EXPECTED_ADATA_SHA" \
     --tree-sha256 "$EXPECTED_ADATA_TREE_SHA256"
 }
+shared_site_packages_dir() {
+  local key=""
+  key="$(printf '%s\n%s\n%s\n' \
+    "$EXPECTED_INPUT_LOCK_SHA256" \
+    "$EXPECTED_ADATA_SHA" \
+    "$EXPECTED_ADATA_TREE_SHA256" | sha256sum | cut -d' ' -f1)"
+  [[ "$key" =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf '%s/site-packages-%s\n' "$RELEASE_VENV_ROOT" "$key"
+}
+validate_shared_site_packages_dir() {
+  local sp_dir="$1"
+  test -d "$sp_dir" || return 1
+  test ! -L "$sp_dir" || return 1
+  test "$(readlink -f -- "$sp_dir")" = "$sp_dir" || return 1
+  case "$sp_dir" in
+    "$RELEASE_VENV_ROOT"/site-packages-[0-9a-f]*) ;;
+    *) return 1 ;;
+  esac
+  test "$(dirname -- "$sp_dir")" = "$RELEASE_VENV_ROOT" || return 1
+  test "$(stat -c '%U:%G' -- "$sp_dir")" = "root:root" || return 1
+  test -f "$sp_dir/.probiga-shared-sp.ready" || return 1
+  test ! -w "$sp_dir" || {
+    local mode=""
+    mode="$(stat -c '%a' -- "$sp_dir")" || return 1
+    test $((8#$mode & 8#0222)) -eq 0 || return 1
+  }
+  sudo -u "$SERVICE_USER" test ! -w "$sp_dir" || return 1
+  return 0
+}
 find_reusable_release_venv() {
   local donor_sha="${PREVIOUS_SHA:-}"
   local donor_link=""
@@ -14235,6 +14293,11 @@ find_reusable_release_venv() {
   fi
   controlled_guard_assert_immutable_venv_tree "$donor_target" || return 1
   assert_service_cannot_write_tree "$donor_target" "donor release virtual environment" >/dev/null 2>&1 || return 1
+  if [ -f "$donor_target/lib/python3.14/site-packages/_probiga_shared.pth" ]; then
+    local donor_shared_sp=""
+    donor_shared_sp="$(head -n 1 -- "$donor_target/lib/python3.14/site-packages/_probiga_shared.pth")" || return 1
+    validate_shared_site_packages_dir "$donor_shared_sp" || return 1
+  fi
   printf '%s\n' "$donor_target"
 }
 prepare_release_venv() {
@@ -14317,13 +14380,35 @@ prepare_release_venv() {
       [[ "$EXPECTED_WHEEL_MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]]
       EXPECTED_BUILD="$RELEASE_VENV_ROOT/build-$EXPECTED_SHA-$RANDOM"
       "$BOOTSTRAP_PYTHON" -I -m venv --without-pip "$EXPECTED_BUILD"
-      rm -rf -- "$EXPECTED_BUILD/lib/python3.14/site-packages"
-      # Copy with reflink=auto (not hardlinks) so donor files retain st_nlink==1
-      # required by retained-contract attestation while still skipping pip/adata builds.
-      cp -a --reflink=auto -- "$donor_venv/lib/python3.14/site-packages" \
-        "$EXPECTED_BUILD/lib/python3.14/site-packages"
+      local shared_sp_dir=""
+      shared_sp_dir="$(shared_site_packages_dir)"
+      if ! validate_shared_site_packages_dir "$shared_sp_dir" 2>/dev/null; then
+        local donor_sp_source="$donor_venv/lib/python3.14/site-packages"
+        if [ -f "$donor_sp_source/_probiga_shared.pth" ]; then
+          donor_sp_source="$(head -n 1 -- "$donor_sp_source/_probiga_shared.pth")"
+          validate_shared_site_packages_dir "$donor_sp_source"
+          shared_sp_dir="$donor_sp_source"
+        else
+          # One-time migration from legacy per-release site-packages into the
+          # content-addressed read-only pool (reflink=auto preserves st_nlink==1).
+          local shared_sp_tmp="$RELEASE_VENV_ROOT/.tmp-site-packages-$$-$RANDOM"
+          rm -rf -- "$shared_sp_tmp"
+          cp -a --reflink=auto -- "$donor_sp_source" "$shared_sp_tmp"
+          printf '%s\n' "$EXPECTED_INPUT_LOCK_SHA256" > "$shared_sp_tmp/.probiga-shared-sp.ready"
+          chown -R root:root "$shared_sp_tmp"
+          chmod -R a+rX,a-w "$shared_sp_tmp"
+          if ! mv -T -- "$shared_sp_tmp" "$shared_sp_dir" 2>/dev/null; then
+            find "$shared_sp_tmp" -type d -exec chmod u+rwx -- {} + 2>/dev/null || true
+            rm -rf -- "$shared_sp_tmp"
+            validate_shared_site_packages_dir "$shared_sp_dir"
+          fi
+        fi
+      fi
+      # Wire the immutable content-addressed site-packages via a read-only .pth
+      # file so subsequent deploys with unchanged dependencies do zero file copies.
+      printf '%s\n' "$shared_sp_dir" > "$EXPECTED_BUILD/lib/python3.14/site-packages/_probiga_shared.pth"
       reused_donor_venv=1
-      echo "Reusing verified release venv site-packages from $donor_venv" >&2
+      echo "Reusing verified content-addressed site-packages via .pth: $shared_sp_dir" >&2
     else
       if [ "$DEPLOY_ARTIFACT_MODE" = ci-resolved-freeze-v1 ]; then
         prepare_ci_resolved_wheelhouse
@@ -14374,6 +14459,17 @@ prepare_release_venv() {
       clean_root_pip "$EXPECTED_BUILD/bin/python" install \
         --require-hashes --no-index --no-deps -r "$adata_lock" --quiet
       rm -f -- "$adata_lock"
+      local new_shared_sp=""
+      new_shared_sp="$(shared_site_packages_dir)"
+      if ! validate_shared_site_packages_dir "$new_shared_sp" 2>/dev/null; then
+        printf '%s\n' "$EXPECTED_INPUT_LOCK_SHA256" > "$EXPECTED_BUILD/lib/python3.14/site-packages/.probiga-shared-sp.ready"
+        chown -R root:root "$EXPECTED_BUILD/lib/python3.14/site-packages"
+        chmod -R a+rX,a-w "$EXPECTED_BUILD/lib/python3.14/site-packages"
+        if mv -T -- "$EXPECTED_BUILD/lib/python3.14/site-packages" "$new_shared_sp" 2>/dev/null; then
+          install -d -o root -g root -m 0755 "$EXPECTED_BUILD/lib/python3.14/site-packages"
+          printf '%s\n' "$new_shared_sp" > "$EXPECTED_BUILD/lib/python3.14/site-packages/_probiga_shared.pth"
+        fi
+      fi
     fi
     install -o root -g root -m 0444 "$RESOLVED_LOCK" \
       "$EXPECTED_BUILD/.requirements.input"
@@ -14407,11 +14503,13 @@ prepare_release_venv() {
       > "$EXPECTED_BUILD/.adata.tree.sha256"
     verify_venv_dependency_lock "$EXPECTED_BUILD"
     if [ "$reused_donor_venv" -eq 1 ]; then
-      chown -R root:root "$EXPECTED_BUILD/bin" "$EXPECTED_BUILD/include"
+      chown -R root:root "$EXPECTED_BUILD/bin" "$EXPECTED_BUILD/include" \
+        "$EXPECTED_BUILD/lib/python3.14/site-packages"
       chown root:root "$EXPECTED_BUILD" "$EXPECTED_BUILD/lib" \
         "$EXPECTED_BUILD/lib/python3.14" "$EXPECTED_BUILD/pyvenv.cfg" \
         "$EXPECTED_BUILD"/.[a-z]*
-      chmod -R a+rX,a-w "$EXPECTED_BUILD/bin" "$EXPECTED_BUILD/include"
+      chmod -R a+rX,a-w "$EXPECTED_BUILD/bin" "$EXPECTED_BUILD/include" \
+        "$EXPECTED_BUILD/lib/python3.14/site-packages"
       chmod a+rX,a-w "$EXPECTED_BUILD" "$EXPECTED_BUILD/lib" \
         "$EXPECTED_BUILD/lib/python3.14" "$EXPECTED_BUILD/pyvenv.cfg" \
         "$EXPECTED_BUILD"/.[a-z]*
