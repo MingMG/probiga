@@ -14183,10 +14183,10 @@ prepare_adata_release() {
   if ! git --git-dir="$ADATA_GIT_CACHE" cat-file -e \
     "${EXPECTED_ADATA_SHA}^{commit}"; then
     fetch_adata_git
+    chown -R root:root "$ADATA_GIT_CACHE"
+    chmod -R u+rwX,go+rX,go-w "$ADATA_GIT_CACHE"
+    assert_root_owned_bare_cache "$ADATA_GIT_CACHE" "$ADATA_REPOSITORY_URL"
   fi
-  chown -R root:root "$ADATA_GIT_CACHE"
-  chmod -R u+rwX,go+rX,go-w "$ADATA_GIT_CACHE"
-  assert_root_owned_bare_cache "$ADATA_GIT_CACHE" "$ADATA_REPOSITORY_URL"
   test "$(git --git-dir="$ADATA_GIT_CACHE" rev-parse \
     "${EXPECTED_ADATA_SHA}^{commit}")" = "$EXPECTED_ADATA_SHA"
   install -d -o root -g root -m 0755 "$ADATA_RUNTIME_ROOT"
@@ -14213,8 +14213,6 @@ prepare_adata_release() {
     rm -rf -- "$ADATA_SOURCE_BUILD"
     ADATA_SOURCE_BUILD=""
   fi
-  chown -R root:root "$ADATA_SOURCE"
-  chmod -R a+rX,a-w "$ADATA_SOURCE"
   sudo -u "$SERVICE_USER" test ! -w "$ADATA_RUNTIME_ROOT"
   sudo -u "$SERVICE_USER" test ! -w "$(dirname "$ADATA_RUNTIME_ROOT")"
   sudo -u "$SERVICE_USER" test ! -w "$ADATA_SOURCE"
