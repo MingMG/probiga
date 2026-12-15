@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import stat
 import threading
+import time
 
 
 MAX_BYTES = 32 * 1024 * 1024
@@ -267,6 +268,55 @@ class TerminalJournal:
                 _fail()  # Partial/unknown originals are not removed or adopted.
             if self.read(uid, "COMMITTED") is None:
                 yield uid, _parse(observed)
+
+    def prune_committed(
+        self,
+        *,
+        max_age_days: float = 7.0,
+        max_delete: int = 500,
+        now: float | None = None,
+    ) -> int:
+        """Delete bounded old COMMITTED run directories so deploy scans stay fast.
+
+        Never touches uncommitted runs, non-matching entries, or symlinks.
+        """
+        if max_delete <= 0 or max_age_days < 0:
+            return 0
+        cutoff = (time.time() if now is None else float(now)) - float(max_age_days) * 86400.0
+        if not self.root.exists():
+            return 0
+        deleted = 0
+        try:
+            with os.scandir(self.root) as entries:
+                for entry in entries:
+                    if deleted >= max_delete:
+                        break
+                    if _UID.fullmatch(entry.name) is None:
+                        continue
+                    try:
+                        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                            continue
+                        committed_path = os.path.join(entry.path, "COMMITTED")
+                        c_stat = os.lstat(committed_path)
+                        if not stat.S_ISREG(c_stat.st_mode) or c_stat.st_mtime > cutoff:
+                            continue
+                        with os.scandir(entry.path) as files:
+                            file_names = [f.name for f in files]
+                        if not file_names or any(_NAME.fullmatch(n) is None for n in file_names):
+                            continue
+                        for fname in file_names:
+                            fpath = os.path.join(entry.path, fname)
+                            f_stat = os.lstat(fpath)
+                            if not stat.S_ISREG(f_stat.st_mode):
+                                raise OSError("non-regular file in committed run")
+                            os.unlink(fpath)
+                        os.rmdir(entry.path)
+                        deleted += 1
+                    except OSError:
+                        continue
+        except OSError:
+            return deleted
+        return deleted
 
 
 __all__ = ["TerminalJournal", "TerminalJournalError"]

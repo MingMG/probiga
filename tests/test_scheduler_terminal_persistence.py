@@ -1045,3 +1045,30 @@ def test_unknown_activation_commit_reads_original_run_after_live_pool_changes(ca
     assert case.uid not in runtime._pending_terminal_writes
     assert runtime._terminal_journal().read(case.uid,"COMMITTED") is not None
     assert rows(case)[0]["output"]==original_output
+
+
+def test_terminal_journal_prune_committed_only_deletes_expired_committed(tmp_path):
+    import os
+    from server.common.scheduler_terminal_journal import TerminalJournal
+
+    journal = TerminalJournal(tmp_path)
+    old_committed = "a" * 32
+    fresh_committed = "b" * 32
+    old_uncommitted = "c" * 32
+    for uid in (old_committed, fresh_committed, old_uncommitted):
+        journal.preserve(uid, "OBSERVED", {"uid": uid})
+    journal.preserve(old_committed, "COMMITTED", {"uid": old_committed})
+    journal.preserve(fresh_committed, "COMMITTED", {"uid": fresh_committed})
+
+    now_ts = 1_800_000_000.0
+    old_ts = now_ts - 10 * 86400.0
+    fresh_ts = now_ts - 2 * 86400.0
+    os.utime(tmp_path / "scheduler-terminal" / old_committed / "COMMITTED", (old_ts, old_ts))
+    os.utime(tmp_path / "scheduler-terminal" / fresh_committed / "COMMITTED", (fresh_ts, fresh_ts))
+    os.utime(tmp_path / "scheduler-terminal" / old_uncommitted / "OBSERVED", (old_ts, old_ts))
+
+    removed = journal.prune_committed(max_age_days=7.0, max_delete=10, now=now_ts)
+    assert removed == 1
+    assert not (tmp_path / "scheduler-terminal" / old_committed).exists()
+    assert (tmp_path / "scheduler-terminal" / fresh_committed).exists()
+    assert (tmp_path / "scheduler-terminal" / old_uncommitted).exists()
