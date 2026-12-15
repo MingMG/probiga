@@ -359,3 +359,55 @@ def test_published_review_content_appends_tactical_review_without_breaking_facts
     assert out is not None
     assert "基础事实" in out
     assert "## 🎯 盘后实战总控台" in out
+
+
+def test_published_review_content_accepts_dragon_tiger_evidence_with_facts_only():
+    from biz.review import daily_reports
+
+    tactical = {"status": "READY", "markdown": "## 🎯 盘后实战总控台\n- 审查正文"}
+    dte = "## 板块与个股强弱｜龙虎榜交叉核对\n\n**巨轮智能（002031）**"
+    digest = {
+        "review_date": "2026-12-15",
+        "compact_review": "基础事实\n\n" + dte + "\n\n" + daily_reports.FACTS_NOTE,
+        "factor_validation_json": {
+            "dragon_tiger_evidence": {"content": dte},
+            "tactical_review": tactical,
+        },
+    }
+    with patch.object(daily_reports, "render_compact_review", return_value="基础事实"):
+        out = daily_reports.published_review_content(digest)
+    assert out is not None
+    assert dte in out
+    assert "## 🎯 盘后实战总控台" in out
+
+
+def test_build_tactical_review_falls_back_to_kline_when_snapshot_not_ready():
+    eng = create_engine("sqlite:///:memory:")
+    with eng.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE sm_stock_snapshot (trade_date TEXT, stock_code TEXT, short_name TEXT, open REAL, high REAL, low REAL, close REAL, pre_close REAL, change_pct REAL, change_3d REAL, change_5d REAL, change_10d REAL, volume REAL, amount REAL, turnover_ratio REAL, main_net_inflow REAL, max_net_inflow REAL, lg_net_inflow REAL, industry TEXT)"
+        ))
+        conn.execute(text(
+            "CREATE TABLE sm_stock_kline (trade_date TEXT, k_type INTEGER, adjust_type INTEGER, stock_code TEXT, short_name TEXT, open REAL, high REAL, low REAL, close REAL, pre_close REAL, change_pct REAL, volume REAL, amount REAL, turnover_ratio REAL)"
+        ))
+        conn.execute(text(
+            "CREATE TABLE sm_stock_capital_flow_daily (trade_date TEXT, stock_code TEXT, main_net_inflow REAL, max_net_inflow REAL, lg_net_inflow REAL)"
+        ))
+        conn.execute(text(
+            "CREATE TABLE si_industry_sw (stock_code TEXT, industry_name TEXT, industry_type TEXT)"
+        ))
+        conn.execute(text(
+            "INSERT INTO sm_stock_kline VALUES ('2026-12-15', 1, 0, '002031', '巨轮智能', 6.1, 6.65, 6.05, 6.65, 6.05, 9.91, 1000000, 1100000000, 12.5)"
+        ))
+        conn.execute(text(
+            "INSERT INTO sm_stock_capital_flow_daily VALUES ('2026-12-15', '002031', 250000000, 180000000, 70000000)"
+        ))
+        conn.execute(text(
+            "INSERT INTO si_industry_sw VALUES ('002031', '机械设备', '申万一级')"
+        ))
+
+    with patch("server.common.batch_db.routed_read_engine", side_effect=lambda _s, e: e):
+        res = build_tactical_review(eng, "2026-12-15")
+    assert res["status"] == "READY"
+    assert res["review_date"] == "2026-12-15"
+    assert "盘后实战总控台" in res["markdown"]

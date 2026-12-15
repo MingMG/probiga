@@ -606,6 +606,8 @@ def published_review_content(digest):
         return None
     facts = render_compact_review(digest)
     fv = digest.get("factor_validation_json") or {}
+    dte_content = str((fv.get("dragon_tiger_evidence") or {}).get("content") or "").strip()
+    expected_facts = facts + ("\n\n" + dte_content if dte_content else "")
     radar = fv.get("mainline_radar")
     radar_md = ("\n\n" + render_mainline_radar_markdown(radar, mode="review")) if isinstance(radar, dict) else ""
     tactical = fv.get("tactical_review")
@@ -615,7 +617,7 @@ def published_review_content(digest):
         else ""
     )
     tactical_md = ("\n\n" + tactical_text) if tactical_text else ""
-    if facts_only and content == facts + "\n\n" + FACTS_NOTE:
+    if facts_only and content == expected_facts + "\n\n" + FACTS_NOTE:
         return content + radar_md + tactical_md
     if (research.get("status") != "COMPLETE" or research.get("report_kind") != "review"
             or research.get("review_date") != digest["review_date"]
@@ -624,7 +626,7 @@ def published_review_content(digest):
     packet = research["input_packet"]
     draft = validate_draft(research["raw_response"], packet)
     interpretation = render_draft(draft, packet, {})
-    if interpretation != research["content"] or content != facts + "\n\n## Codex 解读\n\n" + interpretation:
+    if interpretation != research["content"] or content != expected_facts + "\n\n## Codex 解读\n\n" + interpretation:
         raise RuntimeError("DATA_BLOCKED stage=review_publication: Codex content differs")
     return content + radar_md + tactical_md
 
