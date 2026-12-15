@@ -57,12 +57,25 @@ const coil = st.extractValidated({
   status: 'ok',
   selected_date: '2026-12-14',
   validated_strategy_pool: [
+    {source:'midcap_first_board_relay', status:'PUBLISHED', stock_code:'002555', stock_name:'首板先锋', reason:'中小盘首板', payload:{industry_name:'自动化设备'}},
     {source:'low_chase_coil_flow', status:'PUBLISHED', stock_code:'300124', stock_name:'汇川技术', reason:'温和吸筹'},
     {source:'capacity_hugging_live', status:'BACKTEST_WATCH', stock_code:'000001', stock_name:'平安银行', reason:'回测失败'}
   ]
 });
 assert.equal(coil.rows.length, 1);
 assert.equal(coil.rows[0].code, '300124');
+const relay = st.extractOffensive({
+  status: 'ok',
+  selected_date: '2026-12-14',
+  validated_strategy_pool: [
+    {source:'midcap_first_board_relay', status:'PUBLISHED', stock_code:'002555', stock_name:'首板先锋', reason:'中小盘首板', payload:{industry_name:'自动化设备'}},
+    {source:'low_chase_coil_flow', status:'PUBLISHED', stock_code:'300124', stock_name:'汇川技术', reason:'温和吸筹'},
+    {source:'capacity_hugging_live', status:'BACKTEST_WATCH', stock_code:'000001', stock_name:'平安银行', reason:'回测失败'}
+  ]
+});
+assert.equal(relay.rows.length, 1);
+assert.equal(relay.rows[0].code, '002555');
+assert.equal(relay.rows[0].sector, '自动化设备');
 
 const tac = st.extractTactical({
   data: [{
@@ -102,7 +115,7 @@ def test_strategy_today_page_is_wired_into_index_and_loader():
     app = (ROOT / "server/static/js/app.js").read_text(encoding="utf-8")
     assert 'id="tab-strategy-today"' in index
     assert 'id="shellViewTabs"' in index
-    assert '/static/js/strategy-today.js?v=2dde2b7a5376b92e' in index
+    assert '/static/js/strategy-today.js?v=c686e3752530b3b2' in index
     assert index.index("/static/js/strategy-today.js") < index.index("/static/js/app.js")
     loader = app.split("'strategy-today': function (d, c) {", 1)[1].split("'daily-pool': function", 1)[0]
     assert "window.StrategyToday.load" in loader

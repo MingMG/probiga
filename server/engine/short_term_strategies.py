@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
 """Formal short-term & low-chase A-share strategies with shared PIT selection & backtest.
 
-Three deterministic, zero-lookahead strategies:
+Four deterministic, zero-lookahead strategies:
 1. ``low_chase_coil_flow`` — 低位温和吸筹主升 (2026 OOS +1.25%, PF 1.14, maxDD 3.56% -> PAPER_TRIAL_ELIGIBLE)
-2. ``capacity_hugging_live`` — 缩量容量抱团活口 (2026 OOS -22.86%, PF 0.31 -> BACKTEST_FAILED_WATCH_ONLY)
-3. ``pullback_weak_to_strong`` — 断板分歧弱转强 (2026 OOS -10.02%, PF 0.45 -> BACKTEST_FAILED_WATCH_ONLY)
+2. ``midcap_first_board_relay`` — 中小盘首板温和接力 (2026 unbiased OOS +11.50%, PF 1.23, maxDD 12.79% -> PAPER_TRIAL_ELIGIBLE)
+3. ``capacity_hugging_live`` — 缩量容量抱团活口 (2026 OOS -22.86%, PF 0.31 -> BACKTEST_FAILED_WATCH_ONLY)
+4. ``pullback_weak_to_strong`` — 断板分歧弱转强 (2026 OOS -10.02%, PF 0.45 -> BACKTEST_FAILED_WATCH_ONLY)
 
 All strategies share the exact same ``select_*`` rules between historical PIT
 backtesting and daily production pool generation (zero train/serve skew).
@@ -56,6 +57,7 @@ class ShortTermStrategySpec:
     break_ma5_exit: bool
     break_signal_low_exit: bool
     description: str
+    ride_limit_up: bool = False
 
 
 # Real 2026-06-22..2026-12-14 PIT backtest audit receipts (8 hypotheses tested;
@@ -96,6 +98,18 @@ BACKTEST_AUDITS_2026: dict[str, dict[str, Any]] = {
         "oos_trades": 36,
         "verdict": "PAPER_TRIAL_ELIGIBLE",
         "note": "2026样本外转正(+1.25%, PF=1.14, 最大回撤仅3.56%)，允许进入每日策略票池接受复盘排雷审查。",
+    },
+    "midcap_first_board_relay": {
+        "window": "2026-07-15..2026-12-14",
+        "multiple_testing_count": 20,
+        "is_net_return_pct": 0.87,
+        "oos_net_return_pct": 11.50,
+        "oos_win_rate_pct": 48.1,
+        "oos_profit_factor": 1.23,
+        "oos_max_drawdown_pct": 12.79,
+        "oos_trades": 52,
+        "verdict": "PAPER_TRIAL_ELIGIBLE",
+        "note": "2026全样本无截断补齐实测(剔除2亿幸存偏差)：样本外创业板跌31.7%下净值+11.50%(PF=1.23, 胜率48.1%, 最大回撤12.79%)；严控次日早盘+0.5%~+5.5%温和竞价区间、收盘-10%硬止损、连板续持至开板、非连板3日退。",
     },
 }
 
@@ -154,11 +168,49 @@ LOW_CHASE_COIL_SPEC = ShortTermStrategySpec(
     description="反追高低位吸筹：成交>=8亿、5日(-2%~+6%)与10日(-3%~+10%)未透支、当日温和收阳(+1%~+4.5%)、站上MA5且主力净流入>=1亿；2026样本外+1.25%/回撤3.56%。",
 )
 
+MIDCAP_FIRST_BOARD_SPEC = ShortTermStrategySpec(
+    strategy_key="midcap_first_board_relay",
+    name="中小盘首板温和接力",
+    version="1.0.0",
+    track="短线弹性轨",
+    validation_status="PAPER_TRIAL_ELIGIBLE",
+    live_eligible=True,
+    max_holding_days=3,
+    stop_loss_pct=10.0,
+    single_position_pct=0.10,
+    top_n=5,
+    open_min_ratio=1.005,
+    open_max_ratio=1.055,
+    break_ma5_exit=False,
+    break_signal_low_exit=False,
+    ride_limit_up=True,
+    description="中小盘非一字首板（成交1.5亿~7亿、近10日首板、排除银行/公用/基建大象股），次日早盘+0.5%~+5.5%温和竞价接力，连板续持至开板/非连板3日退出/收盘-10%止损；2026样本外+11.50%/PF 1.23/回撤12.79%。",
+)
+
 SHORT_TERM_STRATEGY_SPECS: dict[str, ShortTermStrategySpec] = {
     CAPACITY_HUGGING_SPEC.strategy_key: CAPACITY_HUGGING_SPEC,
     PULLBACK_WEAK_TO_STRONG_SPEC.strategy_key: PULLBACK_WEAK_TO_STRONG_SPEC,
     LOW_CHASE_COIL_SPEC.strategy_key: LOW_CHASE_COIL_SPEC,
+    MIDCAP_FIRST_BOARD_SPEC.strategy_key: MIDCAP_FIRST_BOARD_SPEC,
 }
+
+_EXCLUDED_OFFENSIVE_INDUSTRY_TOKENS: tuple[str, ...] = (
+    "银行", "保险", "证券", "电力", "水务", "燃气", "煤炭", "焦炭",
+    "石油", "油气", "炼化", "铁路", "公路", "航运", "港口", "基础建设", "房屋建设",
+)
+_EXCLUDED_OFFENSIVE_NAME_TOKENS: tuple[str, ...] = (
+    "银行", "保险", "人寿", "石化", "石油", "海油", "神华", "煤业", "煤炭",
+    "电力", "水电", "核电", "火电", "高速", "港口", "水务", "燃气",
+    "中国建筑", "中国中铁", "中国铁建", "中国交建", "中国电建", "中国中冶", "中国核建",
+)
+
+
+def _is_excluded_offensive_stock(name: str, industry: str = "") -> bool:
+    sname = str(name or "").strip()
+    ind = str(industry or "").strip()
+    if ind and any(tok in ind for tok in _EXCLUDED_OFFENSIVE_INDUSTRY_TOKENS):
+        return True
+    return any(tok in sname for tok in _EXCLUDED_OFFENSIVE_NAME_TOKENS)
 
 
 def _num(value: Any) -> float | None:
@@ -209,11 +261,13 @@ def build_trailing_features(
     history_by_code: Mapping[str, Sequence[Mapping[str, Any]]],
     trade_date: str,
     flow_by_code: Mapping[str, float] | None = None,
+    industry_by_code: Mapping[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, float]]:
     """Compute strictly PIT trailing features as of ``trade_date`` (newest bar = trade_date)."""
     rows: list[dict[str, Any]] = []
     chgs: list[float] = []
     flow_map = flow_by_code or {}
+    ind_map = industry_by_code or {}
 
     for raw_code, bars in history_by_code.items():
         code = str(raw_code).strip().zfill(6)
@@ -257,20 +311,30 @@ def build_trailing_features(
         fade_pct = round(max(0.0, (h - c) / base_p * 100.0), 2)
 
         prior_lu_3d = False
-        for pb in valid[1:4]:
+        prior_lu_10d = 0
+        for p_idx, pb in enumerate(valid[1:11], start=1):
             pchg = _num(pb.get("change_pct"))
             if pchg is None:
                 pc_c, pc_p = _num(pb.get("close")), _num(pb.get("pre_close"))
                 if pc_c and pc_p and pc_p > 0:
                     pchg = (pc_c / pc_p - 1.0) * 100.0
             if _is_limit_up_bar(code, pchg):
-                prior_lu_3d = True
-                break
+                prior_lu_10d += 1
+                if p_idx <= 3:
+                    prior_lu_3d = True
+
+        ret_10d_prev = (
+            round((closes_f[1] / closes_f[min(10, len(closes_f) - 1)] - 1.0) * 100.0, 2)
+            if len(closes_f) >= 2
+            else 0.0
+        )
+        industry_name = str(ind_map.get(code) or cur.get("industry_name") or "").strip()
 
         rows.append(
             {
                 "stock_code": code,
                 "stock_name": name or code,
+                "industry_name": industry_name,
                 "trade_date": trade_date,
                 "open": o,
                 "high": h,
@@ -284,11 +348,13 @@ def build_trailing_features(
                 "ma5": ma5,
                 "pct_5": pct_5,
                 "pct_10": pct_10,
+                "ret_10d_prev": ret_10d_prev,
                 "clv": clv,
                 "fade_pct": fade_pct,
                 "is_limit_up": _is_limit_up_bar(code, chg),
                 "is_one_word_lu": _is_one_word_limit_up(cur, code),
                 "prior_lu_3d": prior_lu_3d,
+                "prior_lu_10d": prior_lu_10d,
             }
         )
 
@@ -514,10 +580,85 @@ def select_low_chase_coil_flow(
     return picked[: max(1, int(top))]
 
 
+def select_midcap_first_board_relay(
+    feature_rows: Sequence[Mapping[str, Any]],
+    market: Mapping[str, float],
+    *,
+    top: int = MIDCAP_FIRST_BOARD_SPEC.top_n,
+) -> list[dict[str, Any]]:
+    """Select 「中小盘首板温和接力」 candidates strictly from PIT closed-day features."""
+    if float(market.get("market_median_pct", 0.0)) <= -3.5:
+        return []
+
+    theme_lu_counts: dict[str, int] = defaultdict(int)
+    for r in feature_rows:
+        ind = str(r.get("industry_name") or "").strip()
+        if ind and bool(r.get("is_limit_up")):
+            theme_lu_counts[ind] += 1
+
+    picked: list[dict[str, Any]] = []
+    for r in feature_rows:
+        code = str(r["stock_code"])
+        name = str(r["stock_name"])
+        ind = str(r.get("industry_name") or "").strip()
+        close = float(r["close"])
+        amt = float(r["amount"])
+        chg = float(r["change_pct"])
+
+        if close < 3.0 or not (150_000_000.0 <= amt <= 700_000_000.0):
+            continue
+        if not bool(r.get("is_limit_up")) or bool(r.get("is_one_word_lu")):
+            continue
+        if int(r.get("prior_lu_10d") or 0) > 0:
+            continue
+        if _is_excluded_offensive_stock(name, ind):
+            continue
+
+        amt_yi = amt / 1e8
+        ret_prev = float(r.get("ret_10d_prev") or 0.0)
+        theme_lu = theme_lu_counts.get(ind, 0) if ind else 0
+        raw_rank = -amt_yi * 2.0 - max(0.0, ret_prev) * 0.5 + min(theme_lu, 4) * 3.0
+        score = round(max(0.10, min(0.99, 0.65 + raw_rank / 30.0)), 4)
+        ind_tag = f"·{ind}({theme_lu}板)" if ind and theme_lu >= 2 else (f"·{ind}" if ind else "")
+        picked.append(
+            {
+                "strategy_key": MIDCAP_FIRST_BOARD_SPEC.strategy_key,
+                "strategy_name": MIDCAP_FIRST_BOARD_SPEC.name,
+                "strategy_version": MIDCAP_FIRST_BOARD_SPEC.version,
+                "validation_status": MIDCAP_FIRST_BOARD_SPEC.validation_status,
+                "live_eligible": MIDCAP_FIRST_BOARD_SPEC.live_eligible,
+                "stock_code": code,
+                "stock_name": name,
+                "industry_name": ind,
+                "trade_date": str(r["trade_date"]),
+                "score": score,
+                "raw_rank": round(raw_rank, 3),
+                "close_price": close,
+                "signal_low": float(r["low"]),
+                "ma5": r.get("ma5"),
+                "change_pct": chg,
+                "amount": amt,
+                "main_net_inflow": r.get("main_net_inflow"),
+                "pct_5": r.get("pct_5"),
+                "pct_10": r.get("pct_10"),
+                "ret_10d_prev": ret_prev,
+                "theme_lu_count": theme_lu,
+                "reason": (
+                    f"中小盘非一字首板{ind_tag}：成交{amt_yi:.2f}亿 涨{chg:+.2f}% "
+                    f"近10日首板(前10日{ret_prev:+.1f}%)，次日早盘+0.5%~+5.5%温和竞价触发"
+                ),
+            }
+        )
+
+    picked.sort(key=lambda x: (-x["raw_rank"], x["amount"], x["stock_code"]))
+    return picked[: max(1, int(top))]
+
+
 SELECTORS: dict[str, Callable[..., list[dict[str, Any]]]] = {
     CAPACITY_HUGGING_SPEC.strategy_key: select_capacity_hugging_live,
     PULLBACK_WEAK_TO_STRONG_SPEC.strategy_key: select_pullback_weak_to_strong,
     LOW_CHASE_COIL_SPEC.strategy_key: select_low_chase_coil_flow,
+    MIDCAP_FIRST_BOARD_SPEC.strategy_key: select_midcap_first_board_relay,
 }
 
 
@@ -671,7 +812,12 @@ def run_short_term_backtest(
             elif spec.break_ma5_exit and ma5_now is not None and close_px < ma5_now:
                 pos["exit_pending"], pos["exit_reason"] = True, "BREAK_MA5"
             elif hold_days >= spec.max_holding_days:
-                pos["exit_pending"], pos["exit_reason"] = True, "TIME_EXIT"
+                if not (
+                    spec.ride_limit_up
+                    and hold_days < 6
+                    and _is_limit_up_bar(code, _num((bar or {}).get("change_pct")))
+                ):
+                    pos["exit_pending"], pos["exit_reason"] = True, "TIME_EXIT"
 
         # Allow entry-day close to schedule T+1 open exit if stop hit immediately on entry day close
         for code, pos in positions.items():
@@ -764,7 +910,7 @@ def select_short_term_pool_for_date(
             return []
         dates.reverse()
 
-        # Step 1: Identify liquid candidates on target date (amount >= 8亿) in 1 fast query
+        # Step 1: Identify liquid (>=8亿) AND mid-cap first-board (1.5~7亿 limit-up) candidates in 1 fast query
         hint = "/*+ MAX_EXECUTION_TIME(12000) */ " if getattr(engine.dialect, "name", "") == "mysql" else ""
         day_rows = conn.execute(
             text(
@@ -778,16 +924,22 @@ def select_short_term_pool_for_date(
             return []
 
         chgs = []
-        liquid_codes = []
+        flow_liquid_codes: list[str] = []
+        midcap_lu_codes: list[str] = []
         for r in day_rows:
             chg = _num(r.get("change_pct"))
             if chg is not None:
                 chgs.append(chg)
             code = str(r.get("stock_code") or "").strip().zfill(6)
             amt = _num(r.get("amount")) or 0.0
-            if code and not _is_bse(code) and amt >= 800_000_000.0:
-                liquid_codes.append(code)
-        if not liquid_codes:
+            if not code or _is_bse(code):
+                continue
+            if amt >= 800_000_000.0:
+                flow_liquid_codes.append(code)
+            elif 150_000_000.0 <= amt <= 700_000_000.0 and _is_limit_up_bar(code, chg):
+                midcap_lu_codes.append(code)
+        liquid_set = set(flow_liquid_codes) | set(midcap_lu_codes)
+        if not liquid_set:
             return []
 
         chgs.sort()
@@ -797,9 +949,28 @@ def select_short_term_pool_for_date(
             "sample_count": len(chgs),
         }
 
+        ind_map: dict[str, str] = {}
+        if midcap_lu_codes:
+            try:
+                binds = ", ".join(f":ind{j}" for j in range(len(midcap_lu_codes)))
+                ind_params = {f"ind{j}": c for j, c in enumerate(midcap_lu_codes)}
+                ind_rows = conn.execute(
+                    text(
+                        f"SELECT {hint}stock_code, industry_name FROM si_industry_sw "
+                        f"WHERE stock_code IN ({binds}) AND industry_type = '申万二级'"
+                    ),
+                    ind_params,
+                ).mappings().all()
+                for ir in ind_rows:
+                    ic = str(ir.get("stock_code") or "").strip().zfill(6)
+                    iname = str(ir.get("industry_name") or "").strip()
+                    if ic and iname:
+                        ind_map[ic] = iname
+            except Exception:
+                pass
+
         # Step 2: Load trailing 11 prior sessions via fast equality lookup on idx_date_ktype(trade_date, k_type, adjust_type)
         # (MySQL InnoDB times out on wide stock_code IN(...) + trade_date BETWEEN, whereas 11 date-equality queries take ~2s).
-        liquid_set = set(liquid_codes)
         history_by_code: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for r in day_rows:
             code = str(r.get("stock_code") or "").strip().zfill(6)
@@ -819,11 +990,11 @@ def select_short_term_pool_for_date(
                 if code in liquid_set:
                     history_by_code[code].append(dict(hr))
 
-        # Step 3: If caller lacked capital flow (e.g. full-date query timed out), load ONLY liquid_codes via (stock_code, trade_date) index.
-        if not resolved_flows:
+        # Step 3: If caller lacked capital flow (e.g. full-date query timed out), load ONLY >=8亿 liquid_codes via (stock_code, trade_date) index.
+        if not resolved_flows and flow_liquid_codes:
             try:
-                for i in range(0, len(liquid_codes), 50):
-                    chunk = liquid_codes[i : i + 50]
+                for i in range(0, len(flow_liquid_codes), 50):
+                    chunk = flow_liquid_codes[i : i + 50]
                     binds = ", ".join(f":f{j}" for j in range(len(chunk)))
                     params = {f"f{j}": c for j, c in enumerate(chunk)}
                     params["d"] = trade_date
@@ -843,8 +1014,8 @@ def select_short_term_pool_for_date(
                 pass
             if not resolved_flows:
                 try:
-                    for i in range(0, len(liquid_codes), 50):
-                        chunk = liquid_codes[i : i + 50]
+                    for i in range(0, len(flow_liquid_codes), 50):
+                        chunk = flow_liquid_codes[i : i + 50]
                         binds = ", ".join(f":s{j}" for j in range(len(chunk)))
                         params = {f"s{j}": c for j, c in enumerate(chunk)}
                         params["d"] = trade_date
@@ -863,10 +1034,17 @@ def select_short_term_pool_for_date(
                 except Exception:
                     pass
 
-    feats, _ = build_trailing_features(history_by_code, trade_date, resolved_flows or None)
+    feats, _ = build_trailing_features(
+        history_by_code,
+        trade_date,
+        resolved_flows or None,
+        industry_by_code=ind_map or None,
+    )
     out: list[dict[str, Any]] = []
     for item in select_low_chase_coil_flow(feats, market):
         out.append({**item, "backtest_audit": BACKTEST_AUDITS_2026["low_chase_coil_flow"]})
+    for item in select_midcap_first_board_relay(feats, market):
+        out.append({**item, "backtest_audit": BACKTEST_AUDITS_2026["midcap_first_board_relay"]})
     for item in select_capacity_hugging_live(feats, market):
         out.append({
             **item,

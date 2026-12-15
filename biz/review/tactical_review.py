@@ -781,22 +781,36 @@ def _load_formal_strategy_candidates(
         )
     source_status["strategy_pool_snapshot"] = {"status": "READY" if sp_rows else "EMPTY", "count": len(sp_rows)}
 
-    # Source 4: Daily Screener Candidate Pool (st_screener_candidate_pool: low_chase_coil_flow + daily_pool)
+    # Source 4: Daily Screener Candidate Pool (st_screener_candidate_pool: midcap_first_board_relay + low_chase_coil_flow + daily_pool)
     dp_rows = _safe_rows(
         engine,
         f"SELECT {_hint(engine, 4000)}stock_code, stock_name, source, screen_name, score, reason "
         "FROM st_screener_candidate_pool "
         "WHERE as_of_date = :d AND status = 'PUBLISHED' "
-        "ORDER BY CASE WHEN screen_name = 'low_chase_coil_flow' OR source = 'low_chase_coil_flow' THEN 0 ELSE 1 END, "
+        "ORDER BY CASE "
+        "WHEN screen_name IN ('midcap_first_board_relay', 'low_chase_coil_flow') "
+        "  OR source IN ('midcap_first_board_relay', 'low_chase_coil_flow') THEN 0 ELSE 1 END, "
         "score DESC LIMIT 40",
         {"d": review_date},
     )
     coil_count = 0
+    relay_count = 0
     daily_count = 0
     for r in dp_rows:
         src = str(r.get("source") or "").strip()
         sname = str(r.get("screen_name") or "").strip()
-        if sname == "low_chase_coil_flow" or src == "low_chase_coil_flow":
+        if sname == "midcap_first_board_relay" or src == "midcap_first_board_relay":
+            relay_count += 1
+            _register(
+                r.get("stock_code") or "",
+                name=str(r.get("stock_name") or ""),
+                source_label="中小盘首板接力(OOS+11.50%)",
+                strategy_key="midcap_first_board_relay",
+                score=_num(r.get("score"), 3),
+                reason=str(r.get("reason") or ""),
+                tier=1,
+            )
+        elif sname == "low_chase_coil_flow" or src == "low_chase_coil_flow":
             coil_count += 1
             _register(
                 r.get("stock_code") or "",
@@ -818,6 +832,7 @@ def _load_formal_strategy_candidates(
                 reason=str(r.get("reason") or ""),
                 tier=2,
             )
+    source_status["midcap_first_board_relay"] = {"status": "READY" if relay_count else "EMPTY", "count": relay_count}
     source_status["low_chase_coil_flow"] = {"status": "READY" if coil_count else "EMPTY", "count": coil_count}
     source_status["daily_pool"] = {"status": "READY" if daily_count else "EMPTY", "count": daily_count}
 
@@ -1610,8 +1625,19 @@ def _vet_formal_strategy_candidates(
                 f"5日主力{_fmt_yi(sum5, signed=True)}、10日 {snap['change_10d'] or 0:+.1f}%"
                 + (f"，{resonance_note}" if resonance_note else "")
             )
-            trigger_txt = f"绝不追早盘高开加速，仅等分时承接/回踩 MA5({ma5:.2f}) 企稳或开盘弱转强{gate_note}"
-            invalid_txt = f"跌破 MA5({ma5:.2f}) 或盘中回撤超 -5%/次日不强即止损"
+            is_midcap_relay = (
+                cand.get("strategy_key") == "midcap_first_board_relay"
+                or any("midcap_first_board_relay" in str(s) for s in (cand.get("sources") or ()))
+            )
+            if is_midcap_relay:
+                lo_open = round(snap["close"] * 1.005, 2)
+                hi_open = round(snap["close"] * 1.055, 2)
+                stop_10 = round(snap["close"] * 0.90, 2)
+                trigger_txt = f"仅在次日 09:31–10:15 温和竞价区间 {lo_open:.2f}–{hi_open:.2f}（+0.5%~+5.5%）接力，低开或高开超+5.5%放弃{gate_note}"
+                invalid_txt = f"收盘硬止损 -10%({stop_10:.2f})；非连板持有满3日尾盘退出，连板续持至开板"
+            else:
+                trigger_txt = f"绝不追早盘高开加速，仅等分时承接/回踩 MA5({ma5:.2f}) 企稳或开盘弱转强{gate_note}"
+                invalid_txt = f"跌破 MA5({ma5:.2f}) 或盘中回撤超 -5%/次日不强即止损"
             slot_yuan = slot_budget["short_slot_yuan"]
             pct_lbl = f"短线轻仓 {slot_budget['short_probe_pct']:.0f}%"
             pos_txt = (
@@ -2027,6 +2053,7 @@ def render_tactical_review_markdown(tactical: Mapping[str, Any]) -> str:
         for k, lbl in (
             ("qmt_strategy", "QMT策略"),
             ("strategy_center", "策略中心"),
+            ("midcap_first_board_relay", "首板进攻策略"),
             ("low_chase_coil_flow", "低位吸筹策略"),
             ("daily_pool", "每日票池"),
         )

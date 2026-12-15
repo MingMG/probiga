@@ -436,6 +436,39 @@ def test_fetch_tencent_stock_ohlc_enforces_trade_date(monkeypatch):
     assert out["300641"]["amount"] == 672_140_000.0
 
 
+def test_fetch_tencent_stock_ohlc_allow_auction_accepts_zero_high_during_call_auction(monkeypatch):
+    sample_body = (
+        'v_sz002555="51~首板温和~002555~20.50~20.00~20.50~1000~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~'
+        '20261215092503~0.50~2.50~0.00~0.00~20.50/1000/2050000~1000~205~0.10";\n'
+    )
+
+    class _FakeResp:
+        content = sample_body.encode("gb18030")
+
+        def raise_for_status(self):
+            return None
+
+    class _FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def get(self, *_args, **_kwargs):
+            return _FakeResp()
+
+    monkeypatch.setattr(pta.httpx, "Client", _FakeClient)
+    assert pta.fetch_tencent_stock_ohlc(["002555"], trade_date="2026-12-15", allow_auction=False) == {}
+    out = pta.fetch_tencent_stock_ohlc(["002555"], trade_date="2026-12-15", allow_auction=True)
+    assert set(out.keys()) == {"002555"}
+    assert out["002555"]["close"] == 20.50
+    assert out["002555"]["change_pct"] == 2.50
+
+
 def test_overnight_event_concept_premarket_catches_deepseek_and_blocks_lookahead():
     eng = _sqlite_engine()
     _setup_tables(eng)
@@ -579,5 +612,137 @@ def test_close_summary_miss_audit_detects_morning_outage_and_missed_leader():
         assert any(m["stock_code"] == "300766" for m in audit["missed_leaders"])
         assert "今日漏抓自检（自动复盘）" in res["markdown"]
         assert "每日互动（300766）" in res["markdown"]
+    finally:
+        eng.dispose()
+
+
+def test_intraday_theme_denoise_drops_weak_three_stock_bounce_without_leader():
+    eng = _sqlite_engine()
+    _setup_tables(eng)
+    _seed_market_fixture(eng, today_str="2026-12-07")
+    with eng.begin() as conn:
+        # Weak 3-stock bounce in 服装家纺 (+5.2%~+5.6%, 0 limit-ups, max < 9.5%) -> must be filtered!
+        for code, name in (("603001", "服甲"), ("603002", "服乙"), ("603003", "服丙")):
+            conn.execute(text("INSERT INTO si_all_code VALUES (:c, :n)"), {"c": code, "n": name})
+            conn.execute(text("INSERT INTO si_industry_sw VALUES (:c, '服装家纺', '申万二级')"), {"c": code})
+            conn.execute(
+                text("INSERT INTO sm_stock_current VALUES (:c,:n,10.55,5.3,100000,400000000,'2026-12-07 10:14:30')"),
+                {"c": code, "n": name},
+            )
+        # Keep >= 5 rows in snapshot
+        for idx in range(3):
+            conn.execute(
+                text("INSERT INTO sm_stock_current VALUES (:c,:n,10.0,0.5,50000,100000000,'2026-12-07 10:14:30')"),
+                {"c": f"60310{idx}", "n": f"平盘{idx}"},
+            )
+    try:
+        res = pta.scan_pattern_theme_intraday_alerts(
+            eng,
+            eng,
+            mode="shadow",
+            now=datetime(2026, 12, 7, 10, 15),
+            quote_fetcher=lambda *_a, **_k: {},
+            min_snapshot_rows=5,
+        )
+        assert res["status"] == "ok"
+        assert "服装家纺" not in res["new_themes"]
+    finally:
+        eng.dispose()
+
+
+def test_prev_mainline_morning_open_alert_pushes_yesterday_theme_and_relay_window_idempotently():
+    eng = _sqlite_engine()
+    _setup_tables(eng)
+    with eng.begin() as conn:
+        conn.exec_driver_sql("CREATE TABLE si_concept_code_ths (index_code TEXT, name TEXT)")
+        conn.exec_driver_sql("CREATE TABLE si_concept_constituent_ths (query_key TEXT, stock_code TEXT, short_name TEXT)")
+        conn.exec_driver_sql(
+            "CREATE TABLE st_screener_candidate_pool ("
+            "as_of_date TEXT, source TEXT, status TEXT, stock_code TEXT, stock_name TEXT, "
+            "score REAL, reason TEXT, payload_json TEXT)"
+        )
+        conn.execute(text("INSERT INTO si_trade_calendar VALUES ('2026-12-14', 1), ('2026-12-15', 1)"))
+        conn.execute(text("INSERT INTO sm_index_kline VALUES ('000001', '2026-12-14')"))
+        conn.execute(text("INSERT INTO si_concept_code_ths VALUES ('886200', '人形机器人')"))
+
+        # Yesterday (12-14) 概念·人形机器人 had 4 strong stocks across 3 industries with 2 limit-ups + 1 low-pos peer
+        rob_rows = [
+            ("603667", "五洲新春", "通用设备", 35.0, 10.0, 15e8),
+            ("603119", "浙江荣泰", "电网设备", 28.0, 10.0, 12e8),
+            ("301368", "丰立智能", "通用设备", 52.0, 8.2, 9e8),
+            ("000559", "万向钱潮", "汽车零部件", 11.2, 7.5, 10e8),
+            ("300115", "长盈精密", "消费电子", 26.8, 3.2, 18e8),
+        ]
+        for code, name, ind, px, chg, amt in rob_rows:
+            conn.execute(text("INSERT INTO si_all_code VALUES (:c, :n)"), {"c": code, "n": name})
+            conn.execute(text("INSERT INTO si_industry_sw VALUES (:c, :ind, '申万二级')"), {"c": code, "ind": ind})
+            conn.execute(text("INSERT INTO si_concept_constituent_ths VALUES ('886200', :c, :n)"), {"c": code, "n": name})
+            conn.execute(
+                text("INSERT INTO sm_stock_kline VALUES (:c,'2026-12-14',1,0,:p,:p,:p,:p,:chg,1000000,:amt,4.0)"),
+                {"c": code, "p": px, "chg": chg, "amt": amt},
+            )
+
+        # Yesterday PUBLISHED midcap_first_board_relay picks: 1 moderate (+2.5%), 1 too high (+7.8%), 1 weak (-1.2%)
+        conn.exec_driver_sql(
+            "INSERT INTO st_screener_candidate_pool VALUES "
+            "('2026-12-14','midcap_first_board_relay','PUBLISHED','002555','首板温和',0.85,'首板','{\"close_price\":20.0,\"amount\":350000000,\"industry_name\":\"自动化设备\"}'),"
+            "('2026-12-14','midcap_first_board_relay','PUBLISHED','002666','首板过高',0.80,'首板','{\"close_price\":10.0,\"amount\":300000000}'),"
+            "('2026-12-14','midcap_first_board_relay','PUBLISHED','002777','首板偏弱',0.75,'首板','{\"close_price\":15.0,\"amount\":280000000}')"
+        )
+
+    def _fake_morning_quotes(codes, *, trade_date):
+        assert trade_date == "2026-12-15"
+        sample = {
+            "603667": {"close": 36.8, "change_pct": 5.1},
+            "603119": {"close": 29.1, "change_pct": 3.9},
+            "301368": {"close": 53.5, "change_pct": 2.9},
+            "300115": {"close": 27.3, "change_pct": 1.9},
+            "002555": {"close": 20.5, "change_pct": 2.5},
+            "002666": {"close": 10.78, "change_pct": 7.8},
+            "002777": {"close": 14.82, "change_pct": -1.2},
+        }
+        return {c: sample[c] for c in codes if c in sample}
+
+    sent: list[dict[str, Any]] = []
+    try:
+        # Before 09:26 -> skipped
+        r0 = pta.scan_prev_mainline_morning_open_alert(
+            eng, mode="live", now=datetime(2026, 12, 15, 9, 24), quote_fetcher=_fake_morning_quotes
+        )
+        assert r0["status"] == "skipped"
+
+        # 09:26 -> delivers concise WeCom card with 概念·人形机器人 + 首板温和接力 status tags!
+        r1 = pta.scan_prev_mainline_morning_open_alert(
+            eng,
+            mode="live",
+            now=datetime(2026, 12, 15, 9, 26),
+            delivery_fn=lambda wh, body, **kw: sent.append({"wh": wh, "body": body, **kw}),
+            webhook_getter=lambda *_a, **_k: "https://mock.invalid",
+            quote_fetcher=_fake_morning_quotes,
+        )
+        assert r1["status"] == "ok"
+        assert r1["delivered"] == 1
+        assert "概念·人形机器人" in r1["themes"]
+        assert len(sent) == 1
+        body = sent[0]["body"]
+        assert "概念·人形机器人" in body
+        assert "强承接" in body
+        assert "五洲新春" in body
+        assert "长盈精密" in body
+        assert "✅ 落入温和区间" in body
+        assert "⏭️ 开幅偏高不追" in body
+        assert "⏭️ 竞价偏弱放弃" in body
+
+        # 09:35 retry -> strictly idempotent
+        r2 = pta.scan_prev_mainline_morning_open_alert(
+            eng,
+            mode="live",
+            now=datetime(2026, 12, 15, 9, 35),
+            delivery_fn=lambda wh, body, **kw: sent.append({"wh": wh, "body": body, **kw}),
+            webhook_getter=lambda *_a, **_k: "https://mock.invalid",
+            quote_fetcher=_fake_morning_quotes,
+        )
+        assert r2["status"] == "already_sent"
+        assert len(sent) == 1
     finally:
         eng.dispose()

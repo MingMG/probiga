@@ -1366,6 +1366,7 @@ def run_intraday_scan(
         pattern_close = None
         holding_premarket = None
         event_premarket = None
+        prev_mainline_open = None
         if 9 * 60 + 8 <= hhmm <= 9 * 60 + 29:
             try:
                 if _is_trade_day(main_engine, observed_at.date()):
@@ -1379,6 +1380,20 @@ def run_intraday_scan(
                     )
             except Exception as exc:
                 LOGGER.warning("pattern event premarket scan skipped: %s", type(exc).__name__)
+        if 9 * 60 + 26 <= hhmm <= 9 * 60 + 29:
+            try:
+                if _is_trade_day(main_engine, observed_at.date()):
+                    ensure_intraday_alert_tables(main_engine)
+                    from server.common.pattern_theme_alert import scan_prev_mainline_morning_open_alert
+
+                    prev_mainline_open = scan_prev_mainline_morning_open_alert(
+                        main_engine,
+                        current_engine,
+                        mode=normalized_mode,
+                        now=observed_at,
+                    )
+            except Exception as exc:
+                LOGGER.warning("prev mainline morning open scan skipped: %s", type(exc).__name__)
         if 9 * 60 + 25 <= hhmm <= 9 * 60 + 29:
             try:
                 if _is_trade_day(main_engine, observed_at.date()):
@@ -1409,6 +1424,8 @@ def run_intraday_scan(
         out = {"status": "skipped", "reason": "outside_intraday_window", "mode": normalized_mode}
         if event_premarket is not None:
             out["event_premarket"] = event_premarket
+        if prev_mainline_open is not None:
+            out["prev_mainline_open"] = prev_mainline_open
         if holding_premarket is not None:
             out["holding_t0_premarket"] = holding_premarket
         if pattern_close is not None:
@@ -1579,6 +1596,19 @@ def run_intraday_scan(
                 )
         except Exception as exc:
             LOGGER.warning("holding t0 eod buyback scan skipped: %s", type(exc).__name__)
+        try:
+            obs_hhmm = observed_at.hour * 60 + observed_at.minute
+            if 9 * 60 + 30 <= obs_hhmm <= 9 * 60 + 42:
+                from server.common.pattern_theme_alert import scan_prev_mainline_morning_open_alert
+
+                scan_prev_mainline_morning_open_alert(
+                    main_engine,
+                    current_engine,
+                    mode=normalized_mode,
+                    now=observed_at,
+                )
+        except Exception as exc:
+            LOGGER.warning("prev mainline morning open intraday fallback skipped: %s", type(exc).__name__)
         try:
             from server.common.pattern_theme_alert import scan_pattern_theme_intraday_alerts
 

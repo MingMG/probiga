@@ -15,12 +15,14 @@ from server.engine.short_term_strategies import (
     BACKTEST_AUDITS_2026,
     CAPACITY_HUGGING_SPEC,
     LOW_CHASE_COIL_SPEC,
+    MIDCAP_FIRST_BOARD_SPEC,
     PULLBACK_WEAK_TO_STRONG_SPEC,
     build_trailing_features,
     persist_short_term_strategy_pool,
     run_short_term_backtest,
     select_capacity_hugging_live,
     select_low_chase_coil_flow,
+    select_midcap_first_board_relay,
     select_pullback_weak_to_strong,
 )
 
@@ -238,3 +240,96 @@ def test_account_cash_prefers_data_acceptance_root_over_immutable_release_dir(tm
     assert saved["available_cash_yuan"] == 47200.0
     assert read_account_cash()["available_cash_yuan"] == 47200.0
     assert account_cash._cash_path() == expected_file
+
+
+def test_midcap_first_board_relay_selector_excludes_mega_oneword_secondboard_and_banks():
+    days = [(date(2026, 11, 1) + timedelta(days=i)).isoformat() for i in range(11)]
+    target = days[-1]
+
+    # 1) Valid midcap non-one-word first limit-up (3.5亿, robotics/auto parts)
+    valid_bars = [(d, 10.0, 10.2, 9.9, 10.0, 0.0, 1.8e8) for d in days[:-1]]
+    valid_bars.append((target, 10.1, 11.0, 10.0, 11.0, 10.0, 3.5e8))
+
+    # 2) Over-cap > 7亿 -> excluded
+    overcap_bars = [(d, 10.0, 10.2, 9.9, 10.0, 0.0, 4.0e8) for d in days[:-1]]
+    overcap_bars.append((target, 10.1, 11.0, 10.0, 11.0, 10.0, 9.5e8))
+
+    # 3) One-word limit-up -> excluded
+    oneword_bars = [(d, 10.0, 10.2, 9.9, 10.0, 0.0, 2.0e8) for d in days[:-1]]
+    oneword_bars.append((target, 11.0, 11.0, 11.0, 11.0, 10.0, 3.0e8))
+
+    # 4) 2nd board (already had limit-up 2 days ago) -> excluded
+    second_bars = [(d, 10.0, 10.2, 9.9, 10.0, 0.0, 2.0e8) for d in days[:-3]]
+    second_bars.append((days[-3], 10.1, 11.0, 10.0, 11.0, 10.0, 3.0e8))
+    second_bars.append((days[-2], 11.0, 11.2, 10.8, 11.0, 0.0, 3.0e8))
+    second_bars.append((target, 11.1, 12.1, 11.0, 12.1, 10.0, 3.5e8))
+
+    # 5) Defensive turtle bank/utility -> excluded
+    bank_bars = [(d, 6.0, 6.1, 5.9, 6.0, 0.0, 2.0e8) for d in days[:-1]]
+    bank_bars.append((target, 6.05, 6.60, 6.02, 6.60, 10.0, 4.0e8))
+
+    history = {
+        "002555": _make_history("002555", "机器人精工", valid_bars),
+        "002666": _make_history("002666", "超大成交首板", overcap_bars),
+        "002777": _make_history("002777", "一字首板", oneword_bars),
+        "002888": _make_history("002888", "连板二板", second_bars),
+        "601398": _make_history("601398", "某城商银行", bank_bars),
+    }
+    ind_map = {
+        "002555": "自动化设备",
+        "002666": "自动化设备",
+        "601398": "城商行",
+    }
+    feats, mkt = build_trailing_features(history, target, industry_by_code=ind_map)
+    picks = select_midcap_first_board_relay(feats, mkt)
+    assert [p["stock_code"] for p in picks] == ["002555"]
+    assert picks[0]["live_eligible"] is True
+    assert picks[0]["industry_name"] == "自动化设备"
+    assert MIDCAP_FIRST_BOARD_SPEC.live_eligible is True
+    assert BACKTEST_AUDITS_2026["midcap_first_board_relay"]["oos_net_return_pct"] > 0
+
+
+def test_midcap_first_board_backtest_rides_consecutive_limit_ups_and_filters_open_band():
+    sessions = [(date(2026, 8, 1) + timedelta(days=i)).isoformat() for i in range(18)]
+    bars_by_day: dict[str, dict[str, dict]] = {d: {} for d in sessions}
+
+    for idx, d in enumerate(sessions):
+        # Stock A (002100): first limit-up on day 10 (3.5亿), opens +2.0% on day 11 -> fills,
+        # seals limit-up on day 13 & day 14 (rides past max_holding_days=3!), breaks board on day 15 -> exits day 16 open!
+        if idx < 10:
+            bars_by_day[d]["002100"] = {"short_name": "连板先锋", "open": 10.0, "high": 10.1, "low": 9.9, "close": 10.0, "pre_close": 10.0, "change_pct": 0.0, "amount": 2.0e8, "volume": 2e5}
+        elif idx == 10:
+            bars_by_day[d]["002100"] = {"short_name": "连板先锋", "open": 10.1, "high": 11.0, "low": 10.0, "close": 11.0, "pre_close": 10.0, "change_pct": 10.0, "amount": 3.5e8, "volume": 3.2e5}
+        elif idx == 11:
+            bars_by_day[d]["002100"] = {"short_name": "连板先锋", "open": 11.22, "high": 11.8, "low": 11.1, "close": 11.6, "pre_close": 11.0, "change_pct": 5.45, "amount": 4.5e8, "volume": 4e5}
+        elif idx == 12:
+            bars_by_day[d]["002100"] = {"short_name": "连板先锋", "open": 11.6, "high": 12.2, "low": 11.5, "close": 12.1, "pre_close": 11.6, "change_pct": 4.31, "amount": 5.0e8, "volume": 4.2e5}
+        elif idx == 13:
+            bars_by_day[d]["002100"] = {"short_name": "连板先锋", "open": 12.2, "high": 13.31, "low": 12.1, "close": 13.31, "pre_close": 12.1, "change_pct": 10.0, "amount": 6.0e8, "volume": 4.6e5}
+        elif idx == 14:
+            bars_by_day[d]["002100"] = {"short_name": "连板先锋", "open": 13.5, "high": 14.64, "low": 13.4, "close": 14.64, "pre_close": 13.31, "change_pct": 10.0, "amount": 6.5e8, "volume": 4.5e5}
+        elif idx == 15:
+            bars_by_day[d]["002100"] = {"short_name": "连板先锋", "open": 14.8, "high": 15.2, "low": 14.3, "close": 14.7, "pre_close": 14.64, "change_pct": 0.41, "amount": 8.0e8, "volume": 5.4e5}
+        else:
+            bars_by_day[d]["002100"] = {"short_name": "连板先锋", "open": 14.6, "high": 14.9, "low": 14.4, "close": 14.5, "pre_close": 14.7, "change_pct": -1.36, "amount": 6.0e8, "volume": 4.1e5}
+
+        # Stock B (002200): first limit-up on day 10 (3.0亿), but gaps DOWN -1.5% on day 11 -> rejected by open_min_ratio!
+        if idx < 10:
+            bars_by_day[d]["002200"] = {"short_name": "弱势低开", "open": 10.0, "high": 10.1, "low": 9.9, "close": 10.0, "pre_close": 10.0, "change_pct": 0.0, "amount": 2.0e8, "volume": 2e5}
+        elif idx == 10:
+            bars_by_day[d]["002200"] = {"short_name": "弱势低开", "open": 10.1, "high": 11.0, "low": 10.0, "close": 11.0, "pre_close": 10.0, "change_pct": 10.0, "amount": 3.0e8, "volume": 2.8e5}
+        else:
+            bars_by_day[d]["002200"] = {"short_name": "弱势低开", "open": 10.83, "high": 10.9, "low": 10.2, "close": 10.3, "pre_close": 11.0, "change_pct": -6.36, "amount": 3.5e8, "volume": 3.2e5}
+
+    res = run_short_term_backtest(
+        MIDCAP_FIRST_BOARD_SPEC,
+        sessions,
+        bars_by_day,
+        evaluation_start=sessions[10],
+    )
+    assert res["unfilled_open_filter"] >= 1
+    assert res["trade_count"] == 1
+    t = res["recent_trades"][0]
+    assert t["stock_code"] == "002100"
+    assert t["hold_days"] == 5  # rode day 13 & 14 limit-ups, exited day 16 open after day 15 broke board!
+    assert t["net_pnl_cny"] > 0

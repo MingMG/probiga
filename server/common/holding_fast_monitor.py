@@ -558,6 +558,8 @@ def _monitor_loop() -> None:
     premarket_sent_date = ""
     event_premarket_sent_date = ""
     event_premarket_last_check: float | None = None
+    mainline_open_sent_date = ""
+    mainline_open_last_check: float | None = None
     try:
         while not _STOP_EVENT.is_set():
             started = monotonic()
@@ -589,6 +591,19 @@ def _monitor_loop() -> None:
                     ev_res = scan_overnight_event_concept_premarket(main_eng, mode="live", now=now)
                     if ev_res.get("status") == "already_sent" or int(ev_res.get("delivered") or 0) > 0:
                         event_premarket_sent_date = today_iso
+                if (
+                    now.weekday() < 5
+                    and 926 <= hhmm <= 940
+                    and mainline_open_sent_date != today_iso
+                    and (mainline_open_last_check is None or (started - mainline_open_last_check) >= 60.0)
+                    and _is_trade_day_cached(main_eng, now.date())
+                ):
+                    from server.common.pattern_theme_alert import scan_prev_mainline_morning_open_alert
+
+                    mainline_open_last_check = started
+                    mo_res = scan_prev_mainline_morning_open_alert(main_eng, None, mode="live", now=now)
+                    if mo_res.get("status") in {"already_sent", "empty"} or int(mo_res.get("delivered") or 0) > 0:
+                        mainline_open_sent_date = today_iso
                 if is_fast_monitor_window(now) and _is_trade_day_cached(main_eng, now.date()):
                     run_holding_fast_cycle(main_eng, kline_eng, now=now, mode="live")
             except Exception as exc:
