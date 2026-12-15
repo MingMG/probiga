@@ -11017,25 +11017,6 @@ def _owns_pending_pool_publication(task_type: str, task_id: int, run_uid: str) -
     )
 
 
-_last_terminal_prune = 0.0
-_TERMINAL_PRUNE_INTERVAL_SECONDS = 900.0
-
-
-def _maybe_prune_terminal_journal() -> None:
-    global _last_terminal_prune
-    now = time.monotonic()
-    with _running_lock:
-        if now - _last_terminal_prune < _TERMINAL_PRUNE_INTERVAL_SECONDS:
-            return
-        _last_terminal_prune = now
-    try:
-        removed = _terminal_journal().prune_committed(max_age_days=7.0, max_delete=500)
-        if removed:
-            logger.info("Pruned %d old committed scheduler-terminal journal directories", removed)
-    except Exception as exc:
-        logger.warning("Scheduler terminal journal prune skipped: %s", exc)
-
-
 def _retry_pending_terminal_writes(engine) -> None:
     global _last_terminal_retry
     now = time.monotonic()
@@ -11134,7 +11115,6 @@ def _retry_pending_terminal_writes(engine) -> None:
                     break
         if owner_to_stop is not None:
             owner_to_stop.stop()
-    _maybe_prune_terminal_journal()
 
 
 

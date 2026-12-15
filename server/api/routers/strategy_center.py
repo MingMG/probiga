@@ -6,6 +6,9 @@ import copy
 import hashlib
 import json
 import logging
+import os
+from pathlib import Path as FsPath
+import tempfile
 import threading
 import time
 from collections import OrderedDict
@@ -89,16 +92,124 @@ router = APIRouter()
 _DEFAULT_BUILD_STRATEGY_CENTER_SNAPSHOT = build_strategy_center_snapshot
 _SNAPSHOT_CACHE: OrderedDict[tuple[Any, ...], tuple[float, dict[str, Any]]] = OrderedDict()
 _LAST_GOOD_SNAPSHOT: OrderedDict[tuple[str, int], tuple[float, dict[str, Any]]] = OrderedDict()
+_SNAPSHOT_INFLIGHT: dict[tuple[str, int], threading.Event] = {}
+_SNAPSHOT_INFLIGHT_RESULT: dict[tuple[str, int], tuple[dict[str, Any] | None, BaseException | None]] = {}
 _SNAPSHOT_CACHE_LOCK = threading.Lock()
 _SNAPSHOT_CACHE_TTL_SECONDS = 60.0
-_SNAPSHOT_STALE_FALLBACK_SECONDS = 300.0
+_SNAPSHOT_STALE_FALLBACK_SECONDS = 1800.0
+_SNAPSHOT_FOREGROUND_WAIT_SECONDS = 6.0
 _SNAPSHOT_CACHE_MAX_ENTRIES = 16
+
+
+def _disk_snapshot_cache_path() -> FsPath:
+    for candidate in (
+        os.environ.get("PROBIGA_DATA_ACCEPTANCE_DIR", "").strip(),
+        "/var/lib/probiga/data-acceptance",
+    ):
+        if candidate:
+            root = FsPath(candidate)
+            if root.is_dir() and os.access(root, os.W_OK):
+                return root / "strategy-center-overview-cache.json"
+    return FsPath(tempfile.gettempdir()) / "probiga-strategy-center-overview-cache.json"
+
+
+def _load_disk_snapshot(base_key: tuple[str, int]) -> tuple[tuple[Any, ...] | None, dict[str, Any]] | None:
+    if base_key != ("", 200):
+        return None
+    try:
+        path = _disk_snapshot_cache_path()
+        if not path.is_file():
+            return None
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            return None
+        snap = payload.get("snapshot")
+        if not isinstance(snap, dict) or snap.get("status") != "ok":
+            return None
+        raw_stamp = payload.get("stamp")
+        stamp = tuple(raw_stamp) if isinstance(raw_stamp, list) else None
+        return stamp, snap
+    except Exception:
+        return None
+
+
+def _save_disk_snapshot(base_key: tuple[str, int], stamp: tuple[Any, ...] | None, snapshot: dict[str, Any]) -> None:
+    if base_key != ("", 200):
+        return
+    try:
+        path = _disk_snapshot_cache_path()
+        tmp = path.with_suffix(".json.tmp")
+        data = jsonable_encoder({"stamp": list(stamp) if stamp is not None else None, "snapshot": snapshot})
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        pass
 
 
 def _invalidate_snapshot_cache() -> None:
     with _SNAPSHOT_CACHE_LOCK:
         _SNAPSHOT_CACHE.clear()
         _LAST_GOOD_SNAPSHOT.clear()
+    try:
+        path = _disk_snapshot_cache_path()
+        if path.is_file():
+            path.unlink()
+    except Exception:
+        pass
+
+
+def _start_snapshot_refresh(
+    base_key: tuple[str, int],
+    stamp: tuple[Any, ...] | None,
+) -> threading.Event:
+    trade_date, limit = base_key
+    with _SNAPSHOT_CACHE_LOCK:
+        existing = _SNAPSHOT_INFLIGHT.get(base_key)
+        if existing is not None:
+            return existing
+        done = threading.Event()
+        _SNAPSHOT_INFLIGHT[base_key] = done
+        _SNAPSHOT_INFLIGHT_RESULT.pop(base_key, None)
+
+    def _worker() -> None:
+        result: dict[str, Any] | None = None
+        err: BaseException | None = None
+        try:
+            result = build_strategy_center_snapshot(trade_date, limit)
+            if isinstance(result, dict) and result.get("status") == "ok":
+                ts = time.monotonic()
+                snap_copy = copy.deepcopy(result)
+                with _SNAPSHOT_CACHE_LOCK:
+                    if stamp is not None:
+                        key = (*base_key, stamp)
+                        _SNAPSHOT_CACHE[key] = (ts, copy.deepcopy(snap_copy))
+                        _SNAPSHOT_CACHE.move_to_end(key)
+                        while len(_SNAPSHOT_CACHE) > _SNAPSHOT_CACHE_MAX_ENTRIES:
+                            _SNAPSHOT_CACHE.popitem(last=False)
+                    _LAST_GOOD_SNAPSHOT[base_key] = (ts, snap_copy)
+                    _LAST_GOOD_SNAPSHOT.move_to_end(base_key)
+                    while len(_LAST_GOOD_SNAPSHOT) > _SNAPSHOT_CACHE_MAX_ENTRIES:
+                        _LAST_GOOD_SNAPSHOT.popitem(last=False)
+                _save_disk_snapshot(base_key, stamp, snap_copy)
+        except BaseException as exc:
+            err = exc
+        finally:
+            with _SNAPSHOT_CACHE_LOCK:
+                _SNAPSHOT_INFLIGHT_RESULT[base_key] = (result, err)
+                _SNAPSHOT_INFLIGHT.pop(base_key, None)
+            done.set()
+
+    threading.Thread(target=_worker, name="strategy_center_warmup", daemon=True).start()
+    return done
+
+
+def start_background_warmup() -> None:
+    """Kick off a non-blocking background warmup for the default overview snapshot."""
+    try:
+        stamp = _snapshot_cache_stamp()
+        _start_snapshot_refresh(("", 200), stamp)
+    except Exception:
+        pass
 
 
 def _snapshot_cache_stamp() -> tuple[Any, ...] | None:
@@ -133,41 +244,59 @@ def _cached_strategy_center_snapshot(trade_date: str = "", limit: int = 200) -> 
     base_key = (str(trade_date or "").strip(), int(limit))
     stamp = _snapshot_cache_stamp()
     now = time.monotonic()
-    if stamp is None:
-        # When MySQL is busy and the 2s stamp probe times out, serve a recent
-        # cached snapshot instead of stampeding full queries into a busy DB.
+
+    # 1. Exact in-memory cache hit.
+    if stamp is not None:
+        key = (*base_key, stamp)
         with _SNAPSHOT_CACHE_LOCK:
-            fallback = _LAST_GOOD_SNAPSHOT.get(base_key)
-            if fallback is not None and (now - fallback[0]) <= _SNAPSHOT_STALE_FALLBACK_SECONDS:
-                _LAST_GOOD_SNAPSHOT.move_to_end(base_key)
-                return copy.deepcopy(fallback[1])
-        snapshot = build_strategy_center_snapshot(trade_date, limit)
-        if isinstance(snapshot, dict) and snapshot.get("status") == "ok":
-            with _SNAPSHOT_CACHE_LOCK:
-                _LAST_GOOD_SNAPSHOT[base_key] = (time.monotonic(), copy.deepcopy(snapshot))
-                _LAST_GOOD_SNAPSHOT.move_to_end(base_key)
-                while len(_LAST_GOOD_SNAPSHOT) > _SNAPSHOT_CACHE_MAX_ENTRIES:
-                    _LAST_GOOD_SNAPSHOT.popitem(last=False)
-        return snapshot
-    key = (*base_key, stamp)
+            cached = _SNAPSHOT_CACHE.get(key)
+            if cached is not None and (now - cached[0]) <= _SNAPSHOT_CACHE_TTL_SECONDS:
+                _SNAPSHOT_CACHE.move_to_end(key)
+                return copy.deepcopy(cached[1])
+
+    # 2. Seed from persisted disk cache on cold start after service restart.
     with _SNAPSHOT_CACHE_LOCK:
-        cached = _SNAPSHOT_CACHE.get(key)
-        if cached is not None and (now - cached[0]) <= _SNAPSHOT_CACHE_TTL_SECONDS:
-            _SNAPSHOT_CACHE.move_to_end(key)
-            return copy.deepcopy(cached[1])
-    snapshot = build_strategy_center_snapshot(trade_date, limit)
-    if isinstance(snapshot, dict) and snapshot.get("status") == "ok":
-        ts = time.monotonic()
+        fallback = _LAST_GOOD_SNAPSHOT.get(base_key)
+    if fallback is None:
+        disk_hit = _load_disk_snapshot(base_key)
+        if disk_hit is not None:
+            disk_stamp, disk_snap = disk_hit
+            ts = time.monotonic()
+            with _SNAPSHOT_CACHE_LOCK:
+                _LAST_GOOD_SNAPSHOT[base_key] = (ts, copy.deepcopy(disk_snap))
+                if stamp is not None and disk_stamp == stamp:
+                    key = (*base_key, stamp)
+                    _SNAPSHOT_CACHE[key] = (ts, copy.deepcopy(disk_snap))
+                    return copy.deepcopy(disk_snap)
+            fallback = (ts, disk_snap)
+
+    # 3. If DB stamp timed out and we have a recent good snapshot, return it
+    #    immediately and refresh asynchronously.
+    if stamp is None and fallback is not None and (now - fallback[0]) <= _SNAPSHOT_STALE_FALLBACK_SECONDS:
+        _start_snapshot_refresh(base_key, stamp)
+        return copy.deepcopy(fallback[1])
+
+    # 4. Singleflight refresh with bounded foreground wait so requests never
+    #    hang for 25-60s on cold HDD scans.
+    done = _start_snapshot_refresh(base_key, stamp)
+    if done.wait(timeout=_SNAPSHOT_FOREGROUND_WAIT_SECONDS):
         with _SNAPSHOT_CACHE_LOCK:
-            _SNAPSHOT_CACHE[key] = (ts, copy.deepcopy(snapshot))
-            _SNAPSHOT_CACHE.move_to_end(key)
-            while len(_SNAPSHOT_CACHE) > _SNAPSHOT_CACHE_MAX_ENTRIES:
-                _SNAPSHOT_CACHE.popitem(last=False)
-            _LAST_GOOD_SNAPSHOT[base_key] = (ts, copy.deepcopy(snapshot))
-            _LAST_GOOD_SNAPSHOT.move_to_end(base_key)
-            while len(_LAST_GOOD_SNAPSHOT) > _SNAPSHOT_CACHE_MAX_ENTRIES:
-                _LAST_GOOD_SNAPSHOT.popitem(last=False)
-    return snapshot
+            res_pair = _SNAPSHOT_INFLIGHT_RESULT.get(base_key)
+        if res_pair is not None:
+            result, err = res_pair
+            if err is not None:
+                if fallback is not None:
+                    return copy.deepcopy(fallback[1])
+                raise err
+            if result is not None:
+                return copy.deepcopy(result)
+
+    # 5. Still computing in background: serve stale snapshot if available,
+    #    otherwise fail fast so the caller gets a bounded degraded response
+    #    while the background worker finishes warming the cache.
+    if fallback is not None:
+        return copy.deepcopy(fallback[1])
+    raise TimeoutError("strategy_center_snapshot_warming")
 
 
 def _safe_exception_log(operation: str, exc: BaseException) -> str:
