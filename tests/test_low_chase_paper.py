@@ -7,7 +7,12 @@ import json
 import pytest
 from sqlalchemy import create_engine, text
 
-from server.trading_v2.execution import _execution_buy_gate_decision
+from server.trading_v2.domain import OrderSide
+from server.trading_v2.execution import (
+    _execution_buy_gate_decision,
+    _paper_snapshot_quote,
+)
+from server.trading_v2.matcher import PaperSnapshotMatcher
 from server.trading_v2.low_chase_paper import (
     LOW_CHASE_BUY_REASON_CODE,
     LOW_CHASE_STRATEGY_VERSION,
@@ -291,3 +296,94 @@ def test_stage_exit_enforces_t_plus_1_hard_stop_and_time_exit():
     res_d5 = stage_low_chase_paper_exit_orders(engine, now=datetime(2026, 12, 21, 10, 0, 0))
     codes_reasons = {(o["stock_code"], o["reason"]) for o in res_d5["orders"]}
     assert ("600150", "TIME_EXIT") in codes_reasons
+
+
+def test_paper_snapshot_quote_handles_production_sm_stock_current_without_pre_close():
+    """Regression: production sm_stock_current omits pre_close and stores volume in lots."""
+    engine = create_engine("sqlite:///:memory:", future=True)
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            """
+            CREATE TABLE sm_stock_current (
+                stock_code TEXT PRIMARY KEY,
+                price NUMERIC NOT NULL,
+                "change" NUMERIC NOT NULL,
+                change_pct NUMERIC NOT NULL,
+                volume NUMERIC NOT NULL,
+                amount NUMERIC NOT NULL,
+                snapshot_at DATETIME NOT NULL,
+                etl_sync_at DATETIME NOT NULL,
+                data_source TEXT NOT NULL,
+                source_time DATETIME NOT NULL,
+                received_at DATETIME NOT NULL,
+                batch_id TEXT NOT NULL
+            )
+            """
+        )
+        conn.exec_driver_sql(
+            """
+            CREATE TABLE st_quote_event_v2 (
+                quote_event_id TEXT PRIMARY KEY,
+                stock_code TEXT NOT NULL,
+                quote_at DATETIME NOT NULL,
+                received_at DATETIME NOT NULL,
+                bid1 NUMERIC,
+                bid1_volume INTEGER,
+                ask1 NUMERIC,
+                ask1_volume INTEGER,
+                last_price NUMERIC,
+                pre_close NUMERIC,
+                upper_limit NUMERIC,
+                lower_limit NUMERIC,
+                suspended INTEGER NOT NULL DEFAULT 0,
+                source_provider TEXT NOT NULL,
+                source_batch_id TEXT NOT NULL,
+                payload_hash TEXT NOT NULL,
+                created_at DATETIME NOT NULL
+            )
+            """
+        )
+        now = datetime(2026, 12, 15, 10, 5, 0)
+        # 50,000 lots = 5,000,000 shares => amount ~= 283,100,000 yuan
+        conn.execute(
+            text(
+                """
+                INSERT INTO sm_stock_current VALUES
+                ('300124', 56.62, -0.48, -0.84, 50000, 283100000,
+                 :t, :t, 'gj_big_qmt_inner', :t, :t, 'batch-1')
+                """
+            ),
+            {"t": datetime(2026, 12, 15, 10, 4, 50)},
+        )
+        quote, liq, provider = _paper_snapshot_quote(
+            conn,
+            stock_code="300124",
+            now=now,
+            lot_size=100,
+            already_filled_quantity=0,
+        )
+        assert quote is not None
+        assert quote.last_price == Decimal("56.62")
+        assert "paper_qmt_snapshot" in provider
+        # 50,000 lots * 100 = 5,000,000 shares; 0.1% participation => 5,000 shares
+        assert liq == 5000
+        stored_pre = conn.execute(
+            text("SELECT pre_close FROM st_quote_event_v2 WHERE quote_event_id = :id"),
+            {"id": quote.event_id},
+        ).scalar()
+        assert float(stored_pre) == pytest.approx(57.10, abs=0.01)
+
+        match = PaperSnapshotMatcher().match(
+            side=OrderSide.BUY,
+            remaining_quantity=300,
+            approved_remaining_quantity=300,
+            limit_price=Decimal("58.25"),
+            quote=quote,
+            now=now,
+            tick_size=Decimal("0.01"),
+            liquidity_quantity=liq,
+        )
+        assert match.status == "FILLED"
+        assert match.fill_quantity == 300
+        assert match.fill_price == Decimal("56.65")
+
