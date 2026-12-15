@@ -52,6 +52,46 @@ assert.deepEqual(st.filterRows(rows, {...base, src:'ai'}, quotes).map(r => r.cod
 assert.deepEqual(st.filterRows(rows, {...base, chg:'down'}, quotes).map(r => r.code), ['600004']);
 assert.deepEqual(st.filterRows(rows, {...base, sec:'半导体'}, quotes).map(r => r.code), ['600001']);
 assert.deepEqual(st.filterRows(rows, {...base, chg:'up'}, {}).map(r => r.code), [], 'unknown change never counts as up');
+
+const coil = st.extractValidated({
+  status: 'ok',
+  selected_date: '2026-12-14',
+  validated_strategy_pool: [
+    {source:'low_chase_coil_flow', status:'PUBLISHED', stock_code:'300124', stock_name:'汇川技术', reason:'温和吸筹'},
+    {source:'capacity_hugging_live', status:'BACKTEST_WATCH', stock_code:'000001', stock_name:'平安银行', reason:'回测失败'}
+  ]
+});
+assert.equal(coil.rows.length, 1);
+assert.equal(coil.rows[0].code, '300124');
+
+const tac = st.extractTactical({
+  data: [{
+    review_date: '2026-12-14',
+    factor_validation_json: {
+      tactical_review: {
+        status: 'READY',
+        review_date: '2026-12-14',
+        market_regime: {regime_label: '震荡轮动'},
+        strategy_vetting: {
+          approved_executable: [{stock_code:'300124', short_name:'汇川技术', position_plan:'2万'}],
+          watch_only_overflow: [{stock_code:'600089', short_name:'特变电工', position_plan:'替补'}],
+          vetoed_by_review: [{stock_code:'601991', short_name:'大唐发电', veto_reason:'高潮抢先手'}]
+        },
+        ecology_scouting: {backtest_failed_watch: [{stock_code:'000001'}]}
+      }
+    }
+  }]
+});
+assert.equal(tac.byCode['300124'].status, 'approved');
+assert.equal(tac.byCode['600089'].status, 'overflow');
+assert.equal(tac.byCode['601991'].status, 'vetoed');
+const vetRows = [
+  {code:'601991', name:'大唐', src:['pool','strat'], reasons:[], sector:'', held:false, vetting:tac.byCode['601991']},
+  {code:'600001', name:'普通', src:['pool'], reasons:[], sector:'', held:false},
+  {code:'600089', name:'特变', src:['coil'], reasons:[], sector:'', held:false, vetting:tac.byCode['600089']},
+  {code:'300124', name:'汇川', src:['coil'], reasons:[], sector:'', held:false, vetting:tac.byCode['300124']}
+];
+assert.deepEqual(st.filterRows(vetRows, base, {}).map(r => r.code), ['300124', '600089', '600001', '601991']);
 """
     result = subprocess.run([shutil.which("node"), "-"], input=harness, text=True, encoding="utf-8", capture_output=True, timeout=15)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -62,6 +102,7 @@ def test_strategy_today_page_is_wired_into_index_and_loader():
     app = (ROOT / "server/static/js/app.js").read_text(encoding="utf-8")
     assert 'id="tab-strategy-today"' in index
     assert 'id="shellViewTabs"' in index
+    assert '/static/js/strategy-today.js?v=2dde2b7a5376b92e' in index
     assert index.index("/static/js/strategy-today.js") < index.index("/static/js/app.js")
     loader = app.split("'strategy-today': function (d, c) {", 1)[1].split("'daily-pool': function", 1)[0]
     assert "window.StrategyToday.load" in loader

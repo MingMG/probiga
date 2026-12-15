@@ -2003,7 +2003,48 @@ def screener_candidates(
             row["action"] = "WATCH"
             row["actionable"] = False
             row["decision_card"] = build_pool_decision_card(row, calibrations=calibrations)
-        return {"status": "ok", "data": rows, "total": len(rows), **selection}
+        extra: dict[str, Any] = {}
+        if daily_pool_date is not None and selection.get("selected_date"):
+            sel_dt = selection["selected_date"]
+            validated_rows = _engine_rows(
+                """
+                SELECT id, stock_code, stock_name, source, screen_name, score, as_of_date, status, reason, payload_json
+                FROM st_screener_candidate_pool
+                WHERE as_of_date = :selected_date
+                  AND source = 'low_chase_coil_flow'
+                  AND status = 'PUBLISHED'
+                ORDER BY score DESC, stock_code
+                LIMIT 30
+                """,
+                {"selected_date": sel_dt},
+                context="screener_validated_strategy_pool",
+            )
+            for vr in validated_rows:
+                try:
+                    vr["payload"] = json.loads(vr.pop("payload_json") or "{}")
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    vr["payload"] = {}
+                vr["strategy_label"] = "低位温和吸筹(OOS+1.25%)"
+            watch_rows = _engine_rows(
+                """
+                SELECT id, stock_code, stock_name, source, screen_name, score, as_of_date, status, reason, payload_json
+                FROM st_screener_candidate_pool
+                WHERE as_of_date = :selected_date
+                  AND status = 'BACKTEST_WATCH'
+                ORDER BY source ASC, score DESC, stock_code
+                LIMIT 12
+                """,
+                {"selected_date": sel_dt},
+                context="screener_backtest_watch_pool",
+            )
+            for wr in watch_rows:
+                try:
+                    wr["payload"] = json.loads(wr.pop("payload_json") or "{}")
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    wr["payload"] = {}
+            extra["validated_strategy_pool"] = validated_rows
+            extra["backtest_watch_pool"] = watch_rows
+        return {"status": "ok", "data": rows, "total": len(rows), **selection, **extra}
     except Exception:
         return {
             "status": "degraded",
