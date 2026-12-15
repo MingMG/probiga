@@ -5,6 +5,7 @@
     'use strict';
 
     var SOURCES = [
+        { key: 'relay', label: '首板进攻策略' },
         { key: 'coil', label: '低位吸筹策略' },
         { key: 'pool', label: '研究票池' },
         { key: 'strat', label: '策略选出' },
@@ -50,6 +51,23 @@
         var rows = (res.data || []).filter(function (r) { return r && r.source === 'daily_pool'; }).map(function (r) {
             var card = r.decision_card || {};
             return { code: r.stock_code, name: r.stock_name, reason: (card.logic && card.logic.summary) || r.reason || '' };
+        });
+        return { rows: rows, date: res.selected_date || '' };
+    }
+    function extractOffensive(res) {
+        if (!res || res.error || (res.status && res.status !== 'ok')) {
+            return { rows: [], date: '' };
+        }
+        var rows = (res.validated_strategy_pool || []).filter(function (r) {
+            return r && r.source === 'midcap_first_board_relay' && String(r.status || '') === 'PUBLISHED';
+        }).map(function (r) {
+            var p = r.payload || {};
+            return {
+                code: r.stock_code,
+                name: r.stock_name,
+                sector: p.industry_name || '',
+                reason: r.reason || '中小盘非一字首板温和接力（2026样本外+11.50%）'
+            };
         });
         return { rows: rows, date: res.selected_date || '' };
     }
@@ -246,6 +264,7 @@
         ]).then(function (r) {
             if (seq !== state.seq) return;
             var sources = {
+                relay: extractOffensive(r[1]),
                 coil: extractValidated(r[1]),
                 pool: extractPool(r[1]),
                 strat: extractStrategy(r[2], tradeDate, opts.poolTruth),
@@ -456,6 +475,7 @@
         mergeRows: mergeRows,
         filterRows: filterRows,
         extractPool: extractPool,
+        extractOffensive: extractOffensive,
         extractValidated: extractValidated,
         extractTactical: extractTactical,
         extractStrategy: extractStrategy,

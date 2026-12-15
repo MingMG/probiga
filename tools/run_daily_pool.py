@@ -338,6 +338,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 try:
                     from server.trading_v2.low_chase_paper import (
                         stage_low_chase_paper_buy_orders,
+                        stage_midcap_relay_paper_buy_orders,
                     )
 
                     short_term_strategies["paper_orders"] = (
@@ -346,6 +347,18 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                             signal_date=data_date,
                         )
                     )
+                    try:
+                        short_term_strategies["offensive_paper_orders"] = (
+                            stage_midcap_relay_paper_buy_orders(
+                                engine,
+                                signal_date=data_date,
+                            )
+                        )
+                    except Exception as off_exc:
+                        short_term_strategies["offensive_paper_orders"] = {
+                            "status": "skipped",
+                            "reason": f"{type(off_exc).__name__}:{str(off_exc)[:120]}",
+                        }
                 except Exception as paper_exc:
                     short_term_strategies["paper_orders"] = {
                         "status": "skipped",

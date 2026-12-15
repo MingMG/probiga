@@ -277,6 +277,30 @@ def _sector_entry_wait_reason(
     )
 
 
+def _entry_min_price_wait_reason(
+    connection: Connection,
+    *,
+    order: dict[str, Any],
+    side: OrderSide,
+    fill_price: Decimal,
+) -> str:
+    """Enforce open-floor (+0.5%) on midcap_first_board_relay BUY fills so weak gap-downs never execute."""
+    if side != OrderSide.BUY or str(order.get("strategy_version") or "") != "midcap_first_board_relay:v1.0.0":
+        return ""
+    raw_ev = connection.execute(
+        text("SELECT evidence_json FROM st_trade_intent_v2 WHERE intent_id = :intent_id LIMIT 1"),
+        {"intent_id": str(order.get("intent_id") or "")},
+    ).scalar()
+    try:
+        payload = json.loads(str(raw_ev or "{}"))
+        min_px = decimal_value(payload.get("min_entry_price") or 0) if isinstance(payload, dict) else Decimal("0")
+    except Exception:
+        min_px = Decimal("0")
+    if min_px > 0 and fill_price < min_px:
+        return "MIDCAP_RELAY_BELOW_OPEN_FLOOR"
+    return ""
+
+
 def _entry_trend_wait_reason(
     *,
     strategy_version: str,
@@ -800,38 +824,56 @@ def _execution_buy_gate_decision(
                 str(exc),
             )
         return BuyGateDecision(True)
-    if str(intent_row.get("reason_code") or "") == "LOW_CHASE_COIL_PAPER_TRIAL":
+    _paper_trial_specs = {
+        "LOW_CHASE_COIL_PAPER_TRIAL": (
+            "low_chase_coil_flow",
+            "low_chase_coil_flow:v1.0.0",
+            "LOW_CHASE_PAPER_TRIAL_INVALID",
+            False,
+        ),
+        "MIDCAP_FIRST_BOARD_PAPER_TRIAL": (
+            "midcap_first_board_relay",
+            "midcap_first_board_relay:v1.0.0",
+            "MIDCAP_RELAY_PAPER_TRIAL_INVALID",
+            True,
+        ),
+    }
+    rc = str(intent_row.get("reason_code") or "")
+    if rc in _paper_trial_specs:
+        skey, expected_sv, err_code, require_min_px = _paper_trial_specs[rc]
         try:
             payload = json.loads(str(intent_row.get("evidence_json") or "{}"))
             if not isinstance(payload, dict):
-                raise ValueError("low_chase evidence must be an object")
+                raise ValueError(f"{skey} evidence must be an object")
             signal_date = str(payload.get("signal_date") or "").strip()[:10]
+            min_px = decimal_value(payload.get("min_entry_price") or 0)
             if (
-                str(intent_row.get("strategy_version") or "") != "low_chase_coil_flow:v1.0.0"
-                or str(order.get("strategy_version") or "") != "low_chase_coil_flow:v1.0.0"
-                or str(payload.get("source") or "") != "LOW_CHASE_COIL_PAPER_TRIAL"
-                or str(payload.get("strategy_key") or "") != "low_chase_coil_flow"
+                str(intent_row.get("strategy_version") or "") != expected_sv
+                or str(order.get("strategy_version") or "") != expected_sv
+                or str(payload.get("source") or "") != rc
+                or str(payload.get("strategy_key") or "") != skey
                 or float(payload.get("oos_net_return_pct") or 0.0) <= 0.0
+                or (require_min_px and min_px <= 0)
                 or payload.get("automatic_real_order_submission") is not False
                 or payload.get("real_order_authority") is not False
                 or payload.get("real_trading_enabled") is not False
                 or not signal_date
             ):
-                raise ValueError("low_chase paper trial evidence mismatch")
+                raise ValueError(f"{skey} paper trial evidence mismatch")
             published = connection.execute(
                 text(
                     "SELECT status FROM st_screener_candidate_pool "
-                    "WHERE stock_code = :code AND source = 'low_chase_coil_flow' "
+                    "WHERE stock_code = :code AND source = :src "
                     "  AND as_of_date = :d AND status = 'PUBLISHED' LIMIT 1"
                 ),
-                {"code": str(order.get("stock_code") or ""), "d": signal_date},
+                {"code": str(order.get("stock_code") or ""), "src": skey, "d": signal_date},
             ).scalar()
             if str(published or "") != "PUBLISHED":
-                raise ValueError("stock is not PUBLISHED in low_chase_coil_flow pool")
+                raise ValueError(f"stock is not PUBLISHED in {skey} pool")
         except Exception as exc:
             return BuyGateDecision(
                 False,
-                "LOW_CHASE_PAPER_TRIAL_INVALID",
+                err_code,
                 str(exc),
             )
         return BuyGateDecision(True)
@@ -1477,6 +1519,11 @@ def _execute_one(
             side=side,
             fill_price=match.fill_price,
             initial_stop=decimal_value(order["initial_stop"]),
+        ) or _entry_min_price_wait_reason(
+            connection,
+            order=order,
+            side=side,
+            fill_price=match.fill_price,
         )
         if entry_trend_wait:
             apply_wait(entry_trend_wait)

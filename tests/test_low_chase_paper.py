@@ -9,6 +9,7 @@ from sqlalchemy import create_engine, text
 
 from server.trading_v2.domain import OrderSide
 from server.trading_v2.execution import (
+    _entry_min_price_wait_reason,
     _execution_buy_gate_decision,
     _paper_snapshot_quote,
 )
@@ -16,8 +17,11 @@ from server.trading_v2.matcher import PaperSnapshotMatcher
 from server.trading_v2.low_chase_paper import (
     LOW_CHASE_BUY_REASON_CODE,
     LOW_CHASE_STRATEGY_VERSION,
+    MIDCAP_RELAY_BUY_REASON_CODE,
+    MIDCAP_RELAY_STRATEGY_VERSION,
     stage_low_chase_paper_buy_orders,
     stage_low_chase_paper_exit_orders,
+    stage_midcap_relay_paper_buy_orders,
 )
 
 
@@ -386,4 +390,94 @@ def test_paper_snapshot_quote_handles_production_sm_stock_current_without_pre_cl
         assert match.status == "FILLED"
         assert match.fill_quantity == 300
         assert match.fill_price == Decimal("56.65")
+
+
+def test_midcap_relay_staging_open_floor_gate_and_close_stop_ride_lu_exits():
+    engine = _setup_paper_db()
+    with engine.begin() as conn:
+        for code in ("002555", "002666"):
+            conn.execute(
+                text(
+                    "INSERT INTO st_instrument_rule_v2 VALUES "
+                    "(:c, '2026-01-01', NULL, 'paper_instrument_qmt_v2.1.0', 'guojin_fee_v2.0.0', 1, 0, 100, 1, 0.01)"
+                ),
+                {"c": code},
+            )
+        conn.execute(
+            text("INSERT INTO st_screener_candidate_pool VALUES ('2026-12-14', 'midcap_first_board_relay', 'PUBLISHED', '002555', '首板甲', 0.82, '首板', :p)"),
+            {"p": json.dumps({"close_price": 20.00})},
+        )
+        conn.execute(
+            text("INSERT INTO st_screener_candidate_pool VALUES ('2026-12-14', 'midcap_first_board_relay', 'PUBLISHED', '002666', '首板乙', 0.78, '首板', :p)"),
+            {"p": json.dumps({"close_price": 10.00})},
+        )
+
+    now = datetime(2026, 12, 15, 8, 30, 0)
+    res = stage_midcap_relay_paper_buy_orders(engine, signal_date="2026-12-14", now=now)
+    assert res["status"] == "ok"
+    assert res["staged_count"] == 2
+    assert res["automatic_real_order_submission"] is False
+    first = res["orders"][0]
+    assert first["stock_code"] == "002555"
+    assert first["min_entry_price"] == pytest.approx(20.10, abs=0.02)
+    assert first["limit_price"] == pytest.approx(21.10, abs=0.02)
+    assert first["initial_stop"] == pytest.approx(18.00, abs=0.02)
+
+    # Idempotent & expires after 10:15 morning window
+    assert stage_midcap_relay_paper_buy_orders(engine, signal_date="2026-12-14", now=now)["staged_count"] == 0
+    expired = stage_midcap_relay_paper_buy_orders(engine, signal_date="2026-12-14", now=datetime(2026, 12, 15, 10, 20, 0))
+    assert expired["reason"] == "EXECUTION_WINDOW_EXPIRED"
+
+    # Buy gate approves genuine order, and min_entry_price floor blocks weak gap-down < +0.5%
+    with engine.connect() as conn:
+        order = dict(
+            conn.execute(
+                text(
+                    "SELECT o.*, i.strategy_version FROM st_order_v2 o "
+                    "JOIN st_trade_intent_v2 i ON i.intent_id = o.intent_id "
+                    "WHERE o.stock_code = '002555' LIMIT 1"
+                )
+            ).mappings().one()
+        )
+        assert str(order["expires_at"]).endswith("10:15:00")
+        assert _execution_buy_gate_decision(conn, order=order, now=datetime(2026, 12, 15, 9, 35, 0)).allowed is True
+        assert _entry_min_price_wait_reason(conn, order=order, side=OrderSide.BUY, fill_price=Decimal("19.90")) == "MIDCAP_RELAY_BELOW_OPEN_FLOOR"
+        assert _entry_min_price_wait_reason(conn, order=order, side=OrderSide.BUY, fill_price=Decimal("20.50")) == ""
+
+    # Test midcap_relay exits: close-stop only >= 14:35, and Day-3 limit-up keeps riding!
+    with engine.begin() as conn:
+        conn.exec_driver_sql("ALTER TABLE sm_stock_current ADD COLUMN change_pct NUMERIC DEFAULT 0")
+        # 002555: opened 2026-12-14, dipped -11% (below 18.00 stop)
+        conn.execute(
+            text(
+                "INSERT INTO st_position_lot_v2 VALUES "
+                "('lot-mc-stop', 'paper-main-v2', '002555', :sv, 900, 20.00, '2026-12-14', 18.00, 18.00)"
+            ),
+            {"sv": MIDCAP_RELAY_STRATEGY_VERSION},
+        )
+        # 002666: opened 2026-12-14, Day 3 (2026-12-17) sealed at limit-up +10.0%
+        conn.execute(
+            text(
+                "INSERT INTO st_position_lot_v2 VALUES "
+                "('lot-mc-lu', 'paper-main-v2', '002666', :sv, 1800, 10.00, '2026-12-14', 9.00, 9.00)"
+            ),
+            {"sv": MIDCAP_RELAY_STRATEGY_VERSION},
+        )
+        conn.execute(text("INSERT INTO sm_stock_current (stock_code, price, change_pct) VALUES ('002555', 17.80, -8.0), ('002666', 13.31, 10.0)"))
+
+    # Morning 10:00 dip must NOT wash out midcap_relay before close window
+    assert stage_low_chase_paper_exit_orders(engine, now=datetime(2026, 12, 15, 10, 0, 0))["staged_exits"] == 0
+    # 14:40 close window triggers HARD_STOP on 002555
+    res_stop = stage_low_chase_paper_exit_orders(engine, now=datetime(2026, 12, 15, 14, 40, 0))
+    assert {(o["stock_code"], o["reason"]) for o in res_stop["orders"]} == {("002555", "HARD_STOP")}
+
+    # Day 3 (2026-12-17 14:40): 002666 sealed at +10.0% -> rides limit-up (NO TIME_EXIT!)
+    res_ride = stage_low_chase_paper_exit_orders(engine, now=datetime(2026, 12, 17, 14, 40, 0))
+    assert not any(o["stock_code"] == "002666" for o in res_ride["orders"])
+
+    # Day 4 (2026-12-18 14:40): 002666 breaks board (+2.0%) -> TIME_EXIT!
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE sm_stock_current SET price = 13.58, change_pct = 2.0 WHERE stock_code = '002666'"))
+    res_break = stage_low_chase_paper_exit_orders(engine, now=datetime(2026, 12, 18, 14, 40, 0))
+    assert ("002666", "TIME_EXIT") in {(o["stock_code"], o["reason"]) for o in res_break["orders"]}
 

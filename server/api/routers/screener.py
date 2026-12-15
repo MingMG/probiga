@@ -2011,9 +2011,9 @@ def screener_candidates(
                 SELECT id, stock_code, stock_name, source, screen_name, score, as_of_date, status, reason, payload_json
                 FROM st_screener_candidate_pool
                 WHERE as_of_date = :selected_date
-                  AND source = 'low_chase_coil_flow'
+                  AND source IN ('low_chase_coil_flow', 'midcap_first_board_relay')
                   AND status = 'PUBLISHED'
-                ORDER BY score DESC, stock_code
+                ORDER BY CASE WHEN source = 'midcap_first_board_relay' THEN 0 ELSE 1 END, score DESC, stock_code
                 LIMIT 30
                 """,
                 {"selected_date": sel_dt},
@@ -2024,7 +2024,11 @@ def screener_candidates(
                     vr["payload"] = json.loads(vr.pop("payload_json") or "{}")
                 except (TypeError, ValueError, json.JSONDecodeError):
                     vr["payload"] = {}
-                vr["strategy_label"] = "低位温和吸筹(OOS+1.25%)"
+                vr["strategy_label"] = (
+                    "中小盘首板接力(OOS+11.50%)"
+                    if str(vr.get("source") or "") == "midcap_first_board_relay"
+                    else "低位温和吸筹(OOS+1.25%)"
+                )
             watch_rows = _engine_rows(
                 """
                 SELECT id, stock_code, stock_name, source, screen_name, score, as_of_date, status, reason, payload_json
