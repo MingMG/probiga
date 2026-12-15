@@ -6,7 +6,9 @@ Zero DB DDL: persists cleanly as atomic JSON/Markdown files under `data/`.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -89,45 +91,168 @@ def list_knowledge_docs(*, kb_dir: Path | None = None) -> list[dict[str, Any]]:
     return docs
 
 
+def _cosine_similarity(a: list[float], b: list[float]) -> float:
+    if not a or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    if na <= 0.0 or nb <= 0.0:
+        return 0.0
+    return dot / (na * nb)
+
+
+def _chunk_hash(title: str, text_val: str) -> str:
+    return hashlib.sha256(f"{title}\n{text_val}".encode("utf-8")).hexdigest()[:24]
+
+
+def _load_embedding_cache(base: Path) -> dict[str, list[float]]:
+    cache_path = base / ".embeddings.json"
+    if not cache_path.is_file():
+        return {}
+    try:
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        vectors = raw.get("vectors", {}) if isinstance(raw, dict) else {}
+        return {str(k): [float(x) for x in v] for k, v in vectors.items() if isinstance(v, list) and v}
+    except Exception:
+        return {}
+
+
+def _save_embedding_cache(base: Path, vectors: dict[str, list[float]]) -> None:
+    try:
+        with _LOCK:
+            _atomic_write_json(base / ".embeddings.json", {"vectors": vectors})
+    except Exception:
+        pass
+
+
+def _collect_kb_chunks(base: Path) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for p in sorted(list(base.glob("*.md")) + list(base.glob("*.txt"))):
+        if p.name.startswith("."):
+            continue
+        raw = p.read_text(encoding="utf-8", errors="ignore")
+        body = re.sub(r"^---\n.*?\n---\n*", "", raw, count=1, flags=re.DOTALL)
+        chunks = [c.strip() for c in re.split(r"\n{2,}", body) if len(c.strip()) >= 20]
+        for idx, chunk in enumerate(chunks):
+            items.append(
+                {
+                    "doc_id": p.name,
+                    "title": p.stem,
+                    "chunk_index": idx,
+                    "chunk": chunk,
+                    "hash": _chunk_hash(p.stem, chunk),
+                }
+            )
+    return items
+
+
 def search_knowledge_base(
     query: str,
     *,
     top_k: int = 4,
     kb_dir: Path | None = None,
+    use_embeddings: bool = True,
+    embedding_client: Any | None = None,
 ) -> list[dict[str, Any]]:
-    """Retrieve the most relevant historical review passages for a question."""
-    q_tokens = set(_tokenize(query))
-    if not q_tokens:
+    """Retrieve the most relevant historical review passages using cached Gemini embeddings + lexical fallback."""
+    clean_query = str(query or "").strip()
+    if not clean_query:
         return []
     base = kb_dir or DEFAULT_KB_DIR
     if not base.is_dir():
         return []
 
-    scored: list[dict[str, Any]] = []
-    for p in list(base.glob("*.md")) + list(base.glob("*.txt")):
-        if p.name.startswith("."):
-            continue
-        raw = p.read_text(encoding="utf-8", errors="ignore")
-        body = re.sub(r"^---\n.*?\n---\n*", "", raw, count=1, flags=re.DOTALL)
-        # Split into paragraphs (~300-800 chars chunks)
-        chunks = [c.strip() for c in re.split(r"\n{2,}", body) if len(c.strip()) >= 20]
-        for idx, chunk in enumerate(chunks):
-            c_tokens = _tokenize(chunk)
-            if not c_tokens:
-                continue
+    chunks = _collect_kb_chunks(base)
+    if not chunks:
+        return []
+
+    q_tokens = set(_tokenize(clean_query))
+    lexical_scores: dict[int, float] = {}
+    max_lex = 0.0
+    for i, item in enumerate(chunks):
+        c_tokens = _tokenize(item["chunk"])
+        if q_tokens and c_tokens:
             overlap = sum(1 for tok in c_tokens if tok in q_tokens)
-            if overlap <= 0:
+            if overlap > 0:
+                s = overlap / (len(c_tokens) ** 0.35)
+                lexical_scores[i] = s
+                if s > max_lex:
+                    max_lex = s
+
+    semantic_scores: dict[int, float] | None = None
+    if use_embeddings:
+        from server.common.gemini_api import (
+            GeminiAPIError,
+            GeminiNotConfiguredError,
+            embed_texts,
+            is_gemini_configured,
+        )
+
+        if embedding_client is not None or is_gemini_configured():
+            try:
+                cache = _load_embedding_cache(base)
+                missing = [item for item in chunks if item["hash"] not in cache]
+                if missing:
+                    # Batch uncached chunks in groups of 32 to stay well within request limits.
+                    for start in range(0, len(missing), 32):
+                        batch = missing[start : start + 32]
+                        vecs = embed_texts(
+                            [b["chunk"][:2000] for b in batch],
+                            task_type="retrieval_document",
+                            titles=[b["title"] for b in batch],
+                            client=embedding_client,
+                        )
+                        for b, vec in zip(batch, vecs):
+                            cache[b["hash"]] = vec
+                    _save_embedding_cache(base, cache)
+
+                query_vec = embed_texts(
+                    [clean_query],
+                    task_type="retrieval_query",
+                    client=embedding_client,
+                )[0]
+                semantic_scores = {}
+                for i, item in enumerate(chunks):
+                    doc_vec = cache.get(item["hash"])
+                    if doc_vec:
+                        semantic_scores[i] = _cosine_similarity(query_vec, doc_vec)
+            except (GeminiNotConfiguredError, GeminiAPIError):
+                semantic_scores = None
+
+    scored: list[dict[str, Any]] = []
+    for i, item in enumerate(chunks):
+        lex = lexical_scores.get(i, 0.0)
+        if semantic_scores is not None:
+            sem = semantic_scores.get(i, 0.0)
+            lex_norm = (lex / max_lex) if max_lex > 0 else 0.0
+            combined = 0.75 * sem + 0.25 * lex_norm
+            if combined <= 0.15 and lex <= 0.0:
                 continue
-            score = overlap / (len(c_tokens) ** 0.35)
             scored.append(
                 {
-                    "doc_id": p.name,
-                    "title": p.stem,
-                    "chunk_index": idx,
-                    "score": round(score, 3),
-                    "excerpt": chunk[:500],
+                    "doc_id": item["doc_id"],
+                    "title": item["title"],
+                    "chunk_index": item["chunk_index"],
+                    "score": round(combined, 3),
+                    "retrieval_mode": "semantic",
+                    "excerpt": item["chunk"][:500],
                 }
             )
+        else:
+            if lex <= 0.0:
+                continue
+            scored.append(
+                {
+                    "doc_id": item["doc_id"],
+                    "title": item["title"],
+                    "chunk_index": item["chunk_index"],
+                    "score": round(lex, 3),
+                    "retrieval_mode": "lexical",
+                    "excerpt": item["chunk"][:500],
+                }
+            )
+
     scored.sort(key=lambda x: x["score"], reverse=True)
     return scored[: max(1, min(int(top_k), 10))]
 
@@ -140,17 +265,25 @@ def ask_knowledge_coach(
     gemini_client: Any | None = None,
 ) -> dict[str, Any]:
     """Answer a review/cycle question using retrieved local knowledge + optional Gemini reasoning."""
-    passages = search_knowledge_base(question, top_k=4, kb_dir=kb_dir)
+    passages = search_knowledge_base(
+        question,
+        top_k=4,
+        kb_dir=kb_dir,
+        use_embeddings=use_gemini,
+        embedding_client=gemini_client,
+    )
+    retrieval_mode = passages[0].get("retrieval_mode", "lexical") if passages else "lexical"
     if not passages:
         return {
             "answer": "本地复盘知识库中暂无匹配历史笔记，请先导入你的复盘文章或周期笔记。",
             "sources": [],
             "used_gemini": False,
+            "retrieval_mode": retrieval_mode,
         }
 
     if not use_gemini:
         joined = "\n\n".join(f"【{p['title']}】{p['excerpt']}" for p in passages)
-        return {"answer": joined, "sources": passages, "used_gemini": False}
+        return {"answer": joined, "sources": passages, "used_gemini": False, "retrieval_mode": retrieval_mode}
 
     from server.common.gemini_api import GeminiAPIError, GeminiNotConfiguredError, generate_text
 
@@ -167,10 +300,16 @@ def ask_knowledge_coach(
             system_instruction="你是用户的专属复盘知识库教练，只依据给定历史复盘资料做推演与反问，不说两头堵废话。",
             client=gemini_client,
         )
-        return {"answer": res["text"], "sources": passages, "used_gemini": True, "model": res["model"]}
+        return {
+            "answer": res["text"],
+            "sources": passages,
+            "used_gemini": True,
+            "model": res["model"],
+            "retrieval_mode": retrieval_mode,
+        }
     except (GeminiNotConfiguredError, GeminiAPIError):
         joined = "\n\n".join(f"【{p['title']}】{p['excerpt']}" for p in passages)
-        return {"answer": joined, "sources": passages, "used_gemini": False}
+        return {"answer": joined, "sources": passages, "used_gemini": False, "retrieval_mode": retrieval_mode}
 
 
 # ---------------------------------------------------------------------------

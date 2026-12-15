@@ -389,8 +389,12 @@ def _quality(rows):
             "missing_events": missing, "missing_event_manifest_hash": _digest(missing)}
 
 
-def validate_collection(collection, *, min_nonempty_code_ratio=0.2):
-    source = canonical_dividend_rows(collection.source_rows)
+def validate_collection(collection, *, min_nonempty_code_ratio=0.2, _precanonicalized: bool = False):
+    source = (
+        sorted(collection.source_rows, key=lambda r: r["event_id"])
+        if _precanonicalized
+        else canonical_dividend_rows(collection.source_rows)
+    )
     validate_pagination(collection.pagination, source, _precanonicalized=True)
     requested, nonempty, empty = set(collection.requested_codes), set(collection.nonempty_codes), set(collection.empty_codes)
     if requested != nonempty | empty or nonempty & empty:
@@ -404,7 +408,11 @@ def validate_collection(collection, *, min_nonempty_code_ratio=0.2):
         if row["stock_code"] in requested:
             (eligible if _eligible_at(row, cutoff) else deferred).append(row)
     del source
-    rows = canonical_dividend_rows(collection.rows)
+    rows = (
+        sorted(collection.rows, key=lambda r: r["event_id"])
+        if _precanonicalized
+        else canonical_dividend_rows(collection.rows)
+    )
     if rows != eligible:
         raise RuntimeError("DIVIDEND_ELIGIBLE_EVENT_SET_DIFFERS")
     del eligible
@@ -574,11 +582,15 @@ def replace_snapshot(engine, *, collection, evidence):
     return _replace_snapshot_from_box(engine, [collection], evidence=evidence)
 
 
-def _replace_snapshot_from_box(engine, collection_box, *, evidence):
+def _replace_snapshot_from_box(engine, collection_box, *, evidence, _validated_evidence: bool = False):
     collection = collection_box[0]
-    if evidence != validate_collection(collection):
+    if not _validated_evidence and evidence != validate_collection(collection):
         raise RuntimeError("DIVIDEND_COLLECTION_PROOF_DIFFERS")
-    rows = canonical_dividend_rows(collection.rows)
+    rows = (
+        list(collection.rows)
+        if _validated_evidence
+        else canonical_dividend_rows(collection.rows)
+    )
     manifest = {"schema": "probiga.dividend-source-snapshot.v1", "source_identity": SOURCE_IDENTITY,
                 "observed_at": collection.observed_at.isoformat(), "requested_codes": list(collection.requested_codes),
                 "empty_codes": list(collection.empty_codes), "pagination": collection.pagination,
@@ -735,7 +747,7 @@ def _validate_persisted_batch(connection, batch_id, evidence):
     del rows, source_rows
     gc.collect()
     if (manifest.get("source_identity") != SOURCE_IDENTITY or list(empty) != manifest["empty_codes"]
-        or validate_collection(replayed) != evidence):
+        or validate_collection(replayed, _precanonicalized=True) != evidence):
         raise RuntimeError("DIVIDEND_SNAPSHOT_SOURCE_ACCOUNTING_DIFFERS")
     return manifest
 
@@ -813,11 +825,16 @@ def run_sync(engine, *, now=None, provider=None):
     universe = load_authoritative_universe(engine, as_of=current.date().isoformat(), known_at=current)
     collection = collect_snapshot(universe.codes, provider=provider or EastmoneyDividendProvider(),
                                   as_of=universe.as_of, observed_at=current)
-    evidence = validate_collection(collection)
+    evidence = validate_collection(collection, _precanonicalized=True)
     pag_summary = pagination_summary(collection.pagination)
     collection_box = [collection]
     del collection
-    database = _replace_snapshot_from_box(engine, collection_box, evidence=evidence)
+    database = _replace_snapshot_from_box(
+        engine,
+        collection_box,
+        evidence=evidence,
+        _validated_evidence=True,
+    )
     return _receipt({"schema": RECEIPT_SCHEMA, "status": "PASS", "sync_date": universe.as_of,
                      "provider": PROVIDER_ID, "executor_owner": "linux_provider", "acquisition_status": "COMPLETE",
                      "source_quality": evidence["source_quality"], "collection": evidence, "database": database,

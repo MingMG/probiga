@@ -160,6 +160,110 @@
         <button class="btn primary" id="extSumBtn" style="margin-top:6px">Gemini AI 提炼 A股映射</button>
         <pre id="extAnswer">提交后生成中文要点与 A 股产业链映射。</pre>
       </section>
+
+      <section class="card">
+        <h2>Gemini 联网求证小作文 / 催化核验（Google Search）</h2>
+        <input id="rumorStock" placeholder="可选：相关标的或题材（如：300308 中际旭创 / 光模块）">
+        <textarea id="rumorClaim" rows="2" placeholder="粘贴待核验小作文、传闻或海外催化（也可点击上方未证实小作文自动填入）……"></textarea>
+        <button class="btn primary" id="verifyRumorBtn" style="margin-top:6px">联网检索核验真伪</button>
+        <pre id="rumorResult">提交后通过 Google Search 核验并返回结构化结论与信源链接。</pre>
+        <ul class="list" id="rumorCitations" style="max-height:110px"></ul>
+      </section>
+
+      <section class="card">
+        <h2>K 线截图 / 研报与公告 PDF 多模态解析</h2>
+        <input id="mediaFile" type="file" accept="image/png,image/jpeg,image/webp,application/pdf">
+        <input id="mediaPrompt" placeholder="可选：自定义关注点（如：重点看放量压力位与业绩指引）" style="margin-top:6px">
+        <button class="btn primary" id="analyzeMediaBtn" style="margin-top:6px">Gemini 多模态结构化解析</button>
+        <pre id="mediaResult">支持 PNG/JPG/WEBP 分时 K 线截图或 PDF 研报/公告（≤20MB）。</pre>
+      </section>
+
+      <section class="card">
+        <h2>Gemini 深度研报代理（Deep Research 后台任务）</h2>
+        <div class="form-row">
+          <input id="drTopic" placeholder="研究课题（如：人形机器人灵巧手产业链核心环节与 A 股映射）">
+          <select id="drAgent" style="width:118px;flex:0 0 auto">
+            <option value="deep-research-preview-04-2026">标准深度</option>
+            <option value="deep-research-max-preview-04-2026">Max 极致</option>
+          </select>
+        </div>
+        <div class="form-row" style="margin-top:6px">
+          <button class="btn primary" id="startDrBtn">发起后台深度研究</button>
+          <button class="btn" id="pollDrBtn" style="width:96px;flex:0 0 auto">刷新进度</button>
+        </div>
+        <ul class="list" id="drJobsList" style="max-height:110px"><li>暂无历史深度研报任务</li></ul>
+        <pre id="drReport">发起后将在后台多步联网研究，可随时点击任务或刷新进度查看完整研报。</pre>
+      </section>
+
+      <section class="card">
+        <h2>Gemini 流式多轮对话 + 本机工具调用（SSE）</h2>
+        <div class="form-row">
+          <input id="streamInput" placeholder="连续追问（自动调用知识库 / 催化日历 / 自选逻辑池）……">
+          <button class="btn primary" id="streamSendBtn" style="width:74px;flex:0 0 auto">发送</button>
+          <button class="btn" id="streamResetBtn" style="width:74px;flex:0 0 auto">新会话</button>
+        </div>
+        <pre id="streamOutput">支持打字机流式输出与多轮上下文记忆（previous_interaction_id）。</pre>
+      </section>
+
+      <section class="card">
+        <h2>路演 / 口述复盘语音转写入库（3.5 Transcribe）</h2>
+        <input id="audioFile" type="file" accept="audio/mpeg,audio/mp3,audio/wav,audio/webm,audio/ogg,audio/mp4,audio/m4a">
+        <div class="form-row" style="margin-top:6px">
+          <input id="audioKbTitle" placeholder="可选：保存至知识库的笔记标题">
+          <label style="display:flex;align-items:center;gap:4px;font-size:12px;color:var(--muted);white-space:nowrap">
+            <input id="audioSaveKb" type="checkbox" checked style="width:auto"> 自动入库
+          </label>
+        </div>
+        <button class="btn primary" id="transcribeBtn" style="margin-top:6px">转写语音并提炼</button>
+        <pre id="transcribeResult">支持 MP3/WAV/M4A/WEBM 录音（≤20MB），转写后可自动存入本地复盘知识库。</pre>
+      </section>
+
+      <section class="card">
+        <h2>早晚报双人播客音频（3.8 Multi-speaker TTS）</h2>
+        <input id="podcastTitle" placeholder="播客标题（如：2026-12-13 盘前早报双人播客）">
+        <textarea id="podcastText" rows="2" placeholder="粘贴今日早报/晚报核心要点，自动生成「主理人 + 交易员」双人对话音频……"></textarea>
+        <button class="btn primary" id="podcastBtn" style="margin-top:6px">生成双人播客音频</button>
+        <audio id="podcastAudio" controls style="width:100%;margin-top:6px" hidden></audio>
+        <pre id="podcastScript">生成后可直接在线播放 WAV 播客并查看双人对话脚本。</pre>
+      </section>
+
+      <section class="card">
+        <h2>观察池 / 公告批量校准打分（Decision 1 · 0 Token）</h2>
+        <textarea id="batchSignalsInput" rows="3" placeholder="每行一条：标的|公告或新闻内容&#10;300308 中际旭创|公司签署20亿元1.6T光模块大单&#10;600519 贵州茅台|公司发布日常高管人员变动公告"></textarea>
+        <button class="btn primary" id="batchScoreBtn" style="margin-top:6px">一次扫描批量打分排序</button>
+        <pre id="batchScoreResult">单次 API 调用并行校准多条公告的实质性概率、利好/利空方向与 0-4 级冲击度。</pre>
+      </section>
+
+      <section class="card">
+        <h2>盘中语音盯盘助手（Gemini 4 Live WebSocket）</h2>
+        <div class="form-row">
+          <button class="btn primary" id="liveConnectBtn">连接 Live 助手</button>
+          <button class="btn" id="liveDisconnectBtn" style="width:88px;flex:0 0 auto">断开</button>
+        </div>
+        <div class="form-row" style="margin-top:6px">
+          <input id="liveTextInput" placeholder="连接后可输入实时指令或发送语音问题……">
+          <button class="btn" id="liveSendBtn" style="width:74px;flex:0 0 auto">发送</button>
+        </div>
+        <pre id="liveStatus">点击「连接 Live 助手」获取一次性临时令牌并建立低延迟双向会话（需付费层 API Key）。</pre>
+      </section>
+
+      <section class="card">
+        <h2>复盘信息图 / 分层 SVG 生成（Nano Banana 3）</h2>
+        <div class="form-row">
+          <select id="infoTask" style="width:128px;flex:0 0 auto">
+            <option value="image">2K 高清信息图</option>
+            <option value="svg_layering">可编辑分层 SVG</option>
+          </select>
+          <select id="infoRatio" style="width:86px;flex:0 0 auto">
+            <option value="16:9">16:9</option>
+            <option value="4:3">4:3</option>
+            <option value="1:1">1:1</option>
+          </select>
+        </div>
+        <textarea id="infoPrompt" rows="2" placeholder="描述需要生成的复盘信息图或产业链图谱（如：A股算力光模块上中下游核心环节关系图，深色金融研报风格）……"></textarea>
+        <button class="btn primary" id="infoGenBtn" style="margin-top:6px">生成复盘信息图</button>
+        <div id="infoPreview" style="margin-top:6px"></div>
+      </section>
     </div>
   </div>
   <script>
@@ -294,7 +398,16 @@
         (rad.current_mainlines || []).forEach(function (m) { mountClickableTheme('ok', '当前主线', m); });
         (rad.emerging_candidates || []).forEach(function (e) { mountClickableTheme('', '潜在新主线', e); });
         (rad.rumor_watch || []).forEach(function (rm) {
-          var li = el('li'); li.appendChild(el('span', 'tag rumor', '未证实小作文')); li.appendChild(document.createTextNode(rm.title + '（' + rm.tape_resonance + '）')); ml.appendChild(li);
+          var li = el('li');
+          li.style.cursor = 'pointer';
+          li.title = '点击填入下方 Gemini 联网求证器';
+          li.appendChild(el('span', 'tag rumor', '未证实小作文'));
+          li.appendChild(document.createTextNode(rm.title + '（' + rm.tape_resonance + '）'));
+          li.addEventListener('click', function () {
+            var box = document.getElementById('rumorClaim');
+            if (box) { box.value = rm.title || ''; box.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
+          });
+          ml.appendChild(li);
         });
         if (!ml.children.length) ml.appendChild(el('li', '', '暂无新增主线或小作文线索'));
 
@@ -379,7 +492,10 @@
       var q = document.getElementById('kbAsk').value.trim(); if (!q) return;
       document.getElementById('kbAnswer').textContent = '正在检索个人知识库并推演……';
       api('/api/market-pulse/knowledge/ask', { method: 'POST', body: JSON.stringify({ question: q, use_gemini: true }) })
-        .then(function (r) { document.getElementById('kbAnswer').textContent = r.answer; })
+        .then(function (r) {
+          var modeLabel = r.retrieval_mode === 'semantic' ? '[语义向量检索]' : '[词法检索]';
+          document.getElementById('kbAnswer').textContent = modeLabel + '\n' + r.answer;
+        })
         .catch(function (err) { document.getElementById('kbAnswer').textContent = '提问失败：' + err.message; });
     });
     document.getElementById('extSumBtn').addEventListener('click', function () {
@@ -389,6 +505,302 @@
         .then(function (r) { document.getElementById('extAnswer').textContent = (r.result || {}).summary || '—'; })
         .catch(function (err) { document.getElementById('extAnswer').textContent = '摘要失败：' + err.message; });
     });
+
+    document.getElementById('verifyRumorBtn').addEventListener('click', function () {
+      var claim = document.getElementById('rumorClaim').value.trim(); if (!claim) return;
+      var out = document.getElementById('rumorResult');
+      var cites = document.getElementById('rumorCitations');
+      out.textContent = '正在调用 Google Search 联网核验……';
+      cites.textContent = '';
+      api('/api/market-pulse/verify-rumor', {
+        method: 'POST',
+        body: JSON.stringify({ claim: claim, stock_label: document.getElementById('rumorStock').value.trim() || null })
+      }).then(function (r) {
+        var d = r.result || {};
+        var lines = [
+          '核验结论：' + (d.verdict || '—') + '（状态：' + (d.official_check || '—') + '｜置信度：' + Math.round((d.confidence || 0) * 100) + '%）',
+          '摘要：' + (d.summary || '—'),
+          '关键事实：' + ((d.key_facts || []).length ? '\n- ' + d.key_facts.join('\n- ') : '暂无'),
+          '证伪/失效风险：' + (d.invalidation_risk || '—'),
+          '关联标的：' + ((d.related_tickers || []).join('、') || '—')
+        ];
+        out.textContent = lines.join('\n');
+        (d.citations || []).forEach(function (c) {
+          var li = el('li');
+          var a = el('a', '', c.title || c.url);
+          a.href = c.url; a.target = '_blank'; a.rel = 'noopener noreferrer'; a.style.color = '#60a5fa';
+          li.appendChild(a);
+          cites.appendChild(li);
+        });
+      }).catch(function (err) { out.textContent = '核验失败：' + err.message; });
+    });
+
+    document.getElementById('analyzeMediaBtn').addEventListener('click', function () {
+      var fileInput = document.getElementById('mediaFile');
+      var file = fileInput && fileInput.files && fileInput.files[0];
+      var out = document.getElementById('mediaResult');
+      if (!file) { out.textContent = '请先选择图片（PNG/JPG/WEBP）或 PDF 文件。'; return; }
+      out.textContent = '正在读取并调用 Gemini 多模态解析……';
+      var reader = new FileReader();
+      reader.onload = function () {
+        api('/api/market-pulse/analyze-media', {
+          method: 'POST',
+          body: JSON.stringify({
+            data_base64: String(reader.result || ''),
+            mime_type: file.type || 'application/octet-stream',
+            filename: file.name,
+            prompt: document.getElementById('mediaPrompt').value.trim() || null
+          })
+        }).then(function (r) {
+          var d = r.result || {};
+          var lines = [
+            '【' + (d.media_kind || 'other') + '】' + (d.headline || '—'),
+            '核心催化：' + ((d.core_catalysts || []).join('；') || '—'),
+            '量价/财务信号：' + ((d.financial_or_price_signals || []).join('；') || '—'),
+            '风险与失效条件：' + ((d.risk_and_invalidation || []).join('；') || '—'),
+            '提及标的：' + ((d.mentioned_tickers || []).join('、') || '—'),
+            '综合结论：' + (d.actionable_summary || '—')
+          ];
+          out.textContent = lines.join('\n');
+        }).catch(function (err) { out.textContent = '解析失败：' + err.message; });
+      };
+      reader.readAsDataURL(file);
+    });
+
+    var activeDrId = null;
+    function renderDrJob(job) {
+      if (!job) return;
+      activeDrId = job.interaction_id;
+      var lines = ['任务：' + (job.topic || job.interaction_id), '状态：' + (job.status || 'unknown') + '｜代理：' + (job.agent || '—')];
+      if (job.error) lines.push('错误：' + job.error);
+      if (job.report) lines.push('\n' + job.report);
+      if (job.citations && job.citations.length) {
+        lines.push('\n参考信源：\n' + job.citations.map(function (c) { return '- ' + (c.title || c.url) + ' (' + c.url + ')'; }).join('\n'));
+      }
+      document.getElementById('drReport').textContent = lines.join('\n');
+    }
+    function loadDrJobs() {
+      api('/api/ai-bridge/deep-research').then(function (r) {
+        var list = document.getElementById('drJobsList'); list.textContent = '';
+        (r.jobs || []).slice(0, 8).forEach(function (j) {
+          var li = el('li'); li.style.cursor = 'pointer';
+          li.appendChild(el('span', 'tag ' + (j.status === 'completed' ? 'ok' : ''), j.status || '—'));
+          li.appendChild(document.createTextNode((j.topic || j.interaction_id).slice(0, 48)));
+          li.addEventListener('click', function () {
+            activeDrId = j.interaction_id;
+            if (j.report) { renderDrJob(j); } else { pollActiveDr(); }
+          });
+          list.appendChild(li);
+        });
+        if (!list.children.length) list.appendChild(el('li', '', '暂无历史深度研报任务'));
+      }).catch(function () {});
+    }
+    function pollActiveDr() {
+      if (!activeDrId) { loadDrJobs(); return; }
+      document.getElementById('drReport').textContent = '正在查询 Deep Research 进度 (' + activeDrId + ')……';
+      api('/api/ai-bridge/deep-research/' + encodeURIComponent(activeDrId))
+        .then(function (r) { renderDrJob(r.job); loadDrJobs(); })
+        .catch(function (err) { document.getElementById('drReport').textContent = '查询失败：' + err.message; });
+    }
+    document.getElementById('startDrBtn').addEventListener('click', function () {
+      var topic = document.getElementById('drTopic').value.trim(); if (!topic) return;
+      document.getElementById('drReport').textContent = '正在发起 Gemini Deep Research 后台任务……';
+      api('/api/ai-bridge/deep-research', {
+        method: 'POST',
+        body: JSON.stringify({ topic: topic, agent: document.getElementById('drAgent').value })
+      }).then(function (r) {
+        renderDrJob(r.job);
+        loadDrJobs();
+      }).catch(function (err) { document.getElementById('drReport').textContent = '发起失败：' + err.message; });
+    });
+    document.getElementById('pollDrBtn').addEventListener('click', pollActiveDr);
+
+    var streamPrevId = null;
+    document.getElementById('streamResetBtn').addEventListener('click', function () {
+      streamPrevId = null;
+      document.getElementById('streamOutput').textContent = '已重置多轮会话上下文。';
+    });
+    document.getElementById('streamSendBtn').addEventListener('click', function () {
+      var q = document.getElementById('streamInput').value.trim(); if (!q) return;
+      var out = document.getElementById('streamOutput');
+      out.textContent = '正在流式连接 Gemini……\n';
+      fetch('/api/ai-bridge/gemini/stream', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ question: q, previous_interaction_id: streamPrevId, enable_tools: true })
+      }).then(function (resp) {
+        if (!resp.ok || !resp.body) throw new Error('HTTP ' + resp.status);
+        out.textContent = '';
+        var reader = resp.body.getReader();
+        var decoder = new TextDecoder();
+        var buf = '';
+        function pump() {
+          return reader.read().then(function (step) {
+            if (step.done) return;
+            buf += decoder.decode(step.value, { stream: true });
+            var parts = buf.split('\n\n');
+            buf = parts.pop() || '';
+            parts.forEach(function (chunk) {
+              var line = chunk.trim();
+              if (!line.startsWith('data:')) return;
+              try {
+                var ev = JSON.parse(line.slice(5).trim());
+                if (ev.type === 'tool_call') out.textContent += '[调用本机工具: ' + ev.name + ']\n';
+                else if (ev.type === 'delta') out.textContent += ev.text;
+                else if (ev.type === 'done' && ev.interaction_id) streamPrevId = ev.interaction_id;
+                else if (ev.type === 'error') out.textContent += '\n[错误] ' + ev.detail;
+              } catch (e) {}
+            });
+            return pump();
+          });
+        }
+        return pump();
+      }).catch(function (err) { out.textContent = '流式对话失败：' + err.message; });
+    });
+
+    document.getElementById('transcribeBtn').addEventListener('click', function () {
+      var fileInput = document.getElementById('audioFile');
+      var file = fileInput && fileInput.files && fileInput.files[0];
+      var out = document.getElementById('transcribeResult');
+      if (!file) { out.textContent = '请先选择音频文件（MP3/WAV/M4A/WEBM）。'; return; }
+      out.textContent = '正在调用 Gemini 3.5 Transcribe 转写语音……';
+      var reader = new FileReader();
+      reader.onload = function () {
+        api('/api/market-pulse/transcribe-audio', {
+          method: 'POST',
+          body: JSON.stringify({
+            data_base64: String(reader.result || ''),
+            mime_type: file.type || 'audio/mpeg',
+            save_to_kb: document.getElementById('audioSaveKb').checked,
+            kb_title: document.getElementById('audioKbTitle').value.trim() || null
+          })
+        }).then(function (r) {
+          var prefix = r.saved_doc ? '【已存入知识库：' + r.saved_doc.doc_id + '】\n' : '';
+          out.textContent = prefix + ((r.result || {}).transcript || '—');
+        }).catch(function (err) { out.textContent = '语音转写失败：' + err.message; });
+      };
+      reader.readAsDataURL(file);
+    });
+
+    document.getElementById('podcastBtn').addEventListener('click', function () {
+      var txt = document.getElementById('podcastText').value.trim(); if (!txt) return;
+      var out = document.getElementById('podcastScript');
+      var audioEl = document.getElementById('podcastAudio');
+      audioEl.hidden = true;
+      out.textContent = '正在编写双人播客脚本并合成 3.8 TTS 音频……';
+      api('/api/market-pulse/briefing-podcast', {
+        method: 'POST',
+        body: JSON.stringify({
+          briefing_text: txt,
+          title: document.getElementById('podcastTitle').value.trim() || 'A股每日简报'
+        })
+      }).then(function (r) {
+        var scriptLines = (r.turns || []).map(function (t) { return t.speaker + '：' + t.text; });
+        out.textContent = scriptLines.join('\n\n') || '—';
+        if (r.audio && r.audio.audio_base64) {
+          audioEl.src = 'data:' + (r.audio.mime_type || 'audio/wav') + ';base64,' + r.audio.audio_base64;
+          audioEl.hidden = false;
+        }
+      }).catch(function (err) { out.textContent = '播客生成失败：' + err.message; });
+    });
+
+    document.getElementById('batchScoreBtn').addEventListener('click', function () {
+      var raw = document.getElementById('batchSignalsInput').value.trim(); if (!raw) return;
+      var items = raw.split(/\r?\n/).map(function (line, idx) {
+        var parts = line.split('|');
+        if (parts.length >= 2) return { id: 'sig_' + (idx + 1), label: parts[0].trim(), text: parts.slice(1).join('|').trim() };
+        return { id: 'sig_' + (idx + 1), label: '条目' + (idx + 1), text: line.trim() };
+      }).filter(function (x) { return x.text.length >= 2; });
+      if (!items.length) return;
+      var out = document.getElementById('batchScoreResult');
+      out.textContent = '正在通过 Gemini Decision 1 并行校准 ' + items.length + ' 条信号……';
+      api('/api/ai-bridge/decisions/batch-score', { method: 'POST', body: JSON.stringify({ items: items }) })
+        .then(function (r) {
+          var rows = ((r.batch || {}).results || []).map(function (x) {
+            return '[冲击 ' + x.impact_level + '/4 | ' + x.sentiment + ' | 实质概率 ' + Math.round(x.is_material_prob * 100) + '%] ' + x.label;
+          });
+          out.textContent = rows.join('\n') || '—';
+        }).catch(function (err) { out.textContent = '批量打分失败：' + err.message; });
+    });
+
+    var liveWs = null;
+    document.getElementById('liveDisconnectBtn').addEventListener('click', function () {
+      if (liveWs) { try { liveWs.close(1000, 'user disconnect'); } catch (e) {} liveWs = null; }
+      document.getElementById('liveStatus').textContent = 'Live 会话已断开。';
+    });
+    document.getElementById('liveConnectBtn').addEventListener('click', function () {
+      var out = document.getElementById('liveStatus');
+      if (liveWs) { try { liveWs.close(); } catch (e) {} liveWs = null; }
+      out.textContent = '正在申请 Gemini 4 Live 临时令牌……';
+      api('/api/ai-bridge/live/token', { method: 'POST', body: JSON.stringify({ expire_minutes: 30 }) })
+        .then(function (r) {
+          var live = r.live || {};
+          liveWs = new WebSocket(live.ws_url);
+          liveWs.onopen = function () {
+            liveWs.send(JSON.stringify({
+              setup: {
+                model: 'models/' + (live.model || 'gemini-4-live'),
+                generationConfig: { responseModalities: ['AUDIO'] },
+                outputAudioTranscription: {},
+                systemInstruction: { parts: [{ text: '你是 ProBigA 盘中语音盯盘助手，回答简洁干练，不做武断涨跌承诺。' }] }
+              }
+            }));
+            out.textContent = '已连接 ' + (live.model || 'gemini-4-live') + '（令牌有效期至 ' + (live.expires_at || '—') + '）。\n可输入消息发送实时对话；闲置超过 120 秒会自动关闭。';
+          };
+          liveWs.onmessage = function (evt) {
+            try {
+              var msg = JSON.parse(evt.data);
+              var sc = msg.serverContent || {};
+              if (sc.outputTranscription && sc.outputTranscription.text) {
+                out.textContent += '\n[Live] ' + sc.outputTranscription.text;
+              }
+            } catch (e) {}
+          };
+          liveWs.onclose = function (evt) { out.textContent += '\n[会话已关闭 code=' + evt.code + ']'; liveWs = null; };
+          liveWs.onerror = function () { out.textContent += '\n[WebSocket 连接异常]'; };
+        }).catch(function (err) { out.textContent = '申请 Live 令牌失败：' + err.message; });
+    });
+    document.getElementById('liveSendBtn').addEventListener('click', function () {
+      var txt = document.getElementById('liveTextInput').value.trim();
+      if (!txt || !liveWs || liveWs.readyState !== 1) return;
+      liveWs.send(JSON.stringify({ realtimeInput: { text: txt } }));
+      document.getElementById('liveStatus').textContent += '\n[我] ' + txt;
+      document.getElementById('liveTextInput').value = '';
+    });
+
+    document.getElementById('infoGenBtn').addEventListener('click', function () {
+      var prompt = document.getElementById('infoPrompt').value.trim(); if (!prompt) return;
+      var box = document.getElementById('infoPreview');
+      box.textContent = '正在调用 Nano Banana 3 生成信息图（最长可能需要 1~3 分钟）……';
+      api('/api/market-pulse/generate-infographic', {
+        method: 'POST',
+        body: JSON.stringify({
+          prompt: prompt,
+          task: document.getElementById('infoTask').value,
+          aspect_ratio: document.getElementById('infoRatio').value,
+          image_size: '2K'
+        })
+      }).then(function (r) {
+        var d = r.result || {};
+        box.textContent = '';
+        if (d.image_base64) {
+          var img = document.createElement('img');
+          img.src = 'data:' + (d.mime_type || 'image/png') + ';base64,' + d.image_base64;
+          img.style.cssText = 'width:100%;border-radius:8px;border:1px solid var(--border)';
+          box.appendChild(img);
+        }
+        if (d.svg_text) {
+          var blob = new Blob([d.svg_text], { type: 'image/svg+xml' });
+          var a = el('a', 'btn', '下载可编辑分层 SVG');
+          a.href = URL.createObjectURL(blob);
+          a.download = 'probiga_infographic.svg';
+          a.style.cssText = 'display:inline-block;margin-top:6px;text-decoration:none';
+          box.appendChild(a);
+        }
+      }).catch(function (err) { box.textContent = '生成失败：' + err.message; });
+    });
+    loadDrJobs();
     loadAll();
   })();
   </script>

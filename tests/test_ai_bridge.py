@@ -539,3 +539,104 @@ def test_load_latest_quotes_map_batches_recent_klines_without_n_plus_1(tmp_path)
     assert quotes["300115"]["pre_close"] == 10.0
     assert quotes["159915"]["data_source"] == "sm_etf_kline"
     assert len(kline_queries) == 2  # 1 batched stock query + 1 batched ETF query (no N+1)
+
+
+def test_gemini_deep_research_endpoints(monkeypatch, tmp_path):
+    client, engine = _client(monkeypatch, tmp_path)
+    try:
+        assert is_admin_protected_path("/api/ai-bridge/deep-research", "POST") is True
+        monkeypatch.setattr(
+            "server.api.routers.ai_bridge.start_deep_research",
+            lambda topic, agent=None: {
+                "interaction_id": "int_dr_test",
+                "agent": agent or "deep-research-preview-04-2026",
+                "topic": topic,
+                "status": "in_progress",
+            },
+        )
+        monkeypatch.setattr(
+            "server.api.routers.ai_bridge.list_deep_research_jobs",
+            lambda limit=15: [{"interaction_id": "int_dr_test", "topic": "光模块产业链", "status": "in_progress"}],
+        )
+        monkeypatch.setattr(
+            "server.api.routers.ai_bridge.get_deep_research_status",
+            lambda iid: {
+                "interaction_id": iid,
+                "status": "completed",
+                "report": "光模块 1.6T 景气度延续。",
+                "citations": [{"title": "研报", "url": "https://example.com/opt"}],
+            },
+        )
+
+        r_start = client.post("/api/ai-bridge/deep-research", json={"topic": "光模块产业链研究"})
+        assert r_start.status_code == 202
+        assert r_start.json()["job"]["interaction_id"] == "int_dr_test"
+
+        r_list = client.get("/api/ai-bridge/deep-research")
+        assert r_list.status_code == 200
+        assert len(r_list.json()["jobs"]) == 1
+
+        r_poll = client.get("/api/ai-bridge/deep-research/int_dr_test")
+        assert r_poll.status_code == 200
+        assert r_poll.json()["job"]["status"] == "completed"
+        assert "1.6T" in r_poll.json()["job"]["report"]
+    finally:
+        client.close()
+        engine.dispose()
+        get_settings.cache_clear()
+
+
+def test_gemini_stream_batch_decision_and_live_token_endpoints(monkeypatch, tmp_path):
+    client, engine = _client(monkeypatch, tmp_path)
+    try:
+        assert is_admin_protected_path("/api/ai-bridge/gemini/stream", "POST") is True
+        assert is_admin_protected_path("/api/ai-bridge/decisions/batch-score", "POST") is True
+        assert is_admin_protected_path("/api/ai-bridge/live/token", "POST") is True
+
+        monkeypatch.setattr("server.api.routers.ai_bridge.is_gemini_configured", lambda: True)
+        monkeypatch.setattr(
+            "server.api.routers.ai_bridge.stream_text_with_tools",
+            lambda *args, **kwargs: iter(
+                [
+                    {"type": "tool_call", "name": "get_upcoming_calendar", "arguments": {}},
+                    {"type": "delta", "text": "流式回答完成"},
+                    {"type": "done", "interaction_id": "int_s1", "model": "gemini-4-hydrogen", "text": "流式回答完成"},
+                ]
+            ),
+        )
+        r_stream = client.post("/api/ai-bridge/gemini/stream", json={"question": "看看催化日历"})
+        assert r_stream.status_code == 200
+        assert "流式回答完成" in r_stream.text
+        assert "int_s1" in r_stream.text
+
+        monkeypatch.setattr(
+            "server.api.routers.ai_bridge.batch_score_signals",
+            lambda items, model=None: {
+                "model": "gemini-decision-1",
+                "count": len(items),
+                "results": [{"id": items[0]["id"], "label": items[0]["label"], "impact_level": 3, "sentiment": "positive", "is_material_prob": 0.9}],
+            },
+        )
+        r_batch = client.post(
+            "/api/ai-bridge/decisions/batch-score",
+            json={"items": [{"id": "300308", "label": "中际旭创", "text": "签署20亿元光模块大单"}]},
+        )
+        assert r_batch.status_code == 200
+        assert r_batch.json()["batch"]["results"][0]["impact_level"] == 3
+
+        monkeypatch.setattr(
+            "server.api.routers.ai_bridge.create_live_ephemeral_token",
+            lambda model=None, expire_minutes=30: {
+                "model": "gemini-4-live",
+                "token": "auth_tokens/demo",
+                "ws_url": "wss://generativelanguage.googleapis.com/ws/demo?access_token=auth_tokens/demo",
+                "expires_at": "2026-12-13T14:00:00Z",
+            },
+        )
+        r_live = client.post("/api/ai-bridge/live/token", json={"expire_minutes": 15})
+        assert r_live.status_code == 200
+        assert r_live.json()["live"]["model"] == "gemini-4-live"
+    finally:
+        client.close()
+        engine.dispose()
+        get_settings.cache_clear()

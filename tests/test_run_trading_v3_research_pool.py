@@ -428,3 +428,32 @@ def test_research_api_keeps_projection_separate_from_formal_pool(monkeypatch):
     result = trading_v3.research_stock_pool(target)
     assert result["trade_date"] == target.isoformat()
     assert result["workflow"]["status"] == "WAITING_FOR_DATA"
+
+
+def test_research_pool_workflow_omits_stale_or_disabled_next_retry_at(monkeypatch):
+    from sqlalchemy import create_engine, text
+    from server.api.routers import trading_v3
+
+    eng = create_engine("sqlite:///:memory:")
+    with eng.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE st_scheduled_tasks ("
+            "id INTEGER PRIMARY KEY, task_type TEXT, enabled INTEGER, "
+            "last_triggered_at TIMESTAMP, last_run_status TEXT, last_run_output TEXT)"
+        ))
+        conn.execute(text(
+            "INSERT INTO st_scheduled_tasks VALUES "
+            "(1, 'trading_v3_research_pool', 1, '2026-09-14 18:00:00', 'failed', '{\"reason_code\":\"DATA_BLOCKED\"}')"
+        ))
+
+    monkeypatch.setattr(trading_v3, "get_engine", lambda: eng)
+    stale_wf = trading_v3._research_pool_workflow(date(2026, 12, 15), {"pool_readable": False, "status": "MISSING"})
+    assert stale_wf["next_retry_at"] is None
+    assert stale_wf["reason_code"] == "DATA_BLOCKED"
+
+    with eng.begin() as conn:
+        conn.execute(text("UPDATE st_scheduled_tasks SET enabled = 0 WHERE id = 1"))
+    disabled_wf = trading_v3._research_pool_workflow(date(2026, 12, 15), {"pool_readable": False, "status": "MISSING"})
+    assert disabled_wf["next_retry_at"] is None
+    assert disabled_wf["reason_code"] == "RESEARCH_POOL_TASK_DISABLED"
+    eng.dispose()

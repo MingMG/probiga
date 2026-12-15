@@ -88,14 +88,17 @@ router = APIRouter()
 
 _DEFAULT_BUILD_STRATEGY_CENTER_SNAPSHOT = build_strategy_center_snapshot
 _SNAPSHOT_CACHE: OrderedDict[tuple[Any, ...], tuple[float, dict[str, Any]]] = OrderedDict()
+_LAST_GOOD_SNAPSHOT: OrderedDict[tuple[str, int], tuple[float, dict[str, Any]]] = OrderedDict()
 _SNAPSHOT_CACHE_LOCK = threading.Lock()
 _SNAPSHOT_CACHE_TTL_SECONDS = 60.0
+_SNAPSHOT_STALE_FALLBACK_SECONDS = 300.0
 _SNAPSHOT_CACHE_MAX_ENTRIES = 16
 
 
 def _invalidate_snapshot_cache() -> None:
     with _SNAPSHOT_CACHE_LOCK:
         _SNAPSHOT_CACHE.clear()
+        _LAST_GOOD_SNAPSHOT.clear()
 
 
 def _snapshot_cache_stamp() -> tuple[Any, ...] | None:
@@ -127,11 +130,26 @@ def _snapshot_cache_stamp() -> tuple[Any, ...] | None:
 def _cached_strategy_center_snapshot(trade_date: str = "", limit: int = 200) -> dict[str, Any]:
     if build_strategy_center_snapshot is not _DEFAULT_BUILD_STRATEGY_CENTER_SNAPSHOT:
         return build_strategy_center_snapshot(trade_date, limit)
+    base_key = (str(trade_date or "").strip(), int(limit))
     stamp = _snapshot_cache_stamp()
-    if stamp is None:
-        return build_strategy_center_snapshot(trade_date, limit)
-    key = (str(trade_date or "").strip(), int(limit), stamp)
     now = time.monotonic()
+    if stamp is None:
+        # When MySQL is busy and the 2s stamp probe times out, serve a recent
+        # cached snapshot instead of stampeding full queries into a busy DB.
+        with _SNAPSHOT_CACHE_LOCK:
+            fallback = _LAST_GOOD_SNAPSHOT.get(base_key)
+            if fallback is not None and (now - fallback[0]) <= _SNAPSHOT_STALE_FALLBACK_SECONDS:
+                _LAST_GOOD_SNAPSHOT.move_to_end(base_key)
+                return copy.deepcopy(fallback[1])
+        snapshot = build_strategy_center_snapshot(trade_date, limit)
+        if isinstance(snapshot, dict) and snapshot.get("status") == "ok":
+            with _SNAPSHOT_CACHE_LOCK:
+                _LAST_GOOD_SNAPSHOT[base_key] = (time.monotonic(), copy.deepcopy(snapshot))
+                _LAST_GOOD_SNAPSHOT.move_to_end(base_key)
+                while len(_LAST_GOOD_SNAPSHOT) > _SNAPSHOT_CACHE_MAX_ENTRIES:
+                    _LAST_GOOD_SNAPSHOT.popitem(last=False)
+        return snapshot
+    key = (*base_key, stamp)
     with _SNAPSHOT_CACHE_LOCK:
         cached = _SNAPSHOT_CACHE.get(key)
         if cached is not None and (now - cached[0]) <= _SNAPSHOT_CACHE_TTL_SECONDS:
@@ -139,11 +157,16 @@ def _cached_strategy_center_snapshot(trade_date: str = "", limit: int = 200) -> 
             return copy.deepcopy(cached[1])
     snapshot = build_strategy_center_snapshot(trade_date, limit)
     if isinstance(snapshot, dict) and snapshot.get("status") == "ok":
+        ts = time.monotonic()
         with _SNAPSHOT_CACHE_LOCK:
-            _SNAPSHOT_CACHE[key] = (time.monotonic(), copy.deepcopy(snapshot))
+            _SNAPSHOT_CACHE[key] = (ts, copy.deepcopy(snapshot))
             _SNAPSHOT_CACHE.move_to_end(key)
             while len(_SNAPSHOT_CACHE) > _SNAPSHOT_CACHE_MAX_ENTRIES:
                 _SNAPSHOT_CACHE.popitem(last=False)
+            _LAST_GOOD_SNAPSHOT[base_key] = (ts, copy.deepcopy(snapshot))
+            _LAST_GOOD_SNAPSHOT.move_to_end(base_key)
+            while len(_LAST_GOOD_SNAPSHOT) > _SNAPSHOT_CACHE_MAX_ENTRIES:
+                _LAST_GOOD_SNAPSHOT.popitem(last=False)
     return snapshot
 
 
