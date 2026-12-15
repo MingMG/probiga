@@ -15,7 +15,7 @@ from sqlalchemy import bindparam, text
 
 from server.common.batch_db import routed_read_engine
 
-_QUERY_MS = 12000
+_QUERY_MS = 6000
 _MIN_NET_BUY_CNY = 5_000_000.0
 _MIN_STAT_SAMPLES = 3
 _MAX_SAMPLES_PER_SEAT = 50
@@ -192,24 +192,34 @@ def compute_seat_90d_stats(
 
     kline_map: dict[tuple[str, str], tuple[float, float]] = {}
     if needed_next_pairs:
-        pairs_list = sorted(needed_next_pairs)
+        codes_by_date: dict[str, set[str]] = {}
+        for c_val, d_val in needed_next_pairs:
+            codes_by_date.setdefault(d_val, set()).add(c_val)
+        unique_codes = sorted({c_val for c_val, _ in needed_next_pairs})
+        unique_dates = sorted(codes_by_date)
         probe_sql = text("SELECT 1 FROM sm_stock_kline LIMIT 1")
         with routed_read_engine(probe_sql, engine).connect() as kconn:
-            for idx in range(0, len(pairs_list), 100):
-                chunk = pairs_list[idx:idx + 100]
-                clauses = " OR ".join(f"(stock_code=:c{i} AND k_type=1 AND adjust_type=0 AND trade_date=:d{i})" for i in range(len(chunk)))
-                params: dict[str, Any] = {}
-                for i, (c_val, d_val) in enumerate(chunk):
-                    params[f"c{i}"] = c_val
-                    params[f"d{i}"] = d_val
+            for idx in range(0, len(unique_codes), 50):
+                code_chunk = unique_codes[idx:idx + 50]
+                code_set = set(code_chunk)
+                chunk_dates = [d_val for d_val in unique_dates if codes_by_date[d_val] & code_set]
+                if not chunk_dates:
+                    continue
                 k_sql = text(
                     f"SELECT /*+ MAX_EXECUTION_TIME({_QUERY_MS}) */ stock_code, trade_date, open, close, pre_close "
-                    f"FROM sm_stock_kline FORCE INDEX (uk_sm_stock_kline_business) WHERE {clauses}"
+                    "FROM sm_stock_kline FORCE INDEX (uk_sm_stock_kline_business) "
+                    "WHERE stock_code IN :codes AND k_type=1 AND adjust_type=0 AND trade_date IN :dates"
+                ).bindparams(
+                    bindparam("codes", expanding=True),
+                    bindparam("dates", expanding=True),
                 )
-                for kr in kconn.execute(k_sql, params).mappings():
+                for kr in kconn.execute(k_sql, {"codes": code_chunk, "dates": chunk_dates}).mappings():
+                    key = (str(kr["stock_code"]), _day(kr["trade_date"]))
+                    if key not in needed_next_pairs:
+                        continue
                     o, c_val, p = _num(kr.get("open")), _num(kr.get("close")), _num(kr.get("pre_close"))
                     if o and c_val and p and p > 0:
-                        kline_map[(str(kr["stock_code"]), _day(kr["trade_date"]))] = (
+                        kline_map[key] = (
                             (o / p - 1.0) * 100.0,
                             (c_val / p - 1.0) * 100.0,
                         )

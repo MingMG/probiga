@@ -223,6 +223,42 @@ def _load_day_snapshots(engine: Engine, review_date: str) -> list[dict[str, Any]
         "FROM sm_stock_snapshot WHERE trade_date = :d",
         {"d": review_date},
     )
+    if not rows:
+        # daily_review may run before stock_snapshot_daily (18:25) finishes;
+        # fall back to the already-verified same-day K-line + flow + industry tables.
+        from server.common.batch_db import routed_read_engine
+
+        kline_sql = (
+            f"SELECT {_hint(engine, 10000)}"
+            "stock_code, short_name, open, high, low, close, pre_close, change_pct, "
+            "volume, amount, turnover_ratio "
+            "FROM sm_stock_kline WHERE trade_date = :d AND k_type = 1 AND adjust_type = 0"
+        )
+        rows = _safe_rows(routed_read_engine(kline_sql, engine), kline_sql, {"d": review_date})
+        if rows:
+            flow_rows = _safe_rows(
+                engine,
+                f"SELECT {_hint(engine, 6000)}"
+                "stock_code, main_net_inflow, max_net_inflow, lg_net_inflow "
+                "FROM sm_stock_capital_flow_daily WHERE trade_date = :d",
+                {"d": review_date},
+            )
+            flow_by_code = {str(r.get("stock_code") or "").strip().zfill(6): r for r in flow_rows}
+            ind_rows = _safe_rows(
+                engine,
+                f"SELECT {_hint(engine, 4000)}"
+                "stock_code, industry_name FROM si_industry_sw WHERE industry_type = '申万一级'",
+            )
+            ind_by_code = {str(r.get("stock_code") or "").strip().zfill(6): str(r.get("industry_name") or "").strip() for r in ind_rows}
+            for r in rows:
+                c = str(r.get("stock_code") or "").strip().zfill(6)
+                fl = flow_by_code.get(c)
+                if fl:
+                    r["main_net_inflow"] = fl.get("main_net_inflow")
+                    r["max_net_inflow"] = fl.get("max_net_inflow")
+                    r["lg_net_inflow"] = fl.get("lg_net_inflow")
+                if c in ind_by_code and not r.get("industry"):
+                    r["industry"] = ind_by_code[c]
     cleaned: list[dict[str, Any]] = []
     for r in rows:
         code = str(r.get("stock_code") or "").strip().zfill(6)
