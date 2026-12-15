@@ -218,3 +218,197 @@ def test_classify_theme_leaders_and_ebb_red_warning():
     assert res["ebb_alert"]["level"] == "RED"
     assert "退潮警告" in res["ebb_alert"]["badge"]
     assert len(res["ebb_alert"]["triggers"]) >= 3
+
+
+def test_semantic_knowledge_base_caching_and_new_pulse_gemini_endpoints(monkeypatch, tmp_path):
+    import base64
+    from types import SimpleNamespace
+    from server.common.knowledge_base import save_knowledge_doc, search_knowledge_base
+
+    kb_dir = tmp_path / "kb"
+    save_knowledge_doc("周期退潮笔记", "高位接力资金分歧加剧时，应优先控制回撤并等待新主线试错。", kb_dir=kb_dir)
+    save_knowledge_doc("硬件放量笔记", "光通信与算力硬件在 20 日均线附近缩量企稳后放量反包。", kb_dir=kb_dir)
+
+    embed_calls: list[list[str]] = []
+
+    class _FakeModels:
+        def embed_content(self, **kwargs):
+            contents = kwargs["contents"]
+            embed_calls.append(contents)
+            vecs = []
+            for item in contents:
+                if "退潮" in item or "分歧" in item or "冰点" in item:
+                    vecs.append(SimpleNamespace(values=[1.0, 0.0]))
+                else:
+                    vecs.append(SimpleNamespace(values=[0.0, 1.0]))
+            return SimpleNamespace(embeddings=vecs)
+
+    fake_client = SimpleNamespace(models=_FakeModels())
+    hits1 = search_knowledge_base("情绪退潮冰点期", kb_dir=kb_dir, use_embeddings=True, embedding_client=fake_client)
+    assert hits1 and hits1[0]["title"] == "周期退潮笔记"
+    assert hits1[0]["retrieval_mode"] == "semantic"
+    assert (kb_dir / ".embeddings.json").is_file()
+    assert len(embed_calls) == 2  # 1 batch for docs + 1 for query
+
+    # Second query reuses cached doc embeddings -> only 1 embed call for the query!
+    hits2 = search_knowledge_base("情绪冰点怎么防回撤", kb_dir=kb_dir, use_embeddings=True, embedding_client=fake_client)
+    assert hits2 and hits2[0]["title"] == "周期退潮笔记"
+    assert len(embed_calls) == 3
+
+    monkeypatch.setattr(
+        mp_router,
+        "verify_rumor_or_catalyst",
+        lambda claim, stock_label=None, model=None: {
+            "model": "gemini-4-hydrogen",
+            "verdict": "暂无权威信源",
+            "official_check": "传闻待证",
+            "confidence": 0.4,
+            "summary": "暂未检索到官方公告。",
+            "key_facts": [],
+            "invalidation_risk": "需以交易所公告为准",
+            "related_tickers": [stock_label] if stock_label else [],
+            "citations": [{"title": "巨潮资讯", "url": "https://www.cninfo.com.cn"}],
+        },
+    )
+    monkeypatch.setattr(
+        mp_router,
+        "analyze_multimodal_media",
+        lambda media_bytes, mime_type, prompt=None, filename=None, model=None: {
+            "model": "gemini-4-hydrogen",
+            "mime_type": mime_type,
+            "filename": filename,
+            "media_kind": "kline_chart",
+            "headline": "缩量回踩企稳",
+            "core_catalysts": ["AI 算力"],
+            "financial_or_price_signals": ["MA20 支撑有效"],
+            "risk_and_invalidation": ["跌破 MA20 失效"],
+            "mentioned_tickers": ["300308"],
+            "actionable_summary": "观察次日放量确认。",
+        },
+    )
+
+    app = FastAPI()
+    app.include_router(mp_router.router, prefix="/api")
+    client = TestClient(app)
+
+    r_verify = client.post("/api/market-pulse/verify-rumor", json={"claim": "某公司拿下百亿大单", "stock_label": "300308"})
+    assert r_verify.status_code == 200
+    assert r_verify.json()["result"]["official_check"] == "传闻待证"
+
+    b64_png = "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\n12345678").decode("ascii")
+    r_media = client.post(
+        "/api/market-pulse/analyze-media",
+        json={"data_base64": b64_png, "mime_type": "image/png", "filename": "kline.png"},
+    )
+    assert r_media.status_code == 200
+    assert r_media.json()["result"]["media_kind"] == "kline_chart"
+
+    r_bad = client.post(
+        "/api/market-pulse/analyze-media",
+        json={"data_base64": "not-valid-base64!!!", "mime_type": "image/png"},
+    )
+    assert r_bad.status_code == 422
+
+    # Transcribe audio + auto-save to knowledge base
+    monkeypatch.setattr("server.common.knowledge_base.DEFAULT_KB_DIR", tmp_path / "kb_audio")
+    monkeypatch.setattr(
+        mp_router,
+        "transcribe_audio",
+        lambda audio_bytes, mime_type, language_codes=None, model=None: {
+            "model": "gemini-3.5-transcribe",
+            "mime_type": mime_type,
+            "transcript": "今日复盘：缩量回踩 20 日均线后企稳。",
+        },
+    )
+    b64_mp3 = "data:audio/mpeg;base64," + base64.b64encode(b"ID3test-audio-bytes").decode("ascii")
+    r_tr = client.post(
+        "/api/market-pulse/transcribe-audio",
+        json={"data_base64": b64_mp3, "mime_type": "audio/mpeg", "save_to_kb": True, "kb_title": "盘后口述复盘"},
+    )
+    assert r_tr.status_code == 200
+    assert "20 日均线" in r_tr.json()["result"]["transcript"]
+    assert r_tr.json()["saved_doc"]["title"] == "盘后口述复盘"
+
+    # Briefing multi-speaker podcast
+    monkeypatch.setattr(
+        mp_router,
+        "generate_briefing_podcast_script",
+        lambda text, title="", model=None: [
+            {"speaker": "主理人", "text": "早安！"},
+            {"speaker": "交易员", "text": "今日重点看算力硬件。"},
+        ],
+    )
+    monkeypatch.setattr(
+        mp_router,
+        "synthesize_dialogue_wav",
+        lambda turns, model=None: {
+            "model": "gemini-3.8-flash-tts",
+            "mime_type": "audio/wav",
+            "audio_base64": base64.b64encode(b"RIFF" + b"\x00" * 44).decode("ascii"),
+            "bytes": 48,
+            "path": None,
+        },
+    )
+    r_pod = client.post(
+        "/api/market-pulse/briefing-podcast",
+        json={"briefing_text": "早盘要点：海外算力链走强，国内光模块业绩超预期。", "title": "盘前早报"},
+    )
+    assert r_pod.status_code == 200
+    assert len(r_pod.json()["turns"]) == 2
+    assert r_pod.json()["audio"]["mime_type"] == "audio/wav"
+
+    # Infographic / layered SVG
+    monkeypatch.setattr(
+        mp_router,
+        "generate_infographic",
+        lambda prompt, task="image", aspect_ratio="16:9", image_size="2K", model=None: {
+            "model": "gemini-nano-banana-3",
+            "task": task,
+            "mime_type": "image/png",
+            "image_base64": base64.b64encode(b"\x89PNG\r\n\x1a\n1234").decode("ascii"),
+            "svg_text": "<svg></svg>" if task == "svg_layering" else None,
+            "caption": "ok",
+        },
+    )
+    r_inf = client.post(
+        "/api/market-pulse/generate-infographic",
+        json={"prompt": "光模块产业链结构图", "task": "svg_layering"},
+    )
+    assert r_inf.status_code == 200
+    assert r_inf.json()["result"]["svg_text"] == "<svg></svg>"
+
+
+def test_market_pulse_overview_bounds_slow_sections(monkeypatch):
+    import time
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    import server.api.routers.market_pulse as mp_router
+
+    monkeypatch.setattr(mp_router, "_OVERVIEW_SECTION_TIMEOUT_SECONDS", 0.15)
+    monkeypatch.setattr(mp_router, "_optional_engine", lambda: object())
+
+    def _slow(*args, **kwargs):
+        time.sleep(1.5)
+        return {"status": "ok"}
+
+    monkeypatch.setattr(mp_router, "collect_market_pulse_snapshot", _slow)
+    monkeypatch.setattr(mp_router, "fetch_global_index_futures", _slow)
+    monkeypatch.setattr(mp_router, "analyze_mainlines_and_emerging", _slow)
+    monkeypatch.setattr(mp_router, "fetch_multi_source_flash", _slow)
+    monkeypatch.setattr(mp_router, "fetch_china_macro_snapshot", _slow)
+    monkeypatch.setattr(mp_router, "build_retail_sentiment_brief", lambda *a, **k: {"status": "ok"})
+    monkeypatch.setattr(mp_router, "list_upcoming_calendar_events", lambda **k: [])
+
+    app = FastAPI()
+    app.include_router(mp_router.router, prefix="/api")
+    client = TestClient(app)
+
+    t0 = time.monotonic()
+    resp = client.get("/api/market-pulse/overview?trade_date=2026-12-15&fetch_live=true")
+    elapsed = time.monotonic() - t0
+    assert resp.status_code == 200
+    assert elapsed < 1.2
+    body = resp.json()
+    assert body["status"] == "ok"
+    assert body["global_futures"]["status"] == "TIMEOUT"
+    assert body["mainline_radar"]["status"] == "TIMEOUT"

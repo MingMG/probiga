@@ -2158,7 +2158,7 @@ def _research_pool_workflow(
         with get_engine().connect() as connection:
             row = connection.execute(
                 text(
-                    "SELECT last_triggered_at, last_run_status, last_run_output "
+                    "SELECT enabled, last_triggered_at, last_run_status, last_run_output "
                     "FROM st_scheduled_tasks "
                     "WHERE task_type='trading_v3_research_pool' "
                     "ORDER BY id LIMIT 1"
@@ -2166,11 +2166,13 @@ def _research_pool_workflow(
             ).mappings().first()
     except Exception:
         row = None
+    enabled_raw = (row or {}).get("enabled")
+    task_disabled = row is not None and enabled_raw is not None and int(enabled_raw) == 0
     status = str((row or {}).get("last_run_status") or "").strip().lower()
     triggered = (row or {}).get("last_triggered_at")
-    reason_code = "RESEARCH_INPUTS_NOT_READY"
+    reason_code = "RESEARCH_POOL_TASK_DISABLED" if task_disabled else "RESEARCH_INPUTS_NOT_READY"
     raw_output = str((row or {}).get("last_run_output") or "")
-    if raw_output:
+    if raw_output and not task_disabled:
         try:
             decoded = json.loads(raw_output)
         except (TypeError, ValueError):
@@ -2207,8 +2209,15 @@ def _research_pool_workflow(
         else "WAITING_FOR_DATA"
     )
     next_retry = None
-    if isinstance(triggered, datetime):
-        next_retry = (triggered + timedelta(minutes=15)).isoformat(sep=" ")
+    if not task_disabled and isinstance(triggered, datetime):
+        candidate_retry = triggered + timedelta(minutes=15)
+        now_local = (
+            datetime.now(triggered.tzinfo)
+            if triggered.tzinfo is not None
+            else datetime.now(_SHANGHAI).replace(tzinfo=None)
+        )
+        if candidate_retry > now_local:
+            next_retry = candidate_retry.isoformat(sep=" ")
     return {
         "status": workflow_status,
         "target_trade_date": trade_date.isoformat(),
