@@ -108,7 +108,7 @@ def _sync_directory(path):
 
 _PRUNE_LOCK = threading.Lock()
 _LAST_PRUNE_MONO = 0.0
-_PRUNE_INTERVAL_SECONDS = 900.0
+_PRUNE_INTERVAL_SECONDS = 60.0
 
 
 class TerminalJournal:
@@ -249,7 +249,7 @@ class TerminalJournal:
                 return
             _LAST_PRUNE_MONO = now_mono
         try:
-            self.prune_committed(max_age_days=7.0, max_delete=500)
+            self.prune_committed(max_age_days=7.0, max_delete=2000)
         except Exception:
             pass
 
