@@ -1041,7 +1041,9 @@ def test_engine_reuses_verified_donor_venv_and_adata_without_mutating_hardlinks(
     assert 'adata_release.py" verify' in adata_body
     assert 'controlled_guard_assert_immutable_venv_tree "$donor_target"' in donor_body
     assert 'assert_service_cannot_write_tree "$donor_target"' in donor_body
-    assert 'cp -a --reflink=auto -- "$donor_venv/lib/python3.14/site-packages"' in prepare_body
+    assert 'shared_site_packages_dir' in prepare_body
+    assert '_probiga_shared.pth' in prepare_body
+    assert 'cp -a --reflink=auto -- "$donor_sp_source" "$shared_sp_tmp"' in prepare_body
     assert 'verify_venv_dependency_lock "$EXPECTED_BUILD"' in prepare_body
     assert 'assert_service_cannot_write_tree "$EXPECTED_BUILD"' in prepare_body
     assert 'find "$EXPECTED_BUILD" -type d -exec chmod u+rwx' in cleanup_body
