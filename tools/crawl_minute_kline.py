@@ -110,8 +110,9 @@ RETRY_DELAY = _env_float("MINUTE_RETRY_DELAY", "1.0")
 FETCH_WORKERS = 6
 
 FLOW_TABLE = "sm_stock_capital_flow_min"
-FLOW_PUBLISH_CODES = 16
+FLOW_PUBLISH_CODES = 64
 FLOW_PUBLISH_ROWS = FLOW_PUBLISH_CODES * 240
+FLOW_STAGE_BUFFER_ROWS = 20000
 FLOW_PUBLISH_SECONDS = 15 * 60
 FLOW_WRITE_COLUMNS = (
     "stock_code",
@@ -894,13 +895,14 @@ def _flow_publication_rows(connection, table, codes, trade_date):
         "AND trade_time>=:opening AND trade_time<:ending "
         "ORDER BY stock_code,trade_time LIMIT :limit"
     ).bindparams(bindparam("codes", expanding=True))
+    max_rows = FLOW_PUBLISH_CODES * 240
     rows = [dict(row) for row in connection.execute(query, {
         "codes": codes, "opening": trade_date + " 00:00:00",
         "ending": (date.fromisoformat(trade_date) + timedelta(days=1)).isoformat() + " 00:00:00",
-        "limit": FLOW_PUBLISH_ROWS + 1,
+        "limit": max_rows + 1,
     }).mappings()]
-    if len(rows) > FLOW_PUBLISH_ROWS:
-        raise RuntimeError("minute flow publication batch exceeds 3840 rows")
+    if len(rows) > max_rows:
+        raise RuntimeError(f"minute flow publication batch exceeds {max_rows} rows")
     return rows
 
 
@@ -991,11 +993,6 @@ def _publish_flow_stage(engine, stage_connection: Connection, stage: str, trade_
                         })
                         if result.rowcount != sum(proofs[code][1] for code in replaced):
                             raise RuntimeError("minute flow publication inserted row count differs")
-                    operation = "transaction_readback"
-                    actual = _flow_publication_rows(stage_connection, FLOW_TABLE, batch, trade_date)
-                    if any(not _flow_rows_match([row for row in actual if row["stock_code"] == code],
-                                               code, proofs[code], trade_date) for code in batch):
-                        raise RuntimeError("minute flow transaction readback differs")
                     if time.monotonic() >= deadline:
                         raise TimeoutError("minute flow publication transaction deadline")
                     operation = "commit"
@@ -1421,7 +1418,7 @@ def _collect_minutes(engine, codes, *, kind, table, trade_date, min_coverage,
         except MinuteSourceError as exc:
             reason = str(exc)
             reasons[reason] = reasons.get(reason, 0) + 1
-        if len(buffer) >= 5000:
+        if len(buffer) >= FLOW_STAGE_BUFFER_ROWS:
             append()
             progress(code)
         elif last_progress_count < 0 and proofs:

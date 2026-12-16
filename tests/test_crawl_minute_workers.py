@@ -257,6 +257,8 @@ def flow_publication(tmp_path, monkeypatch):
     def lock(_engine, _name, **kwargs):
         assert kwargs['connection'] is connection
         yield kwargs.get('connection', connection)
+    monkeypatch.setattr(crawler, 'FLOW_PUBLISH_CODES', 16)
+    monkeypatch.setattr(crawler, 'FLOW_PUBLISH_ROWS', 16 * 240)
     monkeypatch.setattr(crawler, 'mysql_named_lock', lock)
     monkeypatch.setattr(crawler, '_now', lambda: datetime(2026, 9, 11, 9, 34))
     # Translate only the original MySQL multi-table DELETE for this transaction regression.
