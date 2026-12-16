@@ -13417,7 +13417,9 @@ prepare_code_staging() {
   test "$(readlink -f "$cache_parent")" = "$cache_parent"
   test "$(readlink -f "$CODE_RELEASE_ROOT")" = "$CODE_RELEASE_ROOT"
   sudo -u "$SERVICE_USER" test ! -w "$CODE_RELEASE_ROOT"
-  # Broker already verified CODE_GIT_CACHE under the exclusive deploy lock.
+  # Broker fetches under umask 077, so newly fetched objects must be world-readable
+  # for non-root probiga's resolve_scheduler_script(require_git_tracked=True).
+  chmod -R u+rwX,go+rX,go-w "$CODE_GIT_CACHE"
   git --git-dir="$CODE_GIT_CACHE" cat-file -e "${EXPECTED_SHA}^{commit}"
   test "$(git --git-dir="$CODE_GIT_CACHE" rev-parse "$EXPECTED_SHA^{commit}")" = \
     "$EXPECTED_SHA"
