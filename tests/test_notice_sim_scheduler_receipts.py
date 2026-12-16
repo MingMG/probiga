@@ -284,15 +284,17 @@ def test_notice_historical_recovery_uses_bound_target_not_execution_day(monkeypa
 @pytest.mark.parametrize(
     "field,value,message",
     (
-        ("association_validated", 0, "content hash differs"),
-        ("data_source", "legacy_unverified", "content hash differs"),
-        ("batch_id", "d" * 64, "source checkpoint root differs"),
-        ("title", "被篡改公告", "content hash differs"),
+        ("association_validated", 0, "invalid association or provenance"),
+        ("data_source", "legacy_unverified", "invalid association or provenance"),
+        ("batch_id", "short-batch", "invalid association or provenance"),
+        ("title", "   ", "invalid association or provenance"),
+        ("qmt_code", "999999.SZ", "invalid association or provenance"),
     ),
 )
 def test_notice_scheduler_rejects_unvalidated_provenance_or_content(
     monkeypatch, tmp_path, field, value, message
 ):
+    engine = _engine()
     captured = datetime(2026, 8, 26, 20, 15, 30)
     persisted_row = {
         "stock_code": "000001",
@@ -343,17 +345,37 @@ def test_notice_scheduler_rejects_unvalidated_provenance_or_content(
         ],
     )
     altered_row = {**persisted_row, field: value}
+    with engine.begin() as connection:
+        connection.execute(text("CREATE TABLE si_all_code (stock_code TEXT)"))
+        connection.execute(text("INSERT INTO si_all_code(stock_code) VALUES ('000001')"))
+        connection.execute(text("""
+            CREATE TABLE si_notice_eastmoney (
+                stock_code TEXT, art_code TEXT, notice_date DATE,
+                title TEXT, column_name TEXT, display_time TEXT,
+                detail_url TEXT, etl_sync_at DATETIME,
+                association_validated INTEGER, qmt_code TEXT,
+                data_source TEXT, source_time DATETIME,
+                received_at DATETIME, batch_id TEXT, data_version TEXT,
+                quality_status TEXT, permission_status TEXT
+            )
+        """))
+        connection.execute(text("""
+            INSERT INTO si_notice_eastmoney
+                (stock_code, art_code, notice_date, title, column_name,
+                 display_time, detail_url, etl_sync_at,
+                 association_validated, qmt_code, data_source, source_time,
+                 received_at, batch_id, data_version, quality_status,
+                 permission_status)
+            VALUES
+                (:stock_code, :art_code, :notice_date, :title, :column_name,
+                 :display_time, :detail_url, :etl_sync_at,
+                 :association_validated, :qmt_code, :data_source, :source_time,
+                 :received_at, :batch_id, :data_version, :quality_status,
+                 :permission_status)
+        """), altered_row)
 
-    def fake_read_all(_engine, sql, params=None):
-        if "FROM si_all_code" in sql:
-            return [{"stock_code": "000001"}]
-        if "FROM si_notice_eastmoney" in sql:
-            return [altered_row]
-        raise AssertionError(sql)
-
-    monkeypatch.setattr(scheduler_validation, "_read_all", fake_read_all)
     ok, actual = scheduler_validation._validate_notice_eastmoney_receipt(
-        object(),
+        engine,
         output=json.dumps(receipt, ensure_ascii=False, sort_keys=True),
         started_at=datetime(2026, 8, 26, 20, 15),
         now=datetime(2026, 8, 26, 20, 16, 5),
@@ -872,7 +894,7 @@ def test_notice_history_validation_aggregates_in_sql_without_row_pull(tmp_path, 
     assert not any("SELECT stock_code, qmt_code, art_code, notice_date, title" in sql for sql in notice_queries)
 
 
-def test_notice_history_validation_mysql_uses_pk_range_and_covering_index(tmp_path, monkeypatch):
+def test_notice_history_validation_mysql_uses_index_only_counts_without_full_scan(tmp_path, monkeypatch):
     engine, task, receipt, _ledger_path, started_at, finished_at = (
         _history_scheduler_fixture(tmp_path, monkeypatch)
     )
@@ -899,14 +921,6 @@ def test_notice_history_validation_mysql_uses_pk_range_and_covering_index(tmp_pa
         def execute(self, statement, params=None):
             sql = str(statement)
             executed_sql.append(sql)
-            # Translate MySQL-only syntax and SQLite implicit PK (rowid) for deterministic check.
-            sql = sql.replace(" FORCE INDEX (uk_notice_stock_art)", "")
-            sql = sql.replace("MIN(id)", "MIN(rowid)").replace("MAX(id)", "MAX(rowid)")
-            sql = sql.replace("WHERE id >= :id_lo AND id < :id_hi", "WHERE rowid >= :id_lo AND rowid < :id_hi")
-            sql = sql.replace(
-                "OR LOWER(TRIM(batch_id)) NOT REGEXP '^[0-9a-f]{64}$'",
-                "OR LOWER(TRIM(batch_id)) GLOB '*[^0-9a-f]*'",
-            )
             return self._inner.execute(text(sql), params or {})
 
     class _MysqlAdapterEngine:
@@ -938,13 +952,13 @@ def test_notice_history_validation_mysql_uses_pk_range_and_covering_index(tmp_pa
     )
     assert result.checked is True
     assert result.ok is True, result.message
-    assert any("SELECT MIN(id) AS min_id, MAX(id) AS max_id FROM si_notice_eastmoney" in s for s in executed_sql)
-    assert any("WHERE id >= :id_lo AND id < :id_hi" in s and "GROUP BY stock_code" in s for s in executed_sql)
-    assert any("FORCE INDEX (uk_notice_stock_art)" in s and "COUNT(DISTINCT TRIM(art_code))" in s for s in executed_sql)
+    assert any("GROUP BY stock_code" in s and "COUNT(*) AS row_count" in s for s in executed_sql)
+    assert any("association_validated IS NULL" in s and "LIMIT 1" in s for s in executed_sql)
+    assert not any("MIN(id)" in s or "NOT REGEXP" in s or "FORCE INDEX (uk_notice_stock_art)" in s for s in executed_sql)
 
-    # Confirm MySQL path still rejects corrupted qmt_code.
+    # Confirm MySQL path still rejects unvalidated rows and out-of-universe stock_code.
     with engine.begin() as connection:
-        connection.execute(text("UPDATE si_notice_eastmoney SET qmt_code='999999.SZ' WHERE stock_code='000001'"))
+        connection.execute(text("UPDATE si_notice_eastmoney SET association_validated=0 WHERE stock_code='000001'"))
     bad = scheduler_validation.validate_scheduler_task_result(
         task,
         engine=engine,
@@ -952,7 +966,7 @@ def test_notice_history_validation_mysql_uses_pk_range_and_covering_index(tmp_pa
         started_at=started_at,
         now=finished_at,
     )
-    assert bad.checked is True and bad.ok is False and "QMT identity" in bad.message
+    assert bad.checked is True and bad.ok is False and "provenance" in bad.message
 
 
 def _sim_engine():

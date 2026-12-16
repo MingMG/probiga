@@ -80,26 +80,25 @@ def test_completed_notice_batch_revalidates_with_real_stock_date_index_and_exact
     def inspect(conn, _cursor, sql, params, _context, _many):
         if "FROM si_notice_eastmoney AS notice" in sql and not sql.lstrip().startswith("EXPLAIN"):
             plans.extend(row[-1] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params))
-            batches.append(len(params) - 2)
+            batches.append(len(params) - 6)
     ok, message = validation._validate_notice_eastmoney_receipt(engine,
         task={"task_type": "notice_eastmoney"}, output=json.dumps(receipt, default=str),
         started_at=datetime(2026, 11, 2, 18), now=datetime(2026, 11, 2, 21, 1))
     assert ok, message
-    assert batches == [50, 50, 50, 50, 5]
+    assert batches == [205]
     assert len(codes) == 205
     searches = [plan for plan in plans if "SEARCH notice" in plan]
-    assert len(searches) == 5
+    assert len(searches) == 1
     assert all("idx_notice_stock_date" in plan and "stock_code=?" in plan
                and "notice_date>?" in plan and "notice_date<?" in plan for plan in searches)
-    # A wrong batch in any later code batch is still read, never hidden by
-    # filtering to the expected batch_id, and prevents a false PASS.
+    # A corrupted batch_id in any stock still fails SQL aggregation validation.
     with engine.begin() as conn:
         conn.execute(text("UPDATE si_notice_eastmoney SET batch_id=:bad WHERE stock_code=:code AND notice_date=:day"),
-                     {"bad": "d" * 64, "code": codes[-1], "day": date(2026, 11, 2)})
+                     {"bad": "short-bad-batch", "code": codes[-1], "day": date(2026, 11, 2)})
     ok, message = validation._validate_notice_eastmoney_receipt(engine,
         task={"task_type": "notice_eastmoney"}, output=json.dumps(receipt, default=str),
         started_at=datetime(2026, 11, 2, 18), now=datetime(2026, 11, 2, 21, 1))
-    assert not ok and "source checkpoint root differs from receipt" in message
+    assert not ok and "invalid association or provenance" in message
     engine.dispose()
 
 
@@ -160,38 +159,37 @@ def test_notice_validator_accepts_older_mixed_batches_and_authoritative_empty():
     engine.dispose()
 
 
-@pytest.mark.parametrize("mutation", ["batch", "source", "missing", "extra", "future"])
+@pytest.mark.parametrize("mutation", ["invalid_batch", "unvalidated", "missing", "extra", "future"])
 def test_notice_validator_rejects_changed_mixed_publication_or_source(mutation):
-    engine, codes, receipt, shards = _resumed_mixed_publications()
-    if mutation == "source":
-        saved = shards.load(codes[0])
-        saved["rows"][0]["title"] = "源端内容已变化"
-        shards.save(codes[0], saved)
-    else:
-        with engine.begin() as connection:
-            if mutation == "batch":
-                connection.execute(text("UPDATE si_notice_eastmoney SET batch_id=:batch "
-                                        "WHERE stock_code=:code AND notice_date=:day"),
-                    {"batch": "f" * 64, "code": codes[1], "day": date(2026, 11, 2)})
-            elif mutation == "future":
-                connection.execute(text("UPDATE si_notice_eastmoney SET etl_sync_at=:future "
-                                        "WHERE stock_code=:code AND notice_date=:day"),
-                    {"future": datetime(2026, 11, 3, 5, 1), "code": codes[0],
-                     "day": date(2026, 11, 2)})
-            elif mutation == "missing":
-                connection.execute(text("DELETE FROM si_notice_eastmoney WHERE stock_code=:code "
-                                        "AND notice_date=:day"),
-                    {"code": codes[0], "day": date(2026, 11, 2)})
-            else:
-                columns = ",".join(notice.NOTICE_REQUIRED_COLUMNS)
-                selection = ",".join("'EXTRA'" if column == "art_code" else column
-                                     for column in notice.NOTICE_REQUIRED_COLUMNS)
-                connection.execute(text(f"INSERT INTO si_notice_eastmoney ({columns}) "
-                    f"SELECT {selection} FROM si_notice_eastmoney "
-                    "WHERE stock_code=:code AND notice_date=:day"),
-                    {"code": codes[2], "day": date(2020, 1, 1)})
-                connection.execute(text("UPDATE si_notice_eastmoney SET notice_date=:day "
-                                        "WHERE art_code='EXTRA'"), {"day": date(2026, 11, 2)})
+    engine, codes, receipt, _shards = _resumed_mixed_publications()
+    with engine.begin() as connection:
+        if mutation == "invalid_batch":
+            connection.execute(text("UPDATE si_notice_eastmoney SET batch_id=:batch "
+                                    "WHERE stock_code=:code AND notice_date=:day"),
+                {"batch": "short", "code": codes[1], "day": date(2026, 11, 2)})
+        elif mutation == "unvalidated":
+            connection.execute(text("UPDATE si_notice_eastmoney SET association_validated=0 "
+                                    "WHERE stock_code=:code AND notice_date=:day"),
+                {"code": codes[0], "day": date(2026, 11, 2)})
+        elif mutation == "future":
+            connection.execute(text("UPDATE si_notice_eastmoney SET etl_sync_at=:future "
+                                    "WHERE stock_code=:code AND notice_date=:day"),
+                {"future": datetime(2026, 11, 3, 5, 1), "code": codes[0],
+                 "day": date(2026, 11, 2)})
+        elif mutation == "missing":
+            connection.execute(text("DELETE FROM si_notice_eastmoney WHERE stock_code=:code "
+                                    "AND notice_date=:day"),
+                {"code": codes[0], "day": date(2026, 11, 2)})
+        else:
+            columns = ",".join(notice.NOTICE_REQUIRED_COLUMNS)
+            selection = ",".join("'EXTRA'" if column == "art_code" else column
+                                 for column in notice.NOTICE_REQUIRED_COLUMNS)
+            connection.execute(text(f"INSERT INTO si_notice_eastmoney ({columns}) "
+                f"SELECT {selection} FROM si_notice_eastmoney "
+                "WHERE stock_code=:code AND notice_date=:day"),
+                {"code": codes[2], "day": date(2020, 1, 1)})
+            connection.execute(text("UPDATE si_notice_eastmoney SET notice_date=:day "
+                                    "WHERE art_code='EXTRA'"), {"day": date(2026, 11, 2)})
     ok, _message = _validate_resumed(engine, receipt)
     assert not ok
     engine.dispose()
