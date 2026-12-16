@@ -7730,7 +7730,9 @@ def load_finance_data_exclusions(
     """Read the current sealed exclusions without materializing finance payloads."""
     decision = normalize_decision_at(decision_at)
     target = _date_value(as_of_date, required=True)
-    baseline = load_latest_finance_atomic_batch_baseline(engine, decision_at=decision)
+    baseline = load_latest_finance_atomic_batch_baseline(
+        engine, decision_at=decision, expected_as_of_date=target,
+    )
     return _finance_data_exclusions_from_baseline(baseline, codes=codes, target=target)
 
 

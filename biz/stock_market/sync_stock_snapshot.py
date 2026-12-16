@@ -58,7 +58,19 @@ def get_latest_trade_date(engine) -> str:
 
 
 def get_nth_trade_date(engine, trade_date: str, offset: int) -> str:
-    """取第N个交易日前的日期"""
+    """取第N个交易日前的日期（优先查轻量交易日历，避免扫百万行K线表）"""
+    cal_sql = text("""
+        SELECT trade_date FROM si_trade_calendar
+        WHERE trade_status = 1 AND trade_date <= :d
+        ORDER BY trade_date DESC
+        LIMIT 1 OFFSET :n
+    """)
+    try:
+        rows = _read_snapshot_frame(cal_sql, engine, params={"d": trade_date, "n": offset})
+        if not rows.empty:
+            return str(rows.iloc[0]["trade_date"])[:10]
+    except Exception:
+        pass
     sql = text("""
         SELECT trade_date FROM sm_stock_kline
         WHERE k_type = 1 AND trade_date <= :d
@@ -68,7 +80,7 @@ def get_nth_trade_date(engine, trade_date: str, offset: int) -> str:
     rows = _read_snapshot_frame(sql, engine, params={"d": trade_date, "n": offset})
     if rows.empty:
         return trade_date
-    return str(rows.iloc[0]["trade_date"])
+    return str(rows.iloc[0]["trade_date"])[:10]
 
 
 def fetch_snapshot(engine, trade_date: str) -> pd.DataFrame:

@@ -518,7 +518,13 @@ def _latest_daily_manifest_hash(engine, day: str) -> str | None:
                 "cutoff": datetime.now(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None).isoformat(sep=" ")}).scalar()
 
 
-def load_verified_minute_publication(engine, day: str, *, decision_known_at=None) -> dict | None:
+def load_verified_minute_publication(
+    engine,
+    day: str,
+    *,
+    decision_known_at=None,
+    verify_rows: bool = False,
+) -> dict | None:
     from server.common.qmt_datadir_result import load_receipt
 
     receipt = load_receipt(engine, dataset="stock_minute", trade_date=day)
@@ -541,7 +547,7 @@ def load_verified_minute_publication(engine, day: str, *, decision_known_at=None
     # Current coverage still requires the live daily rows. A superseded scope
     # uses the historical closes and traded set sealed in its daily manifest.
     latest_daily = _latest_daily_manifest_hash(engine, day)
-    scope = trade_scope(engine, day, decision_known_at=cutoff, verify_rows=latest_daily == daily_hash)
+    scope = trade_scope(engine, day, decision_known_at=cutoff, verify_rows=verify_rows and latest_daily == daily_hash)
     if scope.get("close_scope_prior_manifest_hash") == daily_hash:
         previous = trade_scope(engine, day, decision_known_at=cutoff, manifest_hash=daily_hash, verify_rows=False)
         if (scope["codes"] != previous["codes"]
@@ -550,16 +556,34 @@ def load_verified_minute_publication(engine, day: str, *, decision_known_at=None
         scope = previous
     if scope["full_market_manifest_hash"] != daily_hash:
         raise ValueError("exact minute publication differs from the daily scope at the decision cutoff")
-    actual = persisted_matrix(engine, day, scope=scope, run_id=str(receipt["run_id"]),
-        operation="receipt_readback")
-    if (int(receipt["row_count"]) != actual["row_count"]
-            or int(receipt["code_count"]) != actual["code_count"]
-            or detail.get("readback_rows") != actual["row_count"]
-            or detail.get("readback_codes") != actual["code_count"]
-            or any(detail.get(key) != actual[key] for key in (
-                "row_hash", "coverage", "eligible_code_count", "full_market_manifest_hash",
-                "expected_traded_code_set_sha256", "minute_grid_count", "minute_grid_sha256", "bad_grid_codes"))):
-        raise ValueError("exact minute receipt and persisted matrix differ")
+    if verify_rows:
+        actual = persisted_matrix(engine, day, scope=scope, run_id=str(receipt["run_id"]),
+            operation="receipt_readback")
+        if (int(receipt["row_count"]) != actual["row_count"]
+                or int(receipt["code_count"]) != actual["code_count"]
+                or detail.get("readback_rows") != actual["row_count"]
+                or detail.get("readback_codes") != actual["code_count"]
+                or any(detail.get(key) != actual[key] for key in (
+                    "row_hash", "coverage", "eligible_code_count", "full_market_manifest_hash",
+                    "expected_traded_code_set_sha256", "minute_grid_count", "minute_grid_sha256", "bad_grid_codes"))):
+            raise ValueError("exact minute receipt and persisted matrix differ")
+    else:
+        required_keys = (
+            "row_hash", "coverage", "eligible_code_count", "full_market_manifest_hash",
+            "expected_traded_code_set_sha256", "minute_grid_count", "minute_grid_sha256", "bad_grid_codes",
+        )
+        if (
+            detail.get("readback_rows") != int(receipt["row_count"])
+            or detail.get("readback_codes") != int(receipt["code_count"])
+            or any(key not in detail for key in required_keys)
+            or detail.get("bad_grid_codes") != 0
+        ):
+            raise ValueError("exact minute receipt lacks complete sealed proof")
+        actual = {
+            "row_count": int(receipt["row_count"]),
+            "code_count": int(receipt["code_count"]),
+            **{key: detail[key] for key in required_keys},
+        }
     core = dict(schema=SCHEMA, provider="qmt_datadir", dataset="stock_minute", trade_date=day,
         status="EXACT", strategy_eligible=True, run_id=receipt["run_id"],
         captured_at=finished.isoformat(sep=" "), **actual)

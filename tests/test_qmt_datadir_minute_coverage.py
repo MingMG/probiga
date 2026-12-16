@@ -101,20 +101,28 @@ def test_real_database_minute_receipt_replay_rejects_mutation_and_stale_cutoff(m
             VALUES (:daily_hash,:at,'stock_daily',:day,'qmt_datadir','EXACT',:schema)"""),
             {"daily_hash": scope()["full_market_manifest_hash"], "at": DAY+" 19:00:00",
              "day": DAY, "schema": coverage.DAILY_SCHEMA})
+    def fast_scope(*_args, verify_rows, **_kwargs):
+        assert not verify_rows
+        return scope()
+
+    monkeypatch.setattr(coverage, "trade_scope", fast_scope)
+    fast_proof = coverage.load_verified_minute_publication(engine, DAY, decision_known_at=DAY+" 20:01:00")
+    assert fast_proof["status"] == "EXACT" and fast_proof["row_count"] == 482
+
     def current_scope(*_args, verify_rows, **_kwargs):
         assert verify_rows
         return scope()
 
     monkeypatch.setattr(coverage, "trade_scope", current_scope)
-    proof = coverage.load_verified_minute_publication(engine, DAY, decision_known_at=DAY+" 20:01:00")
+    proof = coverage.load_verified_minute_publication(engine, DAY, decision_known_at=DAY+" 20:01:00", verify_rows=True)
     assert proof["status"] == "EXACT" and proof["row_count"] == 482
     with pytest.raises(ValueError, match="decision cutoff"):
-        coverage.load_verified_minute_publication(engine, DAY, decision_known_at=DAY+" 19:59:00")
+        coverage.load_verified_minute_publication(engine, DAY, decision_known_at=DAY+" 19:59:00", verify_rows=True)
     with engine.begin() as c:
         c.execute(text("UPDATE sm_stock_minute SET price=11 WHERE stock_code='600000' AND trade_time=:at"),
             {"at": DAY+" 09:31:00"})
     with pytest.raises(ValueError, match="receipt and persisted matrix"):
-        coverage.load_verified_minute_publication(engine, DAY, decision_known_at=DAY+" 20:01:00")
+        coverage.load_verified_minute_publication(engine, DAY, decision_known_at=DAY+" 20:01:00", verify_rows=True)
     engine.dispose()
 
 

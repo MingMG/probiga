@@ -110,6 +110,7 @@ def _open_read_only_boundary() -> Any:
     return boundary_policy._open_boundary(
         include_migrator=True,
         expected_trust=0,
+        migrator_pool_size=4,
     )
 
 

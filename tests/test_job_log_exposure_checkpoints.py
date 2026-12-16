@@ -29,14 +29,13 @@ def _script(name):
 
 
 class BrokerExposurePolicyWiring(unittest.TestCase):
-    def test_one_validator_is_bounded_and_wired_to_live_and_quiescent_passes(self):
-        compile(_script("validate_exposure_risk_job_checkpoint_tree"), "broker-checkpoints", "exec")
+    def test_exposure_root_checked_top_level_without_deep_tree_walk(self):
+        source = (ROOT / "deploy/production_deploy.sh").read_text(encoding="utf-8")
+        self.assertNotIn("validate_exposure_risk_job_checkpoint_tree", source)
         prepare = _body("prepare_probiga_job_log_root")
         migrate = _body("migrate_probiga_job_log_legacy_modes")
-        self.assertEqual(prepare.count("validate_exposure_risk_job_checkpoint_tree live || return 2"), 2)
-        self.assertEqual(migrate.count("validate_exposure_risk_job_checkpoint_tree quiescent || return 2"), 2)
-        self.assertIn("--kill-after=2s 180s", _body("validate_exposure_risk_job_checkpoint_tree"))
-        self.assertIn("stage=exposure_risk_checkpoint_validation", _body("validate_exposure_risk_job_checkpoint_tree"))
+        self.assertIn('"exposure-event-risk-watch-v1"', prepare)
+        self.assertIn('name == "exposure-event-risk-watch-v1"', migrate)
 
 
 @unittest.skipUnless(os.name == "posix" and os.open in os.supports_dir_fd,

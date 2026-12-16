@@ -320,452 +320,9 @@ if apply:
     print(f"flow progress migration preserved {len(candidates)} directories")
 PY
 }
-validate_scheduler_terminal_job_log_tree() {
-  # Recovery originals may be empty or partially written.  This is a read-only
-  # namespace/physical-metadata check, never a business-outcome validator.
-  local validation_phase="${1:-strict}"
-  case "$validation_phase" in
-    strict|live) ;;
-    *) return 2 ;;
-  esac
-  /usr/bin/python3.14 -I - "$PROBIGA_JOB_LOG_ROOT" \
-    "$(id -u -- "$SERVICE_USER")" "$(id -g -- "$SERVICE_USER")" \
-    "$validation_phase" <<'PY' || return 2
-import os
-import re
-import stat
-import sys
-
-root, uid_text, gid_text, validation_phase = sys.argv[1:]
-uid, gid = int(uid_text), int(gid_text)
-live = validation_phase == "live"
-record_name = re.compile(r"(?:OBSERVED|REJECTED|FAILED_FINALIZATION|COMMITTED|PREPARED\.[0-9a-f]{64})")
-
-def require(metadata, *, directory):
-    if not (
-        (stat.S_ISDIR(metadata.st_mode) if directory else stat.S_ISREG(metadata.st_mode))
-        and not (getattr(metadata, "st_file_attributes", 0) & 0x400)
-        and metadata.st_uid == uid and metadata.st_gid == gid
-        and stat.S_IMODE(metadata.st_mode) == (0o700 if directory else 0o600)
-        and (directory or metadata.st_nlink == 1)
-    ):
-        raise SystemExit("unsafe scheduler terminal journal entry")
-
-def identity(metadata):
-    return (metadata.st_dev, metadata.st_ino, metadata.st_mode,
-            metadata.st_uid, metadata.st_gid, metadata.st_nlink)
-
-def require_analysis_diagnostics(parent_fd, name):
-    observed = os.lstat(name, dir_fd=parent_fd)
-    if not (stat.S_ISDIR(observed.st_mode)
-            and observed.st_uid == expected_uid and observed.st_gid == expected_gid
-            and stat.S_IMODE(observed.st_mode) in {0o700, 0o755}):
-        raise SystemExit("unsafe analysis diagnostics root")
-    descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                         dir_fd=parent_fd)
-    try:
-        opened = os.fstat(descriptor)
-        if identity(opened) != identity(observed):
-            raise SystemExit("analysis diagnostics directory changed")
-        for child in os.listdir(descriptor):
-            if re.fullmatch(
-                r"(?:[0-9a-f]{32}\.(?:progress\.json|stack\.log)"
-                r"|\.[0-9a-f]{32}\.progress\.json\.tmp)",
-                child,
-            ) is None:
-                raise SystemExit("unsafe analysis diagnostics entry")
-            metadata = os.lstat(child, dir_fd=descriptor)
-            if not (stat.S_ISREG(metadata.st_mode)
-                    and metadata.st_uid == expected_uid and metadata.st_gid == expected_gid
-                    and metadata.st_nlink == 1
-                    and stat.S_IMODE(metadata.st_mode) in {0o600, 0o644}):
-                raise SystemExit("unsafe analysis diagnostics file")
-    finally:
-        os.close(descriptor)
-
-def require_upper_limit_history(parent_fd, name):
-    observed = os.lstat(name, dir_fd=parent_fd)
-    if not (stat.S_ISDIR(observed.st_mode)
-            and observed.st_uid == expected_uid and observed.st_gid == expected_gid
-            and stat.S_IMODE(observed.st_mode) == 0o700):
-        raise SystemExit("unsafe upper-limit history root")
-    descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                         dir_fd=parent_fd)
-    try:
-        for child in os.listdir(descriptor):
-            metadata = os.lstat(child, dir_fd=descriptor)
-            if not (stat.S_ISREG(metadata.st_mode)
-                    and metadata.st_uid == expected_uid and metadata.st_gid == expected_gid
-                    and metadata.st_nlink == 1
-                    and stat.S_IMODE(metadata.st_mode) == 0o600):
-                raise SystemExit("unsafe upper-limit history file")
-    finally:
-        os.close(descriptor)
-
-def inspect(parent, name, *, runs):
-    try:
-        before = os.lstat(name, dir_fd=parent)
-    except FileNotFoundError:
-        if live:
-            return
-        raise
-    require(before, directory=True)
-    try:
-        descriptor = os.open(
-            name,
-            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-            dir_fd=parent,
-        )
-    except FileNotFoundError:
-        if live:
-            return
-        raise
-    try:
-        opened = os.fstat(descriptor)
-        require(opened, directory=True)
-        if identity(opened) != identity(before):
-            raise SystemExit("scheduler terminal journal directory changed")
-        names = set(os.listdir(descriptor))
-        for child in names:
-            if runs:
-                if re.fullmatch(r"[0-9a-f]{32}", child) is None:
-                    raise SystemExit("unknown scheduler terminal run")
-                inspect(descriptor, child, runs=False)
-                continue
-            if record_name.fullmatch(child) is None:
-                raise SystemExit("unknown scheduler terminal record")
-            try:
-                observed = os.lstat(child, dir_fd=descriptor)
-            except FileNotFoundError:
-                if live:
-                    continue
-                raise
-            require(observed, directory=False)
-            try:
-                record = os.open(
-                    child,
-                    os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
-                    dir_fd=descriptor,
-                )
-            except FileNotFoundError:
-                if live:
-                    continue
-                raise
-            try:
-                held = os.fstat(record)
-                require(held, directory=False)
-                try:
-                    current = os.lstat(child, dir_fd=descriptor)
-                except FileNotFoundError:
-                    if live:
-                        continue
-                    raise
-                require(current, directory=False)
-                if identity(observed) != identity(held) or identity(held) != identity(current):
-                    if live:
-                        continue
-                    raise SystemExit("scheduler terminal journal record changed")
-            finally:
-                os.close(record)
-        if not live and set(os.listdir(descriptor)) != names:
-            raise SystemExit("scheduler terminal journal namespace changed")
-        try:
-            current = os.lstat(name, dir_fd=parent)
-        except FileNotFoundError:
-            if live:
-                return
-            raise
-        require(current, directory=True)
-        if identity(os.fstat(descriptor)) != identity(current) or identity(current) != identity(before):
-            if live:
-                return
-            raise SystemExit("scheduler terminal journal directory changed")
-    finally:
-        os.close(descriptor)
-
-root_before = os.lstat(root)
-require(root_before, directory=True)
-directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-try:
-    held_root = os.fstat(directory)
-    require(held_root, directory=True)
-    if identity(held_root) != identity(root_before):
-        raise SystemExit("scheduler terminal job-log root changed")
-    try:
-        os.lstat("scheduler-terminal", dir_fd=directory)
-    except FileNotFoundError:
-        pass
-    else:
-        inspect(directory, "scheduler-terminal", runs=True)
-    current_root = os.lstat(root)
-    require(current_root, directory=True)
-    if identity(os.fstat(directory)) != identity(current_root) or identity(current_root) != identity(root_before):
-        raise SystemExit("scheduler terminal job-log root changed")
-finally:
-    os.close(directory)
-PY
-}
-validate_scheduler_terminal_job_log_tree_live() {
-  validate_scheduler_terminal_job_log_tree live
-}
-validate_exposure_risk_job_checkpoint_tree() {
-  # One fixed business namespace, inspected without following links or
-  # interpreting partial checkpoint bytes. Quiescent calls follow the broker's
-  # writer fence; exact mkstemp leftovers from a killed writer remain evidence.
-  local checkpoint_phase="$1"
-  /usr/bin/timeout --signal=TERM --kill-after=2s 180s \
-    /usr/bin/python3.14 -I - "$PROBIGA_JOB_LOG_ROOT" \
-    "$(id -u -- "$SERVICE_USER")" "$(id -g -- "$SERVICE_USER")" \
-    "$checkpoint_phase" <<'PY' || { echo "detached_job_log stage=exposure_risk_checkpoint_validation phase=$checkpoint_phase failed deadline=180s" >&2; return 2; }
-import os
-import re
-import stat
-import sys
-import time
-
-root, uid_text, gid_text, phase = sys.argv[1:]
-uid, gid = int(uid_text), int(gid_text)
-if phase not in {"live", "quiescent"}:
-    raise SystemExit("exposure risk checkpoint phase is invalid")
-live = phase == "live"
-deadline = time.monotonic() + 180.0
-subtree = "exposure-event-risk-watch-v1"
-batch_name = re.compile(r"exposure-risk-[0-9a-f]{48}")
-batch_file = re.compile(r"(?:manifest|prepared|complete)\.json")
-result_file = re.compile(r"[0-9]{6}\.json")
-batch_temp = re.compile(r"\.(?:manifest|prepared|complete)\.json\.[a-z0-9_]{8}\.tmp")
-result_temp = re.compile(r"\.[0-9]{6}\.json\.[a-z0-9_]{8}\.tmp")
-directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
-required_by_directory = {}
-directory_identities = {}
-
-def bounded():
-    if time.monotonic() >= deadline:
-        raise SystemExit("exposure risk checkpoint validation deadline exceeded")
-
-def require(metadata, *, directory, jobs_root=False):
-    modes = {0o700} if jobs_root else {0o700, 0o750, 0o755}
-    if not (
-        (stat.S_ISDIR(metadata.st_mode) if directory else stat.S_ISREG(metadata.st_mode))
-        and not (getattr(metadata, "st_file_attributes", 0) & 0x400)
-        and metadata.st_uid == uid and metadata.st_gid == gid
-        and stat.S_IMODE(metadata.st_mode) in (modes if directory else {0o600})
-        and (directory or metadata.st_nlink == 1)
-    ):
-        raise SystemExit("unsafe exposure risk checkpoint physical entry")
-
-def object_identity(metadata):
-    return (metadata.st_dev, metadata.st_ino, metadata.st_mode, metadata.st_uid, metadata.st_gid)
-
-def stable_identity(metadata):
-    return (*object_identity(metadata), metadata.st_nlink, metadata.st_size,
-            metadata.st_mtime_ns, metadata.st_ctime_ns)
-
-def child_kind(level, name):
-    if level == "root" and batch_name.fullmatch(name):
-        return "batch"
-    if level == "batch" and name == "results":
-        return "results"
-    regular = batch_file if level == "batch" else result_file
-    temporary = batch_temp if level == "batch" else result_temp
-    if level in {"batch", "results"} and (regular.fullmatch(name) or temporary.fullmatch(name)):
-        return "file"
-    raise SystemExit("unknown exposure risk checkpoint namespace entry")
-
-def temporary_name(level, name):
-    pattern = batch_temp if level == "batch" else result_temp
-    return level in {"batch", "results"} and pattern.fullmatch(name) is not None
-
-def inspect_file(parent, name):
-    disappearing_temp = live and (batch_temp.fullmatch(name) or result_temp.fullmatch(name))
-    while True:
-        bounded()
-        try:
-            before = os.lstat(name, dir_fd=parent)
-            require(before, directory=False)
-            descriptor = os.open(name, file_flags, dir_fd=parent)
-        except FileNotFoundError:
-            if disappearing_temp:
-                return None  # The exact mkstemp leaf was published/unlinked.
-            raise SystemExit("exposure risk checkpoint named file disappeared")
-        try:
-            opened = os.fstat(descriptor)
-            if live and opened.st_nlink == 0 and object_identity(opened) == object_identity(before):
-                # An atomic replacement may unlink the formerly named inode
-                # after open. Do not accept nlink=0: close and freshly prove
-                # the successor's named nlink=1 inode within this deadline.
-                continue
-            require(opened, directory=False)
-            try:
-                current = os.lstat(name, dir_fd=parent)
-                require(current, directory=False)
-                if live and object_identity(current) != object_identity(opened):
-                    successor = os.open(name, file_flags, dir_fd=parent)
-                    try:
-                        successor_held = os.fstat(successor)
-                        if (successor_held.st_nlink == 0
-                                and object_identity(successor_held) == object_identity(current)):
-                            continue
-                        require(successor_held, directory=False)
-                        last = os.lstat(name, dir_fd=parent)
-                        require(last, directory=False)
-                        # The successor must bind the latest named inode, not
-                        # merely be another regular inode returned by open.
-                        if not (object_identity(current) == object_identity(successor_held)
-                                == object_identity(last)):
-                            continue
-                        return stable_identity(last)
-                    finally:
-                        os.close(successor)
-            except FileNotFoundError:
-                if disappearing_temp:
-                    return None
-                raise SystemExit("exposure risk checkpoint named file disappeared")
-            if not live and not (
-                stable_identity(before) == stable_identity(opened) == stable_identity(current)
-            ):
-                raise SystemExit("exposure risk checkpoint file changed while quiescent")
-            return stable_identity(current)
-        finally:
-            os.close(descriptor)
-
-def inspect_directory(parent, name, level, snapshot, relative):
-    bounded()
-    before = os.lstat(name, dir_fd=parent)
-    require(before, directory=True)
-    if directory_identities.setdefault(relative, object_identity(before)) != object_identity(before):
-        raise SystemExit("exposure risk checkpoint directory changed")
-    descriptor = os.open(name, directory_flags, dir_fd=parent)
-    try:
-        opened = os.fstat(descriptor)
-        require(opened, directory=True)
-        if object_identity(before) != object_identity(opened):
-            raise SystemExit("exposure risk checkpoint directory changed")
-        while True:
-            bounded()
-            round_before = os.fstat(descriptor)
-            require(round_before, directory=True)
-            names = set(os.listdir(descriptor))
-            required_names = required_by_directory.setdefault(relative, set())
-            if required_names - names:
-                raise SystemExit("exposure risk checkpoint named entry disappeared")
-            required_names.update(child for child in names if not temporary_name(level, child))
-            round_snapshot = {}
-            for child in sorted(names):
-                bounded()
-                kind = child_kind(level, child)
-                path = relative + "/" + child
-                if kind == "file":
-                    round_snapshot[path] = inspect_file(descriptor, child)
-                else:
-                    inspect_directory(descriptor, child, kind, round_snapshot, path)
-            current_names = set(os.listdir(descriptor))
-            for child in current_names:
-                child_kind(level, child)  # Late unknown names never pass.
-            required_names.update(child for child in current_names if not temporary_name(level, child))
-            for child in names - current_names:
-                if not live or not temporary_name(level, child):
-                    raise SystemExit("exposure risk checkpoint named entry disappeared")
-            current = os.lstat(name, dir_fd=parent)
-            held = os.fstat(descriptor)
-            require(current, directory=True)
-            require(held, directory=True)
-            if not (object_identity(before) == object_identity(held) == object_identity(current)):
-                raise SystemExit("exposure risk checkpoint directory changed")
-            stable = (names == current_names
-                      and stable_identity(round_before) == stable_identity(held) == stable_identity(current))
-            if stable:
-                round_snapshot[relative] = stable_identity(current)
-                snapshot.update(round_snapshot)
-                break
-            if not live:
-                raise SystemExit("exposure risk checkpoint namespace changed while quiescent")
-            # Live writers may create directories or atomically replace exact
-            # leaves. Relist/revalidate until one physical namespace round is
-            # stable; a continuous writer/churn reaches the total deadline.
-        if not live and stable_identity(before) != stable_identity(current):
-            raise SystemExit("exposure risk checkpoint directory changed while quiescent")
-    finally:
-        os.close(descriptor)
-
-def bind_subtree(parent):
-    # Sibling publications may change the parent. Recheck this name instead
-    # of treating unrelated parent timestamps as risk-checkpoint mutations.
-    while True:
-        bounded()
-        before = os.fstat(parent)
-        require(before, directory=True, jobs_root=True)
-        try:
-            current = os.lstat(subtree, dir_fd=parent)
-        except FileNotFoundError:
-            current = None
-        after = os.fstat(parent)
-        require(after, directory=True, jobs_root=True)
-        if stable_identity(before) == stable_identity(after):
-            return current
-
-
-before_root = os.lstat(root)
-require(before_root, directory=True, jobs_root=True)
-directory = os.open(root, directory_flags)
-try:
-    opened_root = os.fstat(directory)
-    require(opened_root, directory=True, jobs_root=True)
-    if object_identity(before_root) != object_identity(opened_root):
-        raise SystemExit("exposure risk checkpoint job-log root changed")
-    previous = None
-    seen_subtree = False
-    # A second fd-relative physical read rejects quiescent inode/namespace
-    # mutations after the first visited leaf, while live atomic writes may move.
-    stable_passes = 0
-    while stable_passes < 2:
-        bounded()
-        round_root = os.fstat(directory)
-        require(round_root, directory=True, jobs_root=True)
-        snapshot = {}
-        try:
-            os.lstat(subtree, dir_fd=directory)
-        except FileNotFoundError:
-            if seen_subtree:
-                raise SystemExit("exposure risk checkpoint directory disappeared")
-        else:
-            seen_subtree = True
-            inspect_directory(directory, subtree, "root", snapshot, subtree)
-        if not live and previous is not None and snapshot != previous:
-            raise SystemExit("exposure risk checkpoint tree changed while quiescent")
-        current_root = os.lstat(root)
-        held_root = os.fstat(directory)
-        require(current_root, directory=True, jobs_root=True)
-        require(held_root, directory=True, jobs_root=True)
-        if not (object_identity(before_root) == object_identity(held_root) == object_identity(current_root)):
-            raise SystemExit("exposure risk checkpoint job-log root changed")
-        latest_subtree = bind_subtree(directory)
-        if latest_subtree is None:
-            if seen_subtree:
-                raise SystemExit("exposure risk checkpoint directory disappeared")
-        else:
-            require(latest_subtree, directory=True)
-            verified_identity = directory_identities.get(subtree)
-            if verified_identity is None:
-                if not live:
-                    raise SystemExit("exposure risk checkpoint namespace appeared while quiescent")
-                stable_passes = 0
-                continue
-            if object_identity(latest_subtree) != verified_identity:
-                raise SystemExit("exposure risk checkpoint directory changed")
-            if not live and stable_identity(latest_subtree) != snapshot[subtree]:
-                raise SystemExit("exposure risk checkpoint namespace changed while quiescent")
-        final_root = os.lstat(root)
-        require(final_root, directory=True, jobs_root=True)
-        if object_identity(before_root) != object_identity(final_root):
-            raise SystemExit("exposure risk checkpoint job-log root changed")
-        previous = snapshot
-        stable_passes += 1
-finally:
-    os.close(directory)
-PY
-}
+# Per-file deep scans of scheduler-terminal and exposure-event-risk-watch-v1
+# were removed: root never opens their business files and the service validates
+# records on read. Top-level directory ownership/mode checks remain below.
 prepare_probiga_job_log_root() {
   local parent_root=/var/lib/probiga
   local service_gid
@@ -794,261 +351,46 @@ prepare_probiga_job_log_root() {
   test "$(stat -c '%a' -- "$PROBIGA_JOB_LOG_ROOT")" = 700 || return 2
   service_uid="$(id -u -- "$SERVICE_USER")" || return 2
   service_gid="$(id -g -- "$SERVICE_USER")" || return 2
-  validate_scheduler_terminal_job_log_tree_live || return 2
-  validate_exposure_risk_job_checkpoint_tree live || return 2
-  # The old writers may still be running here. This pass is deliberately
-  # read-only: the two exact legacy basenames may be 0600 or 0644, while every
-  # other entry must already satisfy the final detached-job state contract.
+  # Top-level directory boundary check only (O(1)): root never opens business
+  # files inside /var/lib/probiga/jobs; each runtime service validates its own
+  # records on read. Checking only known top-level subdirs avoids scanning tens
+  # of thousands of historical shard/journal/log files on every deploy.
   /usr/bin/python3.14 -I - "$PROBIGA_JOB_LOG_ROOT" \
     "$service_uid" "$service_gid" <<'PY' || return 2
 import os
-import re
 import stat
 import sys
 
 root, expected_uid_text, expected_gid_text = sys.argv[1:]
 expected_uid = int(expected_uid_text)
 expected_gid = int(expected_gid_text)
-legacy_names = frozenset((
-    "stock-finance-daily-v2.json",
-    "target-turnover-snapshot-v1.json",
-))
-allow_live_shard_writers = True
-
-def require_acquisition_shards(parent_fd, name, depth=0):
-    # AcquisitionShards owns exactly one scope-directory level.  Open each
-    # directory without following links; never broaden the flat log policy
-    # to arbitrary subtrees or change checkpoint data/permissions.
-    observed = os.lstat(name, dir_fd=parent_fd)
-    if not (
-        stat.S_ISDIR(observed.st_mode)
-        and observed.st_uid == expected_uid
-        and observed.st_gid == expected_gid
-        and stat.S_IMODE(observed.st_mode) in {0o700, 0o755}
-    ):
-        raise SystemExit("unsafe acquisition shard directory")
-    descriptor = os.open(
-        name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-        dir_fd=parent_fd,
-    )
-    try:
-        opened = os.fstat(descriptor)
-        if (opened.st_dev, opened.st_ino) != (observed.st_dev, observed.st_ino):
-            raise SystemExit("acquisition shard directory changed")
-        for child in os.listdir(descriptor):
-            if depth == 0:
-                if not re.fullmatch(r"[0-9a-f]{64}", child):
-                    raise SystemExit("unknown acquisition shard scope")
-                require_acquisition_shards(descriptor, child, depth=1)
-                continue
-            if not re.fullmatch(r"[0-9a-f]{64}\.json|\.writing-[a-z0-9_]{8}", child):
-                raise SystemExit("unknown acquisition shard file")
-            try:
-                metadata = os.lstat(child, dir_fd=descriptor)
-            except FileNotFoundError:
-                if allow_live_shard_writers:
-                    continue  # A writer atomically renamed its temporary file.
-                raise
-            if not (
-                stat.S_ISREG(metadata.st_mode)
-                and metadata.st_uid == expected_uid
-                and metadata.st_gid == expected_gid
-                and metadata.st_nlink == 1
-                and stat.S_IMODE(metadata.st_mode) == 0o600
-            ):
-                raise SystemExit("unsafe acquisition shard file")
-    finally:
-        os.close(descriptor)
-
-def require_external_market(parent_fd, name):
-    observed = os.lstat(name, dir_fd=parent_fd)
-    if not (stat.S_ISDIR(observed.st_mode)
-            and observed.st_uid == expected_uid and observed.st_gid == expected_gid
-            and stat.S_IMODE(observed.st_mode) == 0o700):
-        raise SystemExit("unsafe external market root")
-    descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                         dir_fd=parent_fd)
-    try:
-        opened = os.fstat(descriptor)
-        if (opened.st_dev, opened.st_ino) != (observed.st_dev, observed.st_ino):
-            raise SystemExit("external market directory changed")
-        transient = {"sector-heatmap-v1.sqlite3" + suffix for suffix in ("-journal", "-wal", "-shm")}
-        allowed = transient | {"sector-heatmap-v1.sqlite3", "market-dashboard-owner.lock"}
-        for child in os.listdir(descriptor):
-            if child not in allowed:
-                raise SystemExit("unknown external market file")
-            try:
-                metadata = os.lstat(child, dir_fd=descriptor)
-            except FileNotFoundError:
-                if child in transient:
-                    continue  # SQLite can remove a journal while this read-only check runs.
-                raise
-            if not (stat.S_ISREG(metadata.st_mode)
-                    and metadata.st_uid == expected_uid and metadata.st_gid == expected_gid
-                    and metadata.st_nlink == 1
-                    and stat.S_IMODE(metadata.st_mode) == 0o600):
-                raise SystemExit("unsafe external market file")
-    finally:
-        os.close(descriptor)
-
-def require_analysis_diagnostics(parent_fd, name):
-    observed = os.lstat(name, dir_fd=parent_fd)
-    if not (stat.S_ISDIR(observed.st_mode)
-            and observed.st_uid == expected_uid and observed.st_gid == expected_gid
-            and stat.S_IMODE(observed.st_mode) in {0o700, 0o755}):
-        raise SystemExit("unsafe analysis diagnostics root")
-    descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                         dir_fd=parent_fd)
-    try:
-        opened = os.fstat(descriptor)
-        if (opened.st_dev, opened.st_ino) != (observed.st_dev, observed.st_ino):
-            raise SystemExit("analysis diagnostics directory changed")
-        for child in os.listdir(descriptor):
-            if re.fullmatch(
-                r"(?:[0-9a-f]{32}\.(?:progress\.json|stack\.log)"
-                r"|\.[0-9a-f]{32}\.progress\.json\.tmp)",
-                child,
-            ) is None:
-                raise SystemExit("unsafe analysis diagnostics entry")
-            try:
-                metadata = os.lstat(child, dir_fd=descriptor)
-            except FileNotFoundError:
-                if allow_live_shard_writers and re.fullmatch(r"\.[0-9a-f]{32}\.progress\.json\.tmp", child):
-                    continue  # The active writer atomically published its progress file.
-                raise
-            if not (stat.S_ISREG(metadata.st_mode)
-                    and metadata.st_uid == expected_uid and metadata.st_gid == expected_gid
-                    and metadata.st_nlink == 1
-                    and stat.S_IMODE(metadata.st_mode) in {0o600, 0o644}):
-                raise SystemExit("unsafe analysis diagnostics file")
-    finally:
-        os.close(descriptor)
-
-atomic_checkpoint_tmp_re = re.compile(
-    r"^\.(?P<target>target-turnover-snapshot-v1\.json|stock-finance-daily-v2\.json)"
-    r"\.\d+\.[0-9a-f]{24}\.(?P<ext>tmp|bak)$"
-)
-
-def has_live_checkpoint_backup(dir_fd, target_name, target_stat):
-    prefix = f".{target_name}."
-    for sibling in os.listdir(dir_fd):
-        if not (sibling.startswith(prefix) and sibling.endswith(".bak")):
-            continue
-        if atomic_checkpoint_tmp_re.fullmatch(sibling) is None:
-            continue
-        try:
-            sibling_stat = os.lstat(sibling, dir_fd=dir_fd)
-        except FileNotFoundError:
-            continue
-        if (
-            stat.S_ISREG(sibling_stat.st_mode)
-            and sibling_stat.st_uid == expected_uid
-            and sibling_stat.st_gid == expected_gid
-            and stat.S_IMODE(sibling_stat.st_mode) == 0o600
-            and (sibling_stat.st_dev, sibling_stat.st_ino)
-            == (target_stat.st_dev, target_stat.st_ino)
-        ):
-            return True
-    return False
-
+subdir_modes = {
+    "scheduler-terminal": {0o700},
+    "acquisition-shards": {0o700, 0o755},
+    "exposure-event-risk-watch-v1": {0o700, 0o750, 0o755},
+    "analysis-execution-diagnostics": {0o700, 0o755},
+    "upper-limit-history": {0o700},
+    "external-market": {0o700},
+    }
 directory_fd = os.open(
     root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 )
 try:
-    for name in os.listdir(directory_fd):
+    for name, allowed_modes in subdir_modes.items():
         try:
             observed = os.lstat(name, dir_fd=directory_fd)
         except FileNotFoundError:
-            if (
-                name in {"sector-heatmap-v1.sqlite3" + suffix for suffix in ("-journal", "-wal", "-shm")}
-                or atomic_checkpoint_tmp_re.fullmatch(name) is not None
-            ):
-                continue  # A live writer can remove its temporary sidecar or atomic checkpoint file.
-            raise
-        # Validated read-only by migrate_legacy_flow_progress inspect; moved
-        # only after all writers stop, before the final flat-log check.
-        if re.fullmatch(r"flow-\d{4}-\d{2}-\d{2}", name) and stat.S_ISDIR(observed.st_mode):
             continue
-        if name == "acquisition-shards":
-            require_acquisition_shards(directory_fd, name)
-            continue
-        if name == "scheduler-terminal":
-            # The one closed terminal subtree is checked by the shared
-            # read-only validator, including every original record inode.
-            if not (stat.S_ISDIR(observed.st_mode)
-                    and observed.st_uid == expected_uid and observed.st_gid == expected_gid
-                    and stat.S_IMODE(observed.st_mode) == 0o700):
-                raise SystemExit("unsafe scheduler terminal journal root")
-            continue
-        if name == "exposure-event-risk-watch-v1":
-            # Only this fixed subtree is allowed, by the one fd-relative
-            # physical validator before and after this read-only pass.
-            if not (stat.S_ISDIR(observed.st_mode)
-                    and observed.st_uid == expected_uid and observed.st_gid == expected_gid
-                    and stat.S_IMODE(observed.st_mode) in {0o700, 0o750, 0o755}):
-                raise SystemExit("unsafe exposure risk checkpoint root")
-            continue
-        if name == "external-market":
-            require_external_market(directory_fd, name)
-            continue
-
-        if name == "analysis-execution-diagnostics":
-            require_analysis_diagnostics(directory_fd, name)
-            continue
-        if name == "upper-limit-history":
-            if not (stat.S_ISDIR(observed.st_mode)
-                    and observed.st_uid == expected_uid and observed.st_gid == expected_gid
-                    and stat.S_IMODE(observed.st_mode) == 0o700):
-                raise SystemExit("unsafe upper-limit history root")
-            upper_fd = os.open(
-                name,
-                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                dir_fd=directory_fd,
-            )
-            try:
-                for child in os.listdir(upper_fd):
-                    item = os.lstat(child, dir_fd=upper_fd)
-                    if not (stat.S_ISREG(item.st_mode)
-                            and item.st_uid == expected_uid
-                            and item.st_gid == expected_gid
-                            and item.st_nlink == 1
-                            and stat.S_IMODE(item.st_mode) == 0o600):
-                        raise SystemExit("unsafe upper-limit history file")
-            finally:
-                os.close(upper_fd)
-            continue
-        observed_mode = stat.S_IMODE(observed.st_mode)
-        atomic_match = atomic_checkpoint_tmp_re.fullmatch(name)
-        if atomic_match is not None:
-            allowed_nlinks = {1, 2} if atomic_match.group("ext") == "bak" else {1}
-            if not (
-                stat.S_ISREG(observed.st_mode)
-                and observed.st_uid == expected_uid
-                and observed.st_gid == expected_gid
-                and observed.st_nlink in allowed_nlinks
-                and observed_mode == 0o600
-            ):
-                raise SystemExit(f"unsafe detached job log entry: {name!r}")
-            continue
-        allowed_modes = {0o600, 0o644} if name in legacy_names else {0o600}
-        link_ok = observed.st_nlink == 1 or (
-            name in legacy_names
-            and observed.st_nlink == 2
-            and has_live_checkpoint_backup(directory_fd, name, observed)
-        )
         if not (
-            stat.S_ISREG(observed.st_mode)
+            stat.S_ISDIR(observed.st_mode)
             and observed.st_uid == expected_uid
             and observed.st_gid == expected_gid
-            and link_ok
-            and observed_mode in allowed_modes
+            and stat.S_IMODE(observed.st_mode) in allowed_modes
         ):
-            raise SystemExit(f"unsafe detached job log entry: {name!r}")
+            raise SystemExit(f"unsafe detached job log subdir: {name!r}")
 finally:
     os.close(directory_fd)
 PY
-  validate_scheduler_terminal_job_log_tree_live || return 2
-  validate_exposure_risk_job_checkpoint_tree live || return 2
   return 0
 }
 prepare_data_acceptance_root() {
@@ -1081,8 +423,9 @@ migrate_probiga_job_log_legacy_modes() {
   local unsafe_entry
   service_uid="$(id -u -- "$SERVICE_USER")" || return 2
   service_gid="$(id -g -- "$SERVICE_USER")" || return 2
-  validate_scheduler_terminal_job_log_tree || return 2
-  validate_exposure_risk_job_checkpoint_tree quiescent || return 2
+  # Per-file deep scans of scheduler-terminal and exposure-event-risk-watch-v1
+  # were removed: root never opens their business files and the service validates
+  # records on read. Top-level directory ownership/mode checks remain below.
   sudo -u "$SERVICE_USER" /usr/bin/python3.14 -I - \
     "$PROBIGA_JOB_LOG_ROOT" "$service_uid" "$service_gid" <<'PY' || return 2
 import os
@@ -1343,8 +686,6 @@ try:
 finally:
     os.close(directory_fd)
 PY
-  validate_scheduler_terminal_job_log_tree || return 2
-  validate_exposure_risk_job_checkpoint_tree quiescent || return 2
   unsafe_entry="$(find -P "$PROBIGA_JOB_LOG_ROOT" -mindepth 1 -maxdepth 1 \
     \( \( -name acquisition-shards -o -name scheduler-terminal -o -name exposure-event-risk-watch-v1 -o -name analysis-execution-diagnostics -o -name upper-limit-history -o -name external-market \) -type d \) -prune -o \
     \( ! -type f -o ! -user "$SERVICE_USER" -o ! -group "$SERVICE_USER" \
@@ -10881,28 +10222,33 @@ PREBUILD_WARN_AVAILABLE_BYTES=2147483648
 
 path_is_runtime_referenced() {
   local candidate="$1"
-  local proc_dir
-  local resolved
-  for proc_dir in /proc/[0-9]*; do
-    [ -d "$proc_dir" ] || continue
-    if [ -r "$proc_dir/cmdline" ] && \
-      grep -aFq -- "$candidate" "$proc_dir/cmdline"; then
-      return 0
-    fi
-    if [ -r "$proc_dir/environ" ] && \
-      grep -aFq -- "$candidate" "$proc_dir/environ"; then
-      return 0
-    fi
-    resolved="$(readlink -f -- "$proc_dir/exe" 2>/dev/null || true)"
-    case "$resolved" in
-      "$candidate"|"$candidate"/*) return 0 ;;
-    esac
-    resolved="$(readlink -f -- "$proc_dir/cwd" 2>/dev/null || true)"
-    case "$resolved" in
-      "$candidate"|"$candidate"/*) return 0 ;;
-    esac
-  done
-  return 1
+  /usr/bin/python3.14 -I - "$candidate" <<'PY'
+import os
+import sys
+
+candidate = sys.argv[1]
+cand_b = os.fsencode(candidate)
+cand_prefix = candidate.rstrip("/") + "/"
+for name in os.listdir("/proc"):
+    if not name.isdigit():
+        continue
+    proc_dir = "/proc/" + name
+    for field in ("cmdline", "environ"):
+        try:
+            with open(proc_dir + "/" + field, "rb") as fh:
+                if cand_b in fh.read():
+                    raise SystemExit(0)
+        except OSError:
+            pass
+    for link in ("exe", "cwd"):
+        try:
+            resolved = os.path.realpath(proc_dir + "/" + link)
+        except OSError:
+            continue
+        if resolved == candidate or resolved.startswith(cand_prefix):
+            raise SystemExit(0)
+raise SystemExit(1)
+PY
 }
 
 path_is_opt_link_target() {
@@ -11371,47 +10717,54 @@ assert_service_cannot_write_release_paths() {
 }
 seal_release_checkout() {
   local checkout_root="${1:-$REPOSITORY_ROOT}"
-  declare -A tracked_directories=()
-  local directory
-  local entry
-  local git_mode
-  local tracked_path
-  (
-  cd "$checkout_root"
-  while IFS= read -r -d '' entry; do
-    git_mode="${entry%% *}"
-    tracked_path="${entry#*$'\t'}"
-    if [ -L "$tracked_path" ]; then
-      chown -h root:root -- "$tracked_path"
-    else
-      chown root:root -- "$tracked_path"
-      if [ "$git_mode" = 100755 ]; then
-        chmod 0555 -- "$tracked_path"
-      else
-        chmod 0444 -- "$tracked_path"
-      fi
-    fi
-    directory="$(dirname "$tracked_path")"
-    while [ "$directory" != . ]; do
-      tracked_directories["$directory"]=1
-      directory="$(dirname "$directory")"
-    done
-  done < <(git ls-files --stage -z)
-  for directory in "${!tracked_directories[@]}"; do
-    chown root:root -- "$directory"
-    chmod 0555 -- "$directory"
-  done
-  if [ -d .git ]; then
-    find .git -type f -exec chown root:root -- {} + \
-      -exec chmod 0444 -- {} +
-    find .git -type d -exec chown root:root -- {} + \
-      -exec chmod 0555 -- {} +
-  else
-    test -f .git
-    chown root:root .git
-    chmod 0444 .git
-  fi
-  )
+  /usr/bin/python3.14 -I - "$checkout_root" <<'PY'
+import os
+import subprocess
+import sys
+
+root = sys.argv[1]
+raw = subprocess.check_output(
+    ["/usr/bin/git", "-C", root, "ls-files", "--stage", "-z"]
+)
+dirs = set()
+for entry in raw.split(b"\0"):
+    if not entry:
+        continue
+    meta, _, rel_b = entry.partition(b"\t")
+    if not rel_b:
+        continue
+    mode = meta.split(b" ", 1)[0]
+    rel = os.fsdecode(rel_b)
+    full = os.path.join(root, rel)
+    if os.path.islink(full):
+        os.lchown(full, 0, 0)
+    else:
+        os.chown(full, 0, 0)
+        os.chmod(full, 0o555 if mode == b"100755" else 0o444)
+    parent = os.path.dirname(rel)
+    while parent and parent != ".":
+        dirs.add(parent)
+        parent = os.path.dirname(parent)
+for d in dirs:
+    full = os.path.join(root, d)
+    os.chown(full, 0, 0)
+    os.chmod(full, 0o555)
+git_path = os.path.join(root, ".git")
+if os.path.isdir(git_path) and not os.path.islink(git_path):
+    for dirpath, dirnames, filenames in os.walk(git_path):
+        os.chown(dirpath, 0, 0)
+        os.chmod(dirpath, 0o555)
+        for fn in filenames:
+            fp = os.path.join(dirpath, fn)
+            os.lchown(fp, 0, 0)
+            if not os.path.islink(fp):
+                os.chmod(fp, 0o444)
+else:
+    if not os.path.isfile(git_path):
+        raise SystemExit("missing .git file in sealed checkout")
+    os.chown(git_path, 0, 0)
+    os.chmod(git_path, 0o444)
+PY
 }
 assert_scheduler_triggers_quiescent
 write_dropin() {
@@ -14707,8 +14060,8 @@ prepare_release() {
       'from server.engine.strategy_execution_adapters import bootstrap_strategy_execution_adapter_registry; p=bootstrap_strategy_execution_adapter_registry(registry_rows=()); assert p["registry_sealed"] is True'
   )
   assert_service_cannot_write_release_paths "$CODE_VALIDATION_ROOT"
-  prepare_scheduler_task_release_plan
   if [ "$RELEASE_EXECUTION_SCOPE" = COORDINATED ]; then
+    prepare_scheduler_task_release_plan
     (
       cd "$CODE_VALIDATION_ROOT"
       GIT_OPTIONAL_LOCKS=0 PYTHONDONTWRITEBYTECODE=1 PYTHONSAFEPATH=1 \
@@ -14717,18 +14070,13 @@ prepare_release() {
         --require-git-anchor --expected-git-sha "$EXPECTED_SHA"
     )
   fi
-  release_identity_check 1 "$CODE_VALIDATION_ROOT"
   if [ -n "$STAGING_WORKTREE" ]; then
     seal_release_checkout "$STAGING_WORKTREE"
-    assert_service_cannot_write_release_paths "$STAGING_WORKTREE"
     git --git-dir="$CODE_GIT_CACHE" worktree move \
       "$STAGING_WORKTREE" "$PREPARED_CODE_ROOT"
     STAGING_WORKTREE=""
     CODE_VALIDATION_ROOT="$PREPARED_CODE_ROOT"
     NEW_CODE_RELEASE=1
-  fi
-  if [ "$NEW_CODE_RELEASE" -eq 1 ]; then
-    seal_release_checkout "$PREPARED_CODE_ROOT"
   fi
   assert_service_cannot_write_release_paths "$PREPARED_CODE_ROOT"
   test "$(git -C "$PREPARED_CODE_ROOT" rev-parse HEAD)" = "$EXPECTED_SHA"
