@@ -336,6 +336,23 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                     candidates=st_picks,
                 )
                 try:
+                    from biz.review.daily_reports import (
+                        refresh_tactical_review_if_digest_ready,
+                    )
+
+                    short_term_strategies["tactical_review_refresh"] = (
+                        refresh_tactical_review_if_digest_ready(
+                            engine,
+                            data_date.isoformat(),
+                            force=True,
+                        )
+                    )
+                except Exception as tr_exc:
+                    short_term_strategies["tactical_review_refresh"] = {
+                        "status": "skipped",
+                        "reason": f"{type(tr_exc).__name__}:{str(tr_exc)[:120]}",
+                    }
+                try:
                     from server.trading_v2.low_chase_paper import (
                         stage_low_chase_paper_buy_orders,
                         stage_midcap_relay_paper_buy_orders,

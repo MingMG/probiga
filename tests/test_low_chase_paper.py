@@ -481,3 +481,242 @@ def test_midcap_relay_staging_open_floor_gate_and_close_stop_ride_lu_exits():
     res_break = stage_low_chase_paper_exit_orders(engine, now=datetime(2026, 12, 18, 14, 40, 0))
     assert ("002666", "TIME_EXIT") in {(o["stock_code"], o["reason"]) for o in res_break["orders"]}
 
+
+def test_review_veto_ignores_macro_only_ice_freeze_but_keeps_stock_specific_veto():
+    """Macro-only ICE_FREEZE banner must not block OOS-verified paper strategies; stock vetoes still block."""
+    engine = _setup_paper_db()
+    review_fv = {
+        "tactical_review": {
+            "status": "READY",
+            "strategy_vetting": {
+                "approved_executable": [],
+                "watch_only_overflow": [],
+                "vetoed_by_review": [
+                    {
+                        "stock_code": "601991",
+                        "veto_reason": "大盘处于退潮冰点防守期，关闭新增开仓；当日风险公告：股东减持",
+                    },
+                    {
+                        "stock_code": "600089",
+                        "veto_reason": "均线结构未走顺（空头压制）",
+                    },
+                    {
+                        "stock_code": "300124",
+                        "veto_reason": "大盘处于退潮冰点防守期，关闭新增开仓",
+                    },
+                    {
+                        "stock_code": "600150",
+                        "veto_reason": "大盘处于退潮冰点防守期，关闭新增开仓",
+                    },
+                ],
+            },
+        }
+    }
+    with engine.begin() as conn:
+        conn.execute(
+            text("UPDATE st_quant_review_digest SET factor_validation_json = :fv WHERE review_date = '2026-12-14'"),
+            {"fv": json.dumps(review_fv, ensure_ascii=False)},
+        )
+
+    res = stage_low_chase_paper_buy_orders(
+        engine,
+        signal_date="2026-12-14",
+        now=datetime(2026, 12, 15, 8, 30, 0),
+    )
+    assert res["status"] == "ok"
+    staged_codes = [o["stock_code"] for o in res["orders"]]
+    # 601991 (combined risk notice) and 600089 (MA60 veto) stay blocked;
+    # 600150 & 300124 (macro-only ICE_FREEZE) still stage in score order!
+    assert staged_codes == ["600150", "300124"]
+
+
+def test_reconcile_account_accepts_qmt_datadir_verified_and_rejects_untrusted_sources():
+    """Reproduce 2026-12-15 production RECONCILIATION_BLOCKED caused by qmt_datadir/VERIFIED close bars."""
+    import re
+    from sqlalchemy import event
+    from server.trading_v2.reconciliation import reconcile_account
+
+    engine = create_engine("sqlite:///:memory:", future=True)
+
+    @event.listens_for(engine, "connect")
+    def _sqlite_compat(dbapi_conn, _rec):
+        dbapi_conn.create_function("GREATEST", 2, lambda a, b: a if a >= b else b)
+
+    @event.listens_for(engine, "before_cursor_execute", retval=True)
+    def _rewrite_mysql_for_sqlite(_conn, _cursor, statement, parameters, context, executemany):
+        sql = statement.replace(" FOR UPDATE", "")
+        sql = re.sub(r"DATE_ADD\(\s*(\?)\s*,\s*INTERVAL\s+1\s+DAY\s*\)", r"date(\1, '+1 day')", sql)
+        if isinstance(parameters, tuple):
+            parameters = tuple(float(v) if isinstance(v, Decimal) else v for v in parameters)
+        elif isinstance(parameters, list):
+            parameters = [float(v) if isinstance(v, Decimal) else v for v in parameters]
+        elif isinstance(parameters, dict):
+            parameters = {k: (float(v) if isinstance(v, Decimal) else v) for k, v in parameters.items()}
+        return sql, parameters
+
+    ddl = (
+        """
+        CREATE TABLE st_trade_account_v2 (
+            account_id TEXT PRIMARY KEY,
+            initial_cash NUMERIC NOT NULL,
+            cash_balance NUMERIC NOT NULL,
+            peak_equity NUMERIC NOT NULL,
+            status TEXT NOT NULL,
+            fee_profile_version TEXT NOT NULL,
+            instrument_rule_version TEXT NOT NULL,
+            created_at DATETIME NOT NULL,
+            updated_at DATETIME NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE st_cash_ledger_v2 (
+            cash_event_id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            amount NUMERIC NOT NULL,
+            balance_after NUMERIC NOT NULL,
+            occurred_at DATETIME NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE st_position_lot_v2 (
+            lot_id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            stock_code TEXT NOT NULL,
+            remaining_quantity INTEGER NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE st_order_v2 (
+            order_id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            filled_quantity INTEGER NOT NULL,
+            created_at DATETIME NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE st_fill_v2 (
+            fill_id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            order_id TEXT NOT NULL,
+            stock_code TEXT NOT NULL,
+            side TEXT NOT NULL,
+            quantity INTEGER NOT NULL,
+            idempotency_key TEXT NOT NULL,
+            filled_at DATETIME NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE st_instrument_rule_v2 (
+            stock_code TEXT NOT NULL,
+            security_type TEXT NOT NULL,
+            effective_from DATE NOT NULL,
+            effective_to DATE,
+            rule_version TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE sm_stock_kline (
+            stock_code TEXT NOT NULL,
+            trade_date DATE NOT NULL,
+            k_type INTEGER NOT NULL,
+            adjust_type INTEGER NOT NULL,
+            close NUMERIC NOT NULL,
+            data_source TEXT,
+            data_version TEXT,
+            quality_status TEXT,
+            received_at DATETIME
+        )
+        """,
+        """
+        CREATE TABLE st_reconciliation_v2 (
+            account_id TEXT NOT NULL,
+            trade_date DATE NOT NULL,
+            version INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            cash_difference NUMERIC NOT NULL,
+            equity_difference NUMERIC NOT NULL,
+            position_difference INTEGER NOT NULL,
+            order_difference INTEGER NOT NULL,
+            fill_difference INTEGER NOT NULL,
+            checks_json TEXT NOT NULL,
+            reconciliation_hash TEXT NOT NULL,
+            created_at DATETIME NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE st_equity_daily_v2 (
+            account_id TEXT NOT NULL,
+            trade_date DATE NOT NULL,
+            cash_balance NUMERIC NOT NULL,
+            market_value NUMERIC NOT NULL,
+            receivables NUMERIC NOT NULL,
+            payables NUMERIC NOT NULL,
+            total_equity NUMERIC NOT NULL,
+            peak_equity NUMERIC NOT NULL,
+            drawdown NUMERIC NOT NULL,
+            price_snapshot_hash TEXT NOT NULL,
+            created_at DATETIME NOT NULL
+        )
+        """,
+    )
+    with engine.begin() as conn:
+        for stmt in ddl:
+            conn.exec_driver_sql(stmt)
+        conn.exec_driver_sql(
+            "INSERT INTO st_trade_account_v2 VALUES "
+            "('paper-main-v2', 200000.00, 182988.00, 200000.00, 'RECONCILIATION_BLOCKED', "
+            "'guojin_fee_v2.0.0', 'paper_instrument_qmt_v2.1.0', '2026-07-27 00:00:00', '2026-12-15 19:15:00')"
+        )
+        conn.exec_driver_sql(
+            "INSERT INTO st_cash_ledger_v2 VALUES "
+            "('c1', 'paper-main-v2', 200000.00, 200000.00, '2026-07-27 09:00:00'), "
+            "('c2', 'paper-main-v2', -17012.00, 182988.00, '2026-12-15 09:31:00')"
+        )
+        conn.exec_driver_sql(
+            "INSERT INTO st_order_v2 VALUES ('o1', 'paper-main-v2', 300, '2026-12-14 19:00:00')"
+        )
+        conn.exec_driver_sql(
+            "INSERT INTO st_fill_v2 VALUES "
+            "('f1', 'paper-main-v2', 'o1', '300124', 'BUY', 300, 'idem-1', '2026-12-15 09:31:00')"
+        )
+        conn.exec_driver_sql(
+            "INSERT INTO st_position_lot_v2 VALUES ('lot-1', 'paper-main-v2', '300124', 300)"
+        )
+        conn.exec_driver_sql(
+            "INSERT INTO st_instrument_rule_v2 VALUES "
+            "('300124', 'STOCK', '2026-07-27', NULL, 'paper_instrument_qmt_v2.1.0')"
+        )
+        conn.exec_driver_sql(
+            "INSERT INTO sm_stock_kline VALUES "
+            "('300124', '2026-12-15', 1, 0, 56.42, 'qmt_datadir', 'deadbeef1234567890abcdef12345678', 'VERIFIED', '2026-12-15 16:05:00')"
+        )
+
+    res_ok = reconcile_account(engine, account_id="paper-main-v2", trade_date=date(2026, 12, 15))
+    assert res_ok["status"] == "PASS"
+    assert res_ok["checks"]["invalid_close_price_sources"] == []
+    assert res_ok["checks"]["price_snapshot_complete"] is True
+    with engine.connect() as conn:
+        assert conn.execute(
+            text("SELECT status FROM st_trade_account_v2 WHERE account_id = 'paper-main-v2'")
+        ).scalar() == "ACTIVE"
+
+    # Untrusted source (eastmoney) must STILL block reconciliation!
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE sm_stock_kline SET data_source = 'eastmoney' WHERE stock_code = '300124'")
+    res_bad_src = reconcile_account(engine, account_id="paper-main-v2", trade_date=date(2026, 12, 15))
+    assert res_bad_src["status"] == "RECONCILIATION_BLOCKED"
+    assert res_bad_src["checks"]["invalid_close_price_sources"] == ["300124"]
+    with engine.connect() as conn:
+        assert conn.execute(
+            text("SELECT status FROM st_trade_account_v2 WHERE account_id = 'paper-main-v2'")
+        ).scalar() == "RECONCILIATION_BLOCKED"
+
+    # Official source with unverified quality_status or empty data_version must STILL block!
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "UPDATE sm_stock_kline SET data_source = 'qmt_datadir', quality_status = 'PENDING' WHERE stock_code = '300124'"
+        )
+    res_bad_q = reconcile_account(engine, account_id="paper-main-v2", trade_date=date(2026, 12, 15))
+    assert res_bad_q["status"] == "RECONCILIATION_BLOCKED"
+    assert res_bad_q["checks"]["invalid_close_price_sources"] == ["300124"]
+

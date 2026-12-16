@@ -66,6 +66,18 @@ def _next_trade_day(conn: Connection, signal_date: date) -> date | None:
     return _to_date(val)
 
 
+_MACRO_ONLY_VETO_CLAUSE = "大盘处于退潮冰点防守期，关闭新增开仓"
+
+
+def _has_stock_specific_veto(item: dict[str, Any]) -> bool:
+    """Keep stock-specific vetoes (and legacy reasonless entries); skip macro-only ICE_FREEZE banner."""
+    raw = str(item.get("veto_reason") or "").strip()
+    if not raw:
+        return True
+    parts = [p.strip() for p in raw.split("；") if p.strip()]
+    return any(p != _MACRO_ONLY_VETO_CLAUSE for p in parts)
+
+
 def _load_review_vetting_order(
     conn: Connection, signal_date: date
 ) -> tuple[list[str], set[str]]:
@@ -101,7 +113,9 @@ def _load_review_vetting_order(
         vetoed = {
             str(x.get("stock_code") or "").strip().zfill(6)
             for x in (vet.get("vetoed_by_review") or [])
-            if isinstance(x, dict) and str(x.get("stock_code") or "").strip()
+            if isinstance(x, dict)
+            and str(x.get("stock_code") or "").strip()
+            and _has_stock_specific_veto(x)
         }
         return preferred, vetoed
     except Exception:
