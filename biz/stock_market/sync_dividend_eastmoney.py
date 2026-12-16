@@ -693,7 +693,7 @@ def _replace_snapshot_from_box(engine, collection_box, *, evidence, _validated_e
     return result
 
 
-def _validate_persisted_batch(connection, batch_id, evidence):
+def _validate_persisted_batch(connection, batch_id, evidence, *, verify_rows: bool = True):
     stored = connection.execute(text("SELECT manifest_json,manifest_hash FROM sm_dividend_source_snapshot WHERE batch_id=:batch_id"), {"batch_id": batch_id}).mappings().first()
     if stored is None:
         raise RuntimeError("DIVIDEND_SNAPSHOT_AUDIT_MISSING")
@@ -702,6 +702,14 @@ def _validate_persisted_batch(connection, batch_id, evidence):
     del stored
     if _digest(manifest) != batch_id or manifest_hash != batch_id or manifest["collection"] != evidence:
         raise RuntimeError("DIVIDEND_SNAPSHOT_AUDIT_DIFFERS")
+    if not verify_rows:
+        row_count = int(connection.execute(
+            text("SELECT COUNT(*) FROM sm_dividend WHERE batch_id=:batch_id"),
+            {"batch_id": batch_id},
+        ).scalar() or 0)
+        if row_count != int(evidence["row_count"]):
+            raise RuntimeError("DIVIDEND_PERSISTED_SCOPE_DIFFERS")
+        return manifest
     rows = canonical_dividend_rows(_read_scope(connection, batch_id))
     if len(rows) != evidence["row_count"] or _digest_json_array(_canonical_json(row) for row in rows) != evidence["row_hash"]:
         raise RuntimeError("DIVIDEND_PERSISTED_SCOPE_DIFFERS")

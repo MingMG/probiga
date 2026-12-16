@@ -368,7 +368,12 @@ def _summarize_stock_series(
 
 
 def collect_deduction_data(
-    engine: Engine, trade_date: str | None = None, *, asof: str | None = None
+    engine: Engine,
+    trade_date: str | None = None,
+    *,
+    asof: str | None = None,
+    digest: dict[str, Any] | None = None,
+    context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Collect verified DB facts for one closed A-share session for A+C rendering."""
     target = _resolve_target_date(engine, trade_date)
@@ -380,7 +385,7 @@ def collect_deduction_data(
     if cutoff_dt.tzinfo is None:
         cutoff_dt = cutoff_dt.replace(tzinfo=TZ)
 
-    digest = load_digest(engine, target)
+    digest = digest if isinstance(digest, dict) else load_digest(engine, target)
     market_struct = _json_obj(digest.get("market_structure_json"))
     rotation = _json_obj(digest.get("industry_rotation_json"))
     factor_block = _json_obj(digest.get("factor_validation_json"))
@@ -501,8 +506,12 @@ def collect_deduction_data(
             }
         )
 
-    theme_ev = collect_theme_evidence(engine, target, asof=cutoff_dt)
-    ctx = collect_context(engine, target, now=cutoff_dt, include_research=False)
+    if isinstance(context, dict):
+        ctx = context
+        theme_ev = context.get("theme_evidence") if isinstance(context.get("theme_evidence"), dict) else collect_theme_evidence(engine, target, asof=cutoff_dt)
+    else:
+        theme_ev = collect_theme_evidence(engine, target, asof=cutoff_dt)
+        ctx = collect_context(engine, target, now=cutoff_dt, include_research=False)
 
     # Candidate universe: today's top gainers + yesterday's top fused + theme_evidence stocks + top decliners
     candidate_codes: list[str] = []

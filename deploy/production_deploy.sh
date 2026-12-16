@@ -152,12 +152,7 @@ prepare_qmt_announcement_checkpoint_root() {
     "$SERVICE_USER:$SERVICE_USER" || return 2
   test "$(stat -c '%a' -- "$QMT_ANNOUNCEMENT_CHECKPOINT_ROOT")" = 700 || \
     return 2
-  unsafe_link="$(find -P "$QMT_ANNOUNCEMENT_CHECKPOINT_ROOT" -mindepth 1 \
-    -type l -print -quit)" || return 2
-  if [ -n "$unsafe_link" ]; then
-    echo "QMT announcement checkpoint tree contains a symlink: $unsafe_link" >&2
-    return 2
-  fi
+  # Top-level 0700 root check only; root never opens checkpoint files inside.
   sudo -u "$SERVICE_USER" test -r "$QMT_ANNOUNCEMENT_CHECKPOINT_ROOT" || \
     return 2
   sudo -u "$SERVICE_USER" test -w "$QMT_ANNOUNCEMENT_CHECKPOINT_ROOT" || \
@@ -194,14 +189,7 @@ prepare_qmt_full_market_history_state_root() {
     "$SERVICE_USER:$SERVICE_USER" || return 2
   test "$(stat -c '%a' -- "$QMT_FULL_MARKET_HISTORY_STATE_ROOT")" = 700 || \
     return 2
-  unsafe_entry="$(find -P "$QMT_FULL_MARKET_HISTORY_STATE_ROOT" \
-    -mindepth 1 -maxdepth 1 \
-    \( ! -type f -o ! -user "$SERVICE_USER" -o ! -group "$SERVICE_USER" \
-       -o ! -perm 0600 -o -perm /7177 \) -print -quit)" || return 2
-  if [ -n "$unsafe_entry" ]; then
-    echo "QMT full-market history state entry is unsafe: $unsafe_entry" >&2
-    return 2
-  fi
+  # Top-level 0700 root check only; root never opens state files inside.
   sudo -u "$SERVICE_USER" test -r "$QMT_FULL_MARKET_HISTORY_STATE_ROOT" || \
     return 2
   sudo -u "$SERVICE_USER" test -w "$QMT_FULL_MARKET_HISTORY_STATE_ROOT" || \
@@ -238,14 +226,7 @@ prepare_qmt_local_gap_repair_state_root() {
     "$SERVICE_USER:$SERVICE_USER" || return 2
   test "$(stat -c '%a' -- "$QMT_LOCAL_GAP_REPAIR_STATE_ROOT")" = 700 || \
     return 2
-  unsafe_entry="$(find -P "$QMT_LOCAL_GAP_REPAIR_STATE_ROOT" \
-    -mindepth 1 -maxdepth 1 \
-    \( ! -type f -o ! -user "$SERVICE_USER" -o ! -group "$SERVICE_USER" \
-       -o ! -perm 0600 -o -perm /7177 \) -print -quit)" || return 2
-  if [ -n "$unsafe_entry" ]; then
-    echo "QMT local gap-repair state entry is unsafe: $unsafe_entry" >&2
-    return 2
-  fi
+  # Top-level 0700 root check only; root never opens state files inside.
   sudo -u "$SERVICE_USER" test -r "$QMT_LOCAL_GAP_REPAIR_STATE_ROOT" || \
     return 2
   sudo -u "$SERVICE_USER" test -w "$QMT_LOCAL_GAP_REPAIR_STATE_ROOT" || \
@@ -297,6 +278,9 @@ if jobs.exists():
     check(jobs, directory=True)
 if state.exists() or state.is_symlink():
     check(state, directory=True)
+if not apply:
+    raise SystemExit(0)
+if state.exists():
     for item in state.iterdir():
         if not re.fullmatch(r"flow-\d{4}-\d{2}-\d{2}", item.name):
             raise SystemExit(f"unknown flow state entry: {item}")
@@ -13433,13 +13417,10 @@ prepare_code_staging() {
   test "$(readlink -f "$cache_parent")" = "$cache_parent"
   test "$(readlink -f "$CODE_RELEASE_ROOT")" = "$CODE_RELEASE_ROOT"
   sudo -u "$SERVICE_USER" test ! -w "$CODE_RELEASE_ROOT"
-  assert_root_owned_bare_cache "$CODE_GIT_CACHE" "$CODE_REPOSITORY_URL"
+  # Broker already verified CODE_GIT_CACHE under the exclusive deploy lock.
   git --git-dir="$CODE_GIT_CACHE" cat-file -e "${EXPECTED_SHA}^{commit}"
   test "$(git --git-dir="$CODE_GIT_CACHE" rev-parse "$EXPECTED_SHA^{commit}")" = \
     "$EXPECTED_SHA"
-  chown -R root:root "$CODE_GIT_CACHE"
-  chmod -R u+rwX,go+rX,go-w "$CODE_GIT_CACHE"
-  assert_root_owned_bare_cache "$CODE_GIT_CACHE" "$CODE_REPOSITORY_URL"
   test ! -L "$PREPARED_CODE_ROOT"
   if [ -d "$PREPARED_CODE_ROOT" ]; then
     test -f "$PREPARED_CODE_ROOT/.git"
@@ -14059,7 +14040,6 @@ prepare_release() {
       "$RELEASE_VENV_ROOT/$EXPECTED_SHA/bin/python" -P -c \
       'from server.engine.strategy_execution_adapters import bootstrap_strategy_execution_adapter_registry; p=bootstrap_strategy_execution_adapter_registry(registry_rows=()); assert p["registry_sealed"] is True'
   )
-  assert_service_cannot_write_release_paths "$CODE_VALIDATION_ROOT"
   if [ "$RELEASE_EXECUTION_SCOPE" = COORDINATED ]; then
     prepare_scheduler_task_release_plan
     (

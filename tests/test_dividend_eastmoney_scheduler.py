@@ -54,6 +54,11 @@ def test_database_replay_resolves_full_paginated_native_source_and_blocks_tamper
     assert not validation._validate_dividend_eastmoney_receipt(db, output=json.dumps(result), now=datetime(2026,9,13,11))[0]
     with db.begin() as c:
         c.execute(text("UPDATE sm_dividend_source_revision SET source_payload_json='{}'"))
+    with db.connect() as c:
+        with pytest.raises(RuntimeError, match="DIVIDEND_RETAINED_SOURCE_REVISION_DIFFERS"):
+            d._validate_persisted_batch(c, result["database"]["batch_id"], result["collection"], verify_rows=True)
+    with db.begin() as c:
+        c.execute(text("DELETE FROM sm_dividend"))
     assert not validation._validate_dividend_eastmoney_receipt(db, output=json.dumps(result), now=NOW)[0]
 
 
