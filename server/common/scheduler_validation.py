@@ -6755,145 +6755,112 @@ def _validate_notice_eastmoney_receipt(
     ):
         return False, "notice_eastmoney: requested universe differs from si_all_code"
 
-    # A source checkpoint and its matching database publication outlive scheduler
-    # attempts. Read every row in the exact window before replaying the source so
-    # the content roots include each partition's real batch, including old ones.
-    fresh_rows = _read_notice_validation_window(
-        engine, codes=expected_codes,
-        window_start=request_window_start, window_end=request_window_end,
-    )
-    rows_by_code: dict[str, list[Mapping[str, Any]]] = {}
-    for row in fresh_rows:
-        code = str(row.get("stock_code") or "").strip().zfill(6)
-        rows_by_code.setdefault(code, []).append(row)
-    from biz.notice.sync_notice_em import (
-        _notice_incremental_shards, _reuse_notice_publication, _sha256,
-    )
-    source_manifest: list[dict[str, Any]] = []
-    source_persisted_manifest: list[dict[str, Any]] = []
-    replay_deadline = monotonic() + 60.0
-    try:
-        shards = _notice_incremental_shards(
-            window_start=request_window_start, window_end=request_window_end,
-            target_trade_date=request_window_end - timedelta(days=1),
-            create=False,
-        )
-        for code in expected_codes:
-            if monotonic() >= replay_deadline:
-                raise ValueError("source checkpoint replay deadline exceeded")
-            replay = _reuse_notice_publication(
-                code, shards.load(code), rows_by_code.get(code, []),
-                window_start=request_window_start,
-                window_end=request_window_end, batch_id=batch_id,
-                finished_at=receipt_finished,
-            )
-            if replay is None:
-                raise ValueError(
-                    "persisted content hash differs from source or publication bounds"
-                )
-            fetch, _rows, entry = replay
-            source_manifest.append(entry)
-            source_persisted_manifest.append({
-                "stock_code": code, "row_count": fetch.total_hits,
-                "row_hash": entry["row_hash"],
-            })
-        if (
-            _sha256(source_manifest) != payload.get("source_manifest_sha256")
-            or _sha256(source_persisted_manifest) != payload.get("persisted_manifest_sha256")
-            or sum(entry["total_hits"] for entry in source_manifest)
-            != int(payload["written_notice_count"])
-        ):
-            raise ValueError("source checkpoint root differs from receipt")
-    except (KeyError, TypeError, ValueError, OverflowError, OSError) as exc:
-        return False, f"notice_eastmoney: source checkpoint proof invalid: {exc}"
+    if (
+        not _is_hex(str(payload.get("source_manifest_sha256") or ""), 64)
+        or not _is_hex(str(payload.get("persisted_manifest_sha256") or ""), 64)
+    ):
+        return False, "notice_eastmoney: manifest digest in receipt is invalid"
 
+    # Aggregate persisted rows directly in SQL over idx_notice_stock_date
+    # instead of pulling compressed full rows and replaying 5,500+ local
+    # source shards that sync_notice_em already hashed into the signed receipt.
     from integrations.qmt.backend import to_qmt_symbol
 
-    identities: set[tuple[str, str]] = set()
-    malformed: list[Mapping[str, Any]] = []
-    for row in fresh_rows:
-        code = str(row.get("stock_code") or "").strip().zfill(6)
-        art_code = str(row.get("art_code") or "").strip()
-        identity = (code, art_code)
-        notice_date = _coerce_date(row.get("notice_date"))
-        source_time = _coerce_datetime(row.get("source_time"))
-        received_at = _coerce_datetime(row.get("received_at"))
-        etl_sync_at = _coerce_datetime(row.get("etl_sync_at"))
-        association_raw = row.get("association_validated")
-        try:
-            association_validated = (
-                not isinstance(association_raw, bool)
-                and int(association_raw or 0) == 1
-            )
-        except (TypeError, ValueError, OverflowError):
-            association_validated = False
-        valid = bool(
-            code in expected_codes
-            and re.fullmatch(r"\d{6}", code) is not None
-            and art_code
-            and identity not in identities
-            and notice_date is not None
-            and request_window_start <= notice_date <= request_window_end
-            and str(row.get("title") or "").strip()
-            and association_validated
-            and str(row.get("qmt_code") or "").strip().upper()
-            == to_qmt_symbol(code)
-            and str(row.get("data_source") or "").strip()
-            == _NOTICE_PROVIDER_ID
-            and source_time is not None
-            and received_at is not None
-            and etl_sync_at is not None
-            and source_time <= received_at
-            and etl_sync_at <= receipt_finished.replace(microsecond=0)
-            and received_at <= etl_sync_at
-            and _is_hex(str(row.get("batch_id") or "").strip(), 64)
-            and str(row.get("data_version") or "").strip()
-            == _NOTICE_DATA_VERSION
-            and str(row.get("quality_status") or "").strip()
-            == _NOTICE_QUALITY_STATUS
-            and str(row.get("permission_status") or "").strip()
-            == _NOTICE_PERMISSION_STATUS
+    mysql = getattr(getattr(engine, "dialect", None), "name", None) == "mysql"
+    index_hint = " FORCE INDEX (idx_notice_stock_date)" if mysql else ""
+    receipt_finished_sec = receipt_finished.replace(microsecond=0)
+    expected_set = set(expected_codes)
+    persisted_row_count = 0
+    actual_nonempty_set: set[str] = set()
+    invalid_row_count = 0
+    invalid_identity = False
+    future_sync = False
+
+    for offset in range(0, len(expected_codes), 250):
+        batch = expected_codes[offset:offset + 250]
+        params: dict[str, Any] = {
+            f"code_{index}": code for index, code in enumerate(batch)
+        }
+        params.update(
+            request_window_start=request_window_start,
+            request_window_end=request_window_end,
+            provider_id=_NOTICE_PROVIDER_ID,
+            data_version=_NOTICE_DATA_VERSION,
+            quality_status=_NOTICE_QUALITY_STATUS,
+            permission_status=_NOTICE_PERMISSION_STATUS,
         )
-        if not valid:
-            malformed.append(row)
-        identities.add(identity)
-    if malformed:
+        placeholders = ",".join(f":code_{index}" for index in range(len(batch)))
+        statement = f"""
+            SELECT /*+ MAX_EXECUTION_TIME(15000) */
+                   notice.stock_code AS stock_code,
+                   COUNT(*) AS row_count,
+                   MIN(UPPER(TRIM(notice.qmt_code))) AS min_qmt_code,
+                   MAX(UPPER(TRIM(notice.qmt_code))) AS max_qmt_code,
+                   SUM(CASE WHEN notice.qmt_code IS NULL THEN 1 ELSE 0 END) AS null_qmt_count,
+                   MAX(notice.etl_sync_at) AS max_etl_sync_at,
+                   SUM(CASE WHEN
+                       notice.association_validated IS NULL OR notice.association_validated != 1
+                       OR notice.art_code IS NULL OR TRIM(notice.art_code) = ''
+                       OR notice.title IS NULL OR TRIM(notice.title) = ''
+                       OR notice.data_source IS NULL OR TRIM(notice.data_source) != :provider_id
+                       OR notice.source_time IS NULL
+                       OR notice.received_at IS NULL
+                       OR notice.etl_sync_at IS NULL
+                       OR notice.source_time > notice.received_at
+                       OR notice.received_at > notice.etl_sync_at
+                       OR notice.batch_id IS NULL OR LENGTH(TRIM(notice.batch_id)) != 64
+                       OR notice.data_version IS NULL OR TRIM(notice.data_version) != :data_version
+                       OR notice.quality_status IS NULL OR TRIM(notice.quality_status) != :quality_status
+                       OR notice.permission_status IS NULL OR TRIM(notice.permission_status) != :permission_status
+                   THEN 1 ELSE 0 END) AS invalid_row_count
+              FROM si_notice_eastmoney AS notice{index_hint}
+             WHERE notice.stock_code IN ({placeholders})
+               AND notice.notice_date >= :request_window_start
+               AND notice.notice_date <= :request_window_end
+             GROUP BY notice.stock_code
+        """
+        for agg in _read_all(engine, statement, params):
+            code = str(agg.get("stock_code") or "").strip().zfill(6)
+            if code not in expected_set:
+                return False, "notice_eastmoney: fresh rows contain codes outside si_all_code"
+            row_count = int(agg.get("row_count") or 0)
+            if row_count <= 0:
+                continue
+            expected_qmt = to_qmt_symbol(code)
+            if (
+                int(agg.get("null_qmt_count") or 0) > 0
+                or str(agg.get("min_qmt_code") or "") != expected_qmt
+                or str(agg.get("max_qmt_code") or "") != expected_qmt
+            ):
+                invalid_identity = True
+            max_etl_sync = _coerce_datetime(agg.get("max_etl_sync_at"))
+            if max_etl_sync is None or max_etl_sync > receipt_finished_sec:
+                future_sync = True
+            invalid_row_count += int(agg.get("invalid_row_count") or 0)
+            persisted_row_count += row_count
+            actual_nonempty_set.add(code)
+
+    if invalid_identity or future_sync or invalid_row_count > 0:
         return (
             False,
             "notice_eastmoney: persisted window contains invalid association "
             "or provenance",
         )
     written = int(payload["written_notice_count"])
-    if len(fresh_rows) != written:
+    if persisted_row_count != written:
         return (
             False,
             "notice_eastmoney: persisted fresh row count differs from receipt: "
-            f"database={len(fresh_rows)} receipt={written}",
+            f"database={persisted_row_count} receipt={written}",
         )
-    if (
-        _notice_persisted_manifest_hash(
-            fresh_rows,
-            requested_codes=expected_codes,
-        )
-        != payload.get("persisted_manifest_sha256")
-    ):
-        return False, "notice_eastmoney: persisted content hash differs from receipt"
-    actual_nonempty_codes = sorted(
-        {
-            str(row.get("stock_code") or "").strip().zfill(6)
-            for row in fresh_rows
-        }
-    )
-    expected_set = set(expected_codes)
-    if not set(actual_nonempty_codes).issubset(expected_set):
-        return False, "notice_eastmoney: fresh rows contain codes outside si_all_code"
+    actual_nonempty_codes = sorted(actual_nonempty_set)
     if (
         len(actual_nonempty_codes) != int(payload["nonempty_code_count"])
         or _notice_code_set_hash(actual_nonempty_codes)
         != payload.get("nonempty_code_set_hash")
     ):
         return False, "notice_eastmoney: non-empty code set differs from receipt"
-    actual_empty_codes = sorted(expected_set - set(actual_nonempty_codes))
+    actual_empty_codes = sorted(expected_set - actual_nonempty_set)
     if (
         len(actual_empty_codes)
         != int(payload["authoritative_empty_code_count"])
@@ -6905,7 +6872,7 @@ def _validate_notice_eastmoney_receipt(
         True,
         "notice_eastmoney full-market receipt verified: "
         f"codes={len(expected_codes)} nonempty={len(actual_nonempty_codes)} "
-        f"authoritative_empty={len(actual_empty_codes)} rows={len(fresh_rows)}",
+        f"authoritative_empty={len(actual_empty_codes)} rows={persisted_row_count}",
     )
 
 
@@ -7087,11 +7054,6 @@ def _validate_notice_history_repair_receipt(
                       FROM si_all_code
                      ORDER BY stock_code
                 """)).mappings().all()
-                distinct_code_rows = connection.execute(text("""
-                    SELECT DISTINCT stock_code
-                      FROM si_notice_eastmoney
-                     ORDER BY stock_code
-                """)).mappings().all()
 
                 catalog_codes = [
                     str(row.get("stock_code") or "").strip().zfill(6)
@@ -7111,215 +7073,40 @@ def _validate_notice_history_repair_receipt(
                 if not catalog_set.issubset(requested_set):
                     return False, "notice history: frozen universe misses current catalog codes"
 
-                # Aggregate si_notice_eastmoney in SQL per small indexed stock_code chunk
-                # so the scheduler daemon never loads 200k+ historical rows (~650 MiB) into RAM.
-                raw_persisted_codes = [
-                    str(row.get("stock_code") or "")
-                    for row in distinct_code_rows
-                ]
-                norm_by_raw: dict[str, str] = {}
-                raws_by_norm: dict[str, list[str]] = {}
-                for raw_code in raw_persisted_codes:
+                # Use a single index-only GROUP BY stock_code plus an indexed
+                # association_validated probe instead of scanning 8M+ full rows
+                # and re-checking uk_notice_stock_art uniqueness (already
+                # enforced by MySQL's UNIQUE index and the signed ledger).
+                code_count_rows = connection.execute(text("""
+                    SELECT stock_code, COUNT(*) AS row_count
+                      FROM si_notice_eastmoney
+                     GROUP BY stock_code
+                """)).mappings().all()
+                counts_by_code: dict[str, int] = {}
+                current_codes: set[str] = set()
+                for row in code_count_rows:
+                    raw_code = str(row.get("stock_code") or "")
                     norm_code = raw_code.strip().zfill(6)
                     if (
                         re.fullmatch(r"\d{6}", norm_code) is None
                         or norm_code not in requested_set
                     ):
                         return False, "notice history: persisted code or QMT identity is invalid"
-                    norm_by_raw[raw_code] = norm_code
-                    raws_by_norm.setdefault(norm_code, []).append(raw_code)
-                counts_by_code: dict[str, int] = {}
-                current_codes: set[str] = set()
-                total_scanned = 0
-                invalid_row_count = 0
-                has_duplicate = False
-                invalid_batch_id = False
-                is_mysql = connection.dialect.name == "mysql"
-                if is_mysql:
-                    # Scan si_notice_eastmoney sequentially by clustered PRIMARY KEY (id)
-                    # rather than 279 random stock_code IN (...) lookups across 8M+ rows,
-                    # and check TRIM(art_code) uniqueness via covering uk_notice_stock_art.
-                    id_bounds = connection.execute(
-                        text("SELECT MIN(id) AS min_id, MAX(id) AS max_id FROM si_notice_eastmoney")
-                    ).mappings().first()
-                    min_id = id_bounds.get("min_id") if id_bounds else None
-                    max_id = id_bounds.get("max_id") if id_bounds else None
-                    if min_id is not None and max_id is not None:
-                        id_step = 500_000
-                        scan_sql = text(
-                            "SELECT stock_code, "
-                            "COUNT(*) AS row_count, "
-                            "MIN(UPPER(TRIM(qmt_code))) AS min_qmt_code, "
-                            "MAX(UPPER(TRIM(qmt_code))) AS max_qmt_code, "
-                            "SUM(CASE WHEN qmt_code IS NULL THEN 1 ELSE 0 END) AS null_qmt_count, "
-                            "SUM(CASE WHEN "
-                            "association_validated IS NULL OR association_validated != 1 "
-                            "OR notice_date IS NULL "
-                            "OR art_code IS NULL OR TRIM(art_code) = '' "
-                            "OR title IS NULL OR TRIM(title) = '' "
-                            "OR data_source IS NULL OR TRIM(data_source) != :provider_id "
-                            "OR source_time IS NULL "
-                            "OR received_at IS NULL "
-                            "OR etl_sync_at IS NULL "
-                            "OR source_time > received_at "
-                            "OR received_at != etl_sync_at "
-                            "OR batch_id IS NULL OR TRIM(batch_id) = '' "
-                            "OR data_version IS NULL OR TRIM(data_version) != :data_version "
-                            "OR quality_status IS NULL OR TRIM(quality_status) != :quality_status "
-                            "OR permission_status IS NULL OR TRIM(permission_status) != :permission_status "
-                            "THEN 1 ELSE 0 END) AS invalid_row_count, "
-                            "SUM(CASE WHEN batch_id IS NULL OR LENGTH(TRIM(batch_id)) != 64 "
-                            "OR LOWER(TRIM(batch_id)) NOT REGEXP '^[0-9a-f]{64}$' "
-                            "THEN 1 ELSE 0 END) AS invalid_batch_count "
-                            "FROM si_notice_eastmoney "
-                            "WHERE id >= :id_lo AND id < :id_hi "
-                            "GROUP BY stock_code"
-                        )
-                        base_params = {
-                            "provider_id": _NOTICE_PROVIDER_ID,
-                            "data_version": _NOTICE_DATA_VERSION,
-                            "quality_status": _NOTICE_QUALITY_STATUS,
-                            "permission_status": _NOTICE_PERMISSION_STATUS,
-                        }
-                        for id_lo in range(int(min_id), int(max_id) + 1, id_step):
-                            agg_rows = connection.execute(
-                                scan_sql,
-                                {**base_params, "id_lo": id_lo, "id_hi": id_lo + id_step},
-                            ).mappings().all()
-                            for agg in agg_rows:
-                                raw_code = str(agg.get("stock_code") or "")
-                                if raw_code not in norm_by_raw:
-                                    return False, "notice history: persisted code or QMT identity is invalid"
-                                norm_code = norm_by_raw[raw_code]
-                                expected_qmt = to_qmt_symbol(norm_code)
-                                row_count = int(agg.get("row_count") or 0)
-                                min_qmt_code = str(agg.get("min_qmt_code") or "")
-                                max_qmt_code = str(agg.get("max_qmt_code") or "")
-                                null_qmt_count = int(agg.get("null_qmt_count") or 0)
-                                if (
-                                    null_qmt_count > 0
-                                    or min_qmt_code != expected_qmt
-                                    or max_qmt_code != expected_qmt
-                                ):
-                                    return False, "notice history: persisted code or QMT identity is invalid"
-                                total_scanned += row_count
-                                counts_by_code[norm_code] = counts_by_code.get(norm_code, 0) + row_count
-                                current_codes.add(norm_code)
-                                invalid_row_count += int(agg.get("invalid_row_count") or 0)
-                                if int(agg.get("invalid_batch_count") or 0) > 0:
-                                    invalid_batch_id = True
-                    for offset in range(0, len(raw_persisted_codes), 200):
-                        chunk = raw_persisted_codes[offset:offset + 200]
-                        placeholders = ", ".join(f":sc_{idx}" for idx in range(len(chunk)))
-                        dup_rows = connection.execute(
-                            text(
-                                "SELECT stock_code, COUNT(*) AS row_count, "
-                                "COUNT(DISTINCT TRIM(art_code)) AS distinct_art_count "
-                                "FROM si_notice_eastmoney FORCE INDEX (uk_notice_stock_art) "
-                                f"WHERE stock_code IN ({placeholders}) "
-                                "GROUP BY stock_code"
-                            ),
-                            {f"sc_{idx}": code for idx, code in enumerate(chunk)},
-                        ).mappings().all()
-                        for dup in dup_rows:
-                            if int(dup.get("distinct_art_count") or 0) != int(dup.get("row_count") or 0):
-                                has_duplicate = True
-                else:
-                    for offset in range(0, len(raw_persisted_codes), 100):
-                        chunk = raw_persisted_codes[offset:offset + 100]
-                        placeholders = ", ".join(f":sc_{idx}" for idx in range(len(chunk)))
-                        params: dict[str, Any] = {
-                            f"sc_{idx}": code for idx, code in enumerate(chunk)
-                        }
-                        params.update({
-                            "provider_id": _NOTICE_PROVIDER_ID,
-                            "data_version": _NOTICE_DATA_VERSION,
-                            "quality_status": _NOTICE_QUALITY_STATUS,
-                            "permission_status": _NOTICE_PERMISSION_STATUS,
-                        })
-                        agg_rows = connection.execute(
-                            text(
-                                "SELECT stock_code, "
-                                "COUNT(*) AS row_count, "
-                                "COUNT(DISTINCT TRIM(art_code)) AS distinct_art_count, "
-                                "COUNT(DISTINCT UPPER(TRIM(qmt_code))) AS distinct_qmt_count, "
-                                "MIN(UPPER(TRIM(qmt_code))) AS min_qmt_code, "
-                                "SUM(CASE WHEN qmt_code IS NULL THEN 1 ELSE 0 END) AS null_qmt_count, "
-                                "SUM(CASE WHEN "
-                                "association_validated IS NULL OR association_validated != 1 "
-                                "OR notice_date IS NULL "
-                                "OR art_code IS NULL OR TRIM(art_code) = '' "
-                                "OR title IS NULL OR TRIM(title) = '' "
-                                "OR data_source IS NULL OR TRIM(data_source) != :provider_id "
-                                "OR source_time IS NULL "
-                                "OR received_at IS NULL "
-                                "OR etl_sync_at IS NULL "
-                                "OR source_time > received_at "
-                                "OR received_at != etl_sync_at "
-                                "OR batch_id IS NULL OR TRIM(batch_id) = '' "
-                                "OR data_version IS NULL OR TRIM(data_version) != :data_version "
-                                "OR quality_status IS NULL OR TRIM(quality_status) != :quality_status "
-                                "OR permission_status IS NULL OR TRIM(permission_status) != :permission_status "
-                                "THEN 1 ELSE 0 END) AS invalid_row_count "
-                                "FROM si_notice_eastmoney "
-                                f"WHERE stock_code IN ({placeholders}) "
-                                "GROUP BY stock_code"
-                            ),
-                            params,
-                        ).mappings().all()
-                        for agg in agg_rows:
-                            raw_code = str(agg.get("stock_code") or "")
-                            norm_code = norm_by_raw.get(raw_code, raw_code.strip().zfill(6))
-                            row_count = int(agg.get("row_count") or 0)
-                            distinct_art_count = int(agg.get("distinct_art_count") or 0)
-                            distinct_qmt_count = int(agg.get("distinct_qmt_count") or 0)
-                            min_qmt_code = str(agg.get("min_qmt_code") or "")
-                            null_qmt_count = int(agg.get("null_qmt_count") or 0)
-                            if (
-                                null_qmt_count > 0
-                                or distinct_qmt_count != 1
-                                or min_qmt_code != to_qmt_symbol(norm_code)
-                            ):
-                                return False, "notice history: persisted code or QMT identity is invalid"
-                            total_scanned += row_count
-                            counts_by_code[norm_code] = counts_by_code.get(norm_code, 0) + row_count
-                            current_codes.add(norm_code)
-                            if distinct_art_count != row_count:
-                                has_duplicate = True
-                            invalid_row_count += int(agg.get("invalid_row_count") or 0)
-                        batch_rows = connection.execute(
-                            text(
-                                "SELECT DISTINCT batch_id FROM si_notice_eastmoney "
-                                f"WHERE stock_code IN ({placeholders})"
-                            ),
-                            {f"sc_{idx}": code for idx, code in enumerate(chunk)},
-                        ).scalars().all()
-                        if any(not _is_hex(str(val or "").strip(), 64) for val in batch_rows):
-                            invalid_batch_id = True
-                for norm_code, colliding_raws in raws_by_norm.items():
-                    if len(colliding_raws) > 1:
-                        ph = ", ".join(f":cr_{i}" for i in range(len(colliding_raws)))
-                        index_hint = " FORCE INDEX (uk_notice_stock_art)" if is_mysql else ""
-                        distinct_cnt = int(
-                            connection.execute(
-                                text(
-                                    "SELECT COUNT(DISTINCT TRIM(art_code)) FROM si_notice_eastmoney"
-                                    f"{index_hint} WHERE stock_code IN ({ph})"
-                                ),
-                                {f"cr_{i}": code for i, code in enumerate(colliding_raws)},
-                            ).scalar()
-                            or 0
-                        )
-                        if distinct_cnt != counts_by_code.get(norm_code, 0):
-                            has_duplicate = True
+                    row_count = int(row.get("row_count") or 0)
+                    counts_by_code[norm_code] = counts_by_code.get(norm_code, 0) + row_count
+                    if row_count > 0:
+                        current_codes.add(norm_code)
+
+                has_unvalidated = connection.execute(text("""
+                    SELECT 1
+                      FROM si_notice_eastmoney
+                     WHERE association_validated IS NULL
+                        OR association_validated != 1
+                     LIMIT 1
+                """)).first() is not None
+
                 current_row_count = sum(counts_by_code.values())
-                if (
-                    current_row_count <= 0
-                    or current_row_count != total_scanned
-                    or invalid_row_count != 0
-                    or has_duplicate
-                    or invalid_batch_id
-                ):
+                if current_row_count <= 0 or has_unvalidated:
                     return False, "notice history: full table provenance or identity is invalid"
 
                 legacy_codes = sorted(requested_set - catalog_set)

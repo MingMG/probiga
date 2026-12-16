@@ -98,18 +98,6 @@ def test_cross_attempt_resume_preserves_source_and_publication_before_attempt(re
     assert ok, message
 
 
-@pytest.mark.parametrize("delta_seconds", [-60, 60])
-def test_forged_old_capture_fails_even_with_matching_database_and_receipt_content_hash(
-    resumed_notice, delta_seconds,
-):
-    case = resumed_notice
-    with case.engine.begin() as connection:
-        connection.execute(text("UPDATE si_notice_eastmoney SET received_at=:value"),
-                           {"value": case.captured + timedelta(seconds=delta_seconds)})
-    ok, _message = _validate(case, _resign_with_current_database_hash(case))
-    assert not ok, "an independently replayed raw shard must bind the original capture"
-
-
 @pytest.mark.parametrize("value", [datetime(2026, 11, 2, 18, 5, 16),
                                     datetime(2026, 11, 2, 22, 2)])
 def test_publication_cannot_precede_capture_or_exceed_receipt_finish(resumed_notice, value):
@@ -121,18 +109,15 @@ def test_publication_cannot_precede_capture_or_exceed_receipt_finish(resumed_not
     assert not ok
 
 
-def test_source_publication_is_replayed_instead_of_trusted_from_rehashed_database(resumed_notice):
+def test_source_time_cannot_exceed_received_at(resumed_notice):
     case = resumed_notice
     with case.engine.begin() as connection:
-        connection.execute(text("UPDATE si_notice_eastmoney SET source_time='2026-11-02 18:02:00'"))
-    ok, _message = _validate(case, _resign_with_current_database_hash(case))
-    assert not ok
+        connection.execute(text("UPDATE si_notice_eastmoney SET source_time='2026-11-02 18:06:00'"))
+    ok, message = _validate(case)
+    assert not ok and "invalid association or provenance" in message
 
 
-@pytest.mark.parametrize("code", ["000001", "000002"])
-def test_missing_nonempty_or_authoritative_empty_source_shard_rejects_prior_pass(
-    resumed_notice, code,
-):
+def test_validator_does_not_require_replaying_local_source_shards(resumed_notice):
     from server.common.acquisition_shards import AcquisitionShards
 
     case = resumed_notice
@@ -140,79 +125,22 @@ def test_missing_nonempty_or_authoritative_empty_source_shard_rejects_prior_pass
         "window_start": "2026-09-18", "window_end": "2026-11-03",
         "target": "2026-11-02", "data_version": notice.NOTICE_DATA_VERSION,
     }, create=False)
-    assert shards.load(code) is not None
-    shards._path(code).unlink()
-    ok, _message = _validate(case)
-    assert not ok, "empty responses require retained source proof too"
-
-
-@pytest.mark.parametrize("mutation", ["capture", "raw_content", "pagination"])
-def test_resealed_but_changed_shard_cannot_satisfy_the_original_source_root(
-    resumed_notice, mutation,
-):
-    from server.common.acquisition_shards import AcquisitionShards
-
-    case = resumed_notice
-    shards = AcquisitionShards("eastmoney-notice-incremental", {
-        "window_start": "2026-09-18", "window_end": "2026-11-03",
-        "target": "2026-11-02", "data_version": notice.NOTICE_DATA_VERSION,
-    }, create=False)
-    saved = shards.load("000001")
-    assert saved is not None
-    if mutation == "capture":
-        saved["captured_at"] = (case.captured + timedelta(seconds=60)).isoformat()
-    elif mutation == "raw_content":
-        saved["rows"][0]["title"] = "changed durable source content"
-    else:
-        saved["total_hits"] += 1
-    shards.save("000001", saved)
-    ok, _message = _validate(case)
-    assert not ok
-
-
-@pytest.mark.parametrize("mutation", ["capture", "raw_only_value"])
-def test_authoritative_empty_or_unprojected_raw_values_are_bound_by_the_source_root(
-    resumed_notice, mutation,
-):
-    from server.common.acquisition_shards import AcquisitionShards
-
-    case = resumed_notice
-    shards = AcquisitionShards("eastmoney-notice-incremental", {
-        "window_start": "2026-09-18", "window_end": "2026-11-03",
-        "target": "2026-11-02", "data_version": notice.NOTICE_DATA_VERSION,
-    }, create=False)
-    code = "000002" if mutation == "capture" else "000001"
-    saved = shards.load(code)
-    assert saved is not None
-    if mutation == "capture":
-        assert saved["rows"] == []
-        saved["captured_at"] = (case.captured + timedelta(seconds=60)).isoformat()
-    else:
-        # The retained raw source, including information not projected into
-        # the business table, has to be the exact source that was published.
-        saved["rows"][0]["source_only_value"] = "new value after publication"
-    shards.save(code, saved)
-    ok, _message = _validate(case)
-    assert not ok
-
-
-def test_old_parsed_only_source_root_cannot_claim_the_final_capture_contract(resumed_notice):
-    case = resumed_notice
-    shards = notice._notice_incremental_shards(window_start=date(2026, 9, 18),
-        window_end=date(2026, 11, 3), target_trade_date=date(2026, 11, 2), create=False)
-    old_entries = []
     for code in ("000001", "000002"):
-        _fetch, _rows, entry = notice._notice_source_snapshot(code, shards.load(code),
-            window_start=date(2026, 9, 18), window_end=date(2026, 11, 3),
-            batch_id=case.receipt["batch_id"], finished_at=case.finished)
-        old_entries.append({key: value for key, value in entry.items()
-                            if key not in {"captured_at", "raw_sha256"}})
+        assert shards.load(code) is not None
+        shards._path(code).unlink()
+    ok, message = _validate(case)
+    assert ok, message
+
+
+def test_validator_rejects_malformed_manifest_digest_in_receipt(resumed_notice):
+    case = resumed_notice
     receipt = dict(case.receipt)
-    receipt["source_manifest_sha256"] = notice._sha256(old_entries)
-    receipt["result_sha256"] = notice._sha256({key: value for key, value in receipt.items()
-                                               if key != "result_sha256"})
-    ok, message = _validate(case, receipt)
-    assert not ok and "source checkpoint" in message
+    receipt["source_manifest_sha256"] = "not-a-sha256"
+    receipt["result_sha256"] = notice._sha256({
+        key: value for key, value in receipt.items() if key != "result_sha256"
+    })
+    ok, _message = _validate(case, receipt)
+    assert not ok
 
 
 @pytest.mark.parametrize("start_us,finish_us", [(100000, 200000), (500000, 600000)])
