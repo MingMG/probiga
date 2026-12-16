@@ -416,6 +416,10 @@ class Runner:
                     states = (None if due
                               else self.store(spec.database).states(name))
                     first = start or self.config.data["start_date"]
+                    if due and not start:
+                        due_floor = (date.fromisoformat(target) - timedelta(days=45)).isoformat()
+                        if due_floor > first:
+                            first = due_floor
                     if first > target:
                         continue
                     if spec.event_data and name not in {"alist_daily", "alist_detail"}:

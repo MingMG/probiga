@@ -173,14 +173,20 @@ def _optional_interpretation(engine, digest, *, kind, target, context, now):
         return None
 
 
-def _refresh_deduction_dashboard_cache(engine, target: str) -> None:
+def _refresh_deduction_dashboard_cache(
+    engine,
+    target: str,
+    *,
+    digest: dict | None = None,
+    context: dict | None = None,
+) -> None:
     """Keep Option A interactive deduction dashboard pre-warmed whenever daily_review runs."""
     try:
         from biz.review.deduction_data import build_deduction_plan, collect_deduction_data
         from biz.review.deduction_store import save_html_artifact_cache
         from biz.review.deduction_studio import render_deduction_html
 
-        data = collect_deduction_data(engine, target)
+        data = collect_deduction_data(engine, target, digest=digest, context=context)
         plan = build_deduction_plan(data)
         save_html_artifact_cache(plan, render_deduction_html(plan))
     except Exception as exc:
@@ -299,9 +305,9 @@ def publish_review(engine, target, *, force=False):
     if interpretation:
         _update_report(engine, existing, review=interpretation)
         refreshed = load_digest(engine, target)
-        _refresh_deduction_dashboard_cache(engine, target)
+        _refresh_deduction_dashboard_cache(engine, target, digest=refreshed, context=context)
         return refreshed
-    _refresh_deduction_dashboard_cache(engine, target)
+    _refresh_deduction_dashboard_cache(engine, target, digest=existing, context=context)
     return existing
 
 

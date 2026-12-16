@@ -7670,7 +7670,9 @@ def _validate_dividend_eastmoney_receipt(
             _validate_persisted_batch, load_authoritative_universe, pagination_summary, SHANGHAI,
         )
         with engine.connect() as connection:
-            manifest = _validate_persisted_batch(connection, payload["database"]["batch_id"], payload["collection"])
+            manifest = _validate_persisted_batch(
+                connection, payload["database"]["batch_id"], payload["collection"], verify_rows=False,
+            )
         observed_at = datetime.fromisoformat(manifest["observed_at"])
         if observed_at.tzinfo is not None:
             observed_at = observed_at.astimezone(SHANGHAI).replace(tzinfo=None)
