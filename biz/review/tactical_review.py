@@ -1058,7 +1058,7 @@ def _build_holdings_review(
         }
 
     codes = [str(r["stock_code"]).strip().zfill(6) for r in rows]
-    klines = _load_kline_metrics(engine, codes, review_date, calendar_days=190, chunk_size=2, max_exec_ms=15000)
+    klines = _load_kline_metrics(engine, codes, review_date, calendar_days=190, chunk_size=12, max_exec_ms=15000)
     flows = _load_capital_flows(engine, codes, review_date, days=15)
     finances = _load_finance_profiles(engine, codes, review_date)
     notices = _load_stock_notices(engine, codes, review_date)
@@ -1545,11 +1545,11 @@ def _vet_formal_strategy_candidates(
     steady_pass_codes = [c["stock_code"] for c, _, t in pre_passed if t == "稳健主升轨"][:8]
     short_pass_codes = [c["stock_code"] for c, _, t in pre_passed if t == "短线弹性轨"][:6]
     klines = _load_kline_metrics(
-        engine, steady_pass_codes, review_date, calendar_days=105, chunk_size=2, max_exec_ms=15000
+        engine, steady_pass_codes, review_date, calendar_days=105, chunk_size=12, max_exec_ms=15000
     )
     klines.update(
         _load_kline_metrics(
-            engine, [c for c in short_pass_codes if c not in klines], review_date, calendar_days=35, chunk_size=3, max_exec_ms=10000
+            engine, [c for c in short_pass_codes if c not in klines], review_date, calendar_days=35, chunk_size=12, max_exec_ms=10000
         )
     )
 

@@ -443,6 +443,14 @@ def validate_persisted_result(
                                         manifest_hash=manifest_hash)
             if proof is None or proof["run_id"] != partition["run_id"]:
                 raise ValueError("QMT datadir exact full-market proof is missing")
+            if (
+                int(stored["row_count"]) != int(partition["row_count"])
+                or int(stored["code_count"]) != int(partition["code_count"])
+                or str(stored["row_hash"]) != str(partition["row_hash"])
+            ):
+                raise ValueError("QMT datadir persisted partition differs")
+            verified.append({key: stored[key] for key in ("trade_date", "row_count", "code_count", "row_hash")})
+            continue
         if dataset == "stock_minute":
             # The publisher reads back the complete matrix before committing
             # both the data and this receipt in the same transaction.

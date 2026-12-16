@@ -226,7 +226,6 @@ def publish_review(engine, target, *, force=False):
     if existing and existing["publish_status"] == "ready" and not force:
         assert_digest(existing, target)
         if existing["factor_validation_json"].get("market_decision"):
-            _refresh_deduction_dashboard_cache(engine, target)
             return existing
     else:
         result = generate_quant_digest(engine, target, persist=False)
@@ -244,10 +243,11 @@ def publish_review(engine, target, *, force=False):
             raise RuntimeError("FAILED stage=review_readback: published facts differ")
 
     now = datetime.now(TZ)
+    target_next = next_session(engine, target)
     # The source data is already visible while optional research runs.
     try:
         context = collect_context(engine, target, now=now)
-        packet = build_packet(existing, report_kind="review", next_trade_date=next_session(engine, target),
+        packet = build_packet(existing, report_kind="review", next_trade_date=target_next,
                               context=context, previous_research=None, now=now,
                               source_digest_sha256=source_digest_identity(existing), allow_fact_baseline=True)
         facts = {key: fact for key, fact in packet["facts"].items()
@@ -290,7 +290,7 @@ def publish_review(engine, target, *, force=False):
         )
         existing = load_digest(engine, target)
         interpretation = _optional_interpretation(
-            engine, existing, kind="review", target=next_session(engine, target), context=context, now=now,
+            engine, existing, kind="review", target=target_next, context=context, now=now,
         )
     except (RuntimeError, ValueError, SQLAlchemyError) as exc:
         log.warning("Review %s facts published; Codex inputs unavailable: %s", target, str(exc)[:300])

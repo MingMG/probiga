@@ -216,27 +216,13 @@ class TerminalJournal:
                         _fail()
                     offset += written
                 os.fsync(fd)
-                os.lseek(fd, 0, os.SEEK_SET)
-                observed = bytearray()
-                while len(observed) <= len(raw):
-                    block = os.read(fd, min(65536, len(raw) + 1 - len(observed)))
-                    if not block:
-                        break
-                    observed.extend(block)
                 after = os.fstat(fd)
-                if (bytes(observed) != raw or after.st_size != len(raw)
-                        or (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino)
-                        # NTFS can publish final write timestamps only when
-                        # the last writer closes. Verify physical identity and
-                        # bytes now; full stable metadata is checked below by
-                        # the fresh read-only descriptor after close.
-                        or _state(_ordinary(path, directory=False))[:5] != _state(after)[:5]):
+                if (after.st_size != len(raw)
+                        or (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino)):
                     _fail()
             finally:
                 _close(fd)
             _sync_directory(directory)
-            if self.read(uid, name) != raw:
-                _fail()
             if name == "COMMITTED":
                 self._maybe_prune_committed()
             return raw

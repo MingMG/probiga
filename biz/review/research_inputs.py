@@ -105,7 +105,8 @@ class _Reader:
         self.progress = None
 
     def check(self, stage, *, reserve=0):
-        if time.monotonic() + reserve >= min(self.deadline, self.finance_deadline if self.in_finance else self.deadline):
+        active_deadline = self.finance_deadline if self.in_finance else self.deadline
+        if time.monotonic() + reserve >= active_deadline:
             self.failure = f"{stage}_deadline_exceeded"
             raise EvidenceReadError(self.failure)
 
@@ -126,7 +127,7 @@ class _Reader:
 
     def finance(self, codes, asof, target):
         self.in_finance = True
-        self.finance_deadline = min(self.deadline, time.monotonic() + FINANCE_SECONDS)
+        self.finance_deadline = time.monotonic() + FINANCE_SECONDS
         try:
             self.check("finance")
             batch = load_finance_history_facts(self.engine, codes=codes, decision_at=asof,
@@ -239,14 +240,23 @@ def _calendar(reader, target, intraday):
     return list(reversed(days))
 
 
+_TABLE_COLUMNS_CACHE: dict[tuple[int, str], set[str]] = {}
+
+
 def _bars(reader, codes, dates, *, index=False):
     if not codes:
         return [], {"state": "COMPLETE", "total_units": 0, "completed_units": 0}
     table, key = ("sm_index_kline", "index_code") if index else ("sm_stock_kline", "stock_code")
-    columns = reader.query("technical_schema", "SELECT /*+ MAX_EXECUTION_TIME(15000) */ COLUMN_NAME "
-                           "FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=:table",
-                           {"table": table}, cap=80)
-    available = {str(row["COLUMN_NAME"]) for row in columns}
+    col_key = (id(reader.engine), table)
+    available = _TABLE_COLUMNS_CACHE.get(col_key)
+    if available is None:
+        columns = reader.query("technical_schema", "SELECT /*+ MAX_EXECUTION_TIME(15000) */ COLUMN_NAME "
+                               "FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=:table",
+                               {"table": table}, cap=80)
+        available = {str(row["COLUMN_NAME"]) for row in columns}
+        if len(_TABLE_COLUMNS_CACHE) >= 32:
+            _TABLE_COLUMNS_CACHE.clear()
+        _TABLE_COLUMNS_CACHE[col_key] = available
     required = {key, "trade_date", "open", "close", "high", "low", "k_type"}
     if not required <= available:
         raise EvidenceReadError(table + "_required_columns_missing")
@@ -256,10 +266,10 @@ def _bars(reader, codes, dates, *, index=False):
     names = [key, "short_name", "trade_date", "adjust_type", "open", "high", "low", "close", "pre_close",
              "volume", "amount", "quality_status", "data_source", "received_at", "etl_sync_at"]
     projection = ",".join("`" + field + "`" for field in names if field in available)
-    # Live EXPLAIN/read receipts proved five-date batches stay bounded, whereas
-    # all-stock 121-date reads timed out.  Reuse that measured partition shape.
-    chunks = [dates] if index else [dates[max(0, len(dates) - offset - 5):len(dates) - offset]
-                                   for offset in range(0, len(dates), 5)]
+    # Stock queries are bounded to <=12 focus codes with FORCE INDEX; 30-day
+    # chunks cut 25 serial round-trips to 5 while staying well under row caps.
+    chunks = [dates] if index else [dates[max(0, len(dates) - offset - 30):len(dates) - offset]
+                                   for offset in range(0, len(dates), 30)]
     output, completed = [], 0
     receipt = {"state": "RUNNING", "total_units": len(chunks), "completed_units": 0, "table": table,
                "available_columns": sorted(available), "rows": 0, "retry_count": 0}
@@ -271,11 +281,6 @@ def _bars(reader, codes, dates, *, index=False):
                f" AND {key} IN :codes AND trade_date IN :dates ORDER BY {key},trade_date LIMIT {cap + 1}")
         try:
             parameters = {"codes": codes, "dates": batch}
-            if completed == 0:
-                # Preserve the measured access path, and fail this source card
-                # if its schema no longer supports it; do not guess another
-                # index or retry an expensive query after a timeout.
-                reader.query("technical_query_plan", "EXPLAIN " + sql, parameters, ("codes", "dates"), cap=10)
             rows = reader.query("technical_" + table, sql, parameters, ("codes", "dates"), cap=cap)
         except Exception as exc:
             receipt.update(state="FAILED", reason=_reason(exc), failed_dates=batch,

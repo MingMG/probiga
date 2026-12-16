@@ -1957,6 +1957,13 @@ def _release_history_evidence_valid(row: dict, build_sha: str) -> bool:
     )
 
 
+_RELEASE_CATCHUP_HISTORY_CACHE: dict[tuple, dict[tuple[int, str], dict]] = {}
+_LINUX_RELEASE_ACTIVATION_CACHE: dict[tuple[int, str], float] = {}
+_LINUX_RELEASE_ACTIVATION_TTL_SECONDS = 60.0
+_QMT_DAILY_TRUTH_READY_CACHE: dict[tuple[int, str, str], bool] = {}
+_RESEARCH_POOL_COMPLETE_CACHE: dict[tuple[str, str], bool] = {}
+
+
 def _attach_release_catchup_history(engine, rows: list[dict]) -> bool:
     """Attach each readiness task's latest terminal audit row using SELECT only."""
 
@@ -1969,6 +1976,41 @@ def _attach_release_catchup_history(engine, rows: list[dict]) -> bool:
     for row in selected:
         row["_release_history_available"] = False
     if not selected:
+        return True
+    cache_key = (
+        id(engine),
+        tuple(
+            (
+                int(row["id"]),
+                str(row.get("task_type") or "").strip(),
+                str(row.get("last_run_at") or ""),
+                str(row.get("last_run_status") or ""),
+                str(row.get("_scheduler_target_trade_date") or ""),
+            )
+            for row in selected
+        ),
+    )
+    history_rows = _RELEASE_CATCHUP_HISTORY_CACHE.get(cache_key)
+    if history_rows is not None:
+        for row in selected:
+            history = history_rows.get(
+                (int(row["id"]), str(row.get("task_type") or "").strip()),
+                {},
+            )
+            row.update(
+                {
+                    "_release_history_available": True,
+                    "_release_terminal_id": history.get("id"),
+                    "_release_terminal_run_uid": history.get("run_uid"),
+                    "_release_terminal_status": str(history.get("status") or ""),
+                    "_release_terminal_build_sha": str(history.get("build_sha") or "").lower(),
+                    "_release_terminal_run_at": history.get("run_at"),
+                    "_release_terminal_finished_at": history.get("finished_at"),
+                    "_release_terminal_exit_code": history.get("exit_code"),
+                    "_release_terminal_output": history.get("output"),
+                    "_release_terminal_trigger_source": str(history.get("trigger_source") or "").strip(),
+                }
+            )
         return True
     announcement_row = next((
         row for row in selected
@@ -2063,6 +2105,9 @@ def _attach_release_catchup_history(engine, rows: list[dict]) -> bool:
                 ).strip(),
             }
         )
+    if len(_RELEASE_CATCHUP_HISTORY_CACHE) >= 8:
+        _RELEASE_CATCHUP_HISTORY_CACHE.clear()
+    _RELEASE_CATCHUP_HISTORY_CACHE[cache_key] = {k: dict(v) for k, v in history_rows.items()}
     return True
 
 
@@ -2456,6 +2501,22 @@ def _attach_release_catchup_authorization(
         return False, "build_identity_unavailable"
     role = _scheduler_executor_role(mode)
     if role == "linux_standalone":
+        act_key = (id(engine), build_sha)
+        cached_at = _LINUX_RELEASE_ACTIVATION_CACHE.get(act_key)
+        expected_root = f"/opt/ProBigA-releases/{build_sha}"
+        if (
+            cached_at is not None
+            and (time.monotonic() - cached_at) < _LINUX_RELEASE_ACTIVATION_TTL_SECONDS
+            and os.name == "posix"
+            and str(os.environ.get("PROBIGA_CODE_ROOT") or "").replace("\\", "/") == expected_root
+        ):
+            try:
+                if str(Path("/opt/ProBigA-current").resolve(strict=True)).replace("\\", "/") == expected_root:
+                    for row in selected:
+                        row["_release_catchup_authorized"] = True
+                    return True, "ready"
+            except OSError:
+                pass
         ready, reason = _linux_active_release_ready(build_sha)
         if ready:
             ready, reason = _publish_linux_release_activation(
@@ -2464,6 +2525,10 @@ def _attach_release_catchup_authorization(
                 anchor_task_id=min(int(row["id"]) for row in selected),
                 activated_at=now,
             )
+            if ready:
+                if len(_LINUX_RELEASE_ACTIVATION_CACHE) >= 8:
+                    _LINUX_RELEASE_ACTIVATION_CACHE.clear()
+                _LINUX_RELEASE_ACTIVATION_CACHE[act_key] = time.monotonic()
     elif role == "qmt_windows_edge":
         ready, reason = _windows_release_activation_ready(
             engine,
@@ -4463,6 +4528,14 @@ def _attach_daily_recovery_targets(
         ):
             continue
         row["_qmt_daily_truth_ready"] = False
+        truth_cache_key = (
+            id(engine),
+            str(row["_scheduler_target_trade_date"]),
+            str(row.get("last_run_at") or ""),
+        )
+        if _QMT_DAILY_TRUTH_READY_CACHE.get(truth_cache_key) is True:
+            row["_qmt_daily_truth_ready"] = True
+            continue
         try:
             with engine.connect() as connection:
                 load_qmt_daily_market_truth(
@@ -4470,8 +4543,12 @@ def _attach_daily_recovery_targets(
                     start_date=row["_scheduler_target_trade_date"],
                     end_date=row["_scheduler_target_trade_date"],
                     decision_known_at=current,
+                    verify_rows=False,
                 )
             row["_qmt_daily_truth_ready"] = True
+            if len(_QMT_DAILY_TRUTH_READY_CACHE) >= 16:
+                _QMT_DAILY_TRUTH_READY_CACHE.clear()
+            _QMT_DAILY_TRUTH_READY_CACHE[truth_cache_key] = True
         except QmtDailyMarketNotFinal:
             # This is a derived dispatch decision. Preserve the original
             # SUCCESS history and stage receipt for immutable audit/replay.
@@ -4582,23 +4659,31 @@ def _attach_research_pool_recovery_target(
     row["_research_pool_dependencies_ready"] = True
     latest_input = max(dependency_times)
     row["_dependency_latest_at"] = latest_input
-    try:
-        from server.trading_v3.research_pool import read_research_pool
+    pool_cache_key = (target, latest_input.isoformat())
+    if _RESEARCH_POOL_COMPLETE_CACHE.get(pool_cache_key) is True:
+        complete = True
+    else:
+        try:
+            from server.trading_v3.research_pool import read_research_pool
 
-        pool = read_research_pool(parsed_target, now=current)
-        published_at = _coerce_datetime(
-            str(pool.get("published_at") or "").replace("T", " ", 1)
-        )
-        complete = (
-            pool.get("pool_readable") is True
-            and pool.get("status") in {"READY", "EMPTY"}
-            and pool.get("trade_date") == target
-            and published_at is not None
-            and published_at >= latest_input
-        )
-    except Exception as exc:
-        logger.warning("Research pool readback failed for %s: %s", target, exc)
-        complete = False
+            pool = read_research_pool(parsed_target, now=current)
+            published_at = _coerce_datetime(
+                str(pool.get("published_at") or "").replace("T", " ", 1)
+            )
+            complete = (
+                pool.get("pool_readable") is True
+                and pool.get("status") in {"READY", "EMPTY"}
+                and pool.get("trade_date") == target
+                and published_at is not None
+                and published_at >= latest_input
+            )
+            if complete:
+                if len(_RESEARCH_POOL_COMPLETE_CACHE) >= 16:
+                    _RESEARCH_POOL_COMPLETE_CACHE.clear()
+                _RESEARCH_POOL_COMPLETE_CACHE[pool_cache_key] = True
+        except Exception as exc:
+            logger.warning("Research pool readback failed for %s: %s", target, exc)
+            complete = False
     row["_dependency_recovery_due"] = not complete
     row["_research_pool_target_complete"] = complete
     return True

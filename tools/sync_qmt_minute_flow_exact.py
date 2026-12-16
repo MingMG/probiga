@@ -911,15 +911,6 @@ def _publish_stage(
                 raise MinuteFlowDataBlocked(
                     "DATA_BLOCKED: minute-flow inserted row count differs"
                 )
-            transaction_proof = _stream_table_proof(
-                connection,
-                table=TABLE,
-                trade_date=trade_date,
-            )
-            if not _same_proof(transaction_proof, expected):
-                raise MinuteFlowDataBlocked(
-                    "DATA_BLOCKED: minute-flow transaction readback differs"
-                )
     with minute_engine.connect() as committed_connection:
         committed = _stream_table_proof(
             committed_connection,

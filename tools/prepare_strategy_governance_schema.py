@@ -947,7 +947,9 @@ def _configure_trigger_connection(
 def _create_migrator_engine(
     credential: OptionCredential,
     ssl_ca: Path,
-    *, io_timeout_seconds: int = MIGRATOR_IO_TIMEOUT_SECONDS,
+    *,
+    io_timeout_seconds: int = MIGRATOR_IO_TIMEOUT_SECONDS,
+    pool_size: int | None = None,
 ) -> Engine:
     def creator() -> pymysql.Connection:
         return _connect_option(
@@ -966,11 +968,16 @@ def _create_migrator_engine(
             cursorclass=Cursor,
         )
 
+    pool_kwargs: dict[str, Any] = (
+        {"pool_size": int(pool_size), "max_overflow": 2, "pool_pre_ping": True}
+        if pool_size is not None and int(pool_size) > 0
+        else {"poolclass": NullPool}
+    )
     engine = create_engine(
         "mysql+pymysql://",
         creator=creator,
-        poolclass=NullPool,
         future=True,
+        **pool_kwargs,
     )
     event.listen(engine, "connect", _configure_trigger_connection)
     return engine
@@ -1489,6 +1496,7 @@ def _open_boundary(
     include_migrator: bool,
     expected_trust: int | None,
     migrator_timeout_seconds: int | None = None,
+    migrator_pool_size: int | None = None,
 ) -> DatabaseBoundary:
     with _preflight_diagnostic_scope("database_root_execution"):
         _require_root_execution()
@@ -1523,8 +1531,12 @@ def _open_boundary(
             if migrator_timeout_seconds is not None else {})
         runtime_engine = create_tool_engine(future=True, poolclass=NullPool,**native_timeouts)
         migrator_engine = (
-            _create_migrator_engine(migrator_credential, ssl_ca,
-                **({'io_timeout_seconds':migrator_timeout_seconds} if migrator_timeout_seconds is not None else {}))
+            _create_migrator_engine(
+                migrator_credential,
+                ssl_ca,
+                **({'io_timeout_seconds': migrator_timeout_seconds} if migrator_timeout_seconds is not None else {}),
+                pool_size=migrator_pool_size,
+            )
             if migrator_credential is not None
             else None
         )
