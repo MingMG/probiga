@@ -418,7 +418,7 @@ def reconcile_account(
                         "trade_date": trade_date,
                     },
                 ).mappings().first()
-                accepted_sources = {"gj_big_qmt_inner"}
+                accepted_sources = {"gj_big_qmt_inner", "qmt_datadir"}
             else:
                 price = connection.execute(
                     text(
@@ -437,7 +437,7 @@ def reconcile_account(
                         "trade_date": trade_date,
                     },
                 ).mappings().first()
-                accepted_sources = {"gj_qmt", "gj_big_qmt_inner"}
+                accepted_sources = {"gj_qmt", "gj_big_qmt_inner", "qmt_datadir"}
             if not price or Decimal(str(price["close"] or 0)) <= 0:
                 missing_prices.append(stock_code)
                 continue
@@ -447,7 +447,7 @@ def reconcile_account(
             if (
                 source not in accepted_sources
                 or not version_value
-                or quality not in {"PASS", "VALIDATED"}
+                or quality not in {"PASS", "VALIDATED", "VERIFIED"}
             ):
                 invalid_price_sources.append(stock_code)
             close = Decimal(str(price["close"]))

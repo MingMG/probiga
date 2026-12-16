@@ -411,3 +411,70 @@ def test_build_tactical_review_falls_back_to_kline_when_snapshot_not_ready():
     assert res["status"] == "READY"
     assert res["review_date"] == "2026-12-15"
     assert "盘后实战总控台" in res["markdown"]
+
+
+def test_refresh_tactical_review_if_digest_ready_backfills_empty_pool_and_preserves_decision(monkeypatch):
+    """Reproduce 18:00 review vs 18:30 daily_pool desync and verify refresh preserves market_decision."""
+    from biz.review import daily_reports
+
+    monkeypatch.setenv("PROBIGA_ACCOUNT_CASH", "180000")
+    eng = _create_sqlite_fixture(include_formal_signals=False)
+    empty_tr = build_tactical_review(eng, "2026-12-14")
+    assert empty_tr["strategy_vetting"]["total_input_count"] == 0
+
+    with eng.begin() as conn:
+        conn.execute(text("""
+            CREATE TABLE st_quant_review_digest (
+                review_date TEXT,
+                adjust_type INT,
+                publish_status TEXT,
+                compact_review TEXT,
+                quality_json TEXT,
+                market_structure_json TEXT,
+                industry_rotation_json TEXT,
+                factor_validation_json TEXT
+            )
+        """))
+        quality = {"target_date": "2026-12-14", "source_dates": {"target_bars": "2026-12-14"}}
+        factors = {
+            "tactical_review": empty_tr,
+            "market_decision": {"status": "COMPLETE", "content": "已有解读正文"},
+        }
+        conn.execute(
+            text(
+                "INSERT INTO st_quant_review_digest VALUES "
+                "('2026-12-14', 0, 'ready', '基础量化事实', :q, '{}', '{}', :f)"
+            ),
+            {"q": json.dumps(quality), "f": json.dumps(factors, ensure_ascii=False)},
+        )
+        # Now 18:30 daily_pool persists validated strategy picks
+        conn.execute(
+            text(
+                "INSERT INTO st_screener_candidate_pool VALUES "
+                "('300124', '汇川技术', 'low_chase_coil_flow', 'low_chase_coil_flow', 0.85, '2026-12-14', 'PUBLISHED', '低位温和吸筹', '{}')"
+            )
+        )
+
+    with (
+        patch("biz.review.research_flow.routed_read_engine", side_effect=lambda _s, e: e),
+        patch.object(daily_reports, "_refresh_deduction_dashboard_cache"),
+    ):
+        r1 = daily_reports.refresh_tactical_review_if_digest_ready(eng, "2026-12-14")
+        assert r1["status"] == "updated"
+        assert r1["total_input_count"] == 1
+        assert r1["approved_count"] == 1
+
+        # Second call without force skips because pool is now populated
+        r2 = daily_reports.refresh_tactical_review_if_digest_ready(eng, "2026-12-14")
+        assert r2["status"] == "skipped"
+        assert r2["reason"] == "already_populated"
+
+    with eng.connect() as conn:
+        row = conn.execute(
+            text("SELECT compact_review, factor_validation_json FROM st_quant_review_digest WHERE review_date='2026-12-14'")
+        ).mappings().one()
+    assert row["compact_review"] == "基础量化事实"
+    saved_fv = json.loads(row["factor_validation_json"])
+    assert saved_fv["market_decision"]["content"] == "已有解读正文"
+    assert saved_fv["tactical_review"]["strategy_vetting"]["source_status"]["low_chase_coil_flow"]["count"] == 1
+    assert [x["stock_code"] for x in saved_fv["tactical_review"]["strategy_vetting"]["approved_executable"]] == ["300124"]

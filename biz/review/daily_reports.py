@@ -187,6 +187,40 @@ def _refresh_deduction_dashboard_cache(engine, target: str) -> None:
         log.warning("Review %s deduction dashboard cache skipped: %s", target, str(exc)[:240])
 
 
+_DAILY_POOL_SOURCES = ("daily_pool", "low_chase_coil_flow", "midcap_first_board_relay")
+
+
+def refresh_tactical_review_if_digest_ready(engine, target: str, *, force: bool = False) -> dict:
+    """Rebuild tactical_review on an already-ready digest after daily_pool publishes."""
+    existing = load_digest(engine, target, required=False)
+    if not existing or existing.get("publish_status") != "ready":
+        return {"status": "skipped", "reason": "digest_not_ready", "review_date": target}
+    factors = existing.get("factor_validation_json") or {}
+    existing_tr = factors.get("tactical_review") if isinstance(factors, dict) else None
+    if not force and isinstance(existing_tr, dict) and existing_tr.get("status") == "READY":
+        src_status = (existing_tr.get("strategy_vetting") or {}).get("source_status") or {}
+        if any(int((src_status.get(k) or {}).get("count") or 0) > 0 for k in _DAILY_POOL_SOURCES):
+            return {"status": "skipped", "reason": "already_populated", "review_date": target}
+    tactical_cand = build_tactical_review(
+        engine,
+        target,
+        digest=existing,
+        mainline_radar=factors.get("mainline_radar") if isinstance(factors, dict) else None,
+    )
+    if not isinstance(tactical_cand, dict) or tactical_cand.get("status") != "READY":
+        return {"status": "skipped", "reason": "tactical_review_not_ready", "review_date": target}
+    _update_report(engine, existing, tactical_review=tactical_cand)
+    _refresh_deduction_dashboard_cache(engine, target)
+    vet = tactical_cand.get("strategy_vetting") or {}
+    return {
+        "status": "updated",
+        "review_date": target,
+        "total_input_count": int(vet.get("total_input_count") or 0),
+        "approved_count": len(vet.get("approved_executable") or []),
+        "vetoed_count": len(vet.get("vetoed_by_review") or []),
+    }
+
+
 def publish_review(engine, target, *, force=False):
     existing = load_digest(engine, target, required=False)
     if existing and existing["publish_status"] == "ready" and not force:
