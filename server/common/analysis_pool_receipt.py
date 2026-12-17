@@ -1063,7 +1063,7 @@ def _preliminary_analysis_snapshot_payload(
     analysis = normalize(analysis_rows)
     candidates = normalize(candidate_rows)
     scores = normalize(scored_rows)
-    if not analysis or len(candidates) != 80:
+    if not analysis or len(candidates) > 80:
         raise ValueError("preliminary analysis snapshot coverage differs")
     if {row["stock_code"] for row in scores} != {row["stock_code"] for row in analysis}:
         raise ValueError("preliminary full scoring universe differs")
@@ -1158,7 +1158,7 @@ def decode_preliminary_analysis_snapshot(
         != int(value.get("analysis_row_count") or 0)
         or len(payload["candidate_rows"])
         != int(value.get("candidate_row_count") or 0)
-        or len(payload["candidate_rows"]) != 80
+        or len(payload["candidate_rows"]) > 80
     ):
         raise ValueError("preliminary analysis snapshot root differs")
     rebuilt_payload = _preliminary_analysis_snapshot_payload(
@@ -1241,8 +1241,8 @@ def build_preliminary_upper_subject_receipt(
                 if field != "stock_code"
             },
         })
-    if len(ranked) != 80:
-        raise ValueError("preliminary upper subject requires exactly 80 stocks")
+    if len(ranked) > 80:
+        raise ValueError("preliminary upper subject exceeds 80 stocks")
     if any(
         re.fullmatch(
             r"[0-9a-f]{64}",
@@ -1254,9 +1254,12 @@ def build_preliminary_upper_subject_receipt(
             "preliminary upper subject chase bar proof is incomplete"
         )
     ordered_codes = [item["stock_code"] for item in ranked]
+    proof_source = ranked
+    if not proof_source and analysis_snapshot is not None:
+        proof_source = decode_preliminary_analysis_snapshot(analysis_snapshot)["scored_rows"]
     input_proofs = {
-        tuple(item.get(field) for field in _PRELIMINARY_GLOBAL_PROOF_FIELDS)
-        for item in ranked
+        tuple(_canonical_scalar(item.get(field)) for field in _PRELIMINARY_GLOBAL_PROOF_FIELDS)
+        for item in proof_source
     }
     if len(input_proofs) != 1:
         raise ValueError("preliminary upper subject input proofs are ambiguous")
@@ -1666,7 +1669,7 @@ def validate_upper_limit_evidence(value: Any) -> dict[str, Any]:
         or payload.get("unit") != "PRICE_CNY"
         or payload.get("entitlement_status") != "SUPPORTED"
         or str(payload.get("timezone") or "") != "Asia/Shanghai"
-        or not 1 <= int(payload.get("expected_stock_count") or 0) <= 80
+        or not 0 <= int(payload.get("expected_stock_count") if payload.get("expected_stock_count") is not None else -1) <= 80
         or int(payload.get("expected_date_count") or 0) != 21
         or re.fullmatch(
             r"[0-9a-f]{32}", str(payload.get("snapshot_run_id") or "")

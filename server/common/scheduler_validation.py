@@ -703,6 +703,16 @@ def _validate_upper_evidence_scheduler_receipt(
         engine, target_date=target, decision_at=published_at,
         collector_build_sha=build_sha,
     )
+    expected_stocks = (
+        len(preliminary.get("ordered_stock_codes") or ())
+        if isinstance(preliminary, Mapping)
+        else -1
+    )
+    payload_stocks = (
+        int(payload["expected_stock_count"])
+        if payload.get("expected_stock_count") is not None
+        else -1
+    )
     if (
         payload.get("status") != "COMPLETED"
         or str(payload.get("target_date") or "") != target
@@ -712,19 +722,23 @@ def _validate_upper_evidence_scheduler_receipt(
         != build_sha
         or str(payload.get("preliminary_receipt_sha256") or "")
         != preliminary.get("receipt_sha256")
-        or int(payload.get("expected_stock_count") or 0)
-        != UPPER_LIMIT_EXPECTED_STOCK_COUNT
+        or not 0 <= expected_stocks <= UPPER_LIMIT_EXPECTED_STOCK_COUNT
+        or payload_stocks != expected_stocks
         or int(payload.get("expected_date_count") or 0)
         != UPPER_LIMIT_EXPECTED_DATE_COUNT
     ):
         return False, "upper evidence machine receipt identity differs"
-    evidence = load_latest_captured_upper_limit_evidence(
-        engine,
-        target_date=target,
-        decision_at=published_at,
-        stock_codes=preliminary["ordered_stock_codes"],
-        preliminary_receipt_sha256=preliminary["receipt_sha256"],
-        preliminary_build_sha=build_sha,
+    evidence = (
+        load_latest_captured_upper_limit_evidence(
+            engine,
+            target_date=target,
+            decision_at=published_at,
+            stock_codes=preliminary["ordered_stock_codes"],
+            preliminary_receipt_sha256=preliminary["receipt_sha256"],
+            preliminary_build_sha=build_sha,
+        )
+        if expected_stocks > 0
+        else {}
     )
     try:
         proofs = [
@@ -733,13 +747,20 @@ def _validate_upper_evidence_scheduler_receipt(
         ]
     except Exception as exc:
         return False, f"upper evidence persisted receipt is invalid: {exc}"
-    if len(evidence) != UPPER_LIMIT_EXPECTED_STOCK_COUNT or {
-        str(item.get("snapshot_run_id") or "") for item in proofs
-    } != {str(payload.get("run_id") or "")} or {
-        _machine_timestamp(item.get("captured_at")) for item in proofs
-    } != {captured_at} or {
-        _machine_timestamp(item.get("published_at")) for item in proofs
-    } != {published_at}:
+    if len(evidence) != expected_stocks or (
+        expected_stocks > 0
+        and (
+            {
+                str(item.get("snapshot_run_id") or "") for item in proofs
+            } != {str(payload.get("run_id") or "")}
+            or {
+                _machine_timestamp(item.get("captured_at")) for item in proofs
+            } != {captured_at}
+            or {
+                _machine_timestamp(item.get("published_at")) for item in proofs
+            } != {published_at}
+        )
+    ):
         return False, "upper evidence persisted proof differs from receipt"
     return True, (
         "upper evidence exact immutable snapshot verified: "
