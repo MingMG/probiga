@@ -611,6 +611,85 @@ def test_strategy_pool_evolution_classifies_real_events_and_never_fabricates(mon
     assert res["global_market"]["items"] == []
 
 
+def test_cninfo_provider_fetch_batch_groups_and_splits_on_overflow():
+    from datetime import datetime
+    from server.common.announcement_provider import (
+        CNINFO_PROVIDER_RECEIPT_SCHEMA,
+        CninfoMarketAnnouncementProvider,
+    )
+
+    class _FakeResp:
+        def __init__(self, payload):
+            self._payload = payload
+            self.encoding = "utf-8"
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._payload
+
+    post_stocks = []
+
+    class _FakeClient:
+        def get(self, url):
+            return _FakeResp({
+                "stockList": [
+                    {"code": "000001", "orgId": "gssz0000001", "zwjc": "平安银行"},
+                    {"code": "000002", "orgId": "gssz0000002", "zwjc": "万科A"},
+                    {"code": "600519", "orgId": "gssh0600519", "zwjc": "贵州茅台"},
+                ]
+            })
+
+        def post(self, url, data=None):
+            stock = data["stock"]
+            post_stocks.append(stock)
+            if stock == "000001,gssz0000001;000002,gssz0000002;600519,gssh0600519":
+                return _FakeResp({
+                    "totalRecordNum": 2,
+                    "totalpages": 0,
+                    "hasMore": False,
+                    "announcements": [
+                        {
+                            "secCode": "000001",
+                            "announcementId": "id1",
+                            "announcementTitle": "定期报告",
+                            "announcementTime": int(datetime(2026, 12, 17, 18, 0).timestamp() * 1000),
+                            "adjunctUrl": "finalpage/2026-12-17/1.PDF",
+                        },
+                        {
+                            "secCode": "600519",
+                            "announcementId": "id2",
+                            "announcementTitle": "分红公告",
+                            "announcementTime": int(datetime(2026, 12, 17, 19, 0).timestamp() * 1000),
+                            "adjunctUrl": "finalpage/2026-12-17/2.PDF",
+                        },
+                    ],
+                })
+            raise AssertionError(f"unexpected stock query: {stock}")
+
+    provider = CninfoMarketAnnouncementProvider(
+        client=_FakeClient(),
+        minimum_request_interval=0.0,
+        now_fn=lambda: datetime(2026, 12, 17, 20, 0, 0),
+        sleep_fn=lambda _: None,
+    )
+    results = provider.fetch_batch(
+        ["000001.SZ", "000002.SZ", "600519.SH"],
+        requested_start_time="20261215000000",
+        requested_end_time="20261217235959",
+    )
+    assert post_stocks == ["000001,gssz0000001;000002,gssz0000002;600519,gssh0600519"]
+    assert len(results) == 3
+    assert len(results[0].rows) == 1 and results[0].rows[0]["stock_code"] == "000001"
+    assert len(results[1].rows) == 0 and results[1].receipt["result_count"] == 0
+    assert len(results[2].rows) == 1 and results[2].rows[0]["stock_code"] == "600519"
+    for r in results:
+        assert r.receipt["schema"] == CNINFO_PROVIDER_RECEIPT_SCHEMA
+        assert r.receipt["status"] == "COMPLETE"
+        assert r.receipt["pagination_mode"] == "EXACT_STOCK_SINGLE_PAGE"
+
+
 
 
 
