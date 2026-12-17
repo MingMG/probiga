@@ -346,7 +346,9 @@ def _latest_closed_trade_date_iso(engine: Any) -> str | None:
 
         with engine.connect() as conn:
             latest = authoritative_closed_trade_date(conn)
-        return latest.isoformat() if latest else None
+        if not latest:
+            return None
+        return latest.isoformat() if hasattr(latest, "isoformat") else str(latest)[:10]
     except Exception:
         return None
 
