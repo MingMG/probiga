@@ -485,6 +485,31 @@ def test_manual_heavy_task_delegates_to_standalone_scheduler(monkeypatch):
     assert queued_key < normal_key
 
 
+def test_portfolio_statement_parser_holdings_and_eastmoney_gbk_trades():
+    from server.api.routers import hot_data
+
+    # 1. Eastmoney holdings CSV (UTF-8-sig)
+    holdings_csv = "证券代码,证券名称,股票余额,成本价\n300133,华策影视,9400,9.6607\n605577,龙版传媒,2400,19.90\n".encode("utf-8-sig")
+    rec_h = hot_data._parse_statement_table(holdings_csv, "holdings.csv")
+    parsed_h = hot_data._parse_statement_records(rec_h)
+    assert parsed_h["mode"] == "holdings"
+    assert len(parsed_h["rows"]) == 2
+    assert parsed_h["rows"][0]["stock_code"] == "300133"
+    assert parsed_h["rows"][0]["shares"] == 9400
+
+    # 2. Broker .xls actually tab-separated GBK delivery slip
+    trades_tsv = "成交日期\t成交时间\t证券代码\t证券名称\t买卖标志\t成交数量\t成交均价\t佣金\t印花税\n20261217\t10:05:12\t600444\t国机通用\t证券买入\t1600\t14.20\t5.00\t0\n20261217\t14:30:00\t204001\tGC001\t质押回购\t100\t1.8\t0\t0\n".encode("gb18030")
+    rec_t = hot_data._parse_statement_table(trades_tsv, "交割单.xls")
+    parsed_t = hot_data._parse_statement_records(rec_t)
+    assert parsed_t["mode"] == "trades"
+    assert len(parsed_t["rows"]) == 1
+    assert parsed_t["rows"][0]["stock_code"] == "600444"
+    assert parsed_t["rows"][0]["trans_type"] == "buy"
+    assert parsed_t["rows"][0]["trans_date"] == "2026-12-17"
+    assert parsed_t["rows"][0]["fee"] == 5.0
+
+
+
 
 
 

@@ -8928,6 +8928,33 @@
             }
             window.pfUpdatePortfolioRow = pfUpdateRow;
             window.pfUpdatePortfolioSummary = pfUpdateSummary;
+            window.pfTriggerImport = function() {
+                var inp = document.getElementById('pfImportFile');
+                if (inp) { inp.value = ''; inp.click(); }
+            };
+            window.pfHandleImportFile = function(input) {
+                var file = input && input.files && input.files[0];
+                if (!file) return;
+                var st = document.getElementById('pfImportStatus');
+                if (st) { st.style.color = '#93c5fd'; st.textContent = '正在导入 ' + file.name + '...'; }
+                fetch('/api/portfolio/import-statement?filename=' + encodeURIComponent(file.name || ''), {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/octet-stream' },
+                    body: file
+                })
+                    .then(function(r) { return r.json(); })
+                    .then(function(res) {
+                        if (res && res.status === 'ok') {
+                            if (st) { st.style.color = '#4ade80'; st.textContent = res.message || '导入成功'; }
+                            if (typeof loadPortfolio === 'function') loadPortfolio();
+                        } else {
+                            if (st) { st.style.color = '#f87171'; st.textContent = (res && res.error) || '导入失败'; }
+                        }
+                    })
+                    .catch(function(err) {
+                        if (st) { st.style.color = '#f87171'; st.textContent = '导入异常：' + (err && err.message ? err.message : err); }
+                    });
+            };
             window.pfSetLiveInterval = function(ms) {
                 var next = Number(ms) === 3000 ? 3000 : 1000;
                 try { localStorage.setItem('probiga_pf_live_ms', String(next)); } catch (e) {}
@@ -8972,6 +8999,9 @@
                     '</span>' +
                     '<span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">' +
                     '<span style="font-size:14px;font-weight:700;color:#e0e0e0">📈 我的自选股 ('+res.total+'只)</span>' +
+                    '<input id="pfImportFile" type="file" accept=".csv,.tsv,.txt,.xls,.xlsx" style="display:none" onchange="pfHandleImportFile(this)">' +
+                    '<button onclick="pfTriggerImport()" title="支持东财/同花顺/QMT导出的持仓表或交割单(.csv/.txt/.xls/.xlsx)" style="padding:4px 10px;border:none;border-radius:4px;background:#2563eb;color:#fff;cursor:pointer;font-size:11px;font-weight:600">📥 导入交割单/持仓</button>' +
+                    '<span id="pfImportStatus" style="font-size:11px;color:#93c5fd"></span>' +
                     '<button onclick="savePfOrder()" style="padding:4px 10px;border:none;border-radius:4px;background:#f0c040;color:#1a1a1a;cursor:pointer;font-size:11px;font-weight:600">💾 保存顺序</button>' +
                     '<button onclick="refreshPfPrices()" style="padding:4px 10px;border:none;border-radius:4px;background:#388e3c;color:#fff;cursor:pointer;font-size:11px">📡 同步行情</button>' +
                     '<button onclick="loadPortfolio()" style="padding:4px 12px;border:none;border-radius:4px;background:#333;color:#aaa;cursor:pointer;font-size:12px">🔄 刷新</button>' +

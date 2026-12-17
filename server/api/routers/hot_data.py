@@ -9728,6 +9728,340 @@ def portfolio_remove(stock_code: str):
         return {"status": "error", "error": str(e)}
 
 
+_STATEMENT_CODE_COLS = ("证券代码", "股票代码", "标的代码", "代码", "stock_code", "code")
+_STATEMENT_NAME_COLS = ("证券名称", "股票名称", "名称", "简称", "short_name", "name")
+_STATEMENT_HOLD_QTY_COLS = ("股票余额", "持仓数量", "当前持仓", "股份余额", "当前余额", "持仓股数", "持仓", "可用余额", "shares")
+_STATEMENT_COST_COLS = ("成本价", "参考成本价", "买入均价", "摊薄成本价", "保本价", "cost_price")
+_STATEMENT_DIR_COLS = ("买卖标志", "业务名称", "操作", "方向", "买卖", "交易类型", "trans_type")
+_STATEMENT_TRADE_QTY_COLS = ("成交数量", "发生数量", "数量", "成交股数", "股数")
+_STATEMENT_TRADE_PRICE_COLS = ("成交均价", "成交价格", "成交价", "价格", "price")
+_STATEMENT_DATE_COLS = ("成交日期", "发生日期", "交割日期", "委托日期", "日期", "trans_date")
+_STATEMENT_TIME_COLS = ("成交时间", "委托时间", "时间", "trans_time")
+_STATEMENT_AMOUNT_COLS = ("成交金额", "发生金额", "金额", "amount")
+_STATEMENT_FEE_COLS = ("手续费", "佣金", "净佣金", "印花税", "过户费", "其他费", "交易规费", "费用", "fee")
+
+
+def _clean_statement_code(raw: Any) -> str:
+    s = str(raw or "").strip().strip("'\"=")
+    m = re.search(r"(\d{6})", s)
+    return m.group(1) if m else ""
+
+
+def _clean_statement_float(raw: Any) -> float | None:
+    s = str(raw or "").strip().replace(",", "").replace("元", "").strip("'\"=")
+    if not s or s in ("-", "--", "nan", "None"):
+        return None
+    try:
+        v = float(s)
+        return v if math.isfinite(v) else None
+    except ValueError:
+        return None
+
+
+def _clean_statement_date(raw: Any) -> str:
+    s = str(raw or "").strip().strip("'\"=")
+    m = re.search(r"(\d{4})[-/年]?(\d{1,2})[-/月]?(\d{1,2})", s)
+    if not m:
+        return date.today().isoformat()
+    try:
+        return date(int(m.group(1)), int(m.group(2)), int(m.group(3))).isoformat()
+    except ValueError:
+        return date.today().isoformat()
+
+
+def _parse_statement_table(raw_bytes: bytes, filename: str) -> list[dict[str, str]]:
+    import csv
+    import io
+
+    lower = (filename or "").lower()
+    if lower.endswith((".xlsx", ".xls")):
+        try:
+            df = pd.read_excel(io.BytesIO(raw_bytes), dtype=str)
+            if not df.empty and len(df.columns) >= 2:
+                cols = [str(c).strip() for c in df.columns]
+                if any(c in _STATEMENT_CODE_COLS for c in cols):
+                    return [
+                        {cols[i]: ("" if pd.isna(v) else str(v).strip()) for i, v in enumerate(row)}
+                        for row in df.itertuples(index=False, name=None)
+                    ]
+        except Exception:
+            pass  # Brokers often export tab-separated GBK text with .xls extension
+
+    text_body = ""
+    for enc in ("utf-8-sig", "gb18030", "gbk", "utf-8"):
+        try:
+            text_body = raw_bytes.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if not text_body:
+        raise ValueError("无法识别文件编码，请另存为 UTF-8 或 GBK 格式的 CSV/TXT/XLSX")
+
+    lines = [ln for ln in text_body.splitlines() if ln.strip()]
+    header_idx = -1
+    delimiter = "\t"
+    for idx, ln in enumerate(lines[:30]):
+        delim = "\t" if "\t" in ln else ("," if "," in ln else ";")
+        cells = [c.strip().strip("'\"=") for c in next(csv.reader([ln], delimiter=delim))]
+        if any(c in _STATEMENT_CODE_COLS for c in cells):
+            header_idx = idx
+            delimiter = delim
+            break
+    if header_idx < 0:
+        raise ValueError("未找到“证券代码/股票代码”表头列，请确认导出的是交割单或持仓表")
+
+    reader = csv.reader(lines[header_idx:], delimiter=delimiter)
+    headers = [c.strip().strip("'\"=") for c in next(reader)]
+    records: list[dict[str, str]] = []
+    for row in reader:
+        if not row or not any(str(c).strip() for c in row):
+            continue
+        rec = {}
+        for i, h in enumerate(headers):
+            if h and i < len(row):
+                rec[h] = row[i].strip().strip("'\"=")
+        records.append(rec)
+    return records
+
+
+def _pick_col(headers: set[str], candidates: tuple[str, ...]) -> str | None:
+    for c in candidates:
+        if c in headers:
+            return c
+    return None
+
+
+def _parse_statement_records(records: list[dict[str, str]]) -> dict[str, Any]:
+    if not records:
+        raise ValueError("文件内没有有效数据行")
+    headers = set().union(*(r.keys() for r in records[:10]))
+    code_col = _pick_col(headers, _STATEMENT_CODE_COLS)
+    if not code_col:
+        raise ValueError("缺少证券代码列")
+    name_col = _pick_col(headers, _STATEMENT_NAME_COLS)
+    dir_col = _pick_col(headers, _STATEMENT_DIR_COLS)
+    trade_price_col = _pick_col(headers, _STATEMENT_TRADE_PRICE_COLS)
+    trade_qty_col = _pick_col(headers, _STATEMENT_TRADE_QTY_COLS)
+    hold_qty_col = _pick_col(headers, _STATEMENT_HOLD_QTY_COLS)
+    cost_col = _pick_col(headers, _STATEMENT_COST_COLS)
+
+    if dir_col and trade_price_col and (trade_qty_col or hold_qty_col):
+        qty_col = trade_qty_col or hold_qty_col
+        date_col = _pick_col(headers, _STATEMENT_DATE_COLS)
+        time_col = _pick_col(headers, _STATEMENT_TIME_COLS)
+        amount_col = _pick_col(headers, _STATEMENT_AMOUNT_COLS)
+        fee_cols = [c for c in _STATEMENT_FEE_COLS if c in headers]
+        trades: list[dict[str, Any]] = []
+        for r in records:
+            code = _clean_statement_code(r.get(code_col))
+            if not code:
+                continue
+            raw_dir = str(r.get(dir_col) or "").strip()
+            if any(k in raw_dir for k in ("买", "BUY", "buy")):
+                trans_type = "buy"
+            elif any(k in raw_dir for k in ("卖", "SELL", "sell")):
+                trans_type = "sell"
+            else:
+                continue
+            price = _clean_statement_float(r.get(trade_price_col))
+            qty_f = _clean_statement_float(r.get(qty_col))
+            if price is None or price <= 0 or qty_f is None or int(round(abs(qty_f))) <= 0:
+                continue
+            shares = int(round(abs(qty_f)))
+            amt = _clean_statement_float(r.get(amount_col)) if amount_col else None
+            amount = round(abs(amt), 2) if amt is not None and abs(amt) > 0 else round(price * shares, 2)
+            fee_sum = sum(abs(_clean_statement_float(r.get(fc)) or 0.0) for fc in fee_cols)
+            t_raw = str(r.get(time_col) or "").strip() if time_col else ""
+            tm = re.search(r"(\d{1,2}:\d{2})", t_raw)
+            trades.append({
+                "stock_code": code,
+                "short_name": str(r.get(name_col) or "").strip() if name_col else "",
+                "trans_type": trans_type,
+                "price": round(price, 4),
+                "shares": shares,
+                "amount": amount,
+                "fee": round(fee_sum, 2) if fee_cols else None,
+                "trans_date": _clean_statement_date(r.get(date_col)) if date_col else date.today().isoformat(),
+                "trans_time": tm.group(1) if tm else "15:00",
+            })
+        return {"mode": "trades", "rows": trades}
+
+    if hold_qty_col:
+        holdings: list[dict[str, Any]] = []
+        for r in records:
+            code = _clean_statement_code(r.get(code_col))
+            if not code:
+                continue
+            qty_f = _clean_statement_float(r.get(hold_qty_col))
+            if qty_f is None:
+                continue
+            shares = max(0, int(round(qty_f)))
+            cost = _clean_statement_float(r.get(cost_col)) if cost_col else 0.0
+            holdings.append({
+                "stock_code": code,
+                "short_name": str(r.get(name_col) or "").strip() if name_col else "",
+                "shares": shares,
+                "cost_price": round(max(0.0, cost or 0.0), 4),
+            })
+        return {"mode": "holdings", "rows": holdings}
+
+    raise ValueError("未能识别为持仓表或交割单：缺少持仓数量或买卖标志/成交价列")
+
+
+@router.post("/portfolio/import-statement")
+async def portfolio_import_statement(request: Request, filename: str = Query(default="")):
+    """导入券商（东财/同花顺/QMT等）导出的持仓表或交割单（CSV/TXT/XLS/XLSX）"""
+    try:
+        raw = await request.body()
+        if not raw:
+            return {"status": "error", "error": "上传文件为空"}
+        if len(raw) > 5 * 1024 * 1024:
+            return {"status": "error", "error": "文件超过 5MB 上限"}
+        records = _parse_statement_table(raw, filename or "")
+        parsed = _parse_statement_records(records)
+        rows = parsed["rows"]
+        if not rows:
+            return {"status": "error", "error": "未解析到有效的 A 股持仓或买卖记录"}
+
+        _ensure_portfolio_position_columns()
+        _ensure_portfolio_trans_log_table()
+        mode = parsed["mode"]
+        if mode == "holdings":
+            updated = 0
+            for item in rows:
+                code = item["stock_code"]
+                name = item["short_name"]
+                if not name:
+                    nr = _read_sql("SELECT short_name FROM si_all_code WHERE stock_code = :c LIMIT 1", {"c": code})
+                    name = nr[0].get("short_name", code) if nr else code
+                existing = _read_sql("SELECT sort_order FROM st_user_portfolio WHERE stock_code = :c LIMIT 1", {"c": code})
+                if existing:
+                    sort_order = int(existing[0].get("sort_order") or 0)
+                else:
+                    mo = _read_sql("SELECT COALESCE(MAX(sort_order), -1) + 1 AS next_order FROM st_user_portfolio")
+                    sort_order = int(mo[0]["next_order"]) if mo else 0
+                is_hold = 1 if item["shares"] > 0 else 0
+                _exec_sql("""
+                    INSERT INTO st_user_portfolio
+                        (stock_code, short_name, cost_price, shares, position_source, position_date, add_date, sort_order, notes, is_holding, etl_sync_at)
+                    VALUES
+                        (:c, :n, :cp, :sh, 'broker_import', :pd, CURDATE(), :so, '持仓导入', :ih, NOW())
+                    ON DUPLICATE KEY UPDATE
+                        short_name = CASE WHEN :n <> '' THEN :n ELSE short_name END,
+                        cost_price = :cp,
+                        shares = :sh,
+                        position_source = 'broker_import',
+                        is_holding = :ih,
+                        etl_sync_at = NOW()
+                """, {
+                    "c": code, "n": name, "cp": item["cost_price"], "sh": item["shares"],
+                    "pd": date.today() if is_hold else None, "so": sort_order, "ih": is_hold,
+                })
+                _exec_sql(
+                    "UPDATE sm_stock_snapshot SET sort_order = :so, is_holding = :ih WHERE stock_code = :c",
+                    {"so": sort_order, "ih": is_hold, "c": code},
+                )
+                updated += 1
+            _invalidate_portfolio_snapshot_cache()
+            return {
+                "status": "ok",
+                "mode": "holdings",
+                "imported": updated,
+                "skipped": 0,
+                "holdings_updated": updated,
+                "message": f"已同步 {updated} 只持仓到自选股",
+            }
+
+        # mode == "trades"
+        from server.api.routers.portfolio_math import portfolio_trade_fee as _fee
+        imported = 0
+        skipped = 0
+        touched_codes: set[str] = set()
+        rows_sorted = sorted(rows, key=lambda x: (x["trans_date"], x["trans_time"]))
+        for item in rows_sorted:
+            code = item["stock_code"]
+            dup = _read_sql("""
+                SELECT 1 FROM st_trade_flow
+                WHERE stock_code = :c AND source = 'broker_import'
+                  AND trans_date = :td AND trans_type = :tt
+                  AND shares = :sh AND ABS(price - :pr) < 0.001
+                LIMIT 1
+            """, {
+                "c": code, "td": item["trans_date"], "tt": item["trans_type"],
+                "sh": item["shares"], "pr": item["price"],
+            })
+            if dup:
+                skipped += 1
+                continue
+            name = item["short_name"]
+            if not name:
+                nr = _read_sql("SELECT short_name FROM si_all_code WHERE stock_code = :c LIMIT 1", {"c": code})
+                name = nr[0].get("short_name", code) if nr else code
+            fee = item["fee"] if item["fee"] is not None else round(_fee(item["trans_type"], item["price"], item["shares"]), 2)
+            ft = "watch_buy" if item["trans_type"] == "buy" else "watch_sell"
+            _exec_sql("""
+                INSERT INTO st_trade_flow
+                (stock_code, short_name, flow_type, source, strategy_type, trade_mode, trans_type,
+                 price, shares, amount, fee, reason, ai_score, trans_date, trans_time)
+                VALUES (:c, :n, :ft, 'broker_import', '', 'manual_bookkeeping', :tt,
+                        :pr, :sh, :amt, :fee, '交割单导入', 0, :td, :tm)
+            """, {
+                "c": code, "n": name, "ft": ft, "tt": item["trans_type"],
+                "pr": item["price"], "sh": item["shares"], "amt": item["amount"],
+                "fee": fee, "td": item["trans_date"], "tm": item["trans_time"],
+            })
+            cur = _read_sql("SELECT shares, cost_price, sort_order FROM st_user_portfolio WHERE stock_code = :c LIMIT 1", {"c": code})
+            old_sh = int(cur[0].get("shares") or 0) if cur else 0
+            old_cp = float(cur[0].get("cost_price") or 0.0) if cur else 0.0
+            if item["trans_type"] == "buy":
+                new_sh = old_sh + item["shares"]
+                new_cp = round((old_sh * old_cp + item["shares"] * item["price"]) / new_sh, 4) if new_sh > 0 else 0.0
+            else:
+                new_sh = max(0, old_sh - item["shares"])
+                new_cp = old_cp if new_sh > 0 else 0.0
+            if cur:
+                sort_order = int(cur[0].get("sort_order") or 0)
+            else:
+                mo = _read_sql("SELECT COALESCE(MAX(sort_order), -1) + 1 AS next_order FROM st_user_portfolio")
+                sort_order = int(mo[0]["next_order"]) if mo else 0
+            is_hold = 1 if new_sh > 0 else 0
+            _exec_sql("""
+                INSERT INTO st_user_portfolio
+                    (stock_code, short_name, cost_price, shares, position_source, position_date, add_date, sort_order, notes, is_holding, etl_sync_at)
+                VALUES
+                    (:c, :n, :cp, :sh, 'broker_import', :pd, CURDATE(), :so, '交割单导入', :ih, NOW())
+                ON DUPLICATE KEY UPDATE
+                    short_name = CASE WHEN :n <> '' THEN :n ELSE short_name END,
+                    cost_price = :cp,
+                    shares = :sh,
+                    position_source = 'broker_import',
+                    is_holding = :ih,
+                    etl_sync_at = NOW()
+            """, {
+                "c": code, "n": name, "cp": new_cp, "sh": new_sh,
+                "pd": item["trans_date"] if is_hold else None, "so": sort_order, "ih": is_hold,
+            })
+            _exec_sql(
+                "UPDATE sm_stock_snapshot SET sort_order = :so, is_holding = :ih WHERE stock_code = :c",
+                {"so": sort_order, "ih": is_hold, "c": code},
+            )
+            imported += 1
+            touched_codes.add(code)
+        _invalidate_portfolio_snapshot_cache()
+        return {
+            "status": "ok",
+            "mode": "trades",
+            "imported": imported,
+            "skipped": skipped,
+            "holdings_updated": len(touched_codes),
+            "message": f"已导入 {imported} 笔交割记录（跳过重复 {skipped} 笔），更新 {len(touched_codes)} 只持仓",
+        }
+    except ValueError as ve:
+        return {"status": "error", "error": str(ve)}
+    except Exception as e:
+        return {"status": "error", "error": f"导入失败：{e}"}
+
+
 class PortfolioReorder(BaseModel):
     codes: list[str] = []
 
