@@ -380,8 +380,7 @@ def _latest_v3_completed_regime(engine: Any, min_trade_date_iso: str | None) -> 
             row = conn.execute(
                 text(
                     """
-                    SELECT trade_date,
-                           JSON_UNQUOTE(JSON_EXTRACT(regime_json, '$.dominant_state')) AS dominant_state
+                    SELECT trade_date, dominant_regime
                     FROM st_decision_run_v3
                     WHERE status = 'COMPLETED'
                       AND trade_date >= :min_trade_date
@@ -393,7 +392,7 @@ def _latest_v3_completed_regime(engine: Any, min_trade_date_iso: str | None) -> 
             ).mappings().first()
         if not row:
             return None
-        state = str(row.get("dominant_state") or "").strip().upper()
+        state = str(row.get("dominant_regime") or "").strip().upper()
         return state or None
     except Exception:
         return None
