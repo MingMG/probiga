@@ -13004,6 +13004,7 @@ def _recommendation_theme_coverage(rows: list[dict], trade_date: str) -> dict:
                     for item in (theme.get("news_hits") or [])[:5]
                 ],
                 "market_hits": (theme.get("market_hits") or [])[:4],
+                "stocks": (theme.get("stocks") or [])[:6],
                 "candidate_count": len(matched_rows),
                 "candidate_codes": [
                     str(row.get("stock_code") or "").zfill(6)

@@ -550,7 +550,18 @@ _FRESHNESS_SOURCES: dict[str, tuple[str, str]] = {
 def _safe_runtime_latest_date(source: str) -> str:
     table, column = _FRESHNESS_SOURCES[source]
     try:
-        return _latest_date(table, column=column)
+        latest = _latest_date(table, column=column)
+        if source == "recommendation":
+            try:
+                rows = _engine_rows(
+                    "SELECT MAX(trade_date) AS value FROM st_recommended_run_history WHERE status='done'"
+                )
+                receipt_date = _clean_date(rows[0].get("value")) if rows else ""
+                if receipt_date and (not latest or receipt_date > latest):
+                    latest = receipt_date
+            except Exception:
+                pass
+        return latest
     except Exception as exc:  # pragma: no cover - defensive production fallback
         logger.warning("Unable to read screener freshness source %s: %s", source, exc)
         return ""

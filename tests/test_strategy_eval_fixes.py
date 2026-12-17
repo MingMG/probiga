@@ -416,6 +416,29 @@ def test_latest_closed_trade_date_iso_handles_str_return(monkeypatch):
     assert trading_v2._latest_closed_trade_date_iso(_DummyEngine()) == "2026-12-17"
 
 
+def test_screener_recommendation_freshness_honors_verified_empty_receipt(monkeypatch):
+    from server.api.routers import screener
+
+    monkeypatch.setattr(screener, "_latest_date", lambda _tbl, column="": "2026-12-11")
+    monkeypatch.setattr(
+        screener,
+        "_engine_rows",
+        lambda _sql, _params=None: [{"value": "2026-12-16"}],
+    )
+    assert screener._safe_runtime_latest_date("recommendation") == "2026-12-16"
+
+
+def test_theme_radar_exposes_observe_stocks_in_ui():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    hot_py = (root / "server/api/routers/hot_data.py").read_text(encoding="utf-8")
+    app_js = (root / "server/static/js/app.js").read_text(encoding="utf-8")
+    assert '"stocks": (theme.get("stocks") or [])[:6]' in hot_py
+    assert "板块关联股（仅观察）：" in app_js
+
+
+
 
 
 
