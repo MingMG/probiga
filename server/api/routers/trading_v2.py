@@ -338,9 +338,68 @@ def _envelope(
     }
 
 
+def _latest_closed_trade_date_iso(engine: Any) -> str | None:
+    try:
+        from server.common.authoritative_market_clock import (
+            authoritative_closed_trade_date,
+        )
+
+        with engine.connect() as conn:
+            latest = authoritative_closed_trade_date(conn)
+        return latest.isoformat() if latest else None
+    except Exception:
+        return None
+
+
+def _has_verified_datadir_daily_manifest(engine: Any, trade_date_iso: str | None) -> bool:
+    if not trade_date_iso:
+        return False
+    try:
+        from server.common.qmt_datadir_daily_coverage import load_daily_manifest
+
+        manifest = load_daily_manifest(
+            engine,
+            trade_date_iso,
+            decision_known_at=datetime.now(),
+            verify_rows=False,
+        )
+        return manifest is not None
+    except Exception:
+        return False
+
+
+def _latest_v3_completed_regime(engine: Any, min_trade_date_iso: str | None) -> str | None:
+    if not min_trade_date_iso:
+        return None
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(
+                text(
+                    """
+                    SELECT trade_date,
+                           JSON_UNQUOTE(JSON_EXTRACT(regime_json, '$.dominant_state')) AS dominant_state
+                    FROM st_decision_run_v3
+                    WHERE status = 'COMPLETED'
+                      AND trade_date >= :min_trade_date
+                    ORDER BY trade_date DESC, created_at DESC
+                    LIMIT 1
+                    """
+                ),
+                {"min_trade_date": min_trade_date_iso},
+            ).mappings().first()
+        if not row:
+            return None
+        state = str(row.get("dominant_state") or "").strip().upper()
+        return state or None
+    except Exception:
+        return None
+
+
 @router.get("/system/readiness")
 def readiness():
     repository = _repo()
+    engine = get_engine()
+    latest_closed_iso = _latest_closed_trade_date_iso(engine)
     tables = repository.table_readiness()
     missing_tables = [name for name, exists in tables.items() if not exists]
     snapshot = (
@@ -361,10 +420,18 @@ def readiness():
     if not snapshot:
         paper_blocks.append("DATA_SNAPSHOT_MISSING")
     elif snapshot.get("quality_status") != "PASS":
-        paper_blocks.extend(
+        snapshot_blocks = list(
             snapshot.get("blocked_capabilities")
             or ["DATA_QUALITY_BLOCK"]
         )
+        if (
+            "QMT_DAILY_KLINE_NOT_ATTESTED" in snapshot_blocks
+            and _has_verified_datadir_daily_manifest(engine, latest_closed_iso)
+        ):
+            snapshot_blocks = [
+                b for b in snapshot_blocks if b != "QMT_DAILY_KLINE_NOT_ATTESTED"
+            ]
+        paper_blocks.extend(snapshot_blocks)
     level1_capability = (
         repository.execution_capability(
             "B-003_RELIABLE_LEVEL1_BID_ASK"
@@ -471,6 +538,10 @@ def readiness():
     market_regime = str(
         (regime or {}).get("market_regime") or "DATA_BLOCKED"
     )
+    if market_regime == "DATA_BLOCKED":
+        v3_regime = _latest_v3_completed_regime(engine, latest_closed_iso)
+        if v3_regime:
+            market_regime = v3_regime
     if market_regime in {"EXTREME", "DATA_BLOCKED"}:
         market_blocks.append(f"MARKET_REGIME_{market_regime}")
     paper_blocks = sorted(set(paper_blocks))

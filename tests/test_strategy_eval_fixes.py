@@ -329,6 +329,81 @@ def test_load_bars_batches_dates_without_mysql_filesort(monkeypatch):
     assert list(frame["stock_code"][12:]) == ["000002"] * 12
 
 
+def test_v2_readiness_honors_datadir_manifest_and_fresh_v3_regime(monkeypatch):
+    from datetime import datetime
+    from server.api.routers import trading_v2
+
+    class _FakeRepo:
+        def table_readiness(self):
+            return {
+                "st_data_snapshot_v2": True,
+                "st_trade_account_v2": True,
+                "st_equity_daily_v2": True,
+                "st_reconciliation_v2": True,
+                "st_execution_capability_v2": True,
+                "st_fee_profile_v2": True,
+                "st_strategy_version_v2": True,
+                "st_worker_heartbeat_v2": True,
+                "st_decision_run_v2": True,
+            }
+
+        def latest_snapshot(self):
+            return {
+                "snapshot_id": "old-v2",
+                "snapshot_hash": "h",
+                "quality_status": "BLOCK",
+                "blocked_capabilities": ["QMT_DAILY_KLINE_NOT_ATTESTED"],
+            }
+
+        def account(self, _aid):
+            return {
+                "account_id": "paper-main-v2",
+                "status": "ACTIVE",
+                "fee_profile_version": "guojin_fee_v2.0.0",
+                "instrument_rule_version": "paper_v2",
+                "latest_reconciliation": {"status": "PASS"},
+            }
+
+        def execution_capability(self, _code):
+            return {"status": "PASS"}
+
+        def fee_profile_confirmation(self, _ver):
+            return {"confirmed_required_type_count": 2}
+
+        def strategies(self):
+            return [{"lifecycle_status": "PAPER_ACTIVE"}]
+
+        def worker_heartbeats(self):
+            return [
+                {
+                    "worker_name": "trading-v2-job-worker",
+                    "heartbeat_at": datetime.now().isoformat(sep=" "),
+                }
+            ]
+
+        def latest_regime(self):
+            return {"trade_date": "2026-07-24", "market_regime": "DATA_BLOCKED"}
+
+    monkeypatch.setattr(trading_v2, "_repo", lambda: _FakeRepo())
+    monkeypatch.setattr(trading_v2, "get_engine", lambda: object())
+    monkeypatch.setattr(trading_v2, "_latest_closed_trade_date_iso", lambda _e: "2026-12-17")
+    monkeypatch.setattr(trading_v2, "_has_verified_datadir_daily_manifest", lambda _e, d: d == "2026-12-17")
+    monkeypatch.setattr(trading_v2, "_latest_v3_completed_regime", lambda _e, d: "NEUTRAL" if d == "2026-12-17" else None)
+
+    res = trading_v2.readiness()["data"]
+    assert res["paper_infrastructure_ready"] is True
+    assert res["ready_for_new_positions"] is True
+    assert res["blocks"] == []
+
+    # Fail closed when V3 has no fresh completed regime
+    monkeypatch.setattr(trading_v2, "_latest_v3_completed_regime", lambda _e, _d: None)
+    res_blocked = trading_v2.readiness()["data"]
+    assert res_blocked["paper_infrastructure_ready"] is True
+    assert res_blocked["ready_for_new_positions"] is False
+    assert "MARKET_REGIME_DATA_BLOCKED" in res_blocked["blocks"]
+
+
+
 
 
 
