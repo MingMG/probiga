@@ -6037,16 +6037,27 @@
             var label = (item.adapter_key || '未命名适配器') + ' · ' + (item.adapter_version || '-') + (evaluatorTypes ? ' · ' + evaluatorTypes : '');
             return '<option value="' + index + '">' + escHtml(label) + '</option>';
         }).join('');
+        var fallbackCanonicalDate = String(governance._fallback_canonical_date || '');
         var h = '<section class="sc-governance">';
-        h += '<div class="sc-section-title"><span>动态策略治理总览</span><small>策略数量不设上限 · 每日重新评估 · 无合格策略保持现金</small></div>';
+        var totalStrats = summary.strategy_count != null ? Number(summary.strategy_count) : strategies.length;
+        var formalStrats = Number(summary.formal_count || 0);
+        var shadowStrats = Number(summary.shadow_count || 0);
+        var totalCombos = summary.combination_count != null ? Number(summary.combination_count) : combinations.length;
+        var cashPctText = strategyGovernanceMetric(summary.cash_weight_pct, '%', 1);
+        var headlineSummary = fallbackCanonicalDate
+            ? ('当前展示最近已完成批次 ' + fallbackCanonicalDate + ' 的策略榜单（' + (poolTruth.requestedDate || '-') + ' 新批次尚未产出，今日票池已锁空、模拟资金保持 100% 现金）。')
+            : (poolTruth.ready
+                ? ('当前为 ' + (poolTruth.resultDate || '-') + ' 已验证正式批次，策略榜单与分层票池同步更新。')
+                : ('当前请求日 ' + (poolTruth.requestedDate || '-') + ' 暂无已完成治理批次，模拟资金保持 100% 现金。'));
+        var verdictLine = '共 ' + totalStrats + ' 个单策略、' + totalCombos + ' 个组合：' + formalStrats + ' 个达标可配资，' + shadowStrats + ' 个在影子观察积累样本；当前模拟现金 ' + cashPctText + '，真实下单固定关闭。';
+        h += '<div class="sc-section-title"><span>哪个策略准 · 策略成绩总览</span><small>无合格策略保持现金 · 先看人话结论和策略成绩单，工程与审计明细可按需展开</small></div>';
+        h += '<div class="sc-governance-notice" data-strategy-plain-summary="1"><strong>一句话结论</strong><span>' + escHtml(headlineSummary) + ' ' + escHtml(verdictLine) + '</span></div>';
         if (governanceDeferred) {
             var baseSchemaMessage = governance.base_schema_ready === true ? '基础表、字段、索引、初始化数据和版本标记已上线' : '基础数据库结构尚未完成验证';
             h += '<div class="sc-warning"><strong>数据库防篡改门禁待完成</strong>：' + baseSchemaMessage + '；排行、健康度、治理票池和状态变更暂不生效，模拟资金保持 100% 现金，真实下单与新买入均关闭。</div>';
         }
         h += '<div class="sc-governance-notice" data-formal-pool-state="' + (poolTruth.ready ? 'VERIFIED_COMPLETED' : 'RESEARCH_ONLY') + '"><strong>' + (poolTruth.ready ? 'VERIFIED COMPLETED / 当前正式票池' : 'RESEARCH_ONLY / 正式票池不可用') + '</strong><span>请求日 ' + escHtml(poolTruth.requestedDate || '-') + ' · 结果日 ' + escHtml(poolTruth.resultDate || '-') + ' · run_uid ' + escHtml(String(poolTruth.runUid || '-').slice(0, 12)) + '；' + escHtml(poolTruth.reason) + '。</span><small>' + (poolTruth.ready ? '仅当前请求日、哈希有效的 canonical COMPLETED 批次进入分层票池；真实下单固定关闭。' : '旧日期、未验证、DEFERRED 或 research-only 候选只能在研究只读区查看，不进入正式票池。') + '</small></div>';
-        h += '<div class="sc-governance-toolbar">' + (canAdmin ? '<button id="scGovernanceRunBtn" class="sc-btn primary" onclick="window._strategyGovernanceRun()">执行最新数据日治理</button><button class="sc-btn" onclick="window._strategyRegistrationToggle()">新增策略 / 新版本</button><button class="sc-btn" onclick="window._strategyCombinationToggle()">新增组合 / 新版本</button>' : '') + '<span>当前职责：' + escHtml(roleLabel) + '</span><span>结果口径：' + escHtml(canonicalLabel) + '</span><span>真实下单权限：关闭</span><span>市场门禁：' + escHtml(tradingGateLabel) + '</span><span>风险上限：' + strategyGovernanceMetric(marketRiskCap, '%', 1) + '</span><span>模拟现金：' + strategyGovernanceMetric(summary.cash_weight_pct, '%', 1) + '</span><span>构建：' + escHtml(String(governance.build_commit_sha || '-').slice(0, 12)) + '</span><span>路由：' + escHtml(String(governance.router_snapshot_hash || '-').slice(0, 12)) + '</span><span>决策哈希：' + escHtml(String(governance.decision_hash || '-').slice(0, 12)) + '</span></div>';
-        h += '<div class="sc-governance-notice"><strong>收益与双榜口径</strong><span>客户端声明信号榜只比较经本人复核、结构可重算的外部提交，但提交来源未与权威行情逐行认证；成交实证榜只比较内部模拟成交、实际费用和逐日净值。共享账户里同票未成交不会被伪造成 fill。声明信号榜不授予模拟资金，缺少它也不会否定已由内部账本完整证明的资金资格。正期望、盈亏比和利润因子不代表未来一定盈利；任何内部证据、行情或风险门槛失败时资金回到现金。</span></div>';
-        h += '<div class="sc-governance-notice"><strong>行业数据口径</strong><span>精确日期行业/概念成分归属、来源特定板块热度、按成分股聚合的强弱、QMT原生 .BKZS 板块指数是四类不同证据；不得互相替代，未认证的 .BKZS 不用合成曲线补齐。</span></div>';
+        h += '<div class="sc-governance-toolbar">' + (canAdmin ? '<button id="scGovernanceRunBtn" class="sc-btn primary" onclick="window._strategyGovernanceRun()">执行最新数据日治理</button><button class="sc-btn" onclick="window._strategyRegistrationToggle()">新增策略 / 新版本</button><button class="sc-btn" onclick="window._strategyCombinationToggle()">新增组合 / 新版本</button>' : '') + '<span>当前职责：' + escHtml(roleLabel) + '</span><span>结果口径：' + escHtml(canonicalLabel) + (fallbackCanonicalDate ? '（榜单回显 ' + escHtml(fallbackCanonicalDate) + '）' : '') + '</span><span>真实下单权限：关闭</span><span>市场门禁：' + escHtml(tradingGateLabel) + '</span><span>风险上限：' + strategyGovernanceMetric(marketRiskCap, '%', 1) + '</span><span>模拟现金：' + strategyGovernanceMetric(summary.cash_weight_pct, '%', 1) + '</span><span>构建：' + escHtml(String(governance.build_commit_sha || '-').slice(0, 12)) + '</span><span>路由：' + escHtml(String(governance.router_snapshot_hash || '-').slice(0, 12)) + '</span><span>决策哈希：' + escHtml(String(governance.decision_hash || '-').slice(0, 12)) + '</span></div>';
         h += '<div id="scFundingDetailPanel" class="sc-registration" style="display:none"></div>';
         h += '<div id="scRegistrationForm" class="sc-registration" style="display:none">';
         h += '<div><label>策略代码<input id="scRegKey" placeholder="例如 earnings_surprise"></label><label>中文名称<input id="scRegName" placeholder="业绩超预期漂移"></label><label>版本<input id="scRegVersion" placeholder="v1.0.0"></label><label>分类<input id="scRegCategory" placeholder="事件/趋势/轮动"></label><label>最大持有日<input id="scRegMaxHold" type="number" min="1" max="250" step="1" placeholder="1~250"></label></div>';
@@ -6086,20 +6097,6 @@
         if (!strategies.length) h += '<tr><td colspan="16" class="sc-empty-cell">' + (governanceDeferred ? '治理数据库门禁未完成，已登记策略暂不进入规范展示' : '尚无已注册策略') + '</td></tr>';
         h += '</tbody></table></div>';
 
-        h += '<div class="sc-section-title"><span>冠军 / 挑战者策略工厂</span><small>策略公式不在原版本上热改；客户端产物先冻结，服务器重算结构与哈希，复核通过最多晋级为无资金影子版本，不能证明权威行情来源</small></div><div class="sc-table-wrap"><table class="sc-table governance-table"><thead><tr><th>提交时间</th><th>策略</th><th>冠军 → 挑战者</th><th>状态</th><th>客户端声明样本外门槛</th><th>操作</th></tr></thead><tbody>';
-        challengers.forEach(function (row) {
-            var validation = row.latest_validation || {};
-            var submission = row.evidence_submission || {};
-            var metrics = ((validation.gate_validation || {}).metrics) || submission.metrics || {};
-            var actions = '-';
-            if (canAdmin && row.status === 'VALIDATING') actions = '<button class="sc-btn" onclick="window._strategyChallengerEvidenceSubmit(\'' + escAttr(row.challenger_id) + '\')">提交可重算产物</button>';
-            if (canReview && row.status === 'REVIEW_PENDING') actions = '<button class="sc-btn" onclick="window._strategyChallengerReview(\'' + escAttr(row.challenger_id) + '\')">复核</button>';
-            if (canAdmin && row.status === 'READY') actions = '<button class="sc-btn primary" onclick="window._strategyChallengerPromote(\'' + escAttr(row.challenger_id) + '\')">晋级为新影子版本</button>';
-            h += '<tr><td>' + escHtml(row.submitted_at || '-') + '<small>' + escHtml(String(row.challenger_id || '').slice(0, 12)) + '</small></td><td>' + escHtml(row.strategy_key || '-') + '</td><td>' + escHtml(row.parent_version || '-') + ' → ' + escHtml(row.proposed_version || '-') + '</td><td><span class="sc-gate-result ' + (row.status === 'READY' || row.status === 'PROMOTED' ? 'pass' : (row.status === 'REJECTED' ? 'fail' : 'pending')) + '">' + escHtml(row.status_label || row.status || '-') + '</span></td><td>PF ' + strategyGovernanceMetric(metrics.profit_factor, '', 2) + ' · 盈亏比 ' + strategyGovernanceMetric(metrics.payoff_ratio, '', 2) + '<small>净期望 ' + strategyGovernanceMetric(metrics.net_expectancy_pct, '%', 3) + ' · 成本压力 ' + strategyGovernanceMetric(metrics.cost_stress_expectancy_pct, '%', 3) + ' · WF ' + strategyGovernanceMetric(metrics.positive_segments, '', 0) + '/' + strategyGovernanceMetric(metrics.walk_forward_segments, '', 0) + '</small><small>产物 ' + escHtml(String(submission.artifact_hash || '-').slice(0, 12)) + ' · 提交内容 ' + escHtml(String(submission.source_dataset_hash || '-').slice(0, 12)) + '（来源未认证）</small></td><td>' + actions + '</td></tr>';
-        });
-        if (!challengers.length) h += '<tr><td colspan="6" class="sc-empty-cell">尚无挑战者。已有策略的改进版本应先登记为挑战者，不直接覆盖冠军。</td></tr>';
-        h += '</tbody></table></div>';
-
         h += '<div class="sc-section-title"><span>组合策略竞技场</span><small>组合指标按冻结成员权重和已验证成员事实链重建；不生成独立组合现金事实，逐笔指标不参与正式资金排名</small></div>';
         h += strategyGovernancePaginationHtml(rankingPages.combination, 'COMBINATION');
         h += '<div class="sc-table-wrap"><table class="sc-table governance-table"><thead><tr><th>排名/赛道</th><th>组合</th><th>中文状态</th><th>组合分</th><th>20/60/120窗口证据</th><th>成员与权重</th><th>盈利日占比（资金口径）</th><th>日均净收益（资金口径）</th><th>日频盈亏比</th><th>日频PF</th><th>回撤</th><th>相关性/个股重叠/行业</th><th>准入</th><th>治理操作</th></tr></thead><tbody>';
@@ -6119,6 +6116,15 @@
         if (!combinations.length) h += '<tr><td colspan="14" class="sc-empty-cell">' + (governanceDeferred ? '治理数据库门禁未完成，已登记组合暂不进入规范展示' : '尚无组合策略') + '</td></tr>';
         h += '</tbody></table></div>';
 
+        h += '<div class="sc-section-title"><span>模拟资金分配</span><small>只分配给通过盈利硬门槛且适配当前市场的策略或组合；组合逐成员展示基础、生效及留现金袖套</small></div><div class="sc-allocation-grid">';
+        allocations.forEach(function (row) { h += '<div class="' + (row.target_type === 'CASH' ? 'cash' : 'risk') + '"><strong>' + escHtml(row.name || row.target_key) + '</strong><b>' + strategyGovernanceMetric(row.simulated_weight_pct, '%', 1) + '</b><span>' + escHtml(row.reason || '-') + '</span>' + strategyMemberSleevesSummary(row) + '</div>'; });
+        h += '</div>';
+
+        var adapterRunReceipts = Array.isArray(history.adapter_run_receipts) ? history.adapter_run_receipts : [];
+        h += '<details id="scGovernanceAuditDetails" class="sc-research-diagnostics"><summary><strong>工程与治理审计明细（默认收起）</strong><span>分层票池 · 挑战者工厂 ' + challengers.length + ' · 适配器回执 ' + adapterRunReceipts.length + ' · 运行记录 ' + runs.length + ' · 生命周期 ' + lifecycle.length + ' · 审计 ' + audits.length + '</span></summary><div class="sc-research-diagnostics-body">';
+        h += '<div class="sc-governance-notice"><strong>收益与双榜口径</strong><span>客户端声明信号榜只比较经本人复核、结构可重算的外部提交，但提交来源未与权威行情逐行认证；成交实证榜只比较内部模拟成交、实际费用和逐日净值。共享账户里同票未成交不会被伪造成 fill。声明信号榜不授予模拟资金，缺少它也不会否定已由内部账本完整证明的资金资格。正期望、盈亏比和利润因子不代表未来一定盈利；任何内部证据、行情或风险门槛失败时资金回到现金。</span></div>';
+        h += '<div class="sc-governance-notice"><strong>行业数据口径</strong><span>精确日期行业/概念成分归属、来源特定板块热度、按成分股聚合的强弱、QMT原生 .BKZS 板块指数是四类不同证据；不得互相替代，未认证的 .BKZS 不用合成曲线补齐。</span></div>';
+
         h += '<div class="sc-section-title"><span>今日分层票池</span><small>观察池用于展示可审计研究候选且允许为空；确认池等待价格与数据；模拟可交易池允许为空且不代表真实下单 · ' + escHtml(tradingGateLabel) + ' · 风险上限 ' + strategyGovernanceMetric(marketRiskCap, '%', 1) + '</small></div>';
         h += '<div class="sc-pool-tabs"><button class="active" onclick="window._strategyPoolShow(\'observation\',this)">观察池 ' + ((pools.observation || []).length) + '</button><button onclick="window._strategyPoolShow(\'confirmation\',this)">等待确认池 ' + ((pools.confirmation || []).length) + '</button><button onclick="window._strategyPoolShow(\'tradable\',this)">模拟可交易池 ' + ((pools.tradable || []).length) + '</button></div><div id="scGovernancePool"></div>';
         if (!poolTruth.ready && rawResearchRows.length) {
@@ -6130,13 +6136,22 @@
             });
             h += '</tbody></table></div></details>';
         }
-
-        h += '<div class="sc-section-title"><span>模拟资金分配</span><small>只分配给通过盈利硬门槛且适配当前市场的策略或组合；组合逐成员展示基础、生效及留现金袖套</small></div><div class="sc-allocation-grid">';
-        allocations.forEach(function (row) { h += '<div class="' + (row.target_type === 'CASH' ? 'cash' : 'risk') + '"><strong>' + escHtml(row.name || row.target_key) + '</strong><b>' + strategyGovernanceMetric(row.simulated_weight_pct, '%', 1) + '</b><span>' + escHtml(row.reason || '-') + '</span>' + strategyMemberSleevesSummary(row) + '</div>'; });
-        h += '</div>';
         h += strategyPaperExecutionPlanHtml(poolTruth.ready ? governance : Object.assign({}, governance, {is_canonical:false,result_mode:'CANONICAL_UNAVAILABLE',input_reason:poolTruth.reason}));
 
-        var adapterRunReceipts = Array.isArray(history.adapter_run_receipts) ? history.adapter_run_receipts : [];
+        h += '<div class="sc-section-title"><span>冠军 / 挑战者策略工厂</span><small>策略公式不在原版本上热改；客户端产物先冻结，服务器重算结构与哈希，复核通过最多晋级为无资金影子版本，不能证明权威行情来源</small></div><div class="sc-table-wrap"><table class="sc-table governance-table"><thead><tr><th>提交时间</th><th>策略</th><th>冠军 → 挑战者</th><th>状态</th><th>客户端声明样本外门槛</th><th>操作</th></tr></thead><tbody>';
+        challengers.forEach(function (row) {
+            var validation = row.latest_validation || {};
+            var submission = row.evidence_submission || {};
+            var metrics = ((validation.gate_validation || {}).metrics) || submission.metrics || {};
+            var actions = '-';
+            if (canAdmin && row.status === 'VALIDATING') actions = '<button class="sc-btn" onclick="window._strategyChallengerEvidenceSubmit(\'' + escAttr(row.challenger_id) + '\')">提交可重算产物</button>';
+            if (canReview && row.status === 'REVIEW_PENDING') actions = '<button class="sc-btn" onclick="window._strategyChallengerReview(\'' + escAttr(row.challenger_id) + '\')">复核</button>';
+            if (canAdmin && row.status === 'READY') actions = '<button class="sc-btn primary" onclick="window._strategyChallengerPromote(\'' + escAttr(row.challenger_id) + '\')">晋级为新影子版本</button>';
+            h += '<tr><td>' + escHtml(row.submitted_at || '-') + '<small>' + escHtml(String(row.challenger_id || '').slice(0, 12)) + '</small></td><td>' + escHtml(row.strategy_key || '-') + '</td><td>' + escHtml(row.parent_version || '-') + ' → ' + escHtml(row.proposed_version || '-') + '</td><td><span class="sc-gate-result ' + (row.status === 'READY' || row.status === 'PROMOTED' ? 'pass' : (row.status === 'REJECTED' ? 'fail' : 'pending')) + '">' + escHtml(row.status_label || row.status || '-') + '</span></td><td>PF ' + strategyGovernanceMetric(metrics.profit_factor, '', 2) + ' · 盈亏比 ' + strategyGovernanceMetric(metrics.payoff_ratio, '', 2) + '<small>净期望 ' + strategyGovernanceMetric(metrics.net_expectancy_pct, '%', 3) + ' · 成本压力 ' + strategyGovernanceMetric(metrics.cost_stress_expectancy_pct, '%', 3) + ' · WF ' + strategyGovernanceMetric(metrics.positive_segments, '', 0) + '/' + strategyGovernanceMetric(metrics.walk_forward_segments, '', 0) + '</small><small>产物 ' + escHtml(String(submission.artifact_hash || '-').slice(0, 12)) + ' · 提交内容 ' + escHtml(String(submission.source_dataset_hash || '-').slice(0, 12)) + '（来源未认证）</small></td><td>' + actions + '</td></tr>';
+        });
+        if (!challengers.length) h += '<tr><td colspan="6" class="sc-empty-cell">尚无挑战者。已有策略的改进版本应先登记为挑战者，不直接覆盖冠军。</td></tr>';
+        h += '</tbody></table></div>';
+
         h += '<div class="sc-section-title"><span>动态适配器运行回执</span><small>零候选也单独留档；运行号和完成时间只用于审计，不改变同日权威决策哈希</small></div>';
         h += strategyGovernanceHistoryPaginationHtml(historyPages.adapter_run_receipts, 'adapter_run_receipts');
         h += '<div class="sc-table-wrap"><table class="sc-table governance-table"><thead><tr><th>交易日/完成时间</th><th>策略/版本</th><th>适配器</th><th>结果</th><th>候选数</th><th>输入/输出哈希</th><th>回执哈希</th></tr></thead><tbody>';
@@ -6180,7 +6195,7 @@
         h += '<div class="sc-table-wrap"><table class="sc-table governance-table"><thead><tr><th>时间</th><th>对象</th><th>动作</th><th>理由</th><th>操作人</th><th>哈希校验</th></tr></thead><tbody>';
         audits.forEach(function (row) { var actions = {REGISTER_VERSION:'注册版本',ADD_METRIC_EVIDENCE:'新增证据',CONFIRM_METRIC_EVIDENCE:'确认独立证据',REJECT_METRIC_EVIDENCE:'驳回独立证据',LIFECYCLE_TRANSITION:'生命周期变更',RUN_GOVERNANCE:'完成每日治理'}; var entityTypes = {STRATEGY:'单策略',COMBINATION:'策略组合',SYSTEM:'系统闭环'}; h += '<tr><td>' + escHtml(row.created_at || '-') + '</td><td>' + escHtml(row.entity_key || '-') + '<small>' + escHtml(entityTypes[row.entity_type] || '治理对象') + '</small></td><td>' + escHtml(actions[row.action] || '系统治理动作') + '</td><td class="sc-wrap">' + escHtml(row.reason || '-') + '</td><td>' + escHtml(row.operator_name || '-') + '</td><td><span class="sc-gate-result ' + (row.hash_valid === true ? 'pass' : 'fail') + '">' + (row.hash_valid === true ? '哈希有效' : '待核验') + '</span></td></tr>'; });
         if (!audits.length) h += '<tr><td colspan="6" class="sc-empty-cell">尚无治理操作审计</td></tr>';
-        h += '</tbody></table></div></section>';
+        h += '</tbody></table></div></div></details></section>';
         return h;
     }
 
@@ -6248,10 +6263,47 @@
                 window._strategyCenterGovernance = governance;
                 window._strategyCenterGovernanceHistory = history;
                 window._strategyCenterDate = target;
-                renderStrategyCenter(container, data || {}, governance, history);
-                var governanceDegraded = governance.status === 'degraded' || governance.input_ready === false;
-                var diagnosticsDegraded = data.status === 'degraded' || data.is_stale === true;
-                setStatus(governanceDegraded ? '规范策略治理数据降级' : (diagnosticsDegraded ? '规范策略治理已就绪；研究输入诊断降级' : '动态策略治理已就绪'), governanceDegraded);
+                var lastCanonDate = String(((governance.last_canonical || {}).trade_date) || '').slice(0, 10);
+                var needScoreboardFallback = (
+                    governance.is_canonical !== true
+                    && !(Array.isArray(governance.strategies) && governance.strategies.length)
+                    && /^\d{4}-\d{2}-\d{2}$/.test(lastCanonDate)
+                    && lastCanonDate !== target
+                );
+                var finalizeRender = function (displayGovernance) {
+                    window._strategyCenterGovernance = displayGovernance;
+                    renderStrategyCenter(container, data || {}, displayGovernance, history);
+                    var governanceDegraded = displayGovernance.status === 'degraded' || displayGovernance.input_ready === false;
+                    var diagnosticsDegraded = data.status === 'degraded' || data.is_stale === true;
+                    setStatus(governanceDegraded ? (displayGovernance._fallback_canonical_date ? '当前展示 ' + displayGovernance._fallback_canonical_date + ' 最近已完成榜单（今日尚未产出）' : '规范策略治理数据降级') : (diagnosticsDegraded ? '规范策略治理已就绪；研究输入诊断降级' : '动态策略治理已就绪'), governanceDegraded);
+                };
+                if (!needScoreboardFallback) {
+                    finalizeRender(governance);
+                    return;
+                }
+                fetchRawJsonWithTimeout('/api/strategy-center/governance?trade_date=' + encodeURIComponent(lastCanonDate), 30000)
+                    .then(function (fallbackGov) {
+                        if (fallbackGov && Array.isArray(fallbackGov.strategies) && fallbackGov.strategies.length) {
+                            var fbSummary = fallbackGov.summary || {};
+                            var mergedSummary = Object.assign({}, governance.summary || {}, {
+                                strategy_count: fbSummary.strategy_count,
+                                formal_count: fbSummary.formal_count,
+                                shadow_count: fbSummary.shadow_count,
+                                suspended_count: fbSummary.suspended_count,
+                                retired_count: fbSummary.retired_count,
+                                combination_count: fbSummary.combination_count
+                            });
+                            governance = Object.assign({}, governance, {
+                                strategies: fallbackGov.strategies,
+                                combinations: Array.isArray(fallbackGov.combinations) ? fallbackGov.combinations : [],
+                                ranking_pages: fallbackGov.ranking_pages || governance.ranking_pages,
+                                summary: mergedSummary,
+                                _fallback_canonical_date: lastCanonDate
+                            });
+                        }
+                        finalizeRender(governance);
+                    })
+                    .catch(function () { finalizeRender(governance); });
             })
             .catch(function (err) {
                 container.innerHTML = '<div class="sc-empty"><strong>策略中心暂时无法加载</strong><p>' + escHtml(err && err.message ? err.message : '请求失败') + '</p><button class="sc-btn" onclick="window._strategyCenterReload()">重新加载</button></div>';

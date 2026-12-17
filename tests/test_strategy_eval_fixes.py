@@ -242,4 +242,17 @@ def test_trading_v3_js_uses_effective_trade_date_for_overview_requests():
     assert "withEffectiveDate('/hypotheses/latest?limit=300')" in js
 
 
+def test_strategy_center_ui_shows_plain_summary_folds_audit_and_preserves_pool_lock():
+    js = (ROOT / "server/static/js/app.js").read_text(encoding="utf-8")
+    assert 'data-strategy-plain-summary="1"' in js
+    assert 'id="scGovernanceAuditDetails"' in js
+    assert "_fallback_canonical_date" in js
+    # Fallback must never overwrite pools, allocations, or is_canonical.
+    block = js.split("var needScoreboardFallback =", 1)[1].split("finalizeRender(governance);", 2)[1]
+    assert "pools:" not in block
+    assert "allocations:" not in block
+    assert "is_canonical:" not in block
+
+
+
 
