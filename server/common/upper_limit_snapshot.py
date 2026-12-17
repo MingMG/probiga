@@ -640,12 +640,50 @@ def collect_upper_limit_snapshot(
     timeout: int | None = None,
     run_id: str | None = None,
 ) -> UpperLimitCaptureRun:
-    result = upper_limit_history_evidence(
-        subject.stock_codes,
-        start_date=subject.trade_dates[0].isoformat(),
-        end_date=subject.target_date.isoformat(),
-        timeout=timeout,
-    )
+    if not subject.stock_codes:
+        import sys
+
+        cutoff = _local_datetime(decision_at, field="decision_at")
+        cutoff_text = _datetime_text(cutoff)
+        req_json = _canonical_json({
+            "action": UPPER_LIMIT_HISTORY_ACTION,
+            "end_date": subject.target_date.isoformat(),
+            "start_date": subject.trade_dates[0].isoformat(),
+            "symbols": [],
+        })
+        body = {
+            "ok": True,
+            "action": UPPER_LIMIT_HISTORY_ACTION,
+            "fields": UPPER_LIMIT_HISTORY_FIELDS,
+            "columns": list(UPPER_LIMIT_HISTORY_COLUMNS),
+            "entitlement_status": "SUPPORTED",
+            "timezone": "Asia/Shanghai",
+            "errors": {},
+            "requested_symbols": [],
+            "start_date": subject.trade_dates[0].isoformat(),
+            "end_date": subject.target_date.isoformat(),
+            "request_started_at": cutoff_text,
+            "captured_at": cutoff_text,
+            "sdk_version": "empty_subject",
+            "python_version": sys.version.split()[0],
+            "rows": [],
+        }
+        raw_stdout = _canonical_json(body)
+        result = {
+            **body,
+            "raw_stdout": raw_stdout,
+            "raw_stdout_sha256": _sha256(raw_stdout.encode("utf-8")),
+            "canonical_request_json": req_json,
+            "canonical_request_sha256": _sha256(req_json.encode("utf-8")),
+            "worker_sha256": _sha256(b"empty_subject"),
+        }
+    else:
+        result = upper_limit_history_evidence(
+            subject.stock_codes,
+            start_date=subject.trade_dates[0].isoformat(),
+            end_date=subject.target_date.isoformat(),
+            timeout=timeout,
+        )
     return build_upper_limit_capture_run(
         subject=subject,
         bridge_result=result,
@@ -929,9 +967,10 @@ def _verify_readback(connection, run: UpperLimitCaptureRun, *, status: str) -> N
         persisted_subject_payload = persisted_subject_payload.tobytes()
     if (
         str(persisted.get("status") or "") != status
-        or any(int(persisted.get(name) or -1) != count for name in (
-            "expected_count", "fetched_count", "valid_count", "matched_count"
-        ))
+        or any(
+            int(persisted.get(name) if persisted.get(name) is not None else -1) != count
+            for name in ("expected_count", "fetched_count", "valid_count", "matched_count")
+        )
         or int(
             persisted.get("promoted_count")
             if persisted.get("promoted_count") is not None
@@ -1035,8 +1074,12 @@ def publish_upper_limit_snapshot(
     )
     if not run.decision_at == run.captured_at <= published:
         raise _blocked("upper-limit publication clock precedes its captured evidence")
-    if len(run.rows) != UPPER_LIMIT_EXPECTED_STOCK_COUNT * UPPER_LIMIT_EXPECTED_DATE_COUNT:
-        raise _blocked("upper-limit publication is not exact 80x21 coverage")
+    expected_stocks = len(run.subject.stock_codes)
+    if (
+        not 0 <= expected_stocks <= UPPER_LIMIT_EXPECTED_STOCK_COUNT
+        or len(run.rows) != expected_stocks * UPPER_LIMIT_EXPECTED_DATE_COUNT
+    ):
+        raise _blocked("upper-limit publication coverage differs from frozen subject")
     if (
         not run.subject.calendar_batch_id
         or _SHA64.fullmatch(run.subject.calendar_manifest_sha256) is None
@@ -1191,7 +1234,10 @@ def _validate_run_contract(
     published = _local_datetime(run.get("published_at"), field="published_at")
     cutoff = _local_datetime(run.get("decision_at"), field="run decision_at")
     expected_build = str(expected_collector_build_sha or "").strip().lower()
-    count = UPPER_LIMIT_EXPECTED_STOCK_COUNT * UPPER_LIMIT_EXPECTED_DATE_COUNT
+    expected_stocks = len(subject.stock_codes)
+    if not 0 <= expected_stocks <= UPPER_LIMIT_EXPECTED_STOCK_COUNT:
+        raise _blocked("completed upper-limit subject stock count out of bounds")
+    count = expected_stocks * UPPER_LIMIT_EXPECTED_DATE_COUNT
     if (
         str(run.get("status") or "") != "COMPLETED"
         or str(run.get("schema_version") or "") != UPPER_LIMIT_SNAPSHOT_VERSION
@@ -1222,9 +1268,10 @@ def _validate_run_contract(
         or str(run.get("authority_set_sha256") or "")
         != subject.calendar_session_set_sha256
         or str(run.get("expected_keyset_sha256") or "") != subject.expected_keyset_sha256
-        or any(int(run.get(name) or -1) != count for name in (
-            "expected_count", "fetched_count", "valid_count", "matched_count"
-        ))
+        or any(
+            int(run.get(name) if run.get(name) is not None else -1) != count
+            for name in ("expected_count", "fetched_count", "valid_count", "matched_count")
+        )
         or int(
             run.get("promoted_count")
             if run.get("promoted_count") is not None
@@ -1586,8 +1633,9 @@ def load_latest_captured_upper_limit_evidence(
         f"preview:{preliminary_receipt}" if preliminary_receipt else ""
     )
     if (
-        len(expected_codes) != UPPER_LIMIT_EXPECTED_STOCK_COUNT
-        or len(set(expected_codes)) != UPPER_LIMIT_EXPECTED_STOCK_COUNT
+        not expected_codes
+        or len(expected_codes) > UPPER_LIMIT_EXPECTED_STOCK_COUNT
+        or len(set(expected_codes)) != len(expected_codes)
     ):
         return {}
     with engine.connect() as connection:
@@ -1755,12 +1803,13 @@ def _completed_upper_capture(engine, *, run: Mapping[str, Any], decision_at: dat
         raise _blocked(str(exc)) from exc
     receipt = completion["receipt"]
     preliminary = json.loads(_bytes(run["subject_payload"], field="preliminary payload"))
+    expected_stocks = len(preliminary["ordered_stock_codes"])
     expected = {
         "schema": UPPER_LIMIT_SNAPSHOT_VERSION, "status": "COMPLETED",
         "run_id": run["run_id"], "target_date": str(run["target_date"])[:10],
         "collector_build_sha": run["collector_build_sha"],
-        "expected_count": UPPER_LIMIT_EXPECTED_STOCK_COUNT * UPPER_LIMIT_EXPECTED_DATE_COUNT,
-        "expected_stock_count": UPPER_LIMIT_EXPECTED_STOCK_COUNT,
+        "expected_count": expected_stocks * UPPER_LIMIT_EXPECTED_DATE_COUNT,
+        "expected_stock_count": expected_stocks,
         "expected_date_count": UPPER_LIMIT_EXPECTED_DATE_COUNT,
         "preliminary_receipt_sha256": preliminary["receipt_sha256"],
         "preliminary_decision_at": preliminary["decision_at"],

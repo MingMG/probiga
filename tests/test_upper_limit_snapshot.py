@@ -808,3 +808,86 @@ def test_pool_manifest_binds_exact_upper_run_code_set_and_per_stock_root() -> No
             analysis_rows=analysis,
             recommendation_rows=drifted,
         )
+
+
+def test_weak_market_empty_and_partial_preliminary_upper_subject(monkeypatch) -> None:
+    """Weak sessions with 0..79 eligible candidates must seal cleanly instead of crashing."""
+    all_candidates = _preliminary_candidates()
+    scored_rows = [dict(row) for row in all_candidates]
+    analysis_rows = [
+        {"stock_code": row["stock_code"], "final_trade_score": row["final_trade_score"]}
+        for row in all_candidates
+    ]
+
+    # 1. Partial (< 80) candidate pool (5 stocks)
+    partial_snapshot = build_preliminary_analysis_snapshot(
+        analysis_rows=analysis_rows,
+        candidate_rows=scored_rows[:5],
+        scored_rows=scored_rows,
+        market_mood_score=42.5,
+        flow_date=TARGET_DATE.isoformat(),
+        hot_date=TARGET_DATE.isoformat(),
+    )
+    partial_receipt = build_preliminary_upper_subject_receipt(
+        trade_date=TARGET_DATE,
+        decision_at=INPUT_CUTOFF,
+        build_sha=BUILD_SHA,
+        model_version="v1",
+        min_score=62.0,
+        candidates=all_candidates[:5],
+        analysis_snapshot=partial_snapshot,
+    )
+    assert len(partial_receipt["ordered_stock_codes"]) == 5
+    assert validate_preliminary_upper_subject_receipt(partial_receipt) == partial_receipt
+
+    # 2. Empty (0 candidates) weak-market session (e.g. 2026-12-16 VERIFIED_EMPTY)
+    empty_snapshot = build_preliminary_analysis_snapshot(
+        analysis_rows=analysis_rows,
+        candidate_rows=[],
+        scored_rows=scored_rows,
+        market_mood_score=31.0,
+        flow_date=TARGET_DATE.isoformat(),
+        hot_date=TARGET_DATE.isoformat(),
+    )
+    empty_receipt = build_preliminary_upper_subject_receipt(
+        trade_date=TARGET_DATE,
+        decision_at=INPUT_CUTOFF,
+        build_sha=BUILD_SHA,
+        model_version="v1",
+        min_score=62.0,
+        candidates=[],
+        analysis_snapshot=empty_snapshot,
+    )
+    assert empty_receipt["ordered_stock_codes"] == []
+    assert validate_preliminary_upper_subject_receipt(empty_receipt) == empty_receipt
+
+    empty_subject = build_upper_limit_subject(
+        target_date=TARGET_DATE,
+        stock_codes=[],
+        trade_dates=_dates(),
+        expected_stock_count=0,
+        calendar_batch_id="cal_batch_1",
+        calendar_manifest_sha256="a" * 64,
+        calendar_session_set_sha256="b" * 64,
+        preliminary_receipt_sha256=empty_receipt["receipt_sha256"],
+    )
+    monkeypatch.setattr(
+        "server.common.upper_limit_snapshot.upper_limit_history_evidence",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not call MyQuant for 0 codes")),
+    )
+    from server.common.upper_limit_snapshot import collect_upper_limit_snapshot
+
+    empty_run = collect_upper_limit_snapshot(
+        subject=empty_subject,
+        decision_at=INPUT_CUTOFF,
+        collector_build_sha=BUILD_SHA,
+        preliminary_receipt=empty_receipt,
+    )
+    assert len(empty_run.rows) == 0
+    engine = _engine()
+    published = publish_upper_limit_snapshot(
+        engine, empty_run, published_at=INPUT_CUTOFF,
+    )
+    assert published["status"] == "COMPLETED"
+    assert published["expected_stock_count"] == 0
+    assert published["expected_count"] == 0

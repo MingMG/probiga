@@ -254,6 +254,7 @@ def main(argv: list[str] | None = None) -> int:
         target_date=target,
         stock_codes=codes,
         trade_dates=sessions,
+        expected_stock_count=len(codes),
         calendar_batch_id=calendar_proof["calendar_batch_id"],
         calendar_manifest_sha256=calendar_proof["calendar_manifest_hash"],
         calendar_session_set_sha256=calendar_proof[
