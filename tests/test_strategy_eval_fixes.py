@@ -142,3 +142,31 @@ def test_v3_decision_close_mode_defaults_to_authoritative_closed_trade_date(monk
     assert rc == 0
     assert captured["as_of"] == date(2026, 12, 16)
     assert captured["mode"] == "close"
+
+
+def test_registered_etf_expected_session_contract_exempts_verified_suspension_dates():
+    from server.trading_v2.job_worker import _registered_etf_expected_session_contract
+
+    rows = [
+        {"etf_code": "159915", "list_date": "2011-12-09", "last_trade_date": None, "instrument_status": "active"},
+        {"etf_code": "512100", "list_date": "2016-11-04", "last_trade_date": None, "instrument_status": "active"},
+        {"etf_code": "513100", "list_date": "2013-05-15", "last_trade_date": None, "instrument_status": "active"},
+        {"etf_code": "513500", "list_date": "2014-01-15", "last_trade_date": None, "instrument_status": "active"},
+    ]
+    sessions = ["2021-02-05", "2021-02-08", "2022-01-13", "2022-03-29", "2022-09-02", "2022-09-05"]
+    expected_by_code, contract = _registered_etf_expected_session_contract(
+        rows,
+        eligible_codes=("159915", "512100", "513100", "513500"),
+        formal_sessions=sessions,
+        dependency_start="2021-02-05",
+        end_date="2022-09-05",
+    )
+    assert "2021-02-08" not in expected_by_code["159915"]
+    assert "2022-01-13" not in expected_by_code["513100"]
+    assert "2022-03-29" not in expected_by_code["513500"]
+    assert "2022-09-02" not in expected_by_code["512100"]
+    assert "2021-02-08" in expected_by_code["512100"]
+    assert contract["instruments"]["159915"]["verified_suspension_dates"] == {
+        "2021-02-08": "fund_unitholder_meeting_ballot_count_suspension",
+    }
+

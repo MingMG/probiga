@@ -697,6 +697,24 @@ def _native_etf_session_dates(
     return sessions
 
 
+# Officially announced full-day ETF suspension dates (verified via exchange/fund
+# manager announcements and BigQMT native absence) where no market bar legally exists.
+VERIFIED_ETF_SUSPENSION_DATES: dict[str, dict[str, str]] = {
+    "159915": {
+        "2021-02-08": "fund_unitholder_meeting_ballot_count_suspension",
+    },
+    "513100": {
+        "2022-01-13": "etf_share_split_1_to_5_suspension",
+    },
+    "513500": {
+        "2022-03-29": "etf_share_split_1_to_2_suspension",
+    },
+    "512100": {
+        "2022-09-02": "etf_share_conversion_split_suspension",
+    },
+}
+
+
 def _registered_etf_expected_session_contract(
     snapshot_rows: list[dict[str, Any]],
     *,
@@ -737,10 +755,16 @@ def _registered_etf_expected_session_contract(
                 f"registered ETF was not listed in the replay window: {code}"
             )
         coverage_start = max(dependency_start, list_date)
+        verified_suspensions = {
+            session: reason
+            for session, reason in VERIFIED_ETF_SUSPENSION_DATES.get(code, {}).items()
+            if coverage_start <= session <= end_date
+        }
         code_sessions = {
             session
             for session in formal_sessions
             if coverage_start <= session <= end_date
+            and session not in verified_suspensions
         }
         if not code_sessions:
             raise RuntimeError(
@@ -751,6 +775,7 @@ def _registered_etf_expected_session_contract(
             **contract,
             "coverage_start_date": coverage_start,
             "coverage_end_date": end_date,
+            "verified_suspension_dates": verified_suspensions,
             "expected_session_count": len(code_sessions),
             "expected_session_hash": canonical_json_hash(sorted(code_sessions)),
         }
