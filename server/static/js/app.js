@@ -13516,6 +13516,18 @@
                 return '<div style="font-size:11px;color:#475569;line-height:1.55;margin-top:3px;">' + prefix + safeText(item.title || '-') + '</div>';
             }).join('');
             var candidates = (theme.candidate_names || []).slice(0, 6).join('、');
+            var watchStocks = (theme.stocks || []).slice(0, 5).map(function(s) {
+                var name = s.name || s.short_name || s.code || '';
+                var role = s.role ? '(' + s.role + ')' : '';
+                return name ? (name + role) : '';
+            }).filter(Boolean);
+            var hitStocks = (theme.market_hits || []).slice(0, 3).map(function(hit) {
+                var nm = hit.name || '';
+                if (!nm) return '';
+                var chg = hit.change_pct != null ? (' ' + (Number(hit.change_pct) >= 0 ? '+' : '') + Number(hit.change_pct).toFixed(2) + '%') : '';
+                return nm + chg;
+            }).filter(Boolean);
+            var observeLine = watchStocks.length ? watchStocks.join('、') : hitStocks.join('、');
             html += '<article style="background:#fff;border:1px solid #e2e8f0;border-left:4px solid ' + color + ';border-radius:10px;padding:10px 11px;min-width:0;">';
             html += '<div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start;">';
             html += '<div style="min-width:0;"><div style="font-size:10px;color:#94a3b8;">#' + safeText(theme.rank || '-') + ' · ' + safeText(theme.category || '-') + '</div>';
@@ -13526,6 +13538,9 @@
             if (triggers) html += '<div style="margin-top:5px;">' + triggers + '</div>';
             html += catalysts;
             html += '<div style="font-size:11px;color:' + (theme.candidate_count ? '#166534' : '#9a3412') + ';line-height:1.55;margin-top:5px;"><strong>推荐映射：</strong>' + safeText(candidates || '暂无合格标的，主题继续保留观察') + '</div>';
+            if (observeLine) {
+                html += '<div style="font-size:11px;color:#334155;line-height:1.55;margin-top:3px;"><strong>板块关联股（仅观察）：</strong>' + safeText(observeLine) + '</div>';
+            }
             html += '<details style="margin-top:6px;"><summary style="cursor:pointer;font-size:10px;color:#2563eb;">展开逻辑、验证与风险</summary>';
             html += '<div style="font-size:11px;color:#475569;line-height:1.6;margin-top:5px;"><strong>逻辑：</strong>' + safeText(theme.logic || '-') + '<br><strong>验证：</strong>' + safeText(theme.verification || '-') + '<br><strong>风险：</strong>' + safeText(theme.risk || '-') + '</div>';
             html += '</details></article>';
