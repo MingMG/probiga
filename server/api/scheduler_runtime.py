@@ -5285,6 +5285,9 @@ def _scheduler_task_sort_key(row: dict, *, now: datetime) -> tuple[int, float, i
         # local-data proof.  Do not let repeated optional release catch-ups
         # consume a single scheduler worker indefinitely ahead of it.
         return (0, -9 * 24 * 60 * 60.0, int(row.get("id") or 0))
+    if str(row.get("last_run_status") or "").strip().lower() == "queued":
+        # Operator-queued manual runs must not be starved behind background retries.
+        return (0, -8.8 * 24 * 60 * 60.0, int(row.get("id") or 0))
     if (
         task_type == "analysis_fast"
         and row.get("_release_analysis_research_mode") is not True

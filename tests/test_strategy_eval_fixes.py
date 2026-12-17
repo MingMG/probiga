@@ -478,6 +478,13 @@ def test_manual_heavy_task_delegates_to_standalone_scheduler(monkeypatch):
     assert res2["accepted"] is False
     assert res2["status"] == "already_running_or_queued"
 
+    # Queued task sorts ahead of ordinary due background tasks
+    from datetime import datetime
+    queued_key = sr._scheduler_task_sort_key({**row, "last_run_status": "queued", "cron_time": "22:05"}, now=datetime(2026, 12, 17, 21, 25))
+    normal_key = sr._scheduler_task_sort_key({"id": 12, "task_type": "capital_flow", "last_run_status": "failed", "cron_time": "17:30"}, now=datetime(2026, 12, 17, 21, 25))
+    assert queued_key < normal_key
+
+
 
 
 
