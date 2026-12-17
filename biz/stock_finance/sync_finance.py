@@ -1410,6 +1410,11 @@ def build_finance_incremental_plan(
             'schema': 'probiga.finance-issuer-refresh-input.v1',
             'candidate': candidate.code_input_roots[code],
             'discovery_events': sorted(events_by_code.get(code, []), key=canonical_hash),
+            **(
+                {'capture_day': _capture_now().date().isoformat()}
+                if 'UNAVAILABLE_REVIEW_DUE' in reasons.get(code, ())
+                else {}
+            ),
         }) for code in fetch_codes},
     }
 

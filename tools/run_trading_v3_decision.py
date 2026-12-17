@@ -172,12 +172,28 @@ def main() -> int:
         parser.error(
             "--retrospective-research fixes its historical cutoff at 23:59:59"
         )
-    requested_as_of = (
-        date.fromisoformat(args.as_of)
-        if args.as_of
-        else datetime.now(_SHANGHAI).date()
-    )
     research_known_at = current_shanghai_time()
+    primary = None
+    if args.as_of:
+        requested_as_of = date.fromisoformat(args.as_of)
+    elif args.mode == "close":
+        from server.common.authoritative_market_clock import (
+            authoritative_closed_trade_date,
+        )
+        load_project_env()
+        primary = create_tool_engine()
+        closed = (
+            authoritative_closed_trade_date(primary, now=research_known_at)
+            if (hasattr(primary, "connect") or hasattr(primary, "execute"))
+            else ""
+        )
+        requested_as_of = (
+            date.fromisoformat(closed)
+            if closed
+            else research_known_at.date()
+        )
+    else:
+        requested_as_of = research_known_at.date()
     if args.retrospective_research:
         if requested_as_of >= research_known_at.date():
             parser.error("--retrospective-research requires a completed past date")
@@ -199,8 +215,9 @@ def main() -> int:
         print(json.dumps(missed_premarket_result(as_of=requested_as_of,
             decision_at=decision_at, cutoff=cutoff), ensure_ascii=False))
         return 2
-    load_project_env()
-    primary = create_tool_engine()
+    if primary is None:
+        load_project_env()
+        primary = create_tool_engine()
     kline = get_kline_engine()
     try:
         try:
