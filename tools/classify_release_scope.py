@@ -285,6 +285,9 @@ _WINDOWS_RUNTIME_FILES = (
     # Windows evaluates and Linux revalidates this exact simulation formula closure.
     'server/engine/qmt_strategy_simulation.py',
     'biz/analysis/sync_analysis_fast.py',
+    'tools/sync_upper_limit_snapshot.py',
+    'server/common/analysis_pool_receipt.py',
+    'server/common/upper_limit_snapshot.py',
     'server/common/chase_risk_policy.py',
     'server/common/versioned_strategy_config.py',
     'server/common/strategy_daily_input_window.py',
