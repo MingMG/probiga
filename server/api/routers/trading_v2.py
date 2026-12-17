@@ -355,12 +355,14 @@ def _has_verified_datadir_daily_manifest(engine: Any, trade_date_iso: str | None
     if not trade_date_iso:
         return False
     try:
+        from zoneinfo import ZoneInfo
         from server.common.qmt_datadir_daily_coverage import load_daily_manifest
 
+        now_shanghai = datetime.now(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None)
         manifest = load_daily_manifest(
             engine,
             trade_date_iso,
-            decision_known_at=datetime.now(),
+            decision_known_at=now_shanghai,
             verify_rows=False,
         )
         return manifest is not None
