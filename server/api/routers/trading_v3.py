@@ -1596,7 +1596,7 @@ def _research_object_list(value: Any, field: str) -> list[dict[str, Any]]:
     return rows
 
 
-_READINESS_SNAPSHOT = ReadinessSnapshot(ttl_seconds=60.0)
+_READINESS_SNAPSHOT = ReadinessSnapshot(ttl_seconds=180.0)
 
 
 def _load_readiness_snapshot():
@@ -1606,7 +1606,7 @@ def _load_readiness_snapshot():
     result = subprocess.run(
         [sys.executable, "-B", str(probe)], cwd=probe.parent.parent,
         capture_output=True, text=True, encoding="utf-8", errors="replace",
-        timeout=30, check=True,
+        timeout=60, check=True,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     return json.loads(result.stdout.strip().splitlines()[-1])

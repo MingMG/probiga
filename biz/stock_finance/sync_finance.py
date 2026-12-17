@@ -142,8 +142,8 @@ class FinanceStaleResponse(RuntimeError):
 def get_engine():
     return create_batch_engine(pool_size=5, max_overflow=10, pool_timeout=5,
         # Reading or inserting the 6.38 MB 5,583-member atomic seal can exceed
-        # 60s under concurrent disk writes on probiga-db.
-        connect_args={'connect_timeout':8,'read_timeout':180,'write_timeout':60})
+        # 180s under heavy concurrent disk/swap pressure on probiga-db.
+        connect_args={'connect_timeout':10,'read_timeout':420,'write_timeout':180})
 
 
 def get_finance_stock_universe(
@@ -2277,27 +2277,44 @@ def main(argv: list[str] | None = None) -> int:
             and not shared_failures
             and disposition_coverage == 1.0
         ):
-            try:
-                atomic_batch = append_finance_atomic_batch_seal(
-                    engine,
-                    as_of_date=run_as_of,
-                    completed_known_at=_capture_now(),
-                    incremental_discovery_coverage_id=str(
-                        incremental_plan.get("discovery_coverage_id") or ""
-                    ),
-                    changed_codes=(
-                        all_fetch_codes if not args.full_baseline else None
-                    ),
-                    provider_contract_version=PRIMARY_FINANCE_CONTRACT_VERSION,
-                    data_exclusions=data_exclusions,
-                )
-            except Exception as exc:
-                seal_failure = {
-                    "stock_code": "ATOMIC_BATCH_SEAL",
-                    "error": f"{type(exc).__name__}:{exc}",
-                }
-                failures.append(seal_failure)
-                shared_failures.append(seal_failure)
+            for seal_attempt in range(2):
+                try:
+                    atomic_batch = append_finance_atomic_batch_seal(
+                        engine,
+                        as_of_date=run_as_of,
+                        completed_known_at=_capture_now(),
+                        incremental_discovery_coverage_id=str(
+                            incremental_plan.get("discovery_coverage_id") or ""
+                        ),
+                        changed_codes=(
+                            all_fetch_codes if not args.full_baseline else None
+                        ),
+                        provider_contract_version=PRIMARY_FINANCE_CONTRACT_VERSION,
+                        data_exclusions=data_exclusions,
+                    )
+                    break
+                except Exception as exc:
+                    orig = getattr(exc, "orig", None)
+                    errno = (
+                        orig.args[0]
+                        if orig is not None and getattr(orig, "args", None)
+                        else None
+                    )
+                    if (
+                        seal_attempt == 0
+                        and isinstance(exc, SQLAlchemyError)
+                        and errno in {1205, 1213, 2006, 2013}
+                    ):
+                        engine.dispose()
+                        time.sleep(5)
+                        continue
+                    seal_failure = {
+                        "stock_code": "ATOMIC_BATCH_SEAL",
+                        "error": f"{type(exc).__name__}:{exc}",
+                    }
+                    failures.append(seal_failure)
+                    shared_failures.append(seal_failure)
+                    break
         delivery_ready = bool(
             not shared_failures and disposition_coverage == 1.0
             and (bool(atomic_batch) if full_catalog_run else not data_exclusions)
