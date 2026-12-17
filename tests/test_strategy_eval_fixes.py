@@ -263,6 +263,73 @@ def test_validation_folds_audit_details_and_hypotheses_has_fallback_notice():
     assert "var runnableItems=" in js
 
 
+def test_load_bars_batches_dates_without_mysql_filesort(monkeypatch):
+    from datetime import date, datetime
+    from sqlalchemy import create_engine, text
+    from server.trading_v3 import daily_features
+
+    engine = create_engine("sqlite:///:memory:")
+    with engine.begin() as conn:
+        conn.execute(text("""
+            CREATE TABLE sm_stock_kline (
+                stock_code TEXT, short_name TEXT, trade_date DATE,
+                k_type INT, adjust_type INT, open REAL, close REAL,
+                high REAL, low REAL, pre_close REAL, amount REAL,
+                received_at DATETIME
+            )
+        """))
+        for idx in range(12):
+            day = date(2026, 12, 1 + idx)
+            conn.execute(text("""
+                INSERT INTO sm_stock_kline VALUES
+                ('000002', 'B', :d, 1, 0, 10, 10.2, 10.3, 9.9, 10.0, 1000, '2026-12-16 15:30:00'),
+                ('000001', 'A', :d, 1, 0, 20, 20.4, 20.5, 19.9, 20.0, 2000, '2026-12-16 15:30:00')
+            """), {"d": day})
+
+    executed_sqls: list[str] = []
+    orig_snapshot = daily_features.daily_input_snapshot
+
+    class _RecordingConn:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, stmt, params=None, *a, **kw):
+            executed_sqls.append(str(stmt))
+            return self._inner.execute(stmt, params, *a, **kw)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _wrap_snapshot(eng):
+        with orig_snapshot(eng) as conn:
+            yield _RecordingConn(conn)
+
+    monkeypatch.setattr(daily_features, "daily_input_snapshot", _wrap_snapshot)
+    monkeypatch.setattr(
+        daily_features,
+        "validate_daily_input_sessions",
+        lambda _c, *, sessions, decision_known_at: {
+            "sessions": sessions,
+            "decision_known_at": decision_known_at,
+        },
+    )
+    monkeypatch.setattr(daily_features, "daily_input_catalog_join", lambda _w: ("", {}))
+
+    days = [date(2026, 12, 1 + i) for i in range(12)]
+    frame = daily_features._load_bars(
+        engine, dates=days, decision_known_at=datetime(2026, 12, 16, 18, 0, 0)
+    )
+    assert len(executed_sqls) == 2  # 12 dates batched at 10 + 2
+    assert all("ORDER BY" not in sql.upper() for sql in executed_sqls)
+    assert len(frame) == 24
+    assert list(frame["stock_code"][:12]) == ["000001"] * 12
+    assert list(frame["stock_code"][12:]) == ["000002"] * 12
+
+
+
 
 
 

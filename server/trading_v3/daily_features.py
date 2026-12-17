@@ -137,6 +137,9 @@ def _expected_trade_date(
     return value
 
 
+_BAR_QUERY_DATE_BATCH_SIZE = 10
+
+
 def _load_bars(
     engine: Engine,
     *,
@@ -148,9 +151,11 @@ def _load_bars(
     # Do not materialize the result as ``list[RowMapping]``.  A normal
     # production universe is roughly 350k bars here; keeping every SQLAlchemy
     # mapping alive while pandas makes a second copy can push the scheduler
-    # above its memory high-water mark.  Build bounded tuple-backed chunks and
-    # release each database batch before doing feature work.
+    # above its memory high-water mark.  Query bounded date batches inside one
+    # repeatable-read snapshot without a full-window MySQL filesort;
+    # normalize_daily_bars() sorts by (stock_code, trade_date) in memory.
     chunks: list[pd.DataFrame] = []
+    columns: list[str] = []
     with daily_input_snapshot(engine) as connection:
         window = validate_daily_input_sessions(
             connection, sessions=[day.isoformat() for day in dates],
@@ -169,21 +174,23 @@ def _load_bars(
               AND k.trade_date IN :dates
               AND k.received_at IS NOT NULL
               AND k.received_at <= :decision_known_at
-            ORDER BY k.stock_code, k.trade_date
         """).bindparams(bindparam("dates", expanding=True))
-        result = connection.execute(
-            statement,
-            {"dates": dates, "latest_date": dates[-1],
-             "decision_known_at": window["decision_known_at"], **catalog_params},
-        )
-        columns = list(result.keys())
-        while True:
-            rows = result.fetchmany(10_000)
-            if not rows:
-                break
-            chunks.append(
-                pd.DataFrame.from_records(rows, columns=columns)
+        for offset in range(0, len(dates), _BAR_QUERY_DATE_BATCH_SIZE):
+            batch_dates = dates[offset : offset + _BAR_QUERY_DATE_BATCH_SIZE]
+            result = connection.execute(
+                statement,
+                {"dates": batch_dates, "latest_date": dates[-1],
+                 "decision_known_at": window["decision_known_at"], **catalog_params},
             )
+            if not columns:
+                columns = list(result.keys())
+            while True:
+                rows = result.fetchmany(10_000)
+                if not rows:
+                    break
+                chunks.append(
+                    pd.DataFrame.from_records(rows, columns=columns)
+                )
     frame = (
         pd.concat(chunks, ignore_index=True)
         if chunks
