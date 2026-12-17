@@ -438,6 +438,48 @@ def test_theme_radar_exposes_observe_stocks_in_ui():
     assert "板块关联股（仅观察）：" in app_js
 
 
+def test_manual_heavy_task_delegates_to_standalone_scheduler(monkeypatch):
+    from sqlalchemy import create_engine, text
+    from server.api import scheduler_runtime as sr
+
+    engine = create_engine("sqlite:///:memory:")
+    with engine.begin() as conn:
+        conn.execute(text("""
+            CREATE TABLE st_scheduled_tasks (
+                id INT PRIMARY KEY,
+                task_name TEXT,
+                task_type TEXT,
+                enabled INT,
+                last_run_status TEXT,
+                updated_at TEXT
+            )
+        """))
+        conn.execute(text("""
+            INSERT INTO st_scheduled_tasks VALUES
+            (76, 'V3收盘正期望决策', 'trading_v3_close_decision', 1, 'failed', NULL)
+        """))
+
+    monkeypatch.delenv("PROBIGA_SCHEDULER_EXECUTOR_ROLE", raising=False)
+    monkeypatch.setattr(sr, "get_scheduler_runtime_config", lambda: {"embedded_scheduler_enabled": False, "max_concurrent_tasks": 2})
+    monkeypatch.setattr(sr, "scheduler_task_owned_by_current_host", lambda _r: True)
+    monkeypatch.setattr(sr, "strategy_governance_task_block_reason", lambda _r: "")
+
+    row = {"id": 76, "task_name": "V3收盘正期望决策", "task_type": "trading_v3_close_decision", "enabled": 1}
+    # SQLite uses CURRENT_TIMESTAMP instead of NOW(), patch text only for this sqlite test
+    orig_text = sr.text
+    monkeypatch.setattr(sr, "text", lambda sql: orig_text(sql.replace("NOW()", "CURRENT_TIMESTAMP")))
+
+    res1 = sr.launch_scheduler_task(row, engine=engine, trigger_source="manual")
+    assert res1["accepted"] is True
+    assert res1["status"] == "queued_for_standalone_scheduler"
+
+    # Second click while queued must not duplicate
+    res2 = sr.launch_scheduler_task(row, engine=engine, trigger_source="manual")
+    assert res2["accepted"] is False
+    assert res2["status"] == "already_running_or_queued"
+
+
+
 
 
 
