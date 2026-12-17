@@ -6191,7 +6191,6 @@
         Promise.all([
             fetchRawJsonWithTimeout('/api/strategy-center/overview?trade_date=' + encodeURIComponent(target) + '&limit=250', 45000).catch(function (err) { return {status:'degraded', trade_date:target, strategies:[], candidates:[], conflicts:[], summary:{}, error:'研究输入诊断接口暂时不可用：' + (err && err.message ? err.message : '请求失败')}; }),
             fetchRawJsonWithTimeout('/api/strategy-center/governance?trade_date=' + encodeURIComponent(target), 60000).catch(function (err) { return {status:'degraded', result_mode:'CANONICAL_UNAVAILABLE', is_canonical:false, input_ready:false, input_reason:'治理接口暂时不可用', strategies:[], combinations:[], pools:{observation:[],confirmation:[],tradable:[]}, allocations:[{target_type:'CASH',target_key:'cash',name:'现金',simulated_weight_pct:100,reason:'治理接口不可用，保持现金'}], error:err && err.message ? err.message : '请求失败'}; }),
-            fetchRawJsonWithTimeout('/api/strategy-center/governance/history?limit=50', 30000).catch(function () { return {metric_evidence:[], lifecycle_events:[], audit_events:[], runs:[]}; }),
             fetchRawJsonWithTimeout('/api/strategy-center/governance/history/lifecycle?limit=50', 30000).catch(function () { return {status:'degraded'}; }),
             fetchRawJsonWithTimeout('/api/strategy-center/governance/history/audit?limit=50', 30000).catch(function () { return {status:'degraded'}; }),
             fetchRawJsonWithTimeout('/api/strategy-center/governance/history/metric-evidence?limit=50', 30000).catch(function () { return {status:'degraded'}; }),
@@ -6204,15 +6203,15 @@
             .then(function (payloads) {
                 var data = payloads[0] || {};
                 var governance = payloads[1] || {};
-                var history = payloads[2] || {};
-                var lifecyclePagePayload = payloads[3] || {};
-                var auditPagePayload = payloads[4] || {};
-                var metricPagePayload = payloads[5] || {};
-                var adapterPagePayload = payloads[6] || {};
-                var runsPagePayload = payloads[7] || {};
-                window._strategyCenterAuth = payloads[8] || {};
-                var capabilityPayload = payloads[9] || {};
-                var challengerPayload = payloads[10] || {};
+                var history = {metric_evidence:[], lifecycle_events:[], audit_events:[], adapter_run_receipts:[], runs:[]};
+                var lifecyclePagePayload = payloads[2] || {};
+                var auditPagePayload = payloads[3] || {};
+                var metricPagePayload = payloads[4] || {};
+                var adapterPagePayload = payloads[5] || {};
+                var runsPagePayload = payloads[6] || {};
+                window._strategyCenterAuth = payloads[7] || {};
+                var capabilityPayload = payloads[8] || {};
+                var challengerPayload = payloads[9] || {};
                 history.history_pages = history.history_pages || {};
                 if (lifecyclePagePayload.status === 'ok' && lifecyclePagePayload.page && Array.isArray(lifecyclePagePayload.page.rows)) {
                     history.lifecycle_events = lifecyclePagePayload.page.rows;

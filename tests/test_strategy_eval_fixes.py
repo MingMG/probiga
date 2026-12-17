@@ -1,0 +1,144 @@
+from __future__ import annotations
+
+from datetime import date, datetime
+from pathlib import Path
+from types import SimpleNamespace
+import logging
+
+import pytest
+from sqlalchemy import create_engine, text
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_etf_dep_contract_cache_memoizes_negative_errors(monkeypatch):
+    from server.api.routers import trading_v2
+
+    trading_v2._ETF_DEP_CONTRACT_CACHE.clear()
+    calls = 0
+
+    def fake_contract(engine, eligible_codes, end_date, backtest_start=None):
+        nonlocal calls
+        calls += 1
+        raise ValueError("registered ETF native dependency coverage incomplete: 159915[2021-02-08]")
+
+    monkeypatch.setattr(trading_v2, "_formal_etf_dependency_data_contract", fake_contract)
+    engine = SimpleNamespace(url="sqlite:///:memory:")
+
+    with pytest.raises(ValueError, match="159915"):
+        trading_v2._cached_formal_etf_contract_summary(engine, ("159915",), "2026-12-16", "2021-01-04")
+    with pytest.raises(ValueError, match="159915"):
+        trading_v2._cached_formal_etf_contract_summary(engine, ("159915",), "2026-12-16", "2021-01-04")
+
+    assert calls == 1
+    trading_v2._ETF_DEP_CONTRACT_CACHE.clear()
+
+
+def test_log_incident_includes_app_location(caplog):
+    from server.engine import strategy_governance_orchestrator as orch
+
+    def inner_fail():
+        raise LookupError("missing row")
+
+    with caplog.at_level(logging.ERROR, logger=orch.logger.name):
+        try:
+            inner_fail()
+        except LookupError as exc:
+            orch._log_incident(level="error", stage="GOVERNANCE_PROGRAM", exc=exc)
+
+    assert any("app_location=" in rec.getMessage() and "test_strategy_eval_fixes.py:" in rec.getMessage() for rec in caplog.records)
+
+
+def test_latest_hypotheses_uses_lightweight_run_uid_without_parsing_portfolio_json():
+    from server.trading_v3.repository import TradingV3Repository
+
+    engine = create_engine("sqlite:///:memory:")
+    with engine.begin() as conn:
+        conn.execute(text("""
+            CREATE TABLE st_decision_run_v3 (
+                run_uid TEXT PRIMARY KEY,
+                trade_date TEXT,
+                requested_as_of TEXT,
+                decision_at TEXT,
+                created_at TEXT,
+                status TEXT,
+                portfolio_json TEXT,
+                regime_json TEXT
+            )
+        """))
+        conn.execute(text("""
+            CREATE TABLE st_trade_hypothesis_v3 (
+                hypothesis_id TEXT PRIMARY KEY,
+                run_uid TEXT,
+                trade_date TEXT,
+                scope_type TEXT,
+                scope_code TEXT,
+                scope_name TEXT,
+                theme_code TEXT,
+                state TEXT,
+                current_probability REAL,
+                score REAL,
+                supporting_evidence_json TEXT,
+                opposing_evidence_json TEXT,
+                triggers_json TEXT,
+                invalidations_json TEXT,
+                strategy_keys_json TEXT,
+                updated_at TEXT
+            )
+        """))
+        # Malformed portfolio_json proves _latest_run_uid never deserializes it.
+        conn.execute(text("""
+            INSERT INTO st_decision_run_v3 VALUES
+            ('run123', '2026-12-16', '2026-12-16', '2026-12-16 16:05:00', '2026-12-16 16:05:00', 'COMPLETED', '{not-json', '{not-json')
+        """))
+        conn.execute(text("""
+            INSERT INTO st_trade_hypothesis_v3 VALUES
+            ('h1', 'run123', '2026-12-16', 'STOCK', '000001', '平安银行', '银行', 'ACTIVE', 0.65, 80.0, '[]', '[]', '[]', '[]', '[]', '2026-12-16 16:05:00')
+        """))
+
+    repo = TradingV3Repository(engine)
+    rows = repo.latest_hypotheses(limit=10)
+    assert len(rows) == 1
+    assert rows[0]["hypothesis_id"] == "h1"
+    assert rows[0]["probability"] == pytest.approx(0.65)
+
+
+def test_app_js_does_not_issue_redundant_aggregate_governance_history_fetch():
+    app_js = (ROOT / "server/static/js/app.js").read_text(encoding="utf-8")
+    body = app_js.split("function loadStrategyCenterPage(", 1)[1].split("function renderStrategyCenter(", 1)[0]
+    assert "/api/strategy-center/governance/history?limit=50" not in body
+    assert "/api/strategy-center/governance/history/lifecycle?limit=50" in body
+    assert "/api/strategy-center/governance/history/runs?limit=50" in body
+
+
+def test_finance_unavailable_review_due_input_root_changes_across_capture_days():
+    source = (ROOT / "biz/stock_finance/sync_finance.py").read_text(encoding="utf-8")
+    assert "'capture_day': _capture_now().date().isoformat()" in source
+    assert "if 'UNAVAILABLE_REVIEW_DUE' in reasons.get(code, ())" in source
+
+
+def test_v3_decision_close_mode_defaults_to_authoritative_closed_trade_date(monkeypatch):
+    from tools import run_trading_v3_decision as mod
+
+    captured: dict[str, object] = {}
+
+    monkeypatch.setattr("sys.argv", ["run_trading_v3_decision.py", "--mode", "close"])
+    monkeypatch.setattr(mod, "current_shanghai_time", lambda: datetime(2026, 12, 17, 8, 17, 0))
+    monkeypatch.setattr(mod, "load_project_env", lambda: None)
+    monkeypatch.setattr(mod, "create_tool_engine", lambda: SimpleNamespace(connect=lambda: None, dispose=lambda: None))
+    monkeypatch.setattr(mod, "get_kline_engine", lambda: SimpleNamespace(dispose=lambda: None))
+    monkeypatch.setattr(
+        "server.common.authoritative_market_clock.authoritative_closed_trade_date",
+        lambda engine, now=None: "2026-12-16",
+    )
+
+    def fake_run(primary, *, as_of, decision_at, mode, kline_engine, **kwargs):
+        captured["as_of"] = as_of
+        captured["mode"] = mode
+        return {"status": "ok", "run_status": "COMPLETED"}
+
+    monkeypatch.setattr(mod, "run_daily_decision_v3", fake_run)
+    rc = mod.main()
+    assert rc == 0
+    assert captured["as_of"] == date(2026, 12, 16)
+    assert captured["mode"] == "close"

@@ -64,20 +64,30 @@ def _log_incident(*, level: str, stage: str, exc: BaseException) -> str:
 
     diagnostic = governance_database_diagnostic(exc) or {}
     tb = exc.__traceback__
-    while tb is not None and tb.tb_next is not None:
+    app_location = "unknown"
+    project_root = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), os.pardir, os.pardir)
+    )
+    while tb is not None:
+        filename = os.path.abspath(tb.tb_frame.f_code.co_filename)
+        if filename.startswith(project_root + os.sep):
+            app_location = f"{os.path.relpath(filename, project_root)}:{tb.tb_lineno}"
+        if tb.tb_next is None:
+            break
         tb = tb.tb_next
     code_location = (
         f"{os.path.basename(tb.tb_frame.f_code.co_filename)}:{tb.tb_lineno}"
         if tb is not None else "unknown"
     )
     log_method(
-        "strategy-governance incident_id=%s error_type=%s stage=%s db_phase=%s db_errno=%s connection_invalidated=%s code_location=%s",
+        "strategy-governance incident_id=%s error_type=%s stage=%s db_phase=%s db_errno=%s connection_invalidated=%s code_location=%s app_location=%s",
         incident_id,
         type(exc).__name__,
         str(stage or "UNKNOWN")[:64],
         diagnostic.get("phase") or (stage if diagnostic else None),
         diagnostic.get("db_errno"), diagnostic.get("connection_invalidated"),
         code_location,
+        app_location,
     )
     return incident_id
 

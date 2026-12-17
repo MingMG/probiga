@@ -2470,6 +2470,56 @@ class TradingV3Repository:
                 item["source_forecast_count"] or 0
             ),
         )
+    def _latest_run_uid(
+        self,
+        trade_date: date | None = None,
+    ) -> str | None:
+        """Select only run_uid to avoid loading multi-MB portfolio_json."""
+        dialect_name = str(
+            getattr(getattr(self.engine, "dialect", None), "name", "")
+        ).casefold()
+        conditions: list[str] = []
+        params: dict[str, Any] = {}
+        with self.engine.connect() as connection:
+            if trade_date is not None:
+                has_requested_as_of = self._decision_run_has_requested_as_of(
+                    connection,
+                    dialect_name=dialect_name,
+                )
+                requested_column = (
+                    "requested_as_of, " if has_requested_as_of else ""
+                )
+                if dialect_name == "sqlite":
+                    requested_expression = (
+                        f"COALESCE({requested_column}"
+                        "json_extract(portfolio_json, "
+                        "'$.decision_snapshot.requested_as_of'), "
+                        "date(decision_at))"
+                    )
+                else:
+                    requested_expression = (
+                        f"COALESCE({requested_column}"
+                        "STR_TO_DATE(JSON_UNQUOTE(JSON_EXTRACT("
+                        "portfolio_json, '$.decision_snapshot.requested_as_of'"
+                        ")), '%Y-%m-%d'), DATE(decision_at))"
+                    )
+                conditions.append(f"{requested_expression} = :trade_date")
+                params["trade_date"] = trade_date
+            where = "WHERE " + " AND ".join(conditions) if conditions else ""
+            row = connection.execute(
+                text(
+                    f"""
+                    SELECT run_uid
+                    FROM st_decision_run_v3
+                    {where}
+                    ORDER BY decision_at DESC, created_at DESC
+                    LIMIT 1
+                    """
+                ),
+                params,
+            ).scalar()
+        return str(row) if row else None
+
     def latest_hypotheses(
         self,
         *,
@@ -2479,12 +2529,12 @@ class TradingV3Repository:
         state: str = "",
         query: str = "",
     ) -> list[dict[str, Any]]:
-        run = self._latest_run(trade_date)
-        if not run:
+        run_uid = self._latest_run_uid(trade_date)
+        if not run_uid:
             return []
         where = "run_uid = :run_uid"
         params: dict[str, Any] = {
-            "run_uid": run["run_uid"],
+            "run_uid": run_uid,
             "limit": max(1, min(1000, int(limit))),
         }
         if scope_type:

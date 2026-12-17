@@ -242,7 +242,10 @@ def _confirmed_etf_fee_coverage(engine: Any) -> dict[str, Any]:
     }
 
 
-_ETF_DEP_CONTRACT_CACHE: dict[tuple[str, tuple[str, ...], str, str], tuple[float, dict[str, Any]]] = {}
+_ETF_DEP_CONTRACT_CACHE: dict[
+    tuple[str, tuple[str, ...], str, str],
+    tuple[float, dict[str, Any] | None, type[Exception] | None, str],
+] = {}
 _ETF_DEP_CONTRACT_LOCK = threading.Lock()
 
 
@@ -262,16 +265,28 @@ def _cached_formal_etf_contract_summary(
     with _ETF_DEP_CONTRACT_LOCK:
         hit = _ETF_DEP_CONTRACT_CACHE.get(cache_key)
         if hit and now_ts - hit[0] < 120.0:
-            return dict(hit[1])
-    contract = _formal_etf_dependency_data_contract(
-        engine,
-        eligible_codes,
-        end_date,
-        backtest_start,
-    )
+            if hit[2] is not None:
+                raise hit[2](hit[3])
+            return dict(hit[1] or {})
+    try:
+        contract = _formal_etf_dependency_data_contract(
+            engine,
+            eligible_codes,
+            end_date,
+            backtest_start,
+        )
+    except (RuntimeError, TypeError, ValueError) as exc:
+        with _ETF_DEP_CONTRACT_LOCK:
+            _ETF_DEP_CONTRACT_CACHE[cache_key] = (
+                time.monotonic(), None, type(exc), str(exc),
+            )
+            if len(_ETF_DEP_CONTRACT_CACHE) > 32:
+                oldest = min(_ETF_DEP_CONTRACT_CACHE, key=lambda k: _ETF_DEP_CONTRACT_CACHE[k][0])
+                _ETF_DEP_CONTRACT_CACHE.pop(oldest, None)
+        raise
     summary = {"contract_hash": contract.get("contract_hash"), "schema": contract.get("schema")}
     with _ETF_DEP_CONTRACT_LOCK:
-        _ETF_DEP_CONTRACT_CACHE[cache_key] = (time.monotonic(), summary)
+        _ETF_DEP_CONTRACT_CACHE[cache_key] = (time.monotonic(), summary, None, "")
         if len(_ETF_DEP_CONTRACT_CACHE) > 32:
             oldest = min(_ETF_DEP_CONTRACT_CACHE, key=lambda k: _ETF_DEP_CONTRACT_CACHE[k][0])
             _ETF_DEP_CONTRACT_CACHE.pop(oldest, None)
