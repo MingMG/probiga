@@ -233,3 +233,13 @@ def test_latest_forecasts_and_targets_skip_portfolio_json_deserialization():
     assert len(targets) == 1 and targets[0]["stock_code"] == "000001"
 
 
+def test_trading_v3_js_uses_effective_trade_date_for_overview_requests():
+    js = (ROOT / "server/static/js/trading-v3.js").read_text(encoding="utf-8")
+    assert "function withEffectiveDate(" in js
+    assert "withEffectiveDate('/forecasts/latest?limit=200')" in js
+    assert "withEffectiveDate('/forecasts/latest?strategy_key=oversold_reversal&limit=200')" in js
+    assert "withEffectiveDate('/portfolio/latest')" in js
+    assert "withEffectiveDate('/hypotheses/latest?limit=300')" in js
+
+
+

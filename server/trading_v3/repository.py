@@ -1806,7 +1806,7 @@ class TradingV3Repository:
                     SELECT forecast_id
                     FROM st_alpha_forecast_v3
                     WHERE {where}
-                    ORDER BY COALESCE(rank_no, 0), stock_code, strategy_key
+                    ORDER BY rank_no, stock_code, strategy_key
                     LIMIT :limit
                     """
                 ),

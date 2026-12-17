@@ -81,6 +81,8 @@
   function isHistoricalRequest(){return (state.context||{}).historical_read_only!==false}
   function dateParam(){return state.requestedDate?'trade_date='+encodeURIComponent(state.requestedDate):''}
   function withDate(path){if(!state.requestedDate)return path;return path+(path.indexOf('?')>=0?'&':'?')+dateParam()}
+  function effectiveDateParam(){var d=state.requestedDate||String((state.dailyResult||{}).requested_trade_date||(state.context||{}).requested_date||(state.context||{}).decision_session_date||'').slice(0,10);return /^\d{4}-\d{2}-\d{2}$/.test(d)?'trade_date='+encodeURIComponent(d):''}
+  function withEffectiveDate(path){var p=effectiveDateParam();if(!p)return path;return path+(path.indexOf('?')>=0?'&':'?')+p}
   function stockPoolIsReadable(pool){
     pool=pool||{};
     var items=pool.items,summary=pool.summary||{},poolStatus=String(pool.pool_status||'').toUpperCase(),runStatus=String(pool.run_status||'').toUpperCase();
@@ -307,8 +309,8 @@
       ['tasks',function(){return fetchJson('/api/scheduler/tasks')},[]]
     ];
     function add(key,factory,fallback){requests.push([key,factory,fallback])}
-    if(view==='overview'){add('forecasts',function(){return api3(withDate('/forecasts/latest?limit=200'),30000)},[]);add('oversold',function(){return api3(withDate('/forecasts/latest?strategy_key=oversold_reversal&limit=200'),30000)},[]);add('targets',function(){return api3(withDate('/portfolio/latest'),30000)},[]);add('watchlistStrategy',function(){return holdingStrategyPayload(fetchJson('/api/portfolio/holding-strategy'+(state.requestedDate?'?'+dateParam():''),30000))},{})}
-    if(view==='hypotheses')add('hypotheses',function(){return api3(withDate('/hypotheses/latest?limit=300'))},[]);
+    if(view==='overview'){add('forecasts',function(){return api3(withEffectiveDate('/forecasts/latest?limit=200'),30000)},[]);add('oversold',function(){return api3(withEffectiveDate('/forecasts/latest?strategy_key=oversold_reversal&limit=200'),30000)},[]);add('targets',function(){return api3(withEffectiveDate('/portfolio/latest'),30000)},[]);add('watchlistStrategy',function(){var dp=effectiveDateParam();return holdingStrategyPayload(fetchJson('/api/portfolio/holding-strategy'+(dp?'?'+dp:''),30000))},{})}
+    if(view==='hypotheses')add('hypotheses',function(){return api3(withEffectiveDate('/hypotheses/latest?limit=300'),30000)},[]);
     if(view==='candidates'){
       add('auctionGate',function(){
         if(archivedDailyResult(state.dailyResult,state.stockPool))return Promise.resolve({data:{}});
@@ -320,7 +322,7 @@
     }
     if(view==='intraday')add('intraday',function(){return api2('/accounts/paper-main-v2/intraday?limit=200')},{});
     if(view==='portfolio')add('targets',function(){return api3(withDate('/portfolio/latest'))},[]);
-    if(view==='positions'){add('positions',function(){return api2('/accounts/paper-main-v2/positions')},[]);add('targets',function(){return api3(withDate('/portfolio/latest'),30000)},[]);add('watchlistStrategy',function(){return holdingStrategyPayload(fetchJson('/api/portfolio/holding-strategy'+(state.requestedDate?'?'+dateParam():''),30000))},{})}
+    if(view==='positions'){add('positions',function(){return api2('/accounts/paper-main-v2/positions')},[]);add('targets',function(){return api3(withEffectiveDate('/portfolio/latest'),30000)},[]);add('watchlistStrategy',function(){var dp=effectiveDateParam();return holdingStrategyPayload(fetchJson('/api/portfolio/holding-strategy'+(dp?'?'+dp:''),30000))},{})}
     if(view==='validation'){add('validation',function(){return api3('/validation/latest')},null);add('dataEvidence',function(){return api2('/system/data-evidence')},{});add('researchGovernance',governanceApi,{})}
     if(view==='missed'){add('recall',function(){return api3('/opportunity-recall/latest')},null);add('learning',function(){return api3('/learning/oversold_reversal')},{});add('researchGovernance',governanceApi,{})}
     if(view==='evidence'){add('dataEvidence',function(){return api2('/system/data-evidence')},{});add('researchGovernance',governanceApi,{})}
