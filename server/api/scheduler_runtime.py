@@ -11919,6 +11919,23 @@ def _run_task_async(row: dict, root: Path, engine) -> None:
             _scheduler_wake_event.set()
 
 
+_STANDALONE_DELEGATED_MANUAL_TASK_TYPES = frozenset({
+    "trading_v3_close_decision",
+    "trading_v3_research_pool",
+})
+
+
+def _should_delegate_manual_to_standalone(row: dict, *, trigger_source: str) -> bool:
+    if trigger_source != "manual":
+        return False
+    if str(row.get("task_type") or "").strip() not in _STANDALONE_DELEGATED_MANUAL_TASK_TYPES:
+        return False
+    role = str(os.environ.get("PROBIGA_SCHEDULER_EXECUTOR_ROLE") or "").strip().lower()
+    if role == "linux_standalone":
+        return False
+    return not bool(get_scheduler_runtime_config().get("embedded_scheduler_enabled"))
+
+
 def launch_scheduler_task(
     row: dict,
     *,
@@ -12020,6 +12037,31 @@ def launch_scheduler_task(
             "status": "disabled",
             "task_id": task_id,
             "task_name": task_name,
+        }
+    if _should_delegate_manual_to_standalone(row, trigger_source=trigger_source):
+        with engine.begin() as conn:
+            updated = conn.execute(
+                text(
+                    "UPDATE st_scheduled_tasks "
+                    "SET last_run_status = 'queued', updated_at = NOW() "
+                    "WHERE id = :id AND (last_run_status IS NULL OR last_run_status NOT IN ('running', 'queued'))"
+                ),
+                {"id": task_id},
+            ).rowcount
+        if not updated:
+            return {
+                "accepted": False,
+                "status": "already_running_or_queued",
+                "task_id": task_id,
+                "task_name": task_name,
+                "job_id": "",
+            }
+        return {
+            "accepted": True,
+            "status": "queued_for_standalone_scheduler",
+            "task_id": task_id,
+            "task_name": task_name,
+            "job_id": "",
         }
 
     with _running_lock:
@@ -12479,6 +12521,9 @@ def _check_and_run_tasks(mode: str = "embedded", stop_event: threading.Event | N
                     )
                     continue
 
+                manual_queued = (
+                    str(row.get("last_run_status") or "").strip().lower() == "queued"
+                )
                 if interval_minutes > 0:
                     ref_time = last_triggered or row.get("last_run_at")
                     if ref_time and isinstance(ref_time, str):
@@ -12489,18 +12534,20 @@ def _check_and_run_tasks(mode: str = "embedded", stop_event: threading.Event | N
                             ref_time = None
                     if ref_time:
                         elapsed = (now - ref_time).total_seconds() / 60
-                        if elapsed < interval_minutes and not release_catchup_due:
+                        if elapsed < interval_minutes and not release_catchup_due and not manual_queued:
                             continue
                 else:
                     if (
                         not release_catchup_due
                         and not membership_ordinary_due
+                        and not manual_queued
                         and not _cron_due(row, now=now)
                     ):
                         continue
                     if (
                         not release_catchup_due
                         and not membership_ordinary_due
+                        and not manual_queued
                         and time_str != cron_time
                     ):
                         if not _overdue_cron_allowed(
