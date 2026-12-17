@@ -29,6 +29,7 @@ CNINFO_PROVIDER_RECEIPT_SCHEMA = (
     "probiga.cninfo-announcement-provider-receipt.v3"
 )
 CNINFO_STEADY_REQUEST_INTERVAL_SECONDS = 0.08
+CNINFO_MULTI_STOCK_BATCH_SIZE = 20
 CNINFO_MAX_PAGES_PER_STOCK = 200
 CNINFO_DATE_SHARD_MIN_STABLE_ROUNDS = 2
 CNINFO_DATE_SHARD_MAX_CAPTURE_ROUNDS = 8
@@ -1351,6 +1352,152 @@ class CninfoMarketAnnouncementProvider:
         requested_start_time: str,
         requested_end_time: str,
     ) -> ProviderResult:
+        return self._fetch_one_internal(
+            stock_code=stock_code,
+            qmt_code=qmt_code,
+            requested_start_time=requested_start_time,
+            requested_end_time=requested_end_time,
+            prefetched_single_page=None,
+        )
+
+    def _fetch_batch_chunk(
+        self,
+        instruments: Sequence[str],
+        *,
+        requested_start_time: str,
+        requested_end_time: str,
+        start_at: datetime,
+        cutoff: datetime,
+    ) -> list[ProviderResult]:
+        if len(instruments) <= 1:
+            return [
+                self.fetch(
+                    stock_code=inst[:6],
+                    qmt_code=inst,
+                    requested_start_time=requested_start_time,
+                    requested_end_time=requested_end_time,
+                )
+                for inst in instruments
+            ]
+        master = self._ensure_security_master()
+        pairs: list[tuple[str, str, str]] = []
+        for inst in instruments:
+            code = str(inst or "").strip().upper()[:6]
+            identity = master.get(code)
+            if identity is None or not identity.get("org_id"):
+                raise AnnouncementProviderError(
+                    "ANNOUNCEMENT_FALLBACK_SECURITY_MASTER_INCOMPLETE", code
+                )
+            pairs.append((code, str(inst).strip().upper(), str(identity["org_id"])))
+        stock_param = ";".join(f"{code},{org_id}" for code, _inst, org_id in pairs)
+        body = self._request_json(
+            "POST",
+            self.endpoint,
+            detail=f"batch={len(pairs)}:{pairs[0][0]}..{pairs[-1][0]}",
+            data={
+                "pageNum": "1",
+                "pageSize": str(self._page_size),
+                "column": "szse",
+                "tabName": "fulltext",
+                "plate": "",
+                "stock": stock_param,
+                "searchkey": "",
+                "secid": "",
+                "category": "",
+                "trade": "",
+                "seDate": f"{start_at.date().isoformat()}~{cutoff.date().isoformat()}",
+                "sortName": "",
+                "sortType": "",
+                "isHLtitle": "true",
+            },
+        )
+        try:
+            total_records = int(body.get("totalRecordNum"))
+        except (TypeError, ValueError, OverflowError):
+            total_records = self._page_size + 1
+        rows_value = body.get("announcements")
+        rows_list = [] if (rows_value is None and total_records == 0) else rows_value
+        code_set = {code for code, _inst, _oid in pairs}
+        single_page_ok = (
+            0 <= total_records <= self._page_size
+            and body.get("hasMore") is False
+            and isinstance(rows_list, list)
+            and len(rows_list) == total_records
+            and all(
+                isinstance(item, Mapping)
+                and str(item.get("secCode") or "").strip().zfill(6) in code_set
+                for item in rows_list
+            )
+        )
+        if not single_page_ok:
+            mid = len(instruments) // 2
+            return (
+                self._fetch_batch_chunk(
+                    instruments[:mid],
+                    requested_start_time=requested_start_time,
+                    requested_end_time=requested_end_time,
+                    start_at=start_at,
+                    cutoff=cutoff,
+                )
+                + self._fetch_batch_chunk(
+                    instruments[mid:],
+                    requested_start_time=requested_start_time,
+                    requested_end_time=requested_end_time,
+                    start_at=start_at,
+                    cutoff=cutoff,
+                )
+            )
+        grouped: dict[str, list[dict[str, Any]]] = {code: [] for code in code_set}
+        for item in rows_list:
+            row_code = str(item.get("secCode") or "").strip().zfill(6)
+            grouped[row_code].append(dict(item))
+        return [
+            self._fetch_one_internal(
+                stock_code=code,
+                qmt_code=inst,
+                requested_start_time=requested_start_time,
+                requested_end_time=requested_end_time,
+                prefetched_single_page=grouped[code],
+            )
+            for code, inst, _oid in pairs
+        ]
+
+    def fetch_batch(
+        self,
+        instruments: Sequence[str],
+        *,
+        requested_start_time: str,
+        requested_end_time: str,
+    ) -> list[ProviderResult]:
+        """Fetch a sequence of instruments using bounded multi-stock CNInfo POSTs."""
+        start_at = _compact_datetime(requested_start_time)
+        cutoff = _compact_datetime(requested_end_time)
+        if start_at > cutoff:
+            raise ValueError("CNInfo announcement request identity differs")
+        results: list[ProviderResult] = []
+        chunk_size = CNINFO_MULTI_STOCK_BATCH_SIZE
+        for idx in range(0, len(instruments), chunk_size):
+            chunk = instruments[idx : idx + chunk_size]
+            results.extend(
+                self._fetch_batch_chunk(
+                    chunk,
+                    requested_start_time=requested_start_time,
+                    requested_end_time=requested_end_time,
+                    start_at=start_at,
+                    cutoff=cutoff,
+                )
+            )
+        return results
+
+    def _fetch_one_internal(
+        self,
+        *,
+        stock_code: str,
+        qmt_code: str,
+        requested_start_time: str,
+        requested_end_time: str,
+        prefetched_single_page: list[dict[str, Any]] | None = None,
+    ) -> ProviderResult:
         code = str(stock_code or "").strip().zfill(6)
         instrument = str(qmt_code or "").strip().upper()
         start_at = _compact_datetime(requested_start_time)
@@ -1369,18 +1516,26 @@ class CninfoMarketAnnouncementProvider:
                 "ANNOUNCEMENT_FALLBACK_SECURITY_MASTER_INCOMPLETE", code
             )
         org_id = identity["org_id"]
-        first = self._post_page(
-            code=code, org_id=org_id, page=1,
-            start=start_at.date(), end=cutoff.date(),
-        )
-        total_records, reported_totalpages, provider_pages = (
-            self._page_metadata(
-                first,
-                code=code,
-                window_start=start_at.date(),
-                window_end=cutoff.date(),
+        if prefetched_single_page is not None:
+            raw_rows = list(prefetched_single_page)
+            total_records = len(raw_rows)
+            reported_totalpages = total_records // self._page_size
+            provider_pages = 1
+            first: Mapping[str, Any] | None = None
+        else:
+            first = self._post_page(
+                code=code, org_id=org_id, page=1,
+                start=start_at.date(), end=cutoff.date(),
             )
-        )
+            total_records, reported_totalpages, provider_pages = (
+                self._page_metadata(
+                    first,
+                    code=code,
+                    window_start=start_at.date(),
+                    window_end=cutoff.date(),
+                )
+            )
+            raw_rows = []
         date_shard_manifest: list[dict[str, Any]] = []
         date_shard_manifest_sha256 = ""
         date_shard_recheck_sha256 = ""
@@ -1393,7 +1548,9 @@ class CninfoMarketAnnouncementProvider:
         complete_rounds: list[dict[str, Any]] = []
         pagination_mode = "EXACT_STOCK_SINGLE_PAGE"
         quality_status = "EXACT_STOCK_PAGINATION_EXHAUSTED"
-        if provider_pages == 1:
+        if prefetched_single_page is not None:
+            pages = [raw_rows]
+        elif provider_pages == 1:
             pages = [self._page_rows(
                 first, code=code, page=1, expected_pages=provider_pages,
                 total_records=total_records,
@@ -1974,7 +2131,17 @@ class ProviderBackedAnnouncementAdapter:
             or any(self._pending.get(code) != (start_time, end_time) for code in codes)
         ):
             raise RuntimeError("announcement fallback read contract differs")
-        if self._workers == 1:
+        if (
+            getattr(self._provider, "_owns_client", False)
+            and callable(getattr(self._provider, "fetch_batch", None))
+            and len(codes) >= 2
+        ):
+            fetched = self._provider.fetch_batch(
+                codes,
+                requested_start_time=start_time,
+                requested_end_time=end_time,
+            )
+        elif self._workers == 1:
             fetched = [self._fetch_one(code, start_time, end_time) for code in codes]
         else:
             with ThreadPoolExecutor(max_workers=self._workers) as pool:
