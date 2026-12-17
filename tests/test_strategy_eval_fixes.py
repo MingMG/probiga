@@ -254,5 +254,15 @@ def test_strategy_center_ui_shows_plain_summary_folds_audit_and_preserves_pool_l
     assert "is_canonical:" not in block
 
 
+def test_validation_folds_audit_details_and_hypotheses_has_fallback_notice():
+    html = (ROOT / "server/static/trading-v3.html").read_text(encoding="utf-8")
+    js = (ROOT / "server/static/js/trading-v3.js").read_text(encoding="utf-8")
+    assert 'id="validationAuditDetails"' in html
+    assert 'id="hypothesisFallbackNotice"' in html
+    assert "state.hypothesisFallbackDate" in js
+    assert "var runnableItems=" in js
+
+
+
 
 
