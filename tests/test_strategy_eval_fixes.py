@@ -403,6 +403,20 @@ def test_v2_readiness_honors_datadir_manifest_and_fresh_v3_regime(monkeypatch):
     assert "MARKET_REGIME_DATA_BLOCKED" in res_blocked["blocks"]
 
 
+def test_latest_closed_trade_date_iso_handles_str_return(monkeypatch):
+    from contextlib import nullcontext
+    from server.api.routers import trading_v2
+    import server.common.authoritative_market_clock as clock_mod
+
+    class _DummyEngine:
+        def connect(self):
+            return nullcontext(object())
+
+    monkeypatch.setattr(clock_mod, "authoritative_closed_trade_date", lambda _c: "2026-12-17")
+    assert trading_v2._latest_closed_trade_date_iso(_DummyEngine()) == "2026-12-17"
+
+
+
 
 
 
