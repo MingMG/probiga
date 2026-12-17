@@ -170,3 +170,66 @@ def test_registered_etf_expected_session_contract_exempts_verified_suspension_da
         "2021-02-08": "fund_unitholder_meeting_ballot_count_suspension",
     }
 
+
+def test_latest_forecasts_and_targets_skip_portfolio_json_deserialization():
+    from server.trading_v3.repository import TradingV3Repository
+
+    engine = create_engine("sqlite:///:memory:")
+    with engine.begin() as conn:
+        conn.execute(text("""
+            CREATE TABLE st_decision_run_v3 (
+                run_uid TEXT PRIMARY KEY,
+                trade_date TEXT,
+                requested_as_of TEXT,
+                decision_at TEXT,
+                created_at TEXT,
+                status TEXT,
+                portfolio_json TEXT,
+                regime_json TEXT
+            )
+        """))
+        conn.execute(text("""
+            CREATE TABLE st_alpha_forecast_v3 (
+                forecast_id TEXT PRIMARY KEY,
+                run_uid TEXT,
+                rank_no INTEGER,
+                stock_code TEXT,
+                short_name TEXT,
+                strategy_key TEXT,
+                forecast_status TEXT,
+                theme_code TEXT,
+                features_json TEXT,
+                reasons_json TEXT,
+                trade_plan_json TEXT
+            )
+        """))
+        conn.execute(text("""
+            CREATE TABLE st_target_portfolio_v3 (
+                target_id TEXT PRIMARY KEY,
+                run_uid TEXT,
+                rank_no INTEGER,
+                stock_code TEXT,
+                strategy_keys_json TEXT,
+                theme_codes_json TEXT
+            )
+        """))
+        conn.execute(text("""
+            INSERT INTO st_decision_run_v3 VALUES
+            ('run999', '2026-12-16', '2026-12-16', '2026-12-16 16:05:00', '2026-12-16 16:05:00', 'COMPLETED', '{not-json', '{not-json')
+        """))
+        conn.execute(text("""
+            INSERT INTO st_alpha_forecast_v3 VALUES
+            ('f1', 'run999', 1, '000001', '平安银行', 'main_wave', 'CANDIDATE', '银行', '{}', '[]', '{}')
+        """))
+        conn.execute(text("""
+            INSERT INTO st_target_portfolio_v3 VALUES
+            ('t1', 'run999', 1, '000001', '["main_wave"]', '["银行"]')
+        """))
+
+    repo = TradingV3Repository(engine)
+    forecasts = repo.latest_forecasts(limit=10)
+    targets = repo.latest_targets()
+    assert len(forecasts) == 1 and forecasts[0]["forecast_id"] == "f1"
+    assert len(targets) == 1 and targets[0]["stock_code"] == "000001"
+
+

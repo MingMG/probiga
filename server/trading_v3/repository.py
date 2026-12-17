@@ -1770,12 +1770,12 @@ class TradingV3Repository:
         strategy_key: str = "",
         query: str = "",
     ) -> list[dict[str, Any]]:
-        run = self._latest_run(trade_date)
-        if not run:
+        run_uid = self._latest_run_uid(trade_date)
+        if not run_uid:
             return []
         where = "run_uid = :run_uid"
         params: dict[str, Any] = {
-            "run_uid": run["run_uid"],
+            "run_uid": run_uid,
             "limit": max(1, min(5000, int(limit))),
         }
         if status:
@@ -1803,23 +1803,18 @@ class TradingV3Repository:
             index_rows = connection.execute(
                 text(
                     f"""
-                    SELECT forecast_id, rank_no, stock_code, strategy_key
+                    SELECT forecast_id
                     FROM st_alpha_forecast_v3
                     WHERE {where}
+                    ORDER BY COALESCE(rank_no, 0), stock_code, strategy_key
+                    LIMIT :limit
                     """
                 ),
                 params,
             ).mappings().all()
-            index_rows.sort(
-                key=lambda item: (
-                    int(item["rank_no"] or 0),
-                    str(item["stock_code"] or ""),
-                    str(item["strategy_key"] or ""),
-                )
-            )
             chosen_ids = [
                 str(item["forecast_id"])
-                for item in index_rows[: max(1, int(params["limit"]))]
+                for item in index_rows
             ]
             if not chosen_ids:
                 rows = []
@@ -3130,8 +3125,8 @@ class TradingV3Repository:
         return result
 
     def latest_targets(self) -> list[dict[str, Any]]:
-        run = self._latest_run()
-        if not run:
+        run_uid = self._latest_run_uid()
+        if not run_uid:
             return []
         with self.engine.connect() as connection:
             rows = connection.execute(
@@ -3143,7 +3138,7 @@ class TradingV3Repository:
                     ORDER BY rank_no
                     """
                 ),
-                {"run_uid": run["run_uid"]},
+                {"run_uid": run_uid},
             ).mappings().all()
         result = []
         for row in rows:
