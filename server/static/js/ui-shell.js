@@ -85,16 +85,13 @@
             icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2l3 7h7l-5.5 4.2L18.5 21 12 16.5 5.5 21l2-7.8L2 9h7z"/></svg>',
             items: [
                 {
-                    id: 'strategy-today', label: '今天看什么',
-                    keywords: '票池 今日策略 策略选股结果 候选 AI推荐 建议 聚宽 joinquant 持仓 v3',
-                    viewsLabel: '完整明细',
+                    id: 'strategy-today', label: '票池',
+                    keywords: '票池 今日策略 策略选股结果 候选 AI推荐 建议 持仓 v3 动态变化 外盘',
+                    viewsLabel: '票池视图',
                     views: [
-                        { id: 'strategy-today', label: '汇总' },
-                        { id: 'daily-pool', label: '研究票池', keywords: '票池 候选 今日票池' },
-                        { id: 'trading-v3-overview', label: '今日策略', keywords: '策略总览 决策 v3' },
-                        { id: 'trading-v3-candidates', label: '策略选股结果', keywords: '选股结果 策略池 候选 v3' },
-                        { id: 'recommended', label: 'AI 研究建议', keywords: 'AI推荐 建议 买入' },
-                        { id: 'jq-picks', label: '聚宽策略', keywords: '聚宽 joinquant' }
+                        { id: 'strategy-today', label: '汇总结论与动态变化' },
+                        { id: 'trading-v3-candidates', label: 'V3 策略与观察池', keywords: '选股结果 策略池 候选 v3 研究票池' },
+                        { id: 'recommended', label: 'AI 主题与推荐', keywords: 'AI推荐 建议 买入 催化 主题' }
                     ]
                 },
                 { id: 'screen', label: '自己选股', keywords: '条件 筛选 选股器' },

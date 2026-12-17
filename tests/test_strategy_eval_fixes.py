@@ -435,7 +435,7 @@ def test_theme_radar_exposes_observe_stocks_in_ui():
     hot_py = (root / "server/api/routers/hot_data.py").read_text(encoding="utf-8")
     app_js = (root / "server/static/js/app.js").read_text(encoding="utf-8")
     assert '"stocks": (theme.get("stocks") or [])[:6]' in hot_py
-    assert "板块关联股（仅观察）：" in app_js
+    assert "板块关联股（仅观察，点击看详情）：" in app_js
 
 
 def test_manual_heavy_task_delegates_to_standalone_scheduler(monkeypatch):
@@ -507,6 +507,108 @@ def test_portfolio_statement_parser_holdings_and_eastmoney_gbk_trades():
     assert parsed_t["rows"][0]["trans_type"] == "buy"
     assert parsed_t["rows"][0]["trans_date"] == "2026-12-17"
     assert parsed_t["rows"][0]["fee"] == 5.0
+
+
+def test_notice_fetch_batch_pages_groups_by_stock_and_dedups():
+    from datetime import date
+    from biz.notice import sync_notice_em
+
+    class _FakeResp:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._payload
+
+    calls = []
+
+    class _FakeClient:
+        def get(self, url, params=None, headers=None, timeout=None):
+            calls.append(params["stock_list"])
+            return _FakeResp({
+                "success": 1,
+                "data": {
+                    "page_index": 1,
+                    "page_size": 100,
+                    "total_hits": 4,
+                    "list": [
+                        {"art_code": "A1", "title": "合同中标公告", "codes": [{"stock_code": "600444"}]},
+                        {"art_code": "A1", "title": "合同中标公告", "codes": [{"stock_code": "600444"}]},
+                        {"art_code": "A2", "title": "股东减持计划", "codes": [{"stock_code": "002368"}]},
+                        {"art_code": "A3", "title": "无关公告", "codes": [{"stock_code": "999999"}]},
+                    ],
+                },
+            })
+
+    grouped = sync_notice_em.fetch_batch_pages(
+        _FakeClient(),
+        ["600444", "002368", "300620"],
+        begin_date=date(2026, 12, 10),
+        end_date=date(2026, 12, 17),
+    )
+    assert calls == ["600444,002368,300620"]
+    assert len(grouped["600444"].rows) == 1 and grouped["600444"].rows[0]["art_code"] == "A1"
+    assert len(grouped["002368"].rows) == 1 and grouped["002368"].rows[0]["art_code"] == "A2"
+    assert grouped["300620"].rows == []
+
+
+def test_strategy_pool_evolution_classifies_real_events_and_never_fabricates(monkeypatch):
+    from server.api.routers import hot_data, research_context
+
+    assert hot_data._classify_pool_event_title("关于控股股东减持股份的预披露公告") == "drop"
+    assert hot_data._classify_pool_event_title("关于中标重大合同的公告") == "up"
+    assert hot_data._classify_pool_event_title("关于召开临时股东大会的通知") == "info"
+
+    def _fake_read_sql(sql, params=None):
+        if "FROM st_daily_pool" in sql and "DISTINCT CAST(trade_date" in sql:
+            return [{"d": "2026-12-17"}, {"d": "2026-12-16"}]
+        if "FROM si_notice_eastmoney" in sql:
+            return [
+                {
+                    "stock_code": "600444",
+                    "notice_date": "2026-12-17",
+                    "title": "关于中标重大合同的公告",
+                    "column_name": "重大事项",
+                    "display_time": "2026-12-17 18:30:00",
+                    "detail_url": "https://example.com/1",
+                },
+                {
+                    "stock_code": "002368",
+                    "notice_date": "2026-12-17",
+                    "title": "关于收到监管警示函的公告",
+                    "column_name": "风险提示",
+                    "display_time": "2026-12-17 19:15:00",
+                    "detail_url": "https://example.com/2",
+                },
+            ]
+        if "FROM st_news_flash" in sql:
+            return []
+        return []
+
+    monkeypatch.setattr(hot_data, "_read_sql", _fake_read_sql)
+    monkeypatch.setattr(
+        research_context,
+        "build_global_context",
+        lambda day, mode="latest": {"available_count": 0, "known_at": None, "rows": []},
+    )
+
+    res = hot_data._build_strategy_pool_evolution(trade_date="2026-12-17", codes="600444,002368,300620")
+    assert res["trade_date"] == "2026-12-17"
+    assert res["available_dates"][:2] == ["2026-12-17", "2026-12-16"]
+    assert res["stages"]["close"]["status"] == "READY"
+    assert res["stages"]["evening"]["status"] == "READY"
+    assert res["stages"]["evening"]["drop_count"] == 1
+    assert res["stages"]["evening"]["up_count"] == 1
+    assert res["by_code"]["002368"]["signal"] == "drop"
+    assert res["by_code"]["600444"]["signal"] == "up"
+    assert "300620" not in res["by_code"]
+    # External market not captured -> must be PENDING with empty items, never fabricated
+    assert res["stages"]["premarket"]["status"] == "PENDING"
+    assert res["global_market"]["ready"] is False
+    assert res["global_market"]["items"] == []
 
 
 

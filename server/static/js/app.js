@@ -9392,7 +9392,7 @@
             {id:'commentary', icon:'🧠', label:'股评监控'}
         ]},
         {id:'picks', group:'选股与策略', items:[
-            {id:'strategy-today', icon:'📋', label:'今天看什么',
+            {id:'strategy-today', icon:'📋', label:'票池',
                 aliases:['daily-pool','trading-v3-overview','trading-v3-candidates','recommended','jq-picks'],
                 aliasViews:{'trading-v3-overview':{tradingView:'overview', label:'今日策略'}, 'trading-v3-candidates':{tradingView:'candidates', label:'策略选股结果'}}},
             {id:'screen', icon:'🎯', label:'自己选股'},
@@ -13541,23 +13541,25 @@
             var triggers = (theme.trigger_labels || []).map(function(label) {
                 return '<span style="display:inline-block;padding:2px 6px;margin:2px 4px 2px 0;border-radius:999px;background:#f1f5f9;color:#475569;font-size:10px;">' + safeText(label) + '</span>';
             }).join('');
-            var catalysts = (theme.catalysts || []).slice(0, 2).map(function(item) {
+            var allCatalysts = (theme.catalysts || []);
+            var catalysts = allCatalysts.slice(0, 2).map(function(item) {
                 var prefix = Number(item.direction || 0) < 0 ? '风险：' : '催化：';
                 return '<div style="font-size:11px;color:#475569;line-height:1.55;margin-top:3px;">' + prefix + safeText(item.title || '-') + '</div>';
             }).join('');
             var candidates = (theme.candidate_names || []).slice(0, 6).join('、');
-            var watchStocks = (theme.stocks || []).slice(0, 5).map(function(s) {
-                var name = s.name || s.short_name || s.code || '';
-                var role = s.role ? '(' + s.role + ')' : '';
-                return name ? (name + role) : '';
-            }).filter(Boolean);
-            var hitStocks = (theme.market_hits || []).slice(0, 3).map(function(hit) {
-                var nm = hit.name || '';
-                if (!nm) return '';
-                var chg = hit.change_pct != null ? (' ' + (Number(hit.change_pct) >= 0 ? '+' : '') + Number(hit.change_pct).toFixed(2) + '%') : '';
-                return nm + chg;
-            }).filter(Boolean);
-            var observeLine = watchStocks.length ? watchStocks.join('、') : hitStocks.join('、');
+            var watchList = (theme.stocks || []).filter(function(s) { return s && (s.name || s.short_name || s.code); });
+            var hitList = (theme.market_hits || []).filter(function(hit) { return hit && (hit.name || hit.code); });
+            var observeChips = (watchList.length ? watchList.slice(0, 6) : hitList.slice(0, 6)).map(function(s) {
+                var code = String(s.code || s.stock_code || '').split('.')[0].trim();
+                var name = s.name || s.short_name || code;
+                var extra = s.role ? ('·' + s.role) : (s.change_pct != null ? (' ' + (Number(s.change_pct) >= 0 ? '+' : '') + Number(s.change_pct).toFixed(2) + '%') : '');
+                if (/^\d{6}$/.test(code)) {
+                    return '<span style="display:inline-flex;align-items:center;gap:3px;margin:2px 4px 2px 0;padding:2px 6px;border-radius:6px;background:#f8fafc;border:1px solid #cbd5e1;font-size:11px;">'
+                        + '<button type="button" onclick="openStockDetail(\'' + escAttr(code) + '\')" style="border:none;background:none;padding:0;color:#0f172a;font-weight:600;cursor:pointer;">' + safeText(name) + '<span style="color:#64748b;font-weight:400;">' + safeText(extra) + '</span></button>'
+                        + '<button type="button" onclick="if(window.pfAddWithCode)pfAddWithCode(\'' + escAttr(code) + '\')" title="加入自选" style="border:none;background:#e0f2fe;color:#0369a1;border-radius:4px;padding:0 4px;font-size:10px;cursor:pointer;">+自选</button></span>';
+                }
+                return '<span style="display:inline-block;margin:2px 4px 2px 0;padding:2px 6px;border-radius:6px;background:#f8fafc;border:1px solid #e2e8f0;font-size:11px;color:#334155;">' + safeText(name + extra) + '</span>';
+            }).join('');
             html += '<article style="background:#fff;border:1px solid #e2e8f0;border-left:4px solid ' + color + ';border-radius:10px;padding:10px 11px;min-width:0;">';
             html += '<div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start;">';
             html += '<div style="min-width:0;"><div style="font-size:10px;color:#94a3b8;">#' + safeText(theme.rank || '-') + ' · ' + safeText(theme.category || '-') + '</div>';
@@ -13568,10 +13570,16 @@
             if (triggers) html += '<div style="margin-top:5px;">' + triggers + '</div>';
             html += catalysts;
             html += '<div style="font-size:11px;color:' + (theme.candidate_count ? '#166534' : '#9a3412') + ';line-height:1.55;margin-top:5px;"><strong>推荐映射：</strong>' + safeText(candidates || '暂无合格标的，主题继续保留观察') + '</div>';
-            if (observeLine) {
-                html += '<div style="font-size:11px;color:#334155;line-height:1.55;margin-top:3px;"><strong>板块关联股（仅观察）：</strong>' + safeText(observeLine) + '</div>';
+            if (observeChips) {
+                html += '<div style="font-size:11px;color:#334155;line-height:1.55;margin-top:4px;"><strong>板块关联股（仅观察，点击看详情）：</strong><div style="margin-top:2px;">' + observeChips + '</div></div>';
             }
-            html += '<details style="margin-top:6px;"><summary style="cursor:pointer;font-size:10px;color:#2563eb;">展开逻辑、验证与风险</summary>';
+            html += '<details style="margin-top:6px;"><summary style="cursor:pointer;font-size:11px;font-weight:600;color:#2563eb;">展开完整催化、逻辑与风险（共 ' + allCatalysts.length + ' 条证据）</summary>';
+            if (allCatalysts.length > 2) {
+                html += '<div style="margin-top:6px;padding:6px 8px;background:#f8fafc;border-radius:6px;">' + allCatalysts.map(function(item) {
+                    var prefix = Number(item.direction || 0) < 0 ? '风险：' : '催化：';
+                    return '<div style="font-size:11px;color:#334155;line-height:1.55;margin-top:2px;">• ' + prefix + safeText(item.title || '-') + '</div>';
+                }).join('') + '</div>';
+            }
             html += '<div style="font-size:11px;color:#475569;line-height:1.6;margin-top:5px;"><strong>逻辑：</strong>' + safeText(theme.logic || '-') + '<br><strong>验证：</strong>' + safeText(theme.verification || '-') + '<br><strong>风险：</strong>' + safeText(theme.risk || '-') + '</div>';
             html += '</details></article>';
         });

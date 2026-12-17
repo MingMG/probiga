@@ -555,7 +555,7 @@ assert.deepStrictEqual(calls,[['portfolio',false]]);
 def test_navigation_preserves_original_research_and_portfolio_labels():
     script = _script()
     layout = script.split("var APP_NAV = [", 1)[1].split("var sidebarRouteByTab", 1)[0]
-    for text in ("今天看什么", "自己选股", "策略灵不灵", "策略选股结果", "我的持仓", "交易与复盘"):
+    for text in ("票池", "自己选股", "策略灵不灵", "策略选股结果", "我的持仓", "交易与复盘"):
         assert text in layout
     for tab in ("strategy-today", "trading-v3-candidates", "screen", "strategy-center", "portfolio"):
         assert "'" + tab + "'" in layout

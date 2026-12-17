@@ -37,14 +37,14 @@ assert.equal(st.extractAi({error:'boom'}).error, 'boom');
 const rows = st.mergeRows({pool, strat, ai, jq}, [{stock_code:'600004', shares:100, industry_name:'医药'}]);
 assert.deepEqual(rows.map(r => r.code), ['600001', '600004'], 'one row per stock, codes normalized');
 const a = rows[0];
-assert.deepEqual(a.src, ['pool', 'strat', 'jq']);
+assert.deepEqual(a.src, ['pool', 'strat']);
 assert.equal(a.sector, '半导体');
 assert.equal(a.held, false);
 assert.equal(rows[1].held, true);
 assert.equal(rows[1].sector, '医药', 'holding industry fills missing sector');
 
 const quotes = {'600001': {change_pct: 2.5}, '600004': {change_pct: -1}};
-const base = {src:'all', held:'', cnt:0, sec:'', chg:'', sort:'cnt'};
+const base = {src:'all', held:'', cnt:0, sec:'', chg:'', changed:false, sort:'cnt'};
 assert.deepEqual(st.filterRows(rows, base, quotes).map(r => r.code), ['600001', '600004']);
 assert.deepEqual(st.filterRows(rows, {...base, held:'y'}, quotes).map(r => r.code), ['600004']);
 assert.deepEqual(st.filterRows(rows, {...base, cnt:2}, quotes).map(r => r.code), ['600001']);
@@ -52,6 +52,7 @@ assert.deepEqual(st.filterRows(rows, {...base, src:'ai'}, quotes).map(r => r.cod
 assert.deepEqual(st.filterRows(rows, {...base, chg:'down'}, quotes).map(r => r.code), ['600004']);
 assert.deepEqual(st.filterRows(rows, {...base, sec:'半导体'}, quotes).map(r => r.code), ['600001']);
 assert.deepEqual(st.filterRows(rows, {...base, chg:'up'}, {}).map(r => r.code), [], 'unknown change never counts as up');
+assert.deepEqual(st.filterRows(rows, {...base, changed:true}, quotes, {'600004': {signal:'drop'}}).map(r => r.code), ['600004'], 'only-changed filter keeps stocks with evening events');
 
 const coil = st.extractValidated({
   status: 'ok',
@@ -115,7 +116,7 @@ def test_strategy_today_page_is_wired_into_index_and_loader():
     app = (ROOT / "server/static/js/app.js").read_text(encoding="utf-8")
     assert 'id="tab-strategy-today"' in index
     assert 'id="shellViewTabs"' in index
-    assert '/static/js/strategy-today.js?v=c686e3752530b3b2' in index
+    assert '/static/js/strategy-today.js?v=dd2735fbb8299355' in index
     assert index.index("/static/js/strategy-today.js") < index.index("/static/js/app.js")
     loader = app.split("'strategy-today': function (d, c) {", 1)[1].split("'daily-pool': function", 1)[0]
     assert "window.StrategyToday.load" in loader

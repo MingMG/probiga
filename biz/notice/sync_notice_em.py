@@ -507,6 +507,112 @@ def _parse_item(
     }
 
 
+_INCREMENTAL_FETCH_BATCH_SIZE = 20
+
+
+def fetch_batch_pages(
+    client: httpx.Client,
+    stock_codes: list[str],
+    *,
+    page_size: int = 100,
+    max_pages: int = 50,
+    begin_date: date,
+    end_date: date,
+    deadline: float | None = None,
+) -> dict[str, NoticeFetchResult]:
+    """Fetch bounded date-window notices for a small batch of stocks in one paginated sweep."""
+    normalized = [str(c).strip().zfill(6) for c in stock_codes]
+    if not normalized or any(re.fullmatch(r"\d{6}", c) is None for c in normalized):
+        raise ValueError("batch notice request requires exact six-digit codes")
+    batch_set = set(normalized)
+    by_code: dict[str, list[dict[str, Any]]] = {c: [] for c in normalized}
+    seen_by_code: dict[str, set[str]] = {c: set() for c in normalized}
+    page_count = 0
+    total_hits: int | None = None
+    expected_pages: int | None = None
+    for page in range(1, max_pages + 1):
+        _check_run_deadline(deadline)
+        params = {
+            "sr": -1,
+            "page_size": page_size,
+            "page_index": page,
+            "ann_type": "A",
+            "client_source": "web",
+            "f_node": 0,
+            "s_node": 0,
+            "stock_list": ",".join(normalized),
+            "begin_time": begin_date.isoformat(),
+            "end_time": end_date.isoformat(),
+        }
+        last_error: Exception | None = None
+        response: httpx.Response | None = None
+        for attempt in range(3):
+            _check_run_deadline(deadline)
+            try:
+                response = client.get(NOTICE_ENDPOINT, params=params, timeout=20.0)
+                response.raise_for_status()
+                break
+            except httpx.HTTPError as exc:
+                last_error = exc
+                if attempt == 2:
+                    raise
+                time.sleep(1.5 * (attempt + 1))
+        if response is None:
+            raise last_error or RuntimeError("batch notice source returned no response")
+        payload = response.json()
+        if payload.get("success") != 1:
+            raise RuntimeError(f"batch notice page {page} success!=1: {payload.get('error')}")
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise RuntimeError(f"batch notice page {page} data is missing")
+        source_page = int(data.get("page_index"))
+        source_page_size = int(data.get("page_size"))
+        source_total_hits = int(data.get("total_hits"))
+        if source_page != page or source_page_size != page_size or source_total_hits < 0:
+            raise RuntimeError(f"batch notice page {page} pagination identity differs")
+        if total_hits is None:
+            total_hits = source_total_hits
+            expected_pages = (total_hits + page_size - 1) // page_size if total_hits > 0 else 0
+            if expected_pages > max_pages:
+                raise RuntimeError(f"batch notice hits={total_hits} exceeds max_pages={max_pages}")
+        elif source_total_hits != total_hits:
+            raise RuntimeError("batch notice total_hits drifted mid-pagination")
+        items = data.get("list") or []
+        page_count += 1
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            art_code = str(item.get("art_code") or "").strip()
+            item_codes = {
+                str(c.get("stock_code") or "").strip().zfill(6)
+                for c in (item.get("codes") or [])
+                if isinstance(c, dict) and str(c.get("stock_code") or "").strip()
+            }
+            for matched in item_codes & batch_set:
+                if art_code and art_code in seen_by_code[matched]:
+                    continue
+                if art_code:
+                    seen_by_code[matched].add(art_code)
+                by_code[matched].append(item)
+        if expected_pages == 0 or page >= expected_pages:
+            break
+    captured_at = _shanghai_now()
+    return {
+        c: NoticeFetchResult(
+            rows=by_code[c],
+            captured_at=captured_at,
+            window_start=begin_date,
+            exhausted=True,
+            page_count=max(1, page_count),
+            total_hits=len(by_code[c]),
+            expected_pages=max(1, page_count) if by_code[c] else 0,
+            window_end=end_date,
+            bounded=True,
+        )
+        for c in normalized
+    }
+
+
 def fetch_pages(
     client: httpx.Client,
     stock_code: str,
@@ -695,6 +801,9 @@ def fetch_pages(
         window_end=window_end,
         bounded=begin_date is not None,
     )
+
+
+_DEFAULT_FETCH_PAGES = fetch_pages
 
 
 def upsert_rows(
@@ -1808,19 +1917,43 @@ def _run_incremental(
         from server.common.scheduler_validation import _read_notice_validation_window
 
         saved_by_code: dict[str, Any] = {}
+        prefetched_by_code: dict[str, NoticeFetchResult] = {}
         published_by_code: dict[str, list[dict[str, Any]]] = {}
         read_error: Exception | None = None
         for index, code in enumerate(codes):
             reused = False
+            used_prefetch = False
             try:
                 if index % 50 == 0:
                     batch_codes = codes[index:index + 50]
                     saved_by_code = {}
+                    prefetched_by_code = {}
                     for candidate in batch_codes:
                         try:
                             saved_by_code[candidate] = shards.load(candidate)
                         except Exception as exc:  # handled for this stock below
                             saved_by_code[candidate] = exc
+                    uncached = [c for c in batch_codes if saved_by_code.get(c) is None]
+                    if fetch_pages is _DEFAULT_FETCH_PAGES:
+                        for off in range(0, len(uncached), _INCREMENTAL_FETCH_BATCH_SIZE):
+                            sub = uncached[off:off + _INCREMENTAL_FETCH_BATCH_SIZE]
+                            if len(sub) < 2:
+                                continue
+                            try:
+                                prefetched_by_code.update(
+                                    fetch_batch_pages(
+                                        client,
+                                        sub,
+                                        page_size=page_size,
+                                        max_pages=max(max_pages, 50),
+                                        begin_date=window_start,
+                                        end_date=window_end,
+                                    )
+                                )
+                                if sleep_seconds > 0:
+                                    time.sleep(sleep_seconds)
+                            except Exception as batch_exc:
+                                logger.warning("批量公告拉取回退单股模式(%s只): %s", len(sub), batch_exc)
                     published_by_code = {candidate: [] for candidate in batch_codes}
                     read_error = None
                     try:
@@ -1837,10 +1970,14 @@ def _run_incremental(
                 if saved is not None:
                     logger.info("%s resume: verified source already captured", code)
                 else:
-                    fetch = fetch_pages(
-                        client, code, page_size=page_size, max_pages=max_pages,
-                        begin_date=window_start, end_date=window_end,
-                    )
+                    if code in prefetched_by_code:
+                        fetch = prefetched_by_code[code]
+                        used_prefetch = True
+                    else:
+                        fetch = fetch_pages(
+                            client, code, page_size=page_size, max_pages=max_pages,
+                            begin_date=window_start, end_date=window_end,
+                        )
                     if (
                         not fetch.bounded
                         or fetch.window_start != window_start
@@ -1925,7 +2062,7 @@ def _run_incremental(
                     {"stock_code": code, "error_type": type(exc).__name__}
                 )
                 logger.warning("%s 失败：%s", code, exc)
-            if not reused and index + 1 < len(codes):
+            if not reused and not used_prefetch and index + 1 < len(codes):
                 time.sleep(max(0.0, sleep_seconds))
 
     coverage = _coverage_ratio(len(succeeded_codes), len(codes))

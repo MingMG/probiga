@@ -16546,3 +16546,276 @@ def realtime_refresh(only: str = Query(default="all", regex="^(all|snapshot|flow
             "job_id": "",
             "error": str(e),
         }
+
+
+# ── 票池三阶段演进（收盘初版 → 晚间新闻/公告 → 外盘联动·盘前版） ──
+_POOL_RISK_KEYWORDS = (
+    "减持", "立案", "问询", "处罚", "警示函", "退市", "预亏", "亏损",
+    "下修", "违规", "诉讼", "冻结", "终止", "解禁", "质押违约", "ST",
+)
+_POOL_POSITIVE_KEYWORDS = (
+    "中标", "重大合同", "预增", "扭亏", "回购", "增持", "大单", "订单",
+    "获批", "战略合作", "投产", "业绩快报", "分红",
+)
+_EXTERNAL_LINKAGE_KEYS = (
+    ("IXIC", "纳斯达克"), ("NDX", "纳指100"), ("SPX", "标普500"), ("DJI", "道琼斯"),
+    ("SOX", "费城半导体"), ("HXC", "纳斯达克金龙"), ("YINN", "3倍做多富时中国"),
+    ("HSI", "恒生指数"), ("USDCNH", "离岸人民币"), ("GC", "COMEX黄金"), ("CL", "WTI原油"),
+)
+
+
+def _classify_pool_event_title(title: str) -> str:
+    text = str(title or "").strip()
+    if not text:
+        return "info"
+    upper = text.upper()
+    for kw in _POOL_RISK_KEYWORDS:
+        if kw in text or kw in upper:
+            return "drop"
+    for kw in _POOL_POSITIVE_KEYWORDS:
+        if kw in text:
+            return "up"
+    return "info"
+
+
+def _normalize_pool_codes(codes: str) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in str(codes or "").split(","):
+        c = raw.strip().split(".")[0]
+        if len(c) == 6 and c.isdigit() and c != "000000" and c not in seen:
+            seen.add(c)
+            out.append(c)
+            if len(out) >= 120:
+                break
+    return out
+
+
+def _build_strategy_pool_evolution(trade_date: str = "", codes: str = "") -> dict:
+    from datetime import date as _date, datetime as _dt, timedelta as _td
+    from zoneinfo import ZoneInfo
+
+    now_sh = _dt.now(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None)
+    today_str = now_sh.strftime("%Y-%m-%d")
+
+    available_dates: list[str] = []
+    try:
+        date_rows = _read_sql(
+            "SELECT DISTINCT CAST(trade_date AS CHAR) AS d FROM st_daily_pool "
+            "WHERE trade_date <= :today ORDER BY trade_date DESC LIMIT 15",
+            {"today": today_str},
+        )
+        available_dates = [str(r["d"])[:10] for r in (date_rows or []) if r.get("d")]
+    except Exception:
+        available_dates = []
+    if not available_dates:
+        try:
+            date_rows = _read_sql(
+                "SELECT DISTINCT CAST(review_date AS CHAR) AS d FROM st_daily_review "
+                "WHERE review_date <= :today ORDER BY review_date DESC LIMIT 15",
+                {"today": today_str},
+            )
+            available_dates = [str(r["d"])[:10] for r in (date_rows or []) if r.get("d")]
+        except Exception:
+            available_dates = []
+
+    req_date = str(trade_date or "").strip()[:10]
+    try:
+        _date.fromisoformat(req_date)
+    except ValueError:
+        req_date = available_dates[0] if available_dates else today_str
+
+    if req_date not in available_dates and req_date <= today_str:
+        available_dates = sorted(set(available_dates + [req_date]), reverse=True)[:15]
+
+    code_list = _normalize_pool_codes(codes)
+    if not code_list:
+        try:
+            pool_rows = _read_sql(
+                "SELECT DISTINCT stock_code FROM st_daily_pool WHERE trade_date = :d LIMIT 120",
+                {"d": req_date},
+            )
+            code_list = _normalize_pool_codes(",".join(str(r.get("stock_code") or "") for r in (pool_rows or [])))
+        except Exception:
+            code_list = []
+
+    next_date = (_date.fromisoformat(req_date) + _td(days=1)).isoformat()
+    evening_events: list[dict] = []
+    by_code: dict[str, dict] = {}
+    evening_latest_at = ""
+
+    # 1) 真实东财公告（收盘后至次日盘前）
+    if code_list:
+        placeholders = ",".join(f":c{i}" for i in range(len(code_list)))
+        params = {f"c{i}": c for i, c in enumerate(code_list)}
+        params["d0"] = req_date
+        params["d1"] = next_date
+        try:
+            notice_rows = _read_sql(
+                "SELECT stock_code, CAST(notice_date AS CHAR) AS notice_date, title, column_name, "
+                "CAST(display_time AS CHAR) AS display_time, detail_url "
+                f"FROM si_notice_eastmoney WHERE stock_code IN ({placeholders}) "
+                "AND association_validated = 1 AND notice_date BETWEEN :d0 AND :d1 "
+                "ORDER BY display_time DESC, notice_date DESC LIMIT 200",
+                params,
+            )
+            for row in notice_rows or []:
+                code = str(row.get("stock_code") or "").zfill(6)
+                title = str(row.get("title") or "").strip()
+                if not title:
+                    continue
+                ts = str(row.get("display_time") or row.get("notice_date") or "")[:19]
+                if ts > evening_latest_at:
+                    evening_latest_at = ts
+                sig = _classify_pool_event_title(title)
+                evening_events.append({
+                    "stock_code": code,
+                    "signal": sig,
+                    "badge": "风险预警" if sig == "drop" else ("晚间催化" if sig == "up" else "公司公告"),
+                    "headline": title,
+                    "time": ts,
+                    "source": "东财公告",
+                    "detail_url": str(row.get("detail_url") or ""),
+                })
+        except Exception:
+            pass
+
+    # 2) 真实晚间财联社/东财快讯（仅匹配票池代码，绝不臆造）
+    if code_list:
+        code_set = set(code_list)
+        try:
+            news_rows = _read_sql(
+                "SELECT title, content, CAST(publish_time AS CHAR) AS publish_time, source, stocks "
+                "FROM st_news_flash "
+                "WHERE publish_time >= :t0 AND publish_time <= :t1 "
+                "ORDER BY publish_time DESC LIMIT 300",
+                {"t0": f"{req_date} 15:00:00", "t1": f"{next_date} 09:25:00"},
+            )
+            for row in news_rows or []:
+                ts = str(row.get("publish_time") or "")[:19]
+                if ts > evening_latest_at:
+                    evening_latest_at = ts
+                title = str(row.get("title") or "").strip() or str(row.get("content") or "").strip()[:80]
+                if not title:
+                    continue
+                stocks_blob = str(row.get("stocks") or "")
+                matched = [c for c in code_set if c in stocks_blob or c in title]
+                if not matched:
+                    continue
+                sig = _classify_pool_event_title(title)
+                for c in matched[:3]:
+                    evening_events.append({
+                        "stock_code": c,
+                        "signal": sig,
+                        "badge": "风险预警" if sig == "drop" else ("晚间催化" if sig == "up" else "晚间快讯"),
+                        "headline": title,
+                        "time": ts,
+                        "source": str(row.get("source") or "快讯"),
+                        "detail_url": "",
+                    })
+        except Exception:
+            pass
+
+    prio = {"drop": 0, "up": 1, "info": 2}
+    evening_events.sort(key=lambda e: (prio.get(e["signal"], 9), e.get("time") or ""))
+    for ev in evening_events:
+        c = ev["stock_code"]
+        cur = by_code.get(c)
+        if cur is None or prio.get(ev["signal"], 9) < prio.get(cur["signal"], 9):
+            by_code[c] = ev
+
+    drop_count = sum(1 for v in by_code.values() if v["signal"] == "drop")
+    up_count = sum(1 for v in by_code.values() if v["signal"] == "up")
+    evening_ready = bool(evening_latest_at) or (req_date < today_str) or (req_date == today_str and now_sh.hour >= 20)
+
+    # 3) 外盘联动·盘前版（真实 st_external_market_context 快照）
+    global_items: list[dict] = []
+    global_known_at = ""
+    global_ready = False
+    global_note = "外盘尚未收盘或盘前快照尚未采集（待次日 08:30 产出）"
+    try:
+        from server.api.routers.research_context import build_global_context
+
+        use_mode = "latest" if req_date >= today_str else "history"
+        query_day = today_str if use_mode == "latest" else next_date
+        gctx = build_global_context(query_day, mode=use_mode)
+        known_at = str(gctx.get("known_at") or "")[:19]
+        if int(gctx.get("available_count") or 0) > 0 and known_at >= f"{req_date} 15:00:00":
+            global_known_at = known_at
+            global_ready = True
+            rows = [r for r in (gctx.get("rows") or []) if r.get("availability") == "available"]
+            key_order = {sym: idx for idx, (sym, _) in enumerate(_EXTERNAL_LINKAGE_KEYS)}
+            rows.sort(key=lambda r: key_order.get(str(r.get("symbol") or ""), 999))
+            for r in rows[:10]:
+                global_items.append({
+                    "symbol": str(r.get("symbol") or ""),
+                    "name": str(r.get("display_name") or r.get("symbol") or ""),
+                    "price": r.get("price"),
+                    "change_pct": r.get("change_pct"),
+                    "market_time": str(r.get("market_time") or "")[:19],
+                })
+            strong = [
+                f"{it['name']} {'+' if (it['change_pct'] or 0) > 0 else ''}{it['change_pct']:.2f}%"
+                for it in global_items
+                if it.get("change_pct") is not None and abs(float(it["change_pct"])) >= 1.2
+            ]
+            global_note = (
+                "隔夜显著波动：" + "、".join(strong[:4])
+                if strong
+                else f"已采集 {len(global_items)} 项外围快照（波动温和，均在 ±1.2% 以内）"
+            )
+    except Exception:
+        pass
+
+    return {
+        "trade_date": req_date,
+        "available_dates": available_dates,
+        "pool_code_count": len(code_list),
+        "stages": {
+            "close": {
+                "id": "close",
+                "label": "① 收盘初版",
+                "time_label": f"{req_date} 15:00",
+                "status": "READY" if code_list else "PENDING",
+                "summary": f"收盘票池 {len(code_list)} 只" if code_list else "当日收盘票池暂未产出",
+            },
+            "evening": {
+                "id": "evening",
+                "label": "② 晚间新闻/公告",
+                "time_label": evening_latest_at or f"{req_date} 20:00+",
+                "status": "READY" if evening_ready else "PENDING",
+                "drop_count": drop_count,
+                "up_count": up_count,
+                "event_count": len(evening_events),
+                "summary": (
+                    f"风险预警 {drop_count} 只 · 晚间催化 {up_count} 只"
+                    if (drop_count or up_count)
+                    else ("已扫描晚间公告与快讯，票池暂无异动" if evening_ready else "晚间公告/快讯待产出")
+                ),
+            },
+            "premarket": {
+                "id": "premarket",
+                "label": "③ 外盘联动·盘前版",
+                "time_label": global_known_at or "次日 08:30",
+                "status": "READY" if global_ready else "PENDING",
+                "summary": global_note,
+            },
+        },
+        "evening_events": evening_events[:40],
+        "by_code": by_code,
+        "global_market": {
+            "ready": global_ready,
+            "known_at": global_known_at,
+            "summary": global_note,
+            "items": global_items,
+        },
+    }
+
+
+@router.get("/strategy-pool/evolution")
+def strategy_pool_evolution(
+    trade_date: str = Query(default=""),
+    codes: str = Query(default=""),
+):
+    """票池三阶段演进（只读真实数据：收盘初版 → 晚间新闻/公告 → 外盘联动盘前版）。"""
+    return _build_strategy_pool_evolution(trade_date=trade_date, codes=codes)
