@@ -142,6 +142,7 @@
       </section>
 
       <section class="view" id="view-hypotheses">
+        <div id="hypothesisFallbackNotice" class="candidate-history-notice" role="status" hidden></div>
         <div class="two">
           <article class="panel">
             <div class="panel-head"><div><p>MARKET HYPOTHESIS</p><h3>今天的市场假设会随盘中证据变化</h3></div><span class="badge" id="marketHypothesisState">等待日级决策</span></div>
@@ -336,51 +337,54 @@
           <div id="formalBacktestDetail" class="formal-backtest-detail"></div>
         </article>
 
-        <div class="evidence-section-title"><span>样本外验收</span><p>以下是当前样本外门禁，与上面的研究回测记录分开。</p></div>
-        <div class="metrics acceptance">
-          <article><span>有效 OOS 模型</span><strong id="activeOosGate">—</strong><small>必须有与冻结公式匹配的有效模型</small></article>
-          <article><span>对应验证 PASS</span><strong id="validationGate">—</strong><small>最近验证必须属于当前有效模型</small></article>
-          <article><span>Level1 连续 5 日</span><strong id="level1Gate">—</strong><small>只计算有效交易日的连续采集证据</small></article>
-        </div>
-        <article class="panel">
-          <div class="panel-head"><div><p>CRITICAL ACCEPTANCE GATES</p><h3>最终生产验收三项硬门槛</h3></div><span class="badge" id="criticalAcceptanceStatus">读取中</span></div>
-          <div id="criticalAcceptanceFacts" class="facts"></div>
-        </article>
-        <div class="metrics validation">
-          <article><span>样本外交易数</span><strong id="oosSamples">—</strong></article>
-          <article><span>单笔净期望</span><strong id="oosExpectancy">—</strong></article>
-          <article><span>Profit Factor</span><strong id="oosPf">—</strong></article>
-          <article><span>平均盈亏比</span><strong id="oosPayoff">—</strong></article>
-          <article><span>最大回撤</span><strong id="oosDd">—</strong></article>
-          <article><span>模拟净利润</span><strong id="oosProfit">—</strong></article>
-        </div>
-        <article class="panel">
-          <div class="panel-head"><div><p>WALK-FORWARD ACCEPTANCE</p><h3>是否允许进入模拟盘</h3></div><span class="badge" id="validationStatus">暂无结果</span></div>
-          <div id="validationEvidence" class="facts"></div>
-        </article>
-        <article class="panel paper-evidence-panel">
-          <div class="panel-head"><div><p>PAPER ACCOUNT</p><h3>模拟账户运行概况</h3></div><span class="badge" id="formalPaperStatus">读取中</span></div>
-          <div id="formalPaperFacts" class="facts"></div>
-        </article>
-        <div class="two research-two">
-          <article class="panel">
-            <div class="panel-head"><div><p>IMMUTABLE BATCH DIFF</p><h3>当前批次 vs 前一批次</h3></div><span class="badge" id="batchDiffStatus">等待批次</span></div>
-            <div id="batchDiffFacts" class="facts"></div>
-          </article>
-          <article class="panel">
-            <div class="panel-head"><div><p>ADVISORY PORTFOLIO INTELLIGENCE</p><h3>替代与组合优化（只读）</h3></div><span class="badge warning" id="advisoryStatus">读取持久化快照</span></div>
-            <div id="advisoryFacts" class="facts"></div>
-          </article>
-        </div>
-        <article class="panel">
-          <div class="panel-head"><div><p>INDEPENDENT MULTI-HORIZON CONTRACTS</p><h3>T+1 / T+5 / T+20 独立模型</h3></div><span class="badge" id="horizonValidationStatus">读取治理配置</span></div>
-          <div class="horizon-contracts" id="horizonContracts">
-            <div data-horizon="T+1"><span>T+1</span><strong>等待模型</strong><small>order=false</small></div>
-            <div data-horizon="T+5"><span>T+5</span><strong>等待模型</strong><small>order=false</small></div>
-            <div data-horizon="T+20"><span>T+20</span><strong>等待模型</strong><small>order=false</small></div>
+        <details id="validationAuditDetails" class="research-details">
+          <summary>查看样本外门禁、批次差异与多周期工程明细（默认收起）</summary>
+          <div class="evidence-section-title"><span>样本外验收</span><p>以下是当前样本外门禁，与上面的研究回测记录分开。</p></div>
+          <div class="metrics acceptance">
+            <article><span>有效 OOS 模型</span><strong id="activeOosGate">—</strong><small>必须有与冻结公式匹配的有效模型</small></article>
+            <article><span>对应验证 PASS</span><strong id="validationGate">—</strong><small>最近验证必须属于当前有效模型</small></article>
+            <article><span>Level1 连续 5 日</span><strong id="level1Gate">—</strong><small>只计算有效交易日的连续采集证据</small></article>
           </div>
-          <div id="horizonFacts" class="facts research-facts"></div>
-        </article>
+          <article class="panel">
+            <div class="panel-head"><div><p>CRITICAL ACCEPTANCE GATES</p><h3>最终生产验收三项硬门槛</h3></div><span class="badge" id="criticalAcceptanceStatus">读取中</span></div>
+            <div id="criticalAcceptanceFacts" class="facts"></div>
+          </article>
+          <div class="metrics validation">
+            <article><span>样本外交易数</span><strong id="oosSamples">—</strong></article>
+            <article><span>单笔净期望</span><strong id="oosExpectancy">—</strong></article>
+            <article><span>Profit Factor</span><strong id="oosPf">—</strong></article>
+            <article><span>平均盈亏比</span><strong id="oosPayoff">—</strong></article>
+            <article><span>最大回撤</span><strong id="oosDd">—</strong></article>
+            <article><span>模拟净利润</span><strong id="oosProfit">—</strong></article>
+          </div>
+          <article class="panel">
+            <div class="panel-head"><div><p>WALK-FORWARD ACCEPTANCE</p><h3>是否允许进入模拟盘</h3></div><span class="badge" id="validationStatus">暂无结果</span></div>
+            <div id="validationEvidence" class="facts"></div>
+          </article>
+          <article class="panel paper-evidence-panel">
+            <div class="panel-head"><div><p>PAPER ACCOUNT</p><h3>模拟账户运行概况</h3></div><span class="badge" id="formalPaperStatus">读取中</span></div>
+            <div id="formalPaperFacts" class="facts"></div>
+          </article>
+          <div class="two research-two">
+            <article class="panel">
+              <div class="panel-head"><div><p>IMMUTABLE BATCH DIFF</p><h3>当前批次 vs 前一批次</h3></div><span class="badge" id="batchDiffStatus">等待批次</span></div>
+              <div id="batchDiffFacts" class="facts"></div>
+            </article>
+            <article class="panel">
+              <div class="panel-head"><div><p>ADVISORY PORTFOLIO INTELLIGENCE</p><h3>替代与组合优化（只读）</h3></div><span class="badge warning" id="advisoryStatus">读取持久化快照</span></div>
+              <div id="advisoryFacts" class="facts"></div>
+            </article>
+          </div>
+          <article class="panel">
+            <div class="panel-head"><div><p>INDEPENDENT MULTI-HORIZON CONTRACTS</p><h3>T+1 / T+5 / T+20 独立模型</h3></div><span class="badge" id="horizonValidationStatus">读取治理配置</span></div>
+            <div class="horizon-contracts" id="horizonContracts">
+              <div data-horizon="T+1"><span>T+1</span><strong>等待模型</strong><small>order=false</small></div>
+              <div data-horizon="T+5"><span>T+5</span><strong>等待模型</strong><small>order=false</small></div>
+              <div data-horizon="T+20"><span>T+20</span><strong>等待模型</strong><small>order=false</small></div>
+            </div>
+            <div id="horizonFacts" class="facts research-facts"></div>
+          </article>
+        </details>
       </section>
 
       <section class="view" id="view-missed">

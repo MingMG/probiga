@@ -364,7 +364,24 @@
       if(view==='positions')state.positions=(paperLedger.positions||[]).concat(paperLedger.today_closed_positions||[]);
       function finish(){if(loadSeq!==state.loadSeq)return;state.loading=false;var failed=Object.keys(state.errors),stamp=new Date().toLocaleTimeString('zh-CN',{hour12:false});el('updatedAt').textContent=failed.length?'部分读取失败 · '+stamp:'刷新于 '+stamp;renderAll();activateView(view);el('truthContext').setAttribute('aria-busy','false');notifyParentResize()}
       var runUid=String((state.context||{}).run_uid||((state.overview||{}).run||{}).run_uid||'');
-      function finishExtensions(){return loadResearchExtensions(view,runUid,loadSeq).then(finish)}
+      function finishExtensions(){
+        var ext=loadResearchExtensions(view,runUid,loadSeq);
+        if(view==='hypotheses'&&!state.errors.hypotheses&&(!Array.isArray(state.hypotheses)||!state.hypotheses.length)&&!el('hypothesisDate').value){
+          state.hypothesisFallbackDate='';
+          return ext.then(function(){
+            return api3('/hypotheses/latest?limit=300',30000).then(function(payload){
+              if(loadSeq!==state.loadSeq)return;
+              var rows=unwrap(payload)||[];
+              if(Array.isArray(rows)&&rows.length){
+                state.hypotheses=rows;
+                state.hypothesisFallbackDate=String((rows[0]||{}).trade_date||'').slice(0,10);
+              }
+            }).catch(function(){});
+          }).then(finish);
+        }
+        state.hypothesisFallbackDate='';
+        return ext.then(finish);
+      }
       if(runUid&&['portfolio','positions','orders','evidence'].indexOf(view)>=0){return requestResult('lineage',api3('/decision-runs/'+encodeURIComponent(runUid)+'/lineage'),{}).then(function(result){if(loadSeq!==state.loadSeq)return;if(result.ok){state.lineage=result.value;state.loadedKeys.lineage=true}else{state.errors.lineage=result.error;if(state.loadedKeys.lineage)state.staleKeys.lineage=true;else state.lineage={}}return finishExtensions()})}
       return finishExtensions();
     }).catch(function(err){if(loadSeq!==state.loadSeq)return;state.loading=false;state.errors.load=errorText(err);el('updatedAt').textContent='API_DOWN';renderTruthContext();el('heroTitle').textContent='API_DOWN：每日结果接口不可用';el('heroReason').textContent=errorText(err);el('hero').classList.add('blocked');el('truthContext').setAttribute('aria-busy','false');notifyParentResize()})
@@ -559,6 +576,18 @@
   }
   function evidenceText(items){return (items||[]).slice(0,2).join('；')||'尚无新增证据'}
   function renderHypotheses(){
+    var fbNotice=el('hypothesisFallbackNotice');
+    if(fbNotice){
+      var fbDate=String(state.hypothesisFallbackDate||'');
+      var reqDate=String(state.requestedDate||(state.dailyResult||{}).requested_trade_date||(state.context||{}).requested_date||'').slice(0,10);
+      if(fbDate){
+        fbNotice.hidden=false;
+        fbNotice.textContent=(reqDate?reqDate+' 尚未产出新交易假设；':'')+'当前自动展示最近一期（'+fbDate+'）共 '+(state.hypotheses||[]).length+' 条历史判断供复盘。点击任意一行“看证据”可查看完整时间线；不会触发下单。';
+      }else{
+        fbNotice.hidden=true;
+        fbNotice.textContent='';
+      }
+    }
     if(state.errors.hypotheses||state.pendingKeys.hypotheses){var failed=!!state.errors.hypotheses;el('marketHypothesisState').textContent=failed?'证据不可用':'读取中';el('marketHypothesisState').className='badge '+(failed?'danger':'warning');el('marketHypothesisFacts').innerHTML=fact('当前状态',failed?'读取失败，不能把缺失证据解释为没有风险或没有机会':'正在核对所选日期的证据');el('hypothesisRows').innerHTML=empty(10,failed?'连续跟踪读取失败：'+state.errors.hypotheses:'正在读取所选日期的交易假设');return}
     var market=state.hypotheses.find(function(x){return x.scope_type==='MARKET'})||{};
     var marketState=market.state?hypothesisName(market.state):'等待日级决策';
@@ -600,7 +629,7 @@
     if(day)params.push('trade_date='+encodeURIComponent(day));
     if(st)params.push('state='+encodeURIComponent(st));
     if(q)params.push('q='+encodeURIComponent(q));
-    var requestSeq=(state.hypothesisRequestSeq||0)+1,loadSeq=state.loadSeq;state.hypothesisRequestSeq=requestSeq;state.hypothesisDetailRequestSeq=(state.hypothesisDetailRequestSeq||0)+1;state.hypotheses=[];state.hypothesisDetail=null;state.pendingKeys.hypotheses=true;delete state.errors.hypotheses;el('hypothesisDetail').innerHTML='';el('hypothesisDetailTitle').textContent='点击“看证据”查看完整后续验证';renderHypotheses();
+    var requestSeq=(state.hypothesisRequestSeq||0)+1,loadSeq=state.loadSeq;state.hypothesisRequestSeq=requestSeq;state.hypothesisDetailRequestSeq=(state.hypothesisDetailRequestSeq||0)+1;state.hypotheses=[];state.hypothesisFallbackDate='';state.hypothesisDetail=null;state.pendingKeys.hypotheses=true;delete state.errors.hypotheses;el('hypothesisDetail').innerHTML='';el('hypothesisDetailTitle').textContent='点击“看证据”查看完整后续验证';renderHypotheses();
     syncFilters();api3('/hypotheses/latest?'+params.join('&')).then(function(v){if(requestSeq!==state.hypothesisRequestSeq||loadSeq!==state.loadSeq)return;delete state.errors.hypotheses;delete state.pendingKeys.hypotheses;state.hypotheses=unwrap(v)||[];renderHypotheses()}).catch(function(err){if(requestSeq!==state.hypothesisRequestSeq||loadSeq!==state.loadSeq)return;delete state.pendingKeys.hypotheses;state.errors.hypotheses=errorText(err);renderHypotheses();renderTruthContext()})
   }
   function renderResearchObservationPool(formalCurrent,requestedDate,formalRequestedDate){
@@ -922,7 +951,21 @@
     if(!el('strategyVersionRows'))return;
     var strategies=state.strategyVersions||[],backtests=((state.researchOperations||{}).backtests)||[],strategyError=state.errors.strategyVersions,historyError=state.errors.backtestHistory,select=el('formalBacktestStrategy'),selectedKey=state.formalStrategyKey||'';
     if(select){
-      select.innerHTML='<option value="">选择一个可运行版本</option>'+strategies.map(function(row,index){return {row:row,index:index}}).filter(function(item){return formalBacktestRunnable(item.row)}).map(function(item){var row=item.row,index=item.index,key=String(row.strategy_id||'')+'@@'+String(row.version||'');return '<option value="'+index+'"'+(key===selectedKey?' selected':'')+'>'+esc(formalStrategyLabel(row)+' · '+row.strategy_id+' @ '+row.version)+'</option>'}).join('');
+      var runnableItems=strategies.map(function(row,index){return {row:row,index:index}}).filter(function(item){return formalBacktestRunnable(item.row)});
+      if(!selectedKey&&runnableItems.length){
+        var firstRow=runnableItems[0].row;
+        selectedKey=String(firstRow.strategy_id||'')+'@@'+String(firstRow.version||'');
+        state.formalStrategyKey=selectedKey;
+        var endInput=el('formalBacktestEnd'),startInput=el('formalBacktestStart');
+        var latestRun=String(firstRow.latest_runnable_session||'').slice(0,10);
+        var minStart=String(firstRow.backtest_adapter_minimum_start_date||'2021-01-04').slice(0,10);
+        if(endInput&&!endInput.value&&/^\d{4}-\d{2}-\d{2}$/.test(latestRun))endInput.value=latestRun;
+        if(startInput&&!startInput.value&&/^\d{4}-\d{2}-\d{2}$/.test(latestRun)){
+          var defaultStart='2025-01-02';
+          startInput.value=defaultStart>=minStart&&defaultStart<latestRun?defaultStart:minStart;
+        }
+      }
+      select.innerHTML='<option value="">选择一个可运行版本</option>'+runnableItems.map(function(item){var row=item.row,index=item.index,key=String(row.strategy_id||'')+'@@'+String(row.version||'');return '<option value="'+index+'"'+(key===selectedKey?' selected':'')+'>'+esc(formalStrategyLabel(row)+' · '+row.strategy_id+' @ '+row.version)+'</option>'}).join('');
     }
     function missingEvidence(row){var lifecycle=String(row.lifecycle_status||'').toUpperCase(),validation=row.validation||{};if(lifecycle==='RETIRED')return '版本已淘汰，只保留历史';if(lifecycle==='SUSPENDED')return '先处理暂停原因';if(lifecycle==='PAPER_ACTIVE')return '继续积累模拟成交与复盘';if(lifecycle==='PAPER_TRIAL')return validation.paper_gate_passed===true?'等待正式治理决定':'模拟样本或门槛尚未通过';if(lifecycle==='SHADOW')return validation.shadow_gate_passed===true?'等待模拟授权':'影子观察证据尚未通过';if(lifecycle==='OOS_PASSED')return '等待影子观察确认';if(lifecycle==='RESEARCH')return '样本外验收尚未通过';return '尚未形成可用研究证据'}
     function evidence(row){var validation=row.validation||{},parts=[];if(validation.oos_gate_passed===true)parts.push('样本外 PASS');if(validation.shadow_gate_passed===true)parts.push('影子门槛 PASS');if(validation.paper_gate_passed===true)parts.push('模拟门槛 PASS');return parts.join('；')||'尚无通过证据'}
