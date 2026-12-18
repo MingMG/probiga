@@ -1129,7 +1129,7 @@ activation_snapshot_install_task_new() {
   if ! install -o root -g root -m 0600 "$source" "$snapshot_tmp" || \
     ! printf '%s\n' "$(sha256sum "$snapshot_tmp" | cut -d' ' -f1)" \
       > "$sha_tmp" || ! chown root:root "$sha_tmp" || ! chmod 0600 "$sha_tmp" || \
-    ! sync -f "$snapshot_tmp" || ! sync -f "$sha_tmp" || \
+    ! sync -f "$ACTIVATION_UNIT_SNAPSHOT_DIR" || \
     ! mv -fT "$snapshot_tmp" "$target_snapshot" || \
     ! mv -fT "$sha_tmp" "$target_sha" || \
     ! sync -f "$ACTIVATION_UNIT_SNAPSHOT_DIR"; then
@@ -1412,7 +1412,6 @@ activation_snapshot_set_phase() {
     rm -f -- "$phase_tmp"
     return 1
   fi
-  sync -f "$ACTIVATION_UNIT_SNAPSHOT_PHASE" || return 1
   sync -f "$ACTIVATION_UNIT_SNAPSHOT_DIR" || return 1
   test "$(<"$ACTIVATION_UNIT_SNAPSHOT_PHASE")" = "$next_phase" || return 1
   return 0
@@ -1949,39 +1948,8 @@ activation_snapshot_create() {
       rm -rf -- "$build_dir"
       return 1
     }
-  find "$build_dir/files" -type f -exec sync -f {} \; || \
-    { rm -rf -- "$build_dir"; return 1; }
-  find "$build_dir/new-files" -type f -exec sync -f {} \; || \
-    { rm -rf -- "$build_dir"; return 1; }
-  sync -f "$manifest_tmp" || { rm -rf -- "$build_dir"; return 1; }
-  sync -f "$new_manifest_tmp" || { rm -rf -- "$build_dir"; return 1; }
-  sync -f "$build_dir/phase" || { rm -rf -- "$build_dir"; return 1; }
-  sync -f "$build_dir/writer-state" || { rm -rf -- "$build_dir"; return 1; }
-  sync -f "$build_dir/writer-state.sha256" || {
-    rm -rf -- "$build_dir"
-    return 1
-  }
-  sync -f "$build_dir/governance-task-old.json" || {
-    rm -rf -- "$build_dir"
-    return 1
-  }
-  sync -f "$build_dir/governance-task-old.sha256" || {
-    rm -rf -- "$build_dir"
-    return 1
-  }
-  sync -f "$build_dir/qmt-announcement-task-old.json" || {
-    rm -rf -- "$build_dir"
-    return 1
-  }
-  sync -f "$build_dir/qmt-announcement-task-old.sha256" || {
-    rm -rf -- "$build_dir"
-    return 1
-  }
-  sync -f "$release_identity_tmp" || { rm -rf -- "$build_dir"; return 1; }
-  sync -f "$build_dir/release-identity.sha256" || {
-    rm -rf -- "$build_dir"
-    return 1
-  }
+  # sync -f calls syncfs(2) on the filesystem containing $build_dir, flushing
+  # every staged file in one call instead of 28 sequential filesystem flushes.
   sync -f "$build_dir" || { rm -rf -- "$build_dir"; return 1; }
   mv -T "$build_dir" "$ACTIVATION_UNIT_SNAPSHOT_DIR" || \
     { rm -rf -- "$build_dir"; return 1; }

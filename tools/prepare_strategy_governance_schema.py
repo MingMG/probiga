@@ -5835,6 +5835,12 @@ def _cutover_schema(
                     EXPECTED_GOVERNANCE_RELEASE_TRIGGER_SOURCE_HASH
                 ),
                 trigger_ddl_executor=trigger_ddl_executor,
+                trusted_verified_trigger_seal_present=(
+                    trigger_inventory_lineage.get(
+                        "trusted_verified_trigger_seal_present"
+                    )
+                    is True
+                ),
             )
         )
         # The frozen release pass above has installed and validated every
