@@ -690,6 +690,39 @@ def test_cninfo_provider_fetch_batch_groups_and_splits_on_overflow():
         assert r.receipt["pagination_mode"] == "EXACT_STOCK_SINGLE_PAGE"
 
 
+def test_suspension_evidence_accepts_next_day_carryover_suspended_tick():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from server.common.qmt_datadir_daily_coverage import suspension_evidence
+
+    china = ZoneInfo("Asia/Shanghai")
+    ev_ms = int(datetime(2026, 12, 18, 9, 15, 15, tzinfo=china).timestamp() * 1000)
+    snap = {
+        "source": "gj_big_qmt_inner",
+        "quote_acquisition_protocol": "probiga.qmt-full-tick-poll.v1",
+        "quote_acquisition_mode": "full_tick_poll",
+        "generated_at": "2026-12-18 13:04:27",
+        "batch_id": "batch-20261218-1304",
+        "quotes": {
+            "600180.SH": {
+                "time": ev_ms,
+                "stockStatus": 7,
+                "open": 0.0,
+                "high": 0.0,
+                "low": 0.0,
+                "volume": 0,
+                "amount": 0.0,
+                "_probiga_observed_at": "2026-12-18 09:15:16",
+                "_probiga_acquisition_method": "ContextInfo.get_full_tick",
+            }
+        },
+    }
+    res = suspension_evidence(snap, "600180", "2026-12-17", datetime(2026, 12, 18, 13, 5, 0))
+    assert res["kind"] == "NATIVE_QMT_SUSPENSION"
+    assert res["stock_code"] == "600180"
+    assert res["target_date"] == "2026-12-17"
+
+
 
 
 

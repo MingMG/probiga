@@ -81,13 +81,21 @@ def _native_post_close_tick(snapshot: Mapping[str, Any], code: str, day: str, cu
     observed = _stamp(raw.get("_probiga_observed_at"))
     event = datetime.fromtimestamp(float(raw["time"]) / 1000, CHINA).replace(tzinfo=None)
     closed = datetime.combine(datetime.fromisoformat(day).date(), time(15, 0))
+    next_day_carryover = (
+        observed.date() > closed.date()
+        and event.date() == observed.date()
+        and closed <= event <= generated
+        and bool(str(snapshot.get("batch_id") or "").strip())
+    )
     if (not closed <= observed <= generated <= cutoff
-            or event.date().isoformat() != day
+            or (event.date().isoformat() != day and not next_day_carryover)
             or raw.get("_probiga_acquisition_method") != "ContextInfo.get_full_tick"):
         raise ValueError("target-day native post-close suspension is unproven: " + code)
-    # A later poll can return the previous session's final native event.
-    # Keep the real observation time so the receipt is unavailable before recovery.
-    if observed.date() != closed.date() and (
+    # A later poll can return the previous session's final native event, or on
+    # the next trading day after 09:15 a continuously suspended stock carries
+    # stockStatus=7 with zero OHLCV. Keep the real observation time so the
+    # receipt is unavailable before recovery.
+    if observed.date() != closed.date() and not next_day_carryover and (
         not closed <= event <= observed or not str(snapshot.get("batch_id") or "").strip()
     ):
         raise ValueError("target-day native post-close suspension is unproven: " + code)
