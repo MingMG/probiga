@@ -2277,7 +2277,7 @@ def main(argv: list[str] | None = None) -> int:
             and not shared_failures
             and disposition_coverage == 1.0
         ):
-            for seal_attempt in range(2):
+            for seal_attempt in range(5):
                 try:
                     atomic_batch = append_finance_atomic_batch_seal(
                         engine,
@@ -2301,12 +2301,12 @@ def main(argv: list[str] | None = None) -> int:
                         else None
                     )
                     if (
-                        seal_attempt == 0
+                        seal_attempt < 4
                         and isinstance(exc, SQLAlchemyError)
                         and errno in {1205, 1213, 2006, 2013}
                     ):
                         engine.dispose()
-                        time.sleep(5)
+                        time.sleep(5 * (seal_attempt + 1))
                         continue
                     seal_failure = {
                         "stock_code": "ATOMIC_BATCH_SEAL",
