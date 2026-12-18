@@ -332,16 +332,24 @@ def _document_worker(payload: dict, timeout_seconds: float) -> dict:
     from server.common.process_env import build_child_env
 
     root = Path(__file__).resolve().parents[2]
-    try:
-        worker = subprocess.run(
-            [sys.executable, "-B", "-m", __name__], cwd=root, env=build_child_env(root),
-            input=json.dumps({**payload, "timeout_seconds": timeout_seconds}),
-            capture_output=True, text=True, encoding="utf-8", timeout=timeout_seconds,
-            **({"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}),
-        )
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("historical_lifecycle_document: total deadline exceeded") from None
-    if worker.returncode or len(worker.stdout.encode("utf-8")) > 4 * 1024 * 1024:
+    last_rc = 0
+    worker = None
+    for attempt in range(2):
+        try:
+            worker = subprocess.run(
+                [sys.executable, "-B", "-m", __name__], cwd=root, env=build_child_env(root),
+                input=json.dumps({**payload, "timeout_seconds": timeout_seconds}),
+                capture_output=True, text=True, encoding="utf-8", timeout=timeout_seconds,
+                **({"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}),
+            )
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("historical_lifecycle_document: total deadline exceeded") from None
+        last_rc = worker.returncode
+        if last_rc == 0:
+            break
+        if attempt == 0:
+            time.sleep(2.0)
+    if worker is None or last_rc or len(worker.stdout.encode("utf-8")) > 4 * 1024 * 1024:
         raise RuntimeError("historical_lifecycle_document: official evidence worker failed")
     result = json.loads(worker.stdout)
     if not isinstance(result, dict):

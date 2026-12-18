@@ -1475,7 +1475,13 @@ class CninfoMarketAnnouncementProvider:
         if start_at > cutoff:
             raise ValueError("CNInfo announcement request identity differs")
         results: list[ProviderResult] = []
-        chunk_size = CNINFO_MULTI_STOCK_BATCH_SIZE
+        window_days = (cutoff.date() - start_at.date()).days
+        if window_days <= 5:
+            chunk_size = CNINFO_MULTI_STOCK_BATCH_SIZE
+        elif window_days <= 15:
+            chunk_size = 6
+        else:
+            chunk_size = 3
         for idx in range(0, len(instruments), chunk_size):
             chunk = instruments[idx : idx + chunk_size]
             results.extend(
