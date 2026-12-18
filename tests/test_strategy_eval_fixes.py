@@ -722,6 +722,12 @@ def test_suspension_evidence_accepts_next_day_carryover_suspended_tick():
     assert res["stock_code"] == "600180"
     assert res["target_date"] == "2026-12-17"
 
+    # A stale past tick (before target_date) must still be rejected.
+    stale_ms = int(datetime(2026, 12, 16, 15, 0, 0, tzinfo=china).timestamp() * 1000)
+    snap["quotes"]["600180.SH"]["time"] = stale_ms
+    with pytest.raises(ValueError, match="suspension is unproven"):
+        suspension_evidence(snap, "600180", "2026-12-17", datetime(2026, 12, 18, 13, 5, 0))
+
 
 
 
