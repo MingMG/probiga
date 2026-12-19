@@ -159,8 +159,10 @@
                             try {
                                 data = JSON.parse(text);
                             } catch (e) {
-                                var preview = text.replace(/\s+/g, ' ').trim().slice(0, 200);
-                                var parseError = new Error(preview || ('HTTP ' + r.status));
+                                var preview = text.replace(/\s+/g, ' ').trim();
+                                var isHtml = /^<!doctype|^<html|^<head|^<body/i.test(preview);
+                                var safeMsg = isHtml || !r.ok ? ('服务暂不可用（HTTP ' + r.status + '）') : (preview.slice(0, 120) || ('HTTP ' + r.status));
+                                var parseError = new Error(safeMsg);
                                 parseError.httpStatus = r.status;
                                 parseError.invalidJson = true;
                                 throw parseError;
@@ -831,17 +833,98 @@
         if (/^[569]/.test(c)) return 'sh';
         return 'sz';
     }
+    function renderKlineSvg(container, readout, bars) {
+        if (!bars || !bars.length) {
+            container.innerHTML = '<div style="padding:48px 0;text-align:center;color:#94a3b8">暂无日线 K 线数据</div>';
+            return;
+        }
+        var W = Math.max(680, container.clientWidth || 860), H = 430;
+        var padL = 56, padR = 16, padT = 18, mainH = 290, volTop = 326, volH = 74;
+        var minP = Infinity, maxP = -Infinity, maxV = 0;
+        bars.forEach(function (b) {
+            if (b.low != null && b.low < minP) minP = b.low;
+            if (b.high != null && b.high > maxP) maxP = b.high;
+            if (b.volume > maxV) maxV = b.volume;
+        });
+        if (!isFinite(minP) || !isFinite(maxP)) { container.innerHTML = '<div style="padding:48px 0;text-align:center;color:#94a3b8">K 线价格数据不完整</div>'; return; }
+        var spanP = Math.max(0.01, maxP - minP);
+        minP -= spanP * 0.05; maxP += spanP * 0.05; spanP = maxP - minP;
+        var plotW = W - padL - padR, step = plotW / bars.length, cw = Math.max(2, Math.min(10, step * 0.68));
+        function yP(v) { return padT + mainH - ((v - minP) / spanP) * mainH; }
+        function xI(i) { return padL + i * step + step / 2; }
+        function maPath(n, color) {
+            var pts = [], sum = 0;
+            for (var i = 0; i < bars.length; i++) {
+                sum += Number(bars[i].close || 0);
+                if (i >= n) sum -= Number(bars[i - n].close || 0);
+                if (i >= n - 1) pts.push((pts.length ? 'L' : 'M') + xI(i).toFixed(1) + ',' + yP(sum / n).toFixed(1));
+            }
+            return pts.length ? '<path d="' + pts.join(' ') + '" fill="none" stroke="' + color + '" stroke-width="1.3"/>' : '';
+        }
+        var svg = ['<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;height:' + H + 'px;display:block">'];
+        for (var g = 0; g <= 4; g++) {
+            var gv = minP + (spanP * g / 4), gy = yP(gv);
+            svg.push('<line x1="' + padL + '" y1="' + gy.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + gy.toFixed(1) + '" stroke="#1e293b" stroke-dasharray="3,3"/>');
+            svg.push('<text x="' + (padL - 6) + '" y="' + (gy + 4).toFixed(1) + '" text-anchor="end" fill="#94a3b8" font-size="11">' + gv.toFixed(2) + '</text>');
+        }
+        bars.forEach(function (b, i) {
+            if (b.open == null || b.close == null || b.high == null || b.low == null) return;
+            var up = b.close >= b.open, col = up ? '#ef4444' : '#22c55e', cx = xI(i);
+            var yO = yP(b.open), yC = yP(b.close), yH = yP(b.high), yL = yP(b.low);
+            var top = Math.min(yO, yC), bh = Math.max(1.2, Math.abs(yC - yO));
+            svg.push('<line x1="' + cx.toFixed(1) + '" y1="' + yH.toFixed(1) + '" x2="' + cx.toFixed(1) + '" y2="' + yL.toFixed(1) + '" stroke="' + col + '" stroke-width="1"/>');
+            svg.push('<rect x="' + (cx - cw / 2).toFixed(1) + '" y="' + top.toFixed(1) + '" width="' + cw.toFixed(1) + '" height="' + bh.toFixed(1) + '" fill="' + col + '"/>');
+            if (maxV > 0 && b.volume > 0) {
+                var vh = Math.max(1, (b.volume / maxV) * volH);
+                svg.push('<rect x="' + (cx - cw / 2).toFixed(1) + '" y="' + (volTop + volH - vh).toFixed(1) + '" width="' + cw.toFixed(1) + '" height="' + vh.toFixed(1) + '" fill="' + col + '" opacity="0.55"/>');
+            }
+            if (i === 0 || i === bars.length - 1 || i % Math.max(1, Math.floor(bars.length / 5)) === 0) {
+                svg.push('<text x="' + cx.toFixed(1) + '" y="' + (H - 8) + '" text-anchor="middle" fill="#64748b" font-size="10">' + b.date.slice(5) + '</text>');
+            }
+            svg.push('<rect data-ki="' + i + '" x="' + (padL + i * step).toFixed(1) + '" y="' + padT + '" width="' + step.toFixed(1) + '" height="' + (H - padT - 20) + '" fill="transparent"/>');
+        });
+        svg.push(maPath(5, '#facc15'), maPath(10, '#38bdf8'), maPath(20, '#c084fc'), '</svg>');
+        container.innerHTML = svg.join('');
+        function showBar(b) {
+            if (!readout || !b) return;
+            var chg = b.change_pct != null ? (b.change_pct >= 0 ? '+' : '') + Number(b.change_pct).toFixed(2) + '%' : '-';
+            var cCol = b.change_pct != null && b.change_pct < 0 ? '#22c55e' : '#ef4444';
+            readout.innerHTML = '<span>日期 <b style="color:#f8fafc">' + b.date + '</b></span>' +
+                '<span>开 <b style="color:#f8fafc">' + (b.open != null ? b.open.toFixed(2) : '-') + '</b></span>' +
+                '<span>高 <b style="color:#ef4444">' + (b.high != null ? b.high.toFixed(2) : '-') + '</b></span>' +
+                '<span>低 <b style="color:#22c55e">' + (b.low != null ? b.low.toFixed(2) : '-') + '</b></span>' +
+                '<span>收 <b style="color:' + cCol + '">' + (b.close != null ? b.close.toFixed(2) : '-') + ' (' + chg + ')</b></span>' +
+                '<span>成交额 <b style="color:#60a5fa">' + (b.amount ? fmtMoney(b.amount) : '-') + '</b></span>' +
+                '<span style="margin-left:auto"><span style="color:#facc15">● MA5</span> <span style="color:#38bdf8">● MA10</span> <span style="color:#c084fc">● MA20</span></span>';
+        }
+        showBar(bars[bars.length - 1]);
+        container.onmousemove = function (ev) {
+            var idx = ev.target && ev.target.getAttribute && ev.target.getAttribute('data-ki');
+            if (idx != null && bars[Number(idx)]) showBar(bars[Number(idx)]);
+        };
+    }
     window.openKlineModal = function (code, name) {
         var c = String(code || '').trim().split('.')[0];
-        var url = 'https://quote.eastmoney.com/' + eastmoneyExchangePrefix(c) + encodeURIComponent(c) + '.html#fullScreenChart';
-        var d = el('datePicker').value;
-        document.getElementById('klineModalTitle').textContent = '📈 ' + c + ' ' + (name || '') + '  |  行情日期: ' + d + '（请在图表中选择对应日期）';
-        document.getElementById('klineIframe').src = url;
+        var extUrl = 'https://quote.eastmoney.com/' + eastmoneyExchangePrefix(c) + encodeURIComponent(c) + '.html#fullScreenChart';
+        var d = el('datePicker') ? el('datePicker').value : '';
+        document.getElementById('klineModalTitle').textContent = '📈 ' + c + ' ' + (name || '') + '  |  日线 K 线（近 90 个交易日）';
+        var extEl = document.getElementById('klineExtLink');
+        if (extEl) extEl.href = extUrl;
+        var box = document.getElementById('klineChartContainer');
+        var readout = document.getElementById('klineReadout');
+        if (readout) readout.textContent = '加载 K 线数据中...';
+        if (box) box.innerHTML = '<div style="padding:48px 0;text-align:center;color:#94a3b8">加载中...</div>';
         document.getElementById('klineModal').classList.add('show');
+        fetchRawJsonWithTimeout('/api/hot-data/stock-kline?stock_code=' + encodeURIComponent(c) + '&days=90' + (d ? '&end_date=' + encodeURIComponent(d) : ''), 10000)
+            .then(function (res) { renderKlineSvg(box, readout, (res && res.bars) || []); })
+            .catch(function (err) {
+                if (box) box.innerHTML = '<div style="padding:48px 0;text-align:center;color:#f87171">K 线加载失败：' + escHtml(err && err.message ? err.message : '请求异常') + '</div>';
+            });
     };
     window.closeKlineModal = function () {
         document.getElementById('klineModal').classList.remove('show');
-        document.getElementById('klineIframe').src = '';
+        var box = document.getElementById('klineChartContainer');
+        if (box) box.innerHTML = '';
     };
     document.addEventListener('keydown', function (e) {
         if (e.key !== 'Escape') return;
@@ -5331,7 +5414,7 @@
             fetchJsonWithTimeout('/recommended-stocks?trade_date=' + encodeURIComponent(recDate), 9000).catch(function () { return {}; }),
             fetchRawJsonWithTimeout('/api/portfolio/list', 4500).catch(function () { return {}; }),
             fetchJsonWithTimeout('/sector-rotation?trade_date=' + encodeURIComponent(recDate) + '&days=10', 7000).catch(function () { return {}; }),
-            fetchJsonWithTimeout('/hot-data/hunter-watch?trade_date=' + encodeURIComponent(recDate) + '&limit=12', 7000).catch(function () { return {}; })
+            fetchRawJsonWithTimeout('/api/hot-data/hunter-watch?trade_date=' + encodeURIComponent(recDate) + '&limit=12', 7000).catch(function () { return {}; })
         ]).then(function (results) {
             var rec = results[0] || {};
             var portfolio = results[1] || {};
@@ -8988,7 +9071,7 @@
                 var sum = res.summary || {};
                 window._pfAvailableCashYuan = sum.available_cash_yuan != null ? Number(sum.available_cash_yuan) : null;
                 var toolbar = '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:10px">' +
-                    '<span id="pfSummaryBar" style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;font-size:13px;color:#ccc">' +
+                    '<span id="pfSummaryBar" style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;font-size:13px;color:#334155">' +
                     '<span>持仓 <span id="pfHoldingCount" style="color:#ff9800;font-weight:700">'+(sum.holding_count||0)+'</span> 只</span>' +
                     '<span>今开 <span id="pfTodayOpenCount" style="color:#1a73e8;font-weight:700">'+(sum.today_open_count||0)+'</span> 只</span>' +
                     '<span>今清 <span id="pfTodayClearedCount" style="color:#64748b;font-weight:700">'+(sum.today_cleared_count||0)+'</span> 只</span>' +
@@ -8998,17 +9081,30 @@
                     '<span title="券商当前可用资金（供盘后复盘硬卡新开仓名额）">可用资金 <span id="pfAvailableCash">'+window.pfFmtCash(sum.available_cash_yuan)+'</span> <button onclick="pfEditCash()" style="padding:1px 6px;margin-left:2px;border:1px solid #334155;border-radius:4px;background:#1e293b;color:#93c5fd;cursor:pointer;font-size:11px">改</button></span>' +
                     '</span>' +
                     '<span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">' +
-                    '<span style="font-size:14px;font-weight:700;color:#e0e0e0">📈 我的自选股 ('+res.total+'只)</span>' +
+                    '<span style="font-size:14px;font-weight:700;color:#0f172a">📈 我的自选股 ('+res.total+'只)</span>' +
                     '<input id="pfImportFile" type="file" accept=".csv,.tsv,.txt,.xls,.xlsx" style="display:none" onchange="pfHandleImportFile(this)">' +
                     '<button onclick="pfTriggerImport()" title="支持东财/同花顺/QMT导出的持仓表或交割单(.csv/.txt/.xls/.xlsx)" style="padding:4px 10px;border:none;border-radius:4px;background:#2563eb;color:#fff;cursor:pointer;font-size:11px;font-weight:600">📥 导入交割单/持仓</button>' +
-                    '<span id="pfImportStatus" style="font-size:11px;color:#93c5fd"></span>' +
+                    '<span id="pfImportStatus" style="font-size:11px;color:#2563eb"></span>' +
                     '<button onclick="savePfOrder()" style="padding:4px 10px;border:none;border-radius:4px;background:#f0c040;color:#1a1a1a;cursor:pointer;font-size:11px;font-weight:600">💾 保存顺序</button>' +
                     '<button onclick="refreshPfPrices()" style="padding:4px 10px;border:none;border-radius:4px;background:#388e3c;color:#fff;cursor:pointer;font-size:11px">📡 同步行情</button>' +
-                    '<button onclick="loadPortfolio()" style="padding:4px 12px;border:none;border-radius:4px;background:#333;color:#aaa;cursor:pointer;font-size:12px">🔄 刷新</button>' +
+                    '<button onclick="loadPortfolio()" style="padding:4px 12px;border:none;border-radius:4px;background:#334155;color:#f8fafc;cursor:pointer;font-size:12px">🔄 刷新</button>' +
                     '</span></div>';
 
                 if (!res.data || !res.data.length) {
                     c.innerHTML = addForm + toolbar + '<div class="loading">暂无自选股</div>';
+                    if (typeof window._pfRefreshMarketBar === 'function') window._pfRefreshMarketBar();
+                    else {
+                        fetchRawJsonWithTimeout('/api/monitor/data?_=' + Date.now(), 8000, {cache:'no-store'}).then(function(md) {
+                            var bar = document.getElementById('pfMarketBar');
+                            if (!bar || !md || md.error) return;
+                            var upc = Number(md.up_count || 0), dnc = Number(md.down_count || 0), flat = Number(md.flat_count || 0);
+                            var total = Number(md.total_count || 0) || Math.max(1, upc + dnc + flat);
+                            var amt = md.total_amount ? (md.total_amount / 1e8).toFixed(0) + '亿' : '-';
+                            bar.innerHTML = '<span style="font-weight:600;color:#e5e7eb">📊 市场 <b style="color:#94a3b8">' + escHtml(md.trade_date || '-') + '</b></span>' +
+                                '<span>上涨 <b style="color:#ef4444">' + upc + '</b></span><span>平盘 <b>' + flat + '</b></span><span>下跌 <b style="color:#22c55e">' + dnc + '</b></span>' +
+                                '<span>红盘 <b style="color:#f59e0b">' + (upc / total * 100).toFixed(0) + '%</b></span><span>成交 <b style="color:#60a5fa">' + amt + '</b></span>';
+                        }).catch(function(){});
+                    }
                     return;
                 }
 
@@ -9894,7 +9990,7 @@
             var mainFlow = Number(today.main_net_inflow);
             score += mainFlow > 0 ? 10 : (mainFlow < 0 ? -10 : 0);
             tags.push({
-                label: 'Day Flow',
+                label: '当日主力',
                 value: fmtFlow(mainFlow),
                 direction: mainFlow > 0 ? '\u5efa\u4ed3' : (mainFlow < 0 ? '\u51fa\u8d27' : '\u4e2d\u6027')
             });
@@ -9904,7 +10000,7 @@
             var flow5d = Number(cap.flow_5d);
             score += flow5d > 0 ? 8 : (flow5d < 0 ? -8 : 0);
             tags.push({
-                label: '5D Flow',
+                label: '5日主力',
                 value: fmtFlow(flow5d),
                 direction: flow5d > 0 ? '\u5efa\u4ed3' : (flow5d < 0 ? '\u51fa\u8d27' : '\u4e2d\u6027')
             });
@@ -9914,7 +10010,7 @@
             var priceChange = Number(market.change_pct);
             score += priceChange > 0 ? 4 : (priceChange < 0 ? -4 : 0);
             tags.push({
-                label: 'Price',
+                label: '涨跌幅',
                 value: pct(priceChange),
                 direction: mainforcePriceDirection(priceChange)
             });
@@ -9928,7 +10024,7 @@
             holderChange = Number(holderChange);
             score += holderChange < 0 ? 4 : (holderChange > 0 ? -4 : 0);
             tags.push({
-                label: 'Holders',
+                label: '股东户数',
                 value: holderChange > 0 ? '+' + holderChange.toFixed(1) : holderChange.toFixed(1),
                 direction: holderChange < 0 ? '\u5efa\u4ed3' : (holderChange > 0 ? '\u51fa\u8d27' : '\u4e2d\u6027')
             });
@@ -10200,7 +10296,7 @@
         var m = d.market || {};
         var bar = d.verified_daily_bar;
         if (bar) {
-            m = Object.assign({}, bar, {price: bar.close});
+            m = Object.assign({}, m, bar, {price: bar.close});
         }
         var cap = d.capital || {};
         var fin = d.finance || {};
@@ -10261,13 +10357,15 @@
                 });
                 h += '</div></div>';
             }
-            if (snapRisks.length > 0 || qualityFlags.length > 0) {
+            var cleanRisks = snapRisks.filter(function (item) { return item && !/^[0-9a-f]{32,64}$/i.test(String(item).trim()); });
+            var cleanFlags = qualityFlags.filter(function (item) { return item && !/^[0-9a-f]{32,64}$/i.test(String(item).trim()); });
+            if (cleanRisks.length > 0 || cleanFlags.length > 0) {
                 h += '<div><div style="font-size:12px;font-weight:700;color:#b71c1c;margin-bottom:6px">风险提示</div><div style="display:flex;gap:6px;flex-wrap:wrap">';
-                snapRisks.slice(0, 6).forEach(function (item) {
-                    h += '<span style="background:#ffebee;color:#b71c1c;padding:4px 10px;border-radius:999px;font-size:12px">' + item + '</span>';
+                cleanRisks.slice(0, 6).forEach(function (item) {
+                    h += '<span style="background:#ffebee;color:#b71c1c;padding:4px 10px;border-radius:999px;font-size:12px">' + escHtml(item) + '</span>';
                 });
-                qualityFlags.slice(0, 4).forEach(function (item) {
-                    h += '<span style="background:#fff3e0;color:#e65100;padding:4px 10px;border-radius:999px;font-size:12px">数据标记：' + item + '</span>';
+                cleanFlags.slice(0, 4).forEach(function (item) {
+                    h += '<span style="background:#fff3e0;color:#e65100;padding:4px 10px;border-radius:999px;font-size:12px">数据标记：' + escHtml(localizeMachineText(item)) + '</span>';
                 });
                 h += '</div></div>';
             }
@@ -10311,7 +10409,7 @@
             var scoreValue = analysisMeta.score != null ? analysisMeta.score : analysisMeta.longScore;
             var sColor = scoreValue >= 70 ? '#e74c3c' : scoreValue >= 50 ? '#f39c12' : '#27ae60';
             h += '<div style="display:flex;align-items:center;gap:16px;margin-bottom:12px">';
-            h += '<div style="text-align:center"><div style="font-size:36px;font-weight:800;color:' + sColor + '">' + (scoreValue != null ? scoreValue : '-') + '</div><div style="font-size:11px;color:#aaa">????</div></div>';
+            h += '<div style="text-align:center"><div style="font-size:36px;font-weight:800;color:' + sColor + '">' + (scoreValue != null ? scoreValue : '-') + '</div><div style="font-size:11px;color:#aaa">综合评分</div></div>';
             h += '</div>';
             if (ai.conclusion) h += '<div style="font-size:13px;color:#ddd;line-height:1.6">' + ai.conclusion + '</div>';
             h += '</div>';
@@ -10323,8 +10421,8 @@
         var qFields = [
             { label: '现价', value: m.price != null ? fmtPrice(m.price) : '-' },
             { label: '涨跌幅', value: m.change_pct != null ? pct(m.change_pct) : '-', cls: chgClass },
-            { label: 'PE(TTM)', value: m.pe_ttm != null ? Number(m.pe_ttm).toFixed(1) : '-' },
-            { label: 'PB', value: m.pb != null ? Number(m.pb).toFixed(2) : '-' },
+            { label: 'PE(TTM)', value: (m.pe_ttm != null ? m.pe_ttm : val.pe_ttm) != null ? Number(m.pe_ttm != null ? m.pe_ttm : val.pe_ttm).toFixed(1) : '-' },
+            { label: 'PB', value: (m.pb != null ? m.pb : val.pb) != null ? Number(m.pb != null ? m.pb : val.pb).toFixed(2) : '-' },
             { label: '量比', value: m.volume_ratio != null ? Number(m.volume_ratio).toFixed(2) : '-' },
             { label: '换手率', value: m.turnover_ratio != null ? Number(m.turnover_ratio).toFixed(2) + '%' : '-' },
             { label: '振幅', value: m.amplitude != null ? m.amplitude.toFixed(2) + '%' : '-' },
@@ -14512,14 +14610,14 @@
         }
 
         Promise.all([
-            fetch(SIM_API + '/dashboard?' + modeQuery).then(function(r){return r.json()}),
-            fetch(SIM_API + '/history?' + modeQuery + '&limit=100').then(function(r){return r.json()}),
-            fetch(SIM_API + '/flow?' + modeQuery + '&limit=200').then(function(r){return r.json()}),
-            fetch(SIM_API + '/candidates?' + modeQuery + '&limit=80').then(function(r){return r.json()}),
-            fetch(SIM_API + '/recommendation-summary?trade_mode=backtest&days=20').then(function(r){return r.json()}),
-            fetch(SIM_API + '/orders?' + modeQuery + '&limit=80').then(function(r){return r.json()}),
-            fetch(SIM_API + '/risk-budget?' + modeQuery).then(function(r){return r.json()}),
-            fetch(SIM_API + '/events?' + modeQuery + '&limit=20').then(function(r){return r.json()}),
+            fetchRawJsonWithTimeout(SIM_API + '/dashboard?' + modeQuery, 20000).catch(function(e){ return {error: e && e.message || '模拟盘看板加载失败'}; }),
+            fetchRawJsonWithTimeout(SIM_API + '/history?' + modeQuery + '&limit=100', 20000).catch(function(){ return {}; }),
+            fetchRawJsonWithTimeout(SIM_API + '/flow?' + modeQuery + '&limit=200', 20000).catch(function(){ return {}; }),
+            fetchRawJsonWithTimeout(SIM_API + '/candidates?' + modeQuery + '&limit=80', 20000).catch(function(){ return {}; }),
+            fetchRawJsonWithTimeout(SIM_API + '/recommendation-summary?trade_mode=backtest&days=20', 20000).catch(function(){ return {}; }),
+            fetchRawJsonWithTimeout(SIM_API + '/orders?' + modeQuery + '&limit=80', 20000).catch(function(){ return {}; }),
+            fetchRawJsonWithTimeout(SIM_API + '/risk-budget?' + modeQuery, 20000).catch(function(){ return {}; }),
+            fetchRawJsonWithTimeout(SIM_API + '/events?' + modeQuery + '&limit=20', 20000).catch(function(){ return {}; }),
             fetchRawJsonWithTimeout('/api/scheduler/tasks', 12000).then(function(res){
                 var tasks = (res && res.data) || [];
                 var rt = (res && res.runtime) || {};

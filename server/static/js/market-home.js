@@ -224,10 +224,10 @@
         const stamp = source ? source.replace('T',' ').slice(0,19) : '';
         const text = (names[state] || '观测状态待核验') + (stamp ? ` · ${basis} ${stamp}` : '') +
             (!fixed && Number.isFinite(age) ? ` · ${age}秒前` : '') + (meta.age_basis === 'received' ? ' · 源端更新时间未提供' : '') +
-            (meta.last_error ? ' · 本次采集失败' : '');
+            (!fixed && meta.last_error ? ' · 本次采集失败' : '');
         const compactStamp = stamp ? (fixed ? stamp.slice(5, 16) : stamp.slice(11, 19)) : '';
         const compactText = (shortNames[state] || '观测') + (compactStamp ? ` ${compactStamp}` : '') +
-            (!fixed && Number.isFinite(age) ? ` · ${age}s` : '') + (meta.last_error ? ' · 失败' : '');
+            (!fixed && Number.isFinite(age) ? ` · ${age}s` : '') + (!fixed && meta.last_error ? ' · 失败' : '');
         return `<small class="mh-observation mh-observation-${escape(state)}" title="${escape(text)}"><span class="mh-obs-short">${escape(compactText)}</span><span class="mh-sr-only">${escape(text)}</span></small>`;
     }
 

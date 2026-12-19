@@ -1,27 +1,29 @@
 /* Floating, draggable & resizable Stock Expectation Dock (Antigravity) */
 .ai-float-launcher {
   position: fixed;
-  right: 22px;
-  bottom: 22px;
+  right: 14px;
+  bottom: 14px;
   z-index: 10020;
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  padding: 10px 15px;
+  gap: 6px;
+  padding: 7px 12px;
   border: 1px solid rgba(101, 214, 155, 0.38);
   border-radius: 999px;
-  background: rgba(18, 22, 31, 0.94);
+  background: rgba(18, 22, 31, 0.88);
   color: #f3f6fc;
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.01em;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(255, 255, 255, 0.05) inset;
+  opacity: 0.84;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.32), 0 0 0 1px rgba(255, 255, 255, 0.05) inset;
   backdrop-filter: blur(14px);
   cursor: pointer;
   user-select: none;
   transition: transform 140ms ease, border-color 140ms ease, box-shadow 140ms ease, opacity 140ms ease;
 }
 .ai-float-launcher:hover {
+  opacity: 1;
   transform: translateY(-2px);
   border-color: rgba(101, 214, 155, 0.72);
   box-shadow: 0 16px 38px rgba(0, 0, 0, 0.5), 0 0 18px rgba(101, 214, 155, 0.18);

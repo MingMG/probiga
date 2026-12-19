@@ -165,7 +165,7 @@ def fetch_snapshot(engine, trade_date: str) -> pd.DataFrame:
 
     # 3. 总市值 = 最新收盘价 * 总股本
     shares = _read_snapshot_frame(
-        text("SELECT stock_code, total_shares FROM si_stock_shares"), engine
+        text("SELECT stock_code, total_shares FROM si_stock_shares ORDER BY change_date ASC, id ASC"), engine
     )
     shares = shares.drop_duplicates(subset=["stock_code"], keep="last")
     df = df.merge(shares, on="stock_code", how="left")

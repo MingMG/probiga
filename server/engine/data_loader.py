@@ -505,7 +505,8 @@ class StockDataLoader:
 
         # 股本 + 市值
         cap_rows = _read_sql(
-            "SELECT total_shares, limit_shares, list_a_shares FROM si_stock_shares WHERE stock_code = :c",
+            "SELECT total_shares, limit_shares, list_a_shares FROM si_stock_shares "
+            "WHERE stock_code = :c ORDER BY change_date DESC, id DESC LIMIT 1",
             {"c": code}
         )
         cap = cap_rows[0] if cap_rows else {}

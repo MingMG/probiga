@@ -5857,7 +5857,8 @@ def _load_stock_detail_payload(stock_code: str, mode: str | None = None, light: 
             {"c": code, "td": snapshot_trade_date},
         )
         share_rows = _read_sql(
-            "SELECT total_shares, list_a_shares FROM si_stock_shares WHERE stock_code = :c",
+            "SELECT total_shares, list_a_shares FROM si_stock_shares "
+            "WHERE stock_code = :c ORDER BY change_date DESC, id DESC LIMIT 1",
             {"c": code},
         )
         flow_td_rows = _read_sql(
@@ -16819,3 +16820,37 @@ def strategy_pool_evolution(
 ):
     """票池三阶段演进（只读真实数据：收盘初版 → 晚间新闻/公告 → 外盘联动盘前版）。"""
     return _build_strategy_pool_evolution(trade_date=trade_date, codes=codes)
+
+
+@router.get("/stock-kline")
+def get_stock_kline(
+    stock_code: str = Query(..., min_length=6, max_length=12),
+    days: int = Query(default=90, ge=10, le=360),
+    end_date: str = Query(default=""),
+):
+    """返回单只股票近期前复权/不复权日线 OHLCV（供内置 K 线弹窗渲染，避免外链 iframe 黑屏）。"""
+    code = str(stock_code or "").strip().split(".")[0]
+    params: dict = {"c": code, "lim": int(days)}
+    date_filter = ""
+    if end_date and len(str(end_date).strip()) >= 10:
+        params["ed"] = str(end_date).strip()[:10]
+        date_filter = " AND trade_date <= :ed"
+    rows = _read_sql(
+        f"SELECT trade_date, open, high, low, close, volume, amount, change_pct "
+        f"FROM sm_stock_kline WHERE stock_code = :c AND k_type = 1{date_filter} "
+        f"ORDER BY trade_date DESC LIMIT :lim",
+        params,
+    )
+    bars = []
+    for r in reversed(rows or []):
+        bars.append({
+            "date": str(r.get("trade_date") or "")[:10],
+            "open": float(r["open"]) if r.get("open") is not None else None,
+            "high": float(r["high"]) if r.get("high") is not None else None,
+            "low": float(r["low"]) if r.get("low") is not None else None,
+            "close": float(r["close"]) if r.get("close") is not None else None,
+            "volume": float(r["volume"]) if r.get("volume") is not None else 0.0,
+            "amount": float(r["amount"]) if r.get("amount") is not None else 0.0,
+            "change_pct": float(r["change_pct"]) if r.get("change_pct") is not None else None,
+        })
+    return {"stock_code": code, "count": len(bars), "bars": bars}
