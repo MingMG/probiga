@@ -2204,6 +2204,26 @@ def strategy_center_conflicts(trade_date: str = Query(default=""), limit: int = 
         )
 
 
+@router.get("/strategy-center/all-weather-alpha")
+def strategy_center_all_weather_alpha(
+    trade_date: str | None = Query(default=None),
+):
+    try:
+        from server.engine.all_weather_alpha import compute_all_weather_alpha
+
+        return compute_all_weather_alpha(get_engine(), requested_date=trade_date)
+    except Exception as exc:
+        return _safe_read_degraded(
+            exc,
+            operation="all_weather_alpha",
+            trade_date=trade_date or "",
+            action="UNAVAILABLE",
+            action_label="全天候双引擎暂不可用",
+            candidates=[],
+            candidate_count=0,
+        )
+
+
 @router.post("/strategy-center/run")
 def strategy_center_run(
     payload: StrategyRunRequest | None = Body(default=None),

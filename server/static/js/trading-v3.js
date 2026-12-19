@@ -776,6 +776,40 @@
     el('candidateSummary').textContent=researchPoolVisible?'观察日 '+researchRequestedDate+' · 研究观察票池 '+researchDisplay.filteredCount+' / '+researchDisplay.totalCount+' 只 · 仅供观察':(formalCurrent?(deliveryTruth.status==='DEGRADED'?'DEGRADED · 核心票池已验证 · ':'已验证 · 当前正式票池 · '):governanceDeferred?'治理延期 · 只读研究 · ':archived?'历史只读 · ':researchDefaultFallback?'研究观察 · ':'')+'请求日 '+requestedDate+' · 决策日 '+decisionDate+' · 数据日 '+dataDate+' · 执行日 '+(poolExecutionDate||'—')+' · 当前显示 '+rows.length+' 条'+(formalCurrent?'':' · 阻断 '+formalTruth.reasonCode);el('candidatePageStatus').textContent='第 '+state.candidatePage+' / '+pageCount+' 页';el('candidatePrev').disabled=state.candidatePage<=1;el('candidateNext').disabled=state.candidatePage>=pageCount;el('candidatePager').hidden=rows.length<=pageSize;
     if(!poolReadable&&!researchPoolVisible)el('candidateSummary').textContent='观察日 '+requestedDate+' · '+candidateEmptyText;
     if(archived)el('candidateSummary').textContent='已验证历史票池 · 数据日 '+dataDate+' · 显示 '+rows.length+' / '+Number(summary.strategy_candidate_count||0)+' 只';
+    loadAllWeatherAlpha(formalRequestedDate||dataDate||'');
+  }
+  var allWeatherLastDate='';
+  function loadAllWeatherAlpha(targetDate){
+    var panel=el('allWeatherAlphaPanel');if(!panel||typeof fetch!=='function')return;
+    var td=String(targetDate||'').slice(0,10);
+    if(td&&!/^\d{4}-\d{2}-\d{2}$/.test(td))td='';
+    var key=td||'__LATEST__';
+    if(allWeatherLastDate===key)return;
+    allWeatherLastDate=key;
+    var url='/api/strategy-center/all-weather-alpha'+(td?'?trade_date='+encodeURIComponent(td):'');
+    fetch(url,{cache:'no-store'}).then(function(r){return r.json()}).then(function(d){
+      if(!d||d.status!=='ok'){el('allWeatherAlphaBadge').textContent='暂不可用';el('allWeatherAlphaBadge').className='badge danger';el('allWeatherAlphaMeta').textContent=(d&&d.action_label)||'读取全天候双引擎失败';return;}
+      var reg=d.regime||{},cands=Array.isArray(d.candidates)?d.candidates:[];
+      var isCash=d.action==='CASH_PROTECT';
+      el('allWeatherAlphaTitle').textContent='全天候双引擎（'+String(d.trade_date||'—')+'）· '+String(d.action_label||'');
+      el('allWeatherAlphaBadge').textContent=isCash?'100% 现金防守':('命中 '+cands.length+' 只 · 单票≤10%');
+      el('allWeatherAlphaBadge').className='badge '+(isCash?'warning':'safe');
+      el('allWeatherAlphaMeta').textContent='等权宽基指数 '+String(reg.eq_idx==null?'—':reg.eq_idx)+'（MA20='+String(reg.eq_ma20==null?'—':reg.eq_ma20)+' / MA60='+String(reg.eq_ma60==null?'—':reg.eq_ma60)+'）｜ 市场广度 '+String(reg.breadth_pct==null?'—':reg.breadth_pct+'%')+'（前日 '+String(reg.prev_breadth_pct==null?'—':reg.prev_breadth_pct+'%')+'）｜ A1 低波趋势：'+(reg.engine_a1_enabled?'启用':'空仓保护')+' ｜ A2 冰点反抽：'+(reg.engine_a2_enabled?'启用':'待命');
+      var wrap=el('allWeatherAlphaTableWrap'),tbody=el('allWeatherAlphaRows');
+      if(cands.length){
+        wrap.hidden=false;
+        tbody.innerHTML=cands.map(function(x){
+          return '<tr><td>'+esc(x.engine_label||x.engine)+'</td><td>'+security(x.stock_code,x.stock_name)+'</td><td>'+esc(x.industry||'—')+'</td><td>'+num(x.close,2)+' ('+pct(x.change_pct)+')</td><td>'+num(x.amount_yi,1)+'亿 / '+(x.vol_ratio_5d==null?'—':num(x.vol_ratio_5d,2)+'x')+'</td><td>'+pct(x.chg_20d_pct)+'</td><td>'+esc(x.entry_rule||'—')+'</td><td>止损 '+num(x.stop_loss,2)+' / 止盈 '+num(x.take_profit,2)+'（'+num(x.max_hold_days,0)+'日）</td></tr>';
+        }).join('');
+      }else{
+        wrap.hidden=true;
+        tbody.innerHTML='';
+      }
+      notifyParentResize();
+    }).catch(function(){
+      el('allWeatherAlphaBadge').textContent='读取失败';
+      el('allWeatherAlphaBadge').className='badge danger';
+    });
   }
   var v3SparkCache={};
   function v3SparkSvg(item){
