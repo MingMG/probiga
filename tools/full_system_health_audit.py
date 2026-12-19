@@ -129,12 +129,12 @@ def build_specs(td: str) -> list[dict]:
         {"group": "基础设施", "name": "市场时钟", "path": "/api/hot-data/market-clock"},
         {"group": "基础设施", "name": "认证状态", "path": "/api/auth/status"},
         # 2. 今日驾驶舱 & 大盘
-        {"group": "大盘与看板", "name": "行情概览", "path": f"/api/market/home?trade_date={td}"},
+        {"group": "大盘与看板", "name": "行情概览(A股看板)", "path": f"/api/monitor/board?date={td}"},
         {"group": "大盘与看板", "name": "大盘走势趋势", "path": f"/api/hot-data/market-trend?trade_date={td}"},
         {"group": "大盘与看板", "name": "大盘走势阶段", "path": "/api/market-stage/current"},
         {"group": "大盘与看板", "name": "今日看盘", "path": f"/api/trading-day/journal?trade_date={td}"},
         {"group": "大盘与看板", "name": "明日推演", "path": f"/api/market-outlook?trade_date={td}"},
-        {"group": "大盘与看板", "name": "盘前市场广度", "path": f"/api/briefing-tools/market-breadth?trade_date={td}"},
+        {"group": "大盘与看板", "name": "市场流动性", "path": f"/api/monitor/liquidity?date={td}"},
         {"group": "大盘与看板", "name": "每日复盘", "path": f"/api/hot-data/daily-review/quant?review_date={td}"},
         {"group": "大盘与看板", "name": "周度策略", "path": f"/api/hot-data/weekly-strategy?trade_date={td}"},
         {"group": "大盘与看板", "name": "板块异动", "path": "/api/sector/movement?group_by=all", "check": _has_data_or_rows},
@@ -162,7 +162,7 @@ def build_specs(td: str) -> list[dict]:
         {"group": "资金与个股", "name": "个股资金", "path": f"/api/hot-data/capital-flow?trade_date={td}", "check": _has_data_or_rows},
         {"group": "资金与个股", "name": "宽基ETF资金", "path": f"/api/hot-data/broad-etf-flow?trade_date={td}"},
         {"group": "资金与个股", "name": "龙虎榜", "path": f"/api/hot-data/a-list-daily?trade_date={td}", "check": _has_data_or_rows},
-        {"group": "资金与个股", "name": "个股热榜", "path": f"/api/hot-data/fused?trade_date={td}", "check": _has_data_or_rows},
+        {"group": "资金与个股", "name": "个股热榜", "path": f"/api/hot-data/fused?snapshot_date={td}", "check": _has_data_or_rows},
         # 5. 选股与策略
         {"group": "选股与策略", "name": "票池演进", "path": f"/api/strategy-pool/evolution?trade_date={td}"},
         {"group": "选股与策略", "name": "推荐股票", "path": f"/api/hot-data/recommended-stocks?trade_date={td}"},
