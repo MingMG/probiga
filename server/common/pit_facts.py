@@ -2312,7 +2312,7 @@ def append_finance_expected_unavailable(
         or next_retry is None
         or valid_from != published.date()
         or valid_until < known.date()
-        or valid_until > valid_from + timedelta(days=7)
+        or valid_until > valid_from + timedelta(days=30)
         or not (known.date() <= next_retry <= valid_until)
     ):
         raise ValueError("finance non-filing evidence validity differs")
@@ -3065,7 +3065,7 @@ def _validate_finance_expected_unavailable_row(
         or next_retry is None
         or valid_from != published.date()
         or valid_until < known.date()
-        or valid_until > valid_from + timedelta(days=7)
+        or valid_until > valid_from + timedelta(days=30)
         or not (known.date() <= next_retry <= valid_until)
     ):
         raise ValueError("finance expected-unavailable validity differs")

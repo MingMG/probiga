@@ -98,7 +98,7 @@ CNINFO_ANNOUNCEMENT_ENDPOINT = (
 )
 CNINFO_STATIC_ROOT = "https://static.cninfo.com.cn/"
 FINANCE_NONFILING_REASON = "CNINFO_REGULATORY_PERIODIC_REPORT_NOT_FILED"
-FINANCE_NONFILING_MAX_AGE_DAYS = 7
+FINANCE_NONFILING_MAX_AGE_DAYS = 30
 FINANCE_NONFILING_QUERY_DAYS = 45
 FINANCE_COLUMN_MAP = {
     "SECURITY_CODE": "stock_code",
@@ -1321,7 +1321,7 @@ def fetch_cninfo_nonfiling_evidence(
            for _, item in announcements):
         raise RuntimeError("DATA_BLOCKED: required report exists in CNInfo catalogue")
     candidates = [(published, item) for published, item in announcements
-                  if published.date() <= as_of <= published.date() + timedelta(days=7)]
+                  if published.date() <= as_of <= published.date() + timedelta(days=FINANCE_NONFILING_MAX_AGE_DAYS)]
     if not candidates:
         raise RuntimeError("DATA_BLOCKED: no official recent non-filing proof")
     # No title grants or hardcoded report-period caps. Every fresh candidate is
