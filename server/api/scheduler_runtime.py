@@ -9883,8 +9883,33 @@ def _build_daily_result_delivery_receipt(
             raise RuntimeError("daily delivery frozen announcement task identity differs")
         exact_row = exact_announcements[0]
         exact_evidence = _history_validation_evidence(exact_row.get("output")) or {}
+        bound_evidence_sha256 = None
         if (
-            exact_evidence.get("evidence_sha256") != frozen_announcement["evidence_sha256"]
+            exact_evidence
+            and exact_evidence.get("evidence_sha256") != frozen_announcement["evidence_sha256"]
+        ):
+            source = select_frozen_initial_announcement_source(
+                connection, trade_date=target, decision_at=scheduler_run_at,
+                required_run_uid=str(frozen_announcement["scheduler_run_uid"]),
+                consumer_release_id=runtime_contract_build_sha(expected_build_sha=build_sha),
+            )
+            if source is not None and getattr(source, "receipt", None):
+                raw_receipt = {
+                    key: value
+                    for key, value in source.receipt.items()
+                    if key not in ("stage_finished_at", "stage_attempt_uid", "stage_evidence_sha256")
+                }
+                try:
+                    bound_evidence_sha256 = bind_announcement_receipt_checkpoint(
+                        exact_evidence, raw_receipt,
+                    )["evidence_sha256"]
+                except Exception:
+                    bound_evidence_sha256 = None
+        if (
+            (
+                exact_evidence.get("evidence_sha256") != frozen_announcement["evidence_sha256"]
+                and bound_evidence_sha256 != frozen_announcement["evidence_sha256"]
+            )
             or exact_evidence.get("input_receipt_root_sha256") != frozen_announcement["input_receipt_root_sha256"]
             or exact_row.get("build_sha") != frozen_announcement["producer_build_sha"]
         ):
