@@ -53,6 +53,7 @@ from server.common.daily_delivery_control import (
     analysis_publication_reference,
     analysis_publication_degradations,
     bind_analysis_publication_checkpoint,
+    bind_announcement_receipt_checkpoint,
     bind_frozen_pool_decision,
     build_terminal_delivery_receipt,
     completed_data_stage_status,
@@ -4158,8 +4159,24 @@ def _load_certified_initial_announcement_history(
     evidence = _history_validation_evidence(row["output"]) or {}
     run_at = _coerce_datetime(row["run_at"])
     finished_at = _coerce_datetime(row["finished_at"])
+    bound_evidence_sha256 = None
+    if evidence and getattr(source, "receipt", None):
+        raw_receipt = {
+            key: value
+            for key, value in source.receipt.items()
+            if key not in ("stage_finished_at", "stage_attempt_uid", "stage_evidence_sha256")
+        }
+        try:
+            bound_evidence_sha256 = bind_announcement_receipt_checkpoint(
+                evidence, raw_receipt,
+            )["evidence_sha256"]
+        except Exception:
+            bound_evidence_sha256 = None
     if (
-        evidence.get("evidence_sha256") != binding["evidence_sha256"]
+        (
+            evidence.get("evidence_sha256") != binding["evidence_sha256"]
+            and bound_evidence_sha256 != binding["evidence_sha256"]
+        )
         or evidence.get("input_receipt_root_sha256") != binding["input_receipt_root_sha256"]
         or row["build_sha"] != binding["producer_build_sha"]
         or evidence.get("target_trade_date") != target

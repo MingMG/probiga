@@ -492,3 +492,84 @@ def test_dependency_recovery_unblocks_turnover_rerun_and_blocks_stale_analysis_m
         idx=11,
     )
     assert runtime._strategy_pipeline_dependencies_ready(analysis_row, _FakeEngine(), now) == (True, "ready")
+
+
+def test_load_certified_initial_announcement_history_accepts_bound_receipt_evidence(monkeypatch):
+    from types import SimpleNamespace
+    from server.common.daily_delivery_control import (
+        announcement_receipt_reference,
+        bind_announcement_receipt_checkpoint,
+    )
+
+    target = "2026-12-18"
+    build_sha = "c" * 40
+    run_uid = "e3b0b736e93b4895873a11bf2f0a3cb8"
+    receipt = {
+        "schema": "probiga.qmt-announcement-task-result.v1",
+        "batch_id": "cninfo-ann-20261218-test",
+        "batch_root_hash": "a" * 64,
+        "source": "cninfo.announcement",
+        "window_end": target,
+    }
+    replay_output = json.dumps(announcement_receipt_reference(receipt), ensure_ascii=False)
+    ev_core = {
+        "schema": runtime._HISTORY_EVIDENCE_SCHEMA,
+        "task_type": "qmt_announcement_pit",
+        "run_uid": run_uid,
+        "build_sha": build_sha,
+        "target_trade_date": target,
+        "input_receipt_root_sha256": "b" * 64,
+        "replay_output": replay_output,
+        "status": "success",
+        "exit_code": 0,
+    }
+    ev_core["evidence_sha256"] = runtime._history_digest(
+        json.dumps(ev_core, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    )
+    bound_sha = bind_announcement_receipt_checkpoint(ev_core, receipt)["evidence_sha256"]
+    assert bound_sha != ev_core["evidence_sha256"]
+
+    fake_source = SimpleNamespace(
+        receipt={**receipt, "stage_finished_at": "2026-12-19T11:09:17+08:00", "stage_attempt_uid": "att1", "stage_evidence_sha256": bound_sha},
+        score_binding={
+            "scheduler_run_uid": run_uid,
+            "evidence_sha256": bound_sha,
+            "input_receipt_root_sha256": "b" * 64,
+            "producer_build_sha": build_sha,
+        },
+    )
+    history_row = {
+        "history_id": 150090,
+        "task_id": 127,
+        "run_uid": run_uid,
+        "task_type": "qmt_announcement_pit",
+        "run_at": datetime(2026, 12, 19, 11, 6, 35),
+        "finished_at": datetime(2026, 12, 19, 11, 9, 17),
+        "status": "success",
+        "exit_code": 0,
+        "output": json.dumps(ev_core, ensure_ascii=False),
+        "build_sha": build_sha,
+    }
+
+    class _Res:
+        def mappings(self): return self
+        def one_or_none(self): return history_row
+
+    class _Conn:
+        def execute(self, *_a, **_kw): return _Res()
+
+    monkeypatch.setattr(runtime, "_daily_delivery_requires_production_runtime", lambda: True)
+    monkeypatch.setattr(runtime, "runtime_contract_build_sha", lambda **_kw: build_sha)
+    monkeypatch.setattr(runtime, "select_frozen_initial_announcement_source", lambda *_a, **_kw: fake_source)
+
+    loaded = runtime._load_certified_initial_announcement_history(
+        _Conn(), target=target, linux_build_sha=build_sha, decision_at=datetime(2026, 12, 19, 13, 50, 0),
+    )
+    assert loaded is not None and loaded["run_uid"] == run_uid
+
+    # Tampered binding sha must still fail closed.
+    fake_source.score_binding["evidence_sha256"] = "0" * 64
+    with pytest.raises(RuntimeError, match="certified initial announcement audit differs"):
+        runtime._load_certified_initial_announcement_history(
+            _Conn(), target=target, linux_build_sha=build_sha, decision_at=datetime(2026, 12, 19, 13, 50, 0),
+        )
