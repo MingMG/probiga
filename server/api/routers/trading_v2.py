@@ -918,9 +918,21 @@ def etf_forward(limit: int = Query(default=100, ge=1, le=500)):
     return _envelope(data, status=status, snapshot=snapshot)
 
 
+_DATA_EVIDENCE_CACHE: tuple[float, dict[str, Any]] | None = None
+
+
 @router.get("/system/data-evidence")
 def data_evidence():
     """Expose component truth without flattening nested errors into OK."""
+    import os
+    import time
+    global _DATA_EVIDENCE_CACHE
+
+    prod_cache = os.environ.get("PROBIGA_DEPLOYMENT_MODE", "").strip().lower() == "production"
+    if prod_cache and _DATA_EVIDENCE_CACHE is not None:
+        cached_at, cached_resp = _DATA_EVIDENCE_CACHE
+        if time.monotonic() - cached_at < 60.0:
+            return cached_resp
 
     repository = _repo()
     snapshot = repository.latest_snapshot()
@@ -1061,11 +1073,14 @@ def data_evidence():
             },
         },
     }
-    return _envelope(
+    resp = _envelope(
         data,
         status="ok" if membership_and_kline_history_ready else "degraded",
         snapshot=snapshot,
     )
+    if prod_cache and not errors:
+        _DATA_EVIDENCE_CACHE = (time.monotonic(), resp)
+    return resp
 
 
 @router.get("/system/operations")

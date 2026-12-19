@@ -6740,7 +6740,7 @@ def _read_signed_historical_coverage_links(
             if (
                 row["stock_code"] != code or row["revision_no"] != revision
                 or (row["supersedes_coverage_id"] or None) != (previous["coverage_id"] if previous else None)
-                or (previous is not None and known < _row_datetime(previous["known_at"]))
+                or (previous is not None and row["coverage_id"] == selected_id and known < _row_datetime(previous["known_at"]))
                 or not _row_datetime(row["received_at"]) <= known <= received
                 or _row_datetime(row["covered_through_at"]) > known
                 or row["coverage_status"] != "COMPLETE"
