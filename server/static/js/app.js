@@ -1740,7 +1740,7 @@
         // Every mutation invalidates the server snapshot cache, so forcing a
         // second uncached rebuild only adds avoidable database load.
         if (activeTabId() === 'fused') refreshHotRankMembership(true);
-        return refreshLoadTab('portfolio', { force: false });
+        return refreshLoadTab('portfolio', { force: true });
     }
     window.pfAdd = function() {
         var code = el('pfCode').value.trim();
@@ -8146,12 +8146,12 @@
             return window.MarketStage.load(target, c, function (url) { return fetchRawJsonWithTimeout(url, 30000); });
         },
         hunter: function (d, c) {
-            loadHunterPage(recommendationDateValue() || d, c);
+            return loadHunterPage(recommendationDateValue() || d, c);
         },
         /* ── 持仓管理 ── */
         news: function (d, c) {
             c.innerHTML = '<div class="loading">加载中...</div>';
-            Promise.all([
+            return Promise.all([
                 apiGet('/news-flash?rn=200&pages=3'),
                 apiGet('/news-important?pages=3'),
                 apiGet('/news-history?limit=200')
@@ -12097,6 +12097,25 @@
 
     /* ===== 调度管理操作 ===== */
     function _openSafeLogWindow(title, metaLines, outputText) {
+        var modal = el('historyModal');
+        var titleEl = el('historyModalTitle');
+        var bodyEl = el('historyModalBody');
+        if (modal && titleEl && bodyEl) {
+            titleEl.textContent = String(title || '执行日志');
+            bodyEl.innerHTML = '';
+            (metaLines || []).forEach(function (line) {
+                var div = document.createElement('div');
+                div.style.cssText = 'font-size:12px;color:#94a3b8;margin:2px 0;';
+                div.textContent = String(line || '');
+                bodyEl.appendChild(div);
+            });
+            var pre = document.createElement('pre');
+            pre.style.cssText = 'margin-top:12px;padding:12px;background:#0f172a;color:#e2e8f0;border-radius:8px;font-family:monospace;font-size:12px;white-space:pre-wrap;word-break:break-all;max-height:60vh;overflow:auto;';
+            pre.textContent = String(outputText || '（暂无输出）');
+            bodyEl.appendChild(pre);
+            modal.classList.add('show');
+            return;
+        }
         var w = window.open('', '_blank', 'width=820,height=620');
         if (!w) { alert('浏览器拦截了弹窗，请允许弹出窗口后重试'); return; }
         var doc = w.document;
@@ -12570,6 +12589,24 @@
                 c.innerHTML = '<div class="loading" style="color:#e74c3c">⚠️ 加载失败: ' + e.message + '</div>';
             }
             setStatus('加载失败', true);
+        }
+        if (loadResult && typeof loadResult.then === 'function') {
+            loadResult.then(function () {
+                if (activeTabId() === tabId && el('status') && el('status').textContent === '加载中...') {
+                    setStatus('已更新');
+                }
+            }, function (err) {
+                console.warn('[loadTab async error]', tabId, err && err.message ? err.message : err);
+                if (activeTabId() === tabId && el('status') && el('status').textContent === '加载中...') {
+                    setStatus('');
+                }
+            });
+        } else if (!options.silent) {
+            setTimeout(function () {
+                if (activeTabId() === tabId && el('status') && el('status').textContent === '加载中...' && !c.querySelector('.loading')) {
+                    setStatus('已更新');
+                }
+            }, 600);
         }
         return loadResult;
     }

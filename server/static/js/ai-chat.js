@@ -573,5 +573,7 @@
   bindQuickTemplates();
   mountGeminiUsageWidget();
   resizeInput();
-  loadHistory();
+  if (!(pageType === 'stock' && window.self !== window.top && !getActiveStockCode())) {
+    loadHistory();
+  }
 })();
