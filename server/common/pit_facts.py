@@ -2669,6 +2669,14 @@ def _latest_revision_for_fact_cutoff(
             and known > fact_cutoff_at
             and previous_source_date is not None
             and source_date <= previous_source_date
+            and not (
+                fact_kind == "event"
+                and row.get("source") == CNINFO_EVENT_SOURCE
+                and signed_event_received_at is not None
+                and known <= signed_event_received_at <= decision_at
+                and source_date == previous_source_date
+                and datetime.combine(source_date, datetime.max.time()) <= fact_cutoff_at
+            )
         ):
             reason = (
                 f"PIT_{fact_kind.upper()}_REVISION_PUBLICATION_NOT_ADVANCED"
