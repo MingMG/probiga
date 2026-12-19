@@ -327,7 +327,7 @@
                 ? tac.approved.map(function (x) { return x.short_name + '(' + x.stock_code + ') ' + (x.position_plan || ''); }).join('；')
                 : '今日无通过审查的可执行单';
             h += '<div class="st-headline">' + esc(tac.regimeLabel || '结构分化') + '｜✅ 复盘通过：' + esc(appText) + '</div>';
-            h += '<div class="st-muted">硬卡名额：' + esc((tac.slotBudget && tac.slotBudget.reason) || '最多 2 只')
+            h += '<div class="st-muted">硬卡名额：' + esc((tac.slotBudget && tac.slotBudget.reason) || '最多 2 只').replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
                 + '｜替补 ' + tac.overflow.length + ' 只｜已否决 ' + tac.vetoed.length + ' 只'
                 + (tac.btWatchCount ? '｜回测失败短线已硬拦截 ' + tac.btWatchCount + ' 条（禁买）' : '') + '</div>';
         } else if (!run) {
@@ -416,12 +416,14 @@
         var evo = d.evolution || null;
         var curDate = d.tradeDate || (evo && evo.trade_date) || '';
         var avail = (evo && Array.isArray(evo.available_dates) && evo.available_dates.length) ? evo.available_dates.slice(0, 6) : (curDate ? [curDate] : []);
+        var dtObj = /^\d{4}-\d{2}-\d{2}$/.test(curDate) ? new Date(curDate + 'T00:00:00') : null;
+        var isWeekend = !!(dtObj && (dtObj.getDay() === 0 || dtObj.getDay() === 6));
         var h = '<section class="st-card" style="padding:12px 14px;margin-bottom:10px;">';
         h += '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">';
         h += '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">'
             + '<span style="font-size:15px;font-weight:800;color:#0f172a;">票池</span>'
-            + '<span style="padding:2px 8px;border-radius:999px;background:#dbeafe;color:#1d4ed8;font-size:12px;font-weight:700;">数据日：' + esc(curDate || '最新') + '</span>'
-            + '<span style="font-size:12px;color:#64748b;">收盘初版 → 晚间新闻/公告排雷 → 外盘联动盘前版（纯真实数据，未产出标待产出）</span>'
+            + '<span style="padding:2px 8px;border-radius:999px;background:' + (isWeekend ? '#fef3c7;color:#92400e;' : '#dbeafe;color:#1d4ed8;') + 'font-size:12px;font-weight:700;">' + (isWeekend ? ('非交易日（周末）：' + esc(curDate)) : ('数据日：' + esc(curDate || '最新'))) + '</span>'
+            + '<span style="font-size:12px;color:#64748b;">' + (isWeekend ? '当前所选日期为周末休市，下方仅作最近交易日复盘参考' : '收盘初版 → 晚间新闻/公告排雷 → 外盘联动盘前版（纯真实数据，未产出标待产出）') + '</span>'
             + '</div>';
         h += '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">';
         avail.forEach(function (dt) {
@@ -449,7 +451,7 @@
                 + (active ? '#2563eb;background:#eff6ff;' : '#e2e8f0;background:#fff;') + '">'
                 + '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">'
                 + '<span style="font-size:12px;font-weight:800;color:#0f172a;">' + esc(st.label || key) + '</span>'
-                + '<span style="padding:1px 6px;border-radius:999px;font-size:10px;font-weight:700;background:' + badgeBg + ';color:' + badgeFg + ';">' + (isReady ? '已产出' : '待产出') + '</span>'
+                + '<span style="padding:1px 6px;border-radius:999px;font-size:10px;font-weight:700;background:' + badgeBg + ';color:' + badgeFg + ';">' + (isReady ? '已产出' : (isWeekend ? '休市' : '待产出')) + '</span>'
                 + '</div>'
                 + '<div style="font-size:11px;color:#475569;margin-top:4px;line-height:1.45;">' + esc(st.summary || '—') + '</div>'
                 + '<div style="font-size:10px;color:#94a3b8;margin-top:2px;">' + esc(st.time_label || '') + '</div>'

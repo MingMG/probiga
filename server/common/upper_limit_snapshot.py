@@ -1878,7 +1878,9 @@ def load_latest_verified_upper_limit_evidence(
     proof = validate_upper_limit_evidence(next(iter(evidence.values()))["upper_limit_evidence_json"])
     with engine.connect() as connection:
         run = connection.execute(text(f"SELECT * FROM {FIELD_CAPTURE_RUN_TABLE} WHERE run_id=:run_id"),
-                                 {"run_id": proof["snapshot_run_id"]}).mappings().one()
+                                 {"run_id": proof["snapshot_run_id"]}).mappings().one_or_none()
+    if run is None:
+        raise UpperLimitEvidenceError(f"upper limit capture run missing: {proof['snapshot_run_id']}")
     completion = _completed_upper_capture(engine, run=run, decision_at=_local_datetime(decision_at, field="decision_at"))
     for item in evidence.values():
         payload = validate_upper_limit_evidence(item["upper_limit_evidence_json"])

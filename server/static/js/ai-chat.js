@@ -221,9 +221,18 @@
   }
 
   function loadHistory() {
+    var activeCode = channel === 'stock' ? String(new URLSearchParams(window.location.search || '').get('stock_code') || '').trim().split('.')[0] : '';
+    if (!/^\d{6}$/.test(activeCode)) activeCode = '';
     requestJson(API + '/questions?channel=' + encodeURIComponent(channel) + '&limit=20')
       .then(function (data) {
         var history = Array.isArray(data.jobs) ? data.jobs.slice().reverse() : [];
+        if (activeCode) {
+          history = history.filter(function (job) {
+            var jc = String((job && job.stock_code) || '').trim().split('.')[0];
+            var jq = String((job && job.question) || '');
+            return jc === activeCode || jq.indexOf(activeCode) >= 0;
+          });
+        }
         history.forEach(function (job) { upsertJob(job, false); });
         if (history.length) {
           setHeadline(history[history.length - 1]);

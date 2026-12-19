@@ -131,13 +131,17 @@
     }
 
     function apiGet(path) { return fetchJsonWithTimeout(path, 15000); }
+    var _inFlightGets = Object.create(null);
     function fetchRawJsonWithTimeout(url, timeoutMs, requestOptions) {
+        var reqMethod = String((requestOptions && requestOptions.method) || 'GET').toUpperCase();
+        var canDedup = reqMethod === 'GET' && !(requestOptions && requestOptions.body);
+        if (canDedup && _inFlightGets[url]) return _inFlightGets[url];
         var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
         var waitMs = timeoutMs || 5000;
         var fetchOptions = {};
         Object.keys(requestOptions || {}).forEach(function(key) { fetchOptions[key] = requestOptions[key]; });
         if (controller) fetchOptions.signal = controller.signal;
-        return new Promise(function (resolve, reject) {
+        var reqPromise = new Promise(function (resolve, reject) {
             var settled = false;
             var timer = setTimeout(function () {
                 if (settled) return;
@@ -190,6 +194,11 @@
                     reject(err);
                 });
         });
+        if (canDedup) {
+            _inFlightGets[url] = reqPromise;
+            reqPromise.finally(function () { delete _inFlightGets[url]; });
+        }
+        return reqPromise;
     }
     function fetchJsonWithTimeout(path, timeoutMs) {
         return fetchRawJsonWithTimeout(API_BASE + path, timeoutMs);
@@ -10362,7 +10371,7 @@
                 if (!s) return true;
                 return /^[0-9a-f]{32,64}$/i.test(s) ||
                     /(?:^|[=:])[0-9a-f]{32,64}\b/i.test(s) ||
-                    /^(?:finance_|pit_|industry_snapshot_|industry_source_)[a-z0-9_]+(?:=|$)/i.test(s);
+                    /^(?:finance_|pit_|event_|industry_snapshot_|industry_source_)[a-z0-9_]+(?:=|$)/i.test(s);
             }
             var cleanRisks = snapRisks.filter(function (item) { return !isInternalAuditTag(item); });
             var cleanFlags = qualityFlags.filter(function (item) { return !isInternalAuditTag(item); });
@@ -10404,13 +10413,14 @@
             h += '</div>';
             var cleanConclusion = localizeMachineText(
                 String(ai.conclusion || '')
-                    .replace(/\b(?:finance_|pit_|industry_snapshot_|industry_source_)[a-z0-9_]+=[^\s,，;；]+/gi, '')
-                    .replace(/[；;，,]\s*数据标记(?:\s*[：:]\s*)?(?=[；;，,]|$)/g, '')
-                    .replace(/(?:^|\s)数据标记(?:\s*[：:]\s*)?(?=[；;，,]|$)/g, '')
-                    .replace(/[，,;；]{2,}/g, '；')
-                    .replace(/^[，,;；\s]+|[，,;；\s]+$/g, '')
-                    .trim()
-            );
+                    .replace(/\b(?:finance_|pit_|event_|industry_snapshot_|industry_source_)[a-z0-9_]+=[^\s,，;；]+/gi, '')
+            )
+                .replace(/[；;，,]\s*数据标记(?:\s*[：:]\s*)?(?=[；;，,]|$)/g, '')
+                .replace(/(?:^|\s)数据标记(?:\s*[：:]\s*)?(?=[；;，,]|$)/g, '')
+                .replace(/[；;，,\s]*数据标记(?:\s*[：:]\s*)?$/g, '')
+                .replace(/[，,;；]{2,}/g, '；')
+                .replace(/^[，,;；\s]+|[，,;；\s]+$/g, '')
+                .trim();
             h += '<div style="font-size:14px;color:#ddd;line-height:1.8;white-space:pre-wrap">' + cleanConclusion + '</div>';
             if (analysisMeta.action) {
                 var actionColor = analysisActionColor(analysisMeta.action);

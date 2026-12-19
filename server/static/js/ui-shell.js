@@ -39,12 +39,24 @@
             label: '盘中监控',
             icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>',
             items: [
-                { id: 'monitor', label: '盘中监控详情', keywords: '监控 市场监控 涨跌分布' },
-                { id: 'market-radar', label: '异动雷达', keywords: '雷达 盘中异动 拉升' },
-                { id: 'intraday-alert', label: '盘中播报', keywords: '播报 实时盯盘 预警' },
-                { id: 'trading-v3-intraday', label: '盘中应急', tradingView: 'intraday', keywords: '红线 应急 退出 v3' },
-                { id: 'intraday-battle', label: '盘中作战', keywords: '作战 实盘盯盘' },
-                { id: 'hunter', label: '狩猎场', keywords: '狩猎 机会' }
+                {
+                    id: 'monitor', label: '盘中盯盘台',
+                    keywords: '监控 市场监控 涨跌分布 播报 应急 红线',
+                    views: [
+                        { id: 'monitor', label: '盘中监控详情', keywords: '监控 市场监控 涨跌分布' },
+                        { id: 'intraday-alert', label: '盘中播报', keywords: '播报 实时盯盘 预警' },
+                        { id: 'trading-v3-intraday', label: '盘中应急', tradingView: 'intraday', keywords: '红线 应急 退出 v3' }
+                    ]
+                },
+                {
+                    id: 'market-radar', label: '异动与机会',
+                    keywords: '雷达 盘中异动 拉升 狩猎 作战',
+                    views: [
+                        { id: 'market-radar', label: '异动雷达', keywords: '雷达 盘中异动 拉升' },
+                        { id: 'hunter', label: '狩猎场', keywords: '狩猎 机会' },
+                        { id: 'intraday-battle', label: '盘中作战', keywords: '作战 实盘盯盘' }
+                    ]
+                }
             ]
         },
         {
@@ -113,9 +125,15 @@
             items: [
                 { id: 'portfolio', label: '自选股', keywords: '自选 真实持仓 盈亏 加减仓' },
                 { id: 'trading-v3-positions', label: '我的持仓', tradingView: 'positions', keywords: '持仓 模拟持仓 订单 v3' },
-                { id: 'trading', label: '交易与复盘总览', keywords: '模拟交易账本 账本 复盘总览' },
-                { id: 'qmt-strategy-results', label: 'QMT每日模拟', keywords: 'QMT 每日模拟 执行' },
-                { id: 'sim-trade', label: '旧模拟盘', keywords: '旧模拟 归档 可操作' }
+                {
+                    id: 'trading', label: '交易与复盘总览',
+                    keywords: '模拟交易账本 账本 复盘总览 QMT 旧模拟',
+                    views: [
+                        { id: 'trading', label: '交易与复盘总览', keywords: '模拟交易账本 账本 复盘总览' },
+                        { id: 'qmt-strategy-results', label: 'QMT每日模拟', keywords: 'QMT 每日模拟 执行' },
+                        { id: 'sim-trade', label: '旧模拟盘（归档）', keywords: '旧模拟 归档 可操作' }
+                    ]
+                }
             ]
         },
         {
@@ -136,10 +154,16 @@
             label: '系统运维',
             icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>',
             items: [
-                { id: 'datasource', label: '数据获取监控', keywords: '数据源 监控 采集 覆盖率' },
                 { id: 'scheduler', label: '调度管理', keywords: '调度 定时任务 cron' },
                 { id: 'quant-workbench', label: '量化工作台', keywords: '量化 能力 证据' },
-                { id: 'engineering-acceptance', label: '工程验收', keywords: '验收 发布 版本 部署' }
+                {
+                    id: 'datasource', label: '诊断与验收',
+                    keywords: '数据源 监控 采集 覆盖率 验收 发布 版本 部署',
+                    views: [
+                        { id: 'datasource', label: '数据获取监控', keywords: '数据源 监控 采集 覆盖率' },
+                        { id: 'engineering-acceptance', label: '工程验收', keywords: '验收 发布 版本 部署' }
+                    ]
+                }
             ]
         }
     ];

@@ -781,7 +781,9 @@ def load_minute_native_no_trade_evidence(
         return None
     row = connection.execute(text(
         "SELECT tolerance_json FROM qmt_kline_attestation_run WHERE run_id=:run_id"
-    ), {"run_id": truth.run_id}).mappings().one()
+    ), {"run_id": truth.run_id}).mappings().one_or_none()
+    if row is None:
+        raise QmtHistoryCoverageError(f"native daily attestation run missing: {truth.run_id}")
     contract = validated_no_row_exception_contract(
         row["tolerance_json"], start_date=truth.run_start_date, end_date=truth.run_end_date,
     )

@@ -415,14 +415,14 @@ MODEL_VERSION = "ai-rec-v3-tactical-v4"
 STRATEGY_PROFILES: dict[str, dict[str, Any]] = {
     "ultra_short": {
         "label": "ultra-short",
-        "min_score": 68.0,
-        "confirm_score": 76.0,
+        "min_score": 82.0,
+        "confirm_score": 88.0,
         "max_holding_days": 3,
-        "base_position": 4.0,
-        "stop_loss_pct": -3.5,
-        "take_profit_1_pct": 5.0,
-        "take_profit_2_pct": 8.0,
-        "cooldown_days": 3,
+        "base_position": 2.0,
+        "stop_loss_pct": -4.0,
+        "take_profit_1_pct": 6.0,
+        "take_profit_2_pct": 10.0,
+        "cooldown_days": 5,
     },
     "short_term": {
         "label": "short-term",
@@ -4203,18 +4203,30 @@ def compute_scores(
     flow5_ratio = _numeric_col(df, "main_net_inflow_5d") / (_numeric_col(df, "amount_ma5") * 5).replace(0, np.nan) * 100.0
     flow20_ratio = _numeric_col(df, "main_net_inflow_20d") / (_numeric_col(df, "amount_ma20") * 20).replace(0, np.nan) * 100.0
     capital = (
-        _percentile_score(main_ratio, default=50) * 0.45
-        + _percentile_score(flow5_ratio, default=50) * 0.35
-        + _percentile_score(flow20_ratio, default=50) * 0.20
+        _percentile_score(main_ratio, default=50) * 0.20
+        + _percentile_score(flow5_ratio, default=50) * 0.45
+        + _percentile_score(flow20_ratio, default=50) * 0.35
     )
     if flow_date and flow_date != trade_date:
         capital = capital * 0.75 + 50 * 0.25
     df["capital_score"] = _round_score(capital)
 
     sentiment = pd.Series(50.0, index=df.index)
-    has_hot = pd.to_numeric(df["fused_rank"], errors="coerce").notna()
-    sentiment.loc[has_hot] = (101 - pd.to_numeric(df.loc[has_hot, "fused_rank"], errors="coerce")).clip(0, 100) * 0.55 + 45
-    sentiment = sentiment * 0.8 + float(market_mood_score) * 0.2
+    hot_ranks = pd.to_numeric(df["fused_rank"], errors="coerce")
+    has_hot = hot_ranks.notna()
+    # Anti-crowding inverted-U: moderate attention (rank 15-50) scores highest;
+    # overcrowded top-10 euphoria is penalized to avoid buying climaxes.
+    r_hot = hot_ranks.loc[has_hot].clip(1, 100)
+    sentiment.loc[has_hot] = np.where(
+        r_hot <= 10,
+        52.0 + r_hot * 1.3,
+        np.where(
+            r_hot <= 45,
+            85.0 - (r_hot - 25).abs() * 0.6,
+            (100.0 - r_hot) * 0.35 + 52.0,
+        ),
+    )
+    sentiment = sentiment * 0.75 + float(market_mood_score) * 0.25
     df["sentiment_score"] = _round_score(sentiment)
     df["market_mood_score"] = float(market_mood_score)
 
@@ -4269,12 +4281,12 @@ def compute_scores(
         + df["risk_score"] * 0.18
     )
     df["short_term_score"] = _round_score(
-        df["technical_score"] * 0.34
-        + df["capital_score"] * 0.28
-        + df["sentiment_score"] * 0.24
+        df["technical_score"] * 0.38
+        + df["capital_score"] * 0.34
+        + df["sentiment_score"] * 0.14
         + df["event_score"] * 0.14
     )
-    df["ai_score"] = _round_score(df["short_term_score"] * 0.58 + df["long_term_score"] * 0.42)
+    df["ai_score"] = _round_score(df["short_term_score"] * 0.50 + df["long_term_score"] * 0.50)
 
     statuses: list[str] = []
     reasons: list[str] = []

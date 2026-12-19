@@ -1065,7 +1065,9 @@ def materialize_dynamic_shadow_bootstrap_orders(
             "real_order_authority": False,
         }
     source_run = connection.execute(text("SELECT result_json,result_hash FROM st_strategy_governance_run WHERE run_uid=:run_uid AND status='COMPLETED'"),
-                                    {"run_uid": governance_run_uid}).mappings().one()
+                                    {"run_uid": governance_run_uid}).mappings().one_or_none()
+    if source_run is None:
+        raise RuntimeError(f"completed governance run missing for run_uid={governance_run_uid}")
     capacity_decision = json.loads(str(source_run["result_json"]))["shadow_capacity_queue"]
     capacity_source = {"governance_run_uid": governance_run_uid, "governance_result_hash": str(source_run["result_hash"]),
                        "queue_hash": capacity_decision["queue_hash"]}

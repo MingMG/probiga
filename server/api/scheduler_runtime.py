@@ -9544,7 +9544,7 @@ def _governance_deferred_shadow_degradation(
         WHERE run_uid=:run_uid AND result_hash=:result_hash
     """), {
         "run_uid": governance_row["run_uid"], "result_hash": governance_row["result_hash"],
-    }).scalar_one()
+    }).scalar_one_or_none()
     if raw_source is None:
         return None
     try:
