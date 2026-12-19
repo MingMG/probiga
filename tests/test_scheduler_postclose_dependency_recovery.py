@@ -573,3 +573,46 @@ def test_load_certified_initial_announcement_history_accepts_bound_receipt_evide
         runtime._load_certified_initial_announcement_history(
             _Conn(), target=target, linux_build_sha=build_sha, decision_at=datetime(2026, 12, 19, 13, 50, 0),
         )
+
+
+def test_bound_announcement_receipt_checkpoint_strips_stage_metadata():
+    from server.common.daily_delivery_control import (
+        announcement_receipt_reference,
+        bind_announcement_receipt_checkpoint,
+    )
+
+    receipt = {
+        "schema": "probiga.qmt-announcement-task-result.v1",
+        "batch_id": "cninfo-ann-20261218-delivery-test",
+        "batch_root_hash": "d" * 64,
+        "source": "cninfo.announcement",
+        "window_end": "2026-12-18",
+    }
+    ev_core = {
+        "schema": runtime._HISTORY_EVIDENCE_SCHEMA,
+        "task_type": "qmt_announcement_pit",
+        "run_uid": "f" * 32,
+        "build_sha": "e" * 40,
+        "target_trade_date": "2026-12-18",
+        "input_receipt_root_sha256": "c" * 64,
+        "replay_output": json.dumps(announcement_receipt_reference(receipt), ensure_ascii=False),
+        "status": "success",
+        "exit_code": 0,
+    }
+    ev_core["evidence_sha256"] = runtime._history_digest(
+        json.dumps(ev_core, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    )
+    source_receipt = {
+        **receipt,
+        "stage_finished_at": "2026-12-19T18:22:57+08:00",
+        "stage_attempt_uid": "att-delivery",
+        "stage_evidence_sha256": "0" * 64,
+    }
+    raw_receipt = {
+        k: v for k, v in source_receipt.items()
+        if k not in ("stage_finished_at", "stage_attempt_uid", "stage_evidence_sha256")
+    }
+    assert (
+        bind_announcement_receipt_checkpoint(ev_core, raw_receipt)["evidence_sha256"]
+        == bind_announcement_receipt_checkpoint(ev_core, receipt)["evidence_sha256"]
+    )
