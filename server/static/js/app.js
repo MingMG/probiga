@@ -2078,6 +2078,7 @@
             REJECTED: '已拒绝',
             EXPIRED: '已过期',
             RISK_BLOCKED: '风控阻断',
+            RESEARCH_WATCH_ONLY_RECOMMENDATION_BLOCKED: '仅研究观察（未开放正式推荐）',
             entry: '入场',
             exit: '出场',
             observe: '观察',
@@ -10415,9 +10416,7 @@
                 String(ai.conclusion || '')
                     .replace(/\b(?:finance_|pit_|event_|industry_snapshot_|industry_source_)[a-z0-9_]+=[^\s,，;；]+/gi, '')
             )
-                .replace(/[；;，,]\s*数据标记(?:\s*[：:]\s*)?(?=[；;，,]|$)/g, '')
-                .replace(/(?:^|\s)数据标记(?:\s*[：:]\s*)?(?=[；;，,]|$)/g, '')
-                .replace(/[；;，,\s]*数据标记(?:\s*[：:]\s*)?$/g, '')
+                .replace(/(?:[；;，,\s]*数据标记(?:\s*[：:]\s*)?)+/g, '')
                 .replace(/[，,;；]{2,}/g, '；')
                 .replace(/^[，,;；\s]+|[，,;；\s]+$/g, '')
                 .trim();

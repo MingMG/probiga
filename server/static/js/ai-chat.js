@@ -220,9 +220,18 @@
     })).finally(schedulePoll);
   }
 
-  function loadHistory() {
-    var activeCode = channel === 'stock' ? String(new URLSearchParams(window.location.search || '').get('stock_code') || '').trim().split('.')[0] : '';
+  var activeHistoryCode = channel === 'stock' ? String(new URLSearchParams(window.location.search || '').get('stock_code') || '').trim().split('.')[0] : '';
+  if (!/^\d{6}$/.test(activeHistoryCode)) activeHistoryCode = '';
+
+  function clearConversationDom() {
+    if (!conversation) return;
+    conversation.querySelectorAll('.exchange').forEach(function (node) { node.remove(); });
+  }
+
+  function loadHistory(overrideCode) {
+    var activeCode = overrideCode !== undefined ? String(overrideCode || '').trim().split('.')[0] : activeHistoryCode;
     if (!/^\d{6}$/.test(activeCode)) activeCode = '';
+    activeHistoryCode = activeCode;
     requestJson(API + '/questions?channel=' + encodeURIComponent(channel) + '&limit=20')
       .then(function (data) {
         var history = Array.isArray(data.jobs) ? data.jobs.slice().reverse() : [];
@@ -233,6 +242,7 @@
             return jc === activeCode || jq.indexOf(activeCode) >= 0;
           });
         }
+        clearConversationDom();
         history.forEach(function (job) { upsertJob(job, false); });
         if (history.length) {
           setHeadline(history[history.length - 1]);
@@ -290,6 +300,15 @@
   function bindQuickTemplates() {
     if (typeof document.querySelectorAll !== 'function') return;
     var quickStock = document.getElementById('quickStockInput');
+    if (quickStock) {
+      quickStock.addEventListener('change', function () {
+        var typed = String(quickStock.value || '').trim().split('.')[0];
+        if (/^\d{6}$/.test(typed) && typed !== activeHistoryCode) {
+          clearConversationDom();
+          loadHistory(typed);
+        }
+      });
+    }
     var chips = document.querySelectorAll('.expect-chip[data-template]');
     if (!chips || !chips.length) return;
     chips.forEach(function (btn) {
@@ -317,6 +336,11 @@
       if (window.location && window.location.origin && event.origin !== window.location.origin) return;
       var data = event.data;
       if (!data || data.type !== 'probiga:ai-prefill') return;
+      var nextCode = String(data.stockCode || '').trim().split('.')[0];
+      if (/^\d{6}$/.test(nextCode) && nextCode !== activeHistoryCode) {
+        clearConversationDom();
+        loadHistory(nextCode);
+      }
       var qs = new URLSearchParams();
       if (data.stockCode) qs.set('stock_code', String(data.stockCode));
       if (data.question) qs.set('question', String(data.question));

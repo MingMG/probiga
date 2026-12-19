@@ -125,15 +125,9 @@
             items: [
                 { id: 'portfolio', label: '自选股', keywords: '自选 真实持仓 盈亏 加减仓' },
                 { id: 'trading-v3-positions', label: '我的持仓', tradingView: 'positions', keywords: '持仓 模拟持仓 订单 v3' },
-                {
-                    id: 'trading', label: '交易与复盘总览',
-                    keywords: '模拟交易账本 账本 复盘总览 QMT 旧模拟',
-                    views: [
-                        { id: 'trading', label: '交易与复盘总览', keywords: '模拟交易账本 账本 复盘总览' },
-                        { id: 'qmt-strategy-results', label: 'QMT每日模拟', keywords: 'QMT 每日模拟 执行' },
-                        { id: 'sim-trade', label: '旧模拟盘（归档）', keywords: '旧模拟 归档 可操作' }
-                    ]
-                }
+                { id: 'trading', label: '模拟盘总览', keywords: '模拟交易账本 账本 复盘总览' },
+                { id: 'qmt-strategy-results', label: 'QMT每日模拟', keywords: 'QMT 每日模拟 执行' },
+                { id: 'sim-trade', label: '旧模拟盘（归档）', keywords: '旧模拟 归档 可操作' }
             ]
         },
         {

@@ -6358,12 +6358,21 @@ def paper_ledger(
         if code and filled_at:
             v2_buy_times.setdefault(code, []).append(filled_at)
 
+    today_iso = date.today().isoformat()
     position_lots = []
     for row in v2_positions:
         opened_fill = fill_by_id.get(str(row.get("opened_fill_id") or "")) or {}
+        rem_qty = int(row.get("remaining_quantity") or row.get("quantity") or 0)
+        settle_day = date_token(row.get("settlement_date"))
+        sellable_qty = rem_qty if (settle_day and settle_day <= today_iso) else 0
+        pos_state = str(row.get("position_state") or "HOLDING")
+        if sellable_qty > 0 and pos_state == "OPENING":
+            pos_state = "HOLDING"
         position_lots.append(enrich_position({
             **row,
             "ledger_source": "V2_CANONICAL",
+            "position_state": pos_state,
+            "sellable_quantity": sellable_qty,
             "buy_at": display_datetime(
                 opened_fill.get("filled_at") or row.get("opened_trade_date")
             ),
