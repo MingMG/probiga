@@ -10357,8 +10357,15 @@
                 });
                 h += '</div></div>';
             }
-            var cleanRisks = snapRisks.filter(function (item) { return item && !/^[0-9a-f]{32,64}$/i.test(String(item).trim()); });
-            var cleanFlags = qualityFlags.filter(function (item) { return item && !/^[0-9a-f]{32,64}$/i.test(String(item).trim()); });
+            function isInternalAuditTag(item) {
+                var s = String(item == null ? '' : item).trim();
+                if (!s) return true;
+                return /^[0-9a-f]{32,64}$/i.test(s) ||
+                    /(?:^|[=:])[0-9a-f]{32,64}\b/i.test(s) ||
+                    /^(?:finance_(?:revision_id|content_hash|manifest_hash)|pit_fact_cutoff_at)=/i.test(s);
+            }
+            var cleanRisks = snapRisks.filter(function (item) { return !isInternalAuditTag(item); });
+            var cleanFlags = qualityFlags.filter(function (item) { return !isInternalAuditTag(item); });
             if (cleanRisks.length > 0 || cleanFlags.length > 0) {
                 h += '<div><div style="font-size:12px;font-weight:700;color:#b71c1c;margin-bottom:6px">风险提示</div><div style="display:flex;gap:6px;flex-wrap:wrap">';
                 cleanRisks.slice(0, 6).forEach(function (item) {
