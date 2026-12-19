@@ -425,7 +425,9 @@ class TradingV2ReadRepository:
     ) -> dict[str, Any] | None:
         """Build read-only intraday observation from live/latest full-market quotes when V2 state is empty."""
         try:
+            from datetime import datetime as _dt
             from server.common.current_data import get_current_engine
+            from server.common.kline_data import get_kline_engine
             from server.common.sql_reader import read_sql_rows
 
             cur_eng = get_current_engine()
@@ -438,11 +440,41 @@ class TradingV2ReadRepository:
                        MAX(snapshot_at) AS observed_at,
                        MAX(data_source) AS source_provider
                 FROM sm_stock_current
-                WHERE price > 0
+                WHERE price > 0 AND change_pct IS NOT NULL
+                  AND DATE(snapshot_at) = (SELECT MAX(DATE(snapshot_at)) FROM sm_stock_current WHERE price > 0)
                 """,
                 context="v2_intraday_fallback_agg",
                 stringify_datetime=True,
             )
+            cur_agg = agg_rows[0] if agg_rows else None
+            cur_day = str((cur_agg or {}).get("observed_at") or "")[:10]
+            now_dt = _dt.now()
+            is_intraday_open = now_dt.weekday() < 5 and ((9, 15) <= (now_dt.hour, now_dt.minute) <= (15, 5))
+            if not is_intraday_open:
+                kline_rows = read_sql_rows(
+                    get_kline_engine(),
+                    """
+                    SELECT trade_date,
+                           COUNT(*) AS observed_count,
+                           SUM(CASE WHEN change_pct > 0 THEN 1 ELSE 0 END) AS up_cnt,
+                           AVG(change_pct) AS avg_chg
+                    FROM sm_stock_kline
+                    WHERE k_type = 1 AND adjust_type = 0 AND change_pct IS NOT NULL
+                      AND trade_date = (SELECT MAX(trade_date) FROM sm_stock_kline WHERE k_type = 1 AND adjust_type = 0)
+                    GROUP BY trade_date
+                    """,
+                    context="v2_close_fallback_agg",
+                    stringify_datetime=True,
+                )
+                k_agg = kline_rows[0] if kline_rows else None
+                if k_agg and int(k_agg.get("observed_count") or 0) >= 3000 and str(k_agg.get("trade_date") or "")[:10] >= cur_day:
+                    agg_rows = [{
+                        "observed_count": k_agg["observed_count"],
+                        "up_cnt": k_agg["up_cnt"],
+                        "avg_chg": k_agg["avg_chg"],
+                        "observed_at": f"{str(k_agg['trade_date'])[:10]} 15:00:00",
+                        "source_provider": "sm_stock_kline_close",
+                    }]
         except Exception:
             return None
         agg = agg_rows[0] if agg_rows else None

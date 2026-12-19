@@ -672,12 +672,32 @@ def _close_volume_ratio(day: str, stocks: list[dict], now: datetime, deadline: f
 
 
 def _breadth_history(day: str, deadline: float) -> list[dict]:
-    return _read(get_engine(), """
+    overview_rows = _read(get_engine(), """
         SELECT /*+ MAX_EXECUTION_TIME(1000) */ trade_date, up_cnt, total
         FROM sm_market_overview_daily
         WHERE trade_date < :day AND total >= 3000
         ORDER BY trade_date DESC LIMIT 19
     """, {"day": day}, deadline=deadline)
+    by_day = {str(r.get("trade_date") or "")[:10]: r for r in overview_rows if r.get("trade_date")}
+    try:
+        kline_rows = _read(get_kline_engine(), """
+            SELECT /*+ MAX_EXECUTION_TIME(1500) */ trade_date,
+                   SUM(CASE WHEN change_pct > 0 THEN 1 ELSE 0 END) AS up_cnt,
+                   COUNT(*) AS total
+            FROM sm_stock_kline
+            WHERE k_type = 1 AND adjust_type = 0 AND change_pct IS NOT NULL
+              AND trade_date < :day AND trade_date >= DATE_SUB(:day, INTERVAL 40 DAY)
+            GROUP BY trade_date
+            HAVING COUNT(*) >= 3000
+            ORDER BY trade_date DESC LIMIT 19
+        """, {"day": day}, deadline=deadline)
+        for kr in kline_rows:
+            kday = str(kr.get("trade_date") or "")[:10]
+            if kday and kday not in by_day:
+                by_day[kday] = kr
+    except Exception:
+        pass
+    return [by_day[d] for d in sorted(by_day.keys(), reverse=True)[:19]]
 
 
 def _breadth_comparison(history: list[dict], up: int, total: int) -> dict:

@@ -692,8 +692,9 @@ def choose_recommend_status(
         return "SUSPENDED", "综合评分未达到推荐阈值"
     if amount < 30_000_000:
         return "SUSPENDED", "成交额偏低，流动性不足"
-    if change_pct >= 9.7:
-        return "SUSPENDED", "当日涨幅过高，避免追高"
+    limit_cap = 19.5 if code.startswith(("300", "301", "688")) else 9.5
+    if change_pct >= limit_cap:
+        return "SUSPENDED", "当日涨幅触及涨停或过高，避免追高接盘"
     return "ALLOW", "基础评分通过，仍需盘中量价确认"
 
 
@@ -3630,7 +3631,8 @@ def build_strategy_trade_plan(row: dict[str, Any], strategy: str) -> dict[str, A
     stop_loss = ref_price * (1.0 + float(profile["stop_loss_pct"]) / 100.0)
     if strategy == "main_wave":
         trend_stop = _first_price(row.get("trend_stop_price"), ma20 * 0.97, default=stop_loss)
-        stop_loss = min(stop_loss, trend_stop) if trend_stop > 0 else stop_loss
+        if 0 < trend_stop < ref_price:
+            stop_loss = max(stop_loss, trend_stop)
     take_profit_1 = ref_price * (1.0 + float(profile["take_profit_1_pct"]) / 100.0)
     take_profit_2 = ref_price * (1.0 + float(profile["take_profit_2_pct"]) / 100.0)
     risk_reward_ratio = (

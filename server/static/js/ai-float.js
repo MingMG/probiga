@@ -240,11 +240,17 @@
       }
     });
 
+    var currentStockCode = '';
     function ensureFrame(stockCode, question) {
-      if (!frame.getAttribute('src')) {
+      var switchingStock = !!(stockCode && currentStockCode && stockCode !== currentStockCode);
+      if (!frame.getAttribute('src') || switchingStock) {
+        currentStockCode = stockCode || currentStockCode;
+        frameLoaded = false;
+        pendingPrefill = null;
         frame.setAttribute('src', buildFrameSrc(stockCode, question));
         return;
       }
+      if (stockCode) currentStockCode = stockCode;
       if (stockCode || question) {
         var payload = { stockCode: stockCode || '', question: question || '' };
         if (frameLoaded) sendPrefillToFrame(payload);

@@ -6354,9 +6354,9 @@ def weekly_strategy(week_of: date | None = Query(default=None)):
     base = previous_sessions[-1] if previous_sessions else start
     indices = read_source(
         "indices",
-        "SELECT /*+ MAX_EXECUTION_TIME(2500) */ index_code, trade_date, close FROM sm_index_kline "
+        "SELECT /*+ MAX_EXECUTION_TIME(2500) */ index_code, trade_date, MAX(close) AS close FROM sm_index_kline "
         f"WHERE k_type = 1 AND index_code IN ({placeholders}) AND trade_date BETWEEN :base AND :end "
-        "ORDER BY trade_date, index_code LIMIT 100",
+        "GROUP BY index_code, trade_date ORDER BY trade_date, index_code LIMIT 100",
         {**codes, "base": base, "end": end},
     )
     margins = read_source(

@@ -880,7 +880,7 @@ def _apply_filters(
     min_score = _number(filters.get("min_score"))
     keyword = str(filters.get("keyword") or "").strip().lower()
     exclude_st = bool(filters.get("exclude_st", True))
-    exclude_limit_up = bool(filters.get("exclude_limit_up", False))
+    exclude_limit_up = bool(filters.get("exclude_limit_up", True))
     filtered: list[dict] = []
     for row in rows:
         code = str(row.get("stock_code") or "").zfill(6)
@@ -900,6 +900,9 @@ def _apply_filters(
         if keyword and keyword not in f"{code} {name}".lower():
             continue
         if exclude_limit_up and row.get("limit_up_locked") is True:
+            continue
+        vol = _number(row.get("volume"))
+        if vol is not None and vol <= 0:
             continue
         change = _number(row.get("change_pct"))
         turnover = _number(row.get("turnover_ratio", row.get("turnover_rate")))
@@ -927,8 +930,6 @@ def _apply_filters(
                 source_score += 4.0
             if row.get("above_ma5_days") is not None:
                 source_score += min(12.0, _number(row.get("above_ma5_days"), 0) or 0)
-            if row.get("boards") is not None:
-                source_score += min(15.0, (_number(row.get("boards"), 0) or 0) * 3.0)
         source_score = round(max(0.0, min(100.0, source_score)), 1)
         if min_score is not None and source_score < min_score:
             continue
