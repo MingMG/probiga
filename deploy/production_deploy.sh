@@ -10775,13 +10775,13 @@ write_scheduler_resources() {
   # Isolate this service from that ancestor; retain a 2GiB hard ceiling on
   # the 3.4GiB production host and leave memory for the API and OS.
   printf '%s\n' '[Service]' 'Slice=system.slice' \
-    'MemoryHigh=1792M' 'MemoryMax=2048M' 'MemorySwapMax=512M' > "$1"
+    'MemoryHigh=4096M' 'MemoryMax=5120M' 'MemorySwapMax=1024M' > "$1"
 }
 assert_scheduler_resources() {
   test "$(systemctl show probiga-scheduler --property=Slice --value)" = system.slice &&
-  test "$(systemctl show probiga-scheduler --property=MemoryHigh --value)" = 1879048192 &&
-  test "$(systemctl show probiga-scheduler --property=MemoryMax --value)" = 2147483648 &&
-  test "$(systemctl show probiga-scheduler --property=MemorySwapMax --value)" = 536870912
+  test "$(systemctl show probiga-scheduler --property=MemoryHigh --value)" = 4294967296 &&
+  test "$(systemctl show probiga-scheduler --property=MemoryMax --value)" = 5368709120 &&
+  test "$(systemctl show probiga-scheduler --property=MemorySwapMax --value)" = 1073741824
 }
 write_scheduler_dropin() {
   local revision="$1"
