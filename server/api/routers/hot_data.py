@@ -16822,7 +16822,7 @@ def strategy_pool_evolution(
     return _build_strategy_pool_evolution(trade_date=trade_date, codes=codes)
 
 
-@router.get("/stock-kline")
+@router.get("/hot-data/stock-kline")
 def get_stock_kline(
     stock_code: str = Query(..., min_length=6, max_length=12),
     days: int = Query(default=90, ge=10, le=360),

@@ -10362,7 +10362,7 @@
                 if (!s) return true;
                 return /^[0-9a-f]{32,64}$/i.test(s) ||
                     /(?:^|[=:])[0-9a-f]{32,64}\b/i.test(s) ||
-                    /^(?:finance_(?:revision_id|content_hash|manifest_hash)|pit_fact_cutoff_at)=/i.test(s);
+                    /^(?:finance_|pit_)[a-z0-9_]+=/i.test(s);
             }
             var cleanRisks = snapRisks.filter(function (item) { return !isInternalAuditTag(item); });
             var cleanFlags = qualityFlags.filter(function (item) { return !isInternalAuditTag(item); });
@@ -10402,7 +10402,7 @@
             h += '<span style="font-size:12px;color:#aaa">分析日期 ' + (analysisMeta.date || d.analysis_trade_date || d.date || '') + '</span>';
             h += '<span style="font-size:14px;color:#ddd">行情日期 ' + (bar ? bar.trade_date : d.quote_trade_date || d.date || '-') + ' | 现价 ' + (m.price || '-') + ' ' + pct(m.change_pct) + '</span>';
             h += '</div>';
-            h += '<div style="font-size:14px;color:#ddd;line-height:1.8;white-space:pre-wrap">' + localizeMachineText(ai.conclusion) + '</div>';
+            h += '<div style="font-size:14px;color:#ddd;line-height:1.8;white-space:pre-wrap">' + localizeMachineText(String(ai.conclusion || '').replace(/\b(?:finance_|pit_)[a-z0-9_]+=[^\s,，;；]+/gi, '').replace(/[，,;；]\s*(?=[，,;；]|$)/g, '').trim()) + '</div>';
             if (analysisMeta.action) {
                 var actionColor = analysisActionColor(analysisMeta.action);
                 h += '<div style="margin-top:12px;display:flex;align-items:center;gap:10px">';
