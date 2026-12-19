@@ -9101,7 +9101,7 @@
                     '</span></div>';
 
                 if (!res.data || !res.data.length) {
-                    c.innerHTML = addForm + toolbar + '<div class="loading">暂无自选股</div>';
+                    c.innerHTML = addForm + toolbar + '<div class="empty-state" style="padding:36px 0;text-align:center;color:#94a3b8">暂无自选股</div>';
                     if (typeof window._pfRefreshMarketBar === 'function') window._pfRefreshMarketBar();
                     else {
                         fetchRawJsonWithTimeout('/api/monitor/data?_=' + Date.now(), 8000, {cache:'no-store'}).then(function(md) {
@@ -12592,21 +12592,23 @@
         }
         if (loadResult && typeof loadResult.then === 'function') {
             loadResult.then(function () {
-                if (activeTabId() === tabId && el('status') && el('status').textContent === '加载中...') {
+                if (activeTabId() === tabId && el('statusText') && el('statusText').textContent === '加载中...') {
                     setStatus('已更新');
                 }
             }, function (err) {
                 console.warn('[loadTab async error]', tabId, err && err.message ? err.message : err);
-                if (activeTabId() === tabId && el('status') && el('status').textContent === '加载中...') {
+                if (activeTabId() === tabId && el('statusText') && el('statusText').textContent === '加载中...') {
                     setStatus('');
                 }
             });
         } else if (!options.silent) {
-            setTimeout(function () {
-                if (activeTabId() === tabId && el('status') && el('status').textContent === '加载中...' && !c.querySelector('.loading')) {
-                    setStatus('已更新');
-                }
-            }, 600);
+            [600, 1800].forEach(function (ms) {
+                setTimeout(function () {
+                    if (activeTabId() === tabId && el('statusText') && el('statusText').textContent === '加载中...' && !c.querySelector('.loading')) {
+                        setStatus('已更新');
+                    }
+                }, ms);
+            });
         }
         return loadResult;
     }
