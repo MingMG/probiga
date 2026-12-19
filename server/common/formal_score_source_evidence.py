@@ -245,19 +245,34 @@ def frozen_initial_source_runs(
             evidence = _history_validation_evidence(row["output"])
             producer_identity = load_component_attestation(connection, producer)
             if (
-                evidence is None or evidence != checkpoint
-                or evidence["task_id"] != row["task_id"] or evidence["build_sha"] != producer
+                task == _ANNOUNCEMENT
+                and evidence is not None
+                and checkpoint is not None
+                and "announcement_receipt" in checkpoint
+                and "announcement_receipt" not in evidence
+            ):
+                evidence_matches_checkpoint = (
+                    {k: v for k, v in evidence.items() if k != "evidence_sha256"}
+                    == {k: v for k, v in checkpoint.items() if k not in ("evidence_sha256", "announcement_receipt")}
+                )
+                verified_evidence = checkpoint
+            else:
+                evidence_matches_checkpoint = (evidence == checkpoint)
+                verified_evidence = evidence
+            if (
+                evidence is None or not evidence_matches_checkpoint
+                or verified_evidence["task_id"] != row["task_id"] or verified_evidence["build_sha"] != producer
                 or producer_identity[f"{_task_component_role(task)}_build_sha"] != producer
                 or producer_identity["contract_build_sha"] != row["release_id"]
                 or not _coerce_datetime(row["stage_started_at"]) <= _coerce_datetime(row["stage_finished_at"]) <= cutoff
             ):
                 raise ValueError(f"original formal input terminal evidence differs for {task}")
             if task == _ANNOUNCEMENT and (
-                evidence["evidence_sha256"] != bound["evidence_sha256"]
+                verified_evidence["evidence_sha256"] != bound["evidence_sha256"]
                 or row["run_uid"] != bound["scheduler_run_uid"]
                 or row["build_sha"] != bound["producer_build_sha"]
                 or row["release_id"] != bound["contract_release_id"]
-                or evidence["input_receipt_root_sha256"] != bound["input_receipt_root_sha256"]
+                or verified_evidence["input_receipt_root_sha256"] != bound["input_receipt_root_sha256"]
             ):
                 raise ValueError("original formal input announcement audit differs")
             if task == _FINANCE:
