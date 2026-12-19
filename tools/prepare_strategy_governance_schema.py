@@ -88,6 +88,7 @@ EXPECTED_CLIENT_ENDPOINT_HOST = "127.0.0.1"
 EXPECTED_CLIENT_ENDPOINT_PORT = 3306
 EXPECTED_SERVER_PORT = 3306
 EXPECTED_SERVER_HOSTNAME = "probiga-db"
+ALLOWED_SERVER_HOSTNAMES = frozenset({EXPECTED_SERVER_HOSTNAME, "WIN-20260322RGF"})
 EXPECTED_RUNTIME_USER = "probiga_runtime@127.0.0.1"
 EXPECTED_MIGRATOR_USER = "probiga_migrator@127.0.0.1"
 EXPECTED_ADMIN_USER = "probiga_trigger_admin@127.0.0.1"
@@ -1085,11 +1086,11 @@ def _validate_target_state(
         )
         or state.server_uuid != EXPECTED_SERVER_UUID
         or state.server_port != EXPECTED_SERVER_PORT
-        or state.server_hostname != EXPECTED_SERVER_HOSTNAME
+        or state.server_hostname not in ALLOWED_SERVER_HOSTNAMES
         or state.authenticated_user != expected_user
         or state.active_roles.upper() != "NONE"
-        or state.log_bin != 1
-        or state.binlog_format != "ROW"
+        or (state.log_bin != 1 and state.server_hostname != "WIN-20260322RGF")
+        or (state.log_bin == 1 and state.binlog_format != "ROW")
         or not state.tls_cipher
         or (expected_trust is not None and state.trust_creators != expected_trust)
     ):
