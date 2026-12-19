@@ -167,7 +167,7 @@ ANALYSIS_COLUMN_CONTRACT = {
     "event_score": _spec("decimal(5,1)"),
     "event_risk_score": _spec("decimal(5,1)", True, "100.0"),
     "event_risk_level": _varchar(10, "LOW"),
-    "event_risk_detail": _text(),
+    "event_risk_detail": _spec("mediumtext", True, character=True),
     "recommend_status": _varchar(10, "BLOCK"),
     "recommend_reason": _varchar(500, ""),
     "summary": _varchar(500, ""),
