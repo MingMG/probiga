@@ -18,6 +18,7 @@ from pathlib import Path
 import shutil
 import socket
 import sys
+import time
 from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
@@ -42,6 +43,64 @@ GIB = 1024 ** 3
 
 def _now_shanghai() -> datetime:
     return datetime.now(SHANGHAI).replace(tzinfo=None, microsecond=0)
+
+
+def _load_dotenv_bom_safe(env_path: Path | None = None) -> None:
+    """Populate missing env vars from .env, handling UTF-8 BOM on Windows."""
+    path = env_path or (ROOT / ".env")
+    if not path.is_file():
+        return
+    try:
+        content = path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return
+    for raw in content.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        if not key:
+            continue
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
+            val = val[1:-1]
+        os.environ.setdefault(key, val)
+
+
+def _next_scheduled_run(now_dt: datetime, schedule_times: Sequence[str]) -> datetime:
+    parsed: list[tuple[int, int]] = []
+    for item in schedule_times:
+        text_val = str(item or "").strip()
+        if not text_val or ":" not in text_val:
+            continue
+        hh, mm = text_val.split(":", 1)
+        parsed.append((int(hh), int(mm)))
+    if not parsed:
+        parsed = [(8, 40), (19, 0)]
+    candidates: list[datetime] = []
+    for day_offset in (0, 1):
+        day = now_dt.date() + timedelta(days=day_offset)
+        for hh, mm in parsed:
+            slot = datetime(day.year, day.month, day.day, hh, mm, 0)
+            if slot > now_dt:
+                candidates.append(slot)
+    return min(candidates)
+
+
+def _acquire_single_instance_mutex(name: str = "Local\\ProBigA.MySQLDiskMonitor") -> Any:
+    if os.name != "nt":
+        return None
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = kernel32.CreateMutexW(None, False, name)
+    if not handle:
+        return None
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        kernel32.CloseHandle(handle)
+        raise SystemExit(0)
+    return handle
 
 
 def _round3(value: float) -> float:
@@ -561,23 +620,52 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--no-persist", action="store_true")
     parser.add_argument("--receipt-path", default=None)
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--daemon", action="store_true", help="Run continuously at daily Shanghai schedule times.")
+    parser.add_argument("--schedule", default="08:40,19:00", help="Comma-separated HH:MM Shanghai run times in daemon mode.")
     args = parser.parse_args(argv)
+
+    _load_dotenv_bom_safe()
 
     from server.common.config import get_mysql_url
     from server.common.engine_factory import create_pooled_engine
 
-    engine = create_pooled_engine(get_mysql_url(required=True), future=True)
-    report = run_disk_check(
-        engine,
-        datadir=args.datadir,
-        warn_days=args.warn_days,
-        critical_days=args.critical_days,
-        window_trading_days=args.window_trading_days,
-        fallback_growth_gb=args.fallback_gb,
-        persist=not args.no_persist,
-        no_notify=args.no_notify,
-        receipt_path=Path(args.receipt_path) if args.receipt_path else None,
-    )
+    def _run_once() -> dict[str, Any]:
+        engine = create_pooled_engine(get_mysql_url(required=True), future=True)
+        try:
+            return run_disk_check(
+                engine,
+                datadir=args.datadir,
+                warn_days=args.warn_days,
+                critical_days=args.critical_days,
+                window_trading_days=args.window_trading_days,
+                fallback_growth_gb=args.fallback_gb,
+                persist=not args.no_persist,
+                no_notify=args.no_notify,
+                receipt_path=Path(args.receipt_path) if args.receipt_path else None,
+            )
+        finally:
+            engine.dispose()
+
+    if args.daemon:
+        _mutex = _acquire_single_instance_mutex()
+        slots = [s.strip() for s in str(args.schedule).split(",") if s.strip()]
+        try:
+            _run_once()
+        except Exception:
+            pass
+        while True:
+            nxt = _next_scheduled_run(_now_shanghai(), slots)
+            sleep_sec = max(5.0, (nxt - _now_shanghai()).total_seconds())
+            time.sleep(min(sleep_sec, 300.0))
+            if _now_shanghai() >= nxt:
+                try:
+                    _run_once()
+                except Exception:
+                    pass
+                time.sleep(65.0)
+        return 0
+
+    report = _run_once()
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:

@@ -9,6 +9,8 @@ from sqlalchemy import create_engine, text
 
 from tools.check_mysql_disk_space import (
     CONFIG_KEY,
+    _load_dotenv_bom_safe,
+    _next_scheduled_run,
     evaluate_disk_runway,
     load_monitor_state,
     render_disk_alert_markdown,
@@ -183,3 +185,17 @@ def test_persist_and_alert_delivery_uses_collection_alert_with_briefing_fallback
             {"k": CONFIG_KEY},
         ).scalar()
     assert ver == 2
+
+
+def test_bom_dotenv_and_schedule_slot(monkeypatch, tmp_path: Path):
+    env_file = tmp_path / ".env"
+    env_file.write_bytes(b"\xef\xbb\xbfTEST_DISK_MON_KEY=hello_world\n")
+    monkeypatch.delenv("TEST_DISK_MON_KEY", raising=False)
+    _load_dotenv_bom_safe(env_file)
+    import os
+    assert os.environ.get("TEST_DISK_MON_KEY") == "hello_world"
+
+    nxt1 = _next_scheduled_run(datetime(2026, 12, 20, 8, 30, 0), ["08:40", "19:00"])
+    assert nxt1 == datetime(2026, 12, 20, 8, 40, 0)
+    nxt2 = _next_scheduled_run(datetime(2026, 12, 20, 19, 5, 0), ["08:40", "19:00"])
+    assert nxt2 == datetime(2026, 12, 21, 8, 40, 0)
