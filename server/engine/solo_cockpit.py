@@ -32,9 +32,31 @@ from server.engine.solo_risk_guard import (
 )
 
 _CACHE_TTL = 1800.0
+_DB_CACHE_KEY = "_solo_cockpit_cache"
 _CACHE_LOCK = threading.Lock()
 _CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _REFRESHING: set[str] = set()
+
+
+def _db_cache_read(engine, cache_key: str) -> tuple[float, dict[str, Any]] | None:
+    try:
+        from server.engine.gj_live_broker import _kv_get
+        with engine.connect() as conn:
+            blob = _kv_get(conn, _DB_CACHE_KEY, None)
+        if isinstance(blob, dict) and blob.get("cache_key") == cache_key and isinstance(blob.get("payload"), dict):
+            return float(blob.get("ts") or 0.0), blob["payload"]
+    except Exception:
+        pass
+    return None
+
+
+def _db_cache_write(engine, cache_key: str, payload: dict[str, Any]) -> None:
+    try:
+        from server.engine.gj_live_broker import _kv_set
+        with engine.begin() as conn:
+            _kv_set(conn, _DB_CACHE_KEY, {"cache_key": cache_key, "ts": time.time(), "payload": payload}, updated_by="solo_cache")
+    except Exception:
+        pass
 
 # 2-year empirical full-market backtest (2024-12-20 ~ 2026-12-18, 484 trading days, 5,247 A-shares,
 # strict T+1 open buy, one-word limit-up filtered, 0.15% round-trip cost, zero look-ahead)
@@ -247,6 +269,24 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
                                 _REFRESHING.discard(cache_key)
                     threading.Thread(target=_bg, daemon=True).start()
                 return hit[1]
+        # Cross-worker / post-restart persistent DB cache (<80ms)
+        db_hit = _db_cache_read(engine, cache_key)
+        if db_hit:
+            db_ts, db_payload = db_hit
+            with _CACHE_LOCK:
+                _CACHE[cache_key] = (now, db_payload)
+                if (time.time() - db_ts) >= _CACHE_TTL and cache_key not in _REFRESHING:
+                    _REFRESHING.add(cache_key)
+                    def _bg_db():
+                        try:
+                            build_solo_cockpit(engine, requested_date=requested_date, _force=True)
+                        except Exception:
+                            pass
+                        finally:
+                            with _CACHE_LOCK:
+                                _REFRESHING.discard(cache_key)
+                    threading.Thread(target=_bg_db, daemon=True).start()
+            return db_payload
 
     all_weather = compute_all_weather_alpha(engine, requested_date=requested_date)
     td = all_weather.get("trade_date") or ""
@@ -725,6 +765,7 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
         _CACHE[cache_key] = (now, payload)
         if len(_CACHE) > 24:
             _CACHE.pop(next(iter(_CACHE)))
+    _db_cache_write(engine, cache_key, payload)
     return payload
 
 

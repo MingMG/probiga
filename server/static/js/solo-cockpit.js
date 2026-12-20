@@ -56,11 +56,11 @@
             ? 'padding:7px 14px;border:none;border-radius:8px;background:#dc2626;color:#fff;font-weight:700;cursor:pointer;font-size:12.5px'
             : 'padding:7px 14px;border:1px solid #475569;border-radius:8px;background:#0f172a;color:#f8fafc;font-weight:700;cursor:pointer;font-size:12.5px';
         var h = '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:10px">' +
-            '<div><div style="font-size:11px;color:#64748b;font-weight:600">🏦 国金证券 QMT 实盘总控台（网页开关 + 本机安全锁 + 硬风控熔断）</div>' +
+            '<div><div style="font-size:11px;color:#64748b;font-weight:600">🏦 国金证券 QMT 实盘总控台（网页一键开关 + 硬风控熔断）</div>' +
             '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:4px">' +
             badge(on ? '🔥 国金实盘总开关：已开启' : '🔒 国金实盘总开关：已关闭（模拟/只读）', on ? 'danger' : 'safe') +
             badge(execMode === 'FULL_AUTO' ? '⚡ 执行模式：全自动执行' : '🖐️ 执行模式：半自动确认', execMode === 'FULL_AUTO' ? 'warning' : 'neutral') +
-            badge(st.bridge_online ? ('🟢 本机QMT在线 · ' + (st.bridge_mode === 'LIVE_ARMED' ? '已解锁实盘' : '只读同步')) : '⚪ 本机QMT桥接未运行', st.bridge_online ? (st.bridge_mode === 'LIVE_ARMED' ? 'warning' : 'safe') : 'neutral') +
+            badge(st.bridge_online ? '🟢 本机国金QMT已连接' : '⚪ 本机国金QMT未运行', st.bridge_online ? 'safe' : 'neutral') +
             (st.account_mask ? '<span style="font-size:12px;color:#475569">账号 ' + esc(st.account_mask) + '</span>' : '') +
             '</div></div>' +
             '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
