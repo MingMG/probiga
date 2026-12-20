@@ -13731,7 +13731,7 @@
                 }
                 return '<span style="display:inline-block;margin:2px 4px 2px 0;padding:2px 6px;border-radius:6px;background:#f8fafc;border:1px solid #e2e8f0;font-size:11px;color:#334155;">' + safeText(name + extra) + '</span>';
             }).join('');
-            html += '<article style="background:#fff;border:1px solid #e2e8f0;border-left:4px solid ' + color + ';border-radius:10px;padding:10px 11px;min-width:0;">';
+            html += '<article data-ai-theme-name="' + escAttr(theme.name || '') + '" style="background:#fff;border:1px solid #e2e8f0;border-left:4px solid ' + color + ';border-radius:10px;padding:10px 11px;min-width:0;">';
             html += '<div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start;">';
             html += '<div style="min-width:0;"><div style="font-size:10px;color:#94a3b8;">#' + safeText(theme.rank || '-') + ' · ' + safeText(theme.category || '-') + '</div>';
             html += '<div style="font-size:13px;font-weight:900;color:#0f172a;line-height:1.45;">' + safeText(theme.name || '-') + '</div></div>';
@@ -13740,6 +13740,7 @@
             html += '<div style="margin-top:5px;font-size:11px;font-weight:800;color:' + color + ';">' + safeText(theme.status || '-') + ' · ' + safeText(theme.coverage_status || '-') + '</div>';
             if (triggers) html += '<div style="margin-top:5px;">' + triggers + '</div>';
             html += catalysts;
+            html += '<div class="ai-theme-cockpit-match" style="margin-top:5px;"></div>';
             html += '<div style="font-size:11px;color:' + (theme.candidate_count ? '#166534' : '#9a3412') + ';line-height:1.55;margin-top:5px;"><strong>推荐映射：</strong>' + safeText(candidates || '暂无合格标的，主题继续保留观察') + '</div>';
             if (observeChips) {
                 html += '<div style="font-size:11px;color:#334155;line-height:1.55;margin-top:4px;"><strong>板块关联股（仅观察，点击看详情）：</strong><div style="margin-top:2px;">' + observeChips + '</div></div>';
@@ -13762,6 +13763,44 @@
         }
         html += '</section>';
         return html;
+    }
+
+    function _hydrateAiThemeCockpitLink(container, dateStr) {
+        if (!container) return;
+        var box = container.querySelector('#aiThemeCockpitLink');
+        if (!box) return;
+        var url = '/api/strategy-center/solo-cockpit' + (dateStr ? ('?trade_date=' + encodeURIComponent(dateStr)) : '');
+        fetchRawJsonWithTimeout(url, 15000).then(function (cp) {
+            if (!cp || cp.status !== 'ok') return;
+            var aw = cp.all_weather || {}, mk = cp.market || {}, pb = cp.playbooks || {};
+            var dragons = pb.dragons || [], pullbacks = pb.pullbacks || [];
+            var allCands = dragons.map(function (x) { return Object.assign({ _track: '轨道A龙头' }, x); })
+                .concat(pullbacks.map(function (x) { return Object.assign({ _track: '轨道B双引擎' }, x); }));
+            var chips = allCands.slice(0, 6).map(function (x) {
+                return '<button type="button" onclick="openStockDetail(\'' + escAttr(x.stock_code) + '\')" style="padding:3px 8px;border-radius:6px;border:1px solid #bfdbfe;background:#eff6ff;color:#1d4ed8;font-size:11.5px;font-weight:700;cursor:pointer;margin-right:6px;margin-top:4px">'
+                    + safeText(x.stock_code + ' ' + x.stock_name) + ' · ' + safeText(x._track) + '</button>';
+            }).join('');
+            box.innerHTML = '<section style="background:linear-gradient(135deg,#eff6ff,#f8fafc);border:1px solid #bfdbfe;border-radius:12px;padding:12px 14px">'
+                + '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">'
+                + '<div><div style="font-size:11px;color:#1d4ed8;font-weight:800">🎯 与「我的实战交易台」联动结论（' + safeText(cp.trade_date || '') + '）</div>'
+                + '<div style="font-size:14px;font-weight:900;color:#0f172a;margin-top:2px">' + safeText(mk.cycle || '') + ' · 轨道 B 全天候双引擎：' + safeText(aw.action_label || '防守观望') + ' · 轨道 A 冠军身位龙 ' + dragons.length + ' 只</div></div>'
+                + '<button type="button" onclick="switchTab(\'my-cockpit\')" style="padding:6px 12px;border:none;border-radius:8px;background:#1d4ed8;color:#fff;font-size:12px;font-weight:700;cursor:pointer">🎯 打开实战交易台体检/下单 →</button></div>'
+                + (chips ? '<div style="margin-top:6px;font-size:11.5px;color:#334155"><strong>今日实证精选标的：</strong>' + chips + '</div>' : '')
+                + '</section>';
+            container.querySelectorAll('article[data-ai-theme-name]').forEach(function (art) {
+                var tname = String(art.getAttribute('data-ai-theme-name') || '');
+                var matched = allCands.filter(function (c) {
+                    return (c.ai_themes || []).some(function (th) { return th && th.name === tname; });
+                });
+                var slot = art.querySelector('.ai-theme-cockpit-match');
+                if (slot && matched.length) {
+                    slot.innerHTML = '<div style="padding:5px 7px;border-radius:6px;background:#fef2f2;border:1px solid #fecaca;font-size:11px;color:#991b1b"><strong>🎯 命中实战交易台候选：</strong>'
+                        + matched.map(function (c) {
+                            return '<button type="button" onclick="openStockDetail(\'' + escAttr(c.stock_code) + '\')" style="border:none;background:#fff;border:1px solid #fca5a5;border-radius:4px;padding:1px 6px;margin:2px 4px 0 0;color:#b91c1c;font-weight:700;cursor:pointer;font-size:11px">' + safeText(c.stock_code + ' ' + c.stock_name + '（' + c._track + '）') + '</button>';
+                        }).join('') + '</div>';
+                }
+            });
+        }).catch(function () {});
     }
 
     function renderRecommendedPage(container, data, dateStr) {
@@ -13882,6 +13921,10 @@
         var gateBg = gateReady ? '#ecfdf5' : (gateDegraded ? '#fff7ed' : '#fff1f2');
         var gateStatusText = gateDegraded ? '门禁状态待确认' : (gateReady ? (showingFallbackRecommendation ? '显示最近推荐日' : '数据可用') : '目标日推荐未生成');
         var klineText = gateReadiness.skipped ? '-/-' : ((gateReadiness.kline_count || 0) + '/' + (gateReadiness.expected_count || '-'));
+        h += '<div id="aiThemeCockpitLink" style="margin-bottom:14px;"></div>';
+        h += renderRecommendationThemeOverview(data);
+        h += recMarketModeBanner(items);
+        h += '<details style="margin-bottom:14px;"><summary style="cursor:pointer;padding:9px 12px;border-radius:10px;background:#f8fafc;border:1px solid #cbd5e1;font-size:12.5px;font-weight:700;color:#475569;">🔧 后台数据门禁、完整度与运行阈值诊断（点击展开 · 开发排查用）</summary><div style="margin-top:10px;">';
         h += '<div style="background:' + gateBg + ';border:1px solid ' + gateColor + '33;border-radius:14px;padding:12px 14px;margin-bottom:14px;">';
         h += '<div style="display:flex;justify-content:space-between;gap:12px;align-items:flex-start;flex-wrap:wrap;">';
         h += '<div><div style="font-size:15px;font-weight:900;color:#0f172a;">08:30 AI推荐严格门禁</div>';
@@ -13948,9 +13991,7 @@
             });
             h += '</div></div>';
         }
-
-        h += renderRecommendationThemeOverview(data);
-        h += recMarketModeBanner(items);
+        h += '</div></details>';
 
         // 检查是否是新格式
         var hasNewFormat = items.length > 0 && (items[0].long_term_score != null || items[0].short_term_score != null);
@@ -13968,6 +14009,9 @@
             avgScore = Math.round(sum / count);
         }
 
+        if (count === 0) {
+            h += '<details style="margin-bottom:14px;"><summary style="cursor:pointer;padding:8px 12px;border-radius:8px;background:#f8fafc;border:1px solid #cbd5e1;font-size:12px;color:#475569;">📊 旧版 AI 推荐汇总（当前 0 只 · 实盘选股请以上方「实证双轨精选池」为准）</summary><div style="margin-top:10px;">';
+        }
         h += '<div style="display:flex;gap:12px;margin-bottom:16px;flex-wrap:wrap;">';
         h += '<div style="flex:1;min-width:120px;background:linear-gradient(135deg,#1a1a2e,#16213e);border-radius:10px;padding:16px;text-align:center;color:#fff;">';
         h += '<div style="font-size:32px;font-weight:800;color:#e74c3c;">' + count + '</div><div style="font-size:11px;color:#aaa;">推荐数量</div></div>';
@@ -14022,6 +14066,9 @@
         h += '<div style="flex:1;min-width:100px;background:linear-gradient(135deg,#4a0d0d,#7a1a1a);border-radius:10px;padding:12px;text-align:center;color:#fff;border:1px solid #e74c3c;">';
         h += '<div style="font-size:28px;font-weight:800;color:#e74c3c;">' + blockCount + '</div><div style="font-size:11px;color:#f5b7b1;">❌ 不推荐</div></div>';
         h += '</div>';
+        if (count === 0) {
+            h += '</div></details>';
+        }
 
         h += '<div style="display:flex;align-items:center;gap:12px;margin-bottom:16px;flex-wrap:wrap;">';
         h += '<button onclick="window._runRecommendedScreen()" style="padding:8px 20px;border:none;border-radius:8px;background:linear-gradient(135deg,#e74c3c,#c0392b);color:#fff;font-weight:700;font-size:14px;cursor:pointer;box-shadow:0 2px 8px rgba(231,76,60,0.3);">🔍 开始筛选</button>';
@@ -14118,6 +14165,7 @@
             h += '<span id="recProgressText" style="position:absolute;top:0;left:0;right:0;text-align:center;line-height:20px;font-size:11px;color:#fff;font-weight:600;text-shadow:0 1px 2px rgba(0,0,0,0.5);">启动中...</span>';
             h += '</div></div></div>';
             container.innerHTML = h;
+            _hydrateAiThemeCockpitLink(container, dateStr);
             _resumeRecommendedProgress();
             return;
         }

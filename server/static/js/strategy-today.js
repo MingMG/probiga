@@ -5,6 +5,8 @@
     'use strict';
 
     var SOURCES = [
+        { key: 'cockpit_a', label: '轨道A·冠军身位龙' },
+        { key: 'cockpit_b', label: '轨道B·全天候双引擎' },
         { key: 'relay', label: '短线观察·首板' },
         { key: 'coil', label: '低位吸筹策略' },
         { key: 'pool', label: '研究票池' },
@@ -157,13 +159,31 @@
         return { rows: rows, date: dates.join(' / ') };
     }
 
+    function isStName(name) {
+        return /ST|退$/i.test(String(name || '').replace(/\s+/g, ''));
+    }
+    function extractCockpitTrack(cockpit, key) {
+        if (!cockpit || cockpit.error || cockpit.status !== 'ok') return { rows: [], date: '' };
+        var pb = cockpit.playbooks || {};
+        var list = key === 'a' ? (pb.dragons || []) : (pb.pullbacks || []);
+        var rows = list.filter(function (x) { return x && !isStName(x.stock_name); }).map(function (x) {
+            var thTxt = (x.ai_themes || []).map(function (t) { return '🔥' + t.name; }).join(' ');
+            return {
+                code: x.stock_code,
+                name: x.stock_name,
+                sector: x.industry || '',
+                reason: [x.role || x.engine_label || '', x.trigger || '', thTxt].filter(Boolean).join(' ｜ ')
+            };
+        });
+        return { rows: rows, date: cockpit.trade_date || '' };
+    }
     /* ---------- 合并与筛选（纯函数，便于测试） ---------- */
     function mergeRows(sources, holdings) {
         var byCode = Object.create(null), order = [];
         SOURCES.forEach(function (s) {
             ((sources[s.key] || {}).rows || []).forEach(function (r) {
                 var c = code6(r.code);
-                if (!c) return;
+                if (!c || isStName(r.name)) return;
                 var m = byCode[c];
                 if (!m) {
                     m = byCode[c] = { code: c, name: '', src: [], reasons: [], sector: '', held: false };
@@ -261,10 +281,16 @@
             settle(request('/api/hot-data/recommended-stocks?trade_date=' + dateQs, 30000)),
             settle(request('/api/portfolio/list', 15000)),
             settle(request('/api/hot-data/daily-review/quant' + (tradeDate ? '?review_date=' + dateQs : ''), 15000)),
-            settle(request('/api/v3/paper-ledger', 15000))
+            settle(request('/api/v3/paper-ledger', 15000)),
+            settle(request('/api/strategy-center/solo-cockpit' + (tradeDate ? '?trade_date=' + dateQs : ''), 15000)),
+            settle(request('/api/live-broker/status', 10000))
         ]).then(function (r) {
             if (seq !== state.seq) return;
+            var cockpitData = (r[7] && !r[7].error && r[7].status === 'ok') ? r[7] : null;
+            var liveBroker = (r[8] && !r[8].error && r[8].status === 'ok') ? r[8] : null;
             var sources = {
+                cockpit_a: extractCockpitTrack(cockpitData, 'a'),
+                cockpit_b: extractCockpitTrack(cockpitData, 'b'),
                 relay: extractOffensive(r[1]),
                 coil: extractValidated(r[1]),
                 pool: extractPool(r[1]),
@@ -276,7 +302,24 @@
             var portfolio = r[4] || {};
             var portfolioOk = !portfolio.error && Array.isArray(portfolio.data);
             var holdings = portfolioOk ? portfolio.data.filter(function (h) { return Number(h && h.shares || 0) > 0; }) : [];
-            var risks = portfolioOk && typeof opts.holdingRisks === 'function' ? opts.holdingRisks(portfolio).holdingRisks : [];
+            var gjPositions = (liveBroker && liveBroker.account && Array.isArray(liveBroker.account.positions)) ? liveBroker.account.positions : [];
+            var existingCodes = Object.create(null);
+            holdings.forEach(function (h) { var c = code6(h && h.stock_code); if (c) existingCodes[c] = true; });
+            gjPositions.forEach(function (gp) {
+                var c = code6(gp && gp.stock_code);
+                if (c && Number(gp.qty || 0) > 0 && !existingCodes[c]) {
+                    holdings.push({
+                        stock_code: c,
+                        short_name: gp.stock_name || c,
+                        shares: Number(gp.qty || 0),
+                        cost_price: Number(gp.avg_price || 0),
+                        source: 'GUOJIN_REAL'
+                    });
+                    existingCodes[c] = true;
+                }
+            });
+            if (gjPositions.length) portfolioOk = true;
+            var risks = portfolioOk && !portfolio.error && typeof opts.holdingRisks === 'function' ? opts.holdingRisks(portfolio).holdingRisks : [];
             var rows = mergeRows(sources, holdings);
             if (tactical && tactical.byCode) {
                 rows.forEach(function (m) {
@@ -284,10 +327,10 @@
                     if (v) m.vetting = v;
                 });
             }
-            var resolvedDate = tradeDate || (sources.pool && sources.pool.date) || (tactical && tactical.reviewDate) || '';
+            var resolvedDate = tradeDate || (cockpitData && cockpitData.trade_date) || (sources.pool && sources.pool.date) || (tactical && tactical.reviewDate) || '';
             state.data = {
                 tradeDate: resolvedDate, overview: r[0], sources: sources, rows: rows, quotes: {}, quoteDate: '',
-                tactical: tactical, paper: paperData, evolution: null,
+                tactical: tactical, paper: paperData, cockpit: cockpitData, liveBroker: liveBroker, evolution: null,
                 portfolio: { ok: portfolioOk, error: portfolio.error || '', holdings: holdings, risks: risks }
             };
             render();
@@ -316,28 +359,31 @@
 
     /* ---------- 渲染 ---------- */
     function conclusionHtml(d) {
-        var env = d.overview || {};
-        var run = (env.data && env.data.run) || null;
-        var tac = d.tactical || null;
+        var cockpit = d.cockpit || null;
         var paper = d.paper || null;
+        var lb = d.liveBroker || null;
         var multi = d.rows.filter(function (m) { return m.src.length >= 2; }).length;
-        var h = '<section class="st-card st-conclusion"><div class="st-kicker">今日结论（策略池 × 复盘排雷 × 模拟盘）</div>';
-        if (tac) {
-            var appText = tac.approved.length
-                ? tac.approved.map(function (x) { return x.short_name + '(' + x.stock_code + ') ' + (x.position_plan || ''); }).join('；')
-                : '今日无通过审查的可执行单';
-            h += '<div class="st-headline">' + esc(tac.regimeLabel || '结构分化') + '｜✅ 复盘通过：' + esc(appText) + '</div>';
-            h += '<div class="st-muted">硬卡名额：' + esc((tac.slotBudget && tac.slotBudget.reason) || '最多 2 只').replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-                + '｜替补 ' + tac.overflow.length + ' 只｜已否决 ' + tac.vetoed.length + ' 只'
-                + (tac.btWatchCount ? '｜回测失败短线已硬拦截 ' + tac.btWatchCount + ' 条（禁买）' : '') + '</div>';
-        } else if (!run) {
-            h += '<div class="st-headline">今日策略结论暂不可用</div><div class="st-muted">' + esc(env.error || '没有可用的决策批次') + '，下面的股票仍按各来源实际结果列出。</div>';
+        var h = '<section class="st-card st-conclusion"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">'
+            + '<div class="st-kicker">今日统一结论（与「🎯 我的实战交易台」100% 同源 · 已过滤 ST 股）</div>'
+            + '<button type="button" class="st-link" data-st-nav="my-cockpit" style="font-weight:700">🎯 去我的实战交易台体检/下单 →</button></div>';
+        if (cockpit) {
+            var mk = cockpit.market || {};
+            var aw = cockpit.all_weather || {};
+            var pb = cockpit.playbooks || {};
+            var aCnt = (pb.dragons || []).length;
+            var bCnt = (pb.pullbacks || []).length;
+            h += '<div class="st-headline">' + esc(mk.cycle || '市场研判') + '（总仓上限 ' + esc(mk.position_cap_pct != null ? mk.position_cap_pct + '%' : '—') + '）｜轨道 B 全天候双引擎：' + esc(aw.action_label || '防守观望') + '</div>';
+            h += '<div class="st-muted">轨道 A 冠军身位龙 <b>' + aCnt + '</b> 只（仅限隔日轻仓）｜轨道 B 全天候双引擎 <b>' + bCnt + '</b> 只｜' + esc(mk.headline || '') + '</div>';
         } else {
-            var regimeCode = run.dominant_regime || (run.regime && run.regime.dominant_state) || '';
-            var regime = REGIME_LABELS[regimeCode] || regimeCode || '未知';
-            var cap = num(run.risk_asset_cap != null ? run.risk_asset_cap : run.regime && run.regime.risk_asset_cap);
-            var capText = cap == null ? '未给出' : Math.round(cap * 100) + '%';
-            h += '<div class="st-headline">市场状态「' + esc(regime) + '」，建议仓位不超过 ' + esc(capText) + '</div>';
+            h += '<div class="st-headline">正在同步实战交易台统一结论…</div>';
+        }
+        if (lb && lb.account && lb.account.synced) {
+            var acc = lb.account;
+            h += '<div style="margin-top:8px;padding:7px 10px;border-radius:6px;background:#ecfdf5;border:1px solid #86efac;font-size:12px;color:#14532d">'
+                + '<b>🏦 国金实盘（' + esc(lb.account_mask || '已同步') + '）</b>：总资产 <b>¥' + Number(acc.total_asset || 0).toFixed(2) + '</b>'
+                + '｜可用现金 <b>¥' + Number(acc.cash || 0).toFixed(2) + '</b>'
+                + '｜持仓 <b>' + Number(acc.position_count || 0) + '</b> 只'
+                + '｜总开关：<b>' + (lb.live_switch_enabled ? '🔥 已开启' : '🔒 已关闭（模拟/只读）') + '</b></div>';
         }
         if (paper) {
             var pSum = paper.summary || {};
@@ -348,39 +394,42 @@
                 var srcOk = !o.ledger_source || o.ledger_source === 'V2_CANONICAL';
                 return srcOk && (st === 'RISK_APPROVED' || st === 'QUEUED' || st === 'PARTIALLY_FILLED');
             });
-            var ordTxt = activeOrders.length
-                ? activeOrders.slice(0, 4).map(function (o) {
-                    var amt = num(o.limit_price) != null && num(o.quantity) != null ? ((Number(o.limit_price) * Number(o.quantity)) / 10000).toFixed(2) + '万' : '';
-                    return esc(o.stock_code) + ' ' + esc(o.side) + (amt ? ' 约' + amt : '') + '（' + esc(o.quantity) + '股@' + esc(o.limit_price) + '）';
-                }).join('、')
-                : '当前无活动挂单';
-            h += '<div style="margin-top:8px;padding:7px 10px;border-radius:6px;background:rgba(15,23,42,0.55);border:1px solid #334155;font-size:12px;color:#cbd5e1">'
+            h += '<div style="margin-top:6px;padding:6px 10px;border-radius:6px;background:#f8fafc;border:1px solid #cbd5e1;font-size:12px;color:#334155">'
                 + '<b>🤖 20万模拟盘（paper-main-v2）</b>：可用 <b>' + (pCash != null ? (pCash / 10000).toFixed(2) + '万' : '—') + '</b>'
-                + '｜持仓 <b>' + pPos + '</b> 只｜有效挂单 <b>' + activeOrders.length + '</b> 笔：' + ordTxt + '</div>';
+                + '｜持仓 <b>' + pPos + '</b> 只｜有效挂单 <b>' + activeOrders.length + '</b> 笔</div>';
         }
         h += '<div class="st-stats">'
-            + '<span>共选出 <b>' + d.rows.length + '</b> 只</span>'
+            + '<span>共选出 <b>' + d.rows.length + '</b> 只（已剔除 ST）</span>'
             + '<span>2 个以上来源同时选中 <b>' + multi + '</b> 只</span>'
-            + (tac ? '<span>复盘数据日 <b>' + esc(tac.reviewDate) + '</b></span>' : (run ? '<span>决策数据日 <b>' + esc(run.trade_date || '-') + '</b></span>' : ''))
+            + '<span>数据日 <b>' + esc(d.tradeDate || '-') + '</b></span>'
             + '</div></section>';
         return h;
     }
     function holdingsHtml(d) {
         var p = d.portfolio;
+        var lb = d.liveBroker || null;
+        var gjPos = (lb && lb.account && Array.isArray(lb.account.positions)) ? lb.account.positions : [];
         var h = '<section class="st-card st-holdings"><span class="st-badge-soft">我的真实持仓</span>';
-        if (!p.ok) {
-            h += '<span class="st-warn">持仓读取失败，暂时不能标出哪些已持有：' + esc(p.error || '无数据') + '</span>';
+        if (!p.ok && !gjPos.length) {
+            h += '<span class="st-warn">持仓读取失败：' + esc(p.error || '无数据') + '</span>';
         } else {
             var selected = d.rows.filter(function (m) { return m.held; }).length;
-            h += '<span>持有 <b>' + p.holdings.length + '</b> 只</span><span>今天被选中 <b>' + selected + '</b> 只</span>';
+            h += '<span>持有 <b>' + p.holdings.length + '</b> 只</span>';
+            if (gjPos.length) {
+                var gjDesc = gjPos.slice(0, 3).map(function (gp) {
+                    return esc(gp.stock_code + ' ' + (gp.stock_name || '') + '(' + (gp.qty || 0) + '股)');
+                }).join('、');
+                h += '<span style="color:#15803d;font-weight:600">🏦 国金实盘：' + gjDesc + '</span>';
+            }
+            h += '<span>今天被选中 <b>' + selected + '</b> 只</span>';
             if (p.risks.length) {
                 var names = p.risks.slice(0, 3).map(function (r) { return r.display_name || r.short_name || r.stock_code; }).join('、');
                 h += '<span class="st-warn">⚠ ' + p.risks.length + ' 只有风险提示：' + esc(names) + (p.risks.length > 3 ? ' 等' : '') + '</span>';
             } else if (p.holdings.length) {
-                h += '<span class="st-muted">持仓暂无风险提示</span>';
+                h += '<span class="st-muted">持仓已接入交易台防套牢监测</span>';
             }
         }
-        h += '<button type="button" class="st-link" data-st-nav="portfolio">去持仓页看明细 →</button></section>';
+        h += '<button type="button" class="st-link" data-st-nav="trading-v3-positions">去持仓页看明细 →</button></section>';
         return h;
     }
     function sourceStatusHtml(d) {

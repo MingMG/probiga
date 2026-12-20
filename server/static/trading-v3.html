@@ -201,16 +201,19 @@
             <p class="note" id="allWeatherAlphaMeta">正在计算全市场等权宽基均线与情绪冰点状态…</p>
             <div class="table-wrap" id="allWeatherAlphaTableWrap" hidden><table><thead><tr><th>引擎</th><th>股票</th><th>行业</th><th>收盘 / 涨跌</th><th>成交额 / 量比5日</th><th>20日涨幅</th><th>次日买点规则</th><th>硬止损 / 止盈</th></tr></thead><tbody id="allWeatherAlphaRows"></tbody></table></div>
           </section>
-          <section id="candidateReconstructionPool" class="candidate-reconstruction-pool" aria-live="polite" hidden>
-            <div class="panel-head wrap">
-              <div><p>RESEARCH WATCHLIST</p><h3 id="candidateReconstructionTitle">研究观察票池</h3></div>
-              <span class="badge warning" id="candidateReconstructionAuthority">仅供观察</span>
-            </div>
-            <p class="note" id="candidateReconstructionMeta"></p>
-            <div id="candidateReconstructionCards" class="candidate-list"></div>
-            <div class="table-wrap"><table><thead><tr><th>编号</th><th>股票</th><th>命中策略</th><th>观察状态</th><th>综合分</th><th>原因</th></tr></thead><tbody id="candidateReconstructionRows"></tbody></table></div>
-            <div class="candidate-pager" id="candidateReconstructionPager"><button type="button" id="candidateReconstructionPrev">上一页</button><span id="candidateReconstructionPageStatus">第 1 / 1 页</span><button type="button" id="candidateReconstructionNext">下一页</button></div>
-          </section>
+          <details id="candidateReconstructionCollapse" style="margin-top:12px">
+            <summary id="candidateReconstructionToggle" style="cursor:pointer;padding:9px 12px;border-radius:8px;background:#f8fafc;border:1px solid #cbd5e1;font-size:13px;font-weight:700;color:#475569">📂 展开旧版 V3 未校准研究观察票池（默认折叠 · 均未满足正式买入条件）</summary>
+            <section id="candidateReconstructionPool" class="candidate-reconstruction-pool" aria-live="polite" hidden style="margin-top:8px">
+              <div class="panel-head wrap">
+                <div><p>RESEARCH WATCHLIST</p><h3 id="candidateReconstructionTitle">研究观察票池</h3></div>
+                <span class="badge warning" id="candidateReconstructionAuthority">仅供观察</span>
+              </div>
+              <p class="note" id="candidateReconstructionMeta"></p>
+              <div id="candidateReconstructionCards" class="candidate-list"></div>
+              <div class="table-wrap"><table><thead><tr><th>编号</th><th>股票</th><th>命中策略</th><th>观察状态</th><th>综合分</th><th>原因</th></tr></thead><tbody id="candidateReconstructionRows"></tbody></table></div>
+              <div class="candidate-pager" id="candidateReconstructionPager"><button type="button" id="candidateReconstructionPrev">上一页</button><span id="candidateReconstructionPageStatus">第 1 / 1 页</span><button type="button" id="candidateReconstructionNext">下一页</button></div>
+            </section>
+          </details>
           <div id="candidateDailyNotice" class="candidate-daily-notice" role="status"></div>
           <section id="candidateRevisionComparison" class="candidate-revision-comparison" aria-labelledby="candidateRevisionTitle" hidden>
             <header><h3 id="candidateRevisionTitle">票池版本比较</h3><span class="badge">只读</span></header>
@@ -275,6 +278,14 @@
       </section>
 
       <section class="view" id="view-positions">
+        <article class="panel" id="gjRealPositionsPanel">
+          <div class="panel-head wrap">
+            <div><p>GUOJIN LIVE BROKER · REAL ACCOUNT</p><h3>🏦 国金证券真实持仓（实时桥接同步）</h3></div>
+            <span class="badge" id="gjRealPosBadge">读取中</span>
+          </div>
+          <div id="gjRealPosSummary" class="facts"></div>
+          <div class="table-wrap"><table><thead><tr><th>代码 / 名称</th><th>持仓数量</th><th>可卖数量</th><th>成本均价</th><th>最新市值</th><th>参考盈亏</th></tr></thead><tbody id="gjRealPosRows"><tr><td colspan="6" class="empty">正在读取国金实盘持仓…</td></tr></tbody></table></div>
+        </article>
         <article class="panel holding-strategy-panel">
           <div class="panel-head wrap"><div><p>WATCHLIST HOLDINGS</p><h3>自选股持仓与连续操作建议</h3></div><span class="badge" id="watchlistPositionStatus">读取持仓策略</span></div>
           <p class="note">这里是你在“自选股”登记的实际持仓，不是模拟账户。所有动作都是决策提示，不会自动提交真实订单。</p>
@@ -470,6 +481,6 @@
       <div id="positionDetailBody" class="position-detail-body"></div>
     </section>
   </div>
-  <script src="/static/js/trading-v3.js?v=20261220a"></script>
+  <script src="/static/js/trading-v3.js?v=20261220i"></script>
 </body>
 </html>

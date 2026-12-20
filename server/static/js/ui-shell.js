@@ -12,10 +12,18 @@
     };
 
     var PINNED_ITEMS = [
-        { id: 'my-cockpit', label: '🎯 我的实战交易台', badge: '实战' },
-        { id: 'workbench', label: 'A股大看板', badge: '保留' },
-        { id: 'intraday-flow', label: '盘中资金轮动', badge: '保留' }
+        { id: 'my-cockpit', label: '🎯 我的实战交易台', badge: '主控' },
+        { id: 'workbench', label: 'A股大看板', badge: '大盘' },
+        { id: 'intraday-flow', label: '盘中资金轮动', badge: '资金' },
+        { id: 'strategy-today', label: '票池', badge: '选股' },
+        { id: 'trading-v3-positions', label: '我的持仓', badge: '实盘' },
+        { id: 'strategy-center', label: '策略灵不灵', badge: '回测' }
     ];
+    var MORE_WS_STORAGE_KEY = 'probiga_ui_more_ws_open_v1';
+    var PINNED_IDS = {
+        'my-cockpit': true, workbench: true, 'intraday-flow': true,
+        'strategy-today': true, 'trading-v3-positions': true, 'strategy-center': true
+    };
 
     var WORKSPACES = [
         {
@@ -299,7 +307,7 @@
                 '</button>' +
             '</div>' +
             '<div class="modern-rail-scroll">' +
-                '<div class="modern-rail-section-label">置顶保留</div>' +
+                '<div class="modern-rail-section-label">核心实战（6页直达）</div>' +
                 '<div class="modern-pin-list">';
         PINNED_ITEMS.forEach(function (pin) {
             var isCurrent = activeCanonicalId === pin.id;
@@ -308,7 +316,16 @@
                 '<span class="modern-pin-badge">' + esc(pin.badge) + '</span>' +
                 '</button>';
         });
-        html += '</div><div class="modern-rail-section-label">工作区</div><div class="modern-ws-list">';
+        var moreOpen = !PINNED_IDS[activeCanonicalId];
+        try {
+            if (typeof localStorage !== 'undefined' && localStorage.getItem(MORE_WS_STORAGE_KEY) === '1') moreOpen = true;
+        } catch (e) {}
+        html += '</div>' +
+            '<div style="margin-top:12px;border-top:1px solid rgba(148,163,184,0.18);padding-top:10px">' +
+            '<button type="button" id="modernMoreWsToggle" onclick="ProBigAUiShell.toggleMoreWorkspaces()" style="width:100%;display:flex;justify-content:space-between;align-items:center;padding:6px 8px;border:none;border-radius:8px;background:rgba(148,163,184,0.1);color:#94a3b8;font-size:11.5px;font-weight:700;cursor:pointer">' +
+                '<span>📂 更多历史/研究/运维页</span><span>' + (moreOpen ? '▾' : '▸') + '</span>' +
+            '</button>' +
+            '<div class="modern-ws-list" id="modernMoreWsList" style="margin-top:6px;' + (moreOpen ? '' : 'display:none') + '">';
         WORKSPACES.forEach(function (ws) {
             var isWsActive = activeWs && activeWs.id === ws.id;
             var targetTab = ws.items[0] ? ws.items[0].id : 'workbench';
@@ -318,11 +335,11 @@
                 '<span class="modern-ws-count">' + ws.items.length + '</span>' +
                 '</button>';
         });
-        html += '</div></div>' +
+        html += '</div></div></div>' +
             '<div class="modern-rail-foot">' +
                 '<div class="modern-safety-pill">' +
                     '<span class="modern-safety-dot" aria-hidden="true"></span>' +
-                    '<div><strong>实盘自动下单已锁定</strong><span>研究与模拟盘 · 单人模式</span></div>' +
+                    '<div><strong>单人实战极简模式</strong><span>国金实盘总控在「实战交易台」</span></div>' +
                 '</div>' +
             '</div>';
         rail.innerHTML = html;
@@ -527,6 +544,20 @@
         refreshTitle(activeTabId);
     }
 
+    function toggleMoreWorkspaces() {
+        var list = document.getElementById('modernMoreWsList');
+        var btn = document.getElementById('modernMoreWsToggle');
+        if (!list) return;
+        var willOpen = list.style.display === 'none';
+        list.style.display = willOpen ? '' : 'none';
+        if (btn) btn.innerHTML = '<span>📂 更多历史/研究/运维页</span><span>' + (willOpen ? '▾' : '▸') + '</span>';
+        try {
+            if (typeof localStorage !== 'undefined' && localStorage) {
+                localStorage.setItem(MORE_WS_STORAGE_KEY, willOpen ? '1' : '0');
+            }
+        } catch (e) {}
+    }
+
     function openWorkspace(wsId, fallbackTab) {
         var ws = WORKSPACES.find(function (w) { return w.id === wsId; }) || WORKSPACES[0];
         var nextTab = (ws && ws.items && ws.items[0] && ws.items[0].id) || fallbackTab || 'workbench';
@@ -575,6 +606,7 @@
         refreshTitle: refreshTitle,
         navigate: activateTab,
         openWorkspace: openWorkspace,
+        toggleMoreWorkspaces: toggleMoreWorkspaces,
         openCommandPalette: openCommandPalette,
         closeCommandPalette: closeCommandPalette,
         renderCommandResults: renderCommandResults,

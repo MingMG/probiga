@@ -24,7 +24,9 @@ BROKER_ID = "gj_qmt"
 KEY_CONFIG = "_gj_qmt_config"
 KEY_SNAPSHOT = "_gj_qmt_snapshot"
 KEY_ORDERS = "_gj_qmt_orders"
+KEY_TRIGGERS = "_gj_qmt_triggers"
 HEARTBEAT_STALE_SECONDS = 45
+_LAST_SEMI_SCAN_TS = 0.0
 
 
 def _kv_get(conn, key: str, default: Any) -> Any:
@@ -131,9 +133,14 @@ def get_live_broker_status(engine) -> dict[str, Any]:
         cfg = {**_default_config(), **(_kv_get(conn, KEY_CONFIG, {}) or {})}
         snap = _kv_get(conn, KEY_SNAPSHOT, None) or {}
         all_orders = _kv_get(conn, KEY_ORDERS, []) or []
+        all_triggers = _kv_get(conn, KEY_TRIGGERS, []) or []
 
     today_str = datetime.now().strftime("%Y-%m-%d")
     orders = [o for o in all_orders if str(o.get("created_at") or "").startswith(today_str)]
+    pending_triggers = [
+        t for t in all_triggers
+        if str(t.get("trade_date") or "") == today_str and str(t.get("status") or "") == "PENDING_CONFIRM"
+    ]
 
     hb = cfg.get("bridge_heartbeat_at")
     bridge_online = False
@@ -181,6 +188,7 @@ def get_live_broker_status(engine) -> dict[str, Any]:
             "positions": positions,
         },
         "orders_today": orders[:30],
+        "pending_triggers": pending_triggers[:20],
     }
 
 
@@ -524,6 +532,23 @@ def sync_from_bigqmt_bridge(
             if str(o.get("created_at") or "").startswith(today_str) and str(o.get("status")) == "QUEUED"
         ]
 
+    # In SEMI_AUTO mode during live trading hours, scan once every 5 min for stop-loss / green-light triggers + WeCom alert
+    global _LAST_SEMI_SCAN_TS
+    if (
+        in_live_window
+        and bool(cfg.get("live_switch_enabled"))
+        and str(cfg.get("execution_mode") or "SEMI_AUTO").upper() != "FULL_AUTO"
+    ):
+        import time as _t
+
+        now_ts = _t.time()
+        if now_ts - _LAST_SEMI_SCAN_TS >= 300.0:
+            _LAST_SEMI_SCAN_TS = now_ts
+            try:
+                scan_live_triggers(engine, notify_wecom=True)
+            except Exception:
+                pass
+
     return {
         "status": "ok",
         "synced_at": now_str,
@@ -591,3 +616,203 @@ def load_real_guojin_positions(conn) -> list[dict[str, Any]]:
         return out
     except Exception:
         return []
+
+
+def scan_live_triggers(
+    engine,
+    *,
+    notify_wecom: bool = False,
+    hard_stop_pct: float = -6.0,
+) -> dict[str, Any]:
+    """Scan Guojin real holdings & Track A/B green-light candidates to build SEMI_AUTO pending triggers.
+
+    Never submits real orders directly; produces PENDING_CONFIRM trigger tickets that the user
+    confirms with 1 click (or dismisses), and optionally pushes a WeCom alert for newly found triggers.
+    """
+    from server.engine.solo_cockpit import build_solo_cockpit
+
+    now = datetime.now()
+    now_str = now.strftime("%Y-%m-%d %H:%M:%S")
+    today_str = now.strftime("%Y-%m-%d")
+
+    cockpit = build_solo_cockpit(engine)
+    with engine.begin() as conn:
+        cfg = {**_default_config(), **(_kv_get(conn, KEY_CONFIG, {}) or {})}
+        snap = _kv_get(conn, KEY_SNAPSHOT, {}) or {}
+        existing = list(_kv_get(conn, KEY_TRIGGERS, []) or [])
+
+        seen_keys = {
+            (str(t.get("stock_code") or ""), str(t.get("side") or "").upper())
+            for t in existing
+            if str(t.get("trade_date") or "") == today_str
+        }
+        positions = [p for p in (snap.get("positions") or []) if int(p.get("qty") or 0) > 0]
+        pos_by_code = {str(p.get("stock_code") or "")[:6]: p for p in positions}
+        hg_by_code = {
+            str(h.get("stock_code") or "")[:6]: h
+            for h in ((cockpit.get("holdings_guard") or {}).get("items") or [])
+        }
+        newly_created: list[dict[str, Any]] = []
+
+        # 1. Holding hard stop-loss / danger breakdown SELL triggers
+        for code, p in pos_by_code.items():
+            sellable = int(p.get("can_use_qty") or p.get("qty") or 0)
+            if sellable <= 0 or (code, "SELL") in seen_keys:
+                continue
+            avg_px = float(p.get("avg_price") or 0)
+            mv = float(p.get("market_value") or 0)
+            qty_all = int(p.get("qty") or sellable)
+            h = hg_by_code.get(code) or {}
+            last_px = float(h.get("close") or (mv / qty_all if qty_all > 0 and mv > 0 else avg_px) or 0)
+            pnl_pct = ((last_px / avg_px - 1.0) * 100.0) if (avg_px > 0 and last_px > 0) else 0.0
+            is_stop = avg_px > 0 and pnl_pct <= hard_stop_pct
+            is_danger = str(h.get("severity") or "") == "danger"
+            if not (is_stop or is_danger):
+                continue
+            reason_parts = []
+            if is_stop:
+                reason_parts.append(f"浮亏 {pnl_pct:.2f}% 触及硬止损线 {hard_stop_pct:.1f}%")
+            if is_danger:
+                reason_parts.append(f"持仓体检预警：{h.get('label') or '破位风险'}")
+            trig = {
+                "trigger_uid": uuid.uuid4().hex[:20],
+                "trade_date": today_str,
+                "stock_code": code,
+                "stock_name": str(p.get("stock_name") or h.get("stock_name") or code)[:60],
+                "side": "SELL",
+                "trigger_type": "HARD_STOP_SELL",
+                "suggested_price": round(last_px, 3),
+                "suggested_qty": sellable,
+                "reason": "；".join(reason_parts),
+                "status": "PENDING_CONFIRM",
+                "created_at": now_str,
+            }
+            existing.insert(0, trig)
+            newly_created.append(trig)
+            seen_keys.add((code, "SELL"))
+
+        # 2. Track A/B 09:26 green auction light BUY triggers
+        cash = float(snap.get("cash") or 0)
+        total_asset = float(snap.get("total_asset") or 0)
+        pb = cockpit.get("playbooks") or {}
+        for track_label, items in (("TRACK_B", pb.get("pullbacks") or []), ("TRACK_A", pb.get("dragons") or [])):
+            for x in items:
+                code = str(x.get("stock_code") or "")[:6]
+                if not code or code in pos_by_code or (code, "BUY") in seen_keys:
+                    continue
+                if str((x.get("auction_light") or {}).get("code") or "") != "GREEN":
+                    continue
+                px = float(x.get("close") or 0)
+                if px <= 0:
+                    continue
+                rec_pct = float((x.get("atr_sizing") or {}).get("rec_pos_pct") or 10.0)
+                budget = min(
+                    max(cash * 0.95, 0.0),
+                    max(total_asset * (rec_pct / 100.0), px * 100.0),
+                    float(cfg.get("max_single_order_yuan") or 20000.0),
+                )
+                qty = max(100, int(budget // (px * 100.0)) * 100)
+                trig = {
+                    "trigger_uid": uuid.uuid4().hex[:20],
+                    "trade_date": today_str,
+                    "stock_code": code,
+                    "stock_name": str(x.get("stock_name") or code)[:60],
+                    "side": "BUY",
+                    "trigger_type": f"{track_label}_GREEN",
+                    "suggested_price": round(px, 3),
+                    "suggested_qty": qty,
+                    "reason": f"09:26 竞价绿灯达标（{x.get('trigger') or '弱转强/回踩确认'}）",
+                    "status": "PENDING_CONFIRM",
+                    "created_at": now_str,
+                }
+                existing.insert(0, trig)
+                newly_created.append(trig)
+                seen_keys.add((code, "BUY"))
+
+        if newly_created:
+            _kv_set(conn, KEY_TRIGGERS, existing[:60], updated_by="live_trigger_scan")
+
+    wecom_sent = False
+    if notify_wecom and newly_created:
+        try:
+            from server.engine.solo_risk_guard import send_wecom_markdown
+
+            lines = [f"### ⚡ ProBigA 国金盘中触发待确认（{today_str}）"]
+            for t in newly_created[:6]:
+                icon = "🟢 卖出止损" if t["side"] == "SELL" else "🔴 绿灯买入"
+                lines.append(
+                    f"- **{icon}** `{t['stock_code']} {t['stock_name']}` "
+                    f"建议 ¥{t['suggested_price']} × {t['suggested_qty']}股｜{t['reason']}"
+                )
+            lines.append("\n> 请前往「🎯 我的实战交易台」一键确认或忽略。")
+            res = send_wecom_markdown("\n".join(lines))
+            wecom_sent = bool(res.get("sent"))
+        except Exception:
+            wecom_sent = False
+
+    pending = [
+        t for t in existing
+        if str(t.get("trade_date") or "") == today_str and str(t.get("status") or "") == "PENDING_CONFIRM"
+    ]
+    return {
+        "status": "ok",
+        "trade_date": today_str,
+        "newly_created_count": len(newly_created),
+        "pending_count": len(pending),
+        "wecom_sent": wecom_sent,
+        "pending_triggers": pending[:20],
+    }
+
+
+def confirm_live_trigger(engine, trigger_uid: str) -> dict[str, Any]:
+    """Convert a PENDING_CONFIRM trigger into a risk-gated live order via submit_semi_auto_order."""
+    uid = str(trigger_uid or "").strip()
+    target = None
+    with engine.connect() as conn:
+        all_triggers = list(_kv_get(conn, KEY_TRIGGERS, []) or [])
+        for t in all_triggers:
+            if str(t.get("trigger_uid")) == uid:
+                target = dict(t)
+                break
+    if not target:
+        return {"status": "error", "accepted": False, "message": "未找到该触发提醒"}
+    if str(target.get("status")) != "PENDING_CONFIRM":
+        return {"status": "error", "accepted": False, "message": f"该提醒已处理（{target.get('status')}）"}
+
+    order_res = submit_semi_auto_order(
+        engine,
+        stock_code=str(target["stock_code"]),
+        stock_name=str(target.get("stock_name") or target["stock_code"]),
+        side=str(target["side"]),
+        quantity=int(target["suggested_qty"]),
+        limit_price=float(target["suggested_price"]),
+        price_type="LIMIT",
+        source_track=str(target.get("trigger_type") or "TRIGGER_CONFIRM"),
+    )
+    if order_res.get("accepted"):
+        with engine.begin() as conn:
+            all_triggers = list(_kv_get(conn, KEY_TRIGGERS, []) or [])
+            for t in all_triggers:
+                if str(t.get("trigger_uid")) == uid:
+                    t["status"] = "CONFIRMED"
+                    t["order_uid"] = order_res.get("order_uid")
+                    t["handled_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    break
+            _kv_set(conn, KEY_TRIGGERS, all_triggers[:60], updated_by="trigger_confirm")
+    return order_res
+
+
+def dismiss_live_trigger(engine, trigger_uid: str) -> dict[str, Any]:
+    uid = str(trigger_uid or "").strip()
+    updated = False
+    with engine.begin() as conn:
+        all_triggers = list(_kv_get(conn, KEY_TRIGGERS, []) or [])
+        for t in all_triggers:
+            if str(t.get("trigger_uid")) == uid and str(t.get("status")) == "PENDING_CONFIRM":
+                t["status"] = "DISMISSED"
+                t["handled_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                updated = True
+                break
+        if updated:
+            _kv_set(conn, KEY_TRIGGERS, all_triggers[:60], updated_by="trigger_dismiss")
+    return {"status": "ok", "dismissed": updated, "trigger_uid": uid}

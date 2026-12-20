@@ -66,3 +66,20 @@ def test_risk_gate_passes_valid_buy_and_blocks_duplicate():
         max_daily_loss_pct=2.0, current_drawdown_pct=0.5, has_recent_duplicate=True,
     )
     assert not ok_dup and any("重复下单" in r for r in r_dup)
+
+
+def test_match_stock_ai_themes_by_code_and_keyword():
+    from server.engine.solo_cockpit import _match_stock_ai_themes
+
+    themes = [
+        {"name": "AI海外链、算力与光通信", "rank_tier": "S", "score": 91, "stock_codes": {"300308"}, "keywords": ["算力", "光通信"]},
+        {"name": "消费、文旅与服务业", "rank_tier": "A", "score": 87, "stock_codes": set(), "keywords": ["消费", "社会服务", "餐饮"]},
+    ]
+    m1 = _match_stock_ai_themes("300308", "中际旭创", "通信", themes)
+    assert len(m1) == 1 and m1[0]["rank_tier"] == "S"
+
+    m2 = _match_stock_ai_themes("000721", "西安饮食", "社会服务", themes)
+    assert len(m2) == 1 and m2[0]["name"] == "消费、文旅与服务业"
+
+    m3 = _match_stock_ai_themes("600000", "浦发银行", "银行", themes)
+    assert m3 == []

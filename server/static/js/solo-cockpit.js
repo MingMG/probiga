@@ -69,6 +69,7 @@
             '<option value="SEMI_AUTO"' + (execMode === 'SEMI_AUTO' ? ' selected' : '') + '>🖐️ 半自动确认（点确认才报单）</option>' +
             '<option value="FULL_AUTO"' + (execMode === 'FULL_AUTO' ? ' selected' : '') + '>⚡ 全自动执行（绿灯买/破位卖）</option>' +
             '</select>' +
+            '<button type="button" id="scScanTriggersBtn" style="padding:7px 10px;border:1px solid #2563eb;border-radius:8px;background:#eff6ff;color:#1d4ed8;font-weight:600;cursor:pointer;font-size:12px">⚡ 扫描盘中触发</button>' +
             '<button type="button" id="scLiveSwitchBtn" style="' + switchBtnStyle + '">' +
             (on ? '⏹ 立即关闭实盘（切回模拟）' : '🔓 开启国金实盘开关') + '</button></div></div>';
 
@@ -84,6 +85,23 @@
             '</div></div>';
 
         h += '<div id="scLiveOrderBox" style="display:none;background:#fffbeb;border:1px solid #fcd34d;border-radius:8px;padding:10px;margin-bottom:8px;font-size:12.5px"></div>';
+
+        var triggers = st.pending_triggers || [];
+        if (triggers.length) {
+            h += '<div style="background:#fff7ed;border:1px solid #fdba74;border-radius:8px;padding:8px 10px;margin-bottom:8px">' +
+                '<div style="font-size:12px;font-weight:700;color:#9a3412;margin-bottom:6px">⚡ 待确认盘中触发信号（' + triggers.length + ' 条 · 点确认立即按风控报送国金）</div>' +
+                triggers.slice(0, 6).map(function (t) {
+                    var isSell = t.side === 'SELL';
+                    return '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;padding:5px 0;border-top:1px dashed #fed7aa;font-size:12px">' +
+                        '<div>' + badge(isSell ? '🟢 止损卖出' : '🔴 绿灯买入', isSell ? 'safe' : 'danger') +
+                        ' <b>' + esc(t.stock_code + ' ' + t.stock_name) + '</b> · 建议 ¥' + fmtNum(t.suggested_price, 2) + ' × ' + esc(t.suggested_qty) + '股' +
+                        ' <span style="color:#7c2d12">｜' + esc(t.reason || '') + '</span></div>' +
+                        '<div style="display:flex;gap:6px">' +
+                        '<button type="button" data-sc-trig-confirm="' + esc(t.trigger_uid) + '" style="padding:3px 9px;border:none;border-radius:6px;background:#dc2626;color:#fff;font-weight:700;cursor:pointer;font-size:11.5px">✅ 一键确认报送</button>' +
+                        '<button type="button" data-sc-trig-dismiss="' + esc(t.trigger_uid) + '" style="padding:3px 8px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;color:#475569;cursor:pointer;font-size:11.5px">忽略</button>' +
+                        '</div></div>';
+                }).join('') + '</div>';
+        }
 
         if (orders.length) {
             h += '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr style="border-bottom:1px solid #e2e8f0;color:#64748b">' +
@@ -158,6 +176,45 @@
                 var uid = btn.getAttribute('data-sc-cancel-uid');
                 btn.disabled = true;
                 fetch('/api/live-broker/order/' + encodeURIComponent(uid) + '/cancel', { method: 'POST' })
+                    .then(function () { loadLiveBrokerCard(rootEl); });
+            });
+        });
+        var scanBtn = box.querySelector('#scScanTriggersBtn');
+        if (scanBtn) {
+            scanBtn.addEventListener('click', function () {
+                scanBtn.disabled = true;
+                scanBtn.textContent = '扫描中…';
+                fetch('/api/live-broker/triggers/scan?notify_wecom=false', { method: 'POST' })
+                    .then(function (r) { return r.json(); })
+                    .then(function (res) {
+                        scanBtn.disabled = false;
+                        scanBtn.textContent = '✅ 发现 ' + ((res && res.pending_count) || 0) + ' 条';
+                        loadLiveBrokerCard(rootEl);
+                    })
+                    .catch(function () { scanBtn.disabled = false; scanBtn.textContent = '⚡ 扫描盘中触发'; });
+            });
+        }
+        box.querySelectorAll('[data-sc-trig-confirm]').forEach(function (btn) {
+            btn.addEventListener('click', function () {
+                var uid = btn.getAttribute('data-sc-trig-confirm');
+                if (!window.confirm('确认将该触发信号报送国金证券实盘？')) return;
+                btn.disabled = true;
+                fetch('/api/live-broker/triggers/' + encodeURIComponent(uid) + '/confirm', { method: 'POST' })
+                    .then(function (r) { return r.json(); })
+                    .then(function (res) {
+                        if (!res || !res.accepted) {
+                            window.alert('风控拦截：' + ((res && res.message) || '提交失败'));
+                        }
+                        loadLiveBrokerCard(rootEl);
+                    })
+                    .catch(function () { btn.disabled = false; });
+            });
+        });
+        box.querySelectorAll('[data-sc-trig-dismiss]').forEach(function (btn) {
+            btn.addEventListener('click', function () {
+                var uid = btn.getAttribute('data-sc-trig-dismiss');
+                btn.disabled = true;
+                fetch('/api/live-broker/triggers/' + encodeURIComponent(uid) + '/dismiss', { method: 'POST' })
                     .then(function () { loadLiveBrokerCard(rootEl); });
             });
         });
@@ -410,7 +467,10 @@
             '</tr></thead><tbody>' +
             (dragons.length ? dragons.map(function (x) {
                 var lt = x.auction_light || {}, atr = x.atr_sizing || {};
-                var tags = (x.in_mainline ? ' <span style="color:#b91c1c;font-weight:700">[主线]</span>' : '') + (x.crowding_overheated ? ' <span style="color:#b91c1c">[拥挤刹车]</span>' : '');
+                var aiTags = (x.ai_themes || []).map(function (th) {
+                    return ' <span style="display:inline-block;padding:1px 5px;border-radius:4px;background:#fef2f2;border:1px solid #fecaca;color:#b91c1c;font-size:10.5px;font-weight:700" title="命中AI新闻催化主线">🔥 ' + esc((th.rank_tier || '') + (th.score ? ' ' + th.score : '') + ' ' + String(th.name || '').slice(0, 10)) + '</span>';
+                }).join('');
+                var tags = (x.in_mainline ? ' <span style="color:#b91c1c;font-weight:700">[主线]</span>' : '') + (x.crowding_overheated ? ' <span style="color:#b91c1c">[拥挤刹车]</span>' : '') + aiTags;
                 return '<tr><td style="' + tdStyle + '">' + stockLink(x.stock_code, x.stock_name) + '<br><span style="font-size:11px;color:#64748b">' + esc(x.industry) + '</span>' + tags + '</td>' +
                     '<td style="' + tdStyle + '"><b>' + esc(x.role) + '</b></td>' +
                     '<td style="' + tdStyle + '"><b>' + fmtNum(x.close) + '</b> (' + fmtPct(x.change_pct) + ')<br><span style="color:#64748b">' + fmtNum(x.amount_yi, 1) + '亿 · 换' + fmtNum(x.turnover_pct, 1) + '%</span></td>' +
@@ -426,7 +486,10 @@
             '</tr></thead><tbody>' +
             (pullbacks.length ? pullbacks.map(function (x) {
                 var lt = x.auction_light || {}, atr = x.atr_sizing || {};
-                var tags = (x.in_mainline ? ' <span style="color:#b91c1c;font-weight:700">[主线]</span>' : '') + (x.crowding_overheated ? ' <span style="color:#b91c1c">[拥挤刹车]</span>' : '');
+                var aiTags = (x.ai_themes || []).map(function (th) {
+                    return ' <span style="display:inline-block;padding:1px 5px;border-radius:4px;background:#fef2f2;border:1px solid #fecaca;color:#b91c1c;font-size:10.5px;font-weight:700" title="命中AI新闻催化主线">🔥 ' + esc((th.rank_tier || '') + (th.score ? ' ' + th.score : '') + ' ' + String(th.name || '').slice(0, 10)) + '</span>';
+                }).join('');
+                var tags = (x.in_mainline ? ' <span style="color:#b91c1c;font-weight:700">[主线]</span>' : '') + (x.crowding_overheated ? ' <span style="color:#b91c1c">[拥挤刹车]</span>' : '') + aiTags;
                 return '<tr><td style="' + tdStyle + '">' + stockLink(x.stock_code, x.stock_name) + '<br><span style="font-size:11px;color:#64748b">' + esc(x.industry) + (x.engine_label ? ' · ' + esc(x.engine_label) : '') + '</span>' + tags + '</td>' +
                     '<td style="' + tdStyle + '"><b>' + fmtNum(x.close) + '</b><br>' + fmtPct(x.change_pct) + '</td>' +
                     '<td style="' + tdStyle + '">' + fmtNum(x.amount_yi, 1) + '亿 · <b>' + (x.vol_ratio_5d == null ? '—' : fmtNum(x.vol_ratio_5d) + 'x') + '</b><br><span style="color:#64748b">20日 ' + fmtPct(x.chg_20d_pct) + '</span></td>' +

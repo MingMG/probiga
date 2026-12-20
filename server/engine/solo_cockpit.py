@@ -121,6 +121,65 @@ BACKTEST_SCORECARD_2Y: dict[str, Any] = {
 }
 
 
+def _load_ai_theme_radar(engine, trade_date: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Load top AI news catalyst themes from research_radar for cross-linkage (non-blocking)."""
+    try:
+        from biz.research_radar.radar import build_research_radar
+
+        radar = build_research_radar(engine, trade_date or None) or {}
+        raw_themes = list(radar.get("themes") or [])
+        top_themes: list[dict[str, Any]] = []
+        for t in raw_themes:
+            if not t.get("active") and str(t.get("rank_tier") or "") not in ("S", "A"):
+                continue
+            top_themes.append({
+                "rank": t.get("rank"),
+                "id": str(t.get("id") or ""),
+                "name": str(t.get("name") or ""),
+                "category": str(t.get("category") or ""),
+                "rank_tier": str(t.get("rank_tier") or "观察"),
+                "score": t.get("score"),
+                "status": str(t.get("status") or ""),
+                "keywords": list(t.get("keywords") or []),
+                "stock_codes": {
+                    str(s.get("code") or "").split(".")[0].zfill(6)
+                    for s in (t.get("stocks") or [])
+                    if s and s.get("code")
+                },
+            })
+        return top_themes, raw_themes
+    except Exception:
+        return [], []
+
+
+def _match_stock_ai_themes(
+    stock_code: str,
+    stock_name: str,
+    industry: str,
+    themes: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    code = str(stock_code or "").split(".")[0].zfill(6)
+    hay = f"{stock_name or ''} {industry or ''}".lower()
+    matched: list[dict[str, Any]] = []
+    for t in themes:
+        hit = code in (t.get("stock_codes") or set())
+        if not hit and hay.strip():
+            for kw in (t.get("keywords") or []):
+                k = str(kw or "").strip().lower()
+                if len(k) >= 2 and k in hay:
+                    hit = True
+                    break
+        if hit:
+            matched.append({
+                "name": t.get("name") or "",
+                "rank_tier": t.get("rank_tier") or "A",
+                "score": t.get("score"),
+            })
+            if len(matched) >= 2:
+                break
+    return matched
+
+
 def _safe_float(v: Any, nd: int = 2) -> float | None:
     try:
         f = float(v)
@@ -626,6 +685,7 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
     top3_mainlines = {str(s["industry"]) for s in leading_sectors[:3]}
     landmines_blocked: list[dict[str, Any]] = []
 
+    ai_themes_index, _ = _load_ai_theme_radar(engine, td)
     dragons = []
     for r in dragon_rows:
         code = str(r["stock_code"])
@@ -669,6 +729,7 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
             "hard_stop": hard_stop,
             "atr_sizing": atr_sz,
             "auction_light": light,
+            "ai_themes": _match_stock_ai_themes(code, str(r["short_name"]), ind, ai_themes_index),
         })
 
     pullbacks = []
@@ -713,7 +774,20 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
             "hard_stop": hard_stop,
             "atr_sizing": atr_sz,
             "auction_light": light,
+            "ai_themes": _match_stock_ai_themes(code, str(c.get("stock_name") or code), ind, ai_themes_index),
         })
+
+    ai_themes_top = [
+        {
+            "rank": t.get("rank"),
+            "name": t.get("name"),
+            "category": t.get("category"),
+            "rank_tier": t.get("rank_tier"),
+            "score": t.get("score"),
+            "status": t.get("status"),
+        }
+        for t in ai_themes_index[:8]
+    ]
 
     payload = {
         "status": "ok",
@@ -753,6 +827,7 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
             "dragons": dragons,
             "pullbacks": pullbacks,
         },
+        "ai_themes_top": ai_themes_top,
         "holdings_guard": {
             "count": len(holdings_diag),
             "alert_count": sum(1 for h in holdings_diag if h["severity"] == "danger"),

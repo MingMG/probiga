@@ -10,7 +10,10 @@ from server.api.routers._engine import get_engine
 from server.engine.gj_live_broker import (
     ack_bridge_order,
     cancel_queued_order,
+    confirm_live_trigger,
+    dismiss_live_trigger,
     get_live_broker_status,
+    scan_live_triggers,
     submit_semi_auto_order,
     sync_from_bigqmt_bridge,
     update_live_broker_switch,
@@ -115,3 +118,18 @@ def live_broker_bridge_ack(payload: BridgeOrderAckPayload):
         broker_order_id=payload.broker_order_id,
         broker_msg=payload.broker_msg,
     )
+
+
+@router.post("/triggers/scan")
+def live_broker_scan_triggers(notify_wecom: bool = False):
+    return scan_live_triggers(get_engine(), notify_wecom=notify_wecom)
+
+
+@router.post("/triggers/{trigger_uid}/confirm")
+def live_broker_confirm_trigger(trigger_uid: str = Path(..., min_length=8, max_length=40)):
+    return confirm_live_trigger(get_engine(), trigger_uid)
+
+
+@router.post("/triggers/{trigger_uid}/dismiss")
+def live_broker_dismiss_trigger(trigger_uid: str = Path(..., min_length=8, max_length=40)):
+    return dismiss_live_trigger(get_engine(), trigger_uid)
