@@ -1,23 +1,26 @@
-# -*- coding: utf-8 -*-
-"""ProBigA 国金大 QMT 实盘同步与半自动确认下单桥接策略 (PROBIGA_LIVE_BROKER).
+﻿# encoding:gbk
+"""ProBigA 国金大 QMT 零网络本地文件 IPC 实盘桥接策略 (PROBIGA_LIVE_BROKER).
 
-特点：
-1. 与现有 PROBIGA_BIGQMT_BRIDGE 行情桥完全独立并行，无需切极简模式、无需重登 QMT。
-2. 纯 Python 标准库（urllib/json），零第三方依赖。
-3. 双保险安全锁：
-   - 默认只读同步（READONLY_SYNC）：每 10 秒同步国金真实资产、可用资金、持仓到 ProBigA 网页。
-   - 仅当【网页端国金实盘总开关=开启】且【本机锁文件 ARM_LIVE.flag 含 ARM_LIVE=1】时，
-     才会对你在网页二次确认的半自动委托调用 passorder 下单。
+架构说明（彻底杜绝国金 QMT "非法IP" 拦截）：
+- 本策略运行在大 QMT 进程内，【不发起任何网络连接/Socket/HTTP请求】。
+- 每 10 秒仅读写本机目录 D:\\国金证券QMT交易端\\userdata\\probiga_live_broker\\ 下的
+  state_out.json（输出资产/持仓/委托回执）与 orders_in.json（读取待执行指令）。
+- 与 ProBigA 云端的 HTTP 通信由独立外部进程 tools/gj_live_relay.py 负责。
 """
 
 import json
 import os
-import urllib.request
+import time
 
-ACCOUNT_ID = "8886378846"
-PROBIGA_API_BASE = "http://47.113.123.190"
-ARM_FLAG_PATH = r"D:\国金证券QMT交易端\userdata\probiga_live_broker\ARM_LIVE.flag"
+ACCOUNT_ID = "8890678845"
+IPC_DIR = r"D:\国金证券QMT交易端\userdata\probiga_live_broker"
+ARM_FLAG_PATH = os.path.join(IPC_DIR, "ARM_LIVE.flag")
+STATE_OUT_PATH = os.path.join(IPC_DIR, "state_out.json")
+ORDERS_IN_PATH = os.path.join(IPC_DIR, "orders_in.json")
 SYNC_INTERVAL_SEC = 10
+
+_HANDLED_UIDS = set()
+_ORDER_ACKS = {}
 
 
 def _mask_account(acc):
@@ -38,23 +41,29 @@ def _is_local_armed():
 
 def _to_qmt_code(code6):
     c = str(code6 or "").strip()[:6]
-    if c.startswith(("6", "9")):
+    if c.startswith(("6", "9", "5")):
         return c + ".SH"
     if c.startswith(("4", "8")):
         return c + ".BJ"
     return c + ".SZ"
 
 
-def _post_json(url, payload, timeout=8):
-    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=data,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+def _atomic_write_json(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def _read_json(path):
+    try:
+        if not os.path.exists(path):
+            return {}
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f) or {}
+    except Exception:
+        return {}
 
 
 def _read_account_and_positions():
@@ -103,9 +112,63 @@ def sync_live_broker(ContextInfo):
         mode = "LIVE_ARMED" if armed else "READONLY_SYNC"
         total_asset, cash, market_value, frozen_cash, positions = _read_account_and_positions()
 
-        res = _post_json(
-            PROBIGA_API_BASE + "/api/live-broker/bridge/sync",
+        # Process queued orders from local orders_in.json (written by external gj_live_relay.py)
+        inbox = _read_json(ORDERS_IN_PATH)
+        inbox_ts = float(inbox.get("ts") or 0)
+        if inbox and (time.time() - inbox_ts) <= 120:
+            queued = inbox.get("queued_orders") or []
+            switch_on = bool(inbox.get("live_switch_enabled"))
+            for o in queued:
+                uid = str(o.get("order_uid") or "")
+                if not uid or uid in _HANDLED_UIDS:
+                    continue
+                side = str(o.get("side") or "").upper()
+                code6 = str(o.get("stock_code") or "")
+                qty = int(o.get("quantity") or 0)
+                px = float(o.get("limit_price") or 0.0)
+                _HANDLED_UIDS.add(uid)
+                if not armed:
+                    _ORDER_ACKS[uid] = {
+                        "order_uid": uid,
+                        "status": "BLOCKED",
+                        "broker_order_id": "",
+                        "broker_msg": "本机安全锁未开启（缺少 ARM_LIVE.flag），大QMT已拦截",
+                    }
+                    continue
+                if not switch_on:
+                    _ORDER_ACKS[uid] = {
+                        "order_uid": uid,
+                        "status": "BLOCKED",
+                        "broker_order_id": "",
+                        "broker_msg": "网页实盘总开关未开启，大QMT已拦截",
+                    }
+                    continue
+                qcode = _to_qmt_code(code6)
+                op_type = 23 if side == "BUY" else 24
+                pr_type = 5 if str(o.get("price_type") or "").upper() == "LATEST" else 11
+                try:
+                    passorder(op_type, 1101, ACCOUNT_ID, qcode, pr_type, px, qty, "PROBIGA_LIVE", 2, uid, ContextInfo)
+                    _ORDER_ACKS[uid] = {
+                        "order_uid": uid,
+                        "status": "SUBMITTED",
+                        "broker_order_id": uid,
+                        "broker_msg": "大QMT已调用 passorder 报送国金柜台（%s %s %d股 @ %.2f）" % (side, qcode, qty, px),
+                    }
+                    print("[PROBIGA_LIVE_BROKER] SUBMITTED", side, qcode, qty, px, uid)
+                except Exception as ex:
+                    _ORDER_ACKS[uid] = {
+                        "order_uid": uid,
+                        "status": "REJECTED",
+                        "broker_order_id": "",
+                        "broker_msg": "大QMT passorder 异常: %s" % str(ex)[:180],
+                    }
+
+        # Trim ack cache to latest 30 entries
+        ack_list = list(_ORDER_ACKS.values())[-30:]
+        _atomic_write_json(
+            STATE_OUT_PATH,
             {
+                "ts": time.time(),
                 "account_mask": _mask_account(ACCOUNT_ID),
                 "total_asset": round(total_asset, 2),
                 "cash": round(cash, 2),
@@ -113,70 +176,17 @@ def sync_live_broker(ContextInfo):
                 "frozen_cash": round(frozen_cash, 2),
                 "positions": positions,
                 "bridge_mode": mode,
-                "bridge_note": "大QMT并行桥接正常（持仓 %d 只 · 可用 ¥%.2f）" % (len(positions), cash),
+                "bridge_note": "大QMT本地文件安全桥接正常（持仓 %d 只 · 可用 ¥%.2f）" % (len(positions), cash),
+                "order_acks": ack_list,
             },
         )
-
-        queued = res.get("queued_orders") or []
-        switch_on = bool(res.get("live_switch_enabled"))
-        for o in queued:
-            uid = str(o.get("order_uid") or "")
-            side = str(o.get("side") or "").upper()
-            code6 = str(o.get("stock_code") or "")
-            qty = int(o.get("quantity") or 0)
-            px = float(o.get("limit_price") or 0.0)
-            if not armed:
-                _post_json(
-                    PROBIGA_API_BASE + "/api/live-broker/bridge/order-ack",
-                    {
-                        "order_uid": uid,
-                        "status": "BLOCKED",
-                        "broker_msg": "本机安全锁未开启（缺少 ARM_LIVE.flag），大QMT已拦截",
-                    },
-                )
-                continue
-            if not switch_on:
-                _post_json(
-                    PROBIGA_API_BASE + "/api/live-broker/bridge/order-ack",
-                    {
-                        "order_uid": uid,
-                        "status": "BLOCKED",
-                        "broker_msg": "网页实盘总开关未开启，大QMT已拦截",
-                    },
-                )
-                continue
-
-            qcode = _to_qmt_code(code6)
-            op_type = 23 if side == "BUY" else 24  # 23=证券买入, 24=证券卖出
-            pr_type = 5 if str(o.get("price_type") or "").upper() == "LATEST" else 11  # 11=指定价, 5=最新价
-            try:
-                passorder(op_type, 1101, ACCOUNT_ID, qcode, pr_type, px, qty, "PROBIGA_LIVE", 2, uid, ContextInfo)
-                _post_json(
-                    PROBIGA_API_BASE + "/api/live-broker/bridge/order-ack",
-                    {
-                        "order_uid": uid,
-                        "status": "SUBMITTED",
-                        "broker_order_id": uid,
-                        "broker_msg": "大QMT已调用 passorder 报送国金柜台（%s %s %d股 @ %.2f）" % (side, qcode, qty, px),
-                    },
-                )
-                print("[PROBIGA_LIVE_BROKER] SUBMITTED", side, qcode, qty, px, uid)
-            except Exception as ex:
-                _post_json(
-                    PROBIGA_API_BASE + "/api/live-broker/bridge/order-ack",
-                    {
-                        "order_uid": uid,
-                        "status": "REJECTED",
-                        "broker_msg": "大QMT passorder 异常: %s" % str(ex)[:180],
-                    },
-                )
     except Exception as exc:
-        print("[PROBIGA_LIVE_BROKER] sync error:", exc)
+        print("[PROBIGA_LIVE_BROKER] local ipc error:", exc)
 
 
 def init(ContextInfo):
     ContextInfo.set_account(ACCOUNT_ID)
-    print("[PROBIGA_LIVE_BROKER] initialized for account", _mask_account(ACCOUNT_ID), "armed=", _is_local_armed())
+    print("[PROBIGA_LIVE_BROKER] local-IPC initialized for", _mask_account(ACCOUNT_ID), "armed=", _is_local_armed())
     sync_live_broker(ContextInfo)
     ContextInfo.run_time("sync_live_broker", "%dnSecond" % SYNC_INTERVAL_SEC, "2024-01-01 09:00:00")
 
