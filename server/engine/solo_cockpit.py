@@ -383,7 +383,10 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
                 ).mappings().all()
                 aw_snap_map = {str(r["stock_code"]): dict(r) for r in aw_snaps}
 
-        # 6. Holdings Guard: Real holdings (is_holding=1) + V2 paper open lots
+        # 6. Holdings Guard: Guojin real holdings + Watchlist real holdings (is_holding=1) + V2 paper open lots
+        from server.engine.gj_live_broker import load_real_guojin_positions
+
+        gj_hold = load_real_guojin_positions(conn)
         real_hold = conn.execute(
             text(
                 "SELECT stock_code, short_name, industry, 'REAL' AS source, NULL AS cost_price, NULL AS qty "
@@ -424,9 +427,9 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
         ]
 
         hold_map: dict[str, dict[str, Any]] = {}
-        for r in list(real_hold) + list(v2_hold):
+        for r in list(gj_hold) + list(real_hold) + list(v2_hold):
             c = str(r["stock_code"])
-            if c not in hold_map or r["source"] == "REAL":
+            if c not in hold_map or r["source"] == "GUOJIN_REAL":
                 hold_map[c] = dict(r)
 
         holdings_diag: list[dict[str, Any]] = []

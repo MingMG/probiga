@@ -28,7 +28,7 @@ from server.api.routers._engine import (
     dispose_engine as dispose_api_engine,
     get_engine as get_api_engine,
 )
-from server.api.routers import ai_bridge, auth, broad_etf_flow, commentary, datasource, deploy, health, hot_data, jq_minute, notify, project_workflow, qmt_ingest, qmt_strategy_results, quant_workbench, scheduler, sim_trade, strategy_center, screener, trading_v2, trading_v3
+from server.api.routers import ai_bridge, auth, broad_etf_flow, commentary, datasource, deploy, health, hot_data, jq_minute, live_broker, notify, project_workflow, qmt_ingest, qmt_strategy_results, quant_workbench, scheduler, sim_trade, strategy_center, screener, trading_v2, trading_v3
 from server.api.routers import market_home, market_outlook, market_pulse, market_radar, market_stage, trading_day, research_tools, research_context, research_futures
 from server.briefing_tools.router import router as briefing_tools_router
 from server.api.scheduler_runtime import (
@@ -268,6 +268,7 @@ app.include_router(jq_minute.router, prefix="/api")
 app.include_router(scheduler.router, prefix="/api")
 app.include_router(sim_trade.router, prefix="/api")
 app.include_router(strategy_center.router, prefix="/api")
+app.include_router(live_broker.router, prefix="/api")
 app.include_router(qmt_strategy_results.router, prefix="/api")
 app.include_router(quant_workbench.router, prefix="/api")
 app.include_router(screener.router, prefix="/api")
