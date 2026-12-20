@@ -76,9 +76,50 @@ def _strategies(c):
     return result
 
 
-def _inventory(c,day):
+def _stable_published_inventory(c, days, fallback_published, cutoff):
+    """Pin each closed session to its same-day (or earliest post-close) analysis_fast run.
+
+    Post-close release_catchup reruns publish new output_dataset_id UUIDs for already-closed
+    sessions; preferring same-day runs (newest) and otherwise the earliest post-close run
+    prevents unrelated deploys from mutating source_hash and triggering full replay restarts.
+    """
+    if not days:
+        return {}
+    from sqlalchemy import inspect as sa_inspect
+    if c.dialect.name != 'mysql' and not sa_inspect(c).has_table('st_daily_stage_attempt'):
+        return dict(fallback_published)
+    rows = c.execute(text("""
+        SELECT /*+ MAX_EXECUTION_TIME(15000) JOIN_ORDER(s,a) */ s.trade_date,a.output_dataset_id,a.finished_at,a.id
+        FROM st_daily_stage_attempt a JOIN st_daily_delivery_session s ON s.session_uid=a.session_uid
+        WHERE a.stage_name='analysis_fast' AND a.status='SUCCESS'
+          AND s.trade_date BETWEEN :start AND :end AND a.finished_at<=:cutoff
+    """), {'start': days[0], 'end': days[-1], 'cutoff': cutoff}).mappings()
+    same_day = {}
+    post_close = {}
+    for row in rows:
+        day_key = str(row['trade_date'])[:10]
+        uid = str(row['output_dataset_id'] or '')
+        finished = str(row['finished_at'] or '')
+        attempt_id = int(row['id'])
+        if finished[:10] == day_key:
+            prev = same_day.get(day_key)
+            if prev is None or (finished, attempt_id) > prev[0]:
+                same_day[day_key] = ((finished, attempt_id), uid)
+        else:
+            prev = post_close.get(day_key)
+            if prev is None or (finished, attempt_id) < prev[0]:
+                post_close[day_key] = ((finished, attempt_id), uid)
+    result = {}
+    for day_key in set(same_day) | set(post_close):
+        result[day_key] = same_day[day_key][1] if day_key in same_day else post_close[day_key][1]
+    return result
+
+
+def _inventory(c,day,*,include_published=True):
     from server.engine.autonomous_strategy_research import _historical_inventory
-    days,published=_historical_inventory(c,{'trade_date':day,'decision_known_at':str(now_shanghai())})
+    cutoff=str(now_shanghai())
+    days,raw_published=_historical_inventory(c,{'trade_date':day,'decision_known_at':cutoff})
+    published=_stable_published_inventory(c,days,raw_published,cutoff) if include_published else {}
     members=[dict(r) for r in c.execute(text("""SELECT snapshot_date,industry_hash,captured_at,quality_status
         FROM qmt_membership_snapshot_run WHERE source='gj_big_qmt_inner' AND snapshot_date BETWEEN :a AND :b
         ORDER BY snapshot_date"""),{'a':days[0],'b':days[-1]}).mappings()]
@@ -107,8 +148,10 @@ def _inventory(c,day):
         FROM {RECEIPT_TABLE} WHERE dataset='stock_daily' AND status='COMPLETE'
         AND trade_date BETWEEN :start AND :end AND finished_at<=:clock ORDER BY trade_date"""),
         {'start':days[0],'end':days[-1],'clock':now_shanghai()}).mappings()
-    identity=json.loads(json.dumps({'published':published,'membership':members,'seals':seals,
-        'price_receipts':[dict(row) for row in price_receipts]},default=str))
+    payload={'membership':members,'seals':seals,'price_receipts':[dict(row) for row in price_receipts]}
+    if include_published:
+        payload['published']=published
+    identity=json.loads(json.dumps(payload,default=str))
     return days,published,canonical_sha256(identity)
 
 
@@ -254,6 +297,41 @@ def _transient_source_error(exc):
     return False
 
 
+def _prune_superseded_state_checkpoints(connection, run_id, keep_member_key):
+    """Keep only the latest native_replay_state_v1 artifact per run in the caller tx."""
+    from sqlalchemy import bindparam
+    from server.db.formal_analysis_schema import ARTIFACT_TABLE, MEMBER_TABLE
+
+    stale_digests = [
+        row[0]
+        for row in connection.execute(
+            text(
+                f"SELECT DISTINCT artifact_sha256 FROM {MEMBER_TABLE} "
+                "WHERE generation_sha256=:gen AND stage='native_replay_state_v1' AND unit_key<>:keep"
+            ),
+            {'gen': run_id, 'keep': keep_member_key},
+        ).all()
+    ]
+    if not stale_digests:
+        return 0
+    deleted = connection.execute(
+        text(
+            f"DELETE FROM {MEMBER_TABLE} "
+            "WHERE generation_sha256=:gen AND stage='native_replay_state_v1' AND unit_key<>:keep"
+        ),
+        {'gen': run_id, 'keep': keep_member_key},
+    ).rowcount or 0
+    for start in range(0, len(stale_digests), 200):
+        chunk = stale_digests[start:start + 200]
+        stmt = text(
+            f"DELETE FROM {ARTIFACT_TABLE} "
+            "WHERE artifact_sha256 IN :ids "
+            f"AND NOT EXISTS (SELECT 1 FROM {MEMBER_TABLE} m WHERE m.artifact_sha256={ARTIFACT_TABLE}.artifact_sha256)"
+        ).bindparams(bindparam('ids', expanding=True))
+        connection.execute(stmt, {'ids': chunk})
+    return int(deleted)
+
+
 def _append_state(connection,state,events=()):
     """No commits here: queue CAS, references and head share the caller transaction."""
     from sqlalchemy import inspect as sa_inspect
@@ -262,8 +340,8 @@ def _append_state(connection,state,events=()):
     for event in events:
         _append_audit_connection(connection,**event,reason='原生历史研究分区已处理',
             operator='native-strategy-research',before=None,evidence={'run_id':state['run_id'],'owner':state.get('owner')})
-    # Persist full growing state compressed in FormalAnalysisStore and record only
-    # a compact pointer in st_strategy_governance_audit to prevent O(N^2) audit bloat.
+    # Persist only the latest full state compressed in FormalAnalysisStore and record a
+    # compact pointer in st_strategy_governance_audit so total checkpoint storage stays O(N).
     use_external = (
         connection.dialect.name == 'mysql'
         or sa_inspect(connection).has_table('st_formal_analysis_artifact')
@@ -278,6 +356,7 @@ def _append_state(connection,state,events=()):
         state_digest = FormalAnalysisStore(connection).put(
             state['run_id'], 'native_replay_state_v1', member_key, state,
         )
+        _prune_superseded_state_checkpoints(connection, state['run_id'], member_key)
         stored_after = {
             'schema': SCHEMA,
             '_state_artifact_sha256': state_digest,
@@ -849,15 +928,25 @@ def submit_native_experiments(engine):
     with engine.begin() as connection:
         clock=now_shanghai()
         day=_published_daily_trade_date(connection,authoritative_closed_trade_date(connection,now=clock),clock=clock)
-        strategies=_strategies(connection);days,published,source_hash=_inventory(connection,day)
+        strategies=_strategies(connection);days,published,manifest_source_hash=_inventory(connection,day)
+        v3_days,v3_published,v3_source_hash=(
+            _inventory(connection,day,include_published=False)
+            if any(item['source_kind']=='immutable_v3_sleeve' for item in strategies)
+            else (days,{},manifest_source_hash)
+        )
         existing=read_runs(connection,limit=32)
         submitted=[]
         for family in ('immutable_manifest','immutable_v3_sleeve'):
             group=[item for item in strategies if item['source_kind']==family]
             if group:
                 policies=('FIXED_SHADOW','ADAPTIVE_REGIME') if family=='immutable_v3_sleeve' else ('FIXED_SHADOW',)
+                fam_days,fam_published,fam_hash=(
+                    (v3_days,v3_published,v3_source_hash)
+                    if family=='immutable_v3_sleeve'
+                    else (days,published,manifest_source_hash)
+                )
                 for policy in policies:
-                    state=_start(connection,group,days,published,source_hash,
+                    state=_start(connection,group,fam_days,fam_published,fam_hash,
                         allocation_policy=policy,existing_runs=existing)
                     submitted.append(enqueue(connection,state))
                     if not any(run['run_id']==state['run_id'] for run in existing):
