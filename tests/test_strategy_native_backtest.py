@@ -682,7 +682,7 @@ def test_submit_native_experiments_reuses_single_read_runs_scan(monkeypatch):
         {'strategy_key': 'short_term', 'source_kind': 'immutable_manifest', 'current_version': 'v1', 'version_hash': 'a' * 64},
         {'strategy_key': 'trend', 'source_kind': 'immutable_v3_sleeve', 'current_version': 'v1', 'version_hash': 'b' * 64},
     ])
-    monkeypatch.setattr(native, '_inventory', lambda _c, _d: (['2026-12-04'], {}, 'c' * 64))
+    monkeypatch.setattr(native, '_inventory', lambda _c, _d, **_kw: (['2026-12-04'], {}, 'c' * 64))
     monkeypatch.setattr(native, 'read_runs', lambda _c, limit=32: (read_calls.append(limit) or []))
     seen_existing = []
     monkeypatch.setattr(
@@ -805,9 +805,109 @@ def test_append_state_shares_transaction_and_survives_orphaned_seq_member(monkey
         count_after_rb = conn.execute(text(f"SELECT COUNT(*) FROM {MEMBER_TABLE}")).scalar_one()
     assert count_after_rb == 1
 
-    # Retrying with a new updated_at succeeds despite the orphaned seq_00000001 row.
+    # Retrying with a new updated_at succeeds despite the orphaned seq_00000001 row
+    # and prunes superseded checkpoint members so only the latest survives.
     state2 = {**state, "updated_at": "2026-12-14T07:31:00+08:00"}
     with engine.begin() as conn:
         native._append_state(conn, state2)
     assert recorded[-1]["after"]["_state_artifact_sha256"]
+    with engine.connect() as conn:
+        count_after_commit = conn.execute(text(f"SELECT COUNT(*) FROM {MEMBER_TABLE}")).scalar_one()
+    assert count_after_commit == 1
+    engine.dispose()
+
+
+def test_append_state_storage_is_linear_across_n_checkpoints(monkeypatch):
+    """Running N growing checkpoints retains only the latest artifact: O(N) total bytes, not O(N^2)."""
+    from server.common.formal_analysis_store import ARTIFACT_TABLE, MEMBER_TABLE
+    from server.db.formal_analysis_schema import privileged_migrate_formal_analysis_schema
+    from server.engine import strategy_governance
+
+    engine = create_engine("sqlite://")
+    privileged_migrate_formal_analysis_schema(engine)
+    recorded = []
+    monkeypatch.setattr(strategy_governance, "_append_audit_connection", lambda _c, **kw: recorded.append(kw))
+
+    run_id = "e" * 64
+    state = {
+        "schema": native.SCHEMA, "run_id": run_id, "job_id": "job-linear", "status": "RUNNING",
+        "phase": "PREPARE_DAYS", "checkpoint_sequence": 0, "completed_units": 0, "total_units": 50,
+        "current_unit": "INIT", "updated_at": "2026-12-20T21:00:00+08:00",
+        "prepared_references": {},
+    }
+    n_steps = 25
+    cumulative_single_bytes = 0
+    for seq in range(1, n_steps + 1):
+        state["checkpoint_sequence"] = seq
+        state["completed_units"] = seq
+        state["current_unit"] = f"PREPARE day {seq:02d}"
+        state["prepared_references"][f"day_{seq:02d}"] = "a" * 2000 + f"_{seq:04d}"
+        with engine.begin() as conn:
+            native._append_state(conn, state)
+        with engine.connect() as conn:
+            member_cnt, art_cnt, total_bytes = conn.execute(text(
+                f"SELECT (SELECT COUNT(*) FROM {MEMBER_TABLE}), "
+                f"(SELECT COUNT(*) FROM {ARTIFACT_TABLE}), "
+                f"(SELECT COALESCE(SUM(payload_bytes), 0) FROM {ARTIFACT_TABLE})"
+            )).one()
+        assert member_cnt == 1
+        assert art_cnt == 1
+        cumulative_single_bytes += total_bytes
+
+    # Total persisted bytes equals a single latest state (O(N)), orders of magnitude below O(N^2).
+    assert total_bytes < cumulative_single_bytes / 5
+    # Verify rollback preserves the last committed checkpoint intact.
+    prev_digest = recorded[-1]["after"]["_state_artifact_sha256"]
+    try:
+        with engine.begin() as conn:
+            native._append_state(conn, {**state, "checkpoint_sequence": n_steps + 1})
+            raise RuntimeError("abort tx")
+    except RuntimeError:
+        pass
+    with engine.connect() as conn:
+        surviving = conn.execute(text(f"SELECT artifact_sha256 FROM {ARTIFACT_TABLE}")).scalars().all()
+    assert surviving == [prev_digest]
+    engine.dispose()
+
+
+def test_inventory_stable_across_post_close_analysis_fast_reruns_and_v3_decoupled(monkeypatch):
+    """Post-close release_catchup analysis_fast reruns must not mutate source_hash for manifest or v3."""
+    from server.engine import autonomous_strategy_research as research
+
+    day = "2026-12-18"
+    monkeypatch.setattr(research, "_historical_inventory", lambda *_: ([day], {day: "latest_uid"}))
+    engine = create_engine("sqlite://")
+    with engine.begin() as conn:
+        for ddl in (
+            "qmt_membership_snapshot_run(snapshot_date,industry_hash,captured_at,quality_status,source)",
+            "qmt_industry_member_snapshot(stock_code,snapshot_date,source)",
+            "st_pit_source_coverage(coverage_id,known_at,fact_kind,coverage_status,stock_code,source)",
+            "qmt_datadir_import_partition(dataset,status,trade_date,run_id,content_sha256,finished_at)",
+            "st_daily_delivery_session(session_uid,trade_date)",
+            "st_daily_stage_attempt(id,session_uid,stage_name,status,output_dataset_id,finished_at)",
+        ):
+            conn.execute(text("CREATE TABLE " + ddl))
+        conn.execute(text("INSERT INTO st_daily_delivery_session VALUES ('sess-1', '2026-12-18')"))
+        conn.execute(text(
+            "INSERT INTO st_daily_stage_attempt VALUES "
+            "(10, 'sess-1', 'analysis_fast', 'SUCCESS', 'uid_first_postclose', '2026-12-19 21:36:18')"
+        ))
+        monkeypatch.setattr(native, "now_shanghai", lambda: datetime(2026, 12, 20, 12, 0, 0))
+        _, pub1, manifest_hash1 = native._inventory(conn, day, include_published=True)
+        _, v3_pub1, v3_hash1 = native._inventory(conn, day, include_published=False)
+        assert pub1 == {day: "uid_first_postclose"}
+        assert v3_pub1 == {}
+
+        # Simulate a Sunday release_catchup rerun of analysis_fast for 2026-12-18.
+        conn.execute(text(
+            "INSERT INTO st_daily_stage_attempt VALUES "
+            "(20, 'sess-1', 'analysis_fast', 'SUCCESS', 'uid_sunday_catchup', '2026-12-20 18:30:00')"
+        ))
+        monkeypatch.setattr(native, "now_shanghai", lambda: datetime(2026, 12, 20, 19, 0, 0))
+        _, pub2, manifest_hash2 = native._inventory(conn, day, include_published=True)
+        _, v3_pub2, v3_hash2 = native._inventory(conn, day, include_published=False)
+        assert pub2 == pub1
+        assert manifest_hash2 == manifest_hash1
+        assert v3_pub2 == {}
+        assert v3_hash2 == v3_hash1
     engine.dispose()
