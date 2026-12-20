@@ -138,6 +138,14 @@ def main():
     target = resolve_review_trade_date(engine, args.date or "")
     digest = load_digest(engine, target)
     report = published_report(digest, target)
+    try:
+        from server.common.battle_chain_delivery import dispatch_battle_chain
+
+        bc = dispatch_battle_chain(engine, "review", trade_date=target, push=False)
+        if bc.get("markdown"):
+            report = bc["markdown"] + "\n\n---\n\n" + report
+    except Exception as exc:
+        log.warning("Unified battle chain review header skipped: %s", type(exc).__name__)
     if args.output:
         Path(args.output).write_text(report, encoding="utf-8")
     if args.test:

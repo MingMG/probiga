@@ -2317,6 +2317,23 @@ def strategy_center_all_weather_alpha(
         )
 
 
+@router.get("/strategy-center/market-truth")
+def strategy_center_market_truth(
+    trade_date: str | None = Query(default=None),
+):
+    """Single Source of Truth: 5-state sentiment, Top-3 mainlines, P0/P1 events, 4-lane pool & scorecard."""
+    try:
+        from server.common.battle_chain_delivery import load_unified_battle_bundle
+
+        return load_unified_battle_bundle(get_engine(), trade_date=trade_date)
+    except Exception as exc:
+        return _safe_read_degraded(
+            exc,
+            operation="market_truth",
+            trade_date=trade_date or "",
+        )
+
+
 @router.get("/strategy-center/solo-cockpit")
 def strategy_center_solo_cockpit(
     trade_date: str | None = Query(default=None),
@@ -2355,14 +2372,19 @@ def strategy_center_holding_guard_notify(
     trade_date: str | None = Query(default=None),
 ):
     try:
-        import urllib.request
+        from integrations.wecom.delivery import deliver_markdown
         from server.common.config import get_wecom_webhook
         from server.engine.solo_cockpit import build_solo_cockpit
 
-        webhook = get_wecom_webhook("holding_t0")
+        eng = get_engine()
+        webhook_kind = "intraday"
+        webhook = get_wecom_webhook("intraday", required=False) or get_wecom_webhook("holding_t0", required=False)
         if not webhook:
-            return {"status": "ok", "sent": False, "reason": "未配置 WECOM_HOLDING_T0_WEBHOOK_URL"}
-        snap = build_solo_cockpit(get_engine(), requested_date=trade_date)
+            webhook_kind = "briefing"
+            webhook = get_wecom_webhook("briefing", required=False)
+        if not webhook:
+            return {"status": "ok", "sent": False, "reason": "未配置企微 Webhook"}
+        snap = build_solo_cockpit(eng, requested_date=trade_date)
         hg = snap.get("holdings_guard") or {}
         items = hg.get("items") or []
         mk = snap.get("market") or {}
@@ -2374,17 +2396,26 @@ def strategy_center_holding_guard_notify(
             lines.append(
                 f"- **{h['stock_code']} {h['stock_name']}** ({h['close']} / {h['change_pct']:+.2f}%)：{h['label']} → {h['action']}"
             )
+        for hf in (snap.get("holding_handoffs") or [])[:5]:
+            lines.append(f"- **[{hf['rule']}]** `{hf['stock_code']} {hf['stock_name']}`：{hf['action']}")
         if not items:
             lines.append("- 当前无监测持仓。")
-        body = json.dumps(
-            {"msgtype": "markdown", "markdown": {"content": "\n".join(lines)}},
-            ensure_ascii=False,
-        ).encode("utf-8")
-        req = urllib.request.Request(webhook, data=body, headers={"Content-Type": "application/json"}, method="POST")
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            res = json.loads(resp.read().decode("utf-8"))
-        ok = int(res.get("errcode", -1)) == 0
-        return {"status": "ok", "sent": ok, "alert_count": hg.get("alert_count", 0), "wecom": res}
+        delivery = deliver_markdown(
+            webhook,
+            "\n".join(lines),
+            engine=eng,
+            delivery_kind="holding_guard_notify",
+            webhook_kind=webhook_kind,
+            title=f"### 🛡️ ProBigA 持仓防套牢体检 ({snap.get('trade_date', '')})",
+            timeout=10.0,
+        )
+        return {
+            "status": "ok",
+            "sent": bool(delivery.success),
+            "alert_count": hg.get("alert_count", 0),
+            "delivery_id": delivery.delivery_id,
+            "channel": webhook_kind,
+        }
     except Exception as exc:
         return _safe_read_degraded(exc, operation="holding_guard_notify", sent=False)
 
@@ -2429,27 +2460,28 @@ def strategy_center_solo_cockpit_shadow_snapshot(trade_date: str | None = Query(
 
 @router.post("/strategy-center/solo-cockpit/wecom-dispatch")
 def strategy_center_solo_cockpit_wecom_dispatch(
-    window: str = Query(default="review", pattern=r"^(premarket|auction|intraday|close|review)$"),
+    window: str = Query(default="review", pattern=r"^(premarket|auction|intraday|close|review|weekly)$"),
     trade_date: str | None = Query(default=None),
 ):
-    """Dispatch concise 4-window solo-trader alert (09:10/09:26/intraday/14:45/17:30) to WeCom."""
+    """Dispatch unified 5-window Daily Battle Chain to converged WeCom channels with durable receipt."""
     try:
-        import urllib.request
-        from server.common.config import get_wecom_webhook
-        from server.engine.solo_cockpit import build_solo_cockpit
-        from server.engine.solo_risk_guard import format_window_wecom_message
+        from server.common.battle_chain_delivery import dispatch_battle_chain
 
-        channel = "holding_t0" if window in ("intraday", "close") else "briefing"
-        webhook = get_wecom_webhook(channel) or get_wecom_webhook("holding_t0")
-        snap = build_solo_cockpit(get_engine(), requested_date=trade_date)
-        content = format_window_wecom_message(snap, window)
-        if not webhook:
-            return {"status": "ok", "sent": False, "window": window, "reason": "未配置企微Webhook", "preview": content}
-        body = json.dumps({"msgtype": "markdown", "markdown": {"content": content}}, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(webhook, data=body, headers={"Content-Type": "application/json"}, method="POST")
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            res = json.loads(resp.read().decode("utf-8"))
-        return {"status": "ok", "sent": int(res.get("errcode", -1)) == 0, "window": window, "wecom": res}
+        mapped = "review" if window == "close" else window
+        res = dispatch_battle_chain(get_engine(), mapped, trade_date=trade_date, push=True)
+        deliv = res.get("delivery") or {}
+        sent = deliv.get("status") == "DELIVERED"
+        return {
+            "status": "ok",
+            "sent": sent,
+            "window": mapped,
+            "trade_date": res.get("trade_date"),
+            "truth_hash": res.get("truth_hash"),
+            "content_sha256": res.get("content_sha256"),
+            "delivery": deliv,
+            "reason": deliv.get("reason", ""),
+            "preview": res.get("markdown", ""),
+        }
     except Exception as exc:
         return _safe_read_degraded(exc, operation="solo_wecom_dispatch", sent=False)
 

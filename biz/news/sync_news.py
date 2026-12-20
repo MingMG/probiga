@@ -310,89 +310,56 @@ def save_to_db(engine, items):
 
 
 def push_to_wecom(content_md, webhook_url=None):
+    from integrations.wecom.delivery import deliver_markdown
+
+    channel = "intraday"
     if webhook_url is None:
-        webhook_url = get_wecom_webhook("news", required=False)
+        webhook_url = get_wecom_webhook("intraday", required=False) or get_wecom_webhook("news", required=False)
     if not webhook_url:
-        log.warning("WECOM news webhook is not configured; skip push.")
+        log.warning("WECOM intraday/news webhook is not configured; skip push.")
         return True
-    payload = {"msgtype": "markdown", "markdown": {"content": content_md}}
     try:
-        with httpx.Client(timeout=10) as client:
-            r = client.post(webhook_url, json=payload)
-            resp = r.json()
-            if resp.get("errcode") == 0:
-                return True
-            log.warning("企业微信推送失败: %s", resp)
-            return False
+        eng = get_engine()
+        res = deliver_markdown(
+            webhook_url,
+            str(content_md),
+            engine=eng,
+            delivery_kind="news_flash_push",
+            webhook_kind=channel,
+            title="## 📰 重要快讯",
+            timeout=10.0,
+        )
+        return bool(res.success)
     except Exception as e:
-        log.error("企业微信推送异常: %s", e)
+        log.error("企业微信推送异常: %s", type(e).__name__)
         return False
 
 
 def push_wecom_batched(blocks, header=None, webhook_url=None):
+    from integrations.wecom.delivery import deliver_markdown
+
+    channel = "briefing" if webhook_url else "intraday"
     if webhook_url is None:
-        webhook_url = get_wecom_webhook("news", required=False)
+        webhook_url = get_wecom_webhook("intraday", required=False) or get_wecom_webhook("news", required=False)
     if not webhook_url:
         log.warning("WECOM webhook is not configured; skip %d batched message(s).", len(blocks))
         return True
-    MAX_BYTES = 4000
-    messages = []
-    current_parts = []
-    current_bytes = 0
-
-    if header:
-        h_bytes = len(header.encode("utf-8"))
-        current_parts.append(header)
-        current_bytes += h_bytes
-
-    for block in blocks:
-        block_bytes = len(block.encode("utf-8"))
-        if current_parts and current_bytes + block_bytes + 1 > MAX_BYTES:
-            messages.append("\n".join(current_parts))
-            current_parts = []
-            current_bytes = 0
-        if block_bytes > MAX_BYTES:
-            if current_parts:
-                messages.append("\n".join(current_parts))
-                current_parts = []
-                current_bytes = 0
-            messages.append(block)
-        else:
-            current_parts.append(block)
-            current_bytes += block_bytes + 1
-
-    if current_parts:
-        messages.append("\n".join(current_parts))
-
-    n = len(messages)
-    ok_count = 0
-    for idx, msg in enumerate(messages):
-        if n > 1:
-            suffix = f" ({idx + 1}/{n})"
-            if msg.startswith("## "):
-                nl = msg.index("\n") if "\n" in msg else len(msg)
-                msg = msg[:nl] + suffix + msg[nl:]
-            else:
-                msg = suffix + "\n" + msg
-
-        success = False
-        for attempt in range(1, 4):
-            if push_to_wecom(msg, webhook_url=webhook_url):
-                success = True
-                ok_count += 1
-                log.info("  分段 %d/%d 推送成功 (%d 字节)", idx + 1, n, len(msg.encode("utf-8")))
-                break
-            log.warning("  分段 %d/%d 第 %d 次推送失败，%s后重试", idx + 1, n, attempt, "3s" if attempt < 3 else "放弃")
-            if attempt < 3:
-                time.sleep(3)
-
-        if not success:
-            log.error("  分段 %d/%d 全部重试失败 (%d 字节)", idx + 1, n, len(msg.encode("utf-8")))
-
-        if idx < n - 1 and success:
-            time.sleep(3)
-
-    return ok_count == n
+    body = ((str(header).strip() + "\n\n") if header else "") + "\n".join(str(b) for b in blocks)
+    try:
+        eng = get_engine()
+        res = deliver_markdown(
+            webhook_url,
+            body,
+            engine=eng,
+            delivery_kind="news_digest_batch",
+            webhook_kind=channel,
+            title=str(header or "## 📰 财经讯息")[:60],
+            timeout=10.0,
+        )
+        return bool(res.success)
+    except Exception as e:
+        log.error("企业微信批量推送异常: %s", type(e).__name__)
+        return False
 
 
 def _load_rows_as_dicts(result):
