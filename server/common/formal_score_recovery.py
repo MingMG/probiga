@@ -824,14 +824,19 @@ def reusable_initial_source_runs(
             sources = frozen_initial_source_runs(connection, trade_date=trade_date, decision_at=cutoff, build_sha=origin["build_sha"])
     if monotonic() >= deadline:
         raise TimeoutError("FORMAL_DISPATCH_INPUTS_90_SECONDS")
+    from server.common.analysis_pool_receipt import MAX_RECOMMEND_TOP_N
+
+    prior_top_n = int(prior.get("top_n") or 0)
+    if not (1 <= prior_top_n <= MAX_RECOMMEND_TOP_N):
+        return None
     generation = canonical_sha256({
         "schema": "probiga.initial-selection-generation.v1", "trade_date": trade_date,
         "decision_at": cutoff.isoformat(timespec="seconds"), "build_sha": origin["build_sha"],
         "model_version": MODEL_VERSION, "source_runs_sha256": canonical_sha256(sources),
-        "min_score": 62.0, "top_n": 80,
+        "min_score": float(prior["min_score"]), "top_n": prior_top_n,
     })
     if (set(sources) != _REQUIRED_INPUTS or generation != work["generation_sha256"]
-            or float(prior["min_score"]) != 62.0 or int(prior["top_n"]) != 80):
+            or float(prior["min_score"]) != 62.0):
         return None
     return {"decision_at": cutoff, "source_runs": sources, "publisher_run_uid": prior["run_uid"],
             "publisher_build_sha": prior["build_sha"], "available_at": _local_decision(prior["stage_finished_at"], whole_seconds=False)}

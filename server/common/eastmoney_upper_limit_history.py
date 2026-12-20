@@ -173,8 +173,8 @@ def _generate_eastmoney_upper_limit_history(
     if cutoff.tzinfo is not None:
         raise _blocked("decision time must be naive Shanghai time")
     codes = tuple(sorted(str(code).strip().zfill(6) for code in stock_codes))
-    if len(codes) != 80 or len(set(codes)) != 80:
-        raise _blocked("upper-limit recovery requires exact 80 stock codes")
+    if not (1 <= len(codes) <= 80) or len(set(codes)) != len(codes):
+        raise _blocked("upper-limit recovery requires 1..80 distinct stock codes")
     receipt_sha = str(preliminary_receipt_sha256 or "").strip().lower()
     if len(receipt_sha) != 64 or any(ch not in "0123456789abcdef" for ch in receipt_sha):
         raise _blocked("preliminary receipt identity is invalid")
@@ -371,7 +371,7 @@ def _generate_eastmoney_upper_limit_history(
                     "transport_contract": EASTMONEY_HISTORY_TRANSPORT,
                     "entitlement_status": "SUPPORTED",
                     "timezone": "Asia/Shanghai",
-                    "expected_stock_count": 80,
+                    "expected_stock_count": len(codes),
                     "expected_date_count": 21,
                     "snapshot_run_id": subject_sha[:32],
                     "subject_identity": f"preview:{receipt_sha}",

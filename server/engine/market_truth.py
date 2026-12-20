@@ -78,6 +78,198 @@ STATE_SEVERITY = {
 }
 
 
+CHINEXT_20CM_EFFECTIVE_DATE = date(2020, 8, 24)
+
+
+def price_limit_threshold_pct(
+    stock_code: Any,
+    short_name: Any = "",
+    trade_date: Any = None,
+) -> float:
+    """Versioned A-share board/security-type/date limit threshold (%)."""
+    code = str(stock_code or "").strip().split(".")[0].zfill(6)
+    name = str(short_name or "").upper()
+    if "ST" in name or "退" in name:
+        return 4.8
+    if code.startswith(("8", "4", "92")):
+        return 29.5
+    if code.startswith(("688", "689")):
+        return 19.5
+    if code.startswith(("300", "301")):
+        if trade_date:
+            try:
+                td = trade_date if isinstance(trade_date, date) else date.fromisoformat(str(trade_date)[:10])
+                if td < CHINEXT_20CM_EFFECTIVE_DATE:
+                    return 9.7
+            except ValueError:
+                pass
+        return 19.5
+    return 9.7
+
+
+def compute_market_mood_score(
+    source: Any,
+    *,
+    trade_date: Any = None,
+) -> float:
+    """Single authoritative 0-100 market mood score (replaces sync_analysis_fast.compute_market_mood)."""
+    if isinstance(source, Mapping):
+        up_pct = _num(source.get("up_coverage_pct"))
+        if up_pct is None:
+            return 50.0
+        total = max(1, int(source.get("total_count") or 1))
+        zt = int(source.get("limit_up_count") or 0)
+        dt = int(source.get("limit_down_count") or 0)
+        avg_chg = _num(source.get("avg_change_pct"), _num(source.get("return_median_pct"), 0.0)) or 0.0
+        score = 50.0 + (up_pct / 100.0 - 0.5) * 70.0 + avg_chg * 4.0 + ((zt - dt) / total) * 120.0
+        return round(max(0.0, min(100.0, score)), 1)
+
+    # pandas DataFrame or sequence of kline records
+    try:
+        import pandas as pd
+        if isinstance(source, pd.DataFrame):
+            if source.empty or "change_pct" not in source.columns:
+                return 50.0
+            chg = pd.to_numeric(source["change_pct"], errors="coerce")
+            valid = chg.notna()
+            n_tot = int(valid.sum())
+            if n_tot <= 0:
+                return 50.0
+            sub = source.loc[valid]
+            chg_v = chg.loc[valid]
+            codes = sub["stock_code"].astype(str) if "stock_code" in sub.columns else pd.Series("", index=sub.index)
+            names = sub["short_name"].fillna("").astype(str) if "short_name" in sub.columns else pd.Series("", index=sub.index)
+            lims = pd.Series(
+                [price_limit_threshold_pct(c, n, trade_date=trade_date) for c, n in zip(codes, names)],
+                index=sub.index,
+                dtype=float,
+            )
+            adv_ratio = float((chg_v > 0).mean())
+            zt_ratio = float((chg_v >= lims).mean())
+            dt_ratio = float((chg_v <= -lims).mean())
+            avg_chg = float(chg_v.mean())
+            score = 50.0 + (adv_ratio - 0.5) * 70.0 + avg_chg * 4.0 + (zt_ratio - dt_ratio) * 120.0
+            return round(max(0.0, min(100.0, score)), 1)
+    except Exception:
+        pass
+    return 50.0
+
+
+def evaluate_recommend_action_policy(
+    metrics: Mapping[str, Any],
+    *,
+    sentiment: Mapping[str, Any] | None = None,
+    previous_truth: Mapping[str, Any] | None = None,
+    recent_metrics: Sequence[Mapping[str, Any]] = (),
+    external_gate: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Single-place market action level & position cap for main recommended pool.
+
+    Defensive/weak days keep emitting Top-N picks as LIGHT_TRIAL (15% total / 5% single).
+    Only multi-day extreme selloff triggers WATCH_ONLY (0% cap, still emits Top-N).
+    Icepoint first-repair days get boosted TRIAL_REPAIR priority (30% total / 10% single).
+    """
+    sent = dict(sentiment) if sentiment else classify_sentiment_cycle(metrics, previous_truth=previous_truth)
+    cycle = str(sent.get("cycle") or "EBB").upper()
+    up_pct = _num(metrics.get("up_coverage_pct"), 50.0) or 0.0
+    med_pct = _num(metrics.get("return_median_pct"), 0.0) or 0.0
+    zt_cnt = int(metrics.get("limit_up_count") or 0)
+    dt_cnt = int(metrics.get("limit_down_count") or 0)
+    amt_yi = _num(metrics.get("total_amount_yi"), 0.0) or 0.0
+    mood_score = compute_market_mood_score(metrics)
+
+    hist = [dict(m) for m in recent_metrics if isinstance(m, Mapping)]
+    if not hist and previous_truth and isinstance(previous_truth.get("metrics"), Mapping):
+        hist = [dict(previous_truth["metrics"])]
+
+    prev_m = hist[-1] if hist else {}
+    prev_dt = int(prev_m.get("limit_down_count") or 0)
+    prev_zt = int(prev_m.get("limit_up_count") or 0)
+    prev_up = _num(prev_m.get("up_coverage_pct"))
+    prev_med = _num(prev_m.get("return_median_pct"))
+    amt_list = [float(_num(m.get("total_amount_yi"), 0.0) or 0.0) for m in hist[-20:] if (_num(m.get("total_amount_yi"), 0.0) or 0.0) > 0]
+    amt_avg = (sum(amt_list) / len(amt_list)) if len(amt_list) >= 5 else amt_yi
+    amt_ratio = (amt_yi / amt_avg) if amt_avg > 0 else 1.0
+
+    # Multi-day extreme halt ONLY on >=2 consecutive severe crash sessions (never single-day breadth < 30%)
+    extreme_stop = bool(
+        hist and (
+            (dt_cnt >= 60 and prev_dt >= 40)
+            or (dt_cnt >= 40 and prev_dt >= 40 and amt_ratio < 0.85)
+            or (med_pct <= -3.0 and prev_med is not None and prev_med <= -2.5)
+        )
+    )
+    # Icepoint first repair: weak/icepoint in prior 1-3 sessions followed by breadth rebound + ZT up + DT down
+    recent_3 = hist[-3:]
+    prior_ice = bool(
+        recent_3 and (
+            min((_num(m.get("up_coverage_pct"), 50.0) or 50.0) for m in recent_3) <= 28.0
+            or max(int(m.get("limit_down_count") or 0) for m in recent_3) >= 30
+        )
+    )
+    icepoint_repair = bool(
+        prior_ice and prev_up is not None
+        and (up_pct >= prev_up + 10.0 or up_pct >= 45.0)
+        and zt_cnt >= prev_zt
+        and dt_cnt <= prev_dt
+    )
+
+    reasons: list[str] = list(sent.get("reasons") or [])
+    if extreme_stop:
+        action_level = "WATCH_ONLY"
+        action_label = "只观察（连续极端弱市）"
+        pos_cap, single_cap = 0, 0
+        is_defensive = True
+        reasons.append(f"连续多日极端跌停/普跌（跌停{prev_dt}→{dt_cnt}家），暂缓新开仓仅观察")
+    elif icepoint_repair:
+        action_level = "TRIAL_REPAIR"
+        action_label = "冰点修复试错"
+        pos_cap, single_cap = 30, 10
+        is_defensive = False
+        reasons.append(f"冰点后首日修复（红盘{prev_up:.1f}%→{up_pct:.1f}%、涨停{prev_zt}→{zt_cnt}、跌停{prev_dt}→{dt_cnt}），提高试错优先级")
+    elif cycle in {"EBB", "ICE"}:
+        action_level = "LIGHT_TRIAL"
+        action_label = "轻仓试错（防守）"
+        pos_cap, single_cap = 15, 5
+        is_defensive = True
+        reasons.append("防守弱市照常出票，收紧追高阈值，总仓位≤15%、单票≤5%")
+    elif cycle == "CLIMAX":
+        action_level = "TRIAL"
+        action_label = "谨慎试错（高潮分化）"
+        pos_cap, single_cap = 35, 10
+        is_defensive = False
+    else:
+        action_level = "EXECUTABLE"
+        action_label = "可执行"
+        pos_cap = int(sent.get("position_cap_pct") or 60)
+        single_cap = 15 if pos_cap >= 60 else 10
+        is_defensive = False
+
+    if external_gate:
+        worst_ext = _num(external_gate.get("worst_change_pct"))
+        if (worst_ext is not None and worst_ext <= -2.5) or bool(external_gate.get("major_bearish_event")):
+            pos_cap = min(pos_cap, 15)
+            single_cap = min(single_cap, 5)
+            if action_level == "EXECUTABLE":
+                action_level = "TRIAL"
+                action_label = "谨慎试错（外盘冲击降级）"
+            reasons.append(f"外盘冲击（{external_gate.get('worst_name') or '外盘'} {worst_ext}%），下调仓位上限至≤{pos_cap}%")
+
+    return {
+        "action_level": action_level,
+        "action_label": action_label,
+        "position_cap_pct": pos_cap,
+        "single_stock_cap_pct": single_cap,
+        "cycle": cycle,
+        "cycle_label": str(sent.get("label") or CYCLE_META.get(cycle, {}).get("label", cycle)),
+        "market_mood_score": mood_score,
+        "is_defensive": is_defensive,
+        "icepoint_repair": icepoint_repair,
+        "extreme_stop": extreme_stop,
+        "reasons": reasons,
+    }
+
+
 def _now_shanghai() -> datetime:
     return datetime.now(SHANGHAI).replace(tzinfo=None, microsecond=0)
 
@@ -627,7 +819,16 @@ def collect_market_metrics(engine: Engine, trade_date: str) -> dict[str, Any]:
     start_6d = tds[max(0, idx - 5)]
 
     with engine.connect() as conn:
-        # Today full A-share bars
+        # Today full A-share bars; enrich short_name from si_all_code / sm_stock_snapshot for ST 5% accuracy
+        name_map: dict[str, str] = {}
+        for tbl in ("si_all_code", "sm_stock_snapshot"):
+            try:
+                for sc_n, nm_n in conn.execute(text(f"SELECT stock_code, short_name FROM {tbl}")).fetchall():
+                    if sc_n and nm_n and str(sc_n) not in name_map:
+                        name_map[str(sc_n)] = str(nm_n)
+            except Exception:
+                continue
+
         day_rows = conn.execute(
             text(
                 """
@@ -649,6 +850,7 @@ def collect_market_metrics(engine: Engine, trade_date: str) -> dict[str, Any]:
             code_s = str(code)
             if not code_s.startswith(("00", "30", "60", "68")):
                 continue
+            short_name = name_map.get(code_s, "")
             p = _num(pct, 0.0) or 0.0
             chgs.append(p)
             total_amt += float(amt or 0.0)
@@ -658,7 +860,7 @@ def collect_market_metrics(engine: Engine, trade_date: str) -> dict[str, Any]:
                 down_cnt += 1
             else:
                 flat_cnt += 1
-            lim_thr = 19.5 if code_s.startswith(("30", "68")) else 9.5
+            lim_thr = price_limit_threshold_pct(code_s, short_name, trade_date=trade_date)
             pre_f = float(pre or 0.0)
             hi_f = float(hi or 0.0)
             if p >= lim_thr:
@@ -1114,6 +1316,11 @@ def build_market_truth_snapshot(
 
     prior_dates = [d for d in sorted(by_date) if d < td]
     previous_truth = by_date[prior_dates[-1]] if prior_dates else None
+    recent_metrics = [
+        by_date[d]["metrics"]
+        for d in prior_dates[-20:]
+        if isinstance(by_date[d].get("metrics"), Mapping)
+    ]
 
     metrics = collect_market_metrics(engine, td)
     mainlines, mainline_summary = compute_eastmoney_mainlines(engine, td, catalyst_themes=catalyst_themes)
@@ -1127,6 +1334,13 @@ def build_market_truth_snapshot(
         auction_snapshot=auction_snapshot,
         intraday_snapshot=intraday_snapshot,
     )
+    action_policy = evaluate_recommend_action_policy(
+        metrics,
+        sentiment=sentiment,
+        previous_truth=previous_truth,
+        recent_metrics=recent_metrics,
+        external_gate=ext_gate,
+    )
 
     observed_at = _now_shanghai().strftime("%Y-%m-%d %H:%M:%S")
     core_payload = {
@@ -1135,7 +1349,9 @@ def build_market_truth_snapshot(
         "trade_date": td,
         "observed_at": observed_at,
         "metrics": metrics,
+        "market_mood_score": action_policy["market_mood_score"],
         "sentiment": sentiment,
+        "action_policy": action_policy,
         "mainlines": mainlines,
         "mainline_summary": mainline_summary,
         "external_gate": ext_gate,

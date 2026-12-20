@@ -73,7 +73,13 @@ def _fmt_mainlines(mainlines: Sequence[Mapping[str, Any]], summary: str) -> list
 def _fmt_four_lanes(pool: Mapping[str, Any], *, include_auction: bool = False) -> list[str]:
     lanes = pool.get("lanes") or {}
     notes = pool.get("lane_notes") or {}
-    lines = ["### 四类策略池（统一读取市场真相层）"]
+    ed_lbl = "盘前版" if str(pool.get("edition") or "") == "premarket" else "盘后版"
+    cutoff = str(pool.get("data_cutoff_at") or "")
+    pol = pool.get("action_policy") or {}
+    act_lbl = str(pol.get("action_label") or "")
+    cap_txt = f"｜行动 `{act_lbl}` 总仓 `≤{pol.get('position_cap_pct', pool.get('position_cap_pct', 15))}%` 单票 `≤{pol.get('single_stock_cap_pct', pool.get('single_stock_cap_pct', 5))}%`" if act_lbl else ""
+    cutoff_txt = f" · 截止 `{cutoff}`" if cutoff else ""
+    lines = [f"### 唯一四赛道推荐池（{ed_lbl}{cutoff_txt}{cap_txt}）"]
     for key in ("short_term", "swing", "main_wave", "mainline"):
         name = LANE_META[key]["name"]
         items = list(lanes.get(key) or [])
@@ -87,8 +93,10 @@ def _fmt_four_lanes(pool: Mapping[str, Any], *, include_auction: bool = False) -
             if include_auction:
                 auc = f" · 竞价 `{it.get('auction_status')}`（{it.get('auction_note', '')}）"
             watch_tag = " [仅观察]" if it.get("watch_only") else ""
+            rr_txt = f" · 盈亏比 `{it.get('risk_reward_ratio')}:1`" if it.get("risk_reward_ratio") else ""
+            pm_tag = f" [{it['premarket_adjustment']}]" if it.get("premarket_adjustment") and it.get("premarket_adjustment") != "UNCHANGED" else ""
             lines.append(
-                f"  - `{it['stock_code']} {it['stock_name']}`{watch_tag} 收 `{it['close']}` ({it['change_pct']:+.1f}%) · {it['role']} · 禁追 `{it['no_chase_price']}` · 止损 `{it['hard_stop_price']}`{auc}"
+                f"  - `{it['stock_code']} {it['stock_name']}`{watch_tag}{pm_tag} 分 `{it.get('score', '-')}` 收 `{it['close']}` ({it['change_pct']:+.1f}%) · {it['role']} · 止损 `{it.get('stop_loss_price', it['hard_stop_price'])}`{rr_txt}{auc}"
             )
     return lines
 
@@ -217,11 +225,27 @@ def dispatch_battle_chain(
         return {"status": "UNAVAILABLE", "window": window, "reason": truth.get("reason", "truth_unavailable")}
 
     events = build_and_persist_event_stream(engine, truth, hours=24, persist=True)
-    pool = build_four_lane_pool(engine, truth, persist=True, force=force_refresh)
-    if window == "auction":
+    if window == "premarket" and not force_refresh:
+        # Directly reuse the 08:30 refreshed premarket edition (no recomputation in 08:45 briefing)
+        pool = load_action_pool(engine, trade_date=truth["trade_date"], edition="premarket")
+        if pool.get("status") != "READY":
+            pool = build_four_lane_pool(engine, truth, persist=True, force=False)
+    elif window == "auction":
+        pool = load_action_pool(engine, trade_date=truth["trade_date"], edition="auto")
+        if pool.get("status") != "READY":
+            pool = build_four_lane_pool(engine, truth, persist=True, force=force_refresh)
         pool = confirm_auction_pool(engine, pool, persist=True)
+    else:
+        pool = build_four_lane_pool(engine, truth, persist=True, force=force_refresh)
     scorecard = compute_four_lane_scorecard(engine, as_of_date=truth["trade_date"], persist=True) if window in {"review", "weekly"} else load_scorecard(engine)
     handoffs = evaluate_holding_handoffs(holdings, truth) if holdings else []
+    if window in {"review", "premarket"}:
+        # Precompute solo-cockpit persistent cache after close/premarket so web reads stay <300ms.
+        try:
+            from server.engine.solo_cockpit import build_solo_cockpit
+            build_solo_cockpit(engine, requested_date=None, _force=True)
+        except Exception:
+            pass
 
     rendered = render_battle_chain_markdown(
         window,

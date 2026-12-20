@@ -602,15 +602,15 @@ TASKS = [
         "task_type": "analysis_fast",
         "group_name": "系统管理",
         "script_path": "tools/run_ai_recommendation_premarket.py",
-        "script_args": "--top-n 80 --min-score 62 --json",
+        "script_args": "--top-n 8 --min-score 62 --json",
         "cron_time": ANALYSIS_FAST_CRON,
         "interval_minutes": 0,
         "enabled": 1,
         "sort_order": 90,
         "date_param": "",
         "description": (
-            "在22:20固定上海PIT截止之后，复算与Windows不可变upper证据"
-            "相同的有序Top80，再原子生成、验证并激活正式推荐票池。"
+            "在22:20固定上海PIT截止之后，按四类策略各取前N只（默认总计8只）"
+            "并结合market_truth统一情绪周期标注行动级别与仓位上限。"
         ),
     },
     {
@@ -729,17 +729,30 @@ TASKS = [
     },
     dict(QMT_MEMBERSHIP_SNAPSHOT_TASK),
     {
+        "task_name": "主推荐池盘前刷新(08:30)",
+        "task_type": "recommend_premarket_refresh",
+        "group_name": "智能分析",
+        "script_path": "tools/run_premarket_recommend_refresh.py",
+        "script_args": "--json",
+        "cron_time": "08:30",
+        "interval_minutes": 0,
+        "enabled": 1,
+        "sort_order": 92,
+        "date_param": "",
+        "description": "交易日08:30基于隔夜/周末消息与外盘对统一四赛道盘后池做严格零未来函数盘前复核，供08:45早报直接消费。",
+    },
+    {
         "task_name": "A股早报推送",
         "task_type": "news_daily",
         "group_name": "资讯公告",
         "script_path": "biz/early_briefing/generate.py",
         "script_args": "",
-        "cron_time": "08:30",
+        "cron_time": "08:45",
         "interval_minutes": 0,
         "enabled": 1,
         "sort_order": 93,
         "date_param": "",
-        "description": "工作日生成并严格投递早报；缺配置或企微未确认成功时任务失败并在当天补跑。",
+        "description": "工作日08:45直接复用08:30盘前刷新池生成并严格投递早报；缺配置或企微未确认成功时任务失败并在当天补跑。",
     },
     {
         "task_name": "盘后量化复盘",

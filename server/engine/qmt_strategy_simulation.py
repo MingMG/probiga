@@ -313,10 +313,12 @@ def _prepare_v2(engine: Any, target: str, decision_at: datetime) -> dict[str, An
         "rec_history": production.load_recommendation_history(engine, target, decision_at=decision_at),
         "failures": production.load_failure_features(engine, target, decision_at=decision_at),
     }
+    from server.engine.market_truth import compute_market_mood_score
+
     return _plain({
         "status": "READY", "reasons": [], "trade_date": target,
         "flow_date": flow_date, "hot_date": hot_date,
-        "market_mood_score": production.compute_market_mood(kline),
+        "market_mood_score": compute_market_mood_score(kline, trade_date=target),
         "frames": {key: frame.to_dict("records") for key, frame in frames.items()},
         "proofs": {
             "qmt_daily_input_window": kline.attrs.get("qmt_daily_input_window"),

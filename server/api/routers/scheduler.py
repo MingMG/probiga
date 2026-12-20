@@ -656,8 +656,10 @@ def recover_release_analysis(
         int(row.get("enabled") or 0) != 1
         or str(row.get("script_path") or "").replace("\\", "/")
         != "tools/run_ai_recommendation_premarket.py"
-        or str(row.get("script_args") or "").strip()
-        != "--top-n 80 --min-score 62 --json"
+        or re.fullmatch(
+            r"^--top-n\s+(?:[5-9]|[1-7]\d|80)\s+--min-score\s+62(?:\.0)?\s+--json$",
+            str(row.get("script_args") or "").strip(),
+        ) is None
     ):
         raise HTTPException(
             status_code=409,
@@ -742,10 +744,10 @@ def prepare_upper_limit_history(
         {"trade_date": trade_date},
     )
     codes = [str(row.get("stock_code") or "").zfill(6) for row in rows]
-    if len(codes) != 80 or len(set(codes)) != 80:
+    if not (1 <= len(codes) <= 80) or len(set(codes)) != len(codes):
         raise HTTPException(
             status_code=409,
-            detail="active strategy pool must contain exactly 80 distinct stocks",
+            detail="active strategy pool must contain 1..80 distinct stocks",
         )
     from server.common.eastmoney_upper_limit_history import (
         prepare_eastmoney_upper_limit_history,

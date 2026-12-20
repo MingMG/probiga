@@ -76,8 +76,8 @@ def _target_date(value: str) -> date:
 
 def _parse_codes(raw: str) -> list[str]:
     codes = sorted({item.strip() for item in re.split(r"[,\s]+", raw) if item.strip()})
-    if len(codes) != 80 or any(_CODE.fullmatch(code) is None for code in codes):
-        raise RuntimeError("DATA_BLOCKED: upper-limit capture requires exact 80 A-share codes")
+    if not (1 <= len(codes) <= 80) or any(_CODE.fullmatch(code) is None for code in codes):
+        raise RuntimeError("DATA_BLOCKED: upper-limit capture requires 1..80 A-share codes")
     return codes
 
 

@@ -15,7 +15,8 @@ from __future__ import annotations
 
 import json
 import uuid
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import text
@@ -27,6 +28,9 @@ KEY_ORDERS = "_gj_qmt_orders"
 KEY_TRIGGERS = "_gj_qmt_triggers"
 HEARTBEAT_STALE_SECONDS = 45
 _LAST_SEMI_SCAN_TS = 0.0
+# Safety redline: NEVER route unified strategy_four_lanes signals into auto/semi-auto buy execution
+# until the user explicitly reviews OOS & paper results and grants live-order authorization.
+UNIFIED_SIGNAL_AUTO_ORDER_FROZEN = True
 
 
 def _kv_get(conn, key: str, default: Any) -> Any:
@@ -42,25 +46,39 @@ def _kv_get(conn, key: str, default: Any) -> Any:
         return default
 
 
+def _json_default(obj: Any) -> Any:
+    if isinstance(obj, Decimal):
+        return float(obj)
+    if isinstance(obj, (datetime, date)):
+        return obj.isoformat()
+    return str(obj)
+
+
 def _kv_set(conn, key: str, value: Any, updated_by: str = "gj_live_broker") -> None:
-    payload = json.dumps(value, ensure_ascii=False)
-    conn.execute(
-        text(
-            """
-            INSERT INTO st_strategy_center_config
-                (strategy_key, enabled, base_weight, config_json, version, updated_by, updated_at)
-            VALUES
-                (:k, 0, 0, :j, 1, :ub, NOW())
-            ON DUPLICATE KEY UPDATE
-                enabled = 0,
-                config_json = VALUES(config_json),
-                version = version + 1,
-                updated_by = VALUES(updated_by),
-                updated_at = NOW()
-            """
-        ),
-        {"k": key, "j": payload, "ub": updated_by[:80]},
-    )
+    payload = json.dumps(value, ensure_ascii=False, default=_json_default)
+    now_dt = datetime.now().replace(microsecond=0)
+    exists = conn.execute(
+        text("SELECT 1 FROM st_strategy_center_config WHERE strategy_key = :k LIMIT 1"),
+        {"k": key},
+    ).scalar()
+    if exists:
+        conn.execute(
+            text(
+                "UPDATE st_strategy_center_config "
+                "SET enabled = 0, config_json = :j, version = version + 1, "
+                "updated_by = :ub, updated_at = :ts WHERE strategy_key = :k"
+            ),
+            {"k": key, "j": payload, "ub": updated_by[:80], "ts": now_dt},
+        )
+    else:
+        conn.execute(
+            text(
+                "INSERT INTO st_strategy_center_config "
+                "(strategy_key, enabled, base_weight, config_json, version, updated_by, updated_at) "
+                "VALUES (:k, 0, 0, :j, 1, :ub, :ts)"
+            ),
+            {"k": key, "j": payload, "ub": updated_by[:80], "ts": now_dt},
+        )
 
 
 def _default_config() -> dict[str, Any]:
@@ -470,57 +488,9 @@ def sync_from_bigqmt_bridge(
                         today_ordered_keys.add((code, "SELL"))
                         auto_added = True
 
-                # 2. Auto-BUY: 09:26~09:40 green auction light candidates
-                if 926 <= hhmm <= 940 and float(cash or 0) >= 1000:
-                    pb = cockpit.get("playbooks") or {}
-                    cands = list(pb.get("pullbacks") or []) + list(pb.get("dragons") or [])
-                    for x in cands:
-                        code = str(x.get("stock_code") or "")
-                        if code in pos_by_code or (code, "BUY") in today_ordered_keys:
-                            continue
-                        if str((x.get("auction_light") or {}).get("code") or "") != "GREEN":
-                            continue
-                        px = float(x.get("close") or 0)
-                        if px <= 0:
-                            continue
-                        rec_pct = float((x.get("atr_sizing") or {}).get("rec_pos_pct") or 10.0)
-                        budget = min(
-                            float(cash or 0) * 0.95,
-                            float(total_asset or 0) * (rec_pct / 100.0),
-                            float(cfg.get("max_single_order_yuan") or 20000.0),
-                        )
-                        qty = int(budget // (px * 100.0)) * 100
-                        if qty < 100:
-                            continue
-                        ok, _ = evaluate_order_risk_gate(
-                            live_switch_enabled=True, stock_code=code, side="BUY", quantity=qty, limit_price=px,
-                            max_single_order_yuan=float(cfg.get("max_single_order_yuan") or 20000.0),
-                            max_daily_buy_yuan=float(cfg.get("max_daily_buy_yuan") or 50000.0),
-                            today_buy_yuan=today_buy,
-                            max_daily_loss_pct=float(cfg.get("max_daily_loss_pct") or 2.0),
-                            current_drawdown_pct=dd_pct, has_recent_duplicate=False,
-                        )
-                        if ok:
-                            est = round(px * qty, 2)
-                            all_orders.insert(0, {
-                                "order_uid": uuid.uuid4().hex[:24],
-                                "stock_code": code,
-                                "stock_name": str(x.get("stock_name") or code)[:60],
-                                "side": "BUY",
-                                "price_type": "LATEST",
-                                "limit_price": round(px, 3),
-                                "quantity": qty,
-                                "est_amount": est,
-                                "source_track": "FULL_AUTO_SIGNAL",
-                                "status": "QUEUED",
-                                "broker_order_id": "",
-                                "broker_msg": "全自动09:26绿灯信号入队",
-                                "created_at": now_str,
-                                "updated_at": now_str,
-                            })
-                            today_buy += est
-                            today_ordered_keys.add((code, "BUY"))
-                            auto_added = True
+                # 2. Auto-BUY: FROZEN by safety redline (new unified signals MUST NOT auto-submit real orders)
+                if not UNIFIED_SIGNAL_AUTO_ORDER_FROZEN and 926 <= hhmm <= 940 and float(cash or 0) >= 1000:
+                    pass
 
                 if auto_added:
                     _kv_set(conn, KEY_ORDERS, all_orders[:100], updated_by="full_auto_engine")
@@ -691,43 +661,8 @@ def scan_live_triggers(
             newly_created.append(trig)
             seen_keys.add((code, "SELL"))
 
-        # 2. Track A/B 09:26 green auction light BUY triggers
-        cash = float(snap.get("cash") or 0)
-        total_asset = float(snap.get("total_asset") or 0)
-        pb = cockpit.get("playbooks") or {}
-        for track_label, items in (("TRACK_B", pb.get("pullbacks") or []), ("TRACK_A", pb.get("dragons") or [])):
-            for x in items:
-                code = str(x.get("stock_code") or "")[:6]
-                if not code or code in pos_by_code or (code, "BUY") in seen_keys:
-                    continue
-                if str((x.get("auction_light") or {}).get("code") or "") != "GREEN":
-                    continue
-                px = float(x.get("close") or 0)
-                if px <= 0:
-                    continue
-                rec_pct = float((x.get("atr_sizing") or {}).get("rec_pos_pct") or 10.0)
-                budget = min(
-                    max(cash * 0.95, 0.0),
-                    max(total_asset * (rec_pct / 100.0), px * 100.0),
-                    float(cfg.get("max_single_order_yuan") or 20000.0),
-                )
-                qty = max(100, int(budget // (px * 100.0)) * 100)
-                trig = {
-                    "trigger_uid": uuid.uuid4().hex[:20],
-                    "trade_date": today_str,
-                    "stock_code": code,
-                    "stock_name": str(x.get("stock_name") or code)[:60],
-                    "side": "BUY",
-                    "trigger_type": f"{track_label}_GREEN",
-                    "suggested_price": round(px, 3),
-                    "suggested_qty": qty,
-                    "reason": f"09:26 竞价绿灯达标（{x.get('trigger') or '弱转强/回踩确认'}）",
-                    "status": "PENDING_CONFIRM",
-                    "created_at": now_str,
-                }
-                existing.insert(0, trig)
-                newly_created.append(trig)
-                seen_keys.add((code, "BUY"))
+        # 2. Signal BUY triggers FROZEN by safety redline (real holdings stop-loss SELL alerts stay active)
+        # Do NOT generate auto/semi-auto BUY triggers from unified strategy_four_lanes signals until user authorizes.
 
         if newly_created:
             _kv_set(conn, KEY_TRIGGERS, existing[:60], updated_by="live_trigger_scan")

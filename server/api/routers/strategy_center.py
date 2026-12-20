@@ -2301,17 +2301,37 @@ def strategy_center_conflicts(trade_date: str = Query(default=""), limit: int = 
 def strategy_center_all_weather_alpha(
     trade_date: str | None = Query(default=None),
 ):
+    """Unified adapter: returns swing + main_wave lanes from the single MarketTruth -> FourLanes chain."""
     try:
-        from server.engine.all_weather_alpha import compute_all_weather_alpha
+        from server.common.battle_chain_delivery import load_unified_battle_bundle
 
-        return compute_all_weather_alpha(get_engine(), requested_date=trade_date)
+        bundle = load_unified_battle_bundle(get_engine(), trade_date=trade_date)
+        mt = bundle.get("market_truth") or {}
+        pool = bundle.get("action_pool") or {}
+        pol = mt.get("action_policy") or pool.get("action_policy") or {}
+        lanes = pool.get("lanes") or {}
+        cands = list(lanes.get("swing") or []) + list(lanes.get("main_wave") or [])
+        return {
+            "status": "ok" if bundle.get("status") == "READY" else "unavailable",
+            "trade_date": bundle.get("trade_date") or "",
+            "action": str(pol.get("action_level") or "LIGHT_TRIAL"),
+            "action_label": f"统一四赛道 · {pol.get('action_label') or '轻仓试错'}",
+            "regime": {
+                "cycle": (mt.get("sentiment") or {}).get("cycle"),
+                "action_level": pol.get("action_level"),
+                "position_cap_pct": pol.get("position_cap_pct"),
+                "single_stock_cap_pct": pol.get("single_stock_cap_pct"),
+            },
+            "candidates": cands,
+            "candidate_count": len(cands),
+        }
     except Exception as exc:
         return _safe_read_degraded(
             exc,
             operation="all_weather_alpha",
             trade_date=trade_date or "",
             action="UNAVAILABLE",
-            action_label="全天候双引擎暂不可用",
+            action_label="统一四赛道暂不可用",
             candidates=[],
             candidate_count=0,
         )
