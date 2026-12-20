@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import errno
 import hashlib
 import json
 import logging
@@ -12,7 +13,7 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict
-from typing import Any
+from typing import Any, Callable
 import uuid
 
 from fastapi import APIRouter, Body, Path, Query, Request
@@ -138,12 +139,12 @@ def _save_disk_snapshot(base_key: tuple[str, int], stamp: tuple[Any, ...] | None
         return
     try:
         path = _disk_snapshot_cache_path()
-        tmp = path.with_suffix(".json.tmp")
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
         data = jsonable_encoder({"stamp": list(stamp) if stamp is not None else None, "snapshot": snapshot})
         tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, path)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("strategy_center disk snapshot save failed: %s", type(exc).__name__)
 
 
 def _invalidate_snapshot_cache() -> None:
@@ -154,18 +155,71 @@ def _invalidate_snapshot_cache() -> None:
         path = _disk_snapshot_cache_path()
         if path.is_file():
             path.unlink()
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("strategy_center disk snapshot unlink failed: %s", type(exc).__name__)
+
+
+def _warmup_lock_path() -> FsPath:
+    return _disk_snapshot_cache_path().with_name("strategy-center-warmup.lock")
+
+
+def _acquire_warmup_lock() -> int | None:
+    """Acquire a non-blocking cross-process lock; returns fd or None when contended."""
+    lock_path = _warmup_lock_path()
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        if os.name == "posix":
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        elif os.name == "nt":
+            import msvcrt
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"\0")
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        return fd
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    except OSError as exc:
+        os.close(fd)
+        if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+            return None
+        raise
+
+
+def _release_warmup_lock(fd: int | None) -> None:
+    if fd is None:
+        return
+    try:
+        if os.name == "nt":
+            import msvcrt
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def _start_snapshot_refresh(
     base_key: tuple[str, int],
     stamp: tuple[Any, ...] | None,
+    *,
+    on_complete: Callable[[], None] | None = None,
 ) -> threading.Event:
     trade_date, limit = base_key
     with _SNAPSHOT_CACHE_LOCK:
         existing = _SNAPSHOT_INFLIGHT.get(base_key)
         if existing is not None:
+            if on_complete is not None:
+                on_complete()
             return existing
         done = threading.Event()
         _SNAPSHOT_INFLIGHT[base_key] = done
@@ -193,23 +247,62 @@ def _start_snapshot_refresh(
                 _save_disk_snapshot(base_key, stamp, snap_copy)
         except BaseException as exc:
             err = exc
+            logger.warning("strategy_center snapshot refresh failed: %s", type(exc).__name__)
         finally:
             with _SNAPSHOT_CACHE_LOCK:
                 _SNAPSHOT_INFLIGHT_RESULT[base_key] = (result, err)
                 _SNAPSHOT_INFLIGHT.pop(base_key, None)
             done.set()
+            if on_complete is not None:
+                on_complete()
 
-    threading.Thread(target=_worker, name="strategy_center_warmup", daemon=True).start()
+    try:
+        threading.Thread(target=_worker, name="strategy_center_warmup", daemon=True).start()
+    except Exception:
+        with _SNAPSHOT_CACHE_LOCK:
+            _SNAPSHOT_INFLIGHT.pop(base_key, None)
+        done.set()
+        if on_complete is not None:
+            on_complete()
+        raise
     return done
 
 
-def start_background_warmup() -> None:
+def start_background_warmup() -> bool:
     """Kick off a non-blocking background warmup for the default overview snapshot."""
+    lock_fd: int | None = None
+    handed_off = False
     try:
+        lock_fd = _acquire_warmup_lock()
+        if lock_fd is None:
+            logger.info("strategy_center background warmup skipped: locked by another worker")
+            return False
+        base_key = ("", 200)
         stamp = _snapshot_cache_stamp()
-        _start_snapshot_refresh(("", 200), stamp)
-    except Exception:
-        pass
+        disk_hit = _load_disk_snapshot(base_key)
+        if disk_hit is not None and stamp is not None and disk_hit[0] == stamp:
+            disk_stamp, disk_snap = disk_hit
+            ts = time.monotonic()
+            with _SNAPSHOT_CACHE_LOCK:
+                _LAST_GOOD_SNAPSHOT[base_key] = (ts, copy.deepcopy(disk_snap))
+                _SNAPSHOT_CACHE[(*base_key, disk_stamp)] = (ts, copy.deepcopy(disk_snap))
+            logger.info("strategy_center background warmup reused fresh disk snapshot")
+            return False
+        release_fd = lock_fd
+        handed_off = True
+        _start_snapshot_refresh(
+            base_key,
+            stamp,
+            on_complete=lambda: _release_warmup_lock(release_fd),
+        )
+        logger.info("strategy_center background warmup started pid=%s", os.getpid())
+        return True
+    except Exception as exc:
+        logger.warning("strategy_center background warmup failed: %s", type(exc).__name__)
+        return False
+    finally:
+        if lock_fd is not None and not handed_off:
+            _release_warmup_lock(lock_fd)
 
 
 def _snapshot_cache_stamp() -> tuple[Any, ...] | None:

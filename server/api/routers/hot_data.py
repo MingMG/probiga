@@ -4092,13 +4092,13 @@ def _resolve_sparkline_trade_date(requested: str) -> str:
     try:
         rows = _read_sql("SELECT MAX(snapshot_at) AS sa FROM sm_stock_current WHERE price > 0")
         latest_cur = str((rows[0] if rows else {}).get("sa") or "")[:10]
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("_resolve_sparkline_trade_date current lookup failed: %s", type(exc).__name__)
     try:
         rows = _read_sql("SELECT MAX(trade_date) AS td FROM sm_market_overview_daily WHERE total >= 3000")
         latest_kline = str((rows[0] if rows else {}).get("td") or "")[:10]
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("_resolve_sparkline_trade_date overview lookup failed: %s", type(exc).__name__)
     latest_avail = max((d for d in (latest_cur, latest_kline) if d), default="")
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", req):
         if not latest_avail or req <= latest_avail:
@@ -4112,8 +4112,8 @@ def _resolve_sparkline_trade_date(requested: str) -> str:
                     if latest_cur == req:
                         return req
                     return resolved
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("_resolve_sparkline_trade_date day lookup failed: %s", type(exc).__name__)
             return req
     return latest_avail or date.today().isoformat()
 
@@ -4176,8 +4176,8 @@ def stock_sparklines(
             for r in krows:
                 sc = str(r.get("stock_code") or "").zfill(6)
                 ref_map[sc] = dict(r)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("stock_sparklines stock kline ref failed: %s", type(exc).__name__)
         missing_ref = [k for k in stock_keys if k not in ref_map]
         if missing_ref:
             eph, e_params = _sql_in_params(missing_ref, "spe")
@@ -4197,8 +4197,8 @@ def stock_sparklines(
                 for r in erows:
                     sc = str(r.get("stock_code") or "").zfill(6)
                     ref_map[sc] = dict(r)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("stock_sparklines etf kline ref failed: %s", type(exc).__name__)
         try:
             crows = _read_sql(
                 f"SELECT stock_code, price, change_pct, snapshot_at FROM sm_stock_current WHERE price > 0 AND stock_code IN ({ph})",
@@ -4216,8 +4216,8 @@ def stock_sparklines(
                         cur["live_change_pct"] = float(chg)
                         if not cur.get("pre_close") and float(chg) > -99:
                             cur["pre_close"] = round(px / (1.0 + float(chg) / 100.0), 3)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("stock_sparklines current price ref failed: %s", type(exc).__name__)
 
     # 2. Query sm_stock_minute in batch for stock codes
     if stock_keys:
@@ -4296,8 +4296,8 @@ def stock_sparklines(
                         "times": tms,
                         "source": "sm_index_minute",
                     }
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("stock_sparklines index minute query failed: %s", type(exc).__name__)
 
     # 4. Concurrent bounded Eastmoney intraday fallback for live session / ETFs / indices missing DB minute bars
     missing_keys = [k for k in raw_keys if k not in items][:24]
@@ -4310,8 +4310,8 @@ def stock_sparklines(
             for key, series in fetched:
                 if series:
                     items[key] = series
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("stock_sparklines eastmoney fallback failed: %s", type(exc).__name__)
 
     # 5. Final 10-day close fallback for any stock still missing intraday points
     still_missing_stocks = [k for k in stock_keys if k not in items]
@@ -4356,8 +4356,8 @@ def stock_sparklines(
                         "times": tms,
                         "source": "sm_stock_kline_10d",
                     }
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("stock_sparklines stock daily_10d fallback failed: %s", type(exc).__name__)
         still_missing_etfs = [k for k in stock_keys if k not in items]
         if still_missing_etfs:
             eph2, ef_params = _sql_in_params(still_missing_etfs, "sfe")
@@ -4400,8 +4400,8 @@ def stock_sparklines(
                             "times": tms,
                             "source": "sm_etf_kline_10d",
                         }
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("stock_sparklines etf daily_10d fallback failed: %s", type(exc).__name__)
 
     # 5b. Final 10-day close fallback for any index still missing intraday points
     still_missing_indices = [k for k in index_keys if k not in items]
@@ -4454,8 +4454,8 @@ def stock_sparklines(
                         "times": tms,
                         "source": "sm_index_kline_10d",
                     }
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("stock_sparklines index daily_10d fallback failed: %s", type(exc).__name__)
 
     payload = {"trade_date": resolved_date, "items": items}
     _cache_set(cache_key, payload)
@@ -4485,16 +4485,16 @@ def hunter_watch(trade_date: str = Query(default=""), limit: int = Query(default
         )
         if rrows:
             run_summary = _json_safe_value(rrows[0])
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("hunter_watch run_summary query failed: %s", type(exc).__name__)
     latest_nonempty_date = ""
     try:
         lrows = _read_sql(
             "SELECT MAX(trade_date) AS pd FROM st_recommended_run_history WHERE status='done' AND passed > 0"
         )
         latest_nonempty_date = str((lrows[0] if lrows else {}).get("pd") or "")[:10]
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("hunter_watch latest_nonempty_date query failed: %s", type(exc).__name__)
     research_rows: list[dict] = []
     try:
         arows = _read_sql(
@@ -4531,8 +4531,8 @@ def hunter_watch(trade_date: str = Query(default=""), limit: int = Query(default
                 )
                 for kr in krows:
                     kline_map[str(kr.get("stock_code") or "").zfill(6)] = dict(kr)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("hunter_watch kline lookup failed: %s", type(exc).__name__)
         for r in arows:
             row = _json_safe_value(r)
             sc = str(row.get("stock_code") or "").zfill(6)
@@ -4541,8 +4541,8 @@ def hunter_watch(trade_date: str = Query(default=""), limit: int = Query(default
             row["change_pct"] = _json_safe_value(kr.get("change_pct"))
             row["amount"] = _json_safe_value(kr.get("amount"))
             research_rows.append(row)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("hunter_watch candidates query failed: %s", type(exc).__name__)
     return {
         "trade_date": target,
         "research_only": True,
@@ -6296,8 +6296,8 @@ def _resolve_weekly_strategy_anchor(today: date, now: datetime) -> date:
             last_s = sessions[-1]
             if last_s < today or (last_s == today and now.hour >= 15):
                 return today
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("_resolve_weekly_strategy_anchor calendar query failed: %s", type(exc).__name__)
     if today.weekday() >= 5:
         return today
     return today - timedelta(days=today.weekday() + 1)
@@ -6437,8 +6437,8 @@ def _sector_flow_disk_path(trade_date: str, level_key: str):
             preferred_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             if os.access(preferred_dir, os.W_OK):
                 return preferred_dir / f"{safe_date}_{safe_level}.json"
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("_sector_flow_disk_path preferred_dir probe failed: %s", type(exc).__name__)
     uid_suffix = getattr(os, "geteuid", lambda: os.getpid())()
     fallback_dir = Path(tempfile.gettempdir()) / f"probiga_sector_flow_cache_v1_{uid_suffix}"
     if os.path.lexists(fallback_dir) and fallback_dir.is_symlink():
@@ -6607,8 +6607,8 @@ def _store_sector_flow_cache(target: str, level_key: str, payload: dict) -> None
             tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
             os.replace(tmp_path, disk_path)
             tmp_path = None
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("_store_sector_flow_cache disk write failed: %s", type(exc).__name__)
         finally:
             if tmp_path is not None and tmp_path.exists():
                 try:
@@ -6699,8 +6699,8 @@ def daily_review_sector_flow_intraday(
                         while len(_SECTOR_FLOW_INTRADAY_CACHE) > 32:
                             _SECTOR_FLOW_INTRADAY_CACHE.popitem(last=False)
                     return disk_payload
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("daily_review_sector_flow_intraday disk cache read failed: %s", type(exc).__name__)
 
     job = _start_sector_flow_job(target, level_key, ind_type, force=force)
     if job.get("state") == "failed":
@@ -7311,8 +7311,8 @@ def _load_or_build_deduction(canonical_date: str, *, refresh: bool = False) -> t
                 cached_gen = str(meta.get("html_updated_at") or meta.get("committed_at") or "").replace("T", " ")
                 if not digest_gen or not cached_gen or digest_gen[:19] <= cached_gen[:19]:
                     return cached_plan, cached_html
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("_load_or_build_deduction cache check failed: %s", type(exc).__name__)
 
     data = collect_deduction_data(get_engine(), canonical_date)
     plan = build_deduction_plan(data)
@@ -9785,8 +9785,9 @@ def _parse_statement_table(raw_bytes: bytes, filename: str) -> list[dict[str, st
                         {cols[i]: ("" if pd.isna(v) else str(v).strip()) for i, v in enumerate(row)}
                         for row in df.itertuples(index=False, name=None)
                     ]
-        except Exception:
-            pass  # Brokers often export tab-separated GBK text with .xls extension
+        except Exception as exc:
+            # Brokers often export tab-separated GBK text with .xls extension
+            logger.debug("_parse_statement_table excel probe failed: %s", type(exc).__name__)
 
     text_body = ""
     for enc in ("utf-8-sig", "gb18030", "gbk", "utf-8"):
@@ -16678,8 +16679,8 @@ def _build_strategy_pool_evolution(trade_date: str = "", codes: str = "") -> dic
                     "source": "东财公告",
                     "detail_url": str(row.get("detail_url") or ""),
                 })
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("_build_strategy_pool_evolution notices query failed: %s", type(exc).__name__)
 
     # 2) 真实晚间财联社/东财快讯（仅匹配票池代码，绝不臆造）
     if code_list:
@@ -16714,8 +16715,8 @@ def _build_strategy_pool_evolution(trade_date: str = "", codes: str = "") -> dic
                         "source": str(row.get("source") or "快讯"),
                         "detail_url": "",
                     })
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("_build_strategy_pool_evolution news query failed: %s", type(exc).__name__)
 
     prio = {"drop": 0, "up": 1, "info": 2}
     evening_events.sort(key=lambda e: (prio.get(e["signal"], 9), e.get("time") or ""))
@@ -16765,8 +16766,8 @@ def _build_strategy_pool_evolution(trade_date: str = "", codes: str = "") -> dic
                 if strong
                 else f"已采集 {len(global_items)} 项外围快照（波动温和，均在 ±1.2% 以内）"
             )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("_build_strategy_pool_evolution global context failed: %s", type(exc).__name__)
 
     return {
         "trade_date": req_date,
