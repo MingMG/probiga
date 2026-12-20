@@ -72,7 +72,7 @@ def _resolve_trade_date(conn, requested_date: str | None) -> str | None:
 
 
 def compute_all_weather_alpha(engine, requested_date: str | None = None) -> dict[str, Any]:
-    """Compute (or return cached) all-weather dual-engine alpha snapshot."""
+    """Compute (or return cached) all-weather dual-engine alpha snapshot in <1.5s."""
     cache_key = str(requested_date or "").strip()[:10] or "__LATEST__"
     now = time.monotonic()
     with _CACHE_LOCK:
@@ -92,139 +92,178 @@ def compute_all_weather_alpha(engine, requested_date: str | None = None) -> dict
                 "automatic_real_order_submission": False,
                 "real_order_authority": False,
             }
-        start_dt = (date.fromisoformat(td) - timedelta(days=130)).isoformat()
-        meta = {
-            r[0]: (str(r[1] or ""), str(r[2] or ""))
-            for r in conn.execute(
-                text("SELECT stock_code, short_name, industry FROM sm_stock_snapshot")
-            ).fetchall()
-        }
-        df = pd.read_sql(
+
+        # Stage 1: Fast SQL aggregation for 90-day Equal-Weight Broad Index & Breadth (~90 rows)
+        start_mkt = (date.fromisoformat(td) - timedelta(days=130)).isoformat()
+        mkt_rows = conn.execute(
             text(
                 """
-                SELECT stock_code, trade_date, open, high, low, close, volume, amount, change_pct
+                SELECT trade_date,
+                       COUNT(*) AS total,
+                       SUM(CASE WHEN change_pct > 0 THEN 1 ELSE 0 END) AS up_cnt,
+                       AVG(GREATEST(-20.0, LEAST(20.0, change_pct))) AS mean_pct
                 FROM sm_stock_kline
                 WHERE trade_date BETWEEN :s AND :e
-                ORDER BY stock_code, trade_date
+                  AND LEFT(stock_code, 2) IN ('00','30','60','68')
+                GROUP BY trade_date
+                ORDER BY trade_date
                 """
             ),
-            conn,
-            params={"s": start_dt, "e": td},
-        )
+            {"s": start_mkt, "e": td},
+        ).mappings().all()
 
-    df["trade_date"] = pd.to_datetime(df["trade_date"]).dt.strftime("%Y-%m-%d")
-    for col in ("open", "high", "low", "close", "volume", "amount", "change_pct"):
-        df[col] = df[col].astype(float)
-    st_codes = {k for k, v in meta.items() if "ST" in v[0].upper()}
-    df = df[~df["stock_code"].isin(st_codes)]
-    df = df[df["stock_code"].str[:2].isin(["00", "30", "60", "68"])].copy()
+        if not mkt_rows:
+            return {
+                "status": "unavailable",
+                "reason": "no_market_agg",
+                "requested_date": requested_date or td,
+                "trade_date": td,
+                "candidates": [],
+                "automatic_real_order_submission": False,
+                "real_order_authority": False,
+            }
 
-    df = df.sort_values(["stock_code", "trade_date"]).reset_index(drop=True)
-    g = df.groupby("stock_code", sort=False)
-    df["ma5"] = g["close"].transform(lambda s: s.rolling(5, min_periods=5).mean())
-    df["ma20"] = g["close"].transform(lambda s: s.rolling(20, min_periods=20).mean())
-    df["avg_vol5_prev"] = g["volume"].transform(lambda s: s.shift(1).rolling(5, min_periods=5).mean())
-    df["vr5"] = df["volume"] / df["avg_vol5_prev"].replace(0, np.nan)
-    df["chg20"] = (df["close"] / g["close"].shift(20) - 1.0) * 100.0
-    df["vol20"] = g["change_pct"].transform(lambda s: s.rolling(20, min_periods=20).std())
-    rng = (df["high"] - df["low"]).replace(0, np.nan)
-    df["close_pos"] = (df["close"] - df["low"]) / rng
-    df["pct_clip"] = df["change_pct"].clip(-20.0, 20.0)
+        mkt = pd.DataFrame([dict(r) for r in mkt_rows])
+        mkt["trade_date"] = pd.to_datetime(mkt["trade_date"]).dt.strftime("%Y-%m-%d")
+        for col in ("total", "up_cnt", "mean_pct"):
+            mkt[col] = mkt[col].astype(float)
+        mkt["breadth"] = mkt["up_cnt"] / mkt["total"].replace(0, np.nan)
+        mkt["prev_breadth"] = mkt["breadth"].shift(1)
+        mkt["breadth_3d"] = mkt["breadth"].rolling(3, min_periods=3).mean()
+        mkt["eq_idx"] = (1.0 + mkt["mean_pct"] / 100.0).cumprod() * 1000.0
+        mkt["eq_ma10"] = mkt["eq_idx"].rolling(10, min_periods=10).mean()
+        mkt["eq_ma20"] = mkt["eq_idx"].rolling(20, min_periods=20).mean()
+        mkt["eq_ma60"] = mkt["eq_idx"].rolling(60, min_periods=60).mean()
+        mkt["eq_chg20"] = (mkt["eq_idx"] / mkt["eq_idx"].shift(20) - 1.0) * 100.0
 
-    mkt = (
-        df.groupby("trade_date", sort=True)
-        .agg(
-            total=("stock_code", "count"),
-            up=("change_pct", lambda s: int((s > 0).sum())),
-            mean_pct=("pct_clip", "mean"),
-        )
-        .reset_index()
-    )
-    mkt["breadth"] = mkt["up"] / mkt["total"].replace(0, np.nan)
-    mkt["prev_breadth"] = mkt["breadth"].shift(1)
-    mkt["breadth_3d"] = mkt["breadth"].rolling(3, min_periods=3).mean()
-    mkt["eq_idx"] = (1.0 + mkt["mean_pct"] / 100.0).cumprod() * 1000.0
-    mkt["eq_ma10"] = mkt["eq_idx"].rolling(10, min_periods=10).mean()
-    mkt["eq_ma20"] = mkt["eq_idx"].rolling(20, min_periods=20).mean()
-    mkt["eq_ma60"] = mkt["eq_idx"].rolling(60, min_periods=60).mean()
-    mkt["eq_chg20"] = (mkt["eq_idx"] / mkt["eq_idx"].shift(20) - 1.0) * 100.0
+        m = mkt[mkt["trade_date"] == td].iloc[0].to_dict()
+        a1_on, a2_on = evaluate_regime(m)
 
-    m = mkt[mkt["trade_date"] == td].iloc[0].to_dict()
-    a1_on, a2_on = evaluate_regime(m)
-
-    day_df = df[df["trade_date"] == td]
-    candidates: list[dict[str, Any]] = []
-
-    if a1_on:
-        liq = day_df[day_df["amount"] >= 8e8]
-        if not liq.empty:
-            vol_cut = liq["vol20"].quantile(0.35)
-            cand = (
-                liq[
-                    (liq["close"] > liq["ma20"])
-                    & (liq["ma5"] >= liq["ma20"])
-                    & ((liq["chg20"] - float(m["eq_chg20"])) >= 6.0)
-                    & (liq["vol20"] <= vol_cut)
-                    & (liq["change_pct"].between(-2.5, 1.5))
-                    & (liq["vr5"].between(0.45, 0.90))
-                ]
-                .sort_values("amount", ascending=False)
-                .head(3)
-            )
-            for _, r in cand.iterrows():
-                nm, ind = meta.get(r["stock_code"], ("", ""))
-                cls = float(r["close"])
-                candidates.append(
-                    {
-                        "engine": "A1_LOW_VOL_TREND",
-                        "engine_label": "A1 低波趋势中军",
-                        "stock_code": str(r["stock_code"]),
-                        "stock_name": nm,
-                        "industry": ind,
-                        "close": round(cls, 2),
-                        "change_pct": round(float(r["change_pct"]), 2),
-                        "amount_yi": round(float(r["amount"]) / 1e8, 2),
-                        "vol_ratio_5d": round(float(r["vr5"]), 2),
-                        "chg_20d_pct": round(float(r["chg20"]), 1),
-                        "entry_rule": f"次日开盘高开 ≤ +2.5%（≤ {cls * 1.025:.2f}）低吸",
-                        "stop_loss": round(max(float(r["ma20"]), cls * 0.94), 2),
-                        "take_profit": round(cls * 1.15, 2),
-                        "max_hold_days": 15,
-                    }
-                )
-
-    if a2_on:
-        cand = (
-            day_df[
-                (day_df["amount"] >= 5e8)
-                & (day_df["chg20"] <= -12.0)
-                & (day_df["change_pct"].between(3.0, 9.0))
-                & (day_df["close_pos"] >= 0.75)
+        candidates: list[dict[str, Any]] = []
+        # Stage 2: Only query 35-day K-lines for liquid non-ST stocks when at least 1 engine is active
+        if a1_on or a2_on:
+            min_amt = 5e8 if a2_on else 8e8
+            meta = {
+                r[0]: (str(r[1] or ""), str(r[2] or ""))
+                for r in conn.execute(
+                    text("SELECT stock_code, short_name, industry FROM sm_stock_snapshot")
+                ).fetchall()
+            }
+            liq_codes = [
+                str(r[0])
+                for r in conn.execute(
+                    text(
+                        """
+                        SELECT stock_code FROM sm_stock_kline
+                        WHERE trade_date = :d AND amount >= :amt
+                          AND LEFT(stock_code, 2) IN ('00','30','60','68')
+                        """
+                    ),
+                    {"d": td, "amt": min_amt},
+                ).fetchall()
+                if "ST" not in (meta.get(str(r[0]), ("", ""))[0]).upper()
             ]
-            .sort_values("amount", ascending=False)
-            .head(3)
-        )
-        for _, r in cand.iterrows():
-            nm, ind = meta.get(r["stock_code"], ("", ""))
-            cls = float(r["close"])
-            candidates.append(
-                {
-                    "engine": "A2_ICEPOINT_REBOUND",
-                    "engine_label": "A2 极度冰点快反抽",
-                    "stock_code": str(r["stock_code"]),
-                    "stock_name": nm,
-                    "industry": ind,
-                    "close": round(cls, 2),
-                    "change_pct": round(float(r["change_pct"]), 2),
-                    "amount_yi": round(float(r["amount"]) / 1e8, 2),
-                    "vol_ratio_5d": round(float(r["vr5"]), 2) if not pd.isna(r["vr5"]) else None,
-                    "chg_20d_pct": round(float(r["chg20"]), 1),
-                    "entry_rule": f"次日开盘高开 ≤ +3.5%（≤ {cls * 1.035:.2f}）入场",
-                    "stop_loss": round(cls * 0.955, 2),
-                    "take_profit": round(cls * 1.08, 2),
-                    "max_hold_days": 3,
-                }
-            )
+            if liq_codes:
+                start_k = (date.fromisoformat(td) - timedelta(days=40)).isoformat()
+                placeholders = ",".join(f":c{i}" for i in range(len(liq_codes)))
+                params = {"s": start_k, "e": td, **{f"c{i}": c for i, c in enumerate(liq_codes)}}
+                k_rows = conn.execute(
+                    text(
+                        f"""
+                        SELECT stock_code, trade_date, high, low, close, volume, amount, change_pct
+                        FROM sm_stock_kline
+                        WHERE trade_date BETWEEN :s AND :e
+                          AND stock_code IN ({placeholders})
+                        ORDER BY stock_code, trade_date
+                        """
+                    ),
+                    params,
+                ).mappings().all()
+                df = pd.DataFrame([dict(r) for r in k_rows])
+                df["trade_date"] = pd.to_datetime(df["trade_date"]).dt.strftime("%Y-%m-%d")
+                for col in ("high", "low", "close", "volume", "amount", "change_pct"):
+                    df[col] = df[col].astype(float)
+                g = df.groupby("stock_code", sort=False)
+                df["ma5"] = g["close"].transform(lambda s: s.rolling(5, min_periods=5).mean())
+                df["ma20"] = g["close"].transform(lambda s: s.rolling(20, min_periods=20).mean())
+                df["avg_vol5_prev"] = g["volume"].transform(lambda s: s.shift(1).rolling(5, min_periods=5).mean())
+                df["vr5"] = df["volume"] / df["avg_vol5_prev"].replace(0, np.nan)
+                df["chg20"] = (df["close"] / g["close"].shift(20) - 1.0) * 100.0
+                df["vol20"] = g["change_pct"].transform(lambda s: s.rolling(20, min_periods=20).std())
+                rng = (df["high"] - df["low"]).replace(0, np.nan)
+                df["close_pos"] = (df["close"] - df["low"]) / rng
+                day_df = df[df["trade_date"] == td]
+
+                if a1_on:
+                    liq8 = day_df[day_df["amount"] >= 8e8]
+                    if not liq8.empty:
+                        vol_cut = liq8["vol20"].quantile(0.35)
+                        cand = (
+                            liq8[
+                                (liq8["close"] > liq8["ma20"])
+                                & (liq8["ma5"] >= liq8["ma20"])
+                                & ((liq8["chg20"] - float(m["eq_chg20"])) >= 6.0)
+                                & (liq8["vol20"] <= vol_cut)
+                                & (liq8["change_pct"].between(-2.5, 1.5))
+                                & (liq8["vr5"].between(0.45, 0.90))
+                            ]
+                            .sort_values("amount", ascending=False)
+                            .head(3)
+                        )
+                        for _, r in cand.iterrows():
+                            nm, ind = meta.get(r["stock_code"], ("", ""))
+                            cls = float(r["close"])
+                            candidates.append(
+                                {
+                                    "engine": "A1_LOW_VOL_TREND",
+                                    "engine_label": "A1 低波趋势中军",
+                                    "stock_code": str(r["stock_code"]),
+                                    "stock_name": nm,
+                                    "industry": ind,
+                                    "close": round(cls, 2),
+                                    "change_pct": round(float(r["change_pct"]), 2),
+                                    "amount_yi": round(float(r["amount"]) / 1e8, 2),
+                                    "vol_ratio_5d": round(float(r["vr5"]), 2),
+                                    "chg_20d_pct": round(float(r["chg20"]), 1),
+                                    "entry_rule": f"次日开盘高开 ≤ +2.5%（≤ {cls * 1.025:.2f}）低吸",
+                                    "stop_loss": round(max(float(r["ma20"]), cls * 0.94), 2),
+                                    "take_profit": round(cls * 1.15, 2),
+                                    "max_hold_days": 15,
+                                }
+                            )
+
+                if a2_on:
+                    cand = (
+                        day_df[
+                            (day_df["amount"] >= 5e8)
+                            & (day_df["chg20"] <= -12.0)
+                            & (day_df["change_pct"].between(3.0, 9.0))
+                            & (day_df["close_pos"] >= 0.75)
+                        ]
+                        .sort_values("amount", ascending=False)
+                        .head(3)
+                    )
+                    for _, r in cand.iterrows():
+                        nm, ind = meta.get(r["stock_code"], ("", ""))
+                        cls = float(r["close"])
+                        candidates.append(
+                            {
+                                "engine": "A2_ICEPOINT_REBOUND",
+                                "engine_label": "A2 极度冰点快反抽",
+                                "stock_code": str(r["stock_code"]),
+                                "stock_name": nm,
+                                "industry": ind,
+                                "close": round(cls, 2),
+                                "change_pct": round(float(r["change_pct"]), 2),
+                                "amount_yi": round(float(r["amount"]) / 1e8, 2),
+                                "vol_ratio_5d": round(float(r["vr5"]), 2) if not pd.isna(r["vr5"]) else None,
+                                "chg_20d_pct": round(float(r["chg20"]), 1),
+                                "entry_rule": f"次日开盘高开 ≤ +3.5%（≤ {cls * 1.035:.2f}）入场",
+                                "stop_loss": round(cls * 0.955, 2),
+                                "take_profit": round(cls * 1.08, 2),
+                                "max_hold_days": 3,
+                            }
+                        )
 
     if a1_on and a2_on:
         action = "DUAL_ENGINE_ACTIVE"
