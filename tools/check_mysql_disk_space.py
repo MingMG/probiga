@@ -157,7 +157,7 @@ def collect_mysql_table_stats(engine: Engine, *, top_n: int = 15) -> dict[str, A
         schema_rows = conn.execute(
             text(
                 """
-                SELECT table_schema,
+                SELECT table_schema AS schema_name,
                        ROUND(SUM(data_length + index_length) / 1024 / 1024 / 1024, 3) AS total_gb
                   FROM information_schema.tables
                  WHERE table_schema NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')
@@ -165,13 +165,15 @@ def collect_mysql_table_stats(engine: Engine, *, top_n: int = 15) -> dict[str, A
                  ORDER BY total_gb DESC
                 """
             )
-        ).mappings().all()
+        ).fetchall()
         for row in schema_rows:
-            schemas[str(row["table_schema"])] = _round3(float(row["total_gb"] or 0.0))
+            schemas[str(row[0])] = _round3(float(row[1] or 0.0))
         table_rows = conn.execute(
             text(
                 f"""
-                SELECT table_schema, table_name, table_rows,
+                SELECT table_schema AS schema_name,
+                       table_name AS tbl_name,
+                       table_rows AS row_count,
                        ROUND((data_length + index_length) / 1024 / 1024 / 1024, 3) AS total_gb
                   FROM information_schema.tables
                  WHERE table_schema NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')
@@ -179,14 +181,14 @@ def collect_mysql_table_stats(engine: Engine, *, top_n: int = 15) -> dict[str, A
                  LIMIT {int(max(1, top_n))}
                 """
             )
-        ).mappings().all()
+        ).fetchall()
         for row in table_rows:
             top_tables.append(
                 {
-                    "schema": str(row["table_schema"]),
-                    "table": str(row["table_name"]),
-                    "rows": int(row["table_rows"] or 0),
-                    "total_gb": _round3(float(row["total_gb"] or 0.0)),
+                    "schema": str(row[0]),
+                    "table": str(row[1]),
+                    "rows": int(row[2] or 0),
+                    "total_gb": _round3(float(row[3] or 0.0)),
                 }
             )
     return {
