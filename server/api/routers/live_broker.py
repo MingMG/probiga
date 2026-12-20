@@ -3,10 +3,19 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Path
+import secrets
+
+from fastapi import APIRouter, Depends, HTTPException, Path, Request
 from pydantic import BaseModel, Field
 
+from server.api.admin_auth import (
+    ADMIN_BEARER_SCHEME,
+    ADMIN_SESSION_COOKIE,
+    ADMIN_TOKEN_HEADER,
+    verify_operator_session_cookie,
+)
 from server.api.routers._engine import get_engine
+from server.common.config import get_admin_auth_config, get_ai_bridge_config
 from server.engine.gj_live_broker import (
     ack_bridge_order,
     cancel_queued_order,
@@ -19,7 +28,60 @@ from server.engine.gj_live_broker import (
     update_live_broker_switch,
 )
 
+BRIDGE_TOKEN_HEADER = "X-ProBigA-Bridge-Token"
 router = APIRouter(prefix="/live-broker", tags=["live-broker"])
+
+
+def _extract_bearer(request: Request) -> str:
+    authorization = request.headers.get("Authorization", "").strip()
+    scheme, _, token = authorization.partition(" ")
+    if scheme.lower() == ADMIN_BEARER_SCHEME.lower() and token.strip():
+        return token.strip()
+    return ""
+
+
+def _require_live_broker_operator(request: Request) -> None:
+    """Enforce operator authentication on live-broker control routes unconditionally."""
+    expected = str(get_admin_auth_config().get("token") or "").strip()
+    if not expected:
+        raise HTTPException(
+            status_code=503,
+            detail="PROBIGA_ADMIN_TOKEN is required for /api/live-broker/* endpoints.",
+        )
+    supplied = request.headers.get(ADMIN_TOKEN_HEADER, "").strip() or _extract_bearer(request)
+    if supplied and secrets.compare_digest(supplied, expected):
+        return
+    cookie_value = request.cookies.get(ADMIN_SESSION_COOKIE, "")
+    if verify_operator_session_cookie(cookie_value, expected):
+        return
+    raise HTTPException(
+        status_code=401,
+        detail="A valid operator token or session is required for /api/live-broker/*.",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+def _require_live_broker_bridge(request: Request) -> None:
+    """Enforce bridge or operator token on Big-QMT Windows relay endpoints unconditionally."""
+    bridge_expected = str(get_ai_bridge_config().get("token") or "").strip()
+    admin_expected = str(get_admin_auth_config().get("token") or "").strip()
+    if not bridge_expected and not admin_expected:
+        raise HTTPException(
+            status_code=503,
+            detail="PROBIGA_AI_BRIDGE_TOKEN or PROBIGA_ADMIN_TOKEN is required for bridge endpoints.",
+        )
+    bearer = _extract_bearer(request)
+    bridge_supplied = request.headers.get(BRIDGE_TOKEN_HEADER, "").strip() or bearer
+    if bridge_expected and bridge_supplied and secrets.compare_digest(bridge_supplied, bridge_expected):
+        return
+    admin_supplied = request.headers.get(ADMIN_TOKEN_HEADER, "").strip() or bearer
+    if admin_expected and admin_supplied and secrets.compare_digest(admin_supplied, admin_expected):
+        return
+    raise HTTPException(
+        status_code=401,
+        detail="A valid bridge or operator token is required for /api/live-broker/bridge/*.",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
 
 
 class LiveSwitchPayload(BaseModel):
@@ -40,12 +102,12 @@ class SemiAutoOrderPayload(BaseModel):
     source_track: str = Field(default="COCKPIT")
 
 
-@router.get("/status")
+@router.get("/status", dependencies=[Depends(_require_live_broker_operator)])
 def live_broker_status():
     return get_live_broker_status(get_engine())
 
 
-@router.post("/switch")
+@router.post("/switch", dependencies=[Depends(_require_live_broker_operator)])
 def live_broker_switch(payload: LiveSwitchPayload):
     return update_live_broker_switch(
         get_engine(),
@@ -57,7 +119,7 @@ def live_broker_switch(payload: LiveSwitchPayload):
     )
 
 
-@router.post("/order")
+@router.post("/order", dependencies=[Depends(_require_live_broker_operator)])
 def live_broker_order(payload: SemiAutoOrderPayload):
     return submit_semi_auto_order(
         get_engine(),
@@ -71,7 +133,7 @@ def live_broker_order(payload: SemiAutoOrderPayload):
     )
 
 
-@router.post("/order/{order_uid}/cancel")
+@router.post("/order/{order_uid}/cancel", dependencies=[Depends(_require_live_broker_operator)])
 def live_broker_cancel(order_uid: str = Path(..., min_length=8, max_length=40)):
     return cancel_queued_order(get_engine(), order_uid)
 
@@ -94,7 +156,7 @@ class BridgeOrderAckPayload(BaseModel):
     broker_msg: str = Field(default="")
 
 
-@router.post("/bridge/sync")
+@router.post("/bridge/sync", dependencies=[Depends(_require_live_broker_bridge)])
 def live_broker_bridge_sync(payload: BridgeSyncPayload):
     return sync_from_bigqmt_bridge(
         get_engine(),
@@ -109,7 +171,7 @@ def live_broker_bridge_sync(payload: BridgeSyncPayload):
     )
 
 
-@router.post("/bridge/order-ack")
+@router.post("/bridge/order-ack", dependencies=[Depends(_require_live_broker_bridge)])
 def live_broker_bridge_ack(payload: BridgeOrderAckPayload):
     return ack_bridge_order(
         get_engine(),
@@ -120,16 +182,16 @@ def live_broker_bridge_ack(payload: BridgeOrderAckPayload):
     )
 
 
-@router.post("/triggers/scan")
+@router.post("/triggers/scan", dependencies=[Depends(_require_live_broker_operator)])
 def live_broker_scan_triggers(notify_wecom: bool = False):
     return scan_live_triggers(get_engine(), notify_wecom=notify_wecom)
 
 
-@router.post("/triggers/{trigger_uid}/confirm")
+@router.post("/triggers/{trigger_uid}/confirm", dependencies=[Depends(_require_live_broker_operator)])
 def live_broker_confirm_trigger(trigger_uid: str = Path(..., min_length=8, max_length=40)):
     return confirm_live_trigger(get_engine(), trigger_uid)
 
 
-@router.post("/triggers/{trigger_uid}/dismiss")
+@router.post("/triggers/{trigger_uid}/dismiss", dependencies=[Depends(_require_live_broker_operator)])
 def live_broker_dismiss_trigger(trigger_uid: str = Path(..., min_length=8, max_length=40)):
     return dismiss_live_trigger(get_engine(), trigger_uid)

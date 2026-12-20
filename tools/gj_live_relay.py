@@ -9,9 +9,34 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 import sys
 import time
 import urllib.request
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_env_defaults() -> None:
+    env_path = ROOT / ".env"
+    if not env_path.is_file():
+        return
+    try:
+        content = env_path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return
+    for raw in content.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip().strip('"').strip("'")
+        if key:
+            os.environ.setdefault(key, val)
+
+
+_load_env_defaults()
 
 IPC_DIR = r"D:\国金证券QMT交易端\userdata\probiga_live_broker"
 STATE_OUT_PATH = os.path.join(IPC_DIR, "state_out.json")
@@ -23,12 +48,23 @@ STALE_STATE_SEC = 90
 _SENT_ACKS: set[str] = set()
 
 
+def _auth_headers() -> dict[str, str]:
+    headers = {"Content-Type": "application/json"}
+    bridge_token = os.environ.get("PROBIGA_AI_BRIDGE_TOKEN", "").strip()
+    if bridge_token:
+        headers["X-ProBigA-Bridge-Token"] = bridge_token
+    admin_token = os.environ.get("PROBIGA_ADMIN_TOKEN", "").strip()
+    if admin_token:
+        headers["X-ProBigA-Admin-Token"] = admin_token
+    return headers
+
+
 def _post_json(url: str, payload: dict, timeout: int = 10) -> dict:
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
         url,
         data=data,
-        headers={"Content-Type": "application/json"},
+        headers=_auth_headers(),
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
