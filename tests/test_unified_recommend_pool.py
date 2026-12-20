@@ -472,3 +472,203 @@ def test_volume_price_hard_veto_and_good_tags():
     st_map = {it["stock_code"]: (it["auction_status"], it.get("auction_reason_code")) for it in confirmed["flat_items"]}
     assert st_map["600101"] == ("INVALIDATED", "LOW_VOL_FAKE_HIGH")
     assert st_map["600104"] == ("INVALIDATED", "NUCLEAR_VOLUME_DUMP")
+
+
+def test_bug1_guojin_real_etf_pnl_honest_diagnosis_and_cool_off():
+    """Bug 1 regression: 588000 (-19.28%) must NEVER report +0.0% profit; triggers EXIT_STOP & cool_off_guard."""
+    from server.common.battle_chain_delivery import (
+        build_cash_strategy,
+        build_cool_off_guard,
+        build_daily_playbook_and_postmortem,
+    )
+    from server.engine.gj_live_broker import KEY_ORDERS, KEY_SNAPSHOT, _kv_set
+    from server.engine.strategy_four_lanes import evaluate_holding_handoffs
+
+    engine = _sqlite_db()
+    with engine.begin() as conn:
+        _kv_set(conn, KEY_SNAPSHOT, {
+            "positions": [{
+                "stock_code": "588000", "stock_name": "科创50ETF华夏",
+                "qty": 600, "can_use_qty": 600, "avg_price": 1.754,
+                "market_value": 849.6, "pnl_pct": -19.28,
+            }],
+        })
+        _kv_set(conn, KEY_ORDERS, [
+            {"realized_pnl_pct": -2.1}, {"realized_pnl_pct": -1.5}, {"realized_pnl_pct": -3.2},
+        ])
+
+    mt = {
+        "trade_date": "2026-12-18",
+        "metrics": {"up_coverage_pct": 30.0, "return_median_pct": -0.61},
+        "sentiment": {"cycle": "EBB", "label": "退潮防守期"},
+        "action_policy": {"action_level": "LIGHT_TRIAL", "action_label": "轻仓试错（防守）", "position_cap_pct": 15, "single_stock_cap_pct": 5, "is_defensive": True},
+        "style_switch_facts": {"rotation_chaos": True, "huddle_collapse": False},
+        "mainlines": [],
+    }
+    pool = {"flat_items": [], "lanes": {k: [] for k in LANE_ORDER}, "action_policy": mt["action_policy"]}
+    pb = build_daily_playbook_and_postmortem(engine, mt, pool, persist=False)
+    hd = pb["real_holdings_diagnosis"]
+    assert len(hd) == 1
+    assert hd[0]["stock_code"] == "588000"
+    assert hd[0]["pnl_pct"] == -19.28
+    assert hd[0]["close"] == 1.416  # 849.6 / 600, NEVER cost_price 1.754!
+    assert hd[0]["verdict"] == "EXIT_STOP"
+    assert "浮盈" not in hd[0]["advice"] and "严禁补仓" in hd[0]["advice"]
+
+    # First-class cash strategy & cool-off guard
+    cs = build_cash_strategy(engine, mt, pool)
+    assert cs["active"] is True and "空仓休息" in cs["label"]
+    cog = build_cool_off_guard(engine)
+    assert cog["triggered"] is True and cog["cap_pct"] == 10 and cog["consecutive_losses"] == 3
+
+    # Detail 3: Logic-broken early cut BEFORE -8% hard stop (at -2.0% loss, broke MA5 with volume & outflow while still above MA10!)
+    hf = evaluate_holding_handoffs(
+        [{"stock_code": "600111", "stock_name": "逻辑证伪票", "lane": "swing", "close": 10.0, "ma5": 10.3, "ma10": 9.95, "ma20": 9.7, "pnl_pct": -2.0, "vol_ratio_5d": 1.6, "main_net_inflow": -3e7, "change_pct": -2.5}],
+        {"mainlines": [], "style_switch_facts": {"huddle_collapse": False}},
+    )
+    assert hf[0]["to_lane"] == "EARLY_CUT" and "逻辑证伪" in hf[0]["rule"]
+
+
+def test_bug2_and_anti_trap_lifting_sector_cap_execution_plan(monkeypatch):
+    """Bug 2 + Details 1,2,4,5: VERIFIED_ACTIVE when total>0, lifting exclusion/warning, sector cap<=3, execution_plan."""
+    from server.api.routers import hot_data as hd_router
+
+    pol = {
+        "action_level": "EXECUTABLE", "action_label": "可执行",
+        "position_cap_pct": 60, "single_stock_cap_pct": 15, "is_defensive": False,
+        "active_styles": ["short_term", "swing"], "dormant_styles": ["main_wave", "mainline"],
+        "market_mood_score": 65.0,
+    }
+    rows = []
+    # 5 identical-industry stocks (半导体) + 2 other-industry stocks (医药) + 1 huge unlock + 1 warn unlock + 1 anomaly
+    for i in range(1, 9):
+        ind = "半导体" if i <= 5 else "医药"
+        rows.append({
+            "stock_code": f"6002{i:02d}", "short_name": f"测试{i}", "industry": ind,
+            "open": 10.0, "high": 10.4, "low": 9.95, "close": 10.35, "change_pct": 3.5,
+            "amount": float(3e8 + i * 2e7), "turnover_ratio": 4.5,
+            "ma5": 10.0, "ma10": 9.8, "ma20": 9.5, "ma60": 9.0,
+            "amount_ma5": 2e8, "amount_ma20": 1.8e8, "amount_ratio_5": 1.5,
+            "pct_5": 4.0, "pct_10": 82.0 if i == 7 else 6.0,
+            "volatility_20": 2.2, "high_20": 10.5, "high_60": 10.8, "low_20": 9.2,
+            "main_net_inflow": 4e7, "flow_5d": 1e8, "flow_20d": 1.8e8, "zt_5d": 1.0,
+        })
+    lift_map = {
+        "600201": {"lift_date": "2027-01-05", "ratio_pct": 8.5, "amount_yi": 12.0},  # Huge unlock -> hard excluded!
+        "600206": {"lift_date": "2027-01-10", "ratio_pct": 2.1, "amount_yi": 1.5},   # Moderate unlock -> warning flag
+    }
+    res = score_four_lanes_frame(
+        pd.DataFrame(rows), action_policy=pol, trade_date="2026-12-18",
+        top_n=8, lifting_risk_map=lift_map, min_quality_score=60.0, max_per_sector=3,
+    )
+    items = res["flat_items"]
+    codes_out = [x["stock_code"] for x in items]
+    assert "600201" not in codes_out  # Huge unlock hard excluded!
+    assert sum(1 for x in items if x["industry"] == "半导体") <= 3  # Anti fake-diversification cap!
+    by_code = {x["stock_code"]: x for x in items}
+    assert by_code["600206"]["lifting_risk"]["has_risk"] is True
+    assert by_code["600207"]["regulatory_anomaly_risk"]["has_risk"] is True
+    ep = items[0]["execution_plan"]
+    assert "限价" in ep["buy_order_style"] and "对手价" in ep["stop_order_style"]
+    assert ep["probe_tranche_pct"] == 7.5 and len(ep["time_windows"]) == 3
+
+    # Bug 2: recommended_stocks API overwrites stale VERIFIED_EMPTY -> VERIFIED_ACTIVE when unified pool has items
+    engine = _sqlite_db()
+    monkeypatch.setattr(hd_router, "get_engine", lambda: engine)
+    monkeypatch.setattr(hd_router, "_cache_get", lambda k: None)
+    monkeypatch.setattr(hd_router, "_cache_set", lambda k, v: None)
+    monkeypatch.setattr(
+        hd_router,
+        "_recommended_stocks_v2",
+        lambda *a, **kw: {"date": "2026-12-18", "data": [], "total": 0, "publication_status": "VERIFIED_EMPTY", "note": "verified empty recommendation pool"},
+    )
+    monkeypatch.setattr(
+        "server.engine.strategy_four_lanes.load_action_pool",
+        lambda eng, trade_date=None, edition="auto": {
+            "status": "READY", "edition": "post_close", "stage": "PRE_AUCTION_WATCH",
+            "trade_date": "2026-12-18", "data_cutoff_at": "2026-12-18 15:00:00",
+            "action_policy": pol, "flat_items": items[:2], "lanes": res["lanes"],
+            "sector_concentration_cap_pct": 20, "intraday_time_windows": ep["time_windows"],
+        },
+    )
+    out = hd_router.recommended_stocks(
+        trade_date="2026-12-18",
+        strategy="",
+        signal_status="",
+        start_date="",
+        end_date="",
+        edition="auto",
+        prefer_latest=False,
+        expected_run_uid="",
+        expected_build_sha="",
+        expected_pool_sha256="",
+    )
+    assert out["total"] == 2
+    assert out["publication_status"] == "VERIFIED_ACTIVE"
+    assert "VERIFIED_EMPTY" not in out["note"] and out["freshness"]["is_empty"] is False
+
+
+def test_item7_black_history_hard_veto_and_item8_global_panorama():
+    """Item 7 (tiered 180d fatal veto / 365d flaw warning / >365d cleared) + Item 8 (domestic + global A-share mapping)."""
+    from server.engine.market_events import build_global_macro_panorama, classify_event_item
+    from server.engine.strategy_four_lanes import _fetch_universe_frame, score_four_lanes_frame
+
+    engine = _sqlite_db()
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE st_mine_clearance_tdx (id INTEGER PRIMARY KEY, stock_code VARCHAR(16), short_name VARCHAR(64), score REAL, f_type VARCHAR(64), reason TEXT, etl_sync_at DATETIME)"))
+        conn.execute(text("CREATE TABLE st_external_market_context (id INTEGER PRIMARY KEY, symbol VARCHAR(64), display_name VARCHAR(64), price REAL, change_pct REAL, market_time DATETIME, captured_at DATETIME, availability VARCHAR(32))"))
+        conn.execute(text("INSERT INTO si_trade_calendar VALUES ('2026-12-18', 1)"))
+        for sc, nm in [
+            ("600301", "立案高危股"),
+            ("600302", "正常审计股"),
+            ("600303", "扫雷极危股"),
+            ("600304", "近1年瑕疵股"),
+            ("600305", "超1年洗白股"),
+        ]:
+            conn.execute(text("INSERT INTO sm_stock_kline VALUES (:c, '2026-12-18', 1, 0, 10, 10.3, 9.9, 10.2, 10.0, 2.0, 1000000, 200000000)"), {"c": sc})
+            conn.execute(text("INSERT INTO sm_stock_snapshot (stock_code, short_name, industry) VALUES (:c, :n, '科技')"), {"c": sc, "n": nm})
+        # Tier 1 (<=180d unresolved fatal): 600301 立案调查 -> hard veto!
+        conn.execute(text("INSERT INTO si_notice_eastmoney (stock_code, title, notice_date) VALUES ('600301', '关于收到中国证监会《立案告知书》的公告', '2026-09-10')"))
+        # Clean boilerplate annual audit -> MUST NOT veto or flag!
+        conn.execute(text("INSERT INTO si_notice_eastmoney (stock_code, title, notice_date) VALUES ('600302', '控股股东及其他关联方非经营性资金占用情况汇总表', '2026-04-20')"))
+        # Tier 1 mine_clearance >= 80 -> hard veto!
+        conn.execute(text("INSERT INTO st_mine_clearance_tdx VALUES (1, '600303', '扫雷极危股', 85.0, '合规雷', '存在重大立案风险', '2026-12-18 12:00:00')"))
+        # Tier 2 (<=365d general penalty/warning): 600304 行政处罚决定书 -> warning tag ONLY, NOT excluded!
+        conn.execute(text("INSERT INTO si_notice_eastmoney (stock_code, title, notice_date) VALUES ('600304', '关于收到《行政处罚决定书》的公告', '2026-05-10')"))
+        # Tier 3 (>365d old penalty): 600305 -> cleared (neither vetoed nor flagged)!
+        conn.execute(text("INSERT INTO si_notice_eastmoney (stock_code, title, notice_date) VALUES ('600305', '关于收到《行政处罚决定书》的公告', '2025-05-10')"))
+        # Global external context
+        conn.execute(text("INSERT INTO st_external_market_context VALUES (1, 'us_semiconductor', '美股半导体ETF', 260.0, 3.2, '2026-12-18 05:00:00', '2026-12-18 08:00:00', 'available')"))
+        conn.execute(text("INSERT INTO st_external_market_context VALUES (2, 'gold', '黄金', 2720.0, 1.8, '2026-12-18 05:00:00', '2026-12-18 08:00:00', 'available')"))
+
+    u_df, crit_codes, _, flaw_map = _fetch_universe_frame(engine, "2026-12-18")
+    # Tier 1 hard veto
+    assert "600301" in crit_codes and "600303" in crit_codes
+    # Tier 2 warning only (NOT in crit_codes, IN flaw_map)
+    assert "600304" not in crit_codes and "600304" in flaw_map
+    # Tier 3 cleared + boilerplate clean (neither vetoed nor flagged!)
+    assert "600302" not in crit_codes and "600302" not in flaw_map
+    assert "600305" not in crit_codes and "600305" not in flaw_map
+
+    # Verify Tier 2 candidate is kept in scored pool with history_flaw_risk warning attached
+    pol = {"action_level": "EXECUTABLE", "action_label": "可执行", "position_cap_pct": 60, "single_stock_cap_pct": 15, "active_styles": ["swing", "short_term"], "is_defensive": False}
+    sc_out = score_four_lanes_frame(
+        u_df, action_policy=pol, trade_date="2026-12-18", top_n=8,
+        critical_risk_codes=crit_codes, flaw_risk_map=flaw_map, min_quality_score=40.0,
+    )
+    by_code = {x["stock_code"]: x for x in sc_out["flat_items"]}
+    assert "600301" not in by_code and "600303" not in by_code
+    assert "600304" in by_code and by_code["600304"]["history_flaw_risk"]["has_risk"] is True
+    assert "历史瑕疵警示" in by_code["600304"]["reason"]
+    assert "600305" in by_code and by_code["600305"]["history_flaw_risk"]["has_risk"] is False
+
+    ev_glob = classify_event_item(title="英伟达发布新一代AI算力芯片引发美股大涨", published_at="2026-12-18 07:30:00")
+    assert ev_glob["region"] == "GLOBAL"
+    assert "AI算力" in ev_glob["global_a_share_mapping"]
+
+    ev_dom = classify_event_item(title="工信部印发国内算力基础设施行动计划", published_at="2026-12-18 07:40:00")
+    assert ev_dom["region"] == "DOMESTIC"
+
+    pan = build_global_macro_panorama(engine, cutoff_at="2026-12-18 08:30:00")
+    assert pan["status"] == "READY"
+    assert "半导体" in pan["bullish_a_share_sectors"] and "黄金" in pan["bullish_a_share_sectors"]

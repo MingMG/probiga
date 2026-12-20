@@ -31,13 +31,16 @@ from server.engine.market_events import (
     load_event_stream,
 )
 from server.engine.market_truth import (
+    TRUTH_DAILY_KEY,
     _kv_read,
     _kv_write,
     build_market_truth_snapshot,
     load_market_truth,
 )
 from server.engine.strategy_four_lanes import (
+    INTRADAY_TIME_WINDOWS,
     LANE_META,
+    SECTOR_CONCENTRATION_CAP_PCT,
     build_four_lane_pool,
     compute_four_lane_scorecard,
     confirm_auction_pool,
@@ -108,21 +111,56 @@ def _load_real_holdings_enriched(engine: Engine, trade_date: str) -> list[dict[s
 
         codes = [str(p["stock_code"]).strip().zfill(6) for p in raw_positions]
         ph = ",".join(f":hc{i}" for i in range(len(codes)))
-        k_map: dict[str, list[tuple[float, float]]] = {}
+        k_map: dict[str, list[tuple[float, float, float]]] = {}
+        flow_map: dict[str, float] = {}
         try:
             k_rows = conn.execute(
                 text(
-                    f"SELECT stock_code, close, change_pct FROM sm_stock_kline "
+                    f"SELECT stock_code, close, change_pct, COALESCE(amount, 0) FROM sm_stock_kline "
                     f"WHERE k_type = 1 AND adjust_type = 0 AND trade_date <= :d "
                     f"AND stock_code IN ({ph}) ORDER BY stock_code, trade_date DESC"
                 ),
                 {"d": trade_date, **{f"hc{i}": c for i, c in enumerate(codes)}},
             ).fetchall()
-            for sc, cl, chg in k_rows:
+            for sc, cl, chg, amt in k_rows:
                 cs = str(sc).strip().zfill(6)
                 lst = k_map.setdefault(cs, [])
                 if len(lst) < 20:
-                    lst.append((float(cl or 0.0), float(chg or 0.0)))
+                    lst.append((float(cl or 0.0), float(chg or 0.0), float(amt or 0.0)))
+        except Exception:
+            pass
+
+        # Bug 1 Fix: ETFs (e.g., 588000) live in sm_etf_kline, not sm_stock_kline!
+        missing_codes = [c for c in codes if c not in k_map]
+        if missing_codes:
+            ph_e = ",".join(f":ec{i}" for i in range(len(missing_codes)))
+            try:
+                e_rows = conn.execute(
+                    text(
+                        f"SELECT etf_code, close, change_pct, COALESCE(amount, 0) FROM sm_etf_kline "
+                        f"WHERE k_type = 1 AND adjust_type = 0 AND trade_date <= :d "
+                        f"AND etf_code IN ({ph_e}) ORDER BY etf_code, trade_date DESC"
+                    ),
+                    {"d": trade_date, **{f"ec{i}": c for i, c in enumerate(missing_codes)}},
+                ).fetchall()
+                for sc, cl, chg, amt in e_rows:
+                    cs = str(sc).strip().zfill(6)
+                    lst = k_map.setdefault(cs, [])
+                    if len(lst) < 20:
+                        lst.append((float(cl or 0.0), float(chg or 0.0), float(amt or 0.0)))
+            except Exception:
+                pass
+
+        try:
+            f_rows = conn.execute(
+                text(
+                    f"SELECT stock_code, main_net_inflow FROM sm_stock_capital_flow_daily "
+                    f"WHERE trade_date = :d AND stock_code IN ({ph})"
+                ),
+                {"d": trade_date, **{f"hc{i}": c for i, c in enumerate(codes)}},
+            ).fetchall()
+            for sc, net in f_rows:
+                flow_map[str(sc).strip().zfill(6)] = float(net or 0.0)
         except Exception:
             pass
 
@@ -130,30 +168,170 @@ def _load_real_holdings_enriched(engine: Engine, trade_date: str) -> list[dict[s
     for p in raw_positions:
         cs = str(p["stock_code"]).strip().zfill(6)
         bars = k_map.get(cs) or []
-        close = bars[0][0] if bars else float(p.get("cost_price") or 0.0)
+        qty = int(p.get("qty") or 0)
+        cost = float(p.get("cost_price") or 0.0)
+        mv = float(p.get("market_value") or 0.0)
+        snap_last = float(p.get("last_price") or 0.0) or (mv / qty if (mv > 0 and qty > 0) else 0.0)
+        # Bug 1 Fix: NEVER fall back to cost_price as current price!
+        close = bars[0][0] if (bars and bars[0][0] > 0) else snap_last
         chg_pct = bars[0][1] if bars else 0.0
         closes = [b[0] for b in bars if b[0] > 0]
+        amts = [b[2] for b in bars if b[2] > 0]
         ma5 = sum(closes[:5]) / min(5, len(closes)) if closes else 0.0
         ma10 = sum(closes[:10]) / min(10, len(closes)) if closes else 0.0
         ma20 = sum(closes[:20]) / min(20, len(closes)) if closes else 0.0
-        cost = float(p.get("cost_price") or 0.0)
-        pnl_pct = round(((close / cost - 1.0) * 100.0), 2) if (cost > 0 and close > 0) else 0.0
+        vol_ratio_5d = (amts[0] / (sum(amts[:5]) / len(amts[:5]))) if len(amts) >= 2 and sum(amts[:5]) > 0 else 1.0
+
+        # Bug 1 Fix: Prefer Guojin snapshot's exact real pnl_pct; else market_value/(qty*cost)-1; else close/cost-1
+        raw_pnl = p.get("pnl_pct")
+        if raw_pnl is not None:
+            pnl_pct = round(float(raw_pnl), 2)
+        elif mv > 0 and qty > 0 and cost > 0:
+            pnl_pct = round((mv / (qty * cost) - 1.0) * 100.0, 2)
+        elif cost > 0 and close > 0:
+            pnl_pct = round((close / cost - 1.0) * 100.0, 2)
+        else:
+            pnl_pct = 0.0
+
         enriched.append({
             "stock_code": cs,
             "stock_name": str(p.get("short_name") or cs),
             "industry": str(p.get("industry") or ""),
             "source": str(p.get("source") or "GUOJIN_REAL"),
             "lane": str(p.get("lane") or "short_term"),
-            "qty": int(p.get("qty") or 0),
-            "cost_price": round(cost, 2) if cost > 0 else None,
-            "close": round(close, 2),
+            "qty": qty,
+            "cost_price": round(cost, 4) if cost > 0 else None,
+            "market_value": round(mv, 2) if mv > 0 else None,
+            "close": round(close, 4) if close > 0 else None,
             "change_pct": round(chg_pct, 2),
-            "ma5": round(ma5, 2),
-            "ma10": round(ma10, 2),
-            "ma20": round(ma20, 2),
+            "ma5": round(ma5, 4),
+            "ma10": round(ma10, 4),
+            "ma20": round(ma20, 4),
+            "vol_ratio_5d": round(vol_ratio_5d, 2),
+            "main_net_inflow": flow_map.get(cs, 0.0),
             "pnl_pct": pnl_pct,
         })
     return enriched
+
+
+def build_cash_strategy(
+    engine: Engine,
+    market_truth: Mapping[str, Any],
+    action_pool: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Anti-Trap Detail 6: First-class explicit 'Empty Position = Primary Strategy' card with honest history."""
+    pol = dict(market_truth.get("action_policy") or action_pool.get("action_policy") or {})
+    facts = dict(market_truth.get("style_switch_facts") or {})
+    items = list(action_pool.get("flat_items") or [])
+    act_lvl = str(pol.get("action_level") or "LIGHT_TRIAL")
+    rot_chaos = bool(facts.get("rotation_chaos"))
+    hud_col = bool(facts.get("huddle_collapse"))
+    is_def = bool(pol.get("is_defensive"))
+
+    active = bool(len(items) == 0 or act_lvl == "WATCH_ONLY" or hud_col or (rot_chaos and is_def))
+    reasons: list[str] = []
+    if len(items) == 0:
+        reasons.append("今日全市场无通过硬及格线的标的（宁缺毋滥）")
+    if act_lvl == "WATCH_ONLY":
+        reasons.append("触发连续极端弱市只观察门禁（仓位上限 0%）")
+    if rot_chaos:
+        reasons.append("电风扇轮动无主线，追高大概率负溢价")
+    if hud_col:
+        reasons.append("旧抱团瓦解补跌，防接飞刀")
+
+    # Honest avoided-drawdown summary from persisted _market_truth_daily (never fabricated)
+    hist_doc = _kv_read(engine, TRUTH_DAILY_KEY) or {}
+    by_d = hist_doc.get("by_date") or {}
+    weak_meds: list[float] = []
+    for d_doc in by_d.values():
+        if not isinstance(d_doc, Mapping):
+            continue
+        d_pol = d_doc.get("action_policy") or {}
+        d_f = d_doc.get("style_switch_facts") or {}
+        d_m = d_doc.get("metrics") or {}
+        if (d_pol.get("is_defensive") or d_f.get("rotation_chaos")) and d_m.get("return_median_pct") is not None:
+            weak_meds.append(float(d_m["return_median_pct"]))
+
+    if len(weak_meds) >= 5:
+        avg_med = round(sum(weak_meds) / len(weak_meds), 2)
+        avoided_summary = f"近 {len(weak_meds)} 个防守/电风扇日全A中位均跌 {avg_med:+.2f}%，空仓/极轻仓有效规避回撤"
+    else:
+        avoided_summary = f"历史空仓日样本不足/未知（已记录 {len(weak_meds)} 天 < 5），待实盘持续沉淀"
+
+    return {
+        "active": active,
+        "label": "空仓休息（一级策略）" if active else "按纪律轻仓/正常执行",
+        "recommended_cash_pct": 100 if (len(items) == 0 or act_lvl == "WATCH_ONLY") else max(0, 100 - int(pol.get("position_cap_pct") or 15)),
+        "reason": "；".join(reasons) if reasons else "市场存在有效风格且有达标标的",
+        "avoided_drawdown_summary": avoided_summary,
+    }
+
+
+def build_cool_off_guard(
+    engine: Engine,
+    live_ledger: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Anti-Trap Detail 6: Mandatory cool-off brake after >=3 consecutive losses or deep account drawdown."""
+    from server.engine.gj_live_broker import KEY_ORDERS, KEY_SNAPSHOT, _kv_get
+
+    with engine.connect() as conn:
+        snap = _kv_get(conn, KEY_SNAPSHOT, {}) or {}
+        orders = _kv_get(conn, KEY_ORDERS, []) or []
+    if not isinstance(orders, list):
+        orders = []
+
+    # Check consecutive realized losses from orders (if pnl recorded) or st_trade_flow
+    recent_pnls: list[float] = []
+    for o in orders:
+        if isinstance(o, dict) and o.get("realized_pnl_pct") is not None:
+            try:
+                recent_pnls.append(float(o["realized_pnl_pct"]))
+            except (TypeError, ValueError):
+                pass
+    consec_losses = 0
+    for p_val in recent_pnls:
+        if p_val < 0:
+            consec_losses += 1
+        else:
+            break
+
+    # Check live holdings floating drawdown directly from snapshot or live_ledger
+    float_pnl = (live_ledger or {}).get("live_execution", {}).get("floating_pnl_pct")
+    if float_pnl is None and isinstance(snap, dict):
+        pos_list = [p for p in (snap.get("positions") or []) if int(p.get("qty") or 0) > 0]
+        if pos_list:
+            tot_cost = sum(float(p.get("avg_price") or 0.0) * int(p.get("qty") or 0) for p in pos_list)
+            tot_mv = sum(float(p.get("market_value") or 0.0) for p in pos_list)
+            if tot_cost > 0 and tot_mv > 0:
+                float_pnl = round((tot_mv / tot_cost - 1.0) * 100.0, 2)
+            elif pos_list[0].get("pnl_pct") is not None:
+                float_pnl = round(float(pos_list[0]["pnl_pct"]), 2)
+
+    triggered = bool(consec_losses >= 3 or (float_pnl is not None and float(float_pnl) <= -8.0))
+    if triggered:
+        parts = []
+        if consec_losses >= 3:
+            parts.append(f"近期连续亏损 {consec_losses} 笔")
+        if float_pnl is not None and float(float_pnl) <= -8.0:
+            parts.append(f"当前实盘持仓浮亏 {float(float_pnl):+.2f}% 触发回撤刹车线(-8%)")
+        return {
+            "triggered": True,
+            "cap_pct": 10,
+            "cool_off_days": 2,
+            "consecutive_losses": consec_losses,
+            "floating_pnl_pct": float_pnl,
+            "label": "触发连亏/回撤冷静期刹车（强制降仓 ≤10% / 休息 1–2 天防上头）",
+            "reason": "；".join(parts),
+        }
+    return {
+        "triggered": False,
+        "cap_pct": None,
+        "cool_off_days": 0,
+        "consecutive_losses": consec_losses,
+        "floating_pnl_pct": float_pnl,
+        "label": "冷静期未触发（正常按市场仓位上限执行）",
+        "reason": "未触及连亏3笔或-8%回撤冷静线",
+    }
 
 
 def _optional_deepseek_playbook_note(
@@ -281,15 +459,20 @@ def build_daily_playbook_and_postmortem(
         else:
             pnl = float(h.get("pnl_pct") or 0.0)
             cl, ma5 = float(h.get("close") or 0.0), float(h.get("ma5") or 0.0)
+            pnl_word = "浮盈" if pnl >= 0 else "浮亏"
             if ma5 > 0 and cl >= ma5 and pnl >= 0:
-                verdict, rule, advice = "HOLD_TREND", "沿5日线正常持有", f"浮盈 {pnl:+.1f}% 且站稳MA5({ma5:.2f})，可锁仓观察，破MA5减仓"
+                verdict, rule, advice = "HOLD_TREND", "沿5日线正常持有", f"{pnl_word} {pnl:+.2f}% 且站稳MA5({ma5:.2f})，可锁仓观察，破MA5减仓"
+            elif pnl < 0:
+                verdict, rule, advice = "HOLD_WATCH", "亏损防守警示", f"{pnl_word} {pnl:+.2f}%，严禁补仓死扛，次日若破承接优先反抽减仓/止损"
             else:
-                verdict, rule, advice = "HOLD_WATCH", "防守观察", f"浮盈 {pnl:+.1f}%，严守止损线，次日若破承接优先兑现"
+                verdict, rule, advice = "HOLD_WATCH", "防守观察", f"{pnl_word} {pnl:+.2f}%，严守止损线，次日若破承接优先兑现"
         holdings_diagnosis.append({
             "stock_code": cs,
             "stock_name": str(h.get("stock_name") or cs),
             "source": str(h.get("source") or "GUOJIN_REAL"),
             "qty": int(h.get("qty") or 0),
+            "cost_price": h.get("cost_price"),
+            "market_value": h.get("market_value"),
             "close": h.get("close"),
             "pnl_pct": h.get("pnl_pct"),
             "verdict": verdict,
@@ -338,7 +521,27 @@ def build_daily_playbook_and_postmortem(
         },
     ]
 
+    from server.engine.market_events import build_global_macro_panorama
+
     llm_note = _optional_deepseek_playbook_note(trade_date=td, metrics=metrics, facts=facts, scenarios=scenarios) if allow_llm else ""
+    cash_strategy = build_cash_strategy(engine, market_truth, action_pool)
+    cool_off_guard = build_cool_off_guard(engine)
+    ev_doc = dict(event_stream or {})
+    all_evs = list(ev_doc.get("events") or [])
+    dom_evs = list(ev_doc.get("domestic_events") or [e for e in all_evs if e.get("region") != "GLOBAL"])[:4]
+    glob_evs = list(ev_doc.get("global_events") or [e for e in all_evs if e.get("region") == "GLOBAL"])[:4]
+    glob_pan = dict(ev_doc.get("global_macro_panorama") or build_global_macro_panorama(engine))
+    news_panorama = {
+        "domestic_catalysts": [
+            {"title": str(e.get("title") or "")[:90], "direction": e.get("direction_label"), "reaction": e.get("market_reaction")}
+            for e in dom_evs
+        ],
+        "global_events": [
+            {"title": str(e.get("title") or "")[:90], "direction": e.get("direction_label"), "a_share_mapping": e.get("global_a_share_mapping") or []}
+            for e in glob_evs
+        ],
+        "global_macro_mapping": glob_pan,
+    }
     playbook_doc = {
         "schema": PLAYBOOK_SCHEMA,
         "trade_date": td,
@@ -350,6 +553,10 @@ def build_daily_playbook_and_postmortem(
         "postmortem": postmortem,
         "real_holdings_diagnosis": holdings_diagnosis,
         "scenarios": scenarios,
+        "news_panorama": news_panorama,
+        "cash_strategy": cash_strategy,
+        "cool_off_guard": cool_off_guard,
+        "intraday_time_windows": [dict(w) for w in INTRADAY_TIME_WINDOWS],
         "llm_note": llm_note,
     }
     if persist and td:
@@ -364,11 +571,12 @@ def build_live_vs_pool_ledger(
     scorecard: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Item 9: Minimal side-by-side comparison of system pool scorecard vs Guojin real account/orders."""
-    from server.engine.gj_live_broker import KEY_ORDERS, KEY_SNAPSHOT
+    from server.engine.gj_live_broker import KEY_ORDERS, KEY_SNAPSHOT, _kv_get
 
     sc = dict(scorecard or load_scorecard(engine) or {})
-    snap = _kv_read(engine, KEY_SNAPSHOT) or {}
-    orders = _kv_read(engine, KEY_ORDERS) or []
+    with engine.connect() as conn:
+        snap = _kv_get(conn, KEY_SNAPSHOT, {}) or {}
+        orders = _kv_get(conn, KEY_ORDERS, []) or []
     if not isinstance(orders, list):
         orders = []
 
@@ -393,8 +601,16 @@ def build_live_vs_pool_ledger(
 
     total_real_trades = len(filled_orders) + statement_trades
     total_mkt_val = sum(float(p.get("market_value") or 0.0) for p in positions)
+    total_cost_val = sum(float(p.get("avg_price") or 0.0) * int(p.get("qty") or 0) for p in positions)
     total_pnl_yuan = sum(float(p.get("pnl_yuan") or p.get("float_pnl") or 0.0) for p in positions)
-    float_pnl_pct = round(total_pnl_yuan * 100.0 / (total_mkt_val - total_pnl_yuan), 2) if (total_mkt_val - total_pnl_yuan) > 0 and positions else None
+    if total_cost_val > 0 and total_mkt_val > 0:
+        float_pnl_pct = round((total_mkt_val / total_cost_val - 1.0) * 100.0, 2)
+    elif (total_mkt_val - total_pnl_yuan) > 0 and positions and total_pnl_yuan != 0:
+        float_pnl_pct = round(total_pnl_yuan * 100.0 / (total_mkt_val - total_pnl_yuan), 2)
+    elif len(positions) == 1 and positions[0].get("pnl_pct") is not None:
+        float_pnl_pct = round(float(positions[0]["pnl_pct"]), 2)
+    else:
+        float_pnl_pct = None
 
     pool_lanes_summary: dict[str, Any] = {}
     for k in ("short_term", "swing", "main_wave", "mainline"):
@@ -546,9 +762,18 @@ def render_battle_chain_markdown(
                 lines.append("- 当前国金无实盘持仓（空仓等待高确定性机会）")
             else:
                 for hd in h_diag[:8]:
+                    pnl_v = float(hd.get("pnl_pct") or 0.0)
+                    pnl_lbl = "浮盈" if pnl_v >= 0 else "浮亏"
                     lines.append(
-                        f"- `{hd['stock_code']} {hd['stock_name']}`（{hd.get('rule', '')}｜浮盈 `{hd.get('pnl_pct', 0):+.1f}%`）：{hd.get('advice', '')}"
+                        f"- `{hd['stock_code']} {hd['stock_name']}`（{hd.get('rule', '')}｜{pnl_lbl} `{pnl_v:+.2f}%`）：{hd.get('advice', '')}"
                     )
+
+            cs_card = daily_playbook.get("cash_strategy") or {}
+            if cs_card.get("active"):
+                lines.append(f"- 🛑 **{cs_card.get('label', '空仓休息（一级策略）')}**：{cs_card.get('reason', '')}（{cs_card.get('avoided_drawdown_summary', '')}）")
+            cog = daily_playbook.get("cool_off_guard") or {}
+            if cog.get("triggered"):
+                lines.append(f"- ❄️ **{cog.get('label', '触发冷静期刹车')}**：{cog.get('reason', '')}")
 
             lines.append("")
             lines.append("### ③ 明日 A/B/C 推演剧本与 09:26 对号入座")
@@ -559,17 +784,32 @@ def render_battle_chain_markdown(
                 lines.append(f"- **纪律摘要**：{daily_playbook['llm_note']}")
             lines.append("")
 
+        if window in {"premarket", "auction"}:
+            lines.append("- **日内时间窗纪律**：`09:30-09:45` 仅限09:26绿灯龙头/弱转强（普通波段禁前15分冲动追高）｜`10:30-11:15 & 14:00-14:30` 分歧低吸主窗｜`14:50后` 防尾盘偷袭骗炮不开新仓")
+            lines.append(f"- **仓位与挂单纪律**：买单限价区间挂单（错过不追高），止损对手价/低1.5%保护价先跑；分批建仓 50%+50%，同板块合计 ≤`{SECTOR_CONCENTRATION_CAP_PCT}%`")
+
         lines.extend(_fmt_mainlines(mainlines, str(market_truth.get("mainline_summary") or "")))
-        p0_p1 = [e for e in events if e.get("priority") in {"P0_CRITICAL", "P1_HIGH"}][:4]
-        if p0_p1:
-            lines.append("- **重要消息事件流**：")
-            for ev in p0_p1:
+        dom_ev = [e for e in events if e.get("priority") in {"P0_CRITICAL", "P1_HIGH"} and e.get("region") != "GLOBAL"][:3]
+        glob_ev = [e for e in events if e.get("priority") in {"P0_CRITICAL", "P1_HIGH"} and e.get("region") == "GLOBAL"][:3]
+        glob_sigs = list(((event_stream or {}).get("global_macro_panorama") or {}).get("signals") or [])[:3]
+        if dom_ev:
+            lines.append("- **国内重要催化**：")
+            for ev in dom_ev:
                 ml_tag = f"[{'/'.join(ev['matched_mainlines'][:2])}]" if ev.get("matched_mainlines") else ""
                 lines.append(
                     f"  - `{ev['priority'][:2]}` {ev['direction_label']} {ml_tag} {ev['title']}（{ev['digestion_label']}｜{ev['market_reaction']}）"
                 )
         else:
-            lines.append("- **重要消息事件流**：近 24h 无 P0/P1 级重大事件")
+            lines.append("- **国内重要催化**：近 24h 无 P0/P1 级国内重大催化")
+        if glob_sigs or glob_ev:
+            lines.append("- **海外宏观/美股/大宗/地缘映射**：")
+            for gs in glob_sigs:
+                lines.append(f"  - 🌍 {gs.get('summary', '')}")
+            for ev in glob_ev:
+                m_txt = f"→映射{'/'.join(ev['global_a_share_mapping'][:2])}" if ev.get("global_a_share_mapping") else ""
+                lines.append(f"  - 🌍 `{ev['priority'][:2]}` {ev['direction_label']} {ev['title']} {m_txt}")
+        else:
+            lines.append("- **海外宏观/美股/大宗映射**：隔夜外盘平稳，无重大海外冲击")
         lines.append("")
         lines.extend(_fmt_four_lanes(pool, include_auction=(window == "auction")))
         if handoffs and not (daily_playbook and window in {"review", "premarket"}):
@@ -791,6 +1031,11 @@ def load_unified_battle_bundle(engine: Engine, trade_date: str | None = None) ->
             engine, truth, pool, event_stream=events, persist=True, allow_llm=False
         )
     live_ledger = build_live_vs_pool_ledger(engine, scorecard)
+    cash_strategy = build_cash_strategy(engine, truth, pool)
+    cool_off_guard = build_cool_off_guard(engine, live_ledger)
+    if isinstance(daily_playbook, dict):
+        daily_playbook["cash_strategy"] = cash_strategy
+        daily_playbook["cool_off_guard"] = cool_off_guard
     rendered = render_battle_chain_markdown(
         "review",
         market_truth=truth,
@@ -811,4 +1056,6 @@ def load_unified_battle_bundle(engine: Engine, trade_date: str | None = None) ->
         "scorecard": scorecard,
         "daily_playbook": daily_playbook,
         "live_vs_pool_ledger": live_ledger,
+        "cash_strategy": cash_strategy,
+        "cool_off_guard": cool_off_guard,
     }

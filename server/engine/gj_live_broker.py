@@ -575,13 +575,24 @@ def load_real_guojin_positions(conn) -> list[dict[str, Any]]:
             qty = int(p.get("qty") or 0)
             code = str(p.get("stock_code") or "").strip()[:6]
             if qty > 0 and len(code) == 6 and code.isdigit():
+                cost = float(p.get("avg_price") or 0) or None
+                mv = float(p.get("market_value") or 0) or None
+                last_px = round(mv / qty, 4) if (mv and qty > 0) else None
+                raw_pnl = p.get("pnl_pct")
+                pnl_pct = float(raw_pnl) if raw_pnl is not None else (
+                    round(((mv / (qty * cost)) - 1.0) * 100.0, 2) if (mv and cost and cost > 0) else None
+                )
                 out.append({
                     "stock_code": code,
                     "short_name": str(p.get("stock_name") or code),
                     "industry": str(p.get("industry") or ""),
                     "source": "GUOJIN_REAL",
-                    "cost_price": float(p.get("avg_price") or 0) or None,
+                    "cost_price": cost,
                     "qty": qty,
+                    "can_use_qty": int(p.get("can_use_qty") or qty),
+                    "market_value": mv,
+                    "last_price": last_px,
+                    "pnl_pct": pnl_pct,
                 })
         return out
     except Exception:

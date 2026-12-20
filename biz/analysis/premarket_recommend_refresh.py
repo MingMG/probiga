@@ -87,6 +87,7 @@ def refresh_premarket_recommend_pool(
       - external market gate: latest snapshot available before cutoff_at
     """
     from biz.analysis.sync_analysis_fast import classify_notice_title
+    from server.engine.market_events import build_global_macro_panorama, map_global_text_to_a_share
     from server.engine.solo_risk_guard import evaluate_external_market_gate
 
     now = _now_shanghai()
@@ -122,7 +123,10 @@ def refresh_premarket_recommend_pool(
     news_by_code: dict[str, list[dict[str, Any]]] = {c: [] for c in codes}
     theme_by_code: dict[str, list[dict[str, Any]]] = {c: [] for c in codes}
     catalyst_pool: dict[str, dict[str, Any]] = {}
+    domestic_flashes: list[str] = []
+    global_flashes: list[dict[str, Any]] = []
     ext_gate: dict[str, Any] = {}
+    global_panorama = build_global_macro_panorama(engine, cutoff_at=cutoff_str)
     news_total_scanned = 0
 
     with engine.connect() as conn:
@@ -193,6 +197,14 @@ def refresh_premarket_recommend_pool(
                             "publish_time": pub_s,
                             "level": lvl_s,
                         })
+                # Item 8: Split domestic vs global macro/overseas news flashes strictly <= cutoff_str
+                is_glob, glob_secs = map_global_text_to_a_share(f"{title_s} {content_s}")
+                if is_glob and (lvl_s in {"A", "S", "P0", "P1", "1"} or glob_secs):
+                    if len(global_flashes) < 8:
+                        global_flashes.append({"title": title_s[:100], "publish_time": pub_s, "a_share_sectors": glob_secs})
+                elif lvl_s in {"A", "S", "P0", "P1", "1"} and len(domestic_flashes) < 8:
+                    domestic_flashes.append(f"{title_s[:80]}({pub_s[11:16]})")
+
                 # Item 3: Discover overnight/weekend P0/P1 positive catalyst stocks (strictly <= cutoff_str)
                 is_pos_flash = any(k in title_s for k in _POS_NEWS_KEYWORDS)
                 is_neg_flash = any(k in title_s for k in _CRIT_NEWS_KEYWORDS) or any(k in title_s for k in _NEG_NEWS_KEYWORDS)
@@ -325,6 +337,17 @@ def refresh_premarket_recommend_pool(
             if adj == "UNCHANGED":
                 adj = "DOWNGRADED"
             reasons.append("外盘防核门禁触发，仓位下调并收紧试错")
+
+        # Item 8: Overseas-to-A-share sector mapping adjustment (strictly <= cutoff_str)
+        ind_ml = f"{item.get('industry') or ''} {item.get('mainline_name') or ''}"
+        bull_g = [s for s in (global_panorama.get("bullish_a_share_sectors") or []) if s and any(tok in ind_ml for tok in (s, s[:2]))]
+        bear_g = [s for s in (global_panorama.get("bearish_a_share_sectors") or []) if s and any(tok in ind_ml for tok in (s, s[:2]))]
+        if bear_g and not exclude:
+            adj = "DOWNGRADED"
+            reasons.append(f"海外映射承压({'/'.join(bear_g[:2])})")
+        elif bull_g and adj != "DOWNGRADED" and not exclude:
+            adj = "BOOSTED"
+            reasons.append(f"海外映射催化({'/'.join(bull_g[:2])})")
 
         item["premarket_adjustment"] = "REMOVED" if exclude else adj
         item["premarket_reasons"] = reasons
@@ -476,6 +499,11 @@ def refresh_premarket_recommend_pool(
         "data_cutoff_at": cutoff_str,
         "stage": "PRE_AUCTION_WATCH",
         "news_scanned": news_total_scanned,
+        "domestic_catalysts": domestic_flashes[:5],
+        "global_news_catalysts": global_flashes[:5],
+        "global_macro_signals": [s.get("summary") for s in (global_panorama.get("signals") or [])[:5]],
+        "global_bullish_sectors": global_panorama.get("bullish_a_share_sectors") or [],
+        "global_bearish_sectors": global_panorama.get("bearish_a_share_sectors") or [],
         "external_label": str(ext_gate.get("label") or ""),
         "external_anti_nuclear": ext_anti_nuclear,
         "kept_count": len(kept),
