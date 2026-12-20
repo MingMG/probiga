@@ -46,6 +46,133 @@ _BEARISH_WORDS = (
     "立案", "退市", "预亏", "下滑", "减持", "违规", "警示函", "制裁", "加征关税",
     "停产", "违约", "暴跌", "收紧", "核查", "风险提示", "终止重组", "下修",
 )
+# Anti-Trap Item 8: Global macro / US tech / commodity / geopolitics keywords & A-share sector mapping
+_GLOBAL_KEYWORDS = (
+    "美联储", "美债", "美元", "人民币汇率", "离岸人民币", "非农", "美国CPI", "FOMC", "欧央行", "日本央行",
+    "关税", "制裁", "出口管制", "实体清单", "地缘", "冲突", "战争", "OPEC",
+    "美股", "纳斯达克", "纳指", "标普", "道指", "中概", "A50", "英伟达", "NVIDIA", "特斯拉", "OpenAI",
+    "苹果", "微软", "谷歌", "台积电", "三星", "原油", "黄金", "白银", "伦铜", "LME", "COMEX",
+)
+_GLOBAL_SECTOR_RULES: tuple[tuple[tuple[str, ...], list[str]], ...] = (
+    (("英伟达", "NVIDIA", "OpenAI", "台积电", "三星", "半导体", "算力", "AI"), ["AI算力", "光模块", "半导体"]),
+    (("黄金", "白银", "原油", "OPEC", "铜", "伦铜", "大宗"), ["黄金", "油气资源", "有色金属"]),
+    (("特斯拉", "机器人", "发那科", "自动驾驶"), ["人形机器人", "智能驾驶"]),
+    (("关税", "制裁", "出口管制", "实体清单"), ["国产替代", "自主可控", "信创/稀土"]),
+    (("美联储", "降息", "加息", "美债", "汇率", "美元", "非农", "纳指", "A50", "中概"), ["外资风格/高股息与成长切换"]),
+)
+_EXTERNAL_SYMBOL_A_SHARE_MAP: dict[str, tuple[str, list[str]]] = {
+    "us_semiconductor": ("美股半导体ETF", ["半导体", "AI算力", "光模块"]),
+    "us_ai": ("美股人工智能ETF", ["AI算力", "光模块", "软件应用"]),
+    "taiwan_semiconductor": ("台积电", ["半导体", "先进封装"]),
+    "us_robotics": ("美股机器人ETF", ["人形机器人", "自动化"]),
+    "us_auto": ("美股汽车ETF", ["新能源车", "智能驾驶"]),
+    "gold": ("黄金", ["黄金", "贵金属"]),
+    "silver": ("白银", ["贵金属", "有色金属"]),
+    "crude_oil": ("原油", ["油气开采", "化工"]),
+    "copper": ("铜", ["有色金属", "工业金属"]),
+    "nasdaq": ("纳斯达克", ["科技成长风格"]),
+    "a50": ("富时A50期货", ["A股大盘权重与开盘情绪"]),
+    "hang_seng": ("恒生指数", ["港股联动与外资风险偏好"]),
+    "usdcnh": ("美元兑人民币", ["汇率敏感/外资流向"]),
+    "us10y": ("美债10Y收益率", ["成长股估值与高股息风格"]),
+    "vix": ("VIX恐慌指数", ["全球风险偏好/防核警报"]),
+}
+
+
+def map_global_text_to_a_share(text_blob: str) -> tuple[bool, list[str]]:
+    """Detect whether a news/event is global-macro/overseas and map it to A-share sectors."""
+    is_global = any(k in text_blob for k in _GLOBAL_KEYWORDS)
+    if not is_global:
+        return False, []
+    sectors: list[str] = []
+    for kws, mapped in _GLOBAL_SECTOR_RULES:
+        if any(k in text_blob for k in kws):
+            for s in mapped:
+                if s not in sectors:
+                    sectors.append(s)
+    return True, sectors[:4]
+
+
+def build_global_macro_panorama(
+    engine: Engine,
+    *,
+    cutoff_at: str | None = None,
+) -> dict[str, Any]:
+    """Item 8: Read st_external_market_context (strictly <= cutoff_at) & map overseas moves to A-share sectors."""
+    key_syms = tuple(_EXTERNAL_SYMBOL_A_SHARE_MAP.keys())
+    ph = ",".join(f":es{i}" for i in range(len(key_syms)))
+    params: dict[str, Any] = {f"es{i}": s for i, s in enumerate(key_syms)}
+    cut_sql = ""
+    if cutoff_at:
+        cut_sql = "AND captured_at <= :cut"
+        params["cut"] = str(cutoff_at)[:19]
+
+    latest_by_sym: dict[str, dict[str, Any]] = {}
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    f"""
+                    SELECT symbol, display_name, price, change_pct, market_time, captured_at
+                      FROM st_external_market_context
+                     WHERE symbol IN ({ph})
+                       AND availability = 'available'
+                       {cut_sql}
+                     ORDER BY captured_at DESC
+                     LIMIT 200
+                    """
+                ),
+                params,
+            ).mappings().all()
+        for r in rows:
+            sym = str(r["symbol"] or "")
+            if sym and sym not in latest_by_sym and r.get("change_pct") is not None:
+                latest_by_sym[sym] = {
+                    "symbol": sym,
+                    "name": str(r.get("display_name") or _EXTERNAL_SYMBOL_A_SHARE_MAP[sym][0]),
+                    "price": round(float(r.get("price") or 0.0), 4),
+                    "change_pct": round(float(r["change_pct"]), 2),
+                    "market_time": str(r.get("market_time") or "")[:19],
+                    "a_share_sectors": list(_EXTERNAL_SYMBOL_A_SHARE_MAP[sym][1]),
+                }
+    except Exception:
+        pass
+
+    signals: list[dict[str, Any]] = []
+    bullish_sectors: list[str] = []
+    bearish_sectors: list[str] = []
+    for sym, info in latest_by_sym.items():
+        chg = float(info["change_pct"])
+        if sym == "vix":
+            if chg >= 8.0:
+                signals.append({**info, "direction": "BEARISH", "summary": f"VIX恐慌飙升 {chg:+.2f}% → 压制全球风险偏好"})
+            continue
+        if abs(chg) >= 1.2:
+            direction = "BULLISH" if chg > 0 else "BEARISH"
+            if sym in {"usdcnh", "us10y"}:
+                direction = "BEARISH" if chg > 0 else "BULLISH"
+            sec_txt = "/".join(info["a_share_sectors"][:2])
+            signals.append({
+                **info,
+                "direction": direction,
+                "summary": f"{info['name']} {chg:+.2f}% → 映射A股【{sec_txt}】({'利好' if direction == 'BULLISH' else '承压'})",
+            })
+            for s in info["a_share_sectors"]:
+                if direction == "BULLISH" and s not in bullish_sectors:
+                    bullish_sectors.append(s)
+                elif direction == "BEARISH" and s not in bearish_sectors:
+                    bearish_sectors.append(s)
+
+    signals.sort(key=lambda x: abs(float(x.get("change_pct") or 0.0)), reverse=True)
+    return {
+        "status": "READY" if latest_by_sym else "UNAVAILABLE",
+        "cutoff_at": str(cutoff_at or ""),
+        "tracked_count": len(latest_by_sym),
+        "key_quotes": list(latest_by_sym.values())[:10],
+        "signals": signals[:6],
+        "bullish_a_share_sectors": bullish_sectors[:6],
+        "bearish_a_share_sectors": bearish_sectors[:6],
+    }
 
 
 def _now_shanghai() -> datetime:
@@ -173,10 +300,13 @@ def classify_event_item(
         except ValueError:
             pass
 
+    is_global, global_sectors = map_global_text_to_a_share(text_blob)
     event_id = hashlib.sha256(f"{source}:{published_at[:16]}:{title[:80]}".encode("utf-8")).hexdigest()[:16]
     return {
         "event_id": event_id,
         "source": source,
+        "region": "GLOBAL" if is_global else "DOMESTIC",
+        "global_a_share_mapping": global_sectors,
         "published_at": str(published_at)[:19],
         "title": title[:160],
         "priority": priority,
@@ -187,7 +317,11 @@ def classify_event_item(
         "hits_holding": hits_holding,
         "matched_mainlines": [m["name"] for m in matched_mainlines],
         "matched_stocks": matched_stocks,
-        "market_reaction": " · ".join(reaction_parts) if reaction_parts else "暂无显著板块联动",
+        "market_reaction": (
+            " · ".join(reaction_parts)
+            if reaction_parts
+            else (f"海外映射→{'/'.join(global_sectors)}" if global_sectors else "暂无显著板块联动")
+        ),
         "latency_seconds": latency_sec,
     }
 
@@ -310,6 +444,9 @@ def build_and_persist_event_stream(
     p0 = sorted([e for e in classified if e["priority"] == "P0_CRITICAL"], key=lambda x: x["published_at"], reverse=True)
     p1 = sorted([e for e in classified if e["priority"] == "P1_HIGH"], key=lambda x: x["published_at"], reverse=True)
     ordered = (p0[:40] + p1[:80])[:MAX_EVENTS]
+    domestic_events = [e for e in ordered if e.get("region") != "GLOBAL"][:30]
+    global_events = [e for e in ordered if e.get("region") == "GLOBAL"][:30]
+    global_panorama = build_global_macro_panorama(engine)
 
     doc = {
         "schema": SCHEMA,
@@ -317,7 +454,12 @@ def build_and_persist_event_stream(
         "updated_at": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
         "p0_count": len(p0),
         "p1_count": len(p1),
+        "domestic_count": len(domestic_events),
+        "global_count": len(global_events),
         "events": ordered,
+        "domestic_events": domestic_events,
+        "global_events": global_events,
+        "global_macro_panorama": global_panorama,
     }
     if persist:
         _kv_write(engine, EVENT_STREAM_KEY, doc, updated_by="market_events")

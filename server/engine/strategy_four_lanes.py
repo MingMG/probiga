@@ -40,6 +40,26 @@ from server.engine.market_truth import (
 
 POOL_SCHEMA = "probiga.daily-action-pool.v3"
 DEFAULT_MIN_QUALITY_SCORE = 84.0
+MAX_PER_SECTOR = 3
+SECTOR_CONCENTRATION_CAP_PCT = 20
+
+INTRADAY_TIME_WINDOWS: tuple[dict[str, str], ...] = (
+    {
+        "window": "09:30-09:45",
+        "label": "开盘前15分钟（高波动禁冲动追高）",
+        "rule": "仅允许 09:26 绿灯龙头/弱转强执行；普通波段/低吸严禁前15分钟冲动追高",
+    },
+    {
+        "window": "10:30-11:15 & 14:00-14:30",
+        "label": "分歧低吸与资金回流黄金窗",
+        "rule": "承接确认、缩量回踩均线及站稳分时 VWAP 的主买窗口",
+    },
+    {
+        "window": "14:50后",
+        "label": "尾盘防偷袭骗炮禁令",
+        "rule": "防尾盘偷袭骗炮，非明确缩量回踩关键均线一律不开新仓",
+    },
+)
 SCORECARD_SCHEMA = "probiga.four-lane-scorecard.v1"
 ACTION_POOL_KEY = "_daily_action_pool"
 SCORECARD_KEY = "_battle_chain_scorecard"
@@ -217,6 +237,23 @@ def compute_structural_trade_levels(
 _CRITICAL_NOTICE_KEYWORDS = (
     "立案调查", "退市风险", "强制退市", "涉嫌违法", "财务造假", "债务违约", "暂停上市",
 )
+# Anti-Trap Item 7: Tiered & time-decayed black history (verified zero false positives on routine audit boilerplate)
+# Tier 1 (180d fatal hard veto): unresolved investigation / fraud / delisting / unresolved illegal guarantee
+_TIER1_FATAL_NOTICE_KEYWORDS = (
+    "立案调查", "立案告知书", "重大财务造假", "财务造假",
+    "实施退市风险警示", "强制退市", "重大违法", "违规担保",
+)
+# Tier 2 (365d warning tag only — NEVER hard exclude; allows light-position short-term participation with explicit reminder)
+_TIER2_FLAW_NOTICE_KEYWORDS = (
+    "行政处罚决定书", "行政处罚事先告知书", "虚假陈述", "警示函",
+    "信披违规", "监管关注函", "通报批评", "公开谴责", "实施其他风险警示",
+)
+_BLACK_HISTORY_BOILERPLATE_EXCLUDE = (
+    "汇总表", "专项说明", "专项报告", "核查意见", "鉴证报告", "独立意见", "不存在",
+)
+_RESOLVED_NOTICE_KEYWORDS = ("解除", "已解决", "结案", "撤销", "撤回")
+_MINE_CLEARANCE_FATAL_KEYWORDS = ("立案", "造假", "强制退市", "重大违法")
+_MINE_CLEARANCE_FLAW_KEYWORDS = ("处罚", "退市", "违规担保", "资金占用", "财务风险")
 
 
 def _now_shanghai() -> datetime:
@@ -298,6 +335,9 @@ def _make_candidate(
     levels: Mapping[str, Any] | None = None,
     volume_price_tag: str = "",
     volume_price_features: Mapping[str, Any] | None = None,
+    lifting_risk: Mapping[str, Any] | None = None,
+    regulatory_anomaly_risk: Mapping[str, Any] | None = None,
+    history_flaw_risk: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     meta = LANE_META[lane]
     cap_pct = _no_chase_cap_pct(stock_code)
@@ -318,6 +358,18 @@ def _make_candidate(
         auc_note = "待 09:26 竞价确认"
     lvl = dict(levels or compute_structural_trade_levels(close=close, lane=lane, code=stock_code))
     sub_meta = SUB_STRATEGY_REGISTRY.get(sub_strategy, {})
+    probe_pct = 0.0 if is_watch else round(single_cap * 0.5, 1)
+    add_pct = 0.0 if is_watch else round(single_cap - probe_pct, 1)
+    stop_prot_px = round(float(lvl["stop_loss_price"]) * 0.985, 2)
+    execution_plan = {
+        "buy_order_style": f"限价区间挂单（{lvl['entry_price_low']}~{lvl['entry_price_high']}，错过不追高，高开超 {cap_pct:.0f}% 直接放弃）",
+        "stop_order_style": f"触发止损({lvl['stop_loss_price']})时使用对手价 / 低于现价1.5%保护价({stop_prot_px})先跑出来，绝不挂死限价等反弹",
+        "probe_tranche_pct": probe_pct,
+        "add_tranche_pct": add_pct,
+        "add_tranche_rule": f"分批建仓：底仓试错 50%({probe_pct}%)，次日走强确认符合剧本且站稳分时 VWAP 再加剩余 50%({add_pct}%)，走弱严禁补仓",
+        "take_profit_split": f"分批止盈：到达目标1({lvl['take_profit_1']})或冲高滞涨先减半锁利，剩半仓上移至保本止损/沿5日线博主升",
+        "time_windows": [dict(w) for w in INTRADAY_TIME_WINDOWS],
+    }
     return {
         "lane": lane,
         "lane_name": meta["name"],
@@ -360,6 +412,10 @@ def _make_candidate(
         "reason": reason or f"{meta['name']}评分 {score:.1f} · {role}",
         "volume_price_tag": volume_price_tag or "量价均衡",
         "volume_price_features": dict(volume_price_features or {}),
+        "execution_plan": execution_plan,
+        "lifting_risk": dict(lifting_risk or {"has_risk": False}),
+        "regulatory_anomaly_risk": dict(regulatory_anomaly_risk or {"has_risk": False}),
+        "history_flaw_risk": dict(history_flaw_risk or {"has_risk": False}),
         "watch_only": is_watch,
         "stage": "WATCH_ONLY" if is_watch else "PRE_AUCTION_WATCH",
         "auction_status": auc_status,
@@ -375,7 +431,10 @@ def score_four_lanes_frame(
     trade_date: str = "",
     top_n: int = DEFAULT_RECOMMEND_TOP_N,
     critical_risk_codes: set[str] | None = None,
+    lifting_risk_map: Mapping[str, Mapping[str, Any]] | None = None,
+    flaw_risk_map: Mapping[str, Mapping[str, Any]] | None = None,
     min_quality_score: float | None = None,
+    max_per_sector: int = MAX_PER_SECTOR,
 ) -> dict[str, Any]:
     """Market-First unified selector (0..top_n, active-style gated, hard quality floor, post-hoc tagging).
 
@@ -814,8 +873,20 @@ def score_four_lanes_frame(
             - vp_div_pen
         ).clip(0.0, 100.0)
 
-    # Hard stock-level base exclusions (including Item 2.5 bad volume-price hard veto)
+    # Hard stock-level base exclusions (including Item 2.5 bad volume-price hard veto & huge 30d unlock veto)
     crit_set = set(critical_risk_codes or ())
+    lift_map = {str(k).strip().zfill(6): dict(v) for k, v in (lifting_risk_map or {}).items()}
+    huge_lift_codes = {
+        c for c, v in lift_map.items()
+        if float(v.get("ratio_pct") or 0.0) >= 5.0 or float(v.get("amount_yi") or 0.0) >= 5.0
+    }
+    warn_lift_codes = {c for c in lift_map if c not in huge_lift_codes}
+    pct_10 = _num_col(df, "pct_10", 0.0).fillna(0.0)
+    is_20cm = codes.str.startswith(("300", "301", "688", "689"))
+    reg_anom_mask = np.where(is_20cm, pct_10 >= 140.0, pct_10 >= 75.0)
+    df["_pct_10"] = pct_10
+    df["_reg_anom"] = reg_anom_mask
+
     has_fin_ok = (
         df["has_finance"].astype(bool)
         if "has_finance" in df.columns and df["has_finance"].astype(bool).any()
@@ -825,6 +896,7 @@ def score_four_lanes_frame(
         codes.str.match(r"^(0|3|6)")
         & ~is_st
         & ~codes.isin(crit_set)
+        & ~codes.isin(huge_lift_codes)
         & (close > 0.0)
         & (change_pct > -7.0)
         & (df["long_term_score"] >= 35.0)
@@ -864,7 +936,11 @@ def score_four_lanes_frame(
         best_sc = best_sc.where(~better, sc)
         best_style = best_style.where(~better, st_key)
 
-    unified_score = (best_sc + np.where(hit_count >= 2, 2.0, 0.0)).clip(0.0, 100.0)
+    flaw_map = {str(k).strip().zfill(6): dict(v) for k, v in (flaw_risk_map or {}).items() if isinstance(v, Mapping)}
+    lift_pen = codes.map(lambda c: 5.0 if c in warn_lift_codes else 0.0).astype(float)
+    anom_pen = np.where(reg_anom_mask, 4.0, 0.0)
+    flaw_pen = codes.map(lambda c: 2.0 if c in flaw_map else 0.0).astype(float)
+    unified_score = (best_sc + np.where(hit_count >= 2, 2.0, 0.0) - lift_pen - anom_pen - flaw_pen).clip(0.0, 100.0)
     df["unified_score"] = unified_score
     df["best_style"] = best_style
     df["_trend_align"] = trend_align
@@ -906,6 +982,9 @@ def score_four_lanes_frame(
     }
 
     flat_items: list[dict[str, Any]] = []
+    sector_counts: dict[str, int] = defaultdict(int)
+    sector_cap_skipped = 0
+    eff_max_sector = max(1, int(max_per_sector)) if max_per_sector else 0
     for _, row in passed_df.iterrows():
         if len(flat_items) >= target_n:
             break
@@ -913,6 +992,11 @@ def score_four_lanes_frame(
         name = str(row["short_name"] or code)
         ind = str(row["industry"] or "")
         ml_name = ml_map.get(code, "")
+        sector_bucket = (ml_name or ind).strip()
+        if eff_max_sector > 0 and sector_bucket and len(passed_df) > eff_max_sector:
+            if sector_counts[sector_bucket] >= eff_max_sector:
+                sector_cap_skipped += 1
+                continue
         cl = float(row.get("close") if pd.notna(row.get("close")) else (row.get("entry_price_high") or 10.0))
         chg = float(row.get("change_pct") if pd.notna(row.get("change_pct")) else 0.0)
         amt_yi = float(row.get("amount") if pd.notna(row.get("amount")) else 0.0) / 1e8
@@ -1002,6 +1086,40 @@ def score_four_lanes_frame(
             "close_pos": round(r_cp, 2),
             "body_ratio": round(r_br, 2),
         }
+        lift_info = lift_map.get(code)
+        lifting_risk_obj = (
+            {
+                "has_risk": True,
+                "lift_date": str(lift_info.get("lift_date") or ""),
+                "ratio_pct": round(float(lift_info.get("ratio_pct") or 0.0), 2),
+                "amount_yi": round(float(lift_info.get("amount_yi") or 0.0), 2),
+                "label": f"未来30日解禁预警({lift_info.get('lift_date')} · 占流通{float(lift_info.get('ratio_pct') or 0):.1f}%)",
+            }
+            if lift_info
+            else {"has_risk": False}
+        )
+        r_pct10 = float(row.get("_pct_10") or 0.0)
+        reg_anom_obj = (
+            {
+                "has_risk": True,
+                "pct_10": round(r_pct10, 1),
+                "label": f"临近监管严重异动红线（10日涨{r_pct10:+.1f}%，防停牌核查）",
+            }
+            if bool(row.get("_reg_anom"))
+            else {"has_risk": False}
+        )
+        flaw_info = flaw_map.get(code)
+        flaw_risk_obj = (
+            {
+                "has_risk": True,
+                "tier": "TIER2_WARNING",
+                "notice_date": str(flaw_info.get("notice_date") or ""),
+                "reason": str(flaw_info.get("reason") or ""),
+                "label": f"近1年历史瑕疵警示({flaw_info.get('notice_date') or '近期'}·限轻仓短线，不宜重仓长拿)",
+            }
+            if flaw_info
+            else {"has_risk": False}
+        )
         cand = _make_candidate(
             lane=lane_key,
             stock_code=code,
@@ -1028,13 +1146,21 @@ def score_four_lanes_frame(
             levels=levels,
             volume_price_tag=vp_tag,
             volume_price_features=vp_feats,
+            lifting_risk=lifting_risk_obj,
+            regulatory_anomaly_risk=reg_anom_obj,
+            history_flaw_risk=flaw_risk_obj,
             reason=(
                 f"市场统一分 {sc_val:.1f}（{LANE_META[lane_key]['name']}·{vp_tag}·量比{r_ar5:.2f}）| "
                 f"资金 {float(row['capital_score']):.1f}/技术 {float(row['technical_score']):.1f}{hot_note} | "
                 f"盈亏比 {levels['risk_reward_ratio']}:1 | "
                 f"{action_policy.get('action_label', '可执行')}(总仓≤{action_policy.get('position_cap_pct', 60)}%)"
+                + (f" | ⚠️{lifting_risk_obj['label']}" if lifting_risk_obj["has_risk"] else "")
+                + (f" | ⚠️{reg_anom_obj['label']}" if reg_anom_obj["has_risk"] else "")
+                + (f" | ⚠️{flaw_risk_obj['label']}" if flaw_risk_obj["has_risk"] else "")
             ),
         )
+        if sector_bucket:
+            sector_counts[sector_bucket] += 1
         lanes[lane_key].append(cand)
         flat_items.append(cand)
 
@@ -1061,12 +1187,16 @@ def score_four_lanes_frame(
         "dormant_styles": dormant_styles,
         "style_reasons": style_reasons,
         "min_quality_score": eff_floor,
+        "sector_concentration_cap_pct": SECTOR_CONCENTRATION_CAP_PCT,
+        "sector_cap_skipped": sector_cap_skipped,
         "scored_df": df,
     }
 
 
-def _fetch_universe_frame(engine: Engine, trade_date: str) -> tuple[pd.DataFrame, set[str]]:
-    """Load PIT daily kline (65d), capital flow (20d), finance, and recent critical notices."""
+def _fetch_universe_frame(
+    engine: Engine, trade_date: str
+) -> tuple[pd.DataFrame, set[str], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Load PIT daily kline (65d), capital flow (20d), finance, and tiered risk/flaw notices."""
     tds = _recent_trade_dates(engine, trade_date, limit=65)
     start_65d = tds[0] if tds else (date.fromisoformat(trade_date) - timedelta(days=105)).isoformat()
     start_20d = tds[-20] if len(tds) >= 20 else start_65d
@@ -1093,7 +1223,7 @@ def _fetch_universe_frame(engine: Engine, trade_date: str) -> tuple[pd.DataFrame
             {"d": trade_date},
         ).fetchall()
         if not today_rows:
-            return pd.DataFrame(), set()
+            return pd.DataFrame(), set(), {}, {}
 
         today_df = pd.DataFrame(
             today_rows,
@@ -1130,7 +1260,7 @@ def _fetch_universe_frame(engine: Engine, trade_date: str) -> tuple[pd.DataFrame
 
         codes = active_df["stock_code"].tolist()
         if not codes:
-            return pd.DataFrame(), set()
+            return pd.DataFrame(), set(), {}, {}
 
         # 2. 65-day kline history for technical indicators (single date-range query + vectorized rolling)
         code_set = set(codes)
@@ -1172,6 +1302,7 @@ def _fetch_universe_frame(engine: Engine, trade_date: str) -> tuple[pd.DataFrame
                 hdf["amount_ma20"] = g["amount"].transform(lambda s: s.rolling(20, min_periods=20).mean())
                 hdf["amount_min_20"] = g["amount"].transform(lambda s: s.rolling(20, min_periods=10).min())
                 hdf["pct_5"] = (hdf["close"] / g["close"].shift(5).replace(0, np.nan) - 1.0) * 100.0
+                hdf["pct_10"] = (hdf["close"] / g["close"].shift(10).replace(0, np.nan) - 1.0) * 100.0
                 hdf["volatility_20"] = g["change_pct"].transform(lambda s: s.rolling(20, min_periods=10).std()).fillna(2.5)
                 hdf["high_20"] = g["high"].transform(lambda s: s.rolling(20, min_periods=5).max())
                 hdf["prev_high_20"] = g["high_20"].shift(1).fillna(hdf["high_20"])
@@ -1190,7 +1321,7 @@ def _fetch_universe_frame(engine: Engine, trade_date: str) -> tuple[pd.DataFrame
 
                 last_feat = hdf.groupby("stock_code", sort=False).tail(1)[[
                     "stock_code", "ma5", "ma10", "ma20", "ma60",
-                    "amount_ma5", "amount_ma20", "amount_min_20", "pct_5", "volatility_20",
+                    "amount_ma5", "amount_ma20", "amount_min_20", "pct_5", "pct_10", "volatility_20",
                     "high_20", "prev_high_20", "high_60", "low_20", "dist_ma5", "dist_ma20",
                     "amount_ratio_5", "prev_amount_ratio_5", "zt_5d", "prev_one_word_2d", "prev_divergence",
                 ]]
@@ -1288,8 +1419,15 @@ def _fetch_universe_frame(engine: Engine, trade_date: str) -> tuple[pd.DataFrame
         except Exception:
             pass
 
-        # 6. Recent 7d critical risk announcements (PIT notice_date <= trade_date)
+        # 6. Tiered & time-decayed black history (strictly <= trade_date, zero look-ahead; Item 7)
+        #    Tier 1 (hard veto -> critical_codes): 7d critical + 180d unresolved fatal notices + mine_clearance >= 80
+        #    Tier 2 (warning tag only -> flaw_risk_map, NO exclusion): 365d general penalties/warnings + mine_clearance 60..79
+        #    Tier 3 (>365d resolved or stripped ST): clean pass (neither vetoed nor flagged)
         critical_codes: set[str] = set()
+        flaw_risk_map: dict[str, dict[str, Any]] = {}
+        td_date = date.fromisoformat(trade_date)
+        tier1_start = (td_date - timedelta(days=180)).isoformat()
+        tier2_start = (td_date - timedelta(days=365)).isoformat()
         try:
             n_rows = conn.execute(
                 text(
@@ -1303,12 +1441,122 @@ def _fetch_universe_frame(engine: Engine, trade_date: str) -> tuple[pd.DataFrame
             ).fetchall()
             for sc, title in n_rows:
                 t_str = str(title or "")
+                if any(ex in t_str for ex in _BLACK_HISTORY_BOILERPLATE_EXCLUDE):
+                    continue
+                if any(r in t_str for r in _RESOLVED_NOTICE_KEYWORDS):
+                    continue
                 if any(k in t_str for k in _CRITICAL_NOTICE_KEYWORDS):
                     critical_codes.add(str(sc).strip().zfill(6))
         except Exception:
             pass
 
-    return active_df, critical_codes
+        try:
+            bh_rows = conn.execute(
+                text(
+                    """
+                    SELECT stock_code, notice_date, title
+                      FROM si_notice_eastmoney
+                     WHERE notice_date BETWEEN :bhs AND :bhe
+                       AND (
+                           title LIKE '%立案调查%'
+                           OR title LIKE '%立案告知书%'
+                           OR title LIKE '%财务造假%'
+                           OR title LIKE '%实施退市风险警示%'
+                           OR title LIKE '%强制退市%'
+                           OR title LIKE '%重大违法%'
+                           OR title LIKE '%违规担保%'
+                           OR title LIKE '%行政处罚决定书%'
+                           OR title LIKE '%行政处罚事先告知书%'
+                           OR title LIKE '%虚假陈述%'
+                           OR title LIKE '%警示函%'
+                           OR title LIKE '%信披违规%'
+                           OR title LIKE '%监管关注函%'
+                           OR title LIKE '%通报批评%'
+                           OR title LIKE '%公开谴责%'
+                           OR title LIKE '%实施其他风险警示%'
+                       )
+                     ORDER BY notice_date DESC
+                    """
+                ),
+                {"bhs": tier2_start, "bhe": trade_date},
+            ).fetchall()
+            for sc, nd, title in bh_rows:
+                t_str = str(title or "")
+                if any(ex in t_str for ex in _BLACK_HISTORY_BOILERPLATE_EXCLUDE):
+                    continue
+                cs = str(sc).strip().zfill(6)
+                nd_str = str(nd)[:10]
+                is_resolved = any(r in t_str for r in _RESOLVED_NOTICE_KEYWORDS)
+                # Tier 1: within 180d + unresolved fatal mine -> hard veto
+                if nd_str >= tier1_start and not is_resolved and any(k in t_str for k in _TIER1_FATAL_NOTICE_KEYWORDS):
+                    critical_codes.add(cs)
+                    continue
+                # Tier 2: within 365d -> warning tag only (do NOT hard exclude!)
+                if any(k in t_str for k in _TIER2_FLAW_NOTICE_KEYWORDS) or any(k in t_str for k in _TIER1_FATAL_NOTICE_KEYWORDS):
+                    prev_f = flaw_risk_map.get(cs)
+                    if not prev_f or nd_str > str(prev_f.get("notice_date") or ""):
+                        flaw_risk_map[cs] = {
+                            "notice_date": nd_str,
+                            "reason": t_str[:80],
+                        }
+        except Exception:
+            pass
+
+        try:
+            mc_rows = conn.execute(
+                text(
+                    """
+                    SELECT stock_code, score, f_type, reason
+                      FROM st_mine_clearance_tdx
+                     WHERE etl_sync_at IS NULL OR etl_sync_at <= :cut
+                    """
+                ),
+                {"cut": f"{trade_date} 23:59:59"},
+            ).fetchall()
+            for sc_m, sc_val, f_t, rsn in mc_rows:
+                cs = str(sc_m).strip().zfill(6)
+                blob = f"{f_t or ''} {rsn or ''}"
+                sc_num = float(sc_val) if sc_val is not None else 0.0
+                if sc_num >= 80.0 or any(k in blob for k in _MINE_CLEARANCE_FATAL_KEYWORDS):
+                    critical_codes.add(cs)
+                elif sc_num >= 60.0 or any(k in blob for k in _MINE_CLEARANCE_FLAW_KEYWORDS):
+                    flaw_risk_map.setdefault(cs, {"notice_date": trade_date, "reason": blob.strip()[:80]})
+        except Exception:
+            pass
+
+        # Clean Tier 2 map of anything already Tier 1 vetoed
+        for cs in list(critical_codes):
+            flaw_risk_map.pop(cs, None)
+
+        # 7. Upcoming 30-day share unlock risk from st_stock_lifting_last_month (PIT-known schedule)
+        lifting_risk_map: dict[str, dict[str, Any]] = {}
+        try:
+            lift_end = (date.fromisoformat(trade_date) + timedelta(days=30)).isoformat()
+            l_rows = conn.execute(
+                text(
+                    "SELECT stock_code, lift_date, ratio, amount "
+                    "FROM st_stock_lifting_last_month "
+                    "WHERE lift_date BETWEEN :ls AND :le"
+                ),
+                {"ls": trade_date, "le": lift_end},
+            ).fetchall()
+            for sc_l, ld_l, rat_l, amt_l in l_rows:
+                cs = str(sc_l).strip().zfill(6)
+                rat_f = float(rat_l or 0.0)
+                amt_yi_f = float(amt_l or 0.0) / 1e8
+                if rat_f < 1.0 and amt_yi_f < 1.0:
+                    continue
+                prev_l = lifting_risk_map.get(cs)
+                if not prev_l or rat_f > prev_l["ratio_pct"] or amt_yi_f > prev_l["amount_yi"]:
+                    lifting_risk_map[cs] = {
+                        "lift_date": str(ld_l)[:10],
+                        "ratio_pct": round(rat_f, 2),
+                        "amount_yi": round(amt_yi_f, 2),
+                    }
+        except Exception:
+            pass
+
+    return active_df, critical_codes, lifting_risk_map, flaw_risk_map
 
 
 def _pool_edition_summary(doc: Mapping[str, Any] | None) -> dict[str, Any] | None:
@@ -1379,7 +1627,7 @@ def build_four_lane_pool(
             for item in ml.get(grp) or []:
                 mainline_code_to_name.setdefault(str(item["stock_code"]).zfill(6), ml_name_s)
 
-    universe_df, critical_codes = _fetch_universe_frame(engine, td)
+    universe_df, critical_codes, lifting_risk_map, flaw_risk_map = _fetch_universe_frame(engine, td)
     scored = score_four_lanes_frame(
         universe_df,
         action_policy=action_policy,
@@ -1387,6 +1635,8 @@ def build_four_lane_pool(
         trade_date=td,
         top_n=target_n,
         critical_risk_codes=critical_codes,
+        lifting_risk_map=lifting_risk_map,
+        flaw_risk_map=flaw_risk_map,
     )
 
     observed_at = _now_shanghai().strftime("%Y-%m-%d %H:%M:%S")
@@ -1414,6 +1664,8 @@ def build_four_lane_pool(
         "light": gate.get("light", "YELLOW"),
         "position_cap_pct": int(action_policy.get("position_cap_pct") or 0),
         "single_stock_cap_pct": int(action_policy.get("single_stock_cap_pct") or 0),
+        "sector_concentration_cap_pct": SECTOR_CONCENTRATION_CAP_PCT,
+        "intraday_time_windows": [dict(w) for w in INTRADAY_TIME_WINDOWS],
         "lane_notes": scored["lane_notes"],
         "lanes": scored["lanes"],
         "flat_items": scored["flat_items"],
@@ -1691,6 +1943,7 @@ def evaluate_holding_handoffs(
             or pnl_pct <= stop_limit
             or (ma10 > 0 and close > 0 and close < ma10 * 0.985 and pnl_pct < 0)
         ):
+            deep_prefix = f"已深度破位/亏损 {pnl_pct:+.2f}%" if pnl_pct <= -10.0 else f"触及结构止损/破10日线（浮亏 {pnl_pct:+.2f}%）"
             actions.append(
                 {
                     "stock_code": code,
@@ -1698,7 +1951,42 @@ def evaluate_holding_handoffs(
                     "from_lane": lane,
                     "to_lane": "EXIT_STOP",
                     "rule": "反死扛硬红线",
-                    "action": f"触及结构止损/破10日线（浮盈 {pnl_pct:+.1f}%），严禁将短线拿成波段死扛，果断止损出局",
+                    "action": f"{deep_prefix}，严禁补仓或将短线拿成波段死扛，反抽减仓/用对手价保护价果断止损出局",
+                }
+            )
+            continue
+
+        # Redline 1.5 (Anti-Trap Detail 3): Logic-broken early cut BEFORE waiting for -8% hard stop!
+        net_inflow = float(h.get("net_inflow") or h.get("main_net_inflow") or 0.0)
+        broke_ma_with_vol = bool(
+            close > 0
+            and ((ma5 > 0 and close < ma5) or (ma10 > 0 and close < ma10))
+            and vol_ratio >= 1.2
+            and (net_inflow < 0.0 or chg_pct <= -1.5)
+        )
+        logic_broken = bool(
+            h.get("logic_broken")
+            or ml_stage == "EBB"
+            or huddle_collapse
+            or broke_ma_with_vol
+        )
+        if logic_broken and not is_limit_up and pnl_pct < 3.0:
+            why_parts = []
+            if ml_stage == "EBB":
+                why_parts.append(f"所属板块({ml_name})退潮")
+            if huddle_collapse:
+                why_parts.append("抱团瓦解")
+            if broke_ma_with_vol:
+                why_parts.append("放量破5/10日均线伴资金流出")
+            why_txt = "、".join(why_parts) or "买入逻辑证伪"
+            actions.append(
+                {
+                    "stock_code": code,
+                    "stock_name": name,
+                    "from_lane": lane,
+                    "to_lane": "EARLY_CUT",
+                    "rule": "逻辑证伪提前纠错",
+                    "action": f"逻辑证伪（{why_txt}，当前盈亏 {pnl_pct:+.2f}%），不等跌到-8%硬止损，次日反抽即果断纠错离场",
                 }
             )
             continue

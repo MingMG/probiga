@@ -14063,6 +14063,10 @@ def recommended_stocks(
                             "reason": str(it.get("reason") or ""),
                             "volume_price_tag": str(it.get("volume_price_tag") or "量价均衡"),
                             "volume_price_features": dict(it.get("volume_price_features") or {}),
+                            "execution_plan": dict(it.get("execution_plan") or {}),
+                            "lifting_risk": dict(it.get("lifting_risk") or {"has_risk": False}),
+                            "regulatory_anomaly_risk": dict(it.get("regulatory_anomaly_risk") or {"has_risk": False}),
+                            "history_flaw_risk": dict(it.get("history_flaw_risk") or {"has_risk": False}),
                             "signal_reason": f"{it.get('entry_rule', '')} | {it.get('invalidation_condition', '')}",
                             "sources": f"four_lanes+act:{act_lvl}+cap:{pos_cap}",
                             "premarket_adjustment": str(it.get("premarket_adjustment") or "UNCHANGED"),
@@ -14082,6 +14086,36 @@ def recommended_stocks(
                     result["active_styles"] = list(unified_pool.get("active_styles") or pol.get("active_styles") or [])
                     result["dormant_styles"] = list(unified_pool.get("dormant_styles") or pol.get("dormant_styles") or [])
                     result["style_switch_facts"] = unified_pool.get("style_switch_facts") or {}
+                    result["sector_concentration_cap_pct"] = int(unified_pool.get("sector_concentration_cap_pct") or 20)
+                    result["intraday_time_windows"] = list(unified_pool.get("intraday_time_windows") or [])
+                    # Bug 2 Fix: Never leak stale VERIFIED_EMPTY when unified pool has active picks!
+                    stage_cn = "待 09:26 竞价检阅" if result["stage"] == "PRE_AUCTION_WATCH" else ("09:26 竞价已确认" if result["stage"] == "AUCTION_CONFIRMED" else result["stage"])
+                    if len(unified_rows) > 0:
+                        result["publication_status"] = "VERIFIED_ACTIVE"
+                        result["note"] = f"已发布 · {len(unified_rows)} 只 · {stage_cn}"
+                    else:
+                        result["publication_status"] = "VERIFIED_EMPTY"
+                        result["note"] = "空仓休息（一级策略）：今日无达标标的，宁缺毋滥"
+                    freshness_obj = dict(result.get("freshness") or {}) if isinstance(result.get("freshness"), dict) else {}
+                    freshness_obj.update({
+                        "status_label": result["note"],
+                        "publication_status": result["publication_status"],
+                        "is_empty": len(unified_rows) == 0,
+                        "pool_count": len(unified_rows),
+                        "stage": result["stage"],
+                        "data_cutoff_at": result["data_cutoff_at"],
+                    })
+                    result["freshness"] = freshness_obj
+                    try:
+                        from server.common.battle_chain_delivery import build_cash_strategy, build_cool_off_guard
+                        result["cash_strategy"] = build_cash_strategy(
+                            get_engine(),
+                            {"action_policy": pol, "style_switch_facts": result["style_switch_facts"]},
+                            unified_pool,
+                        )
+                        result["cool_off_guard"] = build_cool_off_guard(get_engine())
+                    except Exception:
+                        pass
                     result["available_editions"] = unified_pool.get("available_editions") or ["post_close"]
                     result["post_close_edition"] = unified_pool.get("post_close_summary")
                     result["premarket_edition"] = unified_pool.get("premarket_summary")
