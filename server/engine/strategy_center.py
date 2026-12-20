@@ -55,7 +55,7 @@ from server.common.versioned_strategy_config import (
     strategy_score_field_map,
     validate_versioned_strategy_runtime,
 )
-from server.engine.market_state_v2 import transition_market_state
+from server.engine.market_truth import transition_market_state
 from server.engine.market_trend import compact_market_trend_observation
 from server.engine.strategy_execution_adapters import (
     execute_dynamic_adapter_candidate_batch,

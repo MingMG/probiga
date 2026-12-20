@@ -59,7 +59,7 @@ def producer_identity(family="immutable_v3_sleeve"):
     if family=='immutable_manifest':
         files=('server/engine/native_original_prepare.py','server/engine/strategy_center.py',
             'server/common/daily_delivery_control.py','server/common/analysis_pool_receipt.py',
-            'server/common/versioned_strategy_config.py','server/engine/market_state_v2.py','server/engine/native_opening_research.py',
+            'server/common/versioned_strategy_config.py','server/engine/market_truth.py','server/engine/native_opening_research.py',
             'server/engine/strategy_price_backtest.py')
     return {relative: frozen_source_sha256(ROOT / relative) for relative in files}
 

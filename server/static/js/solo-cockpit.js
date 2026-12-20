@@ -352,6 +352,77 @@
 
         var html = '<div style="max-width:1360px;margin:0 auto;padding:4px 0 24px">';
 
+        // Row -1: Unified Single Source of Truth Banner ("今日不宜出手" + 唯一主线 + P0/P1 事件 + 四类策略池)
+        var ut = data.unified_truth || {};
+        var mt = ut.market_truth || {};
+        var mtGate = mt.no_trade_gate || {};
+        var mtSent = mt.sentiment || {};
+        var mtMls = mt.mainlines || [];
+        var mtEvs = ((ut.event_stream || {}).events || []).slice(0, 5);
+        var mtPool = ut.action_pool || {};
+        var mtLanes = mtPool.lanes || {};
+        var mtNotes = mtPool.lane_notes || {};
+        var mtSc = (ut.scorecard || {}).lanes || {};
+        var handoffs = data.holding_handoffs || [];
+        if (mt.status === 'READY') {
+            var isRed = !!mtGate.no_trade || mtGate.light === 'RED';
+            var isYellow = mtGate.light === 'YELLOW';
+            var bannerBg = isRed ? 'background:#fef2f2;border:2px solid #dc2626;color:#991b1b' : (isYellow ? 'background:#fffbeb;border:2px solid #f59e0b;color:#92400e' : 'background:#f0fdf4;border:2px solid #16a34a;color:#166534');
+            var lightIcon = isRed ? '🔴' : (isYellow ? '🟡' : '🟢');
+            html += '<section style="border-radius:12px;padding:14px 18px;margin-bottom:14px;' + bannerBg + '">' +
+                '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">' +
+                '<div style="font-size:17px;font-weight:800">' + lightIcon + ' ' + esc(mtGate.headline || '市场真相已同步') + '</div>' +
+                '<div style="font-size:11.5px;opacity:.85">统一真相层 · 情绪 <b>' + esc((mtSent.cycle || '') + ' ' + (mtSent.label || '')) + '</b> · 仓位上限 <b>≤' + esc(mtGate.position_cap_pct) + '%</b> · 哈希 <code>' + esc(ut.truth_hash || '') + '</code></div>' +
+                '</div>' +
+                ((mtGate.reasons || []).length ? '<div style="font-size:12.5px;margin-top:6px">依据：' + esc((mtGate.reasons || []).join('；')) + '</div>' : '') +
+                '</section>';
+
+            // Unified Mainlines + P0/P1 Event Stream
+            html += '<section style="' + cardStyle + ';border-left:4px solid #2563eb">' +
+                '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:14px">' +
+                '<div><div style="font-size:11px;color:#64748b;font-weight:600;margin-bottom:6px">🧭 唯一主线榜单 Top 3（东财概念口径 · 启动/发酵/高潮/退潮 · 企微同源）</div>' +
+                (mtMls.length ? mtMls.map(function (m) {
+                    var stTone = m.stage === 'EBB' ? 'danger' : (m.stage === 'CLIMAX' ? 'warning' : 'safe');
+                    var lds = (m.leaders || []).map(function (s) { return esc(s.stock_name) + '(' + fmtPct(s.change_pct) + ')'; }).join('、') || '—';
+                    var mids = (m.mid_caps || []).map(function (s) { return esc(s.stock_name); }).join('、') || '—';
+                    return '<div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;margin-bottom:6px;font-size:12px">' +
+                        '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px"><b>' + esc(m.name) + '</b> ' + badge(m.stage_label || m.stage, stTone) + '</div>' +
+                        '<div style="color:#475569;margin-top:4px">今日 ' + fmtPct(m.change_pct) + ' · 涨停 ' + esc(m.limit_up_count) + '家 · 5日持续 ' + esc(m.persistence_5d) + '天 · 龙头：' + lds + '｜中军：' + mids + '</div></div>';
+                }).join('') : '<div style="font-size:12.5px;color:#64748b;background:#f8fafc;padding:10px;border-radius:8px">' + esc(mt.mainline_summary || '今日无明确主线（电风扇轮动）') + '</div>') +
+                '</div>' +
+                '<div><div style="font-size:11px;color:#64748b;font-weight:600;margin-bottom:6px">⚡ 结构化消息事件流（P0/P1 · 方向 / 消化度 / 板块联动）</div>' +
+                (mtEvs.length ? mtEvs.map(function (ev) {
+                    var dTone = ev.direction === 'BULLISH' ? 'danger' : (ev.direction === 'BEARISH' ? 'safe' : 'neutral');
+                    return '<div style="border-bottom:1px dashed #e2e8f0;padding:5px 0;font-size:12px">' +
+                        badge((ev.priority || '').slice(0, 2) + ' ' + (ev.direction_label || ''), dTone) + ' ' +
+                        '<b>' + esc(ev.title) + '</b>' +
+                        '<div style="color:#64748b;font-size:11.5px;margin-top:2px">' + esc(ev.digestion_label || '') + ' ｜ ' + esc(ev.market_reaction || '') + '</div></div>';
+                }).join('') : '<div style="font-size:12.5px;color:#64748b;background:#f8fafc;padding:10px;border-radius:8px">近 24 小时无 P0/P1 级重大事件。</div>') +
+                '</div></div>' +
+                '<div style="margin-top:12px;border-top:1px solid #e2e8f0;padding-top:10px">' +
+                '<div style="font-size:11px;color:#64748b;font-weight:600;margin-bottom:8px">🎯 四类统一策略池（短线 / 波段 / 主升浪 / 主线 · 弱市红灯自动冻结追高 · 含 09:26 竞价确认与可成交成绩单）</div>' +
+                '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:10px">' +
+                [['short_term', '⚡ 短线'], ['swing', '🌊 波段（正期望低吸）'], ['main_wave', '🚀 主升浪'], ['mainline', '🔥 主线']].map(function (pair) {
+                    var lk = pair[0], lTitle = pair[1], lItems = mtLanes[lk] || [], lNote = mtNotes[lk] || '';
+                    var scRow = mtSc[lk] || {}, sc5 = ((scRow.horizons || {})['5d'] || {}).fillable || {};
+                    var scTag = sc5.status === 'READY' ? ('5日可成交 ' + (sc5.avg_pct >= 0 ? '+' : '') + sc5.avg_pct + '% / 胜率' + sc5.win_rate_pct + '%') : ('样本 ' + (scRow.evaluated || 0) + ' (累积中)');
+                    return '<div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:10px;font-size:12px">' +
+                        '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px"><b>' + lTitle + '</b><span style="font-size:11px;color:#475569">' + esc(scTag) + '</span></div>' +
+                        '<div style="font-size:11px;color:#64748b;margin-bottom:6px">' + esc(lNote) + '</div>' +
+                        (lItems.length ? lItems.map(function (it) {
+                            var aTone = it.auction_status === 'UNFILLABLE_SKIP' || it.auction_status === 'REJECT_WEAK' ? 'danger' : (it.auction_status === 'EXECUTABLE' ? 'safe' : 'neutral');
+                            return '<div style="border-top:1px dashed #e2e8f0;padding:5px 0">' +
+                                stockLink(it.stock_code, it.stock_name) + ' ' + fmtPct(it.change_pct) + ' ' + badge(it.auction_status || '待竞价', aTone) +
+                                '<div style="color:#475569;font-size:11px">' + esc(it.role) + ' · 禁追 ' + fmtNum(it.no_chase_price) + ' · 止损 ' + fmtNum(it.hard_stop_price) + '</div></div>';
+                        }).join('') : '<div style="color:#94a3b8;font-size:11.5px">当前空池</div>') +
+                        '</div>';
+                }).join('') +
+                '</div>' +
+                (handoffs.length ? '<div style="margin-top:8px;background:#fff7ed;border:1px solid #fdba74;border-radius:8px;padding:8px 10px;font-size:12px;color:#9a3412"><b>🔄 持仓策略交接与反死扛提醒：</b>' +
+                    handoffs.map(function (hf) { return esc(hf.stock_code + ' ' + hf.stock_name + '[' + hf.rule + ']: ' + hf.action); }).join(' ｜ ') + '</div>' : '') +
+                '</div></section>';
+        }
+
         // Row 0: Pre-market Health + External Market Gate + Account Drawdown Governor
         html += '<section style="' + cardStyle + ';padding:12px 16px;background:linear-gradient(90deg,#f8fafc,#ffffff)">' +
             '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:10px;font-size:12px">' +
@@ -511,7 +582,7 @@
             '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
             '<button type="button" id="scShadowSnapBtn" style="padding:6px 12px;border:1px solid #0f766e;border-radius:8px;background:#f0fdfa;color:#0f766e;font-weight:600;cursor:pointer;font-size:12px">📌 锁定今日影子快照</button>' +
             '<select id="scWecomWinSel" style="padding:5px 8px;border:1px solid #cbd5e1;border-radius:6px;font-size:12px">' +
-            '<option value="premarket">09:10 战前体检</option><option value="auction">09:26 竞价红绿灯</option><option value="intraday">盘中持仓秒预警</option><option value="close">14:45 尾盘确认</option><option value="review" selected>17:30 盘后一屏计划</option>' +
+            '<option value="premarket">08:45 盘前作战令</option><option value="auction">09:26 竞价确认</option><option value="intraday">盘中重要事件</option><option value="review" selected>18:15 盘后复盘与明日计划</option><option value="weekly">周五 19:00 每周成绩单</option>' +
             '</select>' +
             '<button type="button" id="scWecomWinBtn" style="padding:6px 12px;border:1px solid #2563eb;border-radius:8px;background:#eff6ff;color:#1d4ed8;font-weight:600;cursor:pointer;font-size:12px">📲 推送选定时间窗</button>' +
             '</div></div>' +

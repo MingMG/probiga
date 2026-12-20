@@ -789,9 +789,30 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
         for t in ai_themes_index[:8]
     ]
 
+    # Attach unified Single Source of Truth (Sentiment + Top-3 Mainlines + Event Stream + 4-Lane Pool + Scorecard)
+    unified_bundle: dict[str, Any] = {}
+    holding_handoffs: list[dict[str, Any]] = []
+    try:
+        from server.common.battle_chain_delivery import load_unified_battle_bundle
+        from server.engine.strategy_four_lanes import evaluate_holding_handoffs
+
+        unified_bundle = load_unified_battle_bundle(engine, trade_date=td)
+        mt = unified_bundle.get("market_truth") or {}
+        if mt.get("status") == "READY":
+            mt_sent = mt.get("sentiment") or {}
+            mt_gate = mt.get("no_trade_gate") or {}
+            cycle = f"{mt_sent.get('cycle', '')} · {mt_sent.get('label', cycle)}"
+            pos_cap_pct = min(int(pos_cap_pct), int(mt_gate.get("position_cap_pct") or pos_cap_pct))
+            headline = str(mt_gate.get("headline") or headline)
+            holding_handoffs = evaluate_holding_handoffs(holdings_diag, mt)
+    except Exception:
+        unified_bundle = {}
+
     payload = {
         "status": "ok",
         "trade_date": td,
+        "unified_truth": unified_bundle,
+        "holding_handoffs": holding_handoffs,
         "premarket_health": premarket_health,
         "external_gate": external_gate,
         "drawdown_governor": drawdown_governor,

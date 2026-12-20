@@ -1,0 +1,1175 @@
+# -*- coding: utf-8 -*-
+"""Unified Market Truth Layer — Single Source of Truth for ProBigA.
+
+Replaces fragmented sentiment/regime/mainline calculations with one deterministic,
+zero-DDL persisted daily truth object (``st_strategy_center_config._market_truth_daily``):
+  1. One 5-state sentiment cycle (ICE / START / FERMENT / CLIMAX / EBB) with hysteresis
+  2. One Eastmoney-concept Top-3 mainline engine (START / FERMENT / CLIMAX / EBB)
+  3. One top-level "今日不宜出手" (No-Trade Gate) traffic light shared by Web & WeCom
+
+Also absorbs the V2 market-state transition helper formerly in ``market_state_v2.py``.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from datetime import date, datetime, timedelta
+import hashlib
+import json
+import math
+import statistics
+from typing import Any, Mapping, Sequence
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import text
+from sqlalchemy.engine import Engine
+
+from server.common.versioned_strategy_config import (
+    load_market_state_config,
+    market_state_config_hash,
+)
+
+SCHEMA = "probiga.market-truth.v1"
+TRUTH_DAILY_KEY = "_market_truth_daily"
+TRUTH_LATEST_KEY = "_market_truth_latest"
+MAX_HISTORY_DAYS = 90
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+CYCLE_META: dict[str, dict[str, Any]] = {
+    "ICE": {
+        "label": "冰点试错期",
+        "position_cap_pct": 20,
+        "advice": "极端冰点仅可轻仓观察冰点反核/波段低吸，严禁追高",
+    },
+    "START": {
+        "label": "启动修复期",
+        "position_cap_pct": 60,
+        "advice": "情绪转暖启动，四类策略开启，优先主线与短线试错",
+    },
+    "FERMENT": {
+        "label": "发酵主升期",
+        "position_cap_pct": 80,
+        "advice": "主线明确、赚钱效应持续，四类策略全开正常仓位",
+    },
+    "CLIMAX": {
+        "label": "高潮分化期",
+        "position_cap_pct": 40,
+        "advice": "高潮后严禁追高新开仓，仅做核心主线分歧低吸与持仓兑现",
+    },
+    "EBB": {
+        "label": "退潮防守期",
+        "position_cap_pct": 10,
+        "advice": "退潮亏损效应扩散，触发今日不宜出手，短线/主升浪新开仓冻结",
+    },
+}
+
+MAINLINE_STAGE_LABELS: dict[str, str] = {
+    "START": "启动",
+    "FERMENT": "发酵",
+    "CLIMAX": "高潮",
+    "EBB": "退潮",
+}
+
+STATE_SEVERITY = {
+    "trend_bullish": 0,
+    "high_range": 1,
+    "risk_declining": 2,
+    "extreme_event": 3,
+    "unknown": 4,
+}
+
+
+def _now_shanghai() -> datetime:
+    return datetime.now(SHANGHAI).replace(tzinfo=None, microsecond=0)
+
+
+def _num(value: Any, default: float | None = None) -> float | None:
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        return default
+    return n if math.isfinite(n) else default
+
+
+def _round2(value: float | None) -> float | None:
+    return None if value is None else round(float(value), 2)
+
+
+def _kv_read(engine: Engine, key: str) -> dict[str, Any] | None:
+    try:
+        with engine.connect() as conn:
+            raw = conn.execute(
+                text(
+                    "SELECT config_json FROM st_strategy_center_config "
+                    "WHERE strategy_key = :k LIMIT 1"
+                ),
+                {"k": key},
+            ).scalar()
+        if not raw:
+            return None
+        parsed = json.loads(str(raw))
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def _kv_write(engine: Engine, key: str, payload: Mapping[str, Any], *, updated_by: str = "market_truth") -> None:
+    serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
+    now_dt = _now_shanghai()
+    with engine.begin() as conn:
+        exists = conn.execute(
+            text("SELECT 1 FROM st_strategy_center_config WHERE strategy_key = :k LIMIT 1"),
+            {"k": key},
+        ).scalar()
+        if exists:
+            conn.execute(
+                text(
+                    "UPDATE st_strategy_center_config "
+                    "SET config_json = :p, version = version + 1, "
+                    "updated_by = :u, updated_at = :t "
+                    "WHERE strategy_key = :k"
+                ),
+                {"k": key, "p": serialized, "u": updated_by, "t": now_dt},
+            )
+        else:
+            conn.execute(
+                text(
+                    "INSERT INTO st_strategy_center_config "
+                    "(strategy_key, enabled, base_weight, config_json, version, updated_by, updated_at) "
+                    "VALUES (:k, 0, 0.0000, :p, 1, :u, :t)"
+                ),
+                {"k": key, "p": serialized, "u": updated_by, "t": now_dt},
+            )
+
+
+def canonical_truth_hash(payload: Mapping[str, Any]) -> str:
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+# ---------------------------------------------------------------------------
+# Absorbed V2 deterministic classifier (replaces deleted market_state_v2.py)
+# ---------------------------------------------------------------------------
+
+def classify_market_state(
+    snapshot: dict[str, Any] | None,
+    *,
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    snapshot = snapshot or {}
+    config = config or load_market_state_config()
+    thresholds = config["thresholds"]
+    risk = _num(snapshot.get("risk_score"))
+    change = _num(snapshot.get("market_change_pct"))
+    breadth = _num(snapshot.get("breadth_pct"))
+    trend = _num(snapshot.get("trend_score"))
+    switch = _num(snapshot.get("switch_score"))
+    evidence: list[str] = []
+
+    extreme_cfg = thresholds["extreme_event"]
+    extreme_flag = any(bool(snapshot.get(flag)) for flag in extreme_cfg["explicit_flags"])
+    if (
+        extreme_flag
+        or (risk is not None and risk >= float(extreme_cfg["risk_score_enter_gte"]))
+        or (change is not None and change <= float(extreme_cfg["market_change_enter_lte"]))
+    ):
+        if extreme_flag:
+            evidence.append("极端事件标志已触发")
+        if risk is not None and risk >= float(extreme_cfg["risk_score_enter_gte"]):
+            evidence.append(f"风险分数{risk:.1f}达到极端阈值")
+        if change is not None and change <= float(extreme_cfg["market_change_enter_lte"]):
+            evidence.append(f"市场变动{change:.2f}%达到极端阈值")
+        return {"candidate_state": "extreme_event", "evidence": evidence, "source_status": "fresh"}
+
+    risk_cfg = thresholds["risk_declining"]
+    risk_flag = any(bool(snapshot.get(flag)) for flag in risk_cfg["explicit_flags"])
+    if (
+        risk_flag
+        or (risk is not None and risk >= float(risk_cfg["risk_score_enter_gte"]))
+        or (change is not None and change < float(risk_cfg["market_change_enter_lt"]))
+    ):
+        if risk_flag:
+            evidence.append("风险/技术风控标志已触发")
+        if risk is not None and risk >= float(risk_cfg["risk_score_enter_gte"]):
+            evidence.append(f"风险分数{risk:.1f}偏高")
+        if change is not None and change < float(risk_cfg["market_change_enter_lt"]):
+            evidence.append(f"市场变动{change:.2f}%偏弱")
+        return {"candidate_state": "risk_declining", "evidence": evidence, "source_status": "fresh"}
+
+    high_cfg = thresholds["high_range"]
+    high_flag = any(bool(snapshot.get(flag)) for flag in high_cfg["explicit_flags"])
+    if (
+        high_flag
+        or (breadth is not None and breadth < float(high_cfg["breadth_enter_lt"]))
+        or (switch is not None and switch >= float(high_cfg["switch_score_enter_gte"]))
+    ):
+        if high_flag:
+            evidence.append("市场处于高位区间")
+        if breadth is not None and breadth < float(high_cfg["breadth_enter_lt"]):
+            evidence.append(f"市场宽度{breadth:.1f}%收窄")
+        if switch is not None and switch >= float(high_cfg["switch_score_enter_gte"]):
+            evidence.append(f"风格切换分数{switch:.1f}偏高")
+        return {"candidate_state": "high_range", "evidence": evidence, "source_status": "fresh"}
+
+    bull_cfg = thresholds["trend_bullish"]
+    if risk is not None and breadth is not None and trend is not None:
+        if (
+            trend >= float(bull_cfg["trend_score_enter_gte"])
+            and breadth >= float(bull_cfg["breadth_enter_gte"])
+            and risk < float(bull_cfg["risk_score_enter_lt"])
+        ):
+            evidence.extend(
+                [
+                    f"趋势分数{trend:.1f}达到偏多阈值",
+                    f"市场宽度{breadth:.1f}%支持趋势",
+                    f"风险分数{risk:.1f}低于偏多上限",
+                ]
+            )
+            return {"candidate_state": "trend_bullish", "evidence": evidence, "source_status": "fresh"}
+        evidence.append("有效数据未满足趋势偏多，按高位震荡观察")
+        return {"candidate_state": "high_range", "evidence": evidence, "source_status": "fresh"}
+
+    available = {
+        "risk_score": risk,
+        "market_change_pct": change,
+        "breadth_pct": breadth,
+        "trend_score": trend,
+        "switch_score": switch,
+    }
+    missing = [k for k, v in available.items() if v is None]
+    return {
+        "candidate_state": "unknown",
+        "evidence": ["缺少状态模型必要输入：" + "、".join(missing)],
+        "source_status": "missing",
+        "missing_inputs": missing,
+    }
+
+
+def transition_market_state(
+    snapshot: dict[str, Any] | None,
+    *,
+    previous: dict[str, Any] | None = None,
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    config = config or load_market_state_config()
+    classified = classify_market_state(snapshot, config=config)
+    candidate = str(classified["candidate_state"])
+    transition = config["transition"]
+    previous = previous or {}
+    previous_final = str(previous.get("final_state") or "")
+    previous_candidate = str(previous.get("candidate_state") or "")
+    previous_streak = int(previous.get("candidate_streak") or 0)
+    previous_days = int(previous.get("state_days") or 0)
+    previous_cooldown = int(previous.get("cooldown_remaining") or 0)
+
+    result = {
+        **classified,
+        "key": candidate,
+        "final_state": candidate,
+        "candidate_streak": 1,
+        "state_days": 1,
+        "cooldown_remaining": 0,
+        "config_version": str(config["config_version"]),
+        "config_hash": market_state_config_hash(),
+        "transition_reason": "initial_state",
+    }
+    if candidate == "unknown":
+        result["key"] = "unknown"
+        result["transition_reason"] = "missing_required_inputs"
+        return result
+    if not previous_final or previous_final == "unknown":
+        if candidate == "extreme_event":
+            result["cooldown_remaining"] = int(transition["cooldown_after_extreme_trade_days"])
+            result["transition_reason"] = "initial_extreme_event"
+        return result
+
+    candidate_streak = previous_streak + 1 if candidate == previous_candidate else 1
+    result["candidate_streak"] = candidate_streak
+
+    if candidate == "extreme_event":
+        result["key"] = "extreme_event"
+        result["final_state"] = "extreme_event"
+        result["state_days"] = previous_days + 1 if previous_final == candidate else 1
+        result["cooldown_remaining"] = int(transition["cooldown_after_extreme_trade_days"])
+        result["transition_reason"] = "extreme_event_immediate"
+        return result
+
+    if previous_final == "extreme_event":
+        result["key"] = str(transition["cooldown_state"])
+        result["final_state"] = str(transition["cooldown_state"])
+        result["state_days"] = 1
+        result["cooldown_remaining"] = int(transition["cooldown_after_extreme_trade_days"])
+        result["transition_reason"] = "post_extreme_cooldown_started"
+        return result
+
+    if previous_cooldown > 0:
+        result["key"] = str(transition["cooldown_state"])
+        result["final_state"] = str(transition["cooldown_state"])
+        result["state_days"] = previous_days + 1 if previous_final == result["final_state"] else 1
+        result["cooldown_remaining"] = max(0, previous_cooldown - 1)
+        result["transition_reason"] = "post_extreme_cooldown_active"
+        return result
+
+    risk = _num((snapshot or {}).get("risk_score"))
+    change = _num((snapshot or {}).get("market_change_pct"))
+    breadth = _num((snapshot or {}).get("breadth_pct"))
+    trend = _num((snapshot or {}).get("trend_score"))
+    switch = _num((snapshot or {}).get("switch_score"))
+    thresholds = config["thresholds"]
+    keep_previous = False
+    if previous_final == "risk_declining":
+        cfg = thresholds["risk_declining"]
+        risk_flag = any(bool((snapshot or {}).get(flag)) for flag in cfg["explicit_flags"])
+        keep_previous = (
+            risk_flag or risk is None or change is None
+            or risk >= float(cfg["risk_score_exit_lt"])
+            or change < float(cfg["market_change_exit_gte"])
+        )
+    elif previous_final == "high_range":
+        cfg = thresholds["high_range"]
+        high_flag = any(bool((snapshot or {}).get(flag)) for flag in cfg["explicit_flags"])
+        keep_previous = (
+            high_flag or breadth is None or switch is None
+            or breadth < float(cfg["breadth_exit_gte"])
+            or switch >= float(cfg["switch_score_exit_lt"])
+        )
+    elif previous_final == "trend_bullish":
+        cfg = thresholds["trend_bullish"]
+        keep_previous = (
+            trend is not None and breadth is not None and risk is not None
+            and trend >= float(cfg["trend_score_exit_lt"])
+            and breadth >= float(cfg["breadth_exit_lt"])
+            and risk < float(cfg["risk_score_exit_gte"])
+        )
+    if keep_previous and candidate != "extreme_event":
+        result["key"] = previous_final
+        result["final_state"] = previous_final
+        result["state_days"] = previous_days + 1
+        result["transition_reason"] = "hysteresis_exit_threshold_not_met"
+        return result
+
+    if candidate == previous_final:
+        result["key"] = previous_final
+        result["final_state"] = previous_final
+        result["state_days"] = previous_days + 1
+        result["transition_reason"] = "state_continues"
+        return result
+
+    worsening = STATE_SEVERITY.get(candidate, 4) > STATE_SEVERITY.get(previous_final, 4)
+    if worsening and bool(transition.get("worsening_transition_is_immediate")):
+        result["state_days"] = 1
+        result["transition_reason"] = "risk_worsening_immediate"
+        return result
+
+    confirm_days = int((transition["confirm_days"] or {}).get(candidate, 1))
+    minimum_days = int((transition["minimum_state_days"] or {}).get(previous_final, 1))
+    if candidate_streak >= confirm_days and previous_days >= minimum_days:
+        result["state_days"] = 1
+        result["transition_reason"] = "confirmed_transition"
+        return result
+
+    result["key"] = previous_final
+    result["final_state"] = previous_final
+    result["state_days"] = previous_days + 1
+    result["transition_reason"] = (
+        f"transition_pending:{candidate_streak}/{confirm_days};"
+        f"state_days:{previous_days}/{minimum_days}"
+    )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Unified 5-State Sentiment Cycle + Hysteresis
+# ---------------------------------------------------------------------------
+
+def classify_sentiment_cycle(
+    metrics: Mapping[str, Any],
+    *,
+    previous_truth: Mapping[str, Any] | None = None,
+    mainline_count: int = 0,
+) -> dict[str, Any]:
+    """Classify the unified 5-state sentiment cycle with anti-whipsaw hysteresis."""
+    up_pct = _num(metrics.get("up_coverage_pct"), 50.0) or 0.0
+    med_pct = _num(metrics.get("return_median_pct"), 0.0) or 0.0
+    zt_cnt = int(metrics.get("limit_up_count") or 0)
+    dt_cnt = int(metrics.get("limit_down_count") or 0)
+    max_boards = int(metrics.get("max_boards") or 0)
+    broken_rate = _num(metrics.get("broken_rate_pct"), 25.0) or 0.0
+    prev_zt_chg = _num(metrics.get("prev_zt_avg_chg_pct"))
+    amt_chg = _num(metrics.get("amount_change_pct"), 0.0) or 0.0
+    prev_up_pct = _num(metrics.get("prev_up_coverage_pct"))
+
+    prev_cycle = str((previous_truth or {}).get("sentiment", {}).get("cycle") or "")
+    prev_repair_days = int((previous_truth or {}).get("sentiment", {}).get("repair_streak") or 0)
+    reasons: list[str] = []
+
+    # 1. Raw candidate cycle
+    if up_pct < 20.0 or (max_boards <= 2 and dt_cnt >= 20):
+        candidate = "ICE"
+        reasons.append(f"上涨占比 {up_pct:.1f}% / 跌停 {dt_cnt} 家 / 连板高度 {max_boards}，处于冰点")
+    elif (
+        med_pct <= -3.5
+        or (up_pct < 35.0 and prev_up_pct is not None and prev_up_pct < 35.0)
+        or med_pct < -1.5
+        or (prev_zt_chg is not None and prev_zt_chg < -2.0)
+    ):
+        candidate = "EBB"
+        reasons.append(
+            f"中位涨幅 {med_pct:+.2f}%、上涨占比 {up_pct:.1f}%"
+            + (f"、昨涨停溢价 {prev_zt_chg:+.2f}%" if prev_zt_chg is not None else "")
+        )
+    elif (
+        (max_boards >= 6 and broken_rate >= 40.0)
+        or (prev_up_pct is not None and prev_up_pct >= 75.0 and up_pct < 45.0)
+        or (zt_cnt >= 90 and broken_rate >= 38.0)
+    ):
+        candidate = "CLIMAX"
+        reasons.append(f"连板高度 {max_boards}、炸板率 {broken_rate:.1f}%，进入高潮分化")
+    elif (
+        up_pct >= 45.0
+        and (prev_up_pct is None or prev_up_pct >= 45.0)
+        and mainline_count >= 1
+        and max_boards >= 4
+        and broken_rate < 35.0
+    ):
+        candidate = "FERMENT"
+        reasons.append(f"连续强势（上涨 {up_pct:.1f}%）、{mainline_count} 条主线清晰、连板高度 {max_boards}")
+    elif up_pct >= 50.0 and broken_rate <= 35.0 and (amt_chg >= 0 or (prev_zt_chg is not None and prev_zt_chg > 0)):
+        candidate = "START"
+        reasons.append(f"上涨占比回升至 {up_pct:.1f}%、封板率 {100.0 - broken_rate:.1f}%，启动修复")
+    elif up_pct < 40.0 or med_pct < -0.5:
+        candidate = "EBB"
+        reasons.append(f"市场偏弱（上涨 {up_pct:.1f}%、中位 {med_pct:+.2f}%），按退潮防守")
+    else:
+        candidate = "START"
+        reasons.append(f"温和修复（上涨 {up_pct:.1f}%、中位 {med_pct:+.2f}%）")
+
+    # 2. Anti-whipsaw hysteresis: leaving EBB requires 1 strong repair (>=60% & low limit-down)
+    # or 2 consecutive mild repair days.
+    cycle = candidate
+    repair_streak = 0
+    hysteresis_note = ""
+    if prev_cycle == "EBB" and candidate in {"START", "FERMENT"}:
+        strong_repair = up_pct >= 60.0 and dt_cnt < 15 and med_pct > 0.5
+        mild_repair = up_pct >= 48.0 and med_pct >= 0.0 and dt_cnt < 20
+        if strong_repair:
+            cycle = "START"
+            repair_streak = prev_repair_days + 1
+            hysteresis_note = "强修复确认脱离退潮"
+        elif mild_repair:
+            repair_streak = prev_repair_days + 1
+            if repair_streak >= 2:
+                cycle = "START"
+                hysteresis_note = "连续2日温和修复脱离退潮"
+            else:
+                cycle = "EBB"
+                hysteresis_note = "退潮滞回保护（仅1日温和反弹，防一日游）"
+                reasons.append(hysteresis_note)
+        else:
+            cycle = "EBB"
+            repair_streak = 0
+            hysteresis_note = "未达退潮解除门槛"
+    elif candidate in {"START", "FERMENT"}:
+        repair_streak = prev_repair_days + 1
+
+    meta = CYCLE_META[cycle]
+    return {
+        "cycle": cycle,
+        "candidate_cycle": candidate,
+        "label": meta["label"],
+        "position_cap_pct": meta["position_cap_pct"],
+        "advice": meta["advice"],
+        "repair_streak": repair_streak,
+        "hysteresis_note": hysteresis_note,
+        "reasons": reasons,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Unified "今日不宜出手" No-Trade Gate
+# ---------------------------------------------------------------------------
+
+def evaluate_no_trade_gate(
+    *,
+    sentiment: Mapping[str, Any],
+    metrics: Mapping[str, Any],
+    mainlines: Sequence[Mapping[str, Any]],
+    external_gate: Mapping[str, Any] | None = None,
+    auction_snapshot: Mapping[str, Any] | None = None,
+    intraday_snapshot: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Evaluate the single authoritative RED/YELLOW/GREEN action light."""
+    cycle = str(sentiment.get("cycle") or "EBB")
+    up_pct = _num(metrics.get("up_coverage_pct"), 50.0) or 0.0
+    med_pct = _num(metrics.get("return_median_pct"), 0.0) or 0.0
+    neg_streak = int(metrics.get("negative_median_streak") or 0)
+    down_pct = 100.0 - up_pct
+
+    reasons: list[str] = []
+
+    # Rule 1: EBB cycle without strong 09:26 auction repair
+    if cycle == "EBB":
+        auc_up = _num((auction_snapshot or {}).get("auction_up_pct"))
+        auc_dt = int((auction_snapshot or {}).get("auction_limit_down_count") or 0)
+        if auction_snapshot is None:
+            reasons.append("情绪处于退潮防守期（EBB）")
+        elif (auc_up is not None and auc_up < 35.0) or auc_dt >= 15:
+            reasons.append(f"退潮期且竞价未修复（竞价红盘 {auc_up if auc_up is not None else '-'}%、跌停开盘 {auc_dt} 家）")
+        elif auc_up is None or auc_up < 55.0:
+            reasons.append("退潮期且竞价无强修复")
+
+    # Rule 2: Extreme single-day selloff or overseas black swan
+    if med_pct <= -3.0 or down_pct >= 80.0:
+        reasons.append(f"单日极端普跌（中位 {med_pct:+.2f}%、下跌家数占比 {down_pct:.1f}%）")
+    if external_gate:
+        worst_ext = _num(external_gate.get("worst_change_pct"))
+        if worst_ext is not None and worst_ext <= -2.5:
+            reasons.append(f"外盘重大冲击（{external_gate.get('worst_name') or 'A50/纳指'} {worst_ext:+.2f}%）")
+        if bool(external_gate.get("major_bearish_event")):
+            reasons.append("触发重大利空事件门禁")
+
+    # Rule 3: Intraday avalanche
+    if intraday_snapshot:
+        drop_from_open = _num(intraday_snapshot.get("up_pct_drop_from_open"), 0.0) or 0.0
+        down_cnt = int(intraday_snapshot.get("down_count") or 0)
+        if drop_from_open > 25.0 and down_cnt > 4000:
+            reasons.append(f"盘中情绪雪崩（红盘率回落 {drop_from_open:.1f}pct、下跌 {down_cnt} 家）")
+
+    # Rule 4: No valid mainline + 3 consecutive negative median days
+    active_mainlines = [m for m in mainlines if m.get("stage") in {"START", "FERMENT"}]
+    if not active_mainlines and neg_streak >= 3:
+        reasons.append(f"无明确主线且连续 {neg_streak} 日全市场中位收益为负（电风扇阴跌市）")
+
+    if reasons:
+        return {
+            "light": "RED",
+            "no_trade": True,
+            "headline": f"【今日不宜出手】{'；'.join(reasons[:2])}｜短线与主升浪新开仓已冻结",
+            "reasons": reasons,
+            "position_cap_pct": 10,
+            "frozen_lanes": ["short_term", "main_wave", "mainline"],
+        }
+
+    if cycle in {"ICE", "CLIMAX"} or not active_mainlines:
+        warn_reasons: list[str] = []
+        if cycle == "ICE":
+            warn_reasons.append("冰点期仅限轻仓试错，禁止追高")
+        elif cycle == "CLIMAX":
+            warn_reasons.append("高潮分化期禁止追高，只做核心分歧低吸与兑现")
+        if not active_mainlines:
+            warn_reasons.append("当前无持续主线，以波段低吸为主")
+        return {
+            "light": "YELLOW",
+            "no_trade": False,
+            "headline": f"【谨慎控仓】{'；'.join(warn_reasons)}",
+            "reasons": warn_reasons,
+            "position_cap_pct": min(40, int(sentiment.get("position_cap_pct") or 40)),
+            "frozen_lanes": ["short_term"] if cycle == "CLIMAX" else [],
+        }
+
+    return {
+        "light": "GREEN",
+        "no_trade": False,
+        "headline": f"【可按纪律出手】{sentiment.get('label')} · 主线 {len(active_mainlines)} 条清晰 · 总仓位上限 ≤{sentiment.get('position_cap_pct')}%",
+        "reasons": [f"情绪{sentiment.get('label')}且存在 {len(active_mainlines)} 条活跃主线"],
+        "position_cap_pct": int(sentiment.get("position_cap_pct") or 60),
+        "frozen_lanes": [],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Database collectors (Read-only queries on authoritative base tables)
+# ---------------------------------------------------------------------------
+
+def resolve_latest_trade_date(engine: Engine, requested_date: str | None = None) -> str:
+    if requested_date:
+        return str(requested_date).strip()[:10]
+    with engine.connect() as conn:
+        d = conn.execute(
+            text(
+                "SELECT MAX(trade_date) FROM sm_stock_kline "
+                "WHERE k_type = 1 AND adjust_type = 0"
+            )
+        ).scalar()
+    return str(d)[:10] if d else ""
+
+
+def _recent_trade_dates(engine: Engine, end_date: str, limit: int = 25) -> list[str]:
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text(
+                "SELECT trade_date FROM si_trade_calendar "
+                "WHERE trade_status = 1 AND trade_date <= :d "
+                "ORDER BY trade_date DESC LIMIT :lim"
+            ),
+            {"d": end_date, "lim": int(limit)},
+        ).scalars().all()
+    if rows:
+        return sorted(str(r)[:10] for r in rows)
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text(
+                "SELECT DISTINCT trade_date FROM sm_stock_kline "
+                "WHERE k_type = 1 AND adjust_type = 0 AND trade_date <= :d "
+                "ORDER BY trade_date DESC LIMIT :lim"
+            ),
+            {"d": end_date, "lim": int(limit)},
+        ).scalars().all()
+    return sorted(str(r)[:10] for r in rows)
+
+
+def collect_market_metrics(engine: Engine, trade_date: str) -> dict[str, Any]:
+    """Compute authoritative full-market breadth, median, limit-up/down, boards, and prev-ZT premium."""
+    tds = _recent_trade_dates(engine, trade_date, limit=12)
+    if not tds or trade_date not in tds:
+        tds = sorted({*tds, trade_date})
+    idx = tds.index(trade_date)
+    prev_td = tds[idx - 1] if idx > 0 else None
+    start_6d = tds[max(0, idx - 5)]
+
+    with engine.connect() as conn:
+        # Today full A-share bars
+        day_rows = conn.execute(
+            text(
+                """
+                SELECT stock_code, open, high, low, close, pre_close, change_pct, amount
+                  FROM sm_stock_kline
+                 WHERE k_type = 1 AND adjust_type = 0
+                   AND trade_date = :d
+                   AND close > 0
+                """
+            ),
+            {"d": trade_date},
+        ).fetchall()
+
+        chgs: list[float] = []
+        up_cnt = down_cnt = flat_cnt = zt_cnt = dt_cnt = touch_zt = 0
+        total_amt = 0.0
+        zt_codes_today: list[str] = []
+        for code, op, hi, lo, cl, pre, pct, amt in day_rows:
+            code_s = str(code)
+            if not code_s.startswith(("00", "30", "60", "68")):
+                continue
+            p = _num(pct, 0.0) or 0.0
+            chgs.append(p)
+            total_amt += float(amt or 0.0)
+            if p > 0:
+                up_cnt += 1
+            elif p < 0:
+                down_cnt += 1
+            else:
+                flat_cnt += 1
+            lim_thr = 19.5 if code_s.startswith(("30", "68")) else 9.5
+            pre_f = float(pre or 0.0)
+            hi_f = float(hi or 0.0)
+            if p >= lim_thr:
+                zt_cnt += 1
+                zt_codes_today.append(code_s)
+            elif pre_f > 0 and ((hi_f / pre_f - 1.0) * 100.0) >= lim_thr:
+                touch_zt += 1
+            if p <= -lim_thr:
+                dt_cnt += 1
+
+        total_cnt = len(chgs)
+        up_pct = (up_cnt * 100.0 / total_cnt) if total_cnt else 0.0
+        med_pct = statistics.median(chgs) if chgs else 0.0
+        broken_cnt = touch_zt
+        broken_rate = (broken_cnt * 100.0 / (zt_cnt + broken_cnt)) if (zt_cnt + broken_cnt) > 0 else 0.0
+
+        # Max consecutive boards among today's limit-up stocks (6-day window)
+        max_boards = 1 if zt_codes_today else 0
+        if zt_codes_today:
+            sample_codes = zt_codes_today[:120]
+            ph = ",".join(f":z{i}" for i in range(len(sample_codes)))
+            params = {"s": start_6d, "e": trade_date, **{f"z{i}": c for i, c in enumerate(sample_codes)}}
+            b_rows = conn.execute(
+                text(
+                    f"""
+                    SELECT stock_code, COUNT(*) AS cnt
+                      FROM sm_stock_kline
+                     WHERE k_type = 1 AND adjust_type = 0
+                       AND trade_date BETWEEN :s AND :e
+                       AND stock_code IN ({ph})
+                       AND change_pct >= 9.5
+                     GROUP BY stock_code
+                    """
+                ),
+                params,
+            ).fetchall()
+            if b_rows:
+                max_boards = max(int(r[1] or 1) for r in b_rows)
+
+        # Previous trading day stats (amount change, prev breadth, prev ZT avg today change)
+        prev_amt = 0.0
+        prev_up_pct: float | None = None
+        prev_zt_avg_chg: float | None = None
+        if prev_td:
+            prev_rows = conn.execute(
+                text(
+                    """
+                    SELECT stock_code, change_pct, amount
+                      FROM sm_stock_kline
+                     WHERE k_type = 1 AND adjust_type = 0
+                       AND trade_date = :d AND close > 0
+                    """
+                ),
+                {"d": prev_td},
+            ).fetchall()
+            p_tot = p_up = 0
+            prev_zt_codes: list[str] = []
+            for code, pct, amt in prev_rows:
+                cs = str(code)
+                if not cs.startswith(("00", "30", "60", "68")):
+                    continue
+                p = _num(pct, 0.0) or 0.0
+                p_tot += 1
+                if p > 0:
+                    p_up += 1
+                prev_amt += float(amt or 0.0)
+                if p >= (19.5 if cs.startswith(("30", "68")) else 9.5):
+                    prev_zt_codes.append(cs)
+            if p_tot > 0:
+                prev_up_pct = p_up * 100.0 / p_tot
+            if prev_zt_codes:
+                today_chg_map = {str(r[0]): _num(r[6], 0.0) or 0.0 for r in day_rows}
+                matched = [today_chg_map[c] for c in prev_zt_codes if c in today_chg_map]
+                if matched:
+                    prev_zt_avg_chg = statistics.mean(matched)
+
+        amt_chg_pct = ((total_amt - prev_amt) * 100.0 / prev_amt) if prev_amt > 0 else 0.0
+
+        # Consecutive negative median days (from st_quant_review_digest if present, plus today)
+        neg_streak = 1 if med_pct < 0 else 0
+        if neg_streak:
+            try:
+                q_rows = conn.execute(
+                    text(
+                        "SELECT review_date, market_structure_json "
+                        "FROM st_quant_review_digest "
+                        "WHERE review_date < :d ORDER BY review_date DESC LIMIT 5"
+                    ),
+                    {"d": trade_date},
+                ).fetchall()
+                for _, msj in q_rows:
+                    ms = json.loads(msj) if msj else {}
+                    m = _num(ms.get("return_median_pct"))
+                    if m is not None and m < 0:
+                        neg_streak += 1
+                    else:
+                        break
+            except Exception:
+                pass
+
+    return {
+        "total_count": total_cnt,
+        "up_count": up_cnt,
+        "down_count": down_cnt,
+        "flat_count": flat_cnt,
+        "up_coverage_pct": _round2(up_pct),
+        "prev_up_coverage_pct": _round2(prev_up_pct),
+        "return_median_pct": _round2(med_pct),
+        "limit_up_count": zt_cnt,
+        "limit_down_count": dt_cnt,
+        "broken_board_count": broken_cnt,
+        "broken_rate_pct": _round2(broken_rate),
+        "max_boards": max_boards,
+        "prev_zt_avg_chg_pct": _round2(prev_zt_avg_chg),
+        "total_amount_yi": round(total_amt / 1e8, 1),
+        "amount_change_pct": _round2(amt_chg_pct),
+        "negative_median_streak": neg_streak,
+    }
+
+
+def compute_eastmoney_mainlines(
+    engine: Engine,
+    trade_date: str,
+    *,
+    catalyst_themes: Sequence[str] = (),
+) -> tuple[list[dict[str, Any]], str]:
+    """Identify Top 3 Eastmoney concept mainlines and their 4 lifecycle stages.
+
+    Returns ``([], "今日无明确主线（电风扇轮动）")`` when no concept passes hard criteria.
+    """
+    tds = _recent_trade_dates(engine, trade_date, limit=25)
+    if not tds or trade_date not in tds:
+        tds = sorted({*tds, trade_date})
+    idx = tds.index(trade_date)
+    start_5d = tds[max(0, idx - 4)]
+    start_20d = tds[max(0, idx - 19)]
+
+    with engine.connect() as conn:
+        # 1. Resolve all BK code -> Chinese name from sm_concept_capital_flow_east
+        bk_name_map: dict[str, str] = {}
+        flow_map: dict[str, float] = {}
+        try:
+            nm_rows = conn.execute(
+                text(
+                    "SELECT DISTINCT index_code, index_name "
+                    "FROM sm_concept_capital_flow_east "
+                    "WHERE index_code IS NOT NULL AND index_name IS NOT NULL"
+                )
+            ).fetchall()
+            for fic, fnm in nm_rows:
+                ic_s = str(fic or "").strip()
+                nm_s = str(fnm or "").strip()
+                if ic_s and nm_s:
+                    bk_name_map[ic_s] = nm_s
+            f_rows = conn.execute(
+                text(
+                    """
+                    SELECT index_code, index_name, main_net_inflow
+                      FROM sm_concept_capital_flow_east
+                     WHERE days_type IN (1, 3)
+                     ORDER BY snapshot_at DESC
+                     LIMIT 1500
+                    """
+                )
+            ).fetchall()
+            for fic, fnm, net in f_rows:
+                ic_s = str(fic or "").strip()
+                nm_s = str(fnm or "").strip()
+                if ic_s and ic_s not in flow_map:
+                    flow_map[ic_s] = float(net or 0.0)
+                if nm_s and nm_s not in flow_map:
+                    flow_map[nm_s] = float(net or 0.0)
+        except Exception:
+            pass
+
+        # 2. Concept kline over last 20 trading days
+        c_rows = conn.execute(
+            text(
+                """
+                SELECT k.index_code, COALESCE(c.name, k.index_code) AS concept_name,
+                       k.trade_date, k.change_pct, k.amount, k.close
+                  FROM sm_concept_east_kline k
+                  LEFT JOIN si_concept_code_east c ON c.concept_code = k.index_code
+                 WHERE k.k_type = 1
+                   AND k.trade_date BETWEEN :s20 AND :e
+                """
+            ),
+            {"s20": start_20d, "e": trade_date},
+        ).fetchall()
+
+        if not c_rows:
+            return [], "今日无明确主线（概念行情暂缺）"
+
+        # Group by date & concept
+        by_day: dict[str, list[tuple[str, str, float, float]]] = defaultdict(list)
+        by_code: dict[str, list[tuple[str, float, float, float]]] = defaultdict(list)
+        code_names: dict[str, str] = {}
+        for ic, nm, td, pct, amt, cl in c_rows:
+            ic_s = str(ic)
+            nm_s = bk_name_map.get(ic_s) or str(nm or ic_s)
+            # Filter out overly generic/administrative tags
+            if any(skip in nm_s for skip in ("昨日涨停", "昨日连板", "昨日触板", "昨日打", "昨日首", "昨日二", "昨日三", "融资融券", "深股通", "沪股通", "富时罗素", "标准普尔", "MSCI", "转融券", "机构重仓", "百元股", "高价股", "低价股", "ST股", "次新股", "参股", "证金持股")):
+                continue
+            code_names[ic_s] = nm_s
+            td_s = str(td)[:10]
+            p = _num(pct, 0.0) or 0.0
+            a = float(amt or 0.0)
+            c_val = float(cl or 0.0)
+            by_day[td_s].append((ic_s, nm_s, p, a))
+            by_code[ic_s].append((td_s, p, a, c_val))
+
+        today_list = by_day.get(trade_date) or []
+        if not today_list:
+            return [], "今日无明确主线（当日概念数据未更新）"
+
+        # Compute daily top-20% persistence over recent 5 trading days
+        recent_5 = [d for d in tds if d >= start_5d]
+        top20_hits: dict[str, int] = defaultdict(int)
+        for d in recent_5:
+            dlist = sorted(by_day.get(d) or [], key=lambda x: x[2], reverse=True)
+            cut = max(10, int(len(dlist) * 0.20))
+            for item in dlist[:cut]:
+                top20_hits[item[0]] += 1
+
+        # Today rankings: top 15% change_pct, top 15% amount
+        n_today = len(today_list)
+        top15_n = max(12, int(n_today * 0.15))
+        pct_ranked = sorted(today_list, key=lambda x: x[2], reverse=True)
+        amt_ranked = sorted(today_list, key=lambda x: x[3], reverse=True)
+        top15_pct_codes = {x[0] for x in pct_ranked[:top15_n]}
+        top15_amt_codes = {x[0] for x in amt_ranked[:top15_n]}
+        total_concept_amt = sum(x[3] for x in today_list) or 1.0
+
+        # Pre-filter candidate concepts (top 35 by change_pct with positive return)
+        cand_codes = [x[0] for x in pct_ranked[:35] if x[2] > 0.5]
+        if not cand_codes:
+            return [], "今日无明确主线（电风扇轮动）"
+
+        # Load constituents matching BK code, full Chinese name, or suffix-trimmed name (e.g. '预制菜概念' -> '预制菜')
+        lookup_keys_set: set[str] = set()
+        name_to_codes: dict[str, list[str]] = defaultdict(list)
+        for c in cand_codes:
+            nm = code_names.get(c, c)
+            aliases = {c, nm}
+            for suffix in ("概念", "板块", "经济"):
+                if nm.endswith(suffix) and len(nm) > len(suffix) + 1:
+                    aliases.add(nm[:-len(suffix)])
+            for al in aliases:
+                lookup_keys_set.add(al)
+                if c not in name_to_codes[al]:
+                    name_to_codes[al].append(c)
+        lookup_keys = sorted(lookup_keys_set)
+        ph = ",".join(f":cc{i}" for i in range(len(lookup_keys)))
+        const_rows = conn.execute(
+            text(
+                f"""
+                SELECT m.concept_code, m.stock_code,
+                       COALESCE(s.short_name, m.short_name, m.stock_code) AS short_name,
+                       k.close, k.change_pct, k.amount,
+                       COALESCE(s.main_net_inflow, 0) AS net_inflow,
+                       COALESCE(s.change_5d, 0) AS chg_5d,
+                       COALESCE(s.market_cap, 0) AS mcap
+                  FROM si_concept_constituent_east m
+                  JOIN sm_stock_kline k
+                    ON k.stock_code = m.stock_code
+                   AND k.trade_date = :d AND k.k_type = 1 AND k.adjust_type = 0
+                  LEFT JOIN sm_stock_snapshot s ON s.stock_code = m.stock_code
+                 WHERE m.concept_code IN ({ph})
+                   AND k.close > 0
+                """
+            ),
+            {"d": trade_date, **{f"cc{i}": c for i, c in enumerate(lookup_keys)}},
+        ).fetchall()
+
+        members_by_concept: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        seen_member: set[tuple[str, str]] = set()
+        for cc, sc, sn, cl, pct, amt, net, c5, mcap in const_rows:
+            sc_s = str(sc)
+            if not sc_s.startswith(("00", "30", "60", "68")):
+                continue
+            if "ST" in str(sn or "").upper():
+                continue
+            p = _num(pct, 0.0) or 0.0
+            row_obj = {
+                "stock_code": sc_s,
+                "stock_name": str(sn or sc_s),
+                "close": round(float(cl or 0.0), 2),
+                "change_pct": round(p, 2),
+                "amount_yi": round(float(amt or 0.0) / 1e8, 2),
+                "net_inflow_yi": round(float(net or 0.0) / 1e8, 2),
+                "change_5d": round(float(c5 or 0.0), 2),
+                "market_cap_yi": round(float(mcap or 0.0) / 1e8, 1),
+                "is_limit_up": p >= (19.5 if sc_s.startswith(("30", "68")) else 9.5),
+            }
+            for target_code in name_to_codes.get(str(cc), [str(cc)]):
+                if (target_code, sc_s) not in seen_member:
+                    seen_member.add((target_code, sc_s))
+                    members_by_concept[target_code].append(row_obj)
+
+    today_map = {x[0]: x for x in today_list}
+    catalyst_set = {str(t).strip() for t in catalyst_themes if str(t).strip()}
+    qualified: list[dict[str, Any]] = []
+
+    for code in cand_codes:
+        _, name, chg_pct, amt = today_map[code]
+        members = members_by_concept.get(code) or []
+        zt_members = [m for m in members if m["is_limit_up"]]
+        strong_members = [m for m in members if m["change_pct"] >= 5.0 and m["amount_yi"] >= 3.0]
+        zt_cnt = len(zt_members)
+        persist_5d = int(top20_hits.get(code, 0))
+        net_flow = flow_map.get(code, flow_map.get(name, 0.0))
+        has_catalyst = any(name in ct or ct in name for ct in catalyst_set)
+
+        # Hard mainline criteria:
+        # 1) Fund strength: top15% amount OR positive main inflow
+        fund_ok = (code in top15_amt_codes) or (net_flow > 0)
+        # 2) Money-making effect: top15% gain AND (>=2 limit-ups OR >=3 strong trend stocks)
+        effect_ok = (code in top15_pct_codes) and (zt_cnt >= 2 or len(strong_members) >= 3)
+        # 3) Persistence: >=2 days in top 20% over 5d OR fresh P0/P1 catalyst OR strong ignition (>=4 ZT)
+        persist_ok = (persist_5d >= 2) or has_catalyst or (zt_cnt >= 4)
+
+        if not (fund_ok and effect_ok and persist_ok):
+            continue
+
+        # 20d crowding & recent trend for 4-stage lifecycle
+        hist = sorted(by_code.get(code) or [], key=lambda x: x[0])
+        hist_amts = [h[2] for h in hist]
+        max_20d_amt = max(hist_amts) if hist_amts else amt
+        crowding_high = max_20d_amt > 0 and amt >= max_20d_amt * 0.95
+        cum_3d_pct = sum(h[1] for h in hist[-3:]) if hist else chg_pct
+        prev_2d_neg = len(hist) >= 2 and hist[-1][1] < 0 and hist[-2][1] < 0
+
+        if prev_2d_neg or (chg_pct < 0 and net_flow < 0):
+            stage = "EBB"
+        elif (crowding_high and zt_cnt >= 5) or cum_3d_pct >= 12.0:
+            stage = "CLIMAX"
+        elif persist_5d >= 2 and cum_3d_pct >= 3.0:
+            stage = "FERMENT"
+        else:
+            stage = "START"
+
+        # Pick 1-2 leaders (limit-up + top amount), 1-2 trend mid-caps (large amount + positive), 1-2 low catch-ups
+        leaders = sorted(zt_members or strong_members, key=lambda m: (m["change_pct"], m["amount_yi"]), reverse=True)[:2]
+        leader_codes = {m["stock_code"] for m in leaders}
+        mid_caps = sorted(
+            [m for m in members if m["stock_code"] not in leader_codes and m["amount_yi"] >= 8.0 and m["change_pct"] >= 2.0],
+            key=lambda m: m["amount_yi"],
+            reverse=True,
+        )[:2]
+        used_codes = leader_codes | {m["stock_code"] for m in mid_caps}
+        low_catchups = sorted(
+            [m for m in members if m["stock_code"] not in used_codes and 1.0 <= m["change_pct"] <= 6.5 and m["change_5d"] < 12.0 and m["amount_yi"] >= 1.5],
+            key=lambda m: (m["net_inflow_yi"], m["change_pct"]),
+            reverse=True,
+        )[:2]
+
+        amt_share = amt * 100.0 / total_concept_amt
+        score = round(
+            chg_pct * 8.0 + zt_cnt * 6.0 + persist_5d * 5.0 + min(15.0, amt_share * 4.0) + (8.0 if has_catalyst else 0.0),
+            1,
+        )
+        qualified.append(
+            {
+                "concept_code": code,
+                "name": name,
+                "stage": stage,
+                "stage_label": MAINLINE_STAGE_LABELS[stage],
+                "score": score,
+                "change_pct": round(chg_pct, 2),
+                "cum_3d_pct": round(cum_3d_pct, 2),
+                "amount_yi": round(amt / 1e8, 1),
+                "amount_share_pct": round(amt_share, 2),
+                "net_inflow_yi": round(net_flow / 1e8, 2),
+                "limit_up_count": zt_cnt,
+                "strong_count": len(strong_members),
+                "persistence_5d": persist_5d,
+                "crowding_high": crowding_high,
+                "has_catalyst": has_catalyst,
+                "leaders": leaders,
+                "mid_caps": mid_caps,
+                "low_catchups": low_catchups,
+            }
+        )
+
+    qualified.sort(key=lambda m: m["score"], reverse=True)
+    top3 = qualified[:3]
+    if not top3:
+        return [], "今日无明确主线（电风扇轮动）"
+    summary = "、".join(f"{m['name']}({m['stage_label']})" for m in top3)
+    return top3, summary
+
+
+def _load_external_gate_summary(engine: Engine) -> dict[str, Any]:
+    try:
+        from server.engine.solo_risk_guard import evaluate_external_market_gate
+        with engine.connect() as conn:
+            ext = evaluate_external_market_gate(conn)
+        items = list(ext.get("items") or [])
+        worst_chg = None
+        worst_name = ""
+        vix_spike = False
+        for it in items:
+            nm = str(it.get("name") or "")
+            c = _num(it.get("change_pct"))
+            if c is None:
+                continue
+            # VIX / volatility rising is bearish; dropping is bullish. Ignore FX/rates for equity drop check.
+            if "VIX" in nm.upper() or "恐慌" in nm:
+                if c >= 15.0:
+                    vix_spike = True
+                continue
+            if any(skip in nm for skip in ("汇率", "美元", "人民币", "国债", "美债", "黄金", "原油")):
+                continue
+            if worst_chg is None or c < worst_chg:
+                worst_chg = c
+                worst_name = nm
+        return {
+            "label": str(ext.get("label") or ""),
+            "tone": str(ext.get("tone") or "neutral"),
+            "worst_name": worst_name,
+            "worst_change_pct": _round2(worst_chg),
+            "major_bearish_event": vix_spike,
+            "items": items[:6],
+        }
+    except Exception:
+        return {"label": "外盘暂缺", "tone": "neutral", "worst_name": "", "worst_change_pct": None, "major_bearish_event": False, "items": []}
+
+
+def build_market_truth_snapshot(
+    engine: Engine,
+    trade_date: str | None = None,
+    *,
+    persist: bool = True,
+    force: bool = False,
+    catalyst_themes: Sequence[str] = (),
+    auction_snapshot: Mapping[str, Any] | None = None,
+    intraday_snapshot: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build (or load cached) unified MarketTruthSnapshot for ``trade_date``."""
+    td = resolve_latest_trade_date(engine, trade_date)
+    if not td:
+        return {
+            "schema": SCHEMA,
+            "status": "UNAVAILABLE",
+            "trade_date": "",
+            "reason": "no_kline_data",
+        }
+
+    history_doc = _kv_read(engine, TRUTH_DAILY_KEY) or {"schema": SCHEMA, "by_date": {}}
+    by_date: dict[str, dict[str, Any]] = dict(history_doc.get("by_date") or {})
+    if not force and auction_snapshot is None and intraday_snapshot is None and td in by_date:
+        return by_date[td]
+
+    prior_dates = [d for d in sorted(by_date) if d < td]
+    previous_truth = by_date[prior_dates[-1]] if prior_dates else None
+
+    metrics = collect_market_metrics(engine, td)
+    mainlines, mainline_summary = compute_eastmoney_mainlines(engine, td, catalyst_themes=catalyst_themes)
+    sentiment = classify_sentiment_cycle(metrics, previous_truth=previous_truth, mainline_count=len(mainlines))
+    ext_gate = _load_external_gate_summary(engine)
+    no_trade_gate = evaluate_no_trade_gate(
+        sentiment=sentiment,
+        metrics=metrics,
+        mainlines=mainlines,
+        external_gate=ext_gate,
+        auction_snapshot=auction_snapshot,
+        intraday_snapshot=intraday_snapshot,
+    )
+
+    observed_at = _now_shanghai().strftime("%Y-%m-%d %H:%M:%S")
+    core_payload = {
+        "schema": SCHEMA,
+        "status": "READY",
+        "trade_date": td,
+        "observed_at": observed_at,
+        "metrics": metrics,
+        "sentiment": sentiment,
+        "mainlines": mainlines,
+        "mainline_summary": mainline_summary,
+        "external_gate": ext_gate,
+        "no_trade_gate": no_trade_gate,
+    }
+    core_payload["truth_hash"] = canonical_truth_hash(
+        {
+            "trade_date": td,
+            "sentiment": sentiment["cycle"],
+            "light": no_trade_gate["light"],
+            "mainlines": [(m["concept_code"], m["stage"]) for m in mainlines],
+        }
+    )
+
+    if persist:
+        by_date[td] = core_payload
+        trimmed = {k: by_date[k] for k in sorted(by_date)[-MAX_HISTORY_DAYS:]}
+        _kv_write(engine, TRUTH_DAILY_KEY, {"schema": SCHEMA, "updated_at": observed_at, "by_date": trimmed})
+        _kv_write(engine, TRUTH_LATEST_KEY, core_payload)
+
+    return core_payload
+
+
+def load_market_truth(engine: Engine, trade_date: str | None = None, *, auto_build: bool = True) -> dict[str, Any]:
+    """Read persisted MarketTruthSnapshot (<5ms) or build on demand."""
+    if not trade_date:
+        latest = _kv_read(engine, TRUTH_LATEST_KEY)
+        if latest and latest.get("status") == "READY":
+            return latest
+    else:
+        hist = _kv_read(engine, TRUTH_DAILY_KEY) or {}
+        hit = (hist.get("by_date") or {}).get(str(trade_date)[:10])
+        if hit and hit.get("status") == "READY":
+            return hit
+    if auto_build:
+        return build_market_truth_snapshot(engine, trade_date=trade_date, persist=True)
+    return {"schema": SCHEMA, "status": "UNAVAILABLE", "trade_date": str(trade_date or "")}

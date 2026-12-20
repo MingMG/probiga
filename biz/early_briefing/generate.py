@@ -62,6 +62,14 @@ def main():
         raise RuntimeError("DATA_BLOCKED stage=briefing_calendar: closed session unavailable")
     research = generate_briefing(engine, target, persist=not args.test)
     content = research["content"]
+    try:
+        from server.common.battle_chain_delivery import dispatch_battle_chain
+
+        bc = dispatch_battle_chain(engine, "premarket", trade_date=target, push=False)
+        if bc.get("markdown"):
+            content = bc["markdown"] + "\n\n---\n\n" + content
+    except Exception as exc:
+        log.warning("Unified battle chain premarket header skipped: %s", type(exc).__name__)
     if args.output:
         Path(args.output).write_text(content, encoding="utf-8")
     if args.test:
