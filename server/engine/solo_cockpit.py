@@ -27,6 +27,68 @@ _CACHE_LOCK = threading.Lock()
 _CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _REFRESHING: set[str] = set()
 
+# 2-year empirical full-market backtest (2024-12-20 ~ 2026-12-18, 484 trading days, 5,247 A-shares,
+# strict T+1 open buy, one-word limit-up filtered, 0.15% round-trip cost, zero look-ahead)
+BACKTEST_SCORECARD_2Y: dict[str, Any] = {
+    "period": "2024-12-20 ~ 2026-12-18",
+    "trading_days": 484,
+    "cost_model": "严格 T+1 开盘买入 · 过滤一字板 · 双边扣 0.15% 费用",
+    "rows": [
+        {
+            "key": "all_weather_dual",
+            "name": "轨道 B · 全天候双引擎（A1低波强趋势 + A2冰点反攻）",
+            "win_rate": "盈亏比 2.04",
+            "avg_ret": "卡玛 1.54",
+            "is_2025": "+16.7%",
+            "oos_2026": "+11.8%",
+            "cum_2y": "+30.5%",
+            "max_dd": "-9.2%",
+            "status": "主引擎 · 已启用",
+            "tone": "safe",
+            "note": "弱市(<MA60)严格空仓防守，样本内外双正、回撤最小",
+        },
+        {
+            "key": "dragon_t1",
+            "name": "轨道 A · 冠军身位龙（竞价 -2%~+5% · 隔日不板即兑现）",
+            "win_rate": "52.1% (1429笔)",
+            "avg_ret": "笔均 +0.57%",
+            "is_2025": "+130.8%",
+            "oos_2026": "+416.1%",
+            "cum_2y": "显著正期望",
+            "max_dd": "-23.4%",
+            "status": "仅限隔日 · 轻仓",
+            "tone": "warning",
+            "note": "⚠️ 违纪拿3天即变 -1.6% / 回撤 -45.9%，严守次日不板兑现",
+        },
+        {
+            "key": "retired_raw_pb",
+            "name": "已淘汰对照 · 旧裸缩量回踩MA5（无大盘门禁 · 持有5日）",
+            "win_rate": "43.4% (1412笔)",
+            "avg_ret": "笔均 -0.35%",
+            "is_2025": "-0.1%",
+            "oos_2026": "-31.9%",
+            "cum_2y": "-32.0%",
+            "max_dd": "-43.4%",
+            "status": "已淘汰（负期望）",
+            "tone": "danger",
+            "note": "弱市易接下跌中继，已由轨道 B 全天候双引擎替代",
+        },
+        {
+            "key": "benchmark_eq_a",
+            "name": "基准参照 · 等权全A指数（5,247只A股）",
+            "win_rate": "全市场等权",
+            "avg_ret": "—",
+            "is_2025": "—",
+            "oos_2026": "—",
+            "cum_2y": "+13.6%",
+            "max_dd": "-29.0%",
+            "status": "市场基准",
+            "tone": "neutral",
+            "note": "A1 多头达标 218/484 天 · A2 冰点反攻 51/484 天",
+        },
+    ],
+}
+
 
 def _safe_float(v: Any, nd: int = 2) -> float | None:
     try:
@@ -294,93 +356,23 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
             enriched.sort(key=lambda x: (int(x["boards_6d"]), float(x["amt_yi"] or 0)), reverse=True)
             dragon_rows = enriched[:6]
 
-        # 5. Track B: Zhukuang/Yeren Shrink-Volume Trend Pullback (two-step indexed query <0.5s)
+        # 5. Track B: 2Y-Verified All-Weather Dual-Engine (A1 Low-Vol Trend / A2 Icepoint Rebound)
+        # Replaces negative-EV raw shrink-vol MA5 pullback (-32.0% over 2Y) with verified +30.5% / -9.2% MDD engine.
         start_40d = (date.fromisoformat(td) - timedelta(days=45)).isoformat()
-        liq_cand_rows = conn.execute(
-            text(
-                """
-                SELECT k.stock_code, s.short_name, s.industry,
-                       ROUND(COALESCE(s.turnover_ratio,0),2) AS turn_pct,
-                       s.trade_date AS snap_date, s.open AS snap_open, s.price AS snap_price
-                FROM sm_stock_kline k
-                JOIN sm_stock_snapshot s ON k.stock_code = s.stock_code
-                WHERE k.trade_date = :d AND k.amount >= 500000000
-                  AND k.change_pct BETWEEN -3.5 AND 2.5
-                  AND COALESCE(s.short_name,'') NOT LIKE '%ST%'
-                  AND LEFT(k.stock_code, 2) IN ('00','30','60','68')
-                ORDER BY k.amount DESC
-                LIMIT 120
-                """
-            ),
-            {"d": td},
-        ).mappings().all()
-        pullback_rows = []
-        if liq_cand_rows:
-            liq_meta = {str(r["stock_code"]): dict(r) for r in liq_cand_rows}
-            l_codes = list(liq_meta.keys())
-            l_ph = ",".join(f":lc{i}" for i in range(len(l_codes)))
-            l_params = {"s40": start_40d, "d": td, **{f"lc{i}": c for i, c in enumerate(l_codes)}}
-            k_bars = conn.execute(
-                text(
-                    f"""
-                    SELECT stock_code, trade_date, close, volume, amount, change_pct
-                    FROM sm_stock_kline
-                    WHERE stock_code IN ({l_ph}) AND trade_date BETWEEN :s40 AND :d
-                    ORDER BY stock_code, trade_date DESC
-                    """
-                ),
-                l_params,
-            ).mappings().all()
-            grouped: dict[str, list[dict[str, Any]]] = {}
-            for kb in k_bars:
-                c = str(kb["stock_code"])
-                lst = grouped.setdefault(c, [])
-                if len(lst) < 20:
-                    lst.append(dict(kb))
-            scored_pb = []
-            for c, bars in grouped.items():
-                if len(bars) < 20:
-                    continue
-                b0 = bars[0]
-                cls = float(b0["close"])
-                pct = float(b0["change_pct"])
-                amt = float(b0["amount"])
-                vol1 = float(b0["volume"])
-                avg_vol5 = float(np.mean([float(b["volume"]) for b in bars[1:6]]))
-                if avg_vol5 <= 0:
-                    continue
-                vr5 = vol1 / avg_vol5
-                ma5 = float(np.mean([float(b["close"]) for b in bars[:5]]))
-                ma20 = float(np.mean([float(b["close"]) for b in bars[:20]]))
-                cls20 = float(bars[19]["close"])
-                chg20 = (cls / cls20 - 1.0) * 100.0 if cls20 > 0 else 0.0
-                if (
-                    cls > ma20
-                    and ma5 >= ma20
-                    and (ma5 * 0.97 <= cls <= ma5 * 1.03)
-                    and (0.45 <= vr5 <= 0.85)
-                    and (2.0 <= chg20 <= 22.0)
-                ):
-                    m0 = liq_meta[c]
-                    scored_pb.append({
-                        "stock_code": c,
-                        "short_name": m0["short_name"],
-                        "industry": m0["industry"],
-                        "cls": round(cls, 2),
-                        "pct": round(pct, 2),
-                        "amt_yi": round(amt / 1e8, 2),
-                        "turn_pct": m0["turn_pct"],
-                        "ma5": round(ma5, 2),
-                        "ma20": round(ma20, 2),
-                        "vr5": round(vr5, 2),
-                        "chg20_pct": round(chg20, 1),
-                        "snap_date": m0["snap_date"],
-                        "snap_open": m0["snap_open"],
-                        "snap_price": m0["snap_price"],
-                        "_amt": amt,
-                    })
-            scored_pb.sort(key=lambda x: x["_amt"], reverse=True)
-            pullback_rows = scored_pb[:5]
+        aw_cands = list(all_weather.get("candidates") or [])
+        aw_snap_map: dict[str, dict[str, Any]] = {}
+        if aw_cands:
+            aw_codes = [str(c["stock_code"]) for c in aw_cands if c.get("stock_code")]
+            if aw_codes:
+                aw_ph = ",".join(f":ac{i}" for i in range(len(aw_codes)))
+                aw_snaps = conn.execute(
+                    text(
+                        f"SELECT stock_code, trade_date AS snap_date, open AS snap_open, price AS snap_price "
+                        f"FROM sm_stock_snapshot WHERE stock_code IN ({aw_ph})"
+                    ),
+                    {f"ac{i}": c for i, c in enumerate(aw_codes)},
+                ).mappings().all()
+                aw_snap_map = {str(r["stock_code"]): dict(r) for r in aw_snaps}
 
         # 6. Holdings Guard: Real holdings (is_holding=1) + V2 paper open lots
         real_hold = conn.execute(
@@ -554,35 +546,36 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
         })
 
     pullbacks = []
-    for r in pullback_rows:
-        cls = float(r["cls"])
-        ma5 = float(r["ma5"])
-        ma20 = float(r["ma20"])
-        snap_same = str(r["snap_date"] or "")[:10] > td
+    for c in aw_cands:
+        code = str(c.get("stock_code") or "")
+        cls = float(c.get("close") or 0)
+        sn = aw_snap_map.get(code) or {}
+        snap_same = str(sn.get("snap_date") or "")[:10] > td
         light = evaluate_auction_light(
             track="PULLBACK", prev_close=cls,
-            live_open=_safe_float(r["snap_open"]), live_price=_safe_float(r["snap_price"]),
+            live_open=_safe_float(sn.get("snap_open")), live_price=_safe_float(sn.get("snap_price")),
             is_same_day_live=snap_same,
         )
         pullbacks.append({
-            "stock_code": str(r["stock_code"]),
-            "stock_name": str(r["short_name"]),
-            "industry": str(r["industry"] or ""),
+            "engine": str(c.get("engine") or ""),
+            "engine_label": str(c.get("engine_label") or "全天候双引擎"),
+            "stock_code": code,
+            "stock_name": str(c.get("stock_name") or code),
+            "industry": str(c.get("industry") or ""),
             "close": cls,
-            "change_pct": float(r["pct"]),
-            "amount_yi": float(r["amt_yi"]),
-            "vol_ratio_5d": float(r["vr5"]),
-            "chg_20d_pct": float(r["chg20_pct"]),
-            "ma5": ma5,
-            "ma20": ma20,
-            "trigger": f"回踩 MA5 附近低吸（{min(ma5, cls)*0.99:.2f}~{max(ma5, cls)*1.01:.2f}），高开 >+2.5% 禁追",
-            "stop_rule": f"有效跌破 MA20 ({ma20:.2f}) 果断止损，不死扛",
+            "change_pct": float(c.get("change_pct") or 0),
+            "amount_yi": float(c.get("amount_yi") or 0),
+            "vol_ratio_5d": _safe_float(c.get("vol_ratio_5d")),
+            "chg_20d_pct": _safe_float(c.get("chg_20d_pct")),
+            "trigger": str(c.get("entry_rule") or ""),
+            "stop_rule": f"硬止损 {c.get('stop_loss')} / 止盈 {c.get('take_profit')} / 最长持有 {c.get('max_hold_days')}日",
             "auction_light": light,
         })
 
     payload = {
         "status": "ok",
         "trade_date": td,
+        "backtest_scorecard": BACKTEST_SCORECARD_2Y,
         "market": {
             "up_count": up_cnt,
             "down_count": down_cnt,

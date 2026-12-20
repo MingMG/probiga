@@ -1,6 +1,6 @@
 """Unit tests for the solo-trader A-share cockpit & holding guard engine."""
 
-from server.engine.solo_cockpit import diagnose_holding_bar, evaluate_auction_light
+from server.engine.solo_cockpit import BACKTEST_SCORECARD_2Y, diagnose_holding_bar, evaluate_auction_light
 
 
 def test_diagnose_holding_limit_up_locks():
@@ -46,3 +46,10 @@ def test_auction_light_rules():
     assert evaluate_auction_light(track="PULLBACK", prev_close=10.0, live_open=10.1, live_price=10.1, is_same_day_live=True)["code"] == "GREEN"
     assert evaluate_auction_light(track="PULLBACK", prev_close=10.0, live_open=10.5, live_price=10.5, is_same_day_live=True)["code"] == "RED"
     assert evaluate_auction_light(track="DRAGON", prev_close=10.0, live_open=None, live_price=None, is_same_day_live=False)["code"] == "STANDBY"
+
+
+def test_backtest_scorecard_2y_contains_verified_and_retired():
+    rows = BACKTEST_SCORECARD_2Y["rows"]
+    keys = {r["key"] for r in rows}
+    assert {"all_weather_dual", "dragon_t1", "retired_raw_pb", "benchmark_eq_a"} <= keys
+    assert BACKTEST_SCORECARD_2Y["trading_days"] == 484

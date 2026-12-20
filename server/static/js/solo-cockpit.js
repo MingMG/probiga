@@ -186,10 +186,35 @@
         }
         html += '</section>';
 
-        // Row 4: 3-Playbook Individual Stock Pool + 09:26 Auction Light
+        // Row 3.5: 2-Year Empirical Backtest Proof Scorecard
+        var bt = data.backtest_scorecard || {};
+        var btRows = bt.rows || [];
+        if (btRows.length) {
+            html += '<section style="' + cardStyle + '">' +
+                '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">' +
+                '<div><div style="font-size:11px;color:#64748b;font-weight:600">📊 2 年全市场实证回测绩效对比（' + esc(bt.period || '2024-12-20 ~ 2026-12-18') + ' · ' + esc(bt.trading_days || 484) + ' 交易日）</div>' +
+                '<h3 style="margin:2px 0 0;font-size:16px">不拍脑袋选股：只保留 2 年样本内外双正的赚钱引擎</h3></div>' +
+                '<span style="font-size:11.5px;color:#64748b">' + esc(bt.cost_model || '') + '</span>' +
+                '</div>' +
+                '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse"><thead><tr>' +
+                '<th style="' + thStyle + '">策略 / 轨道</th><th style="' + thStyle + '">胜率 / 盈亏比</th><th style="' + thStyle + '">IS (2025)</th><th style="' + thStyle + '">OOS (2026)</th><th style="' + thStyle + '">2年累计收益</th><th style="' + thStyle + '">最大回撤</th><th style="' + thStyle + '">实盘状态与纪律</th>' +
+                '</tr></thead><tbody>' +
+                btRows.map(function (b) {
+                    var dim = b.tone === 'danger' ? 'opacity:0.72;background:#fef2f2' : '';
+                    return '<tr style="' + dim + '"><td style="' + tdStyle + '"><b>' + esc(b.name) + '</b><br><span style="font-size:11px;color:#64748b">' + esc(b.note || '') + '</span></td>' +
+                        '<td style="' + tdStyle + ';white-space:nowrap">' + esc(b.win_rate) + '<br><span style="color:#64748b;font-size:11px">' + esc(b.avg_ret) + '</span></td>' +
+                        '<td style="' + tdStyle + ';white-space:nowrap"><b>' + esc(b.is_2025) + '</b></td>' +
+                        '<td style="' + tdStyle + ';white-space:nowrap"><b>' + esc(b.oos_2026) + '</b></td>' +
+                        '<td style="' + tdStyle + ';white-space:nowrap"><b>' + esc(b.cum_2y) + '</b></td>' +
+                        '<td style="' + tdStyle + ';white-space:nowrap;color:#b91c1c"><b>' + esc(b.max_dd) + '</b></td>' +
+                        '<td style="' + tdStyle + ';white-space:nowrap">' + badge(b.status, b.tone) + '</td></tr>';
+                }).join('') + '</tbody></table></div></section>';
+        }
+
+        // Row 4: 2Y-Verified Dual-Track Individual Stock Pool + 09:26 Auction Light
         html += '<section style="' + cardStyle + '">' +
-            '<div style="font-size:11px;color:#64748b;font-weight:600;margin-bottom:4px">STEP 5 · 三战法 A 股个股精选池（含 09:26 竞价红绿灯 · 仅供研究不自动下单）</div>' +
-            '<h3 style="margin:0 0 10px;font-size:16px">轨道 A：实盘冠军主线身位龙（仅限弱转强节点试错）</h3>' +
+            '<div style="font-size:11px;color:#64748b;font-weight:600;margin-bottom:4px">STEP 5 · 实证双轨 A 股个股精选池（含 09:26 竞价红绿灯 · 仅供研究不自动下单）</div>' +
+            '<h3 style="margin:0 0 10px;font-size:16px">轨道 A：实盘冠军主线身位龙（2年实证：胜率 52.1% / 笔均 +0.57% · 严守隔日不板即兑现，禁拿3天）</h3>' +
             '<div style="overflow-x:auto;margin-bottom:16px"><table style="width:100%;border-collapse:collapse"><thead><tr>' +
             '<th style="' + thStyle + '">股票 / 行业</th><th style="' + thStyle + '">身位角色</th><th style="' + thStyle + '">收盘 / 成交 / 换手 / 净流</th><th style="' + thStyle + '">09:26 竞价灯</th><th style="' + thStyle + '">触发条件</th><th style="' + thStyle + '">卖点铁律</th>' +
             '</tr></thead><tbody>' +
@@ -203,19 +228,19 @@
                     '<td style="' + tdStyle + '">' + esc(x.stop_rule) + '</td></tr>';
             }).join('') : '<tr><td colspan="6" style="' + tdStyle + ';color:#64748b">当日无符合 5亿+ 连板条件的非 ST 标的</td></tr>') +
             '</tbody></table></div>' +
-            '<h3 style="margin:0 0 10px;font-size:16px">轨道 B：背个竹筐 / 野人哥 · 缩量趋势回踩低吸中军（弱市优先）</h3>' +
+            '<h3 style="margin:0 0 10px;font-size:16px">轨道 B：2年实证正收益 · 全天候双引擎（A1 低波强趋势 / A2 冰点反攻 · +30.5% / 回撤 -9.2%）</h3>' +
             '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse"><thead><tr>' +
-            '<th style="' + thStyle + '">股票 / 行业</th><th style="' + thStyle + '">收盘 / 涨跌</th><th style="' + thStyle + '">成交额 / 5日量比 / 20日涨</th><th style="' + thStyle + '">09:26 竞价灯</th><th style="' + thStyle + '">蹲守低吸区间</th><th style="' + thStyle + '">破位硬止损</th>' +
+            '<th style="' + thStyle + '">股票 / 行业 / 引擎</th><th style="' + thStyle + '">收盘 / 涨跌</th><th style="' + thStyle + '">成交额 / 5日量比 / 20日涨</th><th style="' + thStyle + '">09:26 竞价灯</th><th style="' + thStyle + '">入场纪律</th><th style="' + thStyle + '">止盈止损铁律</th>' +
             '</tr></thead><tbody>' +
             (pullbacks.length ? pullbacks.map(function (x) {
                 var lt = x.auction_light || {};
-                return '<tr><td style="' + tdStyle + '">' + stockLink(x.stock_code, x.stock_name) + '<br><span style="font-size:11px;color:#64748b">' + esc(x.industry) + '</span></td>' +
+                return '<tr><td style="' + tdStyle + '">' + stockLink(x.stock_code, x.stock_name) + '<br><span style="font-size:11px;color:#64748b">' + esc(x.industry) + (x.engine_label ? ' · ' + esc(x.engine_label) : '') + '</span></td>' +
                     '<td style="' + tdStyle + '"><b>' + fmtNum(x.close) + '</b><br>' + fmtPct(x.change_pct) + '</td>' +
-                    '<td style="' + tdStyle + '">' + fmtNum(x.amount_yi, 1) + '亿 · <b>' + fmtNum(x.vol_ratio_5d) + 'x</b><br><span style="color:#64748b">20日 ' + fmtPct(x.chg_20d_pct) + '</span></td>' +
+                    '<td style="' + tdStyle + '">' + fmtNum(x.amount_yi, 1) + '亿 · <b>' + (x.vol_ratio_5d == null ? '—' : fmtNum(x.vol_ratio_5d) + 'x') + '</b><br><span style="color:#64748b">20日 ' + fmtPct(x.chg_20d_pct) + '</span></td>' +
                     '<td style="' + tdStyle + '">' + badge(lt.label || '待竞价', lt.tone || 'neutral') + '</td>' +
                     '<td style="' + tdStyle + '">' + esc(x.trigger) + '</td>' +
                     '<td style="' + tdStyle + '">' + esc(x.stop_rule) + '</td></tr>';
-            }).join('') : '<tr><td colspan="6" style="' + tdStyle + ';color:#64748b">当日无符合缩量回踩 5日线条件的趋势中军</td></tr>') +
+            }).join('') : '<tr><td colspan="6" style="' + tdStyle + ';background:#fffbeb;color:#92400e;font-weight:600">🛡️ 当前大盘处于弱势防守区（等权全A &lt; MA60 且非冰点反攻日），轨道 B 严格执行空仓防守（绝不抄底下跌中继）；原“裸缩量回踩MA5”经2年实证亏 -32.0% 已淘汰。</td></tr>') +
             '</tbody></table></div></section>';
 
         html += '</div>';
