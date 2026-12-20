@@ -14,15 +14,28 @@ from __future__ import annotations
 
 from datetime import datetime
 import hashlib
+import json
+import os
+import urllib.request
 from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
+from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 from integrations.wecom.delivery import deliver_markdown
 from server.common.config import get_wecom_webhook
-from server.engine.market_events import build_and_persist_event_stream, load_event_stream
-from server.engine.market_truth import build_market_truth_snapshot, load_market_truth
+from server.engine.market_events import (
+    apply_intraday_sector_resonance,
+    build_and_persist_event_stream,
+    load_event_stream,
+)
+from server.engine.market_truth import (
+    _kv_read,
+    _kv_write,
+    build_market_truth_snapshot,
+    load_market_truth,
+)
 from server.engine.strategy_four_lanes import (
     LANE_META,
     build_four_lane_pool,
@@ -35,6 +48,9 @@ from server.engine.strategy_four_lanes import (
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 VALID_WINDOWS = frozenset({"premarket", "auction", "intraday", "review", "weekly"})
+PLAYBOOK_HISTORY_KEY = "_daily_playbook_history"
+PLAYBOOK_SCHEMA = "probiga.daily-playbook.v1"
+MAX_PLAYBOOK_DAYS = 30
 
 WINDOW_CHANNELS: dict[str, str] = {
     "premarket": "briefing",
@@ -55,6 +71,368 @@ WINDOW_TITLES: dict[str, str] = {
 
 def _now_shanghai() -> datetime:
     return datetime.now(SHANGHAI).replace(tzinfo=None, microsecond=0)
+
+
+def _load_real_holdings_enriched(engine: Engine, trade_date: str) -> list[dict[str, Any]]:
+    """Item 7: Load Guojin real holdings first (fallback snapshot is_holding=1), enriched with MA5/MA10/MA20."""
+    from server.engine.gj_live_broker import load_real_guojin_positions
+
+    raw_positions: list[dict[str, Any]] = []
+    with engine.connect() as conn:
+        raw_positions = load_real_guojin_positions(conn)
+        if not raw_positions:
+            try:
+                rows = conn.execute(
+                    text(
+                        "SELECT stock_code, COALESCE(short_name, stock_code) AS short_name, "
+                        "COALESCE(industry, '') AS industry, price AS cost_price "
+                        "FROM sm_stock_snapshot WHERE is_holding = 1 LIMIT 30"
+                    )
+                ).mappings().all()
+                raw_positions = [
+                    {
+                        "stock_code": str(r["stock_code"]).strip().zfill(6),
+                        "short_name": str(r["short_name"] or r["stock_code"]),
+                        "industry": str(r["industry"] or ""),
+                        "source": "SNAPSHOT_HOLDING",
+                        "cost_price": float(r["cost_price"] or 0.0) or None,
+                        "qty": 0,
+                    }
+                    for r in rows
+                ]
+            except Exception:
+                raw_positions = []
+
+        if not raw_positions:
+            return []
+
+        codes = [str(p["stock_code"]).strip().zfill(6) for p in raw_positions]
+        ph = ",".join(f":hc{i}" for i in range(len(codes)))
+        k_map: dict[str, list[tuple[float, float]]] = {}
+        try:
+            k_rows = conn.execute(
+                text(
+                    f"SELECT stock_code, close, change_pct FROM sm_stock_kline "
+                    f"WHERE k_type = 1 AND adjust_type = 0 AND trade_date <= :d "
+                    f"AND stock_code IN ({ph}) ORDER BY stock_code, trade_date DESC"
+                ),
+                {"d": trade_date, **{f"hc{i}": c for i, c in enumerate(codes)}},
+            ).fetchall()
+            for sc, cl, chg in k_rows:
+                cs = str(sc).strip().zfill(6)
+                lst = k_map.setdefault(cs, [])
+                if len(lst) < 20:
+                    lst.append((float(cl or 0.0), float(chg or 0.0)))
+        except Exception:
+            pass
+
+    enriched: list[dict[str, Any]] = []
+    for p in raw_positions:
+        cs = str(p["stock_code"]).strip().zfill(6)
+        bars = k_map.get(cs) or []
+        close = bars[0][0] if bars else float(p.get("cost_price") or 0.0)
+        chg_pct = bars[0][1] if bars else 0.0
+        closes = [b[0] for b in bars if b[0] > 0]
+        ma5 = sum(closes[:5]) / min(5, len(closes)) if closes else 0.0
+        ma10 = sum(closes[:10]) / min(10, len(closes)) if closes else 0.0
+        ma20 = sum(closes[:20]) / min(20, len(closes)) if closes else 0.0
+        cost = float(p.get("cost_price") or 0.0)
+        pnl_pct = round(((close / cost - 1.0) * 100.0), 2) if (cost > 0 and close > 0) else 0.0
+        enriched.append({
+            "stock_code": cs,
+            "stock_name": str(p.get("short_name") or cs),
+            "industry": str(p.get("industry") or ""),
+            "source": str(p.get("source") or "GUOJIN_REAL"),
+            "lane": str(p.get("lane") or "short_term"),
+            "qty": int(p.get("qty") or 0),
+            "cost_price": round(cost, 2) if cost > 0 else None,
+            "close": round(close, 2),
+            "change_pct": round(chg_pct, 2),
+            "ma5": round(ma5, 2),
+            "ma10": round(ma10, 2),
+            "ma20": round(ma20, 2),
+            "pnl_pct": pnl_pct,
+        })
+    return enriched
+
+
+def _optional_deepseek_playbook_note(
+    *,
+    trade_date: str,
+    metrics: Mapping[str, Any],
+    facts: Mapping[str, Any],
+    scenarios: Sequence[Mapping[str, Any]],
+) -> str:
+    """Bounded (8s) optional DeepSeek one-paragraph synthesis; falls back silently to deterministic facts."""
+    api_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
+    if not api_key:
+        return ""
+    base_url = (os.getenv("DEEPSEEK_BASE_URL") or "https://api.deepseek.com").rstrip("/")
+    model = os.getenv("DEEPSEEK_MODEL") or "deepseek-chat"
+    prompt = (
+        f"你是A股实战风控助手，仅基于给定事实用3句极简中文点评明日({trade_date}次日)最关键的应对纪律，不得虚构任何代码或涨跌幅：\n"
+        f"红盘率={metrics.get('up_coverage_pct')}%, 中位={metrics.get('return_median_pct')}%, "
+        f"电风扇轮动={facts.get('rotation_chaos')}, 抱团瓦解={facts.get('huddle_collapse')}, "
+        f"剧本={[(s['id'], s['title']) for s in scenarios]}"
+    )
+    body = json.dumps({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.2,
+        "max_tokens": 180,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base_url}/chat/completions",
+        data=body,
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return str((((data.get("choices") or [{}])[0].get("message") or {}).get("content")) or "").strip()[:320]
+    except Exception:
+        return ""
+
+
+def build_daily_playbook_and_postmortem(
+    engine: Engine,
+    market_truth: Mapping[str, Any],
+    action_pool: Mapping[str, Any],
+    *,
+    event_stream: Mapping[str, Any] | None = None,
+    holdings: Sequence[Mapping[str, Any]] = (),
+    persist: bool = True,
+    allow_llm: bool = False,
+) -> dict[str, Any]:
+    """Item 7: ① Yesterday Post-mortem -> ② Guojin Real Holdings Priority -> ③ Tomorrow A/B/C Playbook."""
+    td = str(market_truth.get("trade_date") or "")
+    metrics = dict(market_truth.get("metrics") or {})
+    facts = dict(market_truth.get("style_switch_facts") or {})
+    sent = dict(market_truth.get("sentiment") or {})
+    pol = dict(market_truth.get("action_policy") or action_pool.get("action_policy") or {})
+    mainlines = list(market_truth.get("mainlines") or [])
+    pool_items = list(action_pool.get("flat_items") or [])
+
+    hist_doc = _kv_read(engine, PLAYBOOK_HISTORY_KEY) or {"schema": PLAYBOOK_SCHEMA, "by_date": {}}
+    by_date: dict[str, dict[str, Any]] = dict(hist_doc.get("by_date") or {})
+    prior_dates = [d for d in sorted(by_date) if d < td]
+
+    # ① Yesterday Playbook Post-mortem (zero look-ahead)
+    if not prior_dates:
+        postmortem: dict[str, Any] = {
+            "status": "INITIAL_ESTABLISHED",
+            "prev_trade_date": "",
+            "matched_scenario": "NONE",
+            "summary": "首次建立每日推演记忆（无昨日剧本可验尸）",
+            "slaps": [],
+            "rolling_memory": [],
+        }
+    else:
+        prev_d = prior_dates[-1]
+        prev_pb = dict(by_date[prev_d] or {})
+        up_pct = float(metrics.get("up_coverage_pct") or 50.0)
+        med_pct = float(metrics.get("return_median_pct") or 0.0)
+        rot_chaos = bool(facts.get("rotation_chaos"))
+        hud_col = bool(facts.get("huddle_collapse"))
+        if hud_col:
+            matched_sc = "B"
+            match_reason = f"走入剧本 B（风格切换/抱团瓦解：红盘 {up_pct:.1f}%，旧抱团核心破5日线 {facts.get('huddle_break_ma5_ratio_pct')}%）"
+        elif rot_chaos or up_pct < 38.0 or med_pct < -0.5:
+            matched_sc = "C"
+            match_reason = f"走入剧本 C（电风扇/缩量偏弱：红盘 {up_pct:.1f}%、中位 {med_pct:+.2f}%、主线 {len(mainlines)} 条）"
+        else:
+            matched_sc = "A"
+            match_reason = f"走入剧本 A（顺势承接/修复：红盘 {up_pct:.1f}%、中位 {med_pct:+.2f}%、主线 {len(mainlines)} 条）"
+
+        slaps: list[str] = []
+        prev_mls = [str(m) for m in (prev_pb.get("expected_mainlines") or [])]
+        today_mls = {str(m.get("name") or "") for m in mainlines}
+        if prev_mls and rot_chaos:
+            slaps.append(f"昨日预期主线({'/'.join(prev_mls[:2])})今日退化为电风扇轮动，未延续")
+        elif prev_mls and not any(m in today_mls for m in prev_mls):
+            slaps.append(f"昨日主线({'/'.join(prev_mls[:2])})今日掉出前3，板块切换偏快")
+        if hud_col:
+            slaps.append("旧抱团在大盘反弹日集体补跌，需严防接飞刀")
+
+        prev_mem = list((prev_pb.get("postmortem") or {}).get("rolling_memory") or [])
+        lesson = f"{td}: {matched_sc}({up_pct:.0f}%红盘)" + (f" · 教训:{slaps[0]}" if slaps else " · 符合预案")
+        postmortem = {
+            "status": "VERIFIED",
+            "prev_trade_date": prev_d,
+            "matched_scenario": matched_sc,
+            "summary": match_reason,
+            "slaps": slaps,
+            "rolling_memory": (prev_mem + [lesson])[-5:],
+        }
+
+    # ② Guojin Real Holdings Priority Diagnosis (always before new stock candidates)
+    real_holdings = list(holdings) if holdings else _load_real_holdings_enriched(engine, td)
+    handoffs = evaluate_holding_handoffs(real_holdings, market_truth) if real_holdings else []
+    hf_by_code = {str(h.get("stock_code") or "").zfill(6): h for h in handoffs}
+    holdings_diagnosis: list[dict[str, Any]] = []
+    for h in real_holdings:
+        cs = str(h.get("stock_code") or "").zfill(6)
+        hf = hf_by_code.get(cs)
+        if hf:
+            advice = str(hf.get("action") or "")
+            verdict = str(hf.get("to_lane") or "HOLD")
+            rule = str(hf.get("rule") or "")
+        else:
+            pnl = float(h.get("pnl_pct") or 0.0)
+            cl, ma5 = float(h.get("close") or 0.0), float(h.get("ma5") or 0.0)
+            if ma5 > 0 and cl >= ma5 and pnl >= 0:
+                verdict, rule, advice = "HOLD_TREND", "沿5日线正常持有", f"浮盈 {pnl:+.1f}% 且站稳MA5({ma5:.2f})，可锁仓观察，破MA5减仓"
+            else:
+                verdict, rule, advice = "HOLD_WATCH", "防守观察", f"浮盈 {pnl:+.1f}%，严守止损线，次日若破承接优先兑现"
+        holdings_diagnosis.append({
+            "stock_code": cs,
+            "stock_name": str(h.get("stock_name") or cs),
+            "source": str(h.get("source") or "GUOJIN_REAL"),
+            "qty": int(h.get("qty") or 0),
+            "close": h.get("close"),
+            "pnl_pct": h.get("pnl_pct"),
+            "verdict": verdict,
+            "rule": rule,
+            "advice": advice,
+        })
+
+    # ③ Tomorrow A/B/C Playbook & 09:26 Matching Conditions
+    pos_cap = int(pol.get("position_cap_pct") or 15)
+    single_cap = int(pol.get("single_stock_cap_pct") or 5)
+    active_styles = list(pol.get("active_styles") or action_pool.get("active_styles") or [])
+    p0_p1_titles = [
+        str(e.get("title") or "")[:45]
+        for e in ((event_stream or {}).get("events") or [])
+        if e.get("priority") in {"P0_CRITICAL", "P1_HIGH"}
+    ][:2]
+    top_watch = [f"{x['stock_code']} {x['stock_name']}({x['lane_name']}·{x.get('volume_price_tag', '量价均衡')})" for x in pool_items[:4]]
+    cat_watch = [
+        f"{x['stock_code']} {x['stock_name']}"
+        for x in pool_items
+        if x.get("premarket_adjustment") in {"ADDED_CATALYST", "BOOSTED"}
+    ][:3]
+    ml_names = [str(m.get("name") or "") for m in mainlines[:3]]
+
+    scenarios = [
+        {
+            "id": "A",
+            "title": "剧本 A｜顺势发酵 / 强承接",
+            "match_0926": f"09:26 竞价红盘 ≥50%、涨停溢价为正，且{'/'.join(ml_names) if ml_names else '备选核心'}高开 +0.8%~+3.5% 承接放量",
+            "action": f"按 09:26 竞价绿灯标的执行（总仓 ≤{pos_cap}% / 单票 ≤{single_cap}%），剔除过度一致高开与破位弱股",
+            "watch_targets": top_watch[:3] or ["当前活水池无达标标的，等待09:26新信号"],
+        },
+        {
+            "id": "B",
+            "title": "剧本 B｜风格切换 / 抱团瓦解切新方向",
+            "match_0926": "09:26 大盘普反 ≥55% 同时旧高位抱团集体低开破位，或隔夜新催化方向竞价放量领涨",
+            "action": "旧抱团只卖不买严防接飞刀；仅轻仓切入 08:30 催化增补或低位首启承接标的（单票 ≤5%）",
+            "watch_targets": cat_watch or top_watch[-2:] or (p0_p1_titles or ["关注08:30盘前催化增补"]),
+        },
+        {
+            "id": "C",
+            "title": "剧本 C｜电风扇缩量 / 不及预期管住手",
+            "match_0926": "09:26 竞价红盘 <35% 或昨强板块批量低开无承接、量能明显萎缩",
+            "action": "管住手不开新仓（或总仓 ≤10% 仅观察），优先按纪律处理现有持仓止损与兑现，绝不硬凑单",
+            "watch_targets": ["空仓防守 / 仅处理现有持仓"],
+        },
+    ]
+
+    llm_note = _optional_deepseek_playbook_note(trade_date=td, metrics=metrics, facts=facts, scenarios=scenarios) if allow_llm else ""
+    playbook_doc = {
+        "schema": PLAYBOOK_SCHEMA,
+        "trade_date": td,
+        "updated_at": _now_shanghai().strftime("%Y-%m-%d %H:%M:%S"),
+        "source": "deepseek_enhanced" if llm_note else "deterministic_facts",
+        "cycle": sent.get("cycle"),
+        "active_styles": active_styles,
+        "expected_mainlines": ml_names,
+        "postmortem": postmortem,
+        "real_holdings_diagnosis": holdings_diagnosis,
+        "scenarios": scenarios,
+        "llm_note": llm_note,
+    }
+    if persist and td:
+        by_date[td] = playbook_doc
+        trimmed = {k: by_date[k] for k in sorted(by_date)[-MAX_PLAYBOOK_DAYS:]}
+        _kv_write(engine, PLAYBOOK_HISTORY_KEY, {"schema": PLAYBOOK_SCHEMA, "updated_at": playbook_doc["updated_at"], "by_date": trimmed}, updated_by="daily_playbook")
+    return playbook_doc
+
+
+def build_live_vs_pool_ledger(
+    engine: Engine,
+    scorecard: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Item 9: Minimal side-by-side comparison of system pool scorecard vs Guojin real account/orders."""
+    from server.engine.gj_live_broker import KEY_ORDERS, KEY_SNAPSHOT
+
+    sc = dict(scorecard or load_scorecard(engine) or {})
+    snap = _kv_read(engine, KEY_SNAPSHOT) or {}
+    orders = _kv_read(engine, KEY_ORDERS) or []
+    if not isinstance(orders, list):
+        orders = []
+
+    positions = [p for p in (snap.get("positions") or []) if int(p.get("qty") or 0) > 0] if isinstance(snap, dict) else []
+    filled_orders = [
+        o for o in orders
+        if isinstance(o, dict) and str(o.get("status") or "").upper() in {"FILLED", "PARTIAL_FILLED", "SUBMITTED_FILLED", "DONE"}
+    ]
+
+    # Also check imported statement rows in st_trade_flow if present
+    statement_trades = 0
+    try:
+        with engine.connect() as conn:
+            statement_trades = int(
+                conn.execute(
+                    text("SELECT COUNT(*) FROM st_trade_flow WHERE trade_mode IN ('LIVE', 'REAL', 'GUOJIN')")
+                ).scalar()
+                or 0
+            )
+    except Exception:
+        statement_trades = 0
+
+    total_real_trades = len(filled_orders) + statement_trades
+    total_mkt_val = sum(float(p.get("market_value") or 0.0) for p in positions)
+    total_pnl_yuan = sum(float(p.get("pnl_yuan") or p.get("float_pnl") or 0.0) for p in positions)
+    float_pnl_pct = round(total_pnl_yuan * 100.0 / (total_mkt_val - total_pnl_yuan), 2) if (total_mkt_val - total_pnl_yuan) > 0 and positions else None
+
+    pool_lanes_summary: dict[str, Any] = {}
+    for k in ("short_term", "swing", "main_wave", "mainline"):
+        row = (sc.get("lanes") or {}).get(k) or {}
+        h1 = ((row.get("horizons") or {}).get("1d") or {}).get("fillable") or {}
+        h5 = ((row.get("horizons") or {}).get("5d") or {}).get("fillable") or {}
+        pool_lanes_summary[k] = {
+            "lane_name": LANE_META[k]["name"],
+            "evaluated": int(row.get("evaluated") or 0),
+            "1d_fillable_avg_pct": h1.get("avg_pct"),
+            "5d_fillable_avg_pct": h5.get("avg_pct"),
+            "5d_win_rate_pct": h5.get("win_rate_pct"),
+            "status": h5.get("status") or "未知(样本不足<10)",
+        }
+
+    live_status = "READY" if total_real_trades >= 5 else "INSUFFICIENT_SAMPLE"
+    live_note = (
+        f"同期国金实盘已核对成交 {total_real_trades} 笔，当前持仓 {len(positions)} 只"
+        if live_status == "READY"
+        else f"实盘样本不足/未知（已同步实盘成交 {total_real_trades} 笔 < 5，当前持仓 {len(positions)} 只），绝不伪造归因"
+    )
+    return {
+        "schema": "probiga.live-vs-pool-ledger.v1",
+        "as_of_date": str(sc.get("as_of_date") or ""),
+        "system_pool": {
+            "pool_days_recorded": int(sc.get("pool_days_recorded") or 0),
+            "entry_basis": sc.get("entry_basis", "T+1开盘买入（可成交口径）"),
+            "lanes": pool_lanes_summary,
+        },
+        "live_execution": {
+            "status": live_status,
+            "real_filled_trades": total_real_trades,
+            "active_positions_count": len(positions),
+            "floating_pnl_pct": float_pnl_pct,
+            "realized_win_rate_pct": None if live_status != "READY" else None,
+            "note": live_note,
+        },
+    }
 
 
 def _fmt_mainlines(mainlines: Sequence[Mapping[str, Any]], summary: str) -> list[str]:
@@ -79,24 +457,31 @@ def _fmt_four_lanes(pool: Mapping[str, Any], *, include_auction: bool = False) -
     act_lbl = str(pol.get("action_label") or "")
     cap_txt = f"｜行动 `{act_lbl}` 总仓 `≤{pol.get('position_cap_pct', pool.get('position_cap_pct', 15))}%` 单票 `≤{pol.get('single_stock_cap_pct', pool.get('single_stock_cap_pct', 5))}%`" if act_lbl else ""
     cutoff_txt = f" · 截止 `{cutoff}`" if cutoff else ""
-    lines = [f"### 唯一四赛道推荐池（{ed_lbl}{cutoff_txt}{cap_txt}）"]
+    lines = [f"### 唯一活水备选池（{ed_lbl}{cutoff_txt}{cap_txt} · 待 09:26 竞价拍板）"]
+    active_st = list(pool.get("active_styles") or [])
+    dormant_st = list(pool.get("dormant_styles") or [])
+    if active_st:
+        act_cn = "、".join(LANE_META[k]["name"] for k in active_st if k in LANE_META)
+        dorm_cn = "、".join(LANE_META[k]["name"] for k in dormant_st if k in LANE_META) or "无"
+        lines.append(f"- **市场有效风格**：`{act_cn}`｜**自动休眠**：`{dorm_cn}`｜**精选总数**：`{len(pool.get('flat_items') or [])}` 只（0–8只宁缺毋滥）")
     for key in ("short_term", "swing", "main_wave", "mainline"):
         name = LANE_META[key]["name"]
         items = list(lanes.get(key) or [])
         note = notes.get(key) or ""
         if not items:
-            lines.append(f"- **{name}**：空（{note or '无达标标的'}）")
+            lines.append(f"- **{name}**：空（{note or '休眠/未达硬及格线'}）")
             continue
         lines.append(f"- **{name}**（{note}）：")
-        for it in items[:3]:
+        for it in items[:4]:
             auc = ""
             if include_auction:
                 auc = f" · 竞价 `{it.get('auction_status')}`（{it.get('auction_note', '')}）"
             watch_tag = " [仅观察]" if it.get("watch_only") else ""
             rr_txt = f" · 盈亏比 `{it.get('risk_reward_ratio')}:1`" if it.get("risk_reward_ratio") else ""
             pm_tag = f" [{it['premarket_adjustment']}]" if it.get("premarket_adjustment") and it.get("premarket_adjustment") != "UNCHANGED" else ""
+            vp_txt = f" · `{it.get('volume_price_tag', '量价均衡')}`" if it.get("volume_price_tag") else ""
             lines.append(
-                f"  - `{it['stock_code']} {it['stock_name']}`{watch_tag}{pm_tag} 分 `{it.get('score', '-')}` 收 `{it['close']}` ({it['change_pct']:+.1f}%) · {it['role']} · 止损 `{it.get('stop_loss_price', it['hard_stop_price'])}`{rr_txt}{auc}"
+                f"  - `{it['stock_code']} {it['stock_name']}`{watch_tag}{pm_tag} 分 `{it.get('score', '-')}` 收 `{it['close']}` ({it['change_pct']:+.1f}%){vp_txt} · {it['role']} · 止损 `{it.get('stop_loss_price', it['hard_stop_price'])}`{rr_txt}{auc}"
             )
     return lines
 
@@ -109,6 +494,8 @@ def render_battle_chain_markdown(
     action_pool: Mapping[str, Any] | None = None,
     scorecard: Mapping[str, Any] | None = None,
     handoffs: Sequence[Mapping[str, Any]] = (),
+    daily_playbook: Mapping[str, Any] | None = None,
+    live_ledger: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Render deterministic Markdown + content hash shared by Web and WeCom."""
     if window not in VALID_WINDOWS:
@@ -118,6 +505,7 @@ def render_battle_chain_markdown(
     sent = market_truth.get("sentiment") or {}
     gate = market_truth.get("no_trade_gate") or {}
     metrics = market_truth.get("metrics") or {}
+    facts = market_truth.get("style_switch_facts") or {}
     mainlines = list(market_truth.get("mainlines") or [])
     events = list((event_stream or {}).get("events") or [])
     pool = action_pool or {}
@@ -133,8 +521,44 @@ def render_battle_chain_markdown(
         f"红盘 `{metrics.get('up_coverage_pct', '-')}%`｜中位 `{metrics.get('return_median_pct', '-')}%`｜"
         f"涨停/跌停 `{metrics.get('limit_up_count', 0)}/{metrics.get('limit_down_count', 0)}`｜成交 `{metrics.get('total_amount_yi', '-')}亿`"
     )
+    if facts.get("rotation_chaos") or facts.get("huddle_collapse"):
+        flags = []
+        if facts.get("rotation_chaos"):
+            flags.append(f"⚠️ {facts.get('rotation_label', '电风扇轮动 · 当前无主线')}")
+        if facts.get("huddle_collapse"):
+            flags.append(f"🚨 {facts.get('huddle_label', '抱团瓦解：旧抱团只卖不买')}")
+        lines.append(f"- **风格切换预警**：{'｜'.join(flags)}")
 
     if window in {"premarket", "auction", "review"}:
+        # Item 7 order on 18:15 review & 08:45 premarket: ① Post-mortem -> ② Real Holdings Priority -> ③ A/B/C Playbook
+        if daily_playbook and window in {"review", "premarket"}:
+            pm = daily_playbook.get("postmortem") or {}
+            lines.append("")
+            lines.append("### ① 昨日剧本验尸")
+            lines.append(f"- {pm.get('summary') or '首次建立推演记忆'}")
+            for sl in (pm.get("slaps") or [])[:2]:
+                lines.append(f"  - 打脸复盘：{sl}")
+
+            lines.append("")
+            lines.append("### ② 国金真实持仓优先诊断")
+            h_diag = list(daily_playbook.get("real_holdings_diagnosis") or [])
+            if not h_diag:
+                lines.append("- 当前国金无实盘持仓（空仓等待高确定性机会）")
+            else:
+                for hd in h_diag[:8]:
+                    lines.append(
+                        f"- `{hd['stock_code']} {hd['stock_name']}`（{hd.get('rule', '')}｜浮盈 `{hd.get('pnl_pct', 0):+.1f}%`）：{hd.get('advice', '')}"
+                    )
+
+            lines.append("")
+            lines.append("### ③ 明日 A/B/C 推演剧本与 09:26 对号入座")
+            for sc_item in (daily_playbook.get("scenarios") or [])[:3]:
+                targets = "、".join(sc_item.get("watch_targets") or [])
+                lines.append(f"- **{sc_item['title']}**：`09:26条件` {sc_item['match_0926']} → `应对` {sc_item['action']}（观察：{targets}）")
+            if daily_playbook.get("llm_note"):
+                lines.append(f"- **纪律摘要**：{daily_playbook['llm_note']}")
+            lines.append("")
+
         lines.extend(_fmt_mainlines(mainlines, str(market_truth.get("mainline_summary") or "")))
         p0_p1 = [e for e in events if e.get("priority") in {"P0_CRITICAL", "P1_HIGH"}][:4]
         if p0_p1:
@@ -148,31 +572,37 @@ def render_battle_chain_markdown(
             lines.append("- **重要消息事件流**：近 24h 无 P0/P1 级重大事件")
         lines.append("")
         lines.extend(_fmt_four_lanes(pool, include_auction=(window == "auction")))
-        if handoffs:
+        if handoffs and not (daily_playbook and window in {"review", "premarket"}):
             lines.append("")
             lines.append("### 持仓策略交接与防死扛提醒")
             for hf in handoffs[:5]:
                 lines.append(f"- `{hf['stock_code']} {hf['stock_name']}`（{hf['rule']}）：{hf['action']}")
 
     elif window == "intraday":
-        p0_events = [e for e in events if e.get("priority") == "P0_CRITICAL" or e.get("hits_holding")][:5]
-        if p0_events:
-            lines.append("### 盘中 P0 重大事件联动（消息 → 板块 → 龙头）")
-            for ev in p0_events:
+        # Item 8: Only push non-holding P0/P1 events when sector capital resonance is confirmed!
+        resonated_events = [
+            e for e in events
+            if e.get("hits_holding")
+            or (e.get("priority") in {"P0_CRITICAL", "P1_HIGH"} and e.get("capital_resonated") is True)
+        ][:5]
+        if resonated_events:
+            lines.append("### 盘中突发消息 + 资金真认了共振提醒")
+            for ev in resonated_events:
                 lat = f" · 延迟 {ev['latency_seconds']}s" if ev.get("latency_seconds") is not None else ""
+                res_txt = ev.get("resonance_note") or ev.get("market_reaction") or ""
                 lines.append(
-                    f"- **{ev['direction_label']}**｜{ev['title']}｜{ev['digestion_label']}｜联动：{ev['market_reaction']}{lat}"
+                    f"- **{ev['direction_label']}**｜{ev['title']}｜{res_txt}{lat}"
                 )
         if handoffs:
             lines.append("### 持仓止损/交接触发")
             for hf in handoffs[:5]:
                 lines.append(f"- `{hf['stock_code']} {hf['stock_name']}`（{hf['rule']}）：{hf['action']}")
-        if not p0_events and not handoffs and not gate.get("no_trade"):
+        if not resonated_events and not handoffs and not gate.get("no_trade"):
             return {
                 "window": window,
                 "trade_date": td,
                 "should_push": False,
-                "reason": "no_material_intraday_event",
+                "reason": "no_resonated_intraday_event",
                 "markdown": "",
                 "content_sha256": "",
             }
@@ -191,6 +621,13 @@ def render_battle_chain_markdown(
                 )
             else:
                 lines.append(f"- **{LANE_META[key]['name']}**：{h5.get('status', '未知(样本不足<10)')}（样本 {row.get('evaluated', 0)}）")
+        if live_ledger:
+            le = live_ledger.get("live_execution") or {}
+            lines.append("")
+            lines.append("### 实盘对照账单（系统备选池 vs 国金实盘执行）")
+            lines.append(f"- **国金实盘**：{le.get('note', '样本不足/未知')}")
+            if le.get("floating_pnl_pct") is not None:
+                lines.append(f"- **实盘持仓浮盈**：`{le['floating_pnl_pct']:+.2f}%`（活跃持仓 `{le.get('active_positions_count', 0)}` 只）")
         lines.extend(_fmt_mainlines(mainlines, str(market_truth.get("mainline_summary") or "")))
 
     markdown = "\n".join(lines).strip()
@@ -225,6 +662,12 @@ def dispatch_battle_chain(
         return {"status": "UNAVAILABLE", "window": window, "reason": truth.get("reason", "truth_unavailable")}
 
     events = build_and_persist_event_stream(engine, truth, hours=24, persist=True)
+    if window == "intraday":
+        events["events"] = apply_intraday_sector_resonance(
+            engine,
+            events.get("events") or [],
+            mainlines=truth.get("mainlines") or [],
+        )
     if window == "premarket" and not force_refresh:
         # Directly reuse the 08:30 refreshed premarket edition (no recomputation in 08:45 briefing)
         pool = load_action_pool(engine, trade_date=truth["trade_date"], edition="premarket")
@@ -239,6 +682,20 @@ def dispatch_battle_chain(
         pool = build_four_lane_pool(engine, truth, persist=True, force=force_refresh)
     scorecard = compute_four_lane_scorecard(engine, as_of_date=truth["trade_date"], persist=True) if window in {"review", "weekly"} else load_scorecard(engine)
     handoffs = evaluate_holding_handoffs(holdings, truth) if holdings else []
+    daily_playbook = (
+        build_daily_playbook_and_postmortem(
+            engine,
+            truth,
+            pool,
+            event_stream=events,
+            holdings=holdings,
+            persist=True,
+            allow_llm=push,
+        )
+        if window in {"review", "premarket"}
+        else None
+    )
+    live_ledger = build_live_vs_pool_ledger(engine, scorecard) if window == "weekly" else None
     if window in {"review", "premarket"}:
         # Precompute solo-cockpit persistent cache after close/premarket so web reads stay <300ms.
         try:
@@ -254,6 +711,8 @@ def dispatch_battle_chain(
         action_pool=pool,
         scorecard=scorecard,
         handoffs=handoffs,
+        daily_playbook=daily_playbook,
+        live_ledger=live_ledger,
     )
 
     delivery_info: dict[str, Any] = {"status": "NOT_REQUESTED"}
@@ -305,6 +764,8 @@ def dispatch_battle_chain(
         "event_stream": events,
         "action_pool": pool,
         "scorecard": scorecard,
+        "daily_playbook": daily_playbook,
+        "live_vs_pool_ledger": live_ledger,
     }
 
 
@@ -323,12 +784,21 @@ def load_unified_battle_bundle(engine: Engine, trade_date: str | None = None) ->
     scorecard = load_scorecard(engine)
     if not scorecard.get("lanes"):
         scorecard = compute_four_lane_scorecard(engine, as_of_date=td, persist=True)
+    pb_hist = _kv_read(engine, PLAYBOOK_HISTORY_KEY) or {}
+    daily_playbook = (pb_hist.get("by_date") or {}).get(td)
+    if not isinstance(daily_playbook, dict):
+        daily_playbook = build_daily_playbook_and_postmortem(
+            engine, truth, pool, event_stream=events, persist=True, allow_llm=False
+        )
+    live_ledger = build_live_vs_pool_ledger(engine, scorecard)
     rendered = render_battle_chain_markdown(
         "review",
         market_truth=truth,
         event_stream=events,
         action_pool=pool,
         scorecard=scorecard,
+        daily_playbook=daily_playbook,
+        live_ledger=live_ledger,
     )
     return {
         "status": "READY",
@@ -339,4 +809,6 @@ def load_unified_battle_bundle(engine: Engine, trade_date: str | None = None) ->
         "event_stream": events,
         "action_pool": pool,
         "scorecard": scorecard,
+        "daily_playbook": daily_playbook,
+        "live_vs_pool_ledger": live_ledger,
     }

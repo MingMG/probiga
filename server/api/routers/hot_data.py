@@ -14002,7 +14002,7 @@ def recommended_stocks(
 
                 req_td = str(trade_date or "").strip()[:10] or None
                 unified_pool = load_action_pool(get_engine(), trade_date=req_td, edition=edition)
-                if isinstance(unified_pool, dict) and unified_pool.get("status") == "READY" and unified_pool.get("flat_items"):
+                if isinstance(unified_pool, dict) and unified_pool.get("status") == "READY":
                     pol = unified_pool.get("action_policy") or {}
                     act_lvl = str(pol.get("action_level") or "LIGHT_TRIAL")
                     pos_cap = int(pol.get("position_cap_pct") or 0)
@@ -14061,26 +14061,35 @@ def recommended_stocks(
                             "single_stock_cap_pct": single_cap,
                             "position_weight": 0.0 if act_lvl == "WATCH_ONLY" else round(min(float(single_cap), max(2.0, float(single_cap) * 0.85)), 2),
                             "reason": str(it.get("reason") or ""),
+                            "volume_price_tag": str(it.get("volume_price_tag") or "量价均衡"),
+                            "volume_price_features": dict(it.get("volume_price_features") or {}),
                             "signal_reason": f"{it.get('entry_rule', '')} | {it.get('invalidation_condition', '')}",
                             "sources": f"four_lanes+act:{act_lvl}+cap:{pos_cap}",
                             "premarket_adjustment": str(it.get("premarket_adjustment") or "UNCHANGED"),
                             "premarket_reasons": list(it.get("premarket_reasons") or []),
+                            "stage": str(it.get("stage") or unified_pool.get("stage") or "PRE_AUCTION_WATCH"),
                             "auction_status": str(it.get("auction_status") or "PENDING_AUCTION"),
                             "auction_note": str(it.get("auction_note") or ""),
-                            "model_version": str(unified_pool.get("schema") or "probiga.daily-action-pool.v2"),
+                            "model_version": str(unified_pool.get("schema") or "probiga.daily-action-pool.v3"),
                         })
                     result["date"] = str(unified_pool.get("trade_date") or result.get("date") or "")
                     result["data"] = unified_rows
                     result["total"] = len(unified_rows)
                     result["edition"] = str(unified_pool.get("edition") or "post_close")
+                    result["stage"] = str(unified_pool.get("stage") or "PRE_AUCTION_WATCH")
                     result["data_cutoff_at"] = str(unified_pool.get("data_cutoff_at") or "")
                     result["action_policy"] = pol
+                    result["active_styles"] = list(unified_pool.get("active_styles") or pol.get("active_styles") or [])
+                    result["dormant_styles"] = list(unified_pool.get("dormant_styles") or pol.get("dormant_styles") or [])
+                    result["style_switch_facts"] = unified_pool.get("style_switch_facts") or {}
                     result["available_editions"] = unified_pool.get("available_editions") or ["post_close"]
                     result["post_close_edition"] = unified_pool.get("post_close_summary")
                     result["premarket_edition"] = unified_pool.get("premarket_summary")
                     result["lanes"] = unified_pool.get("lanes") or {}
                     if unified_pool.get("removed_items"):
                         result["removed_items"] = unified_pool.get("removed_items") or []
+                    if unified_pool.get("added_items"):
+                        result["added_items"] = unified_pool.get("added_items") or []
             except Exception:
                 pass
         if (

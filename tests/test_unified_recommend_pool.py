@@ -139,10 +139,24 @@ def test_defensive_day_emits_top8_light_trial_and_extreme_watch_only():
             "flow_20d": float(80_000_000 + i * 5_000_000),
             "zt_5d": 1.0 if i <= 3 else 0.0,
         })
+    # Market-First: NO rigid 2+2+2+2 quota! Dormant lanes output 0; picks bounded 0..8 with structural RR & PRE_AUCTION_WATCH
+    pol_def["active_styles"] = ["swing"]
+    pol_def["dormant_styles"] = ["short_term", "main_wave", "mainline"]
     res = score_four_lanes_frame(pd.DataFrame(rows), action_policy=pol_def, trade_date="2026-12-18", top_n=8)
-    assert len(res["flat_items"]) == 8
-    assert all(len(res["lanes"][k]) == 2 for k in LANE_ORDER)
-    assert all(it["action_level"] == "LIGHT_TRIAL" and it["stop_loss_price"] < it["close"] and it["risk_reward_ratio"] > 0 for it in res["flat_items"])
+    assert 1 <= len(res["flat_items"]) <= 8
+    assert len(res["lanes"]["mainline"]) == 0  # Dormant & unbound mainline emits 0 picks (no padding!)
+    assert len(res["lanes"]["main_wave"]) == 0  # Dormant main_wave emits 0 picks!
+    assert all(
+        it["action_level"] == "LIGHT_TRIAL"
+        and it["stage"] == "PRE_AUCTION_WATCH"
+        and it["stop_loss_price"] < it["close"]
+        and it["risk_reward_ratio"] > 0
+        for it in res["flat_items"]
+    )
+
+    # Hard quality floor: if threshold is unreachable, returns 0 picks (宁缺毋滥)
+    res_strict = score_four_lanes_frame(pd.DataFrame(rows), action_policy=pol_def, trade_date="2026-12-18", top_n=8, min_quality_score=99.5)
+    assert len(res_strict["flat_items"]) == 0
 
 
 def test_premarket_refresh_zero_lookahead_and_dual_editions(monkeypatch):
@@ -286,3 +300,175 @@ def test_find_missed_recent_recommend_dates():
         conn.execute(text("INSERT INTO st_recommended_run_history VALUES (2, '2026-12-18', 'done')"))
     missed = find_missed_recent_recommend_dates(engine, as_of_date="2026-12-18", lookback_sessions=5, min_kline_rows=3)
     assert missed == ["2026-12-17"]
+
+
+def test_premarket_dynamic_catalyst_addition_zero_lookahead(monkeypatch):
+    engine = _sqlite_db()
+    prev_d = "2026-12-18"
+    exec_d = "2026-12-21"
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO si_trade_calendar VALUES (:d, 1)"), {"d": prev_d})
+        conn.execute(text("INSERT INTO si_trade_calendar VALUES (:d, 1)"), {"d": exec_d})
+        # Liquid non-ST stock 600888 with pre-08:30 positive P0 flash -> MUST be added as ADDED_CATALYST
+        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600888', :d, 1, 0, 15.0, 15.6, 14.9, 15.4, 15.0, 2.67, 10000000, 220000000)"), {"d": prev_d})
+        conn.execute(text("INSERT INTO sm_stock_snapshot (stock_code, short_name, industry) VALUES ('600888', '催化龙头', '算力')"))
+        conn.execute(text("INSERT INTO st_news_flash (title, content, publish_time, level, stocks) VALUES ('催化龙头签订百亿大额订单获批量产', '重磅利好', '2026-12-21 08:10:00', 'A', '600888')"))
+        # Stock 600999 with POST-08:30 flash -> MUST NOT leak into 08:30 edition!
+        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600999', :d, 1, 0, 20.0, 20.5, 19.9, 20.3, 20.0, 1.5, 10000000, 250000000)"), {"d": prev_d})
+        conn.execute(text("INSERT INTO sm_stock_snapshot (stock_code, short_name, industry) VALUES ('600999', '盘后泄漏测试', '算力')"))
+        conn.execute(text("INSERT INTO st_news_flash (title, content, publish_time, level, stocks) VALUES ('盘后泄漏测试重大利好中标', '重磅', '2026-12-21 08:45:00', 'A', '600999')"))
+
+    from server.engine.market_truth import _kv_write
+    from server.engine.strategy_four_lanes import ACTION_POOL_KEY, POOL_SCHEMA
+
+    post_close = {
+        "schema": POOL_SCHEMA, "status": "READY", "edition": "post_close", "stage": "PRE_AUCTION_WATCH",
+        "trade_date": prev_d, "data_cutoff_at": f"{prev_d} 15:00:00",
+        "action_policy": {"action_level": "EXECUTABLE", "action_label": "可执行", "position_cap_pct": 60, "single_stock_cap_pct": 15},
+        "lanes": {k: [] for k in LANE_ORDER}, "flat_items": [], "total_candidates": 0,
+    }
+    _kv_write(engine, ACTION_POOL_KEY, {"schema": POOL_SCHEMA, "by_date": {prev_d: {**post_close, "editions": {"post_close": post_close}}}})
+    monkeypatch.setattr("server.engine.solo_risk_guard.evaluate_external_market_gate", lambda conn: {"label": "外盘平稳", "anti_nuclear": False, "items": []})
+
+    res = refresh_premarket_recommend_pool(engine, execution_date=exec_d, cutoff_time="08:30:00", persist=True)
+    assert res["status"] == "OK"
+    codes_out = [x["stock_code"] for x in res["items"]]
+    assert "600888" in codes_out
+    assert "600999" not in codes_out  # Zero look-ahead strictly enforced!
+    added = next(x for x in res["items"] if x["stock_code"] == "600888")
+    assert added["premarket_adjustment"] == "ADDED_CATALYST"
+    assert added["stage"] == "PRE_AUCTION_WATCH"
+
+
+def test_playbook_postmortem_intraday_resonance_and_live_ledger():
+    from server.common.battle_chain_delivery import (
+        build_daily_playbook_and_postmortem,
+        build_live_vs_pool_ledger,
+        render_battle_chain_markdown,
+    )
+    from server.engine.market_events import apply_intraday_sector_resonance
+
+    engine = _sqlite_db()
+    mt_d1 = {
+        "trade_date": "2026-12-17",
+        "metrics": {"up_coverage_pct": 60.0, "return_median_pct": 0.6, "limit_up_count": 65, "limit_down_count": 4, "total_amount_yi": 16000.0},
+        "sentiment": {"cycle": "START", "label": "启动修复期"},
+        "action_policy": {"action_level": "EXECUTABLE", "action_label": "可执行", "position_cap_pct": 60, "single_stock_cap_pct": 15, "active_styles": ["mainline", "short_term"]},
+        "style_switch_facts": {"rotation_chaos": False, "huddle_collapse": False},
+        "mainlines": [{"name": "算力芯片", "stage": "START"}],
+        "no_trade_gate": {"light": "GREEN", "no_trade": False, "headline": "可执行", "position_cap_pct": 60},
+    }
+    pool_d1 = {"flat_items": [], "lanes": {k: [] for k in LANE_ORDER}, "action_policy": mt_d1["action_policy"]}
+    pb1 = build_daily_playbook_and_postmortem(engine, mt_d1, pool_d1, persist=True)
+    assert pb1["postmortem"]["status"] == "INITIAL_ESTABLISHED"
+    assert len(pb1["scenarios"]) == 3
+
+    mt_d2 = {
+        **mt_d1,
+        "trade_date": "2026-12-18",
+        "metrics": {"up_coverage_pct": 29.2, "return_median_pct": -0.82, "limit_up_count": 48, "limit_down_count": 14, "total_amount_yi": 15000.0},
+        "style_switch_facts": {"rotation_chaos": True, "huddle_collapse": False},
+        "mainlines": [],
+    }
+    pb2 = build_daily_playbook_and_postmortem(engine, mt_d2, pool_d1, persist=True)
+    assert pb2["postmortem"]["status"] == "VERIFIED"
+    assert pb2["postmortem"]["matched_scenario"] == "C"
+    assert len(pb2["postmortem"]["slaps"]) >= 1
+
+    # Intraday resonance gate suppresses unresonated noise and pushes resonated sector events
+    ev_noise = {"event_id": "e1", "priority": "P0_CRITICAL", "direction_label": "利好", "title": "无资金响应快讯", "hits_holding": False, "matched_mainlines": []}
+    ev_res = {"event_id": "e2", "priority": "P1_HIGH", "direction_label": "利好", "title": "算力芯片获重磅政策", "hits_holding": False, "matched_mainlines": ["算力芯片"]}
+    checked_noise = apply_intraday_sector_resonance(engine, [ev_noise], mainlines=[])
+    assert checked_noise[0]["capital_resonated"] is False
+    r_skip = render_battle_chain_markdown("intraday", market_truth=mt_d1, event_stream={"events": checked_noise})
+    assert r_skip["should_push"] is False
+
+    checked_res = apply_intraday_sector_resonance(
+        engine, [ev_res], mainlines=[{"name": "算力芯片", "change_pct": 2.4, "net_inflow_yi": 15.0, "leaders": [{"stock_code": "688981", "stock_name": "中芯国际"}]}]
+    )
+    assert checked_res[0]["capital_resonated"] is True
+    r_push = render_battle_chain_markdown("intraday", market_truth=mt_d1, event_stream={"events": checked_res})
+    assert r_push["should_push"] is True
+    assert "资金真认了" in r_push["markdown"] and "中芯国际" in r_push["markdown"]
+
+    # Live vs pool ledger honestly reports INSUFFICIENT_SAMPLE when <5 real trades
+    ledger = build_live_vs_pool_ledger(engine, scorecard={"as_of_date": "2026-12-18", "pool_days_recorded": 1, "lanes": {}})
+    assert ledger["live_execution"]["status"] == "INSUFFICIENT_SAMPLE"
+    assert "样本不足" in ledger["live_execution"]["note"]
+
+
+def test_volume_price_hard_veto_and_good_tags():
+    from server.engine.strategy_four_lanes import confirm_auction_pool
+
+    pol = {
+        "action_level": "EXECUTABLE",
+        "action_label": "可执行",
+        "position_cap_pct": 60,
+        "single_stock_cap_pct": 15,
+        "is_defensive": False,
+        "active_styles": ["short_term", "swing"],
+        "dormant_styles": ["main_wave", "mainline"],
+        "market_mood_score": 65.0,
+    }
+    rows = [
+        # 600101: Good breakout (volume 1.8x, full body closing at day high, short upper shadow) -> MUST PASS with breakout tag
+        {
+            "stock_code": "600101", "short_name": "良性突破", "industry": "科技",
+            "open": 10.0, "high": 10.62, "low": 9.95, "close": 10.60, "change_pct": 6.0,
+            "amount": 3.5e8, "turnover_ratio": 5.0, "ma5": 10.0, "ma10": 9.8, "ma20": 9.5, "ma60": 9.0,
+            "amount_ma5": 1.9e8, "amount_ma20": 1.8e8, "amount_ratio_5": 1.84, "pct_5": 5.0,
+            "volatility_20": 2.5, "high_20": 10.7, "high_60": 11.0, "low_20": 9.2,
+            "main_net_inflow": 6e7, "flow_5d": 1.2e8, "flow_20d": 2e8, "zt_5d": 1.0,
+        },
+        # 600102: Bad high-volume long upper shadow stall (pct_5=15%, ar5=3.2, huge upper shadow) -> HARD VETO!
+        {
+            "stock_code": "600102", "short_name": "高位放量长上影", "industry": "科技",
+            "open": 10.0, "high": 11.0, "low": 9.9, "close": 10.1, "change_pct": 1.0,
+            "amount": 6.0e8, "turnover_ratio": 12.0, "ma5": 9.6, "ma10": 9.2, "ma20": 8.8, "ma60": 8.2,
+            "amount_ma5": 1.8e8, "amount_ma20": 1.5e8, "amount_ratio_5": 3.33, "pct_5": 15.0,
+            "volatility_20": 3.5, "high_20": 11.0, "high_60": 11.0, "low_20": 8.5,
+            "main_net_inflow": 8e7, "flow_5d": 1.5e8, "flow_20d": 2.5e8, "zt_5d": 2.0,
+        },
+        # 600103: Bad volume breakdown below MA5 & MA10 -> HARD VETO!
+        {
+            "stock_code": "600103", "short_name": "放量破位", "industry": "科技",
+            "open": 10.1, "high": 10.15, "low": 9.55, "close": 9.60, "change_pct": -3.5,
+            "amount": 4.0e8, "turnover_ratio": 6.0, "ma5": 10.0, "ma10": 9.9, "ma20": 9.8, "ma60": 9.5,
+            "amount_ma5": 2.0e8, "amount_ma20": 1.8e8, "amount_ratio_5": 2.0, "pct_5": -2.0,
+            "volatility_20": 2.5, "high_20": 10.5, "high_60": 10.8, "low_20": 9.4,
+            "main_net_inflow": 5e7, "flow_5d": 1.0e8, "flow_20d": 1.8e8, "zt_5d": 1.0,
+        },
+        # 600104: Good shrinking MA5 pullback with lower shadow -> MUST PASS with shrink pullback tag
+        {
+            "stock_code": "600104", "short_name": "缩量回踩", "industry": "科技",
+            "open": 10.05, "high": 10.15, "low": 9.85, "close": 10.08, "change_pct": 0.3,
+            "amount": 1.4e8, "turnover_ratio": 2.5, "ma5": 10.0, "ma10": 9.8, "ma20": 9.5, "ma60": 9.1,
+            "amount_ma5": 2.2e8, "amount_ma20": 2.0e8, "amount_ratio_5": 0.64, "pct_5": 3.0,
+            "volatility_20": 2.0, "high_20": 10.5, "high_60": 10.8, "low_20": 9.3,
+            "main_net_inflow": 2.5e7, "flow_5d": 8e7, "flow_20d": 1.5e8, "zt_5d": 0.0,
+        },
+    ]
+    res = score_four_lanes_frame(pd.DataFrame(rows), action_policy=pol, trade_date="2026-12-18", top_n=8, min_quality_score=65.0)
+    picked_by_code = {it["stock_code"]: it for it in res["flat_items"]}
+    assert "600101" in picked_by_code
+    assert picked_by_code["600101"]["volume_price_tag"] == "放量实体突破"
+    assert "600104" in picked_by_code
+    assert "缩量回踩" in picked_by_code["600104"]["volume_price_tag"]
+    assert "600102" not in picked_by_code  # High-volume long upper-shadow stall vetoed!
+    assert "600103" not in picked_by_code  # Volume breakdown vetoed!
+
+    # 09:26 auction rejects low-vol fake high & nuclear volume dump
+    engine = _sqlite_db()
+    pool_doc = {"trade_date": "2026-12-18", "lanes": res["lanes"], "action_policy": pol}
+    confirmed = confirm_auction_pool(
+        engine,
+        pool_doc,
+        quotes_by_code={
+            "600101": {"open": 10.95, "pre_close": 10.60, "auction_amount": 2_000_000},  # +3.3% gap, <1.5% vol -> LOW_VOL_FAKE_HIGH
+            "600104": {"open": 9.82, "pre_close": 10.08, "auction_amount": 15_000_000},  # -2.6% gap, >8% vol -> NUCLEAR_VOLUME_DUMP
+        },
+        persist=False,
+    )
+    st_map = {it["stock_code"]: (it["auction_status"], it.get("auction_reason_code")) for it in confirmed["flat_items"]}
+    assert st_map["600101"] == ("INVALIDATED", "LOW_VOL_FAKE_HIGH")
+    assert st_map["600104"] == ("INVALIDATED", "NUCLEAR_VOLUME_DUMP")
