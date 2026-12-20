@@ -1,0 +1,595 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Measure MySQL data-disk usage, daily growth per trading day, and WeCom alerts.
+
+Runs on the Windows host where the production MySQL datadir lives. Stores daily
+snapshots zero-DDL inside ``st_strategy_center_config`` under key
+``_mysql_disk_monitor`` and sends deduplicated WeCom alerts when remaining
+trading days drop below the warning (15d) or critical (10d) threshold.
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import date, datetime, timedelta
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import socket
+import sys
+from typing import Any, Mapping, Sequence
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import text
+from sqlalchemy.engine import Engine
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+SCHEMA = "probiga.mysql-disk-monitor.v1"
+CONFIG_KEY = "_mysql_disk_monitor"
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+DEFAULT_DATADIR = r"E:\MySQL84\Data"
+DEFAULT_WARN_DAYS = 15.0
+DEFAULT_CRITICAL_DAYS = 10.0
+DEFAULT_WINDOW_TRADING_DAYS = 10
+DEFAULT_FALLBACK_GROWTH_GB = 1.0
+MAX_STORED_SNAPSHOTS = 90
+GIB = 1024 ** 3
+
+
+def _now_shanghai() -> datetime:
+    return datetime.now(SHANGHAI).replace(tzinfo=None, microsecond=0)
+
+
+def _round3(value: float) -> float:
+    return round(float(value), 3)
+
+
+def resolve_mysql_datadir(engine: Engine, explicit: str | None = None) -> str:
+    if explicit:
+        return str(explicit).strip()
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(text("SELECT @@datadir")).scalar()
+        if row:
+            return str(row).strip()
+    except Exception:
+        pass
+    return DEFAULT_DATADIR
+
+
+def collect_disk_usage(datadir: str) -> dict[str, Any]:
+    target = Path(datadir)
+    probe = target if target.exists() else Path(target.anchor or ".")
+    usage = shutil.disk_usage(probe)
+    drives: dict[str, dict[str, float]] = {}
+    if os.name == "nt":
+        for letter in ("C", "D", "E", "F"):
+            root = Path(f"{letter}:\\")
+            if root.exists():
+                try:
+                    u = shutil.disk_usage(root)
+                    drives[letter] = {
+                        "total_gb": _round3(u.total / GIB),
+                        "used_gb": _round3(u.used / GIB),
+                        "free_gb": _round3(u.free / GIB),
+                    }
+                except OSError:
+                    continue
+    return {
+        "datadir": str(datadir),
+        "probe_path": str(probe),
+        "drive_total_gb": _round3(usage.total / GIB),
+        "drive_used_gb": _round3(usage.used / GIB),
+        "drive_free_gb": _round3(usage.free / GIB),
+        "drives": drives,
+    }
+
+
+def collect_mysql_table_stats(engine: Engine, *, top_n: int = 15) -> dict[str, Any]:
+    schemas: dict[str, float] = {}
+    top_tables: list[dict[str, Any]] = []
+    if engine.dialect.name != "mysql":
+        return {"mysql_total_gb": 0.0, "schemas_gb": schemas, "top_tables": top_tables}
+    with engine.connect() as conn:
+        schema_rows = conn.execute(
+            text(
+                """
+                SELECT table_schema,
+                       ROUND(SUM(data_length + index_length) / 1024 / 1024 / 1024, 3) AS total_gb
+                  FROM information_schema.tables
+                 WHERE table_schema NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')
+                 GROUP BY table_schema
+                 ORDER BY total_gb DESC
+                """
+            )
+        ).mappings().all()
+        for row in schema_rows:
+            schemas[str(row["table_schema"])] = _round3(float(row["total_gb"] or 0.0))
+        table_rows = conn.execute(
+            text(
+                f"""
+                SELECT table_schema, table_name, table_rows,
+                       ROUND((data_length + index_length) / 1024 / 1024 / 1024, 3) AS total_gb
+                  FROM information_schema.tables
+                 WHERE table_schema NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')
+                 ORDER BY (data_length + index_length) DESC
+                 LIMIT {int(max(1, top_n))}
+                """
+            )
+        ).mappings().all()
+        for row in table_rows:
+            top_tables.append(
+                {
+                    "schema": str(row["table_schema"]),
+                    "table": str(row["table_name"]),
+                    "rows": int(row["table_rows"] or 0),
+                    "total_gb": _round3(float(row["total_gb"] or 0.0)),
+                }
+            )
+    return {
+        "mysql_total_gb": _round3(sum(schemas.values())),
+        "schemas_gb": schemas,
+        "top_tables": top_tables,
+    }
+
+
+def load_trading_dates(engine: Engine, start: date, end: date) -> list[date]:
+    """Return sorted A-share open trading dates in [start, end]."""
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    """
+                    SELECT trade_date
+                      FROM si_trade_calendar
+                     WHERE trade_date >= :start_date
+                       AND trade_date <= :end_date
+                       AND trade_status = 1
+                     ORDER BY trade_date ASC
+                    """
+                ),
+                {"start_date": start.isoformat(), "end_date": end.isoformat()},
+            ).scalars().all()
+        result: list[date] = []
+        for item in rows:
+            if isinstance(item, datetime):
+                result.append(item.date())
+            elif isinstance(item, date):
+                result.append(item)
+            else:
+                result.append(date.fromisoformat(str(item)[:10]))
+        if result:
+            return result
+    except Exception:
+        pass
+    # Fallback weekday approximation only when si_trade_calendar is unavailable.
+    cur = start
+    fallback: list[date] = []
+    while cur <= end:
+        if cur.weekday() < 5:
+            fallback.append(cur)
+        cur += timedelta(days=1)
+    return fallback
+
+
+def _count_trading_days_between(
+    start_day: date,
+    end_day: date,
+    trading_dates: Sequence[date],
+) -> int:
+    """Count open trading days in (start_day, end_day]."""
+    if end_day <= start_day:
+        return 0
+    return sum(1 for d in trading_dates if start_day < d <= end_day)
+
+
+def project_full_date(
+    today: date,
+    remaining_trading_days: float,
+    future_trading_dates: Sequence[date],
+) -> date:
+    """Project the date when disk runs out given remaining trading days."""
+    steps = max(0, int(math.floor(remaining_trading_days)))
+    if steps == 0:
+        return today
+    future = [d for d in future_trading_dates if d > today]
+    if steps <= len(future):
+        return future[steps - 1]
+    base_date = future[-1] if future else today
+    extra_td = steps - len(future)
+    extra_calendar = int(math.ceil(extra_td * 7.0 / 5.0))
+    return base_date + timedelta(days=extra_calendar)
+
+
+def evaluate_disk_runway(
+    snapshots: Sequence[Mapping[str, Any]],
+    *,
+    trading_dates: Sequence[date],
+    warn_days: float = DEFAULT_WARN_DAYS,
+    critical_days: float = DEFAULT_CRITICAL_DAYS,
+    window_trading_days: int = DEFAULT_WINDOW_TRADING_DAYS,
+    fallback_growth_gb: float = DEFAULT_FALLBACK_GROWTH_GB,
+) -> dict[str, Any]:
+    """Compute measured daily average growth, runway days, full date, and status."""
+    if not snapshots:
+        raise ValueError("at least one disk snapshot is required")
+    ordered = sorted(snapshots, key=lambda item: str(item["date"]))
+    latest = ordered[-1]
+    latest_day = date.fromisoformat(str(latest["date"])[:10])
+    free_gb = max(0.0, float(latest["drive_free_gb"]))
+
+    intervals: list[dict[str, Any]] = []
+    for prev, curr in zip(ordered, ordered[1:]):
+        prev_day = date.fromisoformat(str(prev["date"])[:10])
+        curr_day = date.fromisoformat(str(curr["date"])[:10])
+        td = _count_trading_days_between(prev_day, curr_day, trading_dates)
+        if td <= 0:
+            continue
+        free_drop = float(prev["drive_free_gb"]) - float(curr["drive_free_gb"])
+        mysql_growth = float(curr.get("mysql_total_gb") or 0.0) - float(prev.get("mysql_total_gb") or 0.0)
+        if free_drop > 0.0:
+            growth_gb = free_drop
+            metric = "drive_free_drop"
+        elif mysql_growth > 0.0:
+            growth_gb = mysql_growth
+            metric = "mysql_logical_growth"
+        else:
+            continue
+        intervals.append(
+            {
+                "from_date": prev_day.isoformat(),
+                "to_date": curr_day.isoformat(),
+                "trading_days": td,
+                "growth_gb": _round3(growth_gb),
+                "daily_gb": _round3(growth_gb / td),
+                "metric": metric,
+            }
+        )
+
+    selected: list[dict[str, Any]] = []
+    accumulated_td = 0
+    for item in reversed(intervals):
+        selected.append(item)
+        accumulated_td += int(item["trading_days"])
+        if accumulated_td >= max(1, int(window_trading_days)):
+            break
+    selected.reverse()
+
+    if selected and accumulated_td > 0:
+        total_growth = sum(float(item["growth_gb"]) for item in selected)
+        daily_growth_gb = max(0.001, total_growth / accumulated_td)
+        growth_source = "measured"
+        growth_note = f"基于最近 {accumulated_td} 个交易日实测（{len(selected)} 个观测区间）"
+    else:
+        daily_growth_gb = max(0.001, float(fallback_growth_gb))
+        growth_source = "conservative_fallback"
+        growth_note = (
+            f"实测交易日样本不足（已记录 {len(ordered)} 天，有效增量区间 0 个），"
+            f"暂按保守估算 {daily_growth_gb:.2f} GB/交易日"
+        )
+
+    remaining_days = free_gb / daily_growth_gb
+    full_date = project_full_date(latest_day, remaining_days, trading_dates)
+
+    if remaining_days < critical_days:
+        level = "CRITICAL"
+    elif remaining_days < warn_days:
+        level = "WARNING"
+    else:
+        level = "OK"
+
+    return {
+        "schema": SCHEMA,
+        "as_of_date": latest_day.isoformat(),
+        "datadir": str(latest.get("datadir") or DEFAULT_DATADIR),
+        "drive_total_gb": _round3(float(latest.get("drive_total_gb") or 0.0)),
+        "drive_used_gb": _round3(float(latest.get("drive_used_gb") or 0.0)),
+        "drive_free_gb": _round3(free_gb),
+        "mysql_total_gb": _round3(float(latest.get("mysql_total_gb") or 0.0)),
+        "schemas_gb": dict(latest.get("schemas_gb") or {}),
+        "top_tables": list(latest.get("top_tables") or []),
+        "daily_growth_gb": _round3(daily_growth_gb),
+        "growth_source": growth_source,
+        "growth_note": growth_note,
+        "measured_trading_days": accumulated_td,
+        "measured_intervals": selected,
+        "remaining_trading_days": round(remaining_days, 1),
+        "estimated_full_date": full_date.isoformat(),
+        "warn_days": float(warn_days),
+        "critical_days": float(critical_days),
+        "status": level,
+        "snapshot_count": len(ordered),
+    }
+
+
+def render_disk_alert_markdown(
+    evaluation: Mapping[str, Any],
+    *,
+    host_name: str,
+    observed_at: str,
+) -> str:
+    status = str(evaluation["status"]).upper()
+    label = "紧急告警" if status == "CRITICAL" else "预警通知"
+    top_lines = []
+    for item in list(evaluation.get("top_tables") or [])[:5]:
+        top_lines.append(
+            f"  - `{item['schema']}.{item['table']}`：`{item['total_gb']:.2f} GB`"
+        )
+    top_block = "\n".join(top_lines) if top_lines else "  - (无表统计)"
+    return (
+        f"## MySQL 数据盘空间{label}｜剩余约 {evaluation['remaining_trading_days']:.1f} 个交易日\n\n"
+        f"- **告警级别**：`{status}`（预警阈值 `< {evaluation['warn_days']:.0f}` 天，紧急阈值 `< {evaluation['critical_days']:.0f}` 天）\n"
+        f"- **当前剩余空间**：`{evaluation['drive_free_gb']:.2f} GB` / 总容量 `{evaluation['drive_total_gb']:.2f} GB`（目录 `{evaluation['datadir']}`）\n"
+        f"- **日均增量**：`{evaluation['daily_growth_gb']:.3f} GB/交易日`（{evaluation['growth_note']}）\n"
+        f"- **预计写满日期**：`{evaluation['estimated_full_date']}`（约 `{evaluation['remaining_trading_days']:.1f}` 个交易日后）\n"
+        f"- **数据库逻辑总量**：`{evaluation['mysql_total_gb']:.2f} GB`\n"
+        f"- **主机与检测时间**：`{host_name}` · `{observed_at}`\n"
+        f"- **Top 5 占用表**：\n{top_block}"
+    )
+
+
+def load_monitor_state(engine: Engine) -> dict[str, Any]:
+    with engine.connect() as conn:
+        raw = conn.execute(
+            text(
+                "SELECT config_json FROM st_strategy_center_config "
+                "WHERE strategy_key = :key LIMIT 1"
+            ),
+            {"key": CONFIG_KEY},
+        ).scalar()
+    if not raw:
+        return {"schema": SCHEMA, "snapshots": []}
+    try:
+        parsed = json.loads(str(raw))
+    except Exception:
+        return {"schema": SCHEMA, "snapshots": []}
+    if not isinstance(parsed, dict):
+        return {"schema": SCHEMA, "snapshots": []}
+    snapshots = parsed.get("snapshots")
+    if not isinstance(snapshots, list):
+        parsed["snapshots"] = []
+    return parsed
+
+
+def save_monitor_state(engine: Engine, state: Mapping[str, Any]) -> None:
+    payload = json.dumps(state, ensure_ascii=False, separators=(",", ":"))
+    with engine.begin() as conn:
+        exists = conn.execute(
+            text(
+                "SELECT 1 FROM st_strategy_center_config "
+                "WHERE strategy_key = :key LIMIT 1"
+            ),
+            {"key": CONFIG_KEY},
+        ).scalar()
+        if exists:
+            conn.execute(
+                text(
+                    "UPDATE st_strategy_center_config "
+                    "SET config_json = :payload, version = version + 1, "
+                    "updated_by = :updated_by, updated_at = :updated_at "
+                    "WHERE strategy_key = :key"
+                ),
+                {
+                    "key": CONFIG_KEY,
+                    "payload": payload,
+                    "updated_by": "mysql_disk_monitor",
+                    "updated_at": _now_shanghai(),
+                },
+            )
+        else:
+            conn.execute(
+                text(
+                    "INSERT INTO st_strategy_center_config "
+                    "(strategy_key, enabled, base_weight, config_json, version, updated_by, updated_at) "
+                    "VALUES (:key, 0, 0.0000, :payload, 1, :updated_by, :updated_at)"
+                ),
+                {
+                    "key": CONFIG_KEY,
+                    "payload": payload,
+                    "updated_by": "mysql_disk_monitor",
+                    "updated_at": _now_shanghai(),
+                },
+            )
+
+
+def upsert_daily_snapshot(
+    snapshots: Sequence[Mapping[str, Any]],
+    snapshot: Mapping[str, Any],
+    *,
+    max_days: int = MAX_STORED_SNAPSHOTS,
+) -> list[dict[str, Any]]:
+    by_date = {str(item["date"])[:10]: dict(item) for item in snapshots if item.get("date")}
+    by_date[str(snapshot["date"])[:10]] = dict(snapshot)
+    ordered = [by_date[k] for k in sorted(by_date)]
+    return ordered[-max_days:]
+
+
+def send_disk_alert_if_needed(
+    engine: Engine,
+    evaluation: Mapping[str, Any],
+    *,
+    host_name: str,
+    observed_at: str,
+    no_notify: bool = False,
+) -> dict[str, Any]:
+    status = str(evaluation["status"]).upper()
+    if status not in {"WARNING", "CRITICAL"}:
+        return {"status": "NOT_NEEDED", "reason": "disk_runway_ok"}
+    if no_notify:
+        return {"status": "SKIPPED", "reason": "no_notify"}
+
+    from integrations.wecom.delivery import deliver_markdown
+    from server.common.config import get_wecom_webhook
+
+    webhook_kind = "collection_alert"
+    webhook = get_wecom_webhook("collection_alert", required=False)
+    if not webhook:
+        webhook_kind = "briefing"
+        webhook = get_wecom_webhook("briefing", required=False)
+    if not webhook:
+        return {"status": "SKIPPED", "reason": "webhook_unconfigured"}
+
+    day = str(evaluation["as_of_date"])[:10]
+    message = render_disk_alert_markdown(
+        evaluation, host_name=host_name, observed_at=observed_at
+    )
+    key = f"mysql-disk-alert:{day}:{status.lower()}"
+    delivery = deliver_markdown(
+        webhook,
+        message,
+        engine=engine,
+        delivery_kind="mysql_disk_alert",
+        webhook_kind=webhook_kind,
+        title=f"## MySQL 数据盘空间告警｜{status}",
+        timeout=8.0,
+        idempotency_key=key,
+    )
+    return {
+        "status": "DELIVERED",
+        "webhook_kind": webhook_kind,
+        "delivery_id": delivery.delivery_id,
+        "idempotent_replay": delivery.idempotent_replay,
+    }
+
+
+def _default_receipt_path() -> Path:
+    program_data = str(os.environ.get("ProgramData") or "").strip()
+    if os.name == "nt" and program_data:
+        candidate = Path(program_data) / "ProBigA" / "scheduler"
+        if candidate.is_dir():
+            return candidate / "mysql-disk-monitor-latest.json"
+    return ROOT / "logs" / "mysql-disk-monitor-latest.json"
+
+
+def run_disk_check(
+    engine: Engine,
+    *,
+    datadir: str | None = None,
+    warn_days: float = DEFAULT_WARN_DAYS,
+    critical_days: float = DEFAULT_CRITICAL_DAYS,
+    window_trading_days: int = DEFAULT_WINDOW_TRADING_DAYS,
+    fallback_growth_gb: float = DEFAULT_FALLBACK_GROWTH_GB,
+    persist: bool = True,
+    no_notify: bool = False,
+    receipt_path: Path | None = None,
+    now_dt: datetime | None = None,
+) -> dict[str, Any]:
+    current = now_dt or _now_shanghai()
+    today = current.date()
+    observed_at = current.strftime("%Y-%m-%d %H:%M:%S")
+    host_name = socket.gethostname()
+
+    resolved_dir = resolve_mysql_datadir(engine, datadir)
+    disk = collect_disk_usage(resolved_dir)
+    tables = collect_mysql_table_stats(engine)
+    snapshot = {
+        "date": today.isoformat(),
+        "measured_at": observed_at,
+        "host_name": host_name,
+        "datadir": disk["datadir"],
+        "drive_total_gb": disk["drive_total_gb"],
+        "drive_used_gb": disk["drive_used_gb"],
+        "drive_free_gb": disk["drive_free_gb"],
+        "drives": disk["drives"],
+        "mysql_total_gb": tables["mysql_total_gb"],
+        "schemas_gb": tables["schemas_gb"],
+        "top_tables": tables["top_tables"],
+    }
+
+    prior_state = load_monitor_state(engine)
+    snapshots = upsert_daily_snapshot(prior_state.get("snapshots") or [], snapshot)
+    earliest = date.fromisoformat(str(snapshots[0]["date"])[:10])
+    horizon_end = today + timedelta(days=365)
+    trading_dates = load_trading_dates(engine, earliest, horizon_end)
+
+    evaluation = evaluate_disk_runway(
+        snapshots,
+        trading_dates=trading_dates,
+        warn_days=warn_days,
+        critical_days=critical_days,
+        window_trading_days=window_trading_days,
+        fallback_growth_gb=fallback_growth_gb,
+    )
+    notification = send_disk_alert_if_needed(
+        engine,
+        evaluation,
+        host_name=host_name,
+        observed_at=observed_at,
+        no_notify=no_notify,
+    )
+    report = {
+        **evaluation,
+        "host_name": host_name,
+        "observed_at": observed_at,
+        "drives": disk["drives"],
+        "notification": notification,
+    }
+    if persist:
+        save_monitor_state(
+            engine,
+            {
+                "schema": SCHEMA,
+                "updated_at": observed_at,
+                "latest": report,
+                "snapshots": snapshots,
+            },
+        )
+    target_receipt = receipt_path or _default_receipt_path()
+    try:
+        target_receipt.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target_receipt.with_suffix(".tmp")
+        tmp.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(target_receipt)
+        report["receipt_path"] = str(target_receipt)
+    except OSError:
+        pass
+    return report
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Check MySQL datadir disk runway and alert via WeCom.")
+    parser.add_argument("--datadir", default=None, help="Override MySQL datadir path.")
+    parser.add_argument("--warn-days", type=float, default=DEFAULT_WARN_DAYS)
+    parser.add_argument("--critical-days", type=float, default=DEFAULT_CRITICAL_DAYS)
+    parser.add_argument("--window-trading-days", type=int, default=DEFAULT_WINDOW_TRADING_DAYS)
+    parser.add_argument("--fallback-gb", type=float, default=DEFAULT_FALLBACK_GROWTH_GB)
+    parser.add_argument("--no-notify", action="store_true")
+    parser.add_argument("--no-persist", action="store_true")
+    parser.add_argument("--receipt-path", default=None)
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+
+    from server.common.config import get_mysql_url
+    from server.common.engine_factory import create_pooled_engine
+
+    engine = create_pooled_engine(get_mysql_url(required=True), future=True)
+    report = run_disk_check(
+        engine,
+        datadir=args.datadir,
+        warn_days=args.warn_days,
+        critical_days=args.critical_days,
+        window_trading_days=args.window_trading_days,
+        fallback_growth_gb=args.fallback_gb,
+        persist=not args.no_persist,
+        no_notify=args.no_notify,
+        receipt_path=Path(args.receipt_path) if args.receipt_path else None,
+    )
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"[{report['status']}] free={report['drive_free_gb']:.2f}GB "
+            f"growth={report['daily_growth_gb']:.3f}GB/td({report['growth_source']}) "
+            f"runway={report['remaining_trading_days']:.1f}td "
+            f"full_date={report['estimated_full_date']} "
+            f"notify={report['notification']['status']}"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
