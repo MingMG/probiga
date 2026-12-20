@@ -12,14 +12,58 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from datetime import date, datetime, timedelta
 import json
 import os
 from pathlib import Path
 import sys
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import text
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+def _is_trading_day(engine, target: date) -> bool:
+    try:
+        with engine.connect() as conn:
+            val = conn.execute(
+                text("SELECT trade_status FROM si_trade_calendar WHERE trade_date = :d LIMIT 1"),
+                {"d": target.isoformat()},
+            ).scalar()
+        if val is not None:
+            return int(val) == 1
+    except Exception:
+        pass
+    return target.weekday() < 5
+
+
+def _is_last_trading_day_of_week(engine, target: date) -> bool:
+    if not _is_trading_day(engine, target):
+        return False
+    # True on Friday, or if no later day in the same ISO week is a trading day.
+    cur = target + timedelta(days=1)
+    while cur.isocalendar()[:2] == target.isocalendar()[:2]:
+        if _is_trading_day(engine, cur):
+            return False
+        cur += timedelta(days=1)
+    return True
+
+
+def should_skip_scheduled_run(engine, window: str, *, today: date | None = None) -> str | None:
+    """Return skip reason on non-trading days or non-Friday weekly slots."""
+    day = today or datetime.now(SHANGHAI).date()
+    if window == "weekly":
+        if not _is_last_trading_day_of_week(engine, day):
+            return f"not_weekly_close_day:{day.isoformat()}"
+        return None
+    if not _is_trading_day(engine, day):
+        return f"non_trading_day:{day.isoformat()}"
+    return None
 
 
 def _load_dotenv_bom_safe() -> None:
@@ -57,6 +101,12 @@ def main(argv: list[str] | None = None) -> int:
 
     engine = create_pooled_engine(get_mysql_url(required=True), future=True)
     try:
+        if not args.force and not args.trade_date:
+            skip_reason = should_skip_scheduled_run(engine, args.window)
+            if skip_reason:
+                out = {"status": "SKIPPED", "window": args.window, "reason": skip_reason}
+                print(json.dumps(out, ensure_ascii=False))
+                return 0
         res = dispatch_battle_chain(
             engine,
             args.window,
