@@ -6,7 +6,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Path
 from pydantic import BaseModel, Field
 
-from server.common.db import get_engine
+from server.api.routers._engine import get_engine
 from server.engine.gj_live_broker import (
     cancel_queued_order,
     get_live_broker_status,
