@@ -1,0 +1,48 @@
+"""Unit tests for the solo-trader A-share cockpit & holding guard engine."""
+
+from server.engine.solo_cockpit import diagnose_holding_bar, evaluate_auction_light
+
+
+def test_diagnose_holding_limit_up_locks():
+    r = diagnose_holding_bar(
+        close=14.32, open_px=13.20, high=14.32, change_pct=9.98,
+        ma5=12.65, ma20=11.98, vol_ratio_5d=4.46, turnover_ratio=10.94,
+    )
+    assert r["state"] == "HOLD_ACCELERATE"
+    assert r["severity"] == "safe"
+
+
+def test_diagnose_holding_high_open_low_close_alerts():
+    r = diagnose_holding_bar(
+        close=10.00, open_px=10.50, high=10.60, change_pct=-1.0,
+        ma5=10.10, ma20=9.80, vol_ratio_5d=2.8, turnover_ratio=12.0,
+    )
+    assert r["state"] == "WARN_REDUCE_T0"
+    assert r["severity"] == "danger"
+    assert any("高开低走" in a for a in r["alerts"])
+
+
+def test_diagnose_holding_dead_hold_below_ma20():
+    r = diagnose_holding_bar(
+        close=17.80, open_px=18.00, high=18.10, change_pct=-1.1,
+        ma5=18.25, ma20=18.27, vol_ratio_5d=0.60, turnover_ratio=0.55,
+    )
+    assert r["state"] == "RISK_DEAD_HOLD"
+    assert r["severity"] == "danger"
+
+
+def test_diagnose_holding_healthy_shrink_vol_pullback():
+    r = diagnose_holding_bar(
+        close=56.62, open_px=56.80, high=57.10, change_pct=-0.61,
+        ma5=57.04, ma20=55.06, vol_ratio_5d=0.63, turnover_ratio=0.81,
+    )
+    assert r["state"] == "HOLD_HEALTHY"
+    assert r["severity"] == "safe"
+
+
+def test_auction_light_rules():
+    assert evaluate_auction_light(track="DRAGON", prev_close=10.0, live_open=10.3, live_price=10.3, is_same_day_live=True)["code"] == "GREEN"
+    assert evaluate_auction_light(track="DRAGON", prev_close=10.0, live_open=9.7, live_price=9.7, is_same_day_live=True)["code"] == "RED"
+    assert evaluate_auction_light(track="PULLBACK", prev_close=10.0, live_open=10.1, live_price=10.1, is_same_day_live=True)["code"] == "GREEN"
+    assert evaluate_auction_light(track="PULLBACK", prev_close=10.0, live_open=10.5, live_price=10.5, is_same_day_live=True)["code"] == "RED"
+    assert evaluate_auction_light(track="DRAGON", prev_close=10.0, live_open=None, live_price=None, is_same_day_live=False)["code"] == "STANDBY"

@@ -12,6 +12,7 @@
     };
 
     var PINNED_ITEMS = [
+        { id: 'my-cockpit', label: '🎯 我的实战交易台', badge: '实战' },
         { id: 'workbench', label: 'A股大看板', badge: '保留' },
         { id: 'intraday-flow', label: '盘中资金轮动', badge: '保留' }
     ];
@@ -22,6 +23,7 @@
             label: '今日驾驶舱',
             icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="5" rx="2"/><rect x="13" y="10" width="8" height="11" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/></svg>',
             items: [
+                { id: 'my-cockpit', label: '🎯 我的实战交易台', keep: true, keywords: '实战 交易台 三战法 龙头 低吸 持仓 预警 秒诊 竞价' },
                 { id: 'workbench', label: 'A股大看板', keep: true, keywords: '首页 总览 看板 日历 更新时间流' },
                 { id: 'intraday-flow', label: '盘中资金轮动', keep: true, keywords: '资金 分时 板块 轮动 脉冲 接力' },
                 { id: 'market-overview', label: '行情概览', keywords: '行情概览 指数 涨跌分布 情绪 涨停梯队 持仓风险 我的策略票池 做T预警' },

@@ -2224,6 +2224,78 @@ def strategy_center_all_weather_alpha(
         )
 
 
+@router.get("/strategy-center/solo-cockpit")
+def strategy_center_solo_cockpit(
+    trade_date: str | None = Query(default=None),
+):
+    try:
+        from server.engine.solo_cockpit import build_solo_cockpit
+
+        return build_solo_cockpit(get_engine(), requested_date=trade_date)
+    except Exception as exc:
+        return _safe_read_degraded(
+            exc,
+            operation="solo_cockpit",
+            trade_date=trade_date or "",
+        )
+
+
+@router.get("/strategy-center/stock-diagnosis/{stock_code}")
+def strategy_center_stock_diagnosis(
+    stock_code: str = Path(..., min_length=6, max_length=6),
+    trade_date: str | None = Query(default=None),
+):
+    try:
+        from server.engine.solo_cockpit import diagnose_single_stock
+
+        return diagnose_single_stock(get_engine(), stock_code, requested_date=trade_date)
+    except Exception as exc:
+        return _safe_read_degraded(
+            exc,
+            operation="stock_diagnosis",
+            stock_code=stock_code,
+        )
+
+
+@router.post("/strategy-center/holding-guard/notify")
+def strategy_center_holding_guard_notify(
+    trade_date: str | None = Query(default=None),
+):
+    try:
+        import urllib.request
+        from server.common.config import get_wecom_webhook_url
+        from server.engine.solo_cockpit import build_solo_cockpit
+
+        webhook = get_wecom_webhook_url("holding_t0")
+        if not webhook:
+            return {"status": "ok", "sent": False, "reason": "未配置 WECOM_HOLDING_T0_WEBHOOK_URL"}
+        snap = build_solo_cockpit(get_engine(), requested_date=trade_date)
+        hg = snap.get("holdings_guard") or {}
+        items = hg.get("items") or []
+        mk = snap.get("market") or {}
+        lines = [
+            f"### 🛡️ ProBigA 持仓防套牢体检 ({snap.get('trade_date', '')})",
+            f"- 盘面：{mk.get('cycle', '—')}｜红盘率 **{mk.get('breadth_pct', '—')}%**｜总仓位上限 **≤{mk.get('position_cap_pct', '—')}%**",
+        ]
+        for h in items:
+            lines.append(
+                f"- **{h['stock_code']} {h['stock_name']}** ({h['close']} / {h['change_pct']:+.2f}%)：{h['label']} → {h['action']}"
+            )
+        if not items:
+            lines.append("- 当前无监测持仓。")
+        body = json.dumps(
+            {"msgtype": "markdown", "markdown": {"content": "\n".join(lines)}},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        req = urllib.request.Request(webhook, data=body, headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+        ok = int(res.get("errcode", -1)) == 0
+        return {"status": "ok", "sent": ok, "alert_count": hg.get("alert_count", 0), "wecom": res}
+    except Exception as exc:
+        return _safe_read_degraded(exc, operation="holding_guard_notify", sent=False)
+
+
 @router.post("/strategy-center/run")
 def strategy_center_run(
     payload: StrategyRunRequest | None = Body(default=None),

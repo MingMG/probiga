@@ -7874,6 +7874,12 @@
 
     /* ===== Tabs ===== */
     var LOADERS = {
+        'my-cockpit': function (d, c) {
+            return window.SoloCockpit.load(d, c, {
+                status: setStatus,
+                openChart: function (code, name) { if (window.openStockChart) window.openStockChart(code, name); }
+            });
+        },
         'intraday-flow': function (d, c) {
             return window.IntradayFlowRotation.load(d, c, {
                 request:fetchRawJsonWithTimeout,
