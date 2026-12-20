@@ -2,8 +2,13 @@
 """Single-operator authentication status and optional cookie session exchange."""
 from __future__ import annotations
 
+from collections import OrderedDict, deque
 from datetime import datetime, timezone
+import ipaddress
+import math
 import secrets
+import threading
+import time
 
 from fastapi import APIRouter, Body, Request
 from fastapi.responses import JSONResponse
@@ -19,6 +24,89 @@ from server.common.config import get_account_auth_config, get_admin_auth_config
 
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+
+_LOGIN_FAIL_WINDOW_SECONDS = 600.0
+_LOGIN_MAX_FAILURES = 10
+_LOGIN_LOCKOUT_SECONDS = 600.0
+_LOGIN_TRACKED_IPS_MAX = 4096
+# shortcut: in-process memory; under WEB_CONCURRENCY=N effective lockout threshold is ~10*N per IP; upgrade to shared store if multi-user or higher worker count
+_login_rate_lock = threading.Lock()
+_login_failures: OrderedDict[str, deque[float]] = OrderedDict()
+_login_lockouts: OrderedDict[str, float] = OrderedDict()
+
+
+def _is_loopback_ip(host: str) -> bool:
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _client_ip(request: Request) -> str:
+    peer = str(getattr(request.client, "host", None) or "").strip()
+    if peer and _is_loopback_ip(peer):
+        # Production passes through edge nginx -> tunnel -> local nginx; each
+        # nginx appends $remote_addr, so the rightmost non-loopback XFF entry
+        # is edge-observed and cannot be spoofed by client headers.
+        xff = request.headers.get("x-forwarded-for", "")
+        if xff:
+            for raw in reversed(xff.split(",")):
+                candidate = raw.strip()
+                if not candidate:
+                    continue
+                try:
+                    parsed = ipaddress.ip_address(candidate)
+                except ValueError:
+                    continue
+                if not parsed.is_loopback:
+                    return str(parsed)
+    return peer or "unknown"
+
+
+def _login_lockout_remaining(ip: str, now: float) -> float:
+    with _login_rate_lock:
+        until = _login_lockouts.get(ip)
+        if until is None:
+            return 0.0
+        if until > now:
+            _login_lockouts.move_to_end(ip)
+            return until - now
+        _login_lockouts.pop(ip, None)
+        return 0.0
+
+
+def _record_login_failure(ip: str, now: float) -> None:
+    cutoff = now - _LOGIN_FAIL_WINDOW_SECONDS
+    with _login_rate_lock:
+        bucket = _login_failures.get(ip)
+        if bucket is None:
+            bucket = deque()
+            _login_failures[ip] = bucket
+        while bucket and bucket[0] < cutoff:
+            bucket.popleft()
+        bucket.append(now)
+        _login_failures.move_to_end(ip)
+        while len(_login_failures) > _LOGIN_TRACKED_IPS_MAX:
+            _login_failures.popitem(last=False)
+        if len(bucket) >= _LOGIN_MAX_FAILURES:
+            _login_lockouts[ip] = now + _LOGIN_LOCKOUT_SECONDS
+            _login_lockouts.move_to_end(ip)
+            while len(_login_lockouts) > _LOGIN_TRACKED_IPS_MAX:
+                _login_lockouts.popitem(last=False)
+            _login_failures.pop(ip, None)
+
+
+def _clear_login_failures(ip: str) -> None:
+    with _login_rate_lock:
+        _login_failures.pop(ip, None)
+        _login_lockouts.pop(ip, None)
+
+
+def reset_login_rate_limiter() -> None:
+    """Clear in-process login rate-limit state (used by deterministic tests)."""
+    with _login_rate_lock:
+        _login_failures.clear()
+        _login_lockouts.clear()
 
 
 def _cookie_secure(request: Request) -> bool:
@@ -106,9 +194,27 @@ def login(request: Request, payload: dict[str, object] | None = Body(default=Non
             },
             headers={"Cache-Control": "no-store"},
         )
+    client_ip = _client_ip(request)
+    now = time.monotonic()
+    retry_after = _login_lockout_remaining(client_ip, now)
+    if retry_after > 0:
+        return JSONResponse(
+            status_code=429,
+            content={
+                "status": "error",
+                "error": "too_many_login_attempts",
+                "authenticated": False,
+                "message": "登录失败次数过多，请稍后再试。",
+            },
+            headers={
+                "Cache-Control": "no-store",
+                "Retry-After": str(max(1, math.ceil(retry_after))),
+            },
+        )
     body = payload if isinstance(payload, dict) else {}
     supplied = str(body.get("token") or body.get("password") or "").strip()
     if not supplied or not secrets.compare_digest(supplied, expected):
+        _record_login_failure(client_ip, now)
         return JSONResponse(
             status_code=401,
             content={
@@ -119,6 +225,7 @@ def login(request: Request, payload: dict[str, object] | None = Body(default=Non
             },
             headers={"Cache-Control": "no-store"},
         )
+    _clear_login_failures(client_ip)
     return _session_response(request, expected)
 
 

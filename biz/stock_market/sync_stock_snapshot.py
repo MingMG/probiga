@@ -11,8 +11,11 @@
 
 import argparse
 import json
+import logging
 import sys
 from datetime import datetime
+
+logger = logging.getLogger(__name__)
 
 import pandas as pd
 from sqlalchemy import text
@@ -69,8 +72,8 @@ def get_nth_trade_date(engine, trade_date: str, offset: int) -> str:
         rows = _read_snapshot_frame(cal_sql, engine, params={"d": trade_date, "n": offset})
         if not rows.empty:
             return str(rows.iloc[0]["trade_date"])[:10]
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("get_nth_trade_date calendar lookup failed, falling back to kline: %s", type(exc).__name__)
     sql = text("""
         SELECT trade_date FROM sm_stock_kline
         WHERE k_type = 1 AND trade_date <= :d

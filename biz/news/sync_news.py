@@ -210,8 +210,8 @@ def fetch_eastmoney(client, pages=1):
             if ts_str:
                 try:
                     dt_obj = datetime.strptime(ts_str, "%Y-%m-%d %H:%M:%S")
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.debug("fetch_eastmoney timestamp parse failed: %s", type(exc).__name__)
             stock_raw = it.get("stockList") or []
             stock_info = []
             for s in stock_raw:
@@ -245,8 +245,8 @@ def fetch_sina(client, pages=1):
             if ts_str:
                 try:
                     dt_obj = datetime.strptime(ts_str, "%Y-%m-%d %H:%M:%S")
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.debug("fetch_sina timestamp parse failed: %s", type(exc).__name__)
             tag_list = it.get("tag") or []
             subjects = [{"name": t.get("name", "")} for t in tag_list if t.get("name")]
             stock_info = []
@@ -257,8 +257,8 @@ def fetch_sina(client, pages=1):
                     for s in (ext.get("stocks") or []):
                         if isinstance(s, dict) and s.get("symbol"):
                             stock_info.append({"name": s.get("key", ""), "code": s.get("symbol", "")})
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.debug("fetch_sina ext parse failed: %s", type(exc).__name__)
             items.append({
                 "source": "sina", "source_id": str(it.get("id") or ""),
                 "title": "", "content": it.get("rich_text") or "",
@@ -278,6 +278,7 @@ def save_to_db(engine, items):
         "ON DUPLICATE KEY UPDATE title=VALUES(title), content=VALUES(content), level=VALUES(level), reading_num=VALUES(reading_num), etl_sync_at=VALUES(etl_sync_at)"
     )
     saved = 0
+    failed = 0
     with engine.begin() as conn:
         for it in items:
             try:
@@ -293,8 +294,18 @@ def save_to_db(engine, items):
                     "extra": None, "etl_sync_at": etl,
                 })
                 saved += 1
-            except Exception:
-                pass
+            except Exception as exc:
+                failed += 1
+                log.warning(
+                    "save_to_db item failed (source=%s source_id=%s): %s",
+                    it.get("source"),
+                    it.get("source_id"),
+                    type(exc).__name__,
+                )
+    if items and saved == 0 and failed > 0:
+        raise RuntimeError(f"save_to_db failed for all {failed} news items")
+    if failed > 0:
+        log.warning("save_to_db partial failure: saved=%d failed=%d", saved, failed)
     return saved
 
 
