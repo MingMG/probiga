@@ -2334,6 +2334,23 @@ def strategy_center_market_truth(
         )
 
 
+@router.get("/strategy-center/zhukuang-funnel")
+def strategy_center_zhukuang_funnel(
+    trade_date: str | None = Query(default=None),
+):
+    """Standalone Zhukuang Blind Trend Funnel review & 30-day paper scorecard (read-only, no push)."""
+    try:
+        from server.engine.zhukuang_funnel import load_zhukuang_funnel_view
+
+        return load_zhukuang_funnel_view(get_engine(), trade_date=trade_date)
+    except Exception as exc:
+        return _safe_read_degraded(
+            exc,
+            operation="zhukuang_funnel",
+            trade_date=trade_date or "",
+        )
+
+
 @router.get("/strategy-center/solo-cockpit")
 def strategy_center_solo_cockpit(
     trade_date: str | None = Query(default=None),

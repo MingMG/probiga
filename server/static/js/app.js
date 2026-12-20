@@ -7883,6 +7883,12 @@
                 openChart: function (code) { if (typeof window.openStockDetail === 'function') window.openStockDetail(code); }
             });
         },
+        'zhukuang-funnel': function (d, c) {
+            return window.ZhukuangFunnel.load(d, c, {
+                status: setStatus,
+                openChart: function (code) { if (typeof window.openStockDetail === 'function') window.openStockDetail(code); }
+            });
+        },
         'intraday-flow': function (d, c) {
             return window.IntradayFlowRotation.load(d, c, {
                 request:fetchRawJsonWithTimeout,
@@ -9522,6 +9528,7 @@
         ]},
         {id:'reports', group:'复盘、早报与日志', items:[
             {id:'review-deduction', icon:'🎬', label:'复盘演绎与视频'},
+            {id:'zhukuang-funnel', icon:'🧺', label:'竹筐盲选复盘'},
             {id:'weekly-strategy', icon:'◫', label:'周度策略'}
         ]},
         {id:'ai', group:'AI 问答', items:[
