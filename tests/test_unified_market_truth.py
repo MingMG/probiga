@@ -279,3 +279,17 @@ def test_market_truth_api_route(monkeypatch):
     assert body["status"] == "READY"
     assert body["trade_date"] == target_d
     assert "market_truth" in body and "action_pool" in body and "scorecard" in body
+
+
+def test_battle_chain_schedule_calendar_guard():
+    from tools.run_battle_chain import should_skip_scheduled_run
+
+    engine, _ = _sqlite_market_db()
+    # Sunday (2026-12-20) -> skipped for daily windows & weekly
+    assert should_skip_scheduled_run(engine, "auction", today=date(2026, 12, 20)) is not None
+    assert should_skip_scheduled_run(engine, "weekly", today=date(2026, 12, 20)) is not None
+    # Monday (2026-11-02 is in calendar) -> daily runs, weekly skips
+    assert should_skip_scheduled_run(engine, "auction", today=date(2026, 11, 2)) is None
+    assert should_skip_scheduled_run(engine, "weekly", today=date(2026, 11, 2)) is not None
+    # Friday (2026-11-06 is in calendar) -> weekly runs
+    assert should_skip_scheduled_run(engine, "weekly", today=date(2026, 11, 6)) is None
