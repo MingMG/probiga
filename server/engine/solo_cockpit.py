@@ -258,57 +258,93 @@ def build_solo_cockpit(engine, requested_date: str | None = None) -> dict[str, A
             {"s6": start_6d, "d": td},
         ).mappings().all()
 
-        # 5. Track B: Zhukuang/Yeren Shrink-Volume Trend Pullback (liquid >= 5亿, above MA20, near MA5, vr5 0.45~0.85)
+        # 5. Track B: Zhukuang/Yeren Shrink-Volume Trend Pullback (two-step indexed query <0.5s)
         start_40d = (date.fromisoformat(td) - timedelta(days=45)).isoformat()
-        pullback_rows = conn.execute(
+        liq_cand_rows = conn.execute(
             text(
                 """
-                WITH liq AS (
-                    SELECT stock_code FROM sm_stock_kline
-                    WHERE trade_date = :d AND amount >= 500000000
-                      AND change_pct BETWEEN -3.5 AND 2.5
-                      AND LEFT(stock_code, 2) IN ('00','30','60','68')
-                ),
-                recent AS (
-                    SELECT k.stock_code, k.trade_date, k.close, k.volume, k.amount, k.change_pct,
-                           ROW_NUMBER() OVER (PARTITION BY k.stock_code ORDER BY k.trade_date DESC) AS rn
-                    FROM sm_stock_kline k
-                    JOIN liq ON k.stock_code = liq.stock_code
-                    WHERE k.trade_date BETWEEN :s40 AND :d
-                ),
-                agg AS (
-                    SELECT stock_code,
-                           MAX(CASE WHEN rn=1 THEN close END) AS cls,
-                           MAX(CASE WHEN rn=1 THEN change_pct END) AS pct,
-                           MAX(CASE WHEN rn=1 THEN amount END) AS amt,
-                           MAX(CASE WHEN rn=1 THEN volume END) AS vol1,
-                           AVG(CASE WHEN rn BETWEEN 2 AND 6 THEN volume END) AS avg_vol5,
-                           AVG(CASE WHEN rn<=5 THEN close END) AS ma5,
-                           AVG(CASE WHEN rn<=20 THEN close END) AS ma20,
-                           MAX(CASE WHEN rn=20 THEN close END) AS cls20
-                    FROM recent WHERE rn <= 20
-                    GROUP BY stock_code
-                )
-                SELECT a.stock_code, s.short_name, s.industry,
-                       ROUND(a.cls,2) AS cls, ROUND(a.pct,2) AS pct,
-                       ROUND(a.amt/1e8,2) AS amt_yi, ROUND(COALESCE(s.turnover_ratio,0),2) AS turn_pct,
-                       ROUND(a.ma5,2) AS ma5, ROUND(a.ma20,2) AS ma20,
-                       ROUND(a.vol1/NULLIF(a.avg_vol5,0),2) AS vr5,
-                       ROUND((a.cls - a.cls20)/NULLIF(a.cls20,0)*100, 1) AS chg20_pct,
+                SELECT k.stock_code, s.short_name, s.industry,
+                       ROUND(COALESCE(s.turnover_ratio,0),2) AS turn_pct,
                        s.trade_date AS snap_date, s.open AS snap_open, s.price AS snap_price
-                FROM agg a
-                JOIN sm_stock_snapshot s ON a.stock_code = s.stock_code
-                WHERE COALESCE(s.short_name,'') NOT LIKE '%ST%'
-                  AND a.cls > a.ma20 AND a.ma5 >= a.ma20
-                  AND a.cls BETWEEN a.ma5 * 0.97 AND a.ma5 * 1.03
-                  AND (a.vol1 / NULLIF(a.avg_vol5, 0)) BETWEEN 0.45 AND 0.85
-                  AND ((a.cls - a.cls20)/NULLIF(a.cls20,0)*100) BETWEEN 2 AND 22
-                ORDER BY a.amt DESC
-                LIMIT 5
+                FROM sm_stock_kline k
+                JOIN sm_stock_snapshot s ON k.stock_code = s.stock_code
+                WHERE k.trade_date = :d AND k.amount >= 500000000
+                  AND k.change_pct BETWEEN -3.5 AND 2.5
+                  AND COALESCE(s.short_name,'') NOT LIKE '%ST%'
+                  AND LEFT(k.stock_code, 2) IN ('00','30','60','68')
+                ORDER BY k.amount DESC
+                LIMIT 120
                 """
             ),
-            {"s40": start_40d, "d": td},
+            {"d": td},
         ).mappings().all()
+        pullback_rows = []
+        if liq_cand_rows:
+            liq_meta = {str(r["stock_code"]): dict(r) for r in liq_cand_rows}
+            l_codes = list(liq_meta.keys())
+            l_ph = ",".join(f":lc{i}" for i in range(len(l_codes)))
+            l_params = {"s40": start_40d, "d": td, **{f"lc{i}": c for i, c in enumerate(l_codes)}}
+            k_bars = conn.execute(
+                text(
+                    f"""
+                    SELECT stock_code, trade_date, close, volume, amount, change_pct
+                    FROM sm_stock_kline
+                    WHERE stock_code IN ({l_ph}) AND trade_date BETWEEN :s40 AND :d
+                    ORDER BY stock_code, trade_date DESC
+                    """
+                ),
+                l_params,
+            ).mappings().all()
+            grouped: dict[str, list[dict[str, Any]]] = {}
+            for kb in k_bars:
+                c = str(kb["stock_code"])
+                lst = grouped.setdefault(c, [])
+                if len(lst) < 20:
+                    lst.append(dict(kb))
+            scored_pb = []
+            for c, bars in grouped.items():
+                if len(bars) < 20:
+                    continue
+                b0 = bars[0]
+                cls = float(b0["close"])
+                pct = float(b0["change_pct"])
+                amt = float(b0["amount"])
+                vol1 = float(b0["volume"])
+                avg_vol5 = float(np.mean([float(b["volume"]) for b in bars[1:6]]))
+                if avg_vol5 <= 0:
+                    continue
+                vr5 = vol1 / avg_vol5
+                ma5 = float(np.mean([float(b["close"]) for b in bars[:5]]))
+                ma20 = float(np.mean([float(b["close"]) for b in bars[:20]]))
+                cls20 = float(bars[19]["close"])
+                chg20 = (cls / cls20 - 1.0) * 100.0 if cls20 > 0 else 0.0
+                if (
+                    cls > ma20
+                    and ma5 >= ma20
+                    and (ma5 * 0.97 <= cls <= ma5 * 1.03)
+                    and (0.45 <= vr5 <= 0.85)
+                    and (2.0 <= chg20 <= 22.0)
+                ):
+                    m0 = liq_meta[c]
+                    scored_pb.append({
+                        "stock_code": c,
+                        "short_name": m0["short_name"],
+                        "industry": m0["industry"],
+                        "cls": round(cls, 2),
+                        "pct": round(pct, 2),
+                        "amt_yi": round(amt / 1e8, 2),
+                        "turn_pct": m0["turn_pct"],
+                        "ma5": round(ma5, 2),
+                        "ma20": round(ma20, 2),
+                        "vr5": round(vr5, 2),
+                        "chg20_pct": round(chg20, 1),
+                        "snap_date": m0["snap_date"],
+                        "snap_open": m0["snap_open"],
+                        "snap_price": m0["snap_price"],
+                        "_amt": amt,
+                    })
+            scored_pb.sort(key=lambda x: x["_amt"], reverse=True)
+            pullback_rows = scored_pb[:5]
 
         # 6. Holdings Guard: Real holdings (is_holding=1) + V2 paper open lots
         real_hold = conn.execute(
