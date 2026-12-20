@@ -14000,40 +14000,86 @@ def recommended_stocks(
             try:
                 from server.engine.strategy_four_lanes import load_action_pool
 
-                res_td = str(result.get("date") or trade_date or "")[:10]
-                unified_pool = load_action_pool(get_engine(), trade_date=res_td or None, edition=edition)
-                if isinstance(unified_pool, dict) and unified_pool.get("status") == "READY":
+                req_td = str(trade_date or "").strip()[:10] or None
+                unified_pool = load_action_pool(get_engine(), trade_date=req_td, edition=edition)
+                if isinstance(unified_pool, dict) and unified_pool.get("status") == "READY" and unified_pool.get("flat_items"):
+                    pol = unified_pool.get("action_policy") or {}
+                    act_lvl = str(pol.get("action_level") or "LIGHT_TRIAL")
+                    pos_cap = int(pol.get("position_cap_pct") or 0)
+                    single_cap = int(pol.get("single_stock_cap_pct") or 0)
+                    unified_rows = []
+                    for it in unified_pool.get("flat_items") or []:
+                        lane_k = str(it.get("lane") or "short_term")
+                        if strategy and strategy != "all" and lane_k != strategy:
+                            continue
+                        sc_val = float(it.get("score") or 0.0)
+                        sig_st = (
+                            "WATCH" if act_lvl == "WATCH_ONLY"
+                            else ("CONFIRM" if act_lvl in {"LIGHT_TRIAL", "TRIAL", "TRIAL_REPAIR"} and sc_val >= 70.0
+                                  else ("BUY_READY" if act_lvl == "EXECUTABLE" and sc_val >= 78.0
+                                        else ("CONFIRM" if sc_val >= 66.0 else "WATCH")))
+                        )
+                        if signal_status and signal_status != "all" and sig_st != signal_status:
+                            continue
+                        unified_rows.append({
+                            "stock_code": str(it.get("stock_code") or "").zfill(6),
+                            "short_name": str(it.get("stock_name") or ""),
+                            "industry": str(it.get("industry") or ""),
+                            "mainline_name": str(it.get("mainline_name") or ""),
+                            "pick_date": str(unified_pool.get("trade_date") or ""),
+                            "primary_strategy": lane_k,
+                            "lane": lane_k,
+                            "lane_name": str(it.get("lane_name") or lane_k),
+                            "strategy_profile": str(it.get("sub_strategy") or lane_k),
+                            "sub_strategy_name": str(it.get("sub_strategy_name") or it.get("role") or ""),
+                            "ranking_score": round(sc_val, 1),
+                            "ai_score": round(float(it.get("ai_score") or sc_val), 1),
+                            "short_term_score": round(float(it.get("short_term_score") or sc_val), 1),
+                            "long_term_score": round(float(it.get("long_term_score") or sc_val), 1),
+                            "capital_score": round(float(it.get("capital_score") or 50.0), 1),
+                            "technical": round(float(it.get("technical_score") or 50.0), 1),
+                            "fundamental": round(float(it.get("fundamental_score") or 50.0), 1),
+                            "valuation": round(float(it.get("valuation_score") or 50.0), 1),
+                            "final_trade_score": round(sc_val, 1),
+                            "price": it.get("close"),
+                            "close": it.get("close"),
+                            "change_pct": it.get("change_pct"),
+                            "amount": round(float(it.get("amount_yi") or 0.0) * 1e8, 2),
+                            "entry_price_low": it.get("entry_price_low"),
+                            "entry_price_high": it.get("entry_price_high"),
+                            "stop_loss_price": it.get("stop_loss_price") or it.get("hard_stop_price"),
+                            "take_profit_1": it.get("take_profit_1"),
+                            "take_profit_2": it.get("take_profit_2"),
+                            "risk_reward_ratio": it.get("risk_reward_ratio"),
+                            "no_chase_price": it.get("no_chase_price"),
+                            "invalidation_reason": it.get("invalidation_condition") or "",
+                            "recommend_status": "WATCH" if act_lvl == "WATCH_ONLY" else "ALLOW",
+                            "signal_status": sig_st,
+                            "action_level": act_lvl,
+                            "action_label": str(pol.get("action_label") or ""),
+                            "position_cap_pct": pos_cap,
+                            "single_stock_cap_pct": single_cap,
+                            "position_weight": 0.0 if act_lvl == "WATCH_ONLY" else round(min(float(single_cap), max(2.0, float(single_cap) * 0.85)), 2),
+                            "reason": str(it.get("reason") or ""),
+                            "signal_reason": f"{it.get('entry_rule', '')} | {it.get('invalidation_condition', '')}",
+                            "sources": f"four_lanes+act:{act_lvl}+cap:{pos_cap}",
+                            "premarket_adjustment": str(it.get("premarket_adjustment") or "UNCHANGED"),
+                            "premarket_reasons": list(it.get("premarket_reasons") or []),
+                            "auction_status": str(it.get("auction_status") or "PENDING_AUCTION"),
+                            "auction_note": str(it.get("auction_note") or ""),
+                            "model_version": str(unified_pool.get("schema") or "probiga.daily-action-pool.v2"),
+                        })
+                    result["date"] = str(unified_pool.get("trade_date") or result.get("date") or "")
+                    result["data"] = unified_rows
+                    result["total"] = len(unified_rows)
                     result["edition"] = str(unified_pool.get("edition") or "post_close")
                     result["data_cutoff_at"] = str(unified_pool.get("data_cutoff_at") or "")
-                    result["action_policy"] = unified_pool.get("action_policy") or {}
+                    result["action_policy"] = pol
                     result["available_editions"] = unified_pool.get("available_editions") or ["post_close"]
                     result["post_close_edition"] = unified_pool.get("post_close_summary")
                     result["premarket_edition"] = unified_pool.get("premarket_summary")
                     result["lanes"] = unified_pool.get("lanes") or {}
-                    if result["edition"] == "premarket" and isinstance(result.get("data"), list):
-                        pm_by_code = {
-                            str(it.get("stock_code") or "").zfill(6): it
-                            for it in (unified_pool.get("flat_items") or [])
-                        }
-                        removed_codes = {
-                            str(it.get("stock_code") or "").zfill(6)
-                            for it in (unified_pool.get("removed_items") or [])
-                        }
-                        overlaid = []
-                        for row in result["data"]:
-                            sc = str(row.get("stock_code") or "").zfill(6)
-                            if sc in removed_codes:
-                                continue
-                            pm_it = pm_by_code.get(sc)
-                            if pm_it:
-                                row["premarket_adjustment"] = pm_it.get("premarket_adjustment", "UNCHANGED")
-                                row["premarket_reasons"] = pm_it.get("premarket_reasons", [])
-                                row["action_level"] = pm_it.get("action_level")
-                                row["position_cap_pct"] = pm_it.get("position_cap_pct")
-                                row["single_stock_cap_pct"] = pm_it.get("single_stock_cap_pct")
-                            overlaid.append(row)
-                        result["data"] = overlaid
-                        result["total"] = len(overlaid)
+                    if unified_pool.get("removed_items"):
                         result["removed_items"] = unified_pool.get("removed_items") or []
             except Exception:
                 pass
