@@ -225,8 +225,10 @@ class MarketHistoryPanel:
     week_count: np.ndarray | None = None
     month_pos_3y: np.ndarray | None = None
     ret_3m: np.ndarray | None = None
-    # Daily market totals
+    # Daily market totals & causal equal-weight market NAV / MA20
     market_turnover_wan_yi: np.ndarray | None = None
+    market_ew_nav: np.ndarray | None = None
+    market_ew_ma20: np.ndarray | None = None
 
     def get_name(self, t_idx: int, s_idx: int) -> str:
         return self.daily_names.get((t_idx, s_idx)) or self.names_by_code.get(self.codes[s_idx], self.codes[s_idx])
@@ -324,9 +326,24 @@ def compute_causal_indicators(panel: MarketHistoryPanel) -> MarketHistoryPanel:
     panel.is_limit_up = tr & np.isfinite(panel.change_pct) & (panel.change_pct >= limit_thresh)
     panel.is_limit_down = tr & np.isfinite(panel.change_pct) & (panel.change_pct <= -limit_thresh)
 
-    # Daily market turnover (in 万亿)
+    # Daily market turnover (in 万亿) & strictly causal equal-weight A-share NAV / MA20
     amt_clean = np.where(tr & np.isfinite(panel.amount) & (panel.amount > 0), panel.amount, 0.0)
     panel.market_turnover_wan_yi = np.sum(amt_clean, axis=1) / 1e12
+
+    ew_nav = np.ones(t_len, dtype=np.float64)
+    for t in range(1, t_len):
+        ok_m = tr[t] & (~panel.is_st[t]) & np.isfinite(panel.change_pct[t])
+        if np.any(ok_m):
+            r_day = float(np.mean(np.clip(panel.change_pct[t, ok_m], -22.0, 22.0))) / 100.0
+            ew_nav[t] = ew_nav[t - 1] * (1.0 + r_day)
+        else:
+            ew_nav[t] = ew_nav[t - 1]
+    ew_ma20 = np.full(t_len, np.nan, dtype=np.float64)
+    if t_len >= 20:
+        cs_ew = np.concatenate(([0.0], np.cumsum(ew_nav)))
+        ew_ma20[19:] = (cs_ew[20:] - cs_ew[:-20]) / 20.0
+    panel.market_ew_nav = ew_nav
+    panel.market_ew_ma20 = ew_ma20
 
     # 2. Strictly-traded-bar rolling daily indicators (skipping suspended days per stock)
     ma5 = np.full((t_len, n_len), np.nan, dtype=np.float64)
@@ -636,7 +653,12 @@ def build_cold_pool(
     *,
     target_size: int = COLD_POOL_TARGET_SIZE,
 ) -> dict[str, Any]:
-    """Build the weekly ~800-stock Cold Pool strictly using data <= t_idx."""
+    """Build the weekly ~800-stock Clean Trend Cold Pool strictly using data <= t_idx.
+
+    Excludes ST, recent 30d risk notices, IPO < 60d, low liquidity (< 8000万),
+    hyper-volatile junk (ATR20 > 6.5%), and speculative multi-ZT rockets (>3 limit-ups in 120d).
+    Keeps recognizable institutional-trend stocks with clean capital memory.
+    """
     as_of = panel.dates[t_idx]
     n_len = len(panel.codes)
 
@@ -644,25 +666,16 @@ def build_cold_pool(
     not_st = ~panel.is_st[t_idx]
     listed_ok = panel.listed_days[t_idx] >= 60
     amt20 = panel.amt_ma20[t_idx]
+    atr = panel.atr20_pct[t_idx]
     liq_ok = np.isfinite(amt20) & (amt20 >= 8e7)  # >= 8,000万 20日均成交额
+    vol_ok = np.isfinite(atr) & (atr <= 0.065)    # 剔除高波动妖股杂毛
 
-    base_mask = tr & not_st & listed_ok & liq_ok
+    base_mask = tr & not_st & listed_ok & liq_ok & vol_ok
     cand_indices = np.flatnonzero(base_mask)
 
     # 120 trading-day window [lo_120, t_idx]
     lo_120 = max(0, t_idx - 119)
     lu_120 = np.sum(panel.is_limit_up[lo_120 : t_idx + 1, :], axis=0)
-
-    # Market top-20% daily amount threshold over recent 120d (strictly causal)
-    # Approximate cleanly by comparing each day's stock amount to that day's 80th percentile.
-    top20_amt_hits = np.zeros(n_len, dtype=np.int16)
-    for d_i in range(lo_120, t_idx + 1):
-        a_row = panel.amount[d_i]
-        ok_d = panel.traded[d_i] & np.isfinite(a_row) & (a_row > 0)
-        if np.sum(ok_d) < 100:
-            continue
-        p80 = float(np.percentile(a_row[ok_d], 80))
-        top20_amt_hits[ok_d & (a_row >= p80)] += 1
 
     # Max 20d return over recent 120d (avoid All-NaN slice warning on unlisted columns)
     r20_win = panel.ret_20d[lo_120 : t_idx + 1, :]
@@ -679,21 +692,23 @@ def build_cold_pool(
             excluded_notice += 1
             continue
         lu_cnt = int(lu_120[s_idx])
+        if lu_cnt > 3:
+            continue
         mr20 = float(max_r20[s_idx]) if math.isfinite(float(max_r20[s_idx])) else 0.0
-        t20_hits = int(top20_amt_hits[s_idx])
         avg_amt_yi = float(amt20[s_idx]) / 1e8
+        atr_v = float(atr[s_idx])
 
-        # Recognizability admission rule
-        admitted = (lu_cnt >= 1) or (mr20 >= 25.0 and t20_hits >= 1)
+        # Clean capital-memory admission: 1-3 limit-ups OR >=18% 20d swing
+        admitted = (lu_cnt >= 1) or (mr20 >= 18.0)
         if not admitted:
             continue
 
-        # Recognizability composite score (higher = better historical capital memory)
+        # Institutional trend quality score: moderate activity + liquidity + smooth volatility
         score = (
-            min(lu_cnt, 8) * 10.0
-            + min(max(mr20, 0.0), 80.0) * 0.45
-            + min(t20_hits, 40) * 0.60
-            + min(math.log1p(max(avg_amt_yi, 0.0)) * 6.0, 20.0)
+            (18.0 if 1 <= lu_cnt <= 2 else (12.0 if lu_cnt == 3 else 8.0))
+            + min(max(mr20, 0.0), 50.0) * 0.35
+            + min(math.log1p(max(avg_amt_yi, 0.0)) * 8.0, 24.0)
+            + max(0.0, (0.06 - atr_v) * 400.0)
         )
         scored.append((round(score, 3), int(s_idx), lu_cnt, round(mr20, 2), round(avg_amt_yi, 2)))
 
@@ -853,44 +868,54 @@ def run_blind_funnel(
             continue
 
         c = float(panel.adj_close[t_idx, s])
+        o = float(panel.adj_open[t_idx, s])
+        h = float(panel.adj_high[t_idx, s])
+        l = float(panel.adj_low[t_idx, s])
         m5 = float(panel.ma5[t_idx, s])
         m10 = float(panel.ma10[t_idx, s])
         m20 = float(panel.ma20[t_idx, s])
         m20_prev5 = float(panel.ma20[t_idx - 5, s]) if t_idx >= 5 else np.nan
+        m20_prev10 = float(panel.ma20[t_idx - 10, s]) if t_idx >= 10 else np.nan
         vr = float(panel.vol_ratio_5d[t_idx, s])
+        chg = float(panel.change_pct[t_idx, s])
         r3 = float(panel.ret_3d[t_idx, s])
         r5 = float(panel.ret_5d[t_idx, s])
 
-        if not all(math.isfinite(x) for x in (c, m5, m10, m20, m20_prev5, vr, r3, r5)):
+        if not all(
+            math.isfinite(x)
+            for x in (c, o, h, l, m5, m10, m20, m20_prev5, m20_prev10, vr, chg, r3, r5)
+        ):
             continue
         if m20 <= 0:
             continue
 
-        # --- Stage 1: Daily (uptrend + gentle volume expansion + anti-acceleration) ---
+        # --- Stage 1: Daily (Rising MA20 lifeline + Shrink-vol Pullback Squat, zero chase) ---
         bias_20 = (c / m20 - 1.0) * 100.0
-        if not (c > m20 and m10 >= m20 * 0.99 and m20 > m20_prev5):
+        if not (m20 > m20_prev5 and m20 > m20_prev10):
             continue
-        if not (0.9 <= vr <= 2.2):
+        if not (-2.0 <= bias_20 <= 6.0):
             continue
-        if not (r3 < 18.0 and r5 < 25.0 and bias_20 <= 15.0):
+        if not (-5.5 <= chg <= 1.5):
             continue
-        # Anti-vertical multi-limit-up check (last 3 trading days limit-up count < 2)
-        lu_recent3 = int(np.sum(panel.is_limit_up[max(0, t_idx - 2) : t_idx + 1, s]))
-        if lu_recent3 >= 2:
+        if not (-10.0 <= r3 <= -1.0 and vr <= 0.85):
+            continue
+        upper_shadow = (h - max(o, c)) / c if c > 0 else 0.0
+        if upper_shadow > 0.03:
+            continue
+        # Anti-vertical multi-limit-up blow-off check (last 5 trading days limit-up count < 2)
+        lu_recent5 = int(np.sum(panel.is_limit_up[max(0, t_idx - 4) : t_idx + 1, s]))
+        if lu_recent5 >= 2:
             continue
         pass_daily += 1
 
-        # --- Stage 2: Weekly (trend established, no heavy WMA60 ceiling) ---
+        # --- Stage 2: Weekly (trend intact above WMA20, no heavy WMA60 ceiling) ---
         wk_cnt = int(panel.week_count[t_idx, s])
         w10 = float(panel.wma10[t_idx, s])
-        w10_p = float(panel.wma10_prev[t_idx, s])
         w20 = float(panel.wma20[t_idx, s])
         w60 = float(panel.wma60[t_idx, s])
-        if wk_cnt < 20 or not (math.isfinite(w10) and math.isfinite(w20)):
+        if wk_cnt < 20 or not math.isfinite(w20):
             continue
-        if not (c > w10 and c > w20):
-            continue
-        if math.isfinite(w10_p) and w10 < w10_p * 0.998:
+        if not (c > w20):
             continue
         above_w60 = False
         if math.isfinite(w60) and w60 > 0:
@@ -898,30 +923,26 @@ def run_blind_funnel(
                 above_w60 = True
             else:
                 headroom_w60 = (w60 - c) / c
-                if headroom_w60 < 0.12:
+                if headroom_w60 < 0.10:
                     continue
         pass_weekly += 1
 
         # --- Stage 3: Monthly (mid/low 3-year historical position, exclude multi-year tops) ---
         mpos = float(panel.month_pos_3y[t_idx, s])
         r3m = float(panel.ret_3m[t_idx, s])
-        if not math.isfinite(mpos) or mpos > 0.75:
+        if not math.isfinite(mpos) or mpos > 0.65:
             continue
-        if math.isfinite(r3m) and r3m >= 80.0:
+        if math.isfinite(r3m) and r3m >= 60.0:
             continue
         pass_monthly += 1
 
-        # Pure volume-price structure health score (strictly no yesterday anchor)
-        # 1) Monthly low-mid position bonus (<= 0.65 preferred)
-        pos_score = 30.0 if mpos <= 0.50 else (24.0 if mpos <= 0.65 else 14.0)
-        # 2) Gentle volume sweet spot (1.1 ~ 1.7 highest)
-        vol_score = 25.0 if 1.1 <= vr <= 1.7 else (18.0 if 0.95 <= vr <= 2.0 else 12.0)
-        # 3) Trend alignment & comfortable MA20 bias (2% ~ 9%)
-        align_score = 15.0 if (c > m5 > m10 > m20) else (10.0 if (c > m10 > m20) else 6.0)
-        bias_score = 15.0 if 2.0 <= bias_20 <= 9.0 else (10.0 if 0.5 <= bias_20 <= 12.0 else 5.0)
-        # 4) Weekly structure strength
-        wk_score = 15.0 if above_w60 else 9.0
-        health_score = round(pos_score + vol_score + align_score + bias_score + wk_score, 2)
+        # Pure shrink-volume squat health score (strictly no yesterday anchor)
+        low_shadow = (min(o, c) - l) / c if c > 0 else 0.0
+        vol_score = 30.0 if vr <= 0.68 else (24.0 if vr <= 0.78 else 16.0)
+        ma_score = 25.0 if -0.5 <= bias_20 <= 3.0 else 16.0
+        pos_score = 25.0 if mpos <= 0.45 else (18.0 if mpos <= 0.55 else 12.0)
+        stab_score = 20.0 if (low_shadow >= 0.015 or (0.0 <= chg <= 1.5)) else (12.0 if chg >= -2.5 else 6.0)
+        health_score = round(vol_score + ma_score + pos_score + stab_score, 2)
 
         fcap = float(panel.float_cap_yi[t_idx, s])
         atr_pct = float(panel.atr20_pct[t_idx, s])
@@ -1136,31 +1157,16 @@ def select_focus_4d(
                 best_sector = tag
                 best_old_actor_days = oa
 
-        # Dimension 4: MA5 Strength + Vertical Repeat (0-25)
-        c = float(panel.adj_close[t_idx, s])
-        m5 = float(panel.ma5[t_idx, s])
-        m5_prev2 = float(panel.ma5[t_idx - 2, s]) if t_idx >= 2 else np.nan
-        m20 = float(panel.ma20[t_idx, s])
-        d4 = 0.0
-        if c > m5:
-            d4 += 9.0
-            if math.isfinite(m5_prev2) and m5 > m5_prev2:
-                d4 += 5.0
-        elif c >= m5 * 0.99:
-            d4 += 5.0
-        if m20 > 0 and (m5 - m20) / m20 >= 0.015:
-            d4 += 4.0
-        # Prior-day pullback held MA5 bonus
-        if t_idx >= 1 and panel.traded[t_idx - 1, s]:
-            prev_c = float(panel.adj_close[t_idx - 1, s])
-            prev_m5 = float(panel.ma5[t_idx - 1, s])
-            prev_pct = float(panel.change_pct[t_idx - 1, s])
-            if math.isfinite(prev_m5) and prev_pct <= 0.5 and prev_c >= prev_m5 * 0.995:
-                d4 += 3.0
+        # Dimension 4: Squat Pullback Quality + Vertical Repeat (0-25, never chases extended MA5)
         v_info = vertical_hits.get(code) or {}
-        if int(v_info.get("hits_5d") or 0) >= 2:
-            d4 += 4.0
-        d4 = min(25.0, d4)
+        d4 = min(
+            25.0,
+            round(
+                float(item["health_score"]) * 0.22
+                + (3.0 if int(v_info.get("hits_5d") or 0) >= 2 else 0.0),
+                2,
+            ),
+        )
 
         total_score = round(d1_score + best_d2 + best_d3 + d4, 2)
         if total_score < min_score:
@@ -1168,9 +1174,9 @@ def select_focus_4d(
 
         raw_c = float(panel.raw_close[t_idx, s])
         atr_pct = float(panel.atr20_pct[t_idx, s]) if math.isfinite(float(panel.atr20_pct[t_idx, s])) else 0.04
-        # Risk-budgeted single-stock cap: <= 15% and 1% portfolio risk under max(6%, 2*ATR)
-        stop_dist = max(0.06, 2.0 * atr_pct)
-        single_cap_pct = round(min(15.0, 1.0 / stop_dist), 1)
+        # Risk-budgeted single-stock cap: <= 15% and 1.2% portfolio risk under max(8%, 2*ATR)
+        stop_dist = max(0.08, 2.0 * atr_pct)
+        single_cap_pct = round(min(15.0, 1.2 / stop_dist), 1)
         max_chase_pct = 8.0 if panel.is_20cm[s] else 5.0
 
         scored_focus.append(
@@ -1182,7 +1188,7 @@ def select_focus_4d(
                     "turnover_cap": round(d1_score, 2),
                     "sector_trend": round(best_d2, 2),
                     "old_actor_memory": round(best_d3, 2),
-                    "ma5_strength": round(d4, 2),
+                    "squat_quality": round(d4, 2),
                 },
                 "cap_fit_note": d1_note,
                 "primary_sector": best_sector,
@@ -1190,13 +1196,13 @@ def select_focus_4d(
                 "hits_5d": int(v_info.get("hits_5d") or 1),
                 "hits_10d": int(v_info.get("hits_10d") or 1),
                 "trade_plan": {
-                    "dip_buy_band": [round(raw_c * 0.97, 2), round(raw_c * 1.025, 2)],
-                    "breakout_open_band": [round(raw_c, 2), round(raw_c * 1.035, 2)],
+                    "dip_buy_band": [round(raw_c * 0.97, 2), round(raw_c * 1.035, 2)],
                     "unfillable_chase_pct": max_chase_pct,
-                    "hard_stop_pct": -6.0,
-                    "hard_stop_ma": "MA10",
+                    "hard_stop_pct": -8.0,
+                    "take_profit_pct": 18.0,
+                    "review_rule": "前5个交易日仅设-8%硬止损防洗盘；第5日复评：盈利>2%且站上10日线则沿10日线持有至多15日，否则果断兑现不死扛",
                     "single_position_cap_pct": single_cap_pct,
-                    "anti_t_rule": "未破5/10日线禁乱做T，10日复评",
+                    "anti_t_rule": "低吸就位后前5日禁乱做T，按5日复评与-8%硬底线执行",
                 },
             }
         )
@@ -1264,7 +1270,16 @@ def evaluate_market_gate_pit(
     )
     cycle = str(sent["cycle"])
 
+    mkt_above_ma20 = True
+    if panel.market_ew_nav is not None and panel.market_ew_ma20 is not None:
+        m_nav = float(panel.market_ew_nav[t_idx])
+        m_m20 = float(panel.market_ew_ma20[t_idx])
+        if math.isfinite(m_nav) and math.isfinite(m_m20):
+            mkt_above_ma20 = m_nav >= m_m20
+
     reasons: list[str] = []
+    if not mkt_above_ma20:
+        reasons.append("全市场等权指数位于 20 日生命线下方（弱势趋势期空仓休整）")
     if cycle == "EBB":
         reasons.append("市场情绪处于退潮防守期（EBB）")
     if med_pct <= -3.0 or down_pct >= 80.0:
@@ -1279,7 +1294,7 @@ def evaluate_market_gate_pit(
     elif cycle in {"ICE", "CLIMAX"} or turnover_wy < 1.5:
         light = "YELLOW"
         no_trade = False
-        cap_pct = 20.0
+        cap_pct = 25.0
     else:
         light = "GREEN"
         no_trade = False
@@ -1532,28 +1547,25 @@ def load_market_history_panel_from_db(
                     if "ST" in u or "退" in sn_s:
                         is_st[t_i, s_i] = True
 
-        # 4. Optional daily main net inflow (chunked)
+        # 4. Optional daily main net inflow (single scan; table is indexed by stock_code, trade_date)
         if include_flow and t_len > 0:
             try:
-                for start_i in range(0, t_len, chunk_size):
-                    c_sd = dates[start_i]
-                    c_ed = dates[min(t_len - 1, start_i + chunk_size - 1)]
-                    flow_rows = conn.execute(
-                        text(
-                            """
-                            SELECT trade_date, stock_code, main_net_inflow
-                              FROM sm_stock_capital_flow_daily
-                             WHERE trade_date BETWEEN :sd AND :ed
-                            """
-                        ),
-                        {"sd": c_sd, "ed": c_ed},
-                    ).fetchall()
-                    for td, sc, fnet in flow_rows:
-                        sc_s = str(sc or "").strip().split(".")[0]
-                        s_i = code_to_idx.get(sc_s)
-                        t_i = date_to_idx.get(str(td)[:10])
-                        if s_i is not None and t_i is not None and fnet is not None:
-                            flow_net[t_i, s_i] = float(fnet)
+                flow_rows = conn.execute(
+                    text(
+                        """
+                        SELECT trade_date, stock_code, main_net_inflow
+                          FROM sm_stock_capital_flow_daily
+                         WHERE trade_date BETWEEN :sd AND :ed
+                        """
+                    ),
+                    {"sd": start_date, "ed": end_date},
+                ).fetchall()
+                for td, sc, fnet in flow_rows:
+                    sc_s = str(sc or "").strip().split(".")[0]
+                    s_i = code_to_idx.get(sc_s)
+                    t_i = date_to_idx.get(str(td)[:10])
+                    if s_i is not None and t_i is not None and fnet is not None:
+                        flow_net[t_i, s_i] = float(fnet)
             except Exception:
                 pass
 

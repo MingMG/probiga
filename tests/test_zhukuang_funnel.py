@@ -72,6 +72,12 @@ def _make_synthetic_panel(
         if lu_day > 0:
             prices[lu_day:] *= 1.10
 
+        # Inject a clean 3-day shrink-volume pullback onto rising MA20 right at t_eval=400 (t_len-20)
+        t_eval_pb = t_len - 20
+        prices[t_eval_pb - 2] = prices[t_eval_pb - 3] * 0.99
+        prices[t_eval_pb - 1] = prices[t_eval_pb - 2] * 0.988
+        prices[t_eval_pb] = prices[t_eval_pb - 1] * 0.992
+
         for t in range(t_len):
             c = prices[t]
             pc = prices[t - 1] if t > 0 else c
@@ -84,24 +90,25 @@ def _make_synthetic_panel(
                 pc_raw = pc
             raw_c[t, s] = c_raw
             pre_c[t, s] = pc_raw
-            raw_o[t, s] = c_raw * 0.995
-            raw_h[t, s] = c_raw * 1.01
-            raw_l[t, s] = c_raw * 0.99
+            raw_o[t, s] = c_raw * 1.003
+            raw_h[t, s] = c_raw * 1.008
+            raw_l[t, s] = c_raw * 0.992
             chg[t, s] = (c_raw / pc_raw - 1.0) * 100.0 if pc_raw > 0 else 0.0
 
         # Ensure exact limit-up pct on lu_day
         if lu_day > 0:
             chg[lu_day, s] = 20.0 if codes[s].startswith("30") else 10.0
 
-        # Gentle volume expansion (1.35x) on target test day
-        vol[t_len - 20, s] = 1_350_000.0
-        vol[t_len - 1, s] = 1_350_000.0
+        # Shrink volume (0.65x) on target test day (squat pullback!)
+        vol[t_eval_pb, s] = 650_000.0
+        vol[t_len - 1, s] = 650_000.0
 
-    # Make stock 1 ST, stock 2 accelerated vertical spike, stock 3 low liquidity
+    # Make stock 1 ST, stock 2 hyper-speculative >3 limit-ups妖股, stock 3 low liquidity, stock 9 volume-chasing spike
     is_st[:, 1] = True
-    chg[t_len - 21 : t_len - 19, 2] = 10.0
-    raw_c[t_len - 20, 2] = raw_c[t_len - 23, 2] * 1.25
+    chg[t_len - 60 : t_len - 55, 2] = 10.0  # 5 limit-ups in 120d -> excluded from clean Cold Pool
     amt[:, 3] = 2.0e7  # 2000万 < 8000万
+    vol[t_len - 20, 9] = 2_200_000.0  # volume expansion -> rejected by shrink-vol squat filter
+    chg[t_len - 20, 9] = 4.5
 
     # Optional future perturbation strictly AFTER `perturb_future_after` to prove zero look-ahead
     if perturb_future_after is not None and perturb_future_after + 1 < t_len:
@@ -189,14 +196,15 @@ def test_cold_pool_and_blind_funnel_exclusions_and_daily_reset():
     cp = build_cold_pool(panel, t_eval)
     cp_codes = set(cp["codes"])
     assert panel.codes[1] not in cp_codes  # ST excluded
+    assert panel.codes[2] not in cp_codes  # >3 limit-up妖股 excluded from clean Cold Pool
     assert panel.codes[3] not in cp_codes  # low liquidity (<8000万) excluded
     assert panel.codes[8] not in cp_codes  # recent 30d risk notice excluded
     assert panel.codes[0] in cp_codes      # clean recognizable stock (even with historical 2:1 split!)
 
     funnel = run_blind_funnel(panel, t_eval, cp["indices"])
     backup_codes = {b["stock_code"] for b in funnel["backup"]}
-    assert panel.codes[2] not in backup_codes  # accelerated / multi-limit-up excluded
-    assert panel.codes[0] in backup_codes      # split-adjusted uptrend passes cleanly
+    assert panel.codes[9] not in backup_codes  # volume-expansion chase rejected by squat filter
+    assert panel.codes[0] in backup_codes      # split-adjusted shrink-vol pullback passes cleanly
 
     # Daily reset check: blind funnel output must be identical regardless of prior history
     tracker = SectorCausalTracker(panel)
@@ -222,10 +230,11 @@ def test_reverse_sort_modes_and_unfillable_veto():
     t_eval = 400
     all_idx = list(range(len(panel.codes)))
 
-    # Force broad rally (>80% up) with stock 4 gently pulling back on shrink vol
+    # Force broad rally (>80% up) with stock 4 gently pulling back onto MA10 on shrink vol
     panel.change_pct[t_eval, :] = 2.0
     panel.change_pct[t_eval, 4] = -1.8
     panel.vol_ratio_5d[t_eval, 4] = 0.72
+    panel.adj_close[t_eval, 4] = max(panel.ma10[t_eval, 4], panel.ma20[t_eval, 4]) * 1.005
     rev_rally = compute_reverse_sort_review(panel, t_eval, all_idx)
     assert rev_rally["mode"] == "BROAD_RALLY"
     assert any(x["stock_code"] == panel.codes[4] for x in rev_rally["pullback_top"])

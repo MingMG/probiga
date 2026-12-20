@@ -267,32 +267,24 @@ def simulate_period(
             exit_px: float | None = None
             exit_reason = ""
             if not is_locked_dt:
-                stop_px = pos.entry_adj_price * 0.94  # -6% hard stop
+                stop_px = pos.entry_adj_price * 0.92  # -8% hard catastrophe stop (avoids normal pullback shakeout)
                 m10 = float(panel.ma10[t_i, s])
-                m5 = float(panel.ma5[t_i, s])
-                vr = float(panel.vol_ratio_5d[t_i, s])
                 gain_close = ac / pos.entry_adj_price - 1.0
-                upper_shadow = (ah - max(ao, ac)) / ac if ac > 0 else 0.0
 
                 if al <= stop_px:
-                    # Intraday -6% hard stop (or worse if gapped below -6%)
+                    # Intraday -8% hard stop (or worse if gapped below -8%)
                     exit_px = min(ao, stop_px)
-                    exit_reason = "HARD_STOP_6PCT"
-                elif math.isfinite(m10) and ac < m10:
+                    exit_reason = "HARD_STOP_8PCT"
+                elif gain_close >= 0.18:
                     exit_px = ac
-                    exit_reason = "BREAK_MA10"
-                elif math.isfinite(vr) and vr > 2.8 and upper_shadow > 0.04 and gain_close > 0.02:
-                    exit_px = ac
-                    exit_reason = "HIGH_VOL_STALL_TP"
-                elif gain_close >= 0.20:
-                    exit_px = ac
-                    exit_reason = "GAIN_20PCT_TP"
-                elif days_held >= 10 and (not math.isfinite(m5) or ac < m5):
-                    exit_px = ac
-                    exit_reason = "REVIEW_10D_EXIT"
-                elif days_held >= 20:
-                    exit_px = ac
-                    exit_reason = "MAX_HOLD_20D"
+                    exit_reason = "GAIN_18PCT_TP"
+                elif days_held >= 5:
+                    # Day-5 review: if bounce launched (>+2% & above MA10), let winner ride to Day 15; else exit cleanly
+                    if gain_close > 0.02 and math.isfinite(m10) and ac >= m10 and days_held < 15:
+                        pass
+                    else:
+                        exit_px = ac
+                        exit_reason = "REVIEW_5D_EXIT" if days_held == 5 else "TRAIL_10D_EXIT"
 
             if exit_px is not None:
                 # Daily contribution from prev_ac -> exit_px, minus exit half of round-trip cost
@@ -643,9 +635,10 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
         return lines
 
     out: list[str] = [
-        "# 竹筐盲选趋势漏斗 · 2025–2026 独立样本外回测成绩单",
+        "# 竹筐盲选趋势漏斗（第二版：缩量回踩低吸）· 2025–2026 独立样本外回测成绩单",
         "",
         f"> 生成时间：{report['generated_at']} ｜ 数据区间：{report['data_window']} ｜ 双边交易成本与滑点：0.15%",
+        "> 第二版改造依据（严格仅在 2024–2025 样本内定型后冻结，零偷看 2026）：冷宫剔除 120 日涨停 >3 次/高波妖股、盲筛改为“20日上升趋势+3日缩量回踩支撑”、新增全市场 20 日生命线趋势门禁、止损改为“-8%硬底线 + 5日复评（走强沿10日线持至15日，不走强果断兑现）”。",
         f"> 2026 样本外上线硬门槛总结论：**{'通过（PASS）' if gates['passed'] else '未通过（FAIL）'}**",
         "",
         "## 一、2026 样本外硬门槛逐项核验",
@@ -677,7 +670,7 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
                 "",
                 *_fmt_fwd_table(res),
                 "",
-                "### 组合实战模拟（45%/20%/0% 仓位上限 · 单票 ≤15% · -6%/MA10 硬止损 · T+1 跌停锁死）",
+                "### 组合实战模拟（45%/25%/0% 仓位上限 · 单票 ≤15% · -8%硬止损 + 5日复评防洗盘 · T+1 跌停锁死）",
                 "",
                 "| 指标 | 数值 |",
                 "|---|---|",
@@ -720,29 +713,42 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--data-end", default="2026-12-31")
     parser.add_argument("--report-md", default=str(ROOT / "docs" / "zhukuang_backtest_report_20261220.md"))
     parser.add_argument("--out-json", default=None)
+    parser.add_argument("--panel-cache", default=None, help="Optional local pickle cache of (panel, tracker, bench_nav).")
     args = parser.parse_args(argv)
 
-    _load_dotenv_bom_safe()
-    from server.common.config import get_mysql_url
-    from server.common.engine_factory import create_pooled_engine
-
     t0 = time.time()
-    engine = create_pooled_engine(get_mysql_url(required=True), future=True)
-    try:
-        print(f"[backtest] Loading historical panel {args.data_start} .. {args.data_end} ...", flush=True)
-        panel = load_market_history_panel_from_db(engine, args.data_start, args.data_end, include_flow=True)
-    finally:
-        engine.dispose()
-    print(
-        f"[backtest] Loaded {len(panel.dates)} trading days x {len(panel.codes)} stocks "
-        f"({panel.dates[0]} .. {panel.dates[-1]}) in {time.time() - t0:.1f}s",
-        flush=True,
-    )
+    if args.panel_cache and Path(args.panel_cache).is_file():
+        import pickle
+        from server.engine.zhukuang_funnel import compute_causal_indicators
+        with Path(args.panel_cache).open("rb") as f:
+            panel, tracker, bench_nav = pickle.load(f)
+        # Recompute causal indicators if newly added fields (e.g. market_ew_ma20) are absent
+        if getattr(panel, "market_ew_ma20", None) is None:
+            compute_causal_indicators(panel)
+        print(
+            f"[backtest] Loaded cached panel {len(panel.dates)}d x {len(panel.codes)} stocks in {time.time() - t0:.1f}s",
+            flush=True,
+        )
+    else:
+        _load_dotenv_bom_safe()
+        from server.common.config import get_mysql_url
+        from server.common.engine_factory import create_pooled_engine
 
-    t1 = time.time()
-    tracker = SectorCausalTracker(panel)
-    bench_nav = _compute_equal_weight_benchmark(panel)
-    print(f"[backtest] Built causal sector tracker ({len(tracker.sectors)} sectors) in {time.time() - t1:.1f}s", flush=True)
+        engine = create_pooled_engine(get_mysql_url(required=True), future=True)
+        try:
+            print(f"[backtest] Loading historical panel {args.data_start} .. {args.data_end} ...", flush=True)
+            panel = load_market_history_panel_from_db(engine, args.data_start, args.data_end, include_flow=True)
+        finally:
+            engine.dispose()
+        print(
+            f"[backtest] Loaded {len(panel.dates)} trading days x {len(panel.codes)} stocks "
+            f"({panel.dates[0]} .. {panel.dates[-1]}) in {time.time() - t0:.1f}s",
+            flush=True,
+        )
+        t1 = time.time()
+        tracker = SectorCausalTracker(panel)
+        bench_nav = _compute_equal_weight_benchmark(panel)
+        print(f"[backtest] Built causal sector tracker ({len(tracker.sectors)} sectors) in {time.time() - t1:.1f}s", flush=True)
 
     t2 = time.time()
     is_2025 = simulate_period(
