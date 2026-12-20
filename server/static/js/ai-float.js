@@ -287,7 +287,14 @@
     }
 
     function toggleCollapse() {
+      var curVw = window.innerWidth || 1280;
+      var curVh = window.innerHeight || 800;
       state.collapsed = !state.collapsed;
+      if (state.collapsed) {
+        // Dock collapsed bar to bottom-right so it never covers the top-left navigation sidebar
+        state.left = Math.max(EDGE_GAP, curVw - (state.width || 420) - 22);
+        state.top = Math.max(EDGE_GAP, curVh - HEADER_H - 22);
+      }
       applyGeometry();
       writeState(state);
     }

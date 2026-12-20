@@ -22,9 +22,10 @@ from sqlalchemy import text
 
 from server.engine.all_weather_alpha import compute_all_weather_alpha
 
-_CACHE_TTL = 180.0
+_CACHE_TTL = 1800.0
 _CACHE_LOCK = threading.Lock()
 _CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_REFRESHING: set[str] = set()
 
 
 def _safe_float(v: Any, nd: int = 2) -> float | None:
@@ -152,14 +153,29 @@ def evaluate_auction_light(
     return {"code": "YELLOW", "label": f"🟡 弱势观察 ({gap:+.1f}%)", "tone": "warning"}
 
 
-def build_solo_cockpit(engine, requested_date: str | None = None) -> dict[str, Any]:
+def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: bool = False) -> dict[str, Any]:
     """Build complete single-screen solo-trader A-share cockpit payload."""
     cache_key = str(requested_date or "").strip()[:10] or "__LATEST__"
     now = time.monotonic()
-    with _CACHE_LOCK:
-        hit = _CACHE.get(cache_key)
-        if hit and (now - hit[0]) < _CACHE_TTL:
-            return hit[1]
+    if not _force:
+        with _CACHE_LOCK:
+            hit = _CACHE.get(cache_key)
+            if hit:
+                if (now - hit[0]) < _CACHE_TTL:
+                    return hit[1]
+                # Stale-while-revalidate: never block concurrent browser tabs on cold rebuild
+                if cache_key not in _REFRESHING:
+                    _REFRESHING.add(cache_key)
+                    def _bg():
+                        try:
+                            build_solo_cockpit(engine, requested_date=requested_date, _force=True)
+                        except Exception:
+                            pass
+                        finally:
+                            with _CACHE_LOCK:
+                                _REFRESHING.discard(cache_key)
+                    threading.Thread(target=_bg, daemon=True).start()
+                return hit[1]
 
     all_weather = compute_all_weather_alpha(engine, requested_date=requested_date)
     td = all_weather.get("trade_date") or ""
@@ -232,31 +248,51 @@ def build_solo_cockpit(engine, requested_date: str | None = None) -> dict[str, A
             {"d": td},
         ).mappings().all()
 
-        # 4. Track A: Champion Dragon Ladder (2+ boards in 6 trading days, >= 5亿, non-ST)
+        # 4. Track A: Champion Dragon Ladder (2+ boards in 6 trading days, >= 5亿, non-ST; two-step indexed)
         start_6d = (date.fromisoformat(td) - timedelta(days=12)).isoformat()
-        dragon_rows = conn.execute(
+        dragon_raw = conn.execute(
             text(
                 """
                 SELECT k.stock_code, s.short_name, s.industry,
                        ROUND(k.close,2) AS cls, ROUND(k.change_pct,2) AS pct,
                        ROUND(k.amount/1e8,2) AS amt_yi, ROUND(COALESCE(s.turnover_ratio,0),2) AS turn_pct,
                        ROUND(COALESCE(s.main_net_inflow,0)/1e8,2) AS net_yi,
-                       s.trade_date AS snap_date, s.open AS snap_open, s.price AS snap_price,
-                       (SELECT COUNT(*) FROM sm_stock_kline k2
-                        WHERE k2.stock_code = k.stock_code
-                          AND k2.trade_date BETWEEN :s6 AND :d
-                          AND k2.change_pct >= 9.5) AS boards_6d
+                       s.trade_date AS snap_date, s.open AS snap_open, s.price AS snap_price
                 FROM sm_stock_kline k
                 JOIN sm_stock_snapshot s ON k.stock_code = s.stock_code
                 WHERE k.trade_date = :d AND k.change_pct >= 9.5 AND k.amount >= 500000000
                   AND COALESCE(s.short_name,'') NOT LIKE '%ST%'
                   AND LEFT(k.stock_code, 2) IN ('00','30','60','68')
-                ORDER BY boards_6d DESC, k.amount DESC
-                LIMIT 6
+                ORDER BY k.amount DESC
+                LIMIT 40
                 """
             ),
-            {"s6": start_6d, "d": td},
+            {"d": td},
         ).mappings().all()
+        dragon_rows = []
+        if dragon_raw:
+            d_codes = [str(r["stock_code"]) for r in dragon_raw]
+            d_ph = ",".join(f":dc{i}" for i in range(len(d_codes)))
+            d_params = {"s6": start_6d, "d": td, **{f"dc{i}": c for i, c in enumerate(d_codes)}}
+            b_counts = {
+                str(r["stock_code"]): int(r["boards_6d"] or 1)
+                for r in conn.execute(
+                    text(
+                        f"""
+                        SELECT stock_code, COUNT(*) AS boards_6d
+                        FROM sm_stock_kline
+                        WHERE stock_code IN ({d_ph})
+                          AND trade_date BETWEEN :s6 AND :d
+                          AND change_pct >= 9.5
+                        GROUP BY stock_code
+                        """
+                    ),
+                    d_params,
+                ).mappings().all()
+            }
+            enriched = [{**dict(r), "boards_6d": b_counts.get(str(r["stock_code"]), 1)} for r in dragon_raw]
+            enriched.sort(key=lambda x: (int(x["boards_6d"]), float(x["amt_yi"] or 0)), reverse=True)
+            dragon_rows = enriched[:6]
 
         # 5. Track B: Zhukuang/Yeren Shrink-Volume Trend Pullback (two-step indexed query <0.5s)
         start_40d = (date.fromisoformat(td) - timedelta(days=45)).isoformat()

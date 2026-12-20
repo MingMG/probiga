@@ -3839,6 +3839,18 @@ def decision_run_diff(
 ):
     """Compare immutable batches; this endpoint never mutates execution."""
 
+    governance = canonical_governance_decision_for_run(run_uid)
+    if governance is not None:
+        return _envelope(
+            {
+                "status": "NO_PREVIOUS_BATCH",
+                "current_run_uid": run_uid,
+                "decision_scope": "RESEARCH_ONLY",
+                "order_authority": False,
+            },
+            status="empty",
+        )
+
     repository = _repo()
     current = _load_run_batch(repository.engine, run_uid)
     previous_uid = previous_run_uid.strip()

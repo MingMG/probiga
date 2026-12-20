@@ -19,9 +19,10 @@ import numpy as np
 import pandas as pd
 from sqlalchemy import text
 
-_CACHE_TTL_SECONDS = 300.0
+_CACHE_TTL_SECONDS = 3600.0
 _CACHE_LOCK = threading.Lock()
 _CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_REFRESHING: set[str] = set()
 
 
 def evaluate_regime(mkt_row: dict[str, Any]) -> tuple[bool, bool]:
@@ -71,14 +72,29 @@ def _resolve_trade_date(conn, requested_date: str | None) -> str | None:
     return str(row)[:10] if row is not None else None
 
 
-def compute_all_weather_alpha(engine, requested_date: str | None = None) -> dict[str, Any]:
+def compute_all_weather_alpha(engine, requested_date: str | None = None, *, _force: bool = False) -> dict[str, Any]:
     """Compute (or return cached) all-weather dual-engine alpha snapshot in <1.5s."""
     cache_key = str(requested_date or "").strip()[:10] or "__LATEST__"
     now = time.monotonic()
-    with _CACHE_LOCK:
-        hit = _CACHE.get(cache_key)
-        if hit and (now - hit[0]) < _CACHE_TTL_SECONDS:
-            return hit[1]
+    if not _force:
+        with _CACHE_LOCK:
+            hit = _CACHE.get(cache_key)
+            if hit:
+                if (now - hit[0]) < _CACHE_TTL_SECONDS:
+                    return hit[1]
+                # Stale-while-revalidate: serve stale in <1ms and refresh in background
+                if cache_key not in _REFRESHING:
+                    _REFRESHING.add(cache_key)
+                    def _bg():
+                        try:
+                            compute_all_weather_alpha(engine, requested_date=requested_date, _force=True)
+                        except Exception:
+                            pass
+                        finally:
+                            with _CACHE_LOCK:
+                                _REFRESHING.discard(cache_key)
+                    threading.Thread(target=_bg, daemon=True).start()
+                return hit[1]
 
     with engine.connect() as conn:
         td = _resolve_trade_date(conn, requested_date)

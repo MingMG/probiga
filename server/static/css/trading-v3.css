@@ -58,7 +58,9 @@ html.v3-embedded tbody tr:hover{background:#f7faff}
 html.v3-embedded .security .name{color:#1d3554}
 html.v3-embedded .filters input,html.v3-embedded .filters select{border-color:#cbd5e1;background:#fff;color:#1f334d}
 html.v3-embedded .evidence-button,html.v3-embedded .position-detail-button,html.v3-embedded .candidate-pager button{border-color:#c8d8e8;background:#f4f8fc;color:#285f94}
+html.v3-embedded .position-detail-modal{align-items:start;overflow-y:auto;padding:16px 24px}
 html.v3-embedded .position-detail-dialog,html.v3-embedded .position-detail-dialog>header{border-color:#d8e3ee;background:#fff}
+html.v3-embedded .position-detail-dialog{max-height:min(680px,calc(100vh - 32px))}
 html.v3-embedded .position-detail-backdrop{background:rgba(15,23,42,.55)}
 html.v3-embedded .position-detail-close{border-color:#d7e0ea;background:#f8fafc;color:#334155}
 

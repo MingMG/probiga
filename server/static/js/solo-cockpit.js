@@ -27,7 +27,7 @@
             warning: 'background:#fef3c7;color:#92400e;border:1px solid #fcd34d',
             neutral: 'background:#f1f5f9;color:#475569;border:1px solid #cbd5e1'
         };
-        return '<span style="display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600;' + (styles[tone] || styles.neutral) + '">' + esc(text) + '</span>';
+        return '<span style="display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600;white-space:nowrap;flex-shrink:0;' + (styles[tone] || styles.neutral) + '">' + esc(text) + '</span>';
     }
 
     var currentTradeDate = '';
@@ -144,7 +144,7 @@
             '<input id="scDiagInput" maxlength="6" placeholder="输入6位代码如 002368 / 002371" style="flex:1;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px">' +
             '<button type="submit" style="padding:8px 16px;border:none;border-radius:8px;background:#2563eb;color:#fff;font-weight:600;cursor:pointer;font-size:13px">秒诊</button>' +
             '</form>' +
-            '<div id="scDiagOut" style="margin-top:8px;font-size:12.5px;color:#64748b">提示：点击下方任意股票代码也可直接秒诊；或点右上角 AI 浮窗做深度对话。</div>' +
+            '<div id="scDiagOut" style="margin-top:8px;font-size:12.5px;color:#64748b">提示：点击下方任意股票代码也可直接秒诊；或点右下角 AI 浮窗做深度对话。</div>' +
             '</section>';
         html += '</div>';
 
@@ -243,8 +243,14 @@
                 return;
             }
             var klEl = ev.target && ev.target.closest ? ev.target.closest('[data-sc-kline]') : null;
-            if (klEl && opts && typeof opts.openChart === 'function') {
-                opts.openChart(klEl.getAttribute('data-sc-kline'), klEl.getAttribute('data-sc-name'));
+            if (klEl) {
+                var kCode = klEl.getAttribute('data-sc-kline');
+                var kName = klEl.getAttribute('data-sc-name');
+                if (opts && typeof opts.openChart === 'function') {
+                    opts.openChart(kCode, kName);
+                } else if (typeof global.openStockDetail === 'function') {
+                    global.openStockDetail(kCode);
+                }
             }
         });
     }

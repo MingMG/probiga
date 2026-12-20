@@ -1055,8 +1055,8 @@
         var h = '';
         // 顶部操作栏
         h += '<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px">';
-        h += '<div><div style="font-size:18px;font-weight:700;color:#f8fafc">🎬 每日客观复盘演绎与视频 | ' + escHtml(tradeDate || '最新') + '</div>';
-        h += '<div style="font-size:12px;color:#94a3b8;margin-top:2px">客观量化证据驱动（方案 A 交互看板 + 方案 C 自动播报视频） · 无主观臆测</div></div>';
+        h += '<div><div style="font-size:18px;font-weight:700;color:#0f172a">🎬 每日客观复盘演绎与视频 | ' + escHtml(tradeDate || '最新') + '</div>';
+        h += '<div style="font-size:12px;color:#64748b;margin-top:2px">客观量化证据驱动（方案 A 交互看板 + 方案 C 自动播报视频） · 无主观臆测</div></div>';
         h += '<div style="display:flex;gap:8px;flex-wrap:wrap">';
         h += '<button onclick="selectDeductionDate(\'' + escAttr(tradeDate) + '\', true)" style="padding:6px 12px;border:1px solid #334155;border-radius:6px;background:#1e293b;color:#e2e8f0;cursor:pointer;font-size:12px">🔄 刷新看板数据</button>';
         h += '<a href="' + escAttr(htmlUrl) + '" target="_blank" style="padding:6px 12px;border:1px solid #14b8a6;border-radius:6px;background:#0f766e;color:#ecfeff;text-decoration:none;font-size:12px;font-weight:600">⛶ 全屏独立看板</a>';
@@ -7877,7 +7877,7 @@
         'my-cockpit': function (d, c) {
             return window.SoloCockpit.load(d, c, {
                 status: setStatus,
-                openChart: function (code, name) { if (window.openStockChart) window.openStockChart(code, name); }
+                openChart: function (code) { if (typeof window.openStockDetail === 'function') window.openStockDetail(code); }
             });
         },
         'intraday-flow': function (d, c) {
