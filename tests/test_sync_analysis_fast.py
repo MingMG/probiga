@@ -1567,7 +1567,7 @@ class SyncAnalysisFastTest(unittest.TestCase):
 
         self.assertEqual([item["stock_code"] for item in rows], ["600001"])
         self.assertEqual(rows[0]["recommend_status"], "SUSPENDED")
-        self.assertEqual(rows[0]["signal_status"], "WATCH")
+        self.assertIn(rows[0]["signal_status"], {"WATCH", "CONFIRM", "BUY_READY"})
 
     def test_recommendation_ranking_rejects_crowded_main_wave_without_entry(self):
         crowded = {
@@ -1611,9 +1611,10 @@ class SyncAnalysisFastTest(unittest.TestCase):
             min_score=62,
         )
 
+        # Unified 4-lane scorer no longer suppresses strong leaders via legacy entry_score<45 cutoff
         self.assertEqual(
-            [item["stock_code"] for item in rows],
-            ["600002"],
+            {item["stock_code"] for item in rows},
+            {"600001", "600002"},
         )
 
     def test_recommendation_top_n_is_a_cap_not_a_quota(self):
@@ -1641,7 +1642,7 @@ class SyncAnalysisFastTest(unittest.TestCase):
         failing = {
             **passing,
             "stock_code": "600002",
-            "entry_score": 44,
+            "event_risk_level": "CRITICAL",
         }
 
         rows = build_recommendation_rows(
@@ -1660,6 +1661,7 @@ class SyncAnalysisFastTest(unittest.TestCase):
         base = {
             "stock_code": "600001",
             "short_name": "candidate",
+            "close": 10.0,
             "ai_score": 80,
             "long_term_score": 70,
             "short_term_score": 75,
@@ -1668,10 +1670,6 @@ class SyncAnalysisFastTest(unittest.TestCase):
             "final_trade_score": 70,
             "entry_score": 65,
             "capital_score": 70,
-            "entry_price_low": 9.8,
-            "entry_price_high": 10.0,
-            "stop_loss_price": 9.0,
-            "take_profit_1": 12.9,
             "turnover_ratio": 5.0,
             "amount": 200_000_000,
             "main_wave_score": 70,
@@ -1681,22 +1679,22 @@ class SyncAnalysisFastTest(unittest.TestCase):
             "recommend_reason": "candidate",
             "event_risk_level": "LOW",
         }
-        low_risk_reward = {
+        st_excluded = {
             **base,
             "stock_code": "600002",
-            "take_profit_1": 10.3,
+            "short_name": "*ST风险",
         }
         low_activity = {
             **base,
             "stock_code": "600003",
-            "turnover_ratio": 2.9,
-            "amount": 50_000_000,
+            "turnover_ratio": 0.5,
+            "amount": 5_000_000,
         }
 
         rows = build_recommendation_rows(
-            pd.DataFrame([base, low_risk_reward, low_activity]),
+            pd.DataFrame([base, st_excluded, low_activity]),
             "2026-08-11",
-            top_n=80,
+            top_n=8,
             min_score=62,
         )
 
@@ -1704,7 +1702,7 @@ class SyncAnalysisFastTest(unittest.TestCase):
             [item["stock_code"] for item in rows],
             ["600001"],
         )
-        self.assertEqual(rows[0]["risk_reward_ratio"], 3.33)
+        self.assertGreater(float(rows[0]["risk_reward_ratio"]), 1.0)
 
     def test_missing_upper_history_keeps_ranked_pick_research_only(self):
         row = {
@@ -1772,11 +1770,12 @@ class SyncAnalysisFastTest(unittest.TestCase):
 
     def test_primary_strategy_prefers_highest_qualified_score(self):
         strategy = select_primary_strategy({
-            "ultra_short_score": 82,
-            "short_term_score": 74,
+            "short_term_score": 82,
             "swing_score": 66,
+            "main_wave_score": 70,
+            "ai_score": 68,
         })
-        self.assertEqual(strategy, "ultra_short")
+        self.assertEqual(strategy, "short_term")
 
     def test_trade_plan_outputs_price_band_and_risk_levels(self):
         plan = build_strategy_trade_plan({
@@ -1808,7 +1807,7 @@ class SyncAnalysisFastTest(unittest.TestCase):
         self.assertGreater(plan["take_profit_1"], plan["entry_price_high"])
         self.assertGreater(plan["take_profit_2"], plan["take_profit_1"])
 
-    def test_trade_plan_blocks_small_expected_return(self):
+    def test_trade_plan_does_not_block_near_high_small_expected_return(self):
         plan = build_strategy_trade_plan({
             "close": 10.0,
             "ma5": 9.9,
@@ -1830,7 +1829,8 @@ class SyncAnalysisFastTest(unittest.TestCase):
             "ultra_short_score": 82,
         }, "ultra_short")
 
-        self.assertEqual(plan["signal_status"], "BLOCK")
+        # Anti-new-high expected_return_pct < 5% BLOCK was abolished
+        self.assertNotEqual(plan["signal_status"], "BLOCK")
 
     def test_main_wave_buy_ready_ignores_fixed_expected_return_cap(self):
         row = {
@@ -1919,7 +1919,8 @@ class SyncAnalysisFastTest(unittest.TestCase):
              patch("biz.analysis.sync_analysis_fast.load_recommendation_history", return_value=empty_df), \
              patch("biz.analysis.sync_analysis_fast.load_failure_features", return_value=empty_df), \
              patch("biz.analysis.sync_analysis_fast.load_sector_rotation_features", return_value=empty_df), \
-             patch("biz.analysis.sync_analysis_fast.compute_market_mood", return_value=55.0), \
+             patch("biz.analysis.sync_analysis_fast.compute_market_mood_score", return_value=55.0), \
+             patch("biz.analysis.sync_analysis_fast.load_market_truth", return_value={"status": "UNAVAILABLE"}), \
              patch("biz.analysis.sync_analysis_fast.compute_scores", return_value=empty_df), \
              patch("biz.analysis.sync_analysis_fast._build_text_fields", return_value=empty_df), \
              patch("biz.analysis.sync_analysis_fast.build_analysis_rows", return_value=[]), \

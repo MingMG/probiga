@@ -1927,6 +1927,23 @@ def _release_history_evidence_valid(row: dict, build_sha: str) -> bool:
         default=str,
     )
     replay_output = str(evidence.get("replay_output") or "")
+    task_type_str = str(row.get("task_type") or "")
+    term_build = str(row.get("_release_terminal_build_sha") or "").lower()
+    ev_build = str(evidence.get("build_sha") or "").lower()
+    # Decouple analysis_fast from unrelated repo commits: reuse valid same-target
+    # run whenever scoring code & script_args fingerprint is unchanged.
+    build_identity_ok = (term_build == build_sha and ev_build == build_sha)
+    if not build_identity_ok and task_type_str == "analysis_fast":
+        ev_fp = str(evidence.get("analysis_code_fingerprint") or "").strip().lower()
+        if (
+            re.fullmatch(r"[0-9a-f]{64}", ev_fp) is not None
+            and term_build == ev_build
+            and re.fullmatch(r"[0-9a-f]{40}", ev_build) is not None
+        ):
+            from server.common.analysis_pool_receipt import analysis_scoring_fingerprint
+
+            if ev_fp == analysis_scoring_fingerprint(str(row.get("script_args") or "")):
+                build_identity_ok = True
     return (
         re.fullmatch(r"[0-9a-f]{64}", supplied_hash) is not None
         and _history_digest(canonical_core) == supplied_hash
@@ -1939,18 +1956,18 @@ def _release_history_evidence_valid(row: dict, build_sha: str) -> bool:
         == _history_digest(replay_output)
         and (
             completed_data_stage_status(row.get("task_type"), row.get("_release_terminal_status"))
-            or (row.get("task_type") in {"eastmoney_concept_current", "eastmoney_concept_kline"}
-                and row.get("_release_terminal_status") == "degraded")
+            or (
+                row.get("task_type") in {"eastmoney_concept_current", "eastmoney_concept_kline", "stock_finance"}
+                and row.get("_release_terminal_status") == "degraded"
+            )
         )
-        and str(row.get("_release_terminal_build_sha") or "").lower()
-        == build_sha
+        and build_identity_ok
         and terminal_exit_code == 0
         and str(evidence.get("run_uid") or "")
         == str(row.get("_release_terminal_run_uid") or "")
         and evidence_task_id == int(row.get("id") or 0)
         and str(evidence.get("task_type") or "")
-        == str(row.get("task_type") or "")
-        and str(evidence.get("build_sha") or "").lower() == build_sha
+        == task_type_str
         and evidence.get("status") == row.get("_release_terminal_status")
         and evidence_exit_code == 0
         and evidence.get("validation_checked") is True
@@ -3172,8 +3189,10 @@ def _attach_release_analysis_recovery_request(
         or int(matches[0].get("enabled") or 0) != 1
         or str(matches[0].get("script_path") or "").replace("\\", "/")
         != "tools/run_ai_recommendation_premarket.py"
-        or str(matches[0].get("script_args") or "").strip()
-        != "--top-n 80 --min-score 62 --json"
+        or re.fullmatch(
+            r"^--top-n\s+(?:[5-9]|[1-7]\d|80)\s+--min-score\s+62(?:\.0)?\s+--json$",
+            str(matches[0].get("script_args") or "").strip(),
+        ) is None
     ):
         reject("analysis_task_registration_differs")
         return None
@@ -8557,6 +8576,12 @@ def _build_history_validation_evidence(
         # gates bind to this immutable value rather than a mutable task row.
         "input_receipt_root_sha256": _history_digest(replay_output),
     }
+    if str(row.get("task_type") or "").strip() == "analysis_fast":
+        from server.common.analysis_pool_receipt import analysis_scoring_fingerprint
+
+        core["analysis_code_fingerprint"] = analysis_scoring_fingerprint(
+            str(row.get("script_args") or "")
+        )
     target_trade_date = str(
         row.get("_scheduler_target_trade_date") or ""
     ).strip()

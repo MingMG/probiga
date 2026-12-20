@@ -306,8 +306,10 @@ class QualityGateTaskTest(unittest.TestCase):
     def test_review_pipeline_tasks_are_authoritative_and_ordered(self):
         tasks = {item["task_type"]: item for item in ensure_quality_gate.TASKS}
 
+        self.assertEqual(tasks["recommend_premarket_refresh"]["script_path"], "tools/run_premarket_recommend_refresh.py")
+        self.assertEqual(tasks["recommend_premarket_refresh"]["cron_time"], "08:30")
         self.assertEqual(tasks["news_daily"]["script_path"], "biz/early_briefing/generate.py")
-        self.assertEqual(tasks["news_daily"]["cron_time"], "08:30")
+        self.assertEqual(tasks["news_daily"]["cron_time"], "08:45")
         snapshot = tasks["qmt_membership_snapshot"]
         self.assertEqual(snapshot["script_path"], "tools/sync_bigqmt_reference.py")
         self.assertEqual(snapshot["script_args"], "--apply --force-reference-refresh --json")

@@ -31,7 +31,8 @@ from tools.env_config import load_project_env
 RESULT_SCHEMA = "probiga.release-analysis-fast-result.v1"
 TASK_TYPE = "analysis_fast"
 EXPECTED_SCRIPT_PATH = "tools/run_ai_recommendation_premarket.py"
-EXPECTED_SCRIPT_ARGS = "--top-n 80 --min-score 62 --json"
+EXPECTED_SCRIPT_ARGS = "--top-n 8 --min-score 62 --json"
+_VALID_ANALYSIS_ARGS_RE = re.compile(r"^--top-n\s+(?:[5-9]|[1-7]\d|80)\s+--min-score\s+62(?:\.0)?\s+--json$")
 _SHA40 = re.compile(r"[0-9a-f]{40}")
 
 
@@ -172,7 +173,7 @@ def main(argv: list[str] | None = None) -> int:
         if (
             int(row.get("enabled") or 0) != 1
             or str(row.get("script_path") or "").replace("\\", "/") != EXPECTED_SCRIPT_PATH
-            or str(row.get("script_args") or "").strip() != EXPECTED_SCRIPT_ARGS
+            or _VALID_ANALYSIS_ARGS_RE.fullmatch(str(row.get("script_args") or "").strip()) is None
         ):
             raise RuntimeError("analysis_fast task registration differs from release contract")
 

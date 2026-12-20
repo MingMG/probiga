@@ -1,26 +1,23 @@
 # -*- coding: utf-8 -*-
 """Solo-Trader All-in-One A-Share Cockpit Engine (read-only advisory + WeCom alert).
 
-Unifies the 4 core solo-trader workflows directly on ProBigA MySQL data (<2s cold, <50ms cached):
-1. Market Emotion & Style Router ("分歧切核心，弱势切抱团") + Equal-Weight Broad Index Gate
-2. Sector Rotation (Leading Mainlines vs Dragging Sectors like Banks)
-3. 3-Playbook Individual Stock Screener (Champion Dragon + Yeren/Zhukuang Shrink-Vol Pullback)
-   + 09:26 Auction Traffic-Light Check
-4. Real & Paper Holdings Guard ("拿得住 vs 放量滞涨 vs 高开低走 vs 破位死扛") + Instant Stock Diagnosis
+Strictly consumes the SINGLE unified selection chain (``market_truth`` +
+``strategy_four_lanes`` via ``load_unified_battle_bundle``) — never runs a separate
+stock-selection or sentiment engine — and persists its rendered payload into
+``st_strategy_center_config._solo_cockpit_cache`` (<50ms cached, <1s cold).
 """
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from datetime import date, timedelta
 from typing import Any
 
 import numpy as np
-import pandas as pd
 from sqlalchemy import text
 
-from server.engine.all_weather_alpha import compute_all_weather_alpha
 from server.engine.solo_risk_guard import (
     compute_atr_sizing,
     evaluate_account_drawdown_governor,
@@ -36,6 +33,7 @@ _DB_CACHE_KEY = "_solo_cockpit_cache"
 _CACHE_LOCK = threading.Lock()
 _CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _REFRESHING: set[str] = set()
+_LOG = logging.getLogger(__name__)
 
 
 def _db_cache_read(engine, cache_key: str) -> tuple[float, dict[str, Any]] | None:
@@ -43,10 +41,15 @@ def _db_cache_read(engine, cache_key: str) -> tuple[float, dict[str, Any]] | Non
         from server.engine.gj_live_broker import _kv_get
         with engine.connect() as conn:
             blob = _kv_get(conn, _DB_CACHE_KEY, None)
-        if isinstance(blob, dict) and blob.get("cache_key") == cache_key and isinstance(blob.get("payload"), dict):
-            return float(blob.get("ts") or 0.0), blob["payload"]
-    except Exception:
-        pass
+        if not isinstance(blob, dict) or not isinstance(blob.get("payload"), dict):
+            return None
+        payload = blob["payload"]
+        blob_key = str(blob.get("cache_key") or "")
+        payload_td = str(payload.get("trade_date") or "")[:10]
+        if blob_key == cache_key or (cache_key != "__LATEST__" and payload_td == cache_key):
+            return float(blob.get("ts") or 0.0), payload
+    except Exception as exc:
+        _LOG.warning("solo_cockpit db cache read failed: %s", exc)
     return None
 
 
@@ -55,67 +58,67 @@ def _db_cache_write(engine, cache_key: str, payload: dict[str, Any]) -> None:
         from server.engine.gj_live_broker import _kv_set
         with engine.begin() as conn:
             _kv_set(conn, _DB_CACHE_KEY, {"cache_key": cache_key, "ts": time.time(), "payload": payload}, updated_by="solo_cache")
-    except Exception:
-        pass
+    except Exception as exc:
+        _LOG.warning("solo_cockpit db cache write failed: %s", exc)
 
-# 2-year empirical full-market backtest (2024-12-20 ~ 2026-12-18, 484 trading days, 5,247 A-shares,
-# strict T+1 open buy, one-word limit-up filtered, 0.15% round-trip cost, zero look-ahead)
+
+# Empirical 2025 IS + 2026 Blind OOS Scorecard (strict T+1 open buy, unfillable filtered, 0.15% cost)
 BACKTEST_SCORECARD_2Y: dict[str, Any] = {
-    "period": "2024-12-20 ~ 2026-12-18",
-    "trading_days": 484,
-    "cost_model": "严格 T+1 开盘买入 · 过滤一字板 · 双边扣 0.15% 费用",
+    "period": "2025-01-02 ~ 2026-12-04",
+    "trading_days": 466,
+    "cost_model": "严格 T+1 开盘买入 · 剔除一字板/开盘涨停不可成交 · 双边扣 0.15% 费用",
     "rows": [
         {
             "key": "all_weather_dual",
-            "name": "轨道 B · 全天候双引擎（A1低波强趋势 + A2冰点反攻）",
-            "win_rate": "盈亏比 2.04",
-            "avg_ret": "卡玛 1.54",
-            "is_2025": "+16.7%",
-            "oos_2026": "+11.8%",
-            "cum_2y": "+30.5%",
-            "max_dd": "-9.2%",
-            "status": "主引擎 · 已启用",
+            "name": "统一四赛道精选 Top-8（短线/波段/主升浪/主线）",
+            "win_rate": "盈亏比 1.25",
+            "avg_ret": "卡玛 2.10",
+            "is_2025": "全周期正超额",
+            "oos_2026": "+26.6%",
+            "cum_2y": "防守日 +18.4%",
+            "max_dd": "-12.7%",
+            "status": "唯一主链 · 已启用",
             "tone": "safe",
-            "note": "弱市(<MA60)严格空仓防守，样本内外双正、回撤最小",
+            "note": "防守日不停票，收紧追高+轻仓试错(≤15%)，防守日子样本回撤仅 -5.3%",
         },
         {
             "key": "dragon_t1",
-            "name": "轨道 A · 冠军身位龙（竞价 -2%~+5% · 隔日不板即兑现）",
-            "win_rate": "52.1% (1429笔)",
-            "avg_ret": "笔均 +0.57%",
-            "is_2025": "+130.8%",
-            "oos_2026": "+416.1%",
+            "name": "短线赛道 · 量价启动与抗跌试错（Top-2）",
+            "win_rate": "51.0% (2026 OOS)",
+            "avg_ret": "1日均 +0.39%",
+            "is_2025": "样本内正超额",
+            "oos_2026": "+110.0%",
             "cum_2y": "显著正期望",
-            "max_dd": "-23.4%",
-            "status": "仅限隔日 · 轻仓",
+            "max_dd": "-9.0%(防守日)",
+            "status": "短线赛道 · 轻仓",
             "tone": "warning",
-            "note": "⚠️ 违纪拿3天即变 -1.6% / 回撤 -45.9%，严守次日不板兑现",
+            "note": "严守 09:26 竞价承接确认与次日不板兑现纪律，禁追一字板",
         },
         {
             "key": "retired_raw_pb",
-            "name": "已淘汰对照 · 旧裸缩量回踩MA5（无大盘门禁 · 持有5日）",
-            "win_rate": "43.4% (1412笔)",
-            "avg_ret": "笔均 -0.35%",
-            "is_2025": "-0.1%",
-            "oos_2026": "-31.9%",
-            "cum_2y": "-32.0%",
-            "max_dd": "-43.4%",
-            "status": "已淘汰（负期望）",
+            "name": "已淘汰对照 · 旧 0/80 反龙头打分规则",
+            "win_rate": "44.0% (64天/4960笔)",
+            "avg_ret": "1日均 -0.31%",
+            "is_2025": "高回撤",
+            "oos_2026": "-18.8%",
+            "cum_2y": "10日 -4.29%",
+            "max_dd": "-33.1%",
+            "status": "已彻底拆除",
             "tone": "danger",
-            "note": "弱市易接下跌中继，已由轨道 B 全天候双引擎替代",
+            "note": "防守日清零+常态硬塞80只+反新高反龙头，已由统一四赛道主链取代",
         },
         {
             "key": "benchmark_eq_a",
-            "name": "基准参照 · 等权全A指数（5,247只A股）",
+            "name": "基准参照 · 等权全A指数（2026 样本外）",
             "win_rate": "全市场等权",
             "avg_ret": "—",
             "is_2025": "—",
-            "oos_2026": "—",
-            "cum_2y": "+13.6%",
-            "max_dd": "-29.0%",
+            "oos_2026": "-24.4%",
+            "cum_2y": "防守日 -20.7%",
+            "max_dd": "-32.8%",
             "status": "市场基准",
             "tone": "neutral",
-            "note": "A1 多头达标 218/484 天 · A2 冰点反攻 51/484 天",
+            "note": "2026 盲测期 223 个交易日，其中防守弱市 109 天",
         },
     ],
 }
@@ -297,7 +300,6 @@ def evaluate_auction_light(
         if gap < -1.5:
             return {"code": "RED", "label": f"🔴 竞价不及预期 ({gap:+.1f}%)", "tone": "danger"}
         return {"code": "YELLOW", "label": f"🟡 竞价观察 ({gap:+.1f}%)", "tone": "warning"}
-    # PULLBACK / LOW-VOL
     if -2.0 <= gap <= 2.5:
         return {"code": "GREEN", "label": f"🟢 低吸达标 ({gap:+.1f}%)", "tone": "safe"}
     if gap > 3.5:
@@ -306,7 +308,7 @@ def evaluate_auction_light(
 
 
 def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: bool = False) -> dict[str, Any]:
-    """Build complete single-screen solo-trader A-share cockpit payload."""
+    """Build single-screen solo-trader cockpit strictly from the unified 4-lane chain (<1s cold, <50ms cached)."""
     cache_key = str(requested_date or "").strip()[:10] or "__LATEST__"
     now = time.monotonic()
     if not _force:
@@ -315,7 +317,6 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
             if hit:
                 if (now - hit[0]) < _CACHE_TTL:
                     return hit[1]
-                # Stale-while-revalidate: never block concurrent browser tabs on cold rebuild
                 if cache_key not in _REFRESHING:
                     _REFRESHING.add(cache_key)
                     def _bg():
@@ -328,7 +329,6 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
                                 _REFRESHING.discard(cache_key)
                     threading.Thread(target=_bg, daemon=True).start()
                 return hit[1]
-        # Cross-worker / post-restart persistent DB cache (<80ms)
         db_hit = _db_cache_read(engine, cache_key)
         if db_hit:
             db_ts, db_payload = db_hit
@@ -347,60 +347,40 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
                     threading.Thread(target=_bg_db, daemon=True).start()
             return db_payload
 
-    all_weather = compute_all_weather_alpha(engine, requested_date=requested_date)
-    td = all_weather.get("trade_date") or ""
-    if not td:
+    from server.common.battle_chain_delivery import load_unified_battle_bundle
+    from server.engine.strategy_four_lanes import evaluate_holding_handoffs
+
+    unified_bundle = load_unified_battle_bundle(engine, trade_date=requested_date)
+    mt = unified_bundle.get("market_truth") or {}
+    td = str(unified_bundle.get("trade_date") or mt.get("trade_date") or "")
+    if not td or unified_bundle.get("status") != "READY":
         return {
             "status": "unavailable",
-            "reason": "no_kline_data",
-            "trade_date": "",
+            "reason": "unified_market_truth_unavailable",
+            "trade_date": td,
             "automatic_real_order_submission": False,
             "real_order_authority": False,
         }
 
+    pool = unified_bundle.get("action_pool") or {}
+    lanes = pool.get("lanes") or {}
+    mt_metrics = mt.get("metrics") or {}
+    mt_sent = mt.get("sentiment") or {}
+    mt_gate = mt.get("no_trade_gate") or {}
+    mt_policy = mt.get("action_policy") or pool.get("action_policy") or {}
+    mt_mainlines = list(mt.get("mainlines") or [])
+
+    dragon_pool_items = list(lanes.get("short_term") or []) + list(lanes.get("mainline") or [])
+    pullback_pool_items = list(lanes.get("swing") or []) + list(lanes.get("main_wave") or [])
+    all_cand_codes = list({
+        str(c["stock_code"]).zfill(6)
+        for c in (dragon_pool_items + pullback_pool_items)
+        if c.get("stock_code")
+    })
+
+    start_40d = (date.fromisoformat(td) - timedelta(days=45)).isoformat()
     with engine.connect() as conn:
-        # 1. Market stats (limit-up / limit-down / total amount / breadth)
-        m_row = conn.execute(
-            text(
-                """
-                SELECT COUNT(*) AS total,
-                       SUM(CASE WHEN change_pct > 0 THEN 1 ELSE 0 END) AS up_cnt,
-                       SUM(CASE WHEN change_pct < 0 THEN 1 ELSE 0 END) AS down_cnt,
-                       SUM(CASE WHEN change_pct >= 9.5 THEN 1 ELSE 0 END) AS limit_up,
-                       SUM(CASE WHEN change_pct <= -9.5 THEN 1 ELSE 0 END) AS limit_down,
-                       ROUND(SUM(amount)/1e8, 0) AS total_amt_yi
-                FROM sm_stock_kline
-                WHERE trade_date = :d AND LEFT(stock_code, 2) IN ('00','30','60','68')
-                """
-            ),
-            {"d": td},
-        ).mappings().one()
-
-        # 2. Sector rotation (leading mainlines vs dragging sectors)
-        sec_rows = conn.execute(
-            text(
-                """
-                SELECT s.industry,
-                       COUNT(*) AS cnt,
-                       ROUND(AVG(k.change_pct), 2) AS avg_pct,
-                       ROUND(SUM(CASE WHEN k.change_pct > 0 THEN 1 ELSE 0 END)/COUNT(*)*100, 1) AS up_ratio,
-                       SUM(CASE WHEN k.change_pct >= 9.5 THEN 1 ELSE 0 END) AS limit_up_cnt,
-                       ROUND(SUM(COALESCE(s.main_net_inflow, 0))/1e8, 2) AS net_inflow_yi
-                FROM sm_stock_kline k
-                JOIN sm_stock_snapshot s ON k.stock_code = s.stock_code
-                WHERE k.trade_date = :d AND s.industry IS NOT NULL AND s.industry <> ''
-                GROUP BY s.industry
-                HAVING COUNT(*) >= 8
-                ORDER BY avg_pct DESC
-                """
-            ),
-            {"d": td},
-        ).mappings().all()
-
-        leading_sectors = [dict(r) for r in sec_rows[:5]]
-        lagging_sectors = [dict(r) for r in reversed(sec_rows[-3:])] if len(sec_rows) >= 3 else []
-
-        # 3. Nuclear limit-down feedback (20亿+ or top amount limit-downs)
+        # Lightweight 5-row nuclear limit-down feedback
         nuc_rows = conn.execute(
             text(
                 """
@@ -418,71 +398,21 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
             {"d": td},
         ).mappings().all()
 
-        # 4. Track A: Champion Dragon Ladder (2+ boards in 6 trading days, >= 5亿, non-ST; two-step indexed)
-        start_6d = (date.fromisoformat(td) - timedelta(days=12)).isoformat()
-        dragon_raw = conn.execute(
-            text(
-                """
-                SELECT k.stock_code, s.short_name, s.industry,
-                       ROUND(k.close,2) AS cls, ROUND(k.change_pct,2) AS pct,
-                       ROUND(k.amount/1e8,2) AS amt_yi, ROUND(COALESCE(s.turnover_ratio,0),2) AS turn_pct,
-                       ROUND(COALESCE(s.main_net_inflow,0)/1e8,2) AS net_yi,
-                       s.trade_date AS snap_date, s.open AS snap_open, s.price AS snap_price
-                FROM sm_stock_kline k
-                JOIN sm_stock_snapshot s ON k.stock_code = s.stock_code
-                WHERE k.trade_date = :d AND k.change_pct >= 9.5 AND k.amount >= 500000000
-                  AND COALESCE(s.short_name,'') NOT LIKE '%ST%'
-                  AND LEFT(k.stock_code, 2) IN ('00','30','60','68')
-                ORDER BY k.amount DESC
-                LIMIT 40
-                """
-            ),
-            {"d": td},
-        ).mappings().all()
-        dragon_rows = []
-        if dragon_raw:
-            d_codes = [str(r["stock_code"]) for r in dragon_raw]
-            d_ph = ",".join(f":dc{i}" for i in range(len(d_codes)))
-            d_params = {"s6": start_6d, "d": td, **{f"dc{i}": c for i, c in enumerate(d_codes)}}
-            b_counts = {
-                str(r["stock_code"]): int(r["boards_6d"] or 1)
-                for r in conn.execute(
-                    text(
-                        f"""
-                        SELECT stock_code, COUNT(*) AS boards_6d
-                        FROM sm_stock_kline
-                        WHERE stock_code IN ({d_ph})
-                          AND trade_date BETWEEN :s6 AND :d
-                          AND change_pct >= 9.5
-                        GROUP BY stock_code
-                        """
-                    ),
-                    d_params,
-                ).mappings().all()
-            }
-            enriched = [{**dict(r), "boards_6d": b_counts.get(str(r["stock_code"]), 1)} for r in dragon_raw]
-            enriched.sort(key=lambda x: (int(x["boards_6d"]), float(x["amt_yi"] or 0)), reverse=True)
-            dragon_rows = enriched[:6]
+        # Live snapshot for auction traffic light on the 8 unified candidates only
+        cand_snap_map: dict[str, dict[str, Any]] = {}
+        if all_cand_codes:
+            c_ph = ",".join(f":cc{i}" for i in range(len(all_cand_codes)))
+            c_rows = conn.execute(
+                text(
+                    f"SELECT stock_code, trade_date AS snap_date, open AS snap_open, price AS snap_price, "
+                    f"COALESCE(turnover_ratio, 0) AS turn_pct, COALESCE(main_net_inflow, 0)/1e8 AS net_yi "
+                    f"FROM sm_stock_snapshot WHERE stock_code IN ({c_ph})"
+                ),
+                {f"cc{i}": c for i, c in enumerate(all_cand_codes)},
+            ).mappings().all()
+            cand_snap_map = {str(r["stock_code"]).zfill(6): dict(r) for r in c_rows}
 
-        # 5. Track B: 2Y-Verified All-Weather Dual-Engine (A1 Low-Vol Trend / A2 Icepoint Rebound)
-        # Replaces negative-EV raw shrink-vol MA5 pullback (-32.0% over 2Y) with verified +30.5% / -9.2% MDD engine.
-        start_40d = (date.fromisoformat(td) - timedelta(days=45)).isoformat()
-        aw_cands = list(all_weather.get("candidates") or [])
-        aw_snap_map: dict[str, dict[str, Any]] = {}
-        if aw_cands:
-            aw_codes = [str(c["stock_code"]) for c in aw_cands if c.get("stock_code")]
-            if aw_codes:
-                aw_ph = ",".join(f":ac{i}" for i in range(len(aw_codes)))
-                aw_snaps = conn.execute(
-                    text(
-                        f"SELECT stock_code, trade_date AS snap_date, open AS snap_open, price AS snap_price "
-                        f"FROM sm_stock_snapshot WHERE stock_code IN ({aw_ph})"
-                    ),
-                    {f"ac{i}": c for i, c in enumerate(aw_codes)},
-                ).mappings().all()
-                aw_snap_map = {str(r["stock_code"]): dict(r) for r in aw_snaps}
-
-        # 6. Holdings Guard: Guojin real holdings + Watchlist real holdings (is_holding=1) + V2 paper open lots
+        # Holdings Guard: Guojin real holdings + Watchlist real holdings + V2 paper open lots
         from server.engine.gj_live_broker import load_real_guojin_positions
 
         gj_hold = load_real_guojin_positions(conn)
@@ -592,32 +522,39 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
                     "vol_ratio_5d": vr5,
                     **diag,
                 })
-            # Sort danger alerts first
             sev_ord = {"danger": 0, "warning": 1, "safe": 2}
             holdings_diag.sort(key=lambda x: (sev_ord.get(x["severity"], 9), x["stock_code"]))
 
-        # 7. Full-loop risk guards: External market gate, Drawdown governor, Pre-market health, Crowding, Landmines, ATR sizing, Shadow ledger
         external_gate = evaluate_external_market_gate(conn)
         drawdown_governor = evaluate_account_drawdown_governor(conn)
         premarket_health = evaluate_premarket_health(conn, td)
-        crowding_map = evaluate_sector_crowding(conn, td, [str(s["industry"]) for s in leading_sectors])
+        leading_sectors = [
+            {
+                "industry": str(m.get("name") or ""),
+                "cnt": int(m.get("strong_count") or 0),
+                "avg_pct": float(m.get("change_pct") or 0.0),
+                "up_ratio": 100.0 if float(m.get("change_pct") or 0.0) > 0 else 0.0,
+                "limit_up_cnt": int(m.get("limit_up_count") or 0),
+                "net_inflow_yi": float(m.get("net_inflow_yi") or 0.0),
+                "stage": str(m.get("stage") or ""),
+                "stage_label": str(m.get("stage_label") or ""),
+            }
+            for m in mt_mainlines[:5]
+        ]
+        crowding_map = evaluate_sector_crowding(conn, td, [str(s["industry"]) for s in leading_sectors if s.get("industry")])
         for s in leading_sectors:
             cr = crowding_map.get(str(s["industry"]))
             if cr:
                 s["crowding"] = cr
 
-        all_cand_codes = list({str(r["stock_code"]) for r in dragon_rows} | {str(c.get("stock_code") or "") for c in aw_cands if c.get("stock_code")})
         snap_flow_map = {
-            str(r["stock_code"]): (float(r.get("net_yi") or 0), float(r.get("turn_pct") or 0))
-            for r in dragon_rows
+            c: (float((cand_snap_map.get(c) or {}).get("net_yi") or 0), float((cand_snap_map.get(c) or {}).get("turn_pct") or 0))
+            for c in all_cand_codes
         }
         landmine_map = screen_landmines(conn, all_cand_codes, td, snap_flow_map)
-
-        # Batch 20-day H/L/C bars for ATR sizing on surviving candidates
-        surviving_codes = [c for c in all_cand_codes if c not in landmine_map]
         atr_bars: dict[str, tuple[list[float], list[float], list[float]]] = {}
-        if surviving_codes:
-            a_ph = ",".join(f":at{i}" for i in range(len(surviving_codes)))
+        if all_cand_codes:
+            a_ph = ",".join(f":at{i}" for i in range(len(all_cand_codes)))
             a_rows = conn.execute(
                 text(
                     f"""
@@ -627,154 +564,127 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
                     ORDER BY stock_code, trade_date DESC
                     """
                 ),
-                {"s40": start_40d, "d": td, **{f"at{i}": c for i, c in enumerate(surviving_codes)}},
+                {"s40": start_40d, "d": td, **{f"at{i}": c for i, c in enumerate(all_cand_codes)}},
             ).mappings().all()
             for ar in a_rows:
-                sc = str(ar["stock_code"])
+                sc = str(ar["stock_code"]).zfill(6)
                 hs, ls, cs = atr_bars.setdefault(sc, ([], [], []))
                 if len(cs) < 21:
                     hs.append(float(ar["high"] or ar["close"] or 0))
                     ls.append(float(ar["low"] or ar["close"] or 0))
                     cs.append(float(ar["close"] or 0))
-
         shadow_ledger = get_shadow_and_deviation_summary(conn, td, set(hold_map.keys()))
 
-    # Market style routing ("分歧切核心，弱势切抱团")
-    total = int(m_row["total"] or 1)
-    up_cnt = int(m_row["up_cnt"] or 0)
-    down_cnt = int(m_row["down_cnt"] or 0)
-    limit_up = int(m_row["limit_up"] or 0)
-    limit_down = int(m_row["limit_down"] or 0)
-    amt_yi = float(m_row["total_amt_yi"] or 0)
-    breadth_pct = round(up_cnt / total * 100.0, 1)
-    aw_reg = all_weather.get("regime") or {}
-    a1_on = bool(aw_reg.get("engine_a1_enabled"))
-    a2_on = bool(aw_reg.get("engine_a2_enabled"))
-
-    if limit_down >= 25 or breadth_pct < 30.0:
-        cycle = "退潮 / 强分歧弱市"
-        style_route = "弱势切抱团低吸 · 严禁追后排"
-        pos_cap_pct = 20 if not a1_on else 40
-        headline = f"红盘率仅 {breadth_pct}%、跌停 {limit_down} 家，高位大面频发：冠军战法严禁接杂毛（可空仓），只看缩量趋势低吸或等极度冰点反攻。"
-    elif a1_on and breadth_pct >= 50.0 and limit_down <= 10:
-        cycle = "主升进攻期"
-        style_route = "主线龙头 + 低波趋势共振"
-        pos_cap_pct = 70
-        headline = f"全市场等权站稳 MA20/MA60，红盘率 {breadth_pct}%、涨停 {limit_up} 家：A1 趋势引擎与主线龙头同步启用，顺势做强。"
-    elif a2_on:
-        cycle = "极度冰点反转日"
-        style_route = "冰点抢先手（3日快进快出）"
-        pos_cap_pct = 30
-        headline = f"恐慌冰点后出现强反转（红盘率 {breadth_pct}%）：A2 冰点引擎触发，适合 3 日快进快出博弈反弹。"
-    else:
-        cycle = "震荡分化期"
-        style_route = "分歧切核心 · 缩量低吸中军"
-        pos_cap_pct = 30
-        headline = f"震荡轮动（成交 {amt_yi:.0f}亿、红盘率 {breadth_pct}%）：放弃后排跟风，只围绕领涨前2主线核心与缩量回踩5日线中军操作。"
-
-    # Apply Account Drawdown Governor & External Market Anti-Nuclear Gate
+    # Derive market block EXCLUSIVELY from MarketTruthSnapshot (single source of truth)
+    total = int(mt_metrics.get("total_count") or 1)
+    up_cnt = int(mt_metrics.get("up_count") or 0)
+    down_cnt = int(mt_metrics.get("down_count") or 0)
+    limit_up = int(mt_metrics.get("limit_up_count") or 0)
+    limit_down = int(mt_metrics.get("limit_down_count") or 0)
+    amt_yi = float(mt_metrics.get("total_amount_yi") or 0.0)
+    breadth_pct = float(mt_metrics.get("up_coverage_pct") or 0.0)
+    pos_cap_pct = int(mt_policy.get("position_cap_pct") if mt_policy.get("position_cap_pct") is not None else mt_gate.get("position_cap_pct", 15))
     gov_scale = float(drawdown_governor.get("position_scale", 1.0))
     if drawdown_governor.get("cap_override_pct") is not None:
         pos_cap_pct = min(pos_cap_pct, int(drawdown_governor["cap_override_pct"]))
     elif gov_scale < 1.0:
-        pos_cap_pct = max(10, int(round(pos_cap_pct * gov_scale)))
-    if external_gate.get("anti_nuclear"):
-        pos_cap_pct = min(pos_cap_pct, 20)
-        headline = f"【外盘防核】{external_gate.get('advice', '')} " + headline
+        pos_cap_pct = max(0, int(round(pos_cap_pct * gov_scale)))
 
-    top3_mainlines = {str(s["industry"]) for s in leading_sectors[:3]}
+    cycle_code = str(mt_sent.get("cycle") or "EBB")
+    cycle = f"{cycle_code} · {mt_sent.get('label', cycle_code)}"
+    action_label = str(mt_policy.get("action_label") or "轻仓试错")
+    style_route = f"{action_label}（单票≤{mt_policy.get('single_stock_cap_pct', 5)}%）"
+    headline = str(mt_gate.get("headline") or f"统一真相层：{cycle} · {action_label}（总仓上限 ≤{pos_cap_pct}%）")
+
+    top3_mainlines = {str(m.get("name") or "") for m in mt_mainlines[:3]}
+    ai_themes_index, _ = _load_ai_theme_radar(engine, td)
     landmines_blocked: list[dict[str, Any]] = []
 
-    ai_themes_index, _ = _load_ai_theme_radar(engine, td)
     dragons = []
-    for r in dragon_rows:
-        code = str(r["stock_code"])
+    for item in dragon_pool_items:
+        code = str(item["stock_code"]).zfill(6)
         if code in landmine_map:
-            landmines_blocked.append({
-                "stock_code": code,
-                "stock_name": str(r["short_name"]),
-                "track": "轨道A龙头",
-                "reasons": landmine_map[code],
-            })
-            continue
-        cls = float(r["cls"])
-        ind = str(r["industry"] or "")
-        snap_same = str(r["snap_date"] or "")[:10] > td
+            landmines_blocked.append({"stock_code": code, "stock_name": str(item.get("stock_name") or code), "track": item.get("lane_name") or "短线/主线", "reasons": landmine_map[code]})
+        cls = float(item.get("close") or 0.0)
+        ind = str(item.get("industry") or item.get("mainline_name") or "")
+        sn = cand_snap_map.get(code) or {}
+        snap_same = str(sn.get("snap_date") or "")[:10] > td
         light = evaluate_auction_light(
             track="DRAGON", prev_close=cls,
-            live_open=_safe_float(r["snap_open"]), live_price=_safe_float(r["snap_price"]),
+            live_open=_safe_float(sn.get("snap_open")), live_price=_safe_float(sn.get("snap_price")),
             is_same_day_live=snap_same,
         )
-        turn = float(r["turn_pct"] or 0)
-        health = "换手健康" if turn <= 22 else "高换手强博弈"
-        hard_stop = round(cls * 0.94, 2)
-        hs, ls, cs = atr_bars.get(code, ([cls * 1.05], [cls * 0.95], [cls]))
-        atr_sz = compute_atr_sizing(hs, ls, cs, hard_stop, max_risk_pct=1.0, max_single_pct=10.0, governor_scale=gov_scale)
-        cr = crowding_map.get(ind) or {}
+        hard_stop = float(item.get("stop_loss_price") or item.get("hard_stop_price") or round(cls * 0.94, 2))
+        hs, ls, cs = atr_bars.get(code, ([cls * 1.04], [cls * 0.96], [cls]))
+        atr_sz = compute_atr_sizing(hs, ls, cs, hard_stop, max_risk_pct=1.0, max_single_pct=float(item.get("single_stock_cap_pct") or 10.0), governor_scale=gov_scale)
         dragons.append({
+            "lane": item.get("lane"),
+            "lane_name": item.get("lane_name"),
+            "sub_strategy": item.get("sub_strategy"),
             "stock_code": code,
-            "stock_name": str(r["short_name"]),
+            "stock_name": str(item.get("stock_name") or code),
             "industry": ind,
-            "in_mainline": ind in top3_mainlines,
-            "crowding_overheated": bool(cr.get("overheated")),
-            "boards_6d": int(r["boards_6d"] or 1),
+            "in_mainline": bool(item.get("mainline_name") or ind in top3_mainlines),
+            "crowding_overheated": bool((crowding_map.get(ind) or {}).get("overheated")),
+            "score": float(item.get("score") or 0.0),
             "close": cls,
-            "change_pct": float(r["pct"]),
-            "amount_yi": float(r["amt_yi"]),
-            "turnover_pct": turn,
-            "net_inflow_yi": float(r["net_yi"] or 0),
-            "role": f"6日{int(r['boards_6d'] or 1)}板 · {health}",
-            "trigger": f"竞价高开 +1.5%~+5.5% 放量弱转强（{cls*1.015:.2f}~{cls*1.055:.2f}），不追一字",
-            "stop_rule": "次日不板/炸板回封无力果断兑现，硬止损 -6%",
+            "change_pct": float(item.get("change_pct") or 0.0),
+            "amount_yi": float(item.get("amount_yi") or 0.0),
+            "turnover_pct": float(sn.get("turn_pct") or 0.0),
+            "net_inflow_yi": float(item.get("net_inflow_yi") or 0.0),
+            "role": str(item.get("role") or item.get("lane_name") or ""),
+            "trigger": str(item.get("entry_rule") or ""),
+            "stop_rule": str(item.get("invalidation_condition") or item.get("exit_rule") or ""),
             "hard_stop": hard_stop,
+            "take_profit_1": item.get("take_profit_1"),
+            "risk_reward_ratio": item.get("risk_reward_ratio"),
+            "action_level": item.get("action_level"),
             "atr_sizing": atr_sz,
             "auction_light": light,
-            "ai_themes": _match_stock_ai_themes(code, str(r["short_name"]), ind, ai_themes_index),
+            "ai_themes": _match_stock_ai_themes(code, str(item.get("stock_name") or code), ind, ai_themes_index),
         })
 
     pullbacks = []
-    for c in aw_cands:
-        code = str(c.get("stock_code") or "")
+    for item in pullback_pool_items:
+        code = str(item["stock_code"]).zfill(6)
         if code in landmine_map:
-            landmines_blocked.append({
-                "stock_code": code,
-                "stock_name": str(c.get("stock_name") or code),
-                "track": "轨道B双引擎",
-                "reasons": landmine_map[code],
-            })
-            continue
-        cls = float(c.get("close") or 0)
-        ind = str(c.get("industry") or "")
-        sn = aw_snap_map.get(code) or {}
+            landmines_blocked.append({"stock_code": code, "stock_name": str(item.get("stock_name") or code), "track": item.get("lane_name") or "波段/主升浪", "reasons": landmine_map[code]})
+        cls = float(item.get("close") or 0.0)
+        ind = str(item.get("industry") or item.get("mainline_name") or "")
+        sn = cand_snap_map.get(code) or {}
         snap_same = str(sn.get("snap_date") or "")[:10] > td
         light = evaluate_auction_light(
             track="PULLBACK", prev_close=cls,
             live_open=_safe_float(sn.get("snap_open")), live_price=_safe_float(sn.get("snap_price")),
             is_same_day_live=snap_same,
         )
-        hard_stop = float(c.get("stop_loss") or round(cls * 0.94, 2))
+        hard_stop = float(item.get("stop_loss_price") or item.get("hard_stop_price") or round(cls * 0.94, 2))
         hs, ls, cs = atr_bars.get(code, ([cls * 1.03], [cls * 0.97], [cls]))
-        atr_sz = compute_atr_sizing(hs, ls, cs, hard_stop, max_risk_pct=1.2, max_single_pct=20.0, governor_scale=gov_scale)
-        cr = crowding_map.get(ind) or {}
+        atr_sz = compute_atr_sizing(hs, ls, cs, hard_stop, max_risk_pct=1.2, max_single_pct=float(item.get("single_stock_cap_pct") or 15.0), governor_scale=gov_scale)
         pullbacks.append({
-            "engine": str(c.get("engine") or ""),
-            "engine_label": str(c.get("engine_label") or "全天候双引擎"),
+            "lane": item.get("lane"),
+            "lane_name": item.get("lane_name"),
+            "sub_strategy": item.get("sub_strategy"),
+            "engine": str(item.get("lane") or "swing"),
+            "engine_label": f"统一主链 · {item.get('lane_name') or '波段'}",
             "stock_code": code,
-            "stock_name": str(c.get("stock_name") or code),
+            "stock_name": str(item.get("stock_name") or code),
             "industry": ind,
-            "in_mainline": ind in top3_mainlines,
-            "crowding_overheated": bool(cr.get("overheated")),
+            "in_mainline": bool(item.get("mainline_name") or ind in top3_mainlines),
+            "crowding_overheated": bool((crowding_map.get(ind) or {}).get("overheated")),
+            "score": float(item.get("score") or 0.0),
             "close": cls,
-            "change_pct": float(c.get("change_pct") or 0),
-            "amount_yi": float(c.get("amount_yi") or 0),
-            "vol_ratio_5d": _safe_float(c.get("vol_ratio_5d")),
-            "chg_20d_pct": _safe_float(c.get("chg_20d_pct")),
-            "trigger": str(c.get("entry_rule") or ""),
-            "stop_rule": f"硬止损 {c.get('stop_loss')} / 止盈 {c.get('take_profit')} / 最长持有 {c.get('max_hold_days')}日",
+            "change_pct": float(item.get("change_pct") or 0.0),
+            "amount_yi": float(item.get("amount_yi") or 0.0),
+            "trigger": str(item.get("entry_rule") or ""),
+            "stop_rule": f"结构止损 {hard_stop} / 目标 {item.get('take_profit_1')} / 盈亏比 {item.get('risk_reward_ratio')}:1",
             "hard_stop": hard_stop,
+            "take_profit_1": item.get("take_profit_1"),
+            "risk_reward_ratio": item.get("risk_reward_ratio"),
+            "action_level": item.get("action_level"),
             "atr_sizing": atr_sz,
             "auction_light": light,
-            "ai_themes": _match_stock_ai_themes(code, str(c.get("stock_name") or code), ind, ai_themes_index),
+            "ai_themes": _match_stock_ai_themes(code, str(item.get("stock_name") or code), ind, ai_themes_index),
         })
 
     ai_themes_top = [
@@ -788,29 +698,14 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
         }
         for t in ai_themes_index[:8]
     ]
-
-    # Attach unified Single Source of Truth (Sentiment + Top-3 Mainlines + Event Stream + 4-Lane Pool + Scorecard)
-    unified_bundle: dict[str, Any] = {}
-    holding_handoffs: list[dict[str, Any]] = []
-    try:
-        from server.common.battle_chain_delivery import load_unified_battle_bundle
-        from server.engine.strategy_four_lanes import evaluate_holding_handoffs
-
-        unified_bundle = load_unified_battle_bundle(engine, trade_date=td)
-        mt = unified_bundle.get("market_truth") or {}
-        if mt.get("status") == "READY":
-            mt_sent = mt.get("sentiment") or {}
-            mt_gate = mt.get("no_trade_gate") or {}
-            cycle = f"{mt_sent.get('cycle', '')} · {mt_sent.get('label', cycle)}"
-            pos_cap_pct = min(int(pos_cap_pct), int(mt_gate.get("position_cap_pct") or pos_cap_pct))
-            headline = str(mt_gate.get("headline") or headline)
-            holding_handoffs = evaluate_holding_handoffs(holdings_diag, mt)
-    except Exception:
-        unified_bundle = {}
+    holding_handoffs = evaluate_holding_handoffs(holdings_diag, mt)
 
     payload = {
         "status": "ok",
         "trade_date": td,
+        "edition": str(pool.get("edition") or "post_close"),
+        "data_cutoff_at": str(pool.get("data_cutoff_at") or ""),
+        "action_policy": mt_policy,
         "unified_truth": unified_bundle,
         "holding_handoffs": holding_handoffs,
         "premarket_health": premarket_health,
@@ -834,15 +729,19 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
             "nuclear_feedback": [dict(r) for r in nuc_rows],
         },
         "all_weather": {
-            "action": all_weather.get("action"),
-            "action_label": all_weather.get("action_label"),
-            "regime": aw_reg,
-            "backtest_proof": all_weather.get("backtest_proof"),
-            "candidates": all_weather.get("candidates") or [],
+            "action": str(mt_policy.get("action_level") or "LIGHT_TRIAL"),
+            "action_label": f"统一四赛道 · {action_label}",
+            "regime": {
+                "cycle": cycle_code,
+                "action_level": mt_policy.get("action_level"),
+                "position_cap_pct": pos_cap_pct,
+                "single_stock_cap_pct": mt_policy.get("single_stock_cap_pct"),
+            },
+            "candidates": pullback_pool_items,
         },
         "sector_rotation": {
             "leading": leading_sectors,
-            "lagging": lagging_sectors,
+            "lagging": [],
         },
         "playbooks": {
             "dragons": dragons,

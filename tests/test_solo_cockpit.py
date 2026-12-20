@@ -52,7 +52,7 @@ def test_backtest_scorecard_2y_contains_verified_and_retired():
     rows = BACKTEST_SCORECARD_2Y["rows"]
     keys = {r["key"] for r in rows}
     assert {"all_weather_dual", "dragon_t1", "retired_raw_pb", "benchmark_eq_a"} <= keys
-    assert BACKTEST_SCORECARD_2Y["trading_days"] == 484
+    assert BACKTEST_SCORECARD_2Y["trading_days"] == 466
 
 
 def test_atr_sizing_and_wecom_formatter():

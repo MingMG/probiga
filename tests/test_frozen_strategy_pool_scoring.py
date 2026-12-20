@@ -282,7 +282,6 @@ def test_initial_scoring_serializes_rows_with_frozen_announcement_evidence(monke
     for name in (
         "load_finance", "load_notice_features", "load_confidence_features",
         "load_recommendation_history", "load_failure_features", "load_sector_rotation_features",
-        "load_intraday_evidence",
     ):
         monkeypatch.setattr(analysis, name, lambda *a, **kw: pd.DataFrame())
     monkeypatch.setattr(analysis, "load_kline_features", lambda *a, **kw: kline)
@@ -303,10 +302,8 @@ def test_initial_scoring_serializes_rows_with_frozen_announcement_evidence(monke
         "finance_atomic_batch": {"seal_coverage_id": "finance", "batch_root_sha256": "8" * 64},
     })
     monkeypatch.setattr(analysis, "merge_event_features", lambda notices, news: notices)
-    monkeypatch.setattr(analysis, "compute_market_mood", lambda frame: 50.0)
-    monkeypatch.setattr(analysis, "load_tactical_context", lambda *a, **kw: {"mode": "UNKNOWN"})
-    monkeypatch.setattr(analysis, "attach_daily_tactical_features", lambda frame, **kw: frame)
-    monkeypatch.setattr(analysis, "tactical_candidate_codes", lambda frame: [])
+    monkeypatch.setattr(analysis, "compute_market_mood_score", lambda *a, **kw: 50.0)
+    monkeypatch.setattr(analysis, "load_market_truth", lambda *a, **kw: {"status": "UNAVAILABLE"})
     monkeypatch.setattr(analysis, "get_kline_engine", object)
     monkeypatch.setattr(analysis, "load_index_stability", lambda *a, **kw: {})
     monkeypatch.setattr(analysis, "compute_scores", lambda **kw: scored)

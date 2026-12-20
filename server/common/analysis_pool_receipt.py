@@ -90,6 +90,31 @@ TURNOVER_DIRECT_FORMULA = "EASTMONEY_PUSH2HIS_F61_PERCENT"
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
 ANALYSIS_POOL_PUBLISHER_TASK_TYPES = frozenset({"analysis_fast"})
 PREMARKET_POOL_TASK = "strategy_external_overlay"
+DEFAULT_RECOMMEND_TOP_N = 8
+MIN_RECOMMEND_TOP_N = 5
+MAX_RECOMMEND_TOP_N = 80
+_ANALYSIS_FINGERPRINT_FILES = (
+    "server/engine/market_truth.py",
+    "server/engine/strategy_four_lanes.py",
+    "biz/analysis/sync_analysis_fast.py",
+    "tools/run_ai_recommendation_premarket.py",
+)
+
+
+def analysis_scoring_fingerprint(script_args: str = "", *, root: Any = None) -> str:
+    """Content digest of scoring code + args so unrelated repo commits do not force re-runs."""
+    from pathlib import Path
+
+    repo_root = Path(root) if root is not None else Path(__file__).resolve().parents[2]
+    h = hashlib.sha256()
+    h.update(f"args={str(script_args or '').strip()}\n".encode("utf-8"))
+    for rel in _ANALYSIS_FINGERPRINT_FILES:
+        p = repo_root / rel
+        h.update(f"file={rel}\n".encode("utf-8"))
+        if p.is_file():
+            h.update(p.read_bytes())
+        h.update(b"\n")
+    return h.hexdigest()
 ANALYSIS_SCORE_PUBLICATION_TASK_TYPES = ANALYSIS_POOL_PUBLISHER_TASK_TYPES | {PREMARKET_POOL_TASK}
 FROZEN_INITIAL_ANNOUNCEMENT_SCHEMA = "probiga.frozen-initial-announcement-source.v1"
 
@@ -1188,6 +1213,7 @@ def build_preliminary_upper_subject_receipt(
     min_score: Any,
     candidates: Iterable[Mapping[str, Any]],
     analysis_snapshot: Mapping[str, Any] | None = None,
+    top_n: int = DEFAULT_RECOMMEND_TOP_N,
 ) -> dict[str, Any]:
     """Seal the ordered pre-upper top-80 used as the MyQuant subject."""
 
@@ -1241,8 +1267,11 @@ def build_preliminary_upper_subject_receipt(
                 if field != "stock_code"
             },
         })
-    if len(ranked) > 80:
-        raise ValueError("preliminary upper subject exceeds 80 stocks")
+    top_n_int = int(top_n)
+    if not 1 <= top_n_int <= MAX_RECOMMEND_TOP_N:
+        raise ValueError(f"preliminary upper subject top_n out of range: {top_n_int}")
+    if len(ranked) > top_n_int:
+        raise ValueError(f"preliminary upper subject exceeds {top_n_int} stocks")
     if any(
         re.fullmatch(
             r"[0-9a-f]{64}",
@@ -1333,7 +1362,7 @@ def build_preliminary_upper_subject_receipt(
         "decision_at": decision.isoformat(timespec="seconds"),
         "build_sha": build,
         "model_version": model,
-        "top_n": 80,
+        "top_n": top_n_int,
         "min_score": _canonical_scalar(min_score),
         "ordered_stock_codes": ordered_codes,
         "code_set_sha256": code_set_sha256,
@@ -1368,10 +1397,11 @@ def validate_preliminary_upper_subject_receipt(
         "receipt_sha256",
     }
     observed_keys = set(value)
+    observed_top_n = value.get("top_n")
     if frozenset(observed_keys) not in {
         frozenset(expected_keys),
         frozenset(expected_keys | {"analysis_snapshot"}),
-    } or value.get("top_n") != 80:
+    } or type(observed_top_n) is not int or not 1 <= observed_top_n <= MAX_RECOMMEND_TOP_N:
         raise ValueError("preliminary upper subject receipt contract differs")
     candidates = value.get("ranked_candidates")
     if not isinstance(candidates, list):
@@ -1388,6 +1418,7 @@ def validate_preliminary_upper_subject_receipt(
             if "analysis_snapshot" in value
             else None
         ),
+        top_n=observed_top_n,
     )
     if dict(value) != rebuilt:
         raise ValueError("preliminary upper subject receipt hash/content differs")

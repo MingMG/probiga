@@ -14430,7 +14430,7 @@
         var minScore = (scoreInput && scoreInput.value) ? parseInt(scoreInput.value) : 50;
         var tradeDate = recommendationDateValue() || currentDateValue();
         var executionTime = localDateTimeString(new Date());
-        fetch('/api/hot-data/recommended-stocks/run?min_score=' + minScore + '&top_n=80&strict_prev_trade_day=true&execution_time=' + encodeURIComponent(executionTime) + '&min_kline_coverage=0.80&auto_repair_missing_kline=false&refresh_realtime=false&date_policy=previous_complete', { method: 'POST' })
+        fetch('/api/hot-data/recommended-stocks/run?min_score=' + minScore + '&top_n=8&strict_prev_trade_day=true&execution_time=' + encodeURIComponent(executionTime) + '&min_kline_coverage=0.80&auto_repair_missing_kline=false&refresh_realtime=false&date_policy=previous_complete', { method: 'POST' })
             .then(function(r) { return r.json(); })
             .then(function(res) {
                 if (res.status === 'protected' || res.status === 'error') {

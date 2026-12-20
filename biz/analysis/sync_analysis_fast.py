@@ -88,7 +88,10 @@ from server.common.authoritative_market_clock import (
 from server.common.analysis_pool_receipt import (
     ANALYSIS_POOL_PUBLISHER_TASK_TYPES,
     ANALYSIS_SCORE_PUBLICATION_TASK_TYPES,
+    DEFAULT_RECOMMEND_TOP_N,
+    MAX_RECOMMEND_TOP_N,
     PREMARKET_POOL_TASK,
+    analysis_scoring_fingerprint,
     build_publication_receipt,
     build_score_snapshot,
     build_preliminary_analysis_snapshot,
@@ -106,6 +109,12 @@ from server.common.analysis_pool_receipt import (
     validate_preliminary_upper_subject_receipt,
     validate_upper_limit_evidence,
 )
+from server.engine.market_truth import (
+    compute_market_mood_score,
+    evaluate_recommend_action_policy,
+    load_market_truth,
+    price_limit_threshold_pct,
+)
 from server.common.turnover_snapshot import load_verified_turnover_evidence
 from server.common.upper_limit_snapshot import (
     load_latest_preliminary_analysis_receipt,
@@ -119,17 +128,8 @@ from biz.analysis.formal_scoring_checkpoints import (
     checkpoint_factor_frame, checkpoint_stock_factor_frame, formal_factor_generation_sha256,
     stock_factor_input_hashes,
 )
-from biz.analysis.intraday_reversal import load_index_stability, load_intraday_evidence
-from biz.analysis.tactical_market import (
-    MODE_DEFENSIVE,
-    MODE_PANIC_REBOUND,
-    MODE_SPECULATIVE,
-    attach_daily_tactical_features,
-    attach_intraday_tactical_features,
-    load_tactical_context,
-    market_snapshot,
-    tactical_candidate_codes,
-)
+from biz.analysis.intraday_reversal import load_index_stability
+from server.engine.strategy_four_lanes import score_four_lanes_frame
 
 logger = logging.getLogger(__name__)
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -410,7 +410,9 @@ def _analysis_execution_lock(engine: Engine, trade_date: str):
         connection.close()
 
 
-MODEL_VERSION = "ai-rec-v3-tactical-v4"
+MODEL_VERSION = "ai-rec-v4-unified-4cat"
+
+RECOMMEND_CATEGORIES: tuple[str, ...] = ("short_term", "swing", "main_wave", "mainline")
 
 STRATEGY_PROFILES: dict[str, dict[str, Any]] = {
     "ultra_short": {
@@ -426,9 +428,9 @@ STRATEGY_PROFILES: dict[str, dict[str, Any]] = {
     },
     "short_term": {
         "label": "short-term",
-        "min_score": 68.0,
-        "confirm_score": 74.0,
-        "max_holding_days": 10,
+        "min_score": 65.0,
+        "confirm_score": 70.0,
+        "max_holding_days": 5,
         "base_position": 6.0,
         "stop_loss_pct": -5.5,
         "take_profit_1_pct": 8.0,
@@ -437,41 +439,38 @@ STRATEGY_PROFILES: dict[str, dict[str, Any]] = {
     },
     "swing": {
         "label": "swing",
-        "min_score": 66.0,
-        "confirm_score": 72.0,
-        "max_holding_days": 30,
+        "min_score": 64.0,
+        "confirm_score": 70.0,
+        "max_holding_days": 15,
         "base_position": 8.0,
-        "stop_loss_pct": -8.0,
-        "take_profit_1_pct": 15.0,
-        "take_profit_2_pct": 30.0,
+        "stop_loss_pct": -6.0,
+        "take_profit_1_pct": 12.0,
+        "take_profit_2_pct": 22.0,
         "cooldown_days": 10,
     },
     "main_wave": {
         "label": "main-wave",
-        "min_score": 70.0,
-        "confirm_score": 74.0,
-        "max_holding_days": 60,
+        "min_score": 66.0,
+        "confirm_score": 72.0,
+        "max_holding_days": 30,
         "base_position": 7.0,
-        "stop_loss_pct": -10.0,
-        "take_profit_1_pct": 35.0,
-        "take_profit_2_pct": 80.0,
+        "stop_loss_pct": -7.0,
+        "take_profit_1_pct": 20.0,
+        "take_profit_2_pct": 45.0,
         "cooldown_days": 15,
     },
+    "mainline": {
+        "label": "mainline",
+        "min_score": 65.0,
+        "confirm_score": 71.0,
+        "max_holding_days": 15,
+        "base_position": 8.0,
+        "stop_loss_pct": -6.0,
+        "take_profit_1_pct": 15.0,
+        "take_profit_2_pct": 30.0,
+        "cooldown_days": 10,
+    },
 }
-
-EVIDENCE_RANKING_WEIGHTS = {
-    "entry_score": 0.35,
-    "final_trade_score": 0.25,
-    "long_term_score": 0.15,
-    "risk_reward_score": 0.15,
-    "sector_rotation_score": 0.05,
-    "event_score": 0.05,
-}
-EVIDENCE_MIN_ENTRY_SCORE = 45.0
-EVIDENCE_MIN_FINAL_TRADE_SCORE = 60.0
-EVIDENCE_MIN_RISK_REWARD = 1.0
-EVIDENCE_MIN_TURNOVER_PCT = 3.0
-EVIDENCE_MIN_AMOUNT_PERCENTILE = 60.0
 
 
 def clamp_score(value: float | int | None, low: float = 0.0, high: float = 100.0) -> float:
@@ -692,9 +691,6 @@ def choose_recommend_status(
         return "SUSPENDED", "综合评分未达到推荐阈值"
     if amount < 30_000_000:
         return "SUSPENDED", "成交额偏低，流动性不足"
-    limit_cap = 19.5 if code.startswith(("300", "301", "688")) else 9.5
-    if change_pct >= limit_cap:
-        return "SUSPENDED", "当日涨幅触及涨停或过高，避免追高接盘"
     return "ALLOW", "基础评分通过，仍需盘中量价确认"
 
 
@@ -2119,12 +2115,6 @@ def _load_kline_features_from_snapshot(
         }
         for day, group in market_rows.groupby("trade_date", sort=True)
     ]
-    previous_date = date.fromisoformat(daily_window["sessions"][-2])
-    previous_market = df[df["trade_date"] == previous_date]
-    if not previous_market.empty:
-        result.attrs["tactical_previous_market"] = market_snapshot(
-            previous_market, previous_date.isoformat(),
-        )
     _emit_progress(
         progress_callback,
         stage="load_kline_done",
@@ -2965,16 +2955,7 @@ def merge_event_features(notices: pd.DataFrame, news: pd.DataFrame) -> pd.DataFr
     return out
 
 
-def compute_market_mood(kline: pd.DataFrame) -> float:
-    change = pd.to_numeric(kline.get("change_pct"), errors="coerce")
-    if change.empty or change.notna().sum() == 0:
-        return 50.0
-    advance_ratio = float((change > 0).mean())
-    limit_up_ratio = float((change >= 9.7).mean())
-    limit_down_ratio = float((change <= -9.7).mean())
-    avg_change = float(change.mean())
-    score = 50 + (advance_ratio - 0.5) * 70 + avg_change * 4 + (limit_up_ratio - limit_down_ratio) * 120
-    return clamp_score(score)
+# Market mood is computed exclusively in server.engine.market_truth.compute_market_mood_score.
 
 
 def _table_exists(engine: Engine, table_name: str) -> bool:
@@ -3454,21 +3435,15 @@ def _strategy_score(row: dict[str, Any], strategy: str) -> float:
         return _safe_number(row.get("swing_score"), 0.0)
     if strategy == "main_wave":
         return _safe_number(row.get("main_wave_score"), 0.0)
+    if strategy == "mainline":
+        return _safe_number(row.get("ai_score"), 0.0)
     return _safe_number(row.get("short_term_score"), 0.0)
 
 
 def select_primary_strategy(row: dict[str, Any]) -> str:
-    mode = str(row.get("market_mode") or "").upper()
-    if mode == MODE_DEFENSIVE:
-        return "swing"
-    if (
-        mode in {MODE_PANIC_REBOUND, MODE_SPECULATIVE}
-        and bool(row.get("tactical_candidate"))
-    ):
-        return "ultra_short"
     if str(row.get("main_wave_signal") or "").upper() in {"REDUCE", "SELL_ALERT"}:
         return "main_wave"
-    scores = {name: _strategy_score(row, name) for name in STRATEGY_PROFILES}
+    scores = {name: _strategy_score(row, name) for name in RECOMMEND_CATEGORIES}
     qualified = {
         name: score
         for name, score in scores.items()
@@ -3479,25 +3454,20 @@ def select_primary_strategy(row: dict[str, Any]) -> str:
 
 
 def _position_weight(row: dict[str, Any], strategy: str, status: str) -> float:
-    profile = STRATEGY_PROFILES[strategy]
-    score = _safe_number(row.get("final_trade_score"), _strategy_score(row, strategy))
-    weight = float(profile["base_position"]) + max(0.0, score - float(profile["min_score"])) * 0.16
-    mood = _safe_number(row.get("market_mood_score"), 50.0)
+    """Apply single-place market_truth single_stock_cap_pct (no duplicate mood penalty)."""
+    action_level = str(row.get("action_level") or "EXECUTABLE").upper()
+    single_cap = _safe_number(row.get("single_stock_cap_pct"), 12.0)
+    if action_level == "WATCH_ONLY" or single_cap <= 0:
+        return 0.0
+    profile = STRATEGY_PROFILES.get(strategy, STRATEGY_PROFILES["short_term"])
+    score = _strategy_score(row, strategy)
+    weight = float(profile["base_position"]) + max(0.0, score - float(profile["min_score"])) * 0.14
     risk_level = str(row.get("event_risk_level") or "LOW").upper()
     if status not in {"CONFIRM", "BUY_READY"}:
-        weight *= 0.55
-    if mood < 35:
         weight *= 0.60
-    elif mood > 65:
-        weight *= 1.12
     if risk_level == "MEDIUM":
         weight *= 0.75
-    if str(row.get("market_mode") or "").upper() in {
-        MODE_PANIC_REBOUND,
-        MODE_SPECULATIVE,
-    }:
-        weight = min(weight, 5.0 if status in {"CONFIRM", "BUY_READY"} else 3.0)
-    return round(max(1.0, min(12.0, weight)), 2)
+    return round(max(1.0, min(float(single_cap), weight)), 2)
 
 
 def _parse_date_value(value: Any) -> date | None:
@@ -3628,13 +3598,21 @@ def build_strategy_trade_plan(row: dict[str, Any], strategy: str) -> dict[str, A
         entry_low, entry_high = entry_high * 0.985, entry_low * 1.005
 
     ref_price = (entry_low + entry_high) / 2.0
-    stop_loss = ref_price * (1.0 + float(profile["stop_loss_pct"]) / 100.0)
+    # Per-stock stop-loss anchored to individual technical support (not a flat strategy constant).
+    vol20 = max(1.2, min(6.5, _safe_number(row.get("volatility_20"), 2.5)))
+    low_20 = _first_price(row.get("low_20"), default=0.0)
+    support_anchor = _first_price(ma20, ma10, low_20, default=ref_price * 0.94)
+    tech_stop = min(ref_price * 0.98, max(ref_price * 0.88, support_anchor * 0.985))
+    profile_stop = ref_price * (1.0 + float(profile["stop_loss_pct"]) / 100.0)
+    stop_loss = max(profile_stop, tech_stop) if 0 < tech_stop < ref_price else profile_stop
     if strategy == "main_wave":
         trend_stop = _first_price(row.get("trend_stop_price"), ma20 * 0.97, default=stop_loss)
         if 0 < trend_stop < ref_price:
             stop_loss = max(stop_loss, trend_stop)
-    take_profit_1 = ref_price * (1.0 + float(profile["take_profit_1_pct"]) / 100.0)
-    take_profit_2 = ref_price * (1.0 + float(profile["take_profit_2_pct"]) / 100.0)
+    # Per-stock target scaled by individual volatility/upside headroom so risk_reward_ratio differentiates stocks.
+    upside_1_pct = max(float(profile["take_profit_1_pct"]) * 0.65, min(float(profile["take_profit_1_pct"]) * 1.45, vol20 * 3.2))
+    take_profit_1 = ref_price * (1.0 + upside_1_pct / 100.0)
+    take_profit_2 = max(take_profit_1 * 1.06, ref_price * (1.0 + float(profile["take_profit_2_pct"]) / 100.0))
     risk_reward_ratio = (
         (take_profit_1 - ref_price) / (ref_price - stop_loss)
         if 0 < stop_loss < ref_price
@@ -3686,52 +3664,34 @@ def build_strategy_trade_plan(row: dict[str, Any], strategy: str) -> dict[str, A
             or "leader breaks, follower loses prior-day low, or sector weakens"
         )
 
+    action_level = str(row.get("action_level") or "EXECUTABLE").upper()
+    action_label = str(row.get("action_label") or "可执行")
+    pos_cap = int(_safe_number(row.get("position_cap_pct"), 60.0))
+    single_cap = int(_safe_number(row.get("single_stock_cap_pct"), 15.0))
+    action_tag = f"[行动级别:{action_label} | 总仓位≤{pos_cap}% | 单票≤{single_cap}%]"
+
     blockers: list[str] = []
-    if market_mode == MODE_DEFENSIVE:
-        status = "BLOCK"
-        blockers.append("防守模式禁止新开仓")
-    elif (
-        tactical_candidate
-        and market_mode in {MODE_PANIC_REBOUND, MODE_SPECULATIVE}
-    ):
-        status = "WATCH"
-        blockers.append(
-            f"{tactical_role or '战术候选'}等待次日盘中触发，不允许按收盘价追入"
-        )
-    elif strategy == "main_wave" and main_wave_signal in {"SELL_ALERT", "REDUCE"}:
+    # Single-place market policy: never BLOCK the whole market on defensive days.
+    # Cooldown only restricts recent failed samples (failure_penalty_score < 60), never winning leaders.
+    failed_cooldown_active = cooldown_days_left > 0 and not cooldown_bypassed and failure_penalty_score < 60.0
+    if strategy == "main_wave" and main_wave_signal in {"SELL_ALERT", "REDUCE"}:
         status = "SELL_ALERT"
         blockers.append(main_wave_reason or "main-wave risk signal triggered")
     elif base_status == "BLOCK" or event_risk == "CRITICAL":
         status = "BLOCK"
-        blockers.append("blocked by base recommendation gate")
-    elif strategy != "main_wave" and expected_return_pct < 5.0:
-        status = "BLOCK"
-        blockers.append(f"expected upside {expected_return_pct:.1f}% is below 5% threshold")
+        blockers.append("blocked by individual hard risk gate")
+    elif action_level == "WATCH_ONLY":
+        status = "WATCH"
+        blockers.append(f"{action_tag} 连续极端弱市仅观察，不主动开仓")
     elif base_status != "ALLOW":
-        if strategy == "main_wave" and main_wave_score >= float(profile["min_score"]) and event_risk == "LOW":
-            status = "WATCH"
-            blockers.append(f"base status is {base_status}; main-wave candidate should wait for tradable pullback")
-        else:
-            status = "WATCH"
-            blockers.append(f"base status is {base_status}")
-    elif entry_score < 45.0:
         status = "WATCH"
-        blockers.append(f"entry score {entry_score:.1f} is weak; good stock but poor buy point")
-    elif cooldown_days_left > 0 and not cooldown_bypassed:
+        blockers.append(f"base status is {base_status}")
+    elif failed_cooldown_active:
         status = "WATCH"
-        blockers.append(f"cooldown active for {cooldown_days_left} more days")
-    elif change_pct >= 9.7:
-        status = "WATCH"
-        blockers.append("near daily limit-up; wait for tradable pullback")
+        blockers.append(f"recent failed sample cooldown active for {cooldown_days_left} more days")
     elif amount < 50_000_000:
         status = "WATCH"
         blockers.append("liquidity is below intraday trading threshold")
-    elif mood < 30 and strategy != "swing":
-        status = "WATCH"
-        blockers.append("market mood is weak")
-    elif heat_overload_score < 50.0:
-        status = "WATCH"
-        blockers.append("heat overload is high; avoid becoming exit liquidity")
     elif confidence_score < 45.0:
         status = "WATCH"
         blockers.append("recent recommendation score is unstable")
@@ -3741,33 +3701,31 @@ def build_strategy_trade_plan(row: dict[str, Any], strategy: str) -> dict[str, A
     elif (
         strategy == "main_wave"
         and main_wave_signal == "BUY_READY"
-        and main_wave_score >= float(profile["confirm_score"])
+        and score >= float(profile["confirm_score"])
         and trend_hold_score >= 58.0
     ):
         status = "BUY_READY"
-    elif final_trade_score >= float(profile["confirm_score"]) and entry_score >= 55.0:
+    elif (
+        score >= float(profile["confirm_score"])
+        or (action_level == "TRIAL_REPAIR" and score >= float(profile["min_score"]))
+    ):
         status = "CONFIRM"
     else:
         status = "WATCH"
-        blockers.append("final trade score or entry score has not reached confirm threshold")
+        blockers.append(f"{strategy} score {score:.1f} below confirm threshold {float(profile['confirm_score']):.1f}")
 
-    if tactical_candidate:
+    if status == "BUY_READY":
         reason = (
-            f"{market_mode} {tactical_role or '战术候选'}："
-            f"{tactical_trigger or '等待次日盘中确认'}"
-        )
-    elif status == "BUY_READY":
-        reason = (
-            f"main-wave buy ready: score {main_wave_score:.1f}, hold {trend_hold_score:.1f}; "
+            f"{action_tag} main-wave buy ready: score {score:.1f}, hold {trend_hold_score:.1f}; "
             f"{main_wave_reason or 'wait for pullback/volume confirmation'}"
         )
     elif status == "CONFIRM":
         reason = (
-            f"{strategy} final {final_trade_score:.1f} confirms candidate "
-            f"(quality {quality_score:.1f}, entry {entry_score:.1f}); wait for intraday trigger"
+            f"{action_tag} {strategy} score {score:.1f} confirms candidate "
+            f"(quality {quality_score:.1f}, rr {risk_reward_ratio or 0:.2f}); wait for intraday trigger"
         )
     else:
-        reason = "; ".join(blockers) if blockers else f"{strategy} candidate needs confirmation"
+        reason = f"{action_tag} " + ("; ".join(blockers) if blockers else f"{strategy} candidate needs confirmation")
 
     sell_rules = [
         f"stop loss below {abs(float(profile['stop_loss_pct'])):.1f}%",
@@ -3887,12 +3845,13 @@ def add_strategy_signals(
     out["expected_return_score"] = _round_score(_series_score(out["expected_return_pct"], 5.0, 20.0, default=45.0))
 
     fused_rank = _numeric_col(out, "fused_rank")
-    heat_score = pd.Series(60.0, index=out.index)
-    heat_score = heat_score.mask((fused_rank > 0) & (fused_rank <= 5), 45.0)
-    heat_score = heat_score.mask((fused_rank > 5) & (fused_rank <= 10), 55.0)
-    heat_score = heat_score.mask((fused_rank > 10) & (fused_rank <= 30), 85.0)
-    heat_score = heat_score.mask((fused_rank > 30) & (fused_rank <= 60), 75.0)
-    heat_score = heat_score.mask((fused_rank > 60) & (fused_rank <= 100), 68.0)
+    # Reward genuine leader visibility for short-term/mainline instead of penalizing Top-5 leaders.
+    heat_score = pd.Series(50.0, index=out.index)
+    heat_score = heat_score.mask((fused_rank > 0) & (fused_rank <= 5), 90.0)
+    heat_score = heat_score.mask((fused_rank > 5) & (fused_rank <= 15), 82.0)
+    heat_score = heat_score.mask((fused_rank > 15) & (fused_rank <= 30), 72.0)
+    heat_score = heat_score.mask((fused_rank > 30) & (fused_rank <= 60), 64.0)
+    heat_score = heat_score.mask((fused_rank > 60) & (fused_rank <= 100), 58.0)
     out["heat_overload_score"] = _round_score(heat_score)
 
     out["confidence_score"] = _numeric_col(out, "confidence_score", 62.0).fillna(62.0).clip(35, 100).round(1)
@@ -4068,6 +4027,7 @@ def compute_scores(
     tactical_context: Mapping[str, Any] | None = None,
     intraday_evidence: pd.DataFrame | None = None,
     index_stability: Mapping[str, Any] | None = None,
+    action_policy: Mapping[str, Any] | None = None,
 ) -> pd.DataFrame:
     flow = _ensure_columns(flow, {
         "main_net_inflow": np.nan,
@@ -4308,42 +4268,22 @@ def compute_scores(
         reasons.append(reason)
     df["recommend_status"] = statuses
     df["recommend_reason"] = reasons
-    if tactical_context is not None:
-        df = attach_daily_tactical_features(
-            df, context=tactical_context
-        )
-        df = attach_intraday_tactical_features(
-            df,
-            intraday=intraday_evidence,
-            index_stability=index_stability,
-        )
-        tactical_mask = (
-            df["tactical_candidate"].fillna(False).astype(bool)
-            & df["market_mode"].astype(str).str.upper().isin(
-                {MODE_PANIC_REBOUND, MODE_SPECULATIVE}
-            )
-        )
-        hard_risk = (
-            df.get("event_risk_level", pd.Series("LOW", index=df.index))
-            .fillna("LOW").astype(str).str.upper().eq("CRITICAL")
-            | df.get("short_name", pd.Series("", index=df.index))
-            .fillna("").astype(str)
-            .apply(lambda value: "ST" in value.upper() or "退" in value)
-        )
-        tactical_safe = tactical_mask & ~hard_risk
-        blocked_status = (
-            df["recommend_status"].fillna("BLOCK").astype(str).str.upper()
-            == "BLOCK"
-        )
-        df.loc[tactical_safe & blocked_status, "recommend_status"] = "SUSPENDED"
-        df.loc[tactical_safe & blocked_status, "recommend_reason"] = (
-            "短线行情路由：旧趋势/长期评分不阻断战术观察池，"
-            "等待次日盘中确认"
-        )
-        df.loc[tactical_safe, "main_wave_signal"] = "NOT_APPLICABLE_TACTICAL"
-        df.loc[tactical_safe, "main_wave_reason"] = (
-            "当前市场按短线/恐慌修复路由，主升浪信号不参与本次决策"
-        )
+    policy = dict(action_policy) if isinstance(action_policy, Mapping) else {
+        "action_level": "LIGHT_TRIAL" if float(market_mood_score) < 38.0 else ("TRIAL" if float(market_mood_score) < 52.0 else "EXECUTABLE"),
+        "action_label": "轻仓试错（防守）" if float(market_mood_score) < 38.0 else ("谨慎试错" if float(market_mood_score) < 52.0 else "可执行"),
+        "position_cap_pct": 15 if float(market_mood_score) < 38.0 else (35 if float(market_mood_score) < 52.0 else 60),
+        "single_stock_cap_pct": 5 if float(market_mood_score) < 38.0 else (10 if float(market_mood_score) < 52.0 else 15),
+        "cycle": "EBB" if float(market_mood_score) < 38.0 else "START",
+        "cycle_label": "退潮防守期" if float(market_mood_score) < 38.0 else "启动修复期",
+        "is_defensive": float(market_mood_score) < 38.0,
+    }
+    df["action_level"] = str(policy.get("action_level") or "EXECUTABLE")
+    df["action_label"] = str(policy.get("action_label") or "可执行")
+    df["position_cap_pct"] = int(policy.get("position_cap_pct") if policy.get("position_cap_pct") is not None else 60)
+    df["single_stock_cap_pct"] = int(policy.get("single_stock_cap_pct") if policy.get("single_stock_cap_pct") is not None else 15)
+    df["sentiment_cycle"] = str(policy.get("cycle") or "")
+    df["sentiment_cycle_label"] = str(policy.get("cycle_label") or "")
+    df["is_defensive_regime"] = bool(policy.get("is_defensive"))
     df = add_strategy_signals(df, confidence=confidence, rec_history=rec_history, failures=failures)
     return df
 
@@ -4575,133 +4515,112 @@ def build_analysis_rows(df: pd.DataFrame, trade_date: str) -> list[dict[str, Any
     return rows
 
 
-def build_recommendation_rows(df: pd.DataFrame, trade_date: str, top_n: int, min_score: float) -> list[dict[str, Any]]:
+def build_recommendation_rows(
+    df: pd.DataFrame,
+    trade_date: str,
+    top_n: int = DEFAULT_RECOMMEND_TOP_N,
+    min_score: float = 62.0,
+    *,
+    action_policy: Mapping[str, Any] | None = None,
+    mainline_code_to_name: Mapping[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Map unified ``strategy_four_lanes.score_four_lanes_frame`` picks to ``st_recommended_stocks`` rows.
+
+    Does NOT perform any independent stock selection or anti-leader scoring: all 4-lane
+    scoring and slot allocation come exclusively from ``strategy_four_lanes``.
+    """
     df = df.copy()
+    if df.empty:
+        return []
     stock_code_series = df["stock_code"].astype(str).str.strip().str.zfill(6)
-    main_wave_signal_series = (
-        df["main_wave_signal"].fillna("").astype(str)
-        if "main_wave_signal" in df.columns
-        else pd.Series("", index=df.index)
-    )
+    df["stock_code"] = stock_code_series
     recommend_status_series = (
         df["recommend_status"].fillna("BLOCK").astype(str).str.upper()
     )
     event_risk_series = (
-        df["event_risk_level"].fillna("DATA_BLOCKED").astype(str).str.upper()
+        df["event_risk_level"].fillna("LOW").astype(str).str.upper()
     )
     signal_status_series = (
-        df["signal_status"].fillna("BLOCK").astype(str).str.upper()
+        df["signal_status"].fillna("WATCH").astype(str).str.upper()
     )
-    market_mode_series = (
-        df["market_mode"].fillna("").astype(str).str.upper()
-        if "market_mode" in df.columns
+    main_wave_signal_series = (
+        df["main_wave_signal"].fillna("").astype(str).str.upper()
+        if "main_wave_signal" in df.columns
         else pd.Series("", index=df.index)
     )
-    tactical_candidate_series = (
-        df["tactical_candidate"].fillna(False).astype(bool)
-        if "tactical_candidate" in df.columns
-        else pd.Series(False, index=df.index)
+    dq_score_series = _numeric_col(df, "data_quality_score", 100.0).fillna(100.0)
+    dq_flags_series = (
+        df["data_quality_flags"].fillna("[]").astype(str)
+        if "data_quality_flags" in df.columns
+        else pd.Series("[]", index=df.index)
     )
-    tactical_score_series = (
-        _numeric_col(df, "intraday_tactical_score", 0.0)
-        if "intraday_tactical_score" in df.columns
-        else _numeric_col(df, "tactical_score", 0.0)
+    has_blocking_dq = dq_flags_series.str.contains(
+        "missing_flow|stale_flow|missing_finance|pit_finance_data_blocked|pit_event_data_blocked|pit_industry_data_blocked",
+        regex=True,
     )
-    df["tactical_score"] = tactical_score_series
-    # Build the ranking from factors with non-negative out-of-sample IC in the
-    # settled recommendation history.  Main-wave and raw technical strength
-    # are deliberately excluded: both were negatively related to subsequent
-    # 3/5/10-session returns and would promote crowded entries.
-    risk_reward_ratio = df.apply(_planned_risk_reward_ratio, axis=1)
-    risk_reward_ratio = pd.to_numeric(
-        risk_reward_ratio, errors="coerce"
-    ).fillna(0.0)
-    df["risk_reward_ratio"] = risk_reward_ratio
-    risk_reward_score = (risk_reward_ratio / 3.0 * 100.0).clip(0.0, 100.0)
-    amount_percentile = (
-        _numeric_col(df, "amount", 0.0).rank(pct=True, method="average") * 100.0
-    )
-    turnover_pct = _numeric_col(df, "turnover_ratio", 0.0)
-    evidence_ranking_score = sum(
-        _numeric_col(df, column, 0.0) * float(weight)
-        for column, weight in EVIDENCE_RANKING_WEIGHTS.items()
-        if column != "risk_reward_score"
-    ) + risk_reward_score * float(
-        EVIDENCE_RANKING_WEIGHTS["risk_reward_score"]
-    )
-    tactical_mode = market_mode_series.isin(
-        {MODE_PANIC_REBOUND, MODE_SPECULATIVE}
-    )
-    intraday_confirmation = (
-        (_numeric_col(df, "minute_rows", 0.0) > 0)
-        | _numeric_col(df, "minute_rebound_from_low_pct", 0.0).gt(0)
-    ).astype(float) * 12.0
-    ranking_score = evidence_ranking_score.where(
-        ~tactical_candidate_series,
-        evidence_ranking_score * 0.40
-        + tactical_score_series * 0.60
-        + intraday_confirmation
-        + 5.0,
-    ).clip(0.0, 120.0)
-    df["ranking_score"] = ranking_score
-    # The recommendation table is also the ranked observation ledger. Keep
-    # soft-risk rows visible for evaluation, but do not fill the top-N quota
-    # with candidates that fail the validated entry, swing and evidence gates.
-    ranked_observation_candidate = (
-        recommend_status_series.isin({"ALLOW", "SUSPENDED"})
-        & (_numeric_col(df, "entry_score", 0.0) >= EVIDENCE_MIN_ENTRY_SCORE)
-        & (
-            _numeric_col(df, "final_trade_score", 0.0)
-            >= EVIDENCE_MIN_FINAL_TRADE_SCORE
-        )
-        & (risk_reward_ratio >= EVIDENCE_MIN_RISK_REWARD)
-        & (turnover_pct >= EVIDENCE_MIN_TURNOVER_PCT)
-        & (amount_percentile >= EVIDENCE_MIN_AMOUNT_PERCENTILE)
-        & (evidence_ranking_score >= float(min_score))
-    )
-    tactical_observation_candidate = (
-        tactical_candidate_series
-        & tactical_mode
-        & (tactical_score_series >= 65.0)
-        & (pd.to_numeric(df.get("amount"), errors="coerce").fillna(0.0) >= 80_000_000)
-    )
-    eligible = df[
-        (
-            ranked_observation_candidate | tactical_observation_candidate
-        )
-        & (recommend_status_series != "BLOCK")
+
+    # Pre-filter formal publication/DQ/event-risk exclusions before delegating to the single 4-lane engine.
+    eligible_gate = (
+        (recommend_status_series != "BLOCK")
         & (signal_status_series != "BLOCK")
-        & (
-            ~main_wave_signal_series.isin(["REDUCE", "SELL_ALERT"])
-            | tactical_candidate_series
-        )
-        & (event_risk_series != "CRITICAL")
-        & (stock_code_series.str.match(r"^(0|3|6)"))
-    ].copy()
-    eligible["ranking_score"] = ranking_score.loc[eligible.index]
-    eligible["stock_code"] = (
-        eligible["stock_code"].astype(str).str.strip().str.zfill(6)
+        & ~event_risk_series.isin(["CRITICAL", "HIGH"])
+        & ~has_blocking_dq
+        & (dq_score_series >= 70.0)
+        & ~main_wave_signal_series.isin(["SELL_ALERT"])
     )
-    eligible = eligible.sort_values(
-        [
-            "ranking_score",
-            "tactical_score",
-            "entry_score",
-            "final_trade_score",
-            "risk_reward_ratio",
-            "stock_code",
-        ],
-        ascending=[False, False, False, False, False, True],
-        kind="mergesort",
-    ).head(int(top_n))
+    gate_df = df.loc[eligible_gate].copy()
+    if gate_df.empty:
+        return []
+
+    if "main_net_inflow_5d" in gate_df.columns and "flow_5d" not in gate_df.columns:
+        gate_df["flow_5d"] = gate_df["main_net_inflow_5d"]
+    if "main_net_inflow_20d" in gate_df.columns and "flow_20d" not in gate_df.columns:
+        gate_df["flow_20d"] = gate_df["main_net_inflow_20d"]
+
+    first = gate_df.iloc[0]
+    eff_policy: dict[str, Any] = dict(action_policy) if isinstance(action_policy, Mapping) else {
+        "action_level": str(first.get("action_level") or "EXECUTABLE"),
+        "action_label": str(first.get("action_label") or "可执行"),
+        "position_cap_pct": int(_safe_number(first.get("position_cap_pct"), 60.0)),
+        "single_stock_cap_pct": int(_safe_number(first.get("single_stock_cap_pct"), 15.0)),
+        "cycle": str(first.get("sentiment_cycle") or "START"),
+        "cycle_label": str(first.get("sentiment_cycle_label") or "启动修复期"),
+        "is_defensive": bool(first.get("is_defensive_regime")) if "is_defensive_regime" in gate_df.columns else False,
+        "market_mood_score": float(_safe_number(first.get("market_mood_score"), 50.0)),
+    }
+    scored_lanes = score_four_lanes_frame(
+        gate_df,
+        action_policy=eff_policy,
+        mainline_code_to_name=mainline_code_to_name,
+        trade_date=trade_date,
+        top_n=max(1, int(top_n)),
+    )
+    flat_items = list(scored_lanes.get("flat_items") or [])
+    if not flat_items:
+        return []
+
+    row_by_code = {
+        str(rec.get("stock_code") or "").zfill(6): rec
+        for rec in gate_df.to_dict(orient="records")
+    }
+    single_cap = float(eff_policy.get("single_stock_cap_pct") or 0.0)
+    action_lvl = str(eff_policy.get("action_level") or "EXECUTABLE")
+    action_lbl = str(eff_policy.get("action_label") or "可执行")
+    pos_cap = int(eff_policy.get("position_cap_pct") or 0)
+    cycle_code = str(eff_policy.get("cycle") or "")
+    cycle_lbl = str(eff_policy.get("cycle_label") or "未分类")
 
     rows: list[dict[str, Any]] = []
-    for row in eligible.to_dict(orient="records"):
+    for cand in flat_items:
+        sc = str(cand["stock_code"]).zfill(6)
+        row = dict(row_by_code.get(sc) or {})
+        lane_key = str(cand["lane"])
+        cat_score = round(float(cand["score"]), 1)
         turnover_evidence_json = row.get("turnover_evidence_json")
         if not isinstance(turnover_evidence_json, str) or not turnover_evidence_json:
             turnover_evidence_json = build_turnover_evidence({
                 "status": "DATA_BLOCKED",
-                "stock_code": str(row.get("stock_code") or "").zfill(6),
+                "stock_code": sc,
                 "trade_date": trade_date,
                 "decision_known_at": f"{trade_date} 23:59:59",
                 "source_table": "st_market_field_capture_row",
@@ -4721,16 +4640,14 @@ def build_recommendation_rows(df: pd.DataFrame, trade_date: str, top_n: int, min
         if not isinstance(upper_limit_evidence_json, str) or not upper_limit_evidence_json:
             upper_limit_evidence_json = build_upper_limit_evidence({
                 "status": "DATA_BLOCKED",
-                "stock_code": str(row.get("stock_code") or "").zfill(6),
+                "stock_code": sc,
                 "trade_date": trade_date,
                 "decision_known_at": f"{trade_date} 23:59:59",
                 "source_table": "st_market_field_capture_row",
                 "reason": "DATA_BLOCKED: upper-limit evidence not propagated",
             })
             upper_limit_pass = False
-        chase_risk_status = str(
-            row.get("chase_risk_status") or "DATA_BLOCKED"
-        ).upper()
+        chase_risk_status = str(row.get("chase_risk_status") or "DATA_BLOCKED").upper()
         ordinary_buy_eligible = bool(
             row.get("ordinary_buy_eligible") is True
             or row.get("ordinary_buy_eligible") == 1
@@ -4738,15 +4655,15 @@ def build_recommendation_rows(df: pd.DataFrame, trade_date: str, top_n: int, min
         if not upper_limit_pass:
             chase_risk_status = "DATA_BLOCKED"
             ordinary_buy_eligible = False
-        candidate_recommend_status = str(
-            row.get("recommend_status") or "BLOCK"
-        ).strip().upper()
-        signal_status = str(
-            row.get("signal_status") or "WATCH"
-        ).strip().upper()
-        membership_carry_forward = bool(
-            row.get("industry_previous_session_fallback")
-        )
+        candidate_recommend_status = str(row.get("recommend_status") or "ALLOW").strip().upper()
+        if action_lvl == "WATCH_ONLY":
+            signal_status = "WATCH"
+        elif action_lvl in {"LIGHT_TRIAL", "TRIAL", "TRIAL_REPAIR"}:
+            signal_status = "CONFIRM" if cat_score >= 70.0 else "WATCH"
+        else:
+            signal_status = "BUY_READY" if cat_score >= 78.0 else ("CONFIRM" if cat_score >= 66.0 else "WATCH")
+
+        membership_carry_forward = bool(row.get("industry_previous_session_fallback"))
         four_gate_executable = bool(
             candidate_recommend_status == "ALLOW"
             and signal_status in {"BUY_READY", "CONFIRM"}
@@ -4755,80 +4672,79 @@ def build_recommendation_rows(df: pd.DataFrame, trade_date: str, top_n: int, min
             and not membership_carry_forward
         )
         if not four_gate_executable:
-            # A ranked row can remain visible as a research candidate when
-            # its execution evidence is incomplete, but no legacy consumer
-            # may mistake that row for an ALLOW recommendation.  Persist both
-            # mutable execution gates fail-closed; scheduler activation can
-            # only mirror these hash-bound candidate values.
             candidate_recommend_status = "SUSPENDED"
             ordinary_buy_eligible = False
+
+        pos_weight = 0.0 if action_lvl == "WATCH_ONLY" else round(min(single_cap, max(2.0, single_cap * (0.85 if signal_status in {"BUY_READY", "CONFIRM"} else 0.60))), 2)
         reason = (
-            f"市场{row.get('market_mode_label') or row.get('market_mode') or '未分类'}; "
-            f"{row.get('tactical_intraday_role') or row.get('tactical_daily_role') or ''}; "
-            f"综合{row.get('ai_score'):.1f}: "
-            f"短线{row.get('short_term_score'):.1f}/长线{row.get('long_term_score'):.1f}; "
-            f"{row.get('recommend_reason')}"
+            f"周期:{cycle_lbl} | 行动:{action_lbl}(总仓≤{pos_cap}%) | "
+            f"赛道:{cand['lane_name']}({cat_score:.1f})/{cand.get('sub_strategy_name', '')} | "
+            f"盈亏比 {cand.get('risk_reward_ratio', '-')}:1 | "
+            f"止损 {cand.get('stop_loss_price', '-')}"
         )
-        sources = "fast_eod"
-        if row.get("market_mode"):
-            sources += f"+mode:{row.get('market_mode')}"
-        if row.get("tactical_candidate"):
-            sources += "+tactical"
+        sources = f"four_lanes+act:{action_lvl}+cap:{pos_cap}"
+        if cycle_code:
+            sources += f"+cyc:{cycle_code}"
         if row.get("source_flag") and not pd.isna(row.get("source_flag")):
             sources += f"+hot:{row.get('source_flag')}"
         rows.append({
-            "stock_code": str(row.get("stock_code") or "").zfill(6),
-            "ranking_score": round(float(row.get("ranking_score") or 0), 1),
-            "short_name": str(row.get("short_name") or "")[:20],
-            "ai_score": round(float(row.get("ai_score") or 0), 1),
-            "long_term_score": round(float(row.get("long_term_score") or 0), 1),
-            "short_term_score": round(float(row.get("short_term_score") or 0), 1),
-            "fundamental": round(float(row.get("fundamental_score") or 0), 1),
-            "capital_score": round(float(row.get("capital_score") or 0), 1),
-            "valuation": round(float(row.get("valuation_score") or 0), 1),
-            "technical": round(float(row.get("technical_score") or 0), 1),
+            "stock_code": sc,
+            "ranking_score": cat_score,
+            "short_name": str(cand.get("stock_name") or row.get("short_name") or "")[:20],
+            "ai_score": round(float(cand.get("ai_score") or row.get("ai_score") or cat_score), 1),
+            "long_term_score": round(float(cand.get("long_term_score") or row.get("long_term_score") or 50.0), 1),
+            "short_term_score": round(float(cand.get("short_term_score") or row.get("short_term_score") or 50.0), 1),
+            "fundamental": round(float(cand.get("fundamental_score") or row.get("fundamental_score") or 50.0), 1),
+            "capital_score": round(float(cand.get("capital_score") or row.get("capital_score") or 50.0), 1),
+            "valuation": round(float(cand.get("valuation_score") or row.get("valuation_score") or 50.0), 1),
+            "technical": round(float(cand.get("technical_score") or row.get("technical_score") or 50.0), 1),
             "reason": reason[:500],
             "sources": sources[:100],
             "pick_date": trade_date,
             "recommend_status": candidate_recommend_status,
-            "recommend_reason": str(row.get("recommend_reason") or "")[:500],
+            "recommend_reason": str(row.get("recommend_reason") or cand.get("reason") or "")[:500],
             "candidate_recommend_status": candidate_recommend_status,
             "chase_risk_status": chase_risk_status,
             "ordinary_buy_eligible": 1 if ordinary_buy_eligible else 0,
             "candidate_ordinary_buy_eligible": 1 if ordinary_buy_eligible else 0,
             "event_risk_level": row.get("event_risk_level") or "LOW",
-            "sentiment_score": round(float(row.get("sentiment_score") or 0), 1),
-            "market_mood_score": round(float(row.get("market_mood_score") or 0), 1),
-            "event_score": round(float(row.get("event_score") or 0), 1),
-            "ultra_short_score": round(float(row.get("ultra_short_score") or 0), 1),
-            "swing_score": round(float(row.get("swing_score") or 0), 1),
-            "primary_strategy": row.get("primary_strategy") or "",
-            "strategy_profile": row.get("strategy_profile") or "",
-            "suitable_strategies": row.get("suitable_strategies") or "[]",
+            "sentiment_score": round(float(row.get("sentiment_score") or 50.0), 1),
+            "market_mood_score": round(float(eff_policy.get("market_mood_score") or row.get("market_mood_score") or 50.0), 1),
+            "event_score": round(float(row.get("event_score") or 55.0), 1),
+            "ultra_short_score": round(float(row.get("ultra_short_score") or cand.get("short_term_score") or 50.0), 1),
+            "swing_score": round(float(row.get("swing_score") or cat_score), 1),
+            "primary_strategy": lane_key,
+            "strategy_profile": str(cand.get("sub_strategy") or lane_key),
+            "suitable_strategies": json.dumps([lane_key], ensure_ascii=False),
             "signal_status": signal_status,
-            "signal_reason": str(row.get("signal_reason") or "")[:500],
-            "entry_price_low": _none_if_nan(row.get("entry_price_low")),
-            "entry_price_high": _none_if_nan(row.get("entry_price_high")),
-            "stop_loss_price": _none_if_nan(row.get("stop_loss_price")),
-            "take_profit_1": _none_if_nan(row.get("take_profit_1")),
-            "take_profit_2": _none_if_nan(row.get("take_profit_2")),
-            "risk_reward_ratio": _planned_risk_reward_ratio(row),
-            "position_weight": _none_if_nan(row.get("position_weight")),
-            "max_holding_days": int(row.get("max_holding_days") or 0),
-            "entry_conditions_json": row.get("entry_conditions_json") or "[]",
-            "sell_rules_json": row.get("sell_rules_json") or "[]",
-            "invalidation_reason": str(row.get("invalidation_reason") or "")[:500],
-            "quality_score": round(float(row.get("quality_score") or 0), 1),
-            "entry_score": round(float(row.get("entry_score") or 0), 1),
-            "final_trade_score": round(float(row.get("final_trade_score") or 0), 1),
-            "expected_return_score": round(float(row.get("expected_return_score") or 0), 1),
-            "expected_return_pct": round(float(row.get("expected_return_pct") or 0), 2),
-            "resistance_price": _none_if_nan(row.get("resistance_price")),
-            "heat_overload_score": round(float(row.get("heat_overload_score") or 0), 1),
-            "confidence_score": round(float(row.get("confidence_score") or 0), 1),
-            "sector_rotation_score": round(float(row.get("sector_rotation_score") or 0), 1),
-            "failure_penalty_score": round(float(row.get("failure_penalty_score") or 0), 1),
-            "data_quality_score": round(float(row.get("data_quality_score") or 0), 1),
+            "signal_reason": f"{cand.get('entry_rule', '')} | {cand.get('invalidation_condition', '')}"[:500],
+            "entry_price_low": cand.get("entry_price_low"),
+            "entry_price_high": cand.get("entry_price_high"),
+            "stop_loss_price": cand.get("stop_loss_price"),
+            "take_profit_1": cand.get("take_profit_1"),
+            "take_profit_2": cand.get("take_profit_2"),
+            "risk_reward_ratio": cand.get("risk_reward_ratio"),
+            "position_weight": pos_weight,
+            "max_holding_days": 3 if lane_key == "short_term" else (10 if lane_key == "swing" else 20),
+            "entry_conditions_json": json.dumps([cand.get("entry_rule", "")], ensure_ascii=False),
+            "sell_rules_json": json.dumps([cand.get("hold_rule", ""), cand.get("exit_rule", "")], ensure_ascii=False),
+            "invalidation_reason": str(cand.get("invalidation_condition") or "")[:500],
+            "quality_score": round(float(row.get("quality_score") or cand.get("ai_score") or cat_score), 1),
+            "entry_score": cat_score,
+            "final_trade_score": cat_score,
+            "expected_return_score": round(float(row.get("expected_return_score") or cat_score), 1),
+            "expected_return_pct": round(
+                ((float(cand["take_profit_1"]) / float(cand["close"]) - 1.0) * 100.0)
+                if cand.get("take_profit_1") and cand.get("close") and float(cand["close"]) > 0
+                else 0.0,
+                2,
+            ),
+            "resistance_price": cand.get("take_profit_1"),
+            "heat_overload_score": round(float(row.get("heat_overload_score") or 60.0), 1),
+            "confidence_score": round(float(row.get("confidence_score") or 55.0), 1),
+            "sector_rotation_score": round(float(row.get("sector_rotation_score") or 55.0), 1),
+            "failure_penalty_score": round(float(row.get("failure_penalty_score") or 0.0), 1),
+            "data_quality_score": round(float(row.get("data_quality_score") or 100.0), 1),
             "data_quality_flags": row.get("data_quality_flags") or "[]",
             "cooldown_days_left": int(row.get("cooldown_days_left") or 0),
             "cooldown_until": _none_if_nan(row.get("cooldown_until")),
@@ -5470,9 +5386,9 @@ def _refresh_exact_upper_limit_execution_evidence(
     )
     if (
         decision_at is None
-        or int(top_n) != 80
-        or len(preliminary_codes) != 80
-        or len(set(preliminary_codes)) != 80
+        or not (1 <= int(top_n) <= MAX_RECOMMEND_TOP_N)
+        or len(preliminary_codes) != int(top_n)
+        or len(set(preliminary_codes)) != int(top_n)
         or set(preliminary_bar_roots) != set(preliminary_codes)
         or any(
             re.fullmatch(r"[0-9a-f]{64}", value) is None
@@ -5490,6 +5406,7 @@ def _refresh_exact_upper_limit_execution_evidence(
             model_version=MODEL_VERSION,
             min_score=min_score,
             candidates=preliminary_rec_rows,
+            top_n=int(top_n),
         )
     )
     validate_preliminary_upper_subject_receipt(preliminary_receipt)
@@ -5639,7 +5556,7 @@ def _prepare_batch_outputs(
             )
             analysis_rows = [dict(row) for row in snapshot["analysis_rows"]]
             candidates = pd.DataFrame(snapshot["candidate_rows"])
-            if len(candidates) != 80 or candidates["stock_code"].duplicated().any():
+            if not (1 <= len(candidates) <= MAX_RECOMMEND_TOP_N) or candidates["stock_code"].duplicated().any():
                 raise RuntimeError(
                     "DATA_BLOCKED: task101 preliminary candidate snapshot differs"
                 )
@@ -5982,34 +5899,57 @@ def _prepare_batch_outputs(
         scoped_codes,
     )
     sector = _complete_membership_proof_scope(sector, feature_codes)
-    market_mood_score = compute_market_mood(kline_all)
+    # Single Source of Truth for sentiment cycle, mainlines, mood score, and action policy.
+    action_policy: dict[str, Any] | None = None
+    mainline_code_to_name: dict[str, str] = {}
+    try:
+        mt_snap = load_market_truth(engine, trade_date=trade_date, auto_build=True)
+        if isinstance(mt_snap, Mapping) and mt_snap.get("status") == "READY":
+            if isinstance(mt_snap.get("action_policy"), Mapping):
+                action_policy = dict(mt_snap["action_policy"])
+            else:
+                action_policy = evaluate_recommend_action_policy(
+                    mt_snap.get("metrics") or {},
+                    sentiment=mt_snap.get("sentiment"),
+                    external_gate=mt_snap.get("external_gate"),
+                )
+            for ml in mt_snap.get("mainlines") or []:
+                ml_nm = str(ml.get("name") or "")
+                for grp in ("leaders", "mid_caps", "low_catchups"):
+                    for it in ml.get(grp) or []:
+                        mainline_code_to_name.setdefault(str(it["stock_code"]).zfill(6), ml_nm)
+    except Exception as exc:
+        logger.warning("market_truth lookup fell back to kline-derived policy: %s", exc)
+    if action_policy is None:
+        if not kline_all.empty and "change_pct" in kline_all.columns:
+            chg_all = pd.to_numeric(kline_all["change_pct"], errors="coerce").dropna()
+            n_all = max(1, len(chg_all))
+            codes_all = kline_all.loc[chg_all.index, "stock_code"].astype(str)
+            names_all = kline_all.loc[chg_all.index, "short_name"].fillna("").astype(str) if "short_name" in kline_all.columns else pd.Series("", index=chg_all.index)
+            lims_all = pd.Series([price_limit_threshold_pct(c, n, trade_date=trade_date) for c, n in zip(codes_all, names_all)], index=chg_all.index)
+            fallback_metrics = {
+                "total_count": n_all,
+                "up_coverage_pct": round(float((chg_all > 0).mean()) * 100.0, 2),
+                "return_median_pct": round(float(chg_all.median()), 2),
+                "avg_change_pct": round(float(chg_all.mean()), 2),
+                "limit_up_count": int((chg_all >= lims_all).sum()),
+                "limit_down_count": int((chg_all <= -lims_all).sum()),
+                "total_amount_yi": round(float(pd.to_numeric(kline_all.get("amount"), errors="coerce").fillna(0.0).sum()) / 1e8, 2),
+            }
+            action_policy = evaluate_recommend_action_policy(fallback_metrics)
+        else:
+            action_policy = evaluate_recommend_action_policy({})
+    market_mood_score = float(
+        action_policy.get("market_mood_score")
+        if action_policy.get("market_mood_score") is not None
+        else compute_market_mood_score(kline_all, trade_date=trade_date)
+    )
     if kline_all.empty:
-        tactical_context = None
-        tactical_codes: list[str] = []
-        intraday_evidence = pd.DataFrame()
         index_stability = {
             "status": "DATA_BLOCKED",
             "reason": "daily market frame is empty",
         }
     else:
-        tactical_context = load_tactical_context(
-            engine,
-            trade_date=trade_date,
-            frame=kline_all,
-            decision_known_at=decision_at if pool_decision_phase else None,
-        )
-        tactical_daily = attach_daily_tactical_features(
-            kline_all,
-            context=tactical_context,
-        )
-        tactical_codes = tactical_candidate_codes(tactical_daily)
-        intraday_evidence = load_intraday_evidence(
-            get_minute_engine() if decision_at is not None and tactical_codes else engine,
-            trade_date=trade_date,
-            stock_codes=tactical_codes,
-            decision_known_at=decision_at,
-            daily_pre_close=dict(zip(kline_all["stock_code"], kline_all["pre_close"])),
-        )
         index_stability = load_index_stability(
             engine,
             trade_date=trade_date,
@@ -6018,12 +5958,13 @@ def _prepare_batch_outputs(
         )
 
     logger.info(
-        "Loaded data: scope=%s kline=%s finance=%s flow=%s notices=%s hot=%s confidence=%s history=%s failures=%s sector=%s market_mood=%.1f mode=%s tactical=%s",
+        "Loaded data: scope=%s kline=%s finance=%s flow=%s notices=%s hot=%s confidence=%s history=%s failures=%s sector=%s market_mood=%.1f cycle=%s action=%s cap=%s%%",
         "all" if not scoped_codes else len(scoped_codes),
         len(kline), len(finance), len(flow), len(notices), len(hot),
         len(confidence), len(rec_history), len(failures), len(sector), market_mood_score,
-        tactical_context["mode"] if tactical_context else "UNKNOWN",
-        len(tactical_codes),
+        action_policy.get("cycle", "UNKNOWN"),
+        action_policy.get("action_level", "UNKNOWN"),
+        action_policy.get("position_cap_pct", 0),
     )
 
     _emit_progress(progress_callback, stage="compute_scores", percent=78, step="计算全市场评分...", trade_date=trade_date)
@@ -6041,9 +5982,7 @@ def _prepare_batch_outputs(
         confidence=confidence,
         rec_history=rec_history,
         failures=failures,
-        tactical_context=tactical_context,
-        intraday_evidence=intraday_evidence,
-        index_stability=index_stability,
+        action_policy=action_policy,
     )
     scored["hot_trade_date"] = hot_date
     scored["index_minute_publication_sha256"] = (
@@ -6123,7 +6062,14 @@ def _prepare_batch_outputs(
             daily_market_rows=kline_all.attrs["frozen_daily_market_rows"],
         )
     analysis_rows = build_analysis_rows(scored, trade_date)
-    rec_rows = build_recommendation_rows(scored, trade_date, top_n=top_n, min_score=min_score)
+    rec_rows = build_recommendation_rows(
+        scored,
+        trade_date,
+        top_n=top_n,
+        min_score=min_score,
+        action_policy=action_policy,
+        mainline_code_to_name=mainline_code_to_name,
+    )
     result = (
         analysis_rows,
         rec_rows,
@@ -6152,7 +6098,7 @@ def prepare_preliminary_upper_subject_receipt(
             engine=engine,
             trade_date=trade_date,
             min_score=min_score,
-            top_n=80,
+            top_n=DEFAULT_RECOMMEND_TOP_N,
             stock_codes=None,
             progress_callback=None,
             news_cutoff_time=exact_decision,
@@ -6184,6 +6130,7 @@ def prepare_preliminary_upper_subject_receipt(
         min_score=min_score,
         candidates=candidates,
         analysis_snapshot=analysis_snapshot,
+        top_n=DEFAULT_RECOMMEND_TOP_N,
     )
     return validate_preliminary_upper_subject_receipt(receipt)
 
@@ -6195,7 +6142,7 @@ def prepare_frozen_strategy_pool_scoring(
     phase: StrategyPoolDecisionPhase,
     run_uid: str,
     build_sha: str,
-    top_n: int = 80,
+    top_n: int = DEFAULT_RECOMMEND_TOP_N,
     min_score: float = 62.0,
     progress_callback: ProgressCallback | None = None,
     required_premarket_announcement: FrozenPremarketAnnouncement | None = None,
@@ -6240,7 +6187,8 @@ def prepare_frozen_strategy_pool_scoring(
         "phase": slot.phase, "data_trade_date": slot.data_trade_date,
         "execution_session_date": slot.execution_session_date, "cutoff_at": cutoff,
         "parent_receipt_uid": parent_receipt_uid, "announcement_evidence_sha256": source,
-        "build_sha": build_sha, "model_version": MODEL_VERSION, "top_n": top_n, "min_score": min_score,
+        "code_fingerprint": analysis_scoring_fingerprint(f"--top-n {top_n} --min-score {min_score}"),
+        "model_version": MODEL_VERSION, "top_n": top_n, "min_score": min_score,
     })
     store = FormalAnalysisStore(engine)
     sealed = store.get(generation, FROZEN_SCORING_STAGE, "complete")
@@ -6315,7 +6263,7 @@ def prepare_frozen_strategy_pool_scoring(
 def run_batch(
     engine: Engine,
     trade_date: str | None = None,
-    top_n: int = 80,
+    top_n: int = DEFAULT_RECOMMEND_TOP_N,
     min_score: float = 62.0,
     progress_callback: ProgressCallback | None = None,
     strict_prev_trade_day: bool = False,
@@ -6573,7 +6521,7 @@ def run_batch_for_codes(
     engine: Engine,
     stock_codes: list[str],
     trade_date: str | None = None,
-    top_n: int = 80,
+    top_n: int = DEFAULT_RECOMMEND_TOP_N,
     min_score: float = 62.0,
     progress_callback: ProgressCallback | None = None,
     decision_at: datetime | str | None = None,
@@ -6819,7 +6767,7 @@ def _finish_direct_publication_history(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Fast full-market EOD analysis and recommendation batch")
     parser.add_argument("--date", default="", help="Analysis trade date, default latest sm_stock_kline date")
-    parser.add_argument("--top-n", type=int, default=80, help="Number of recommendation rows to keep")
+    parser.add_argument("--top-n", type=int, default=DEFAULT_RECOMMEND_TOP_N, help="Number of recommendation rows to keep")
     parser.add_argument("--min-score", type=float, default=62.0, help="Minimum AI score for recommendation eligibility")
     parser.add_argument("--strict-prev-trade-day", action="store_true", help="Use only the previous trading day of execution time and fail if data is incomplete")
     parser.add_argument("--execution-time", default="", help="Execution timestamp/date used by --strict-prev-trade-day, default today")

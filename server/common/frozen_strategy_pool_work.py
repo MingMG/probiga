@@ -249,7 +249,7 @@ def publish_prepared_premarket_pool(
     engine = connection.engine
     _prebind_direct_publication_history(
         engine, run_uid=run_uid, task_type=PREMARKET_POOL_TASK, build_sha=build,
-        trade_date=target, min_score=62.0, top_n=80, strict_prev_trade_day=True,
+        trade_date=target, min_score=62.0, top_n=int(score.get("top_n") or 8), strict_prev_trade_day=True,
         execution_time=score["cutoff_at"], publication_connection=connection,
     )
     publication = save_outputs(

@@ -378,85 +378,24 @@ class ShortTermEngine:
         return sum(scores) / len(scores) if scores else 50
 
     def _calc_market_mood(self, data: dict) -> float:
-        """
-        市场情绪评分 0-100（全市场赚钱效应）
+        """Delegate market mood scoring to the single authoritative market_truth calculator."""
+        from server.engine.market_truth import compute_market_mood_score
 
-        数据来源：
-        - sm_stock_kline: 全市场涨跌统计
-        - 涨跌比、涨停跌停比、近3日趋势
-
-        评分逻辑：
-        - 涨跌比 > 2.0 → 85分（强势市场）
-        - 涨跌比 1.5~2.0 → 70分（偏强）
-        - 涨跌比 1.0~1.5 → 55分（均衡）
-        - 涨跌比 0.5~1.0 → 40分（偏弱）
-        - 涨跌比 < 0.5 → 25分（弱势）
-        - 涨停多于跌停 → 加分
-        - 近3日趋势向上 → 加分
-        """
-        mood = data.get('market_mood', {})
+        mood = data.get("market_mood") or {}
         if not mood:
-            return 50  # 无数据时返回中性
-
-        up_count = mood.get('up_count', 0)
-        down_count = mood.get('down_count', 0)
-        limit_up = mood.get('limit_up', 0)
-        limit_down = mood.get('limit_down', 0)
-
-        # 1. 涨跌比评分
-        if down_count > 0:
-            ratio = up_count / down_count
-        else:
-            ratio = 3.0 if up_count > 0 else 1.0
-
-        if ratio > 2.5:
-            base_score = 90
-        elif ratio > 2.0:
-            base_score = 80
-        elif ratio > 1.5:
-            base_score = 68
-        elif ratio > 1.0:
-            base_score = 55
-        elif ratio > 0.7:
-            base_score = 42
-        elif ratio > 0.5:
-            base_score = 35
-        else:
-            base_score = 22
-
-        # 2. 涨停跌停修正
-        limit_diff = limit_up - limit_down
-        if limit_diff > 30:
-            base_score = min(100, base_score + 15)
-        elif limit_diff > 15:
-            base_score = min(100, base_score + 10)
-        elif limit_diff > 5:
-            base_score = min(100, base_score + 5)
-        elif limit_diff < -30:
-            base_score = max(0, base_score - 15)
-        elif limit_diff < -15:
-            base_score = max(0, base_score - 10)
-        elif limit_diff < -5:
-            base_score = max(0, base_score - 5)
-
-        # 3. 近3日趋势修正（赚钱效应是否扩散）
-        recent_days = mood.get('recent_days', [])
-        if len(recent_days) >= 2:
-            ratios = [d.get('up_ratio', 0.5) for d in recent_days]
-            # 连续3日上涨比>55% → 赚钱效应扩散
-            if all(r > 0.55 for r in ratios):
-                base_score = min(100, base_score + 10)
-            # 连续3日上涨比<45% → 亏钱效应扩散
-            elif all(r < 0.45 for r in ratios):
-                base_score = max(0, base_score - 10)
-            # 最近一天明显好转
-            elif len(ratios) >= 2 and ratios[-1] > ratios[-2] + 0.1:
-                base_score = min(100, base_score + 5)
-            # 最近一天明显恶化
-            elif len(ratios) >= 2 and ratios[-1] < ratios[-2] - 0.1:
-                base_score = max(0, base_score - 5)
-
-        return max(0, min(100, base_score))
+            return 50.0
+        up_count = int(mood.get("up_count") or 0)
+        down_count = int(mood.get("down_count") or 0)
+        total = max(1, int(mood.get("total_count") or (up_count + down_count)))
+        return float(
+            compute_market_mood_score({
+                "total_count": total,
+                "up_coverage_pct": (up_count * 100.0 / total),
+                "limit_up_count": int(mood.get("limit_up") or 0),
+                "limit_down_count": int(mood.get("limit_down") or 0),
+                "avg_change_pct": float(mood.get("avg_change_pct") or 0.0),
+            })
+        )
 
     def _calc_event(self, data: dict) -> float:
         """

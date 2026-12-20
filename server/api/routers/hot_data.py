@@ -13,6 +13,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from socket import gethostname
 from statistics import median
+from typing import Any
 
 import pandas as pd
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -13920,6 +13921,7 @@ def recommended_stocks(
     start_date: str = Query(default=""),
     end_date: str = Query(default=""),
     prefer_latest: bool = Query(default=False),
+    edition: str = Query(default="auto"),
     expected_run_uid: str = Query(default=""),
     expected_build_sha: str = Query(default=""),
     expected_pool_sha256: str = Query(default=""),
@@ -13927,7 +13929,8 @@ def recommended_stocks(
     # Direct unit-test calls bypass FastAPI parsing, so Query(default=False)
     # arrives as a Query object rather than a bool.
     prefer_latest = prefer_latest if isinstance(prefer_latest, bool) else False
-    """获取 AI 推荐买入股票列表"""
+    """获取 AI 推荐买入股票列表（支持 post_close / premarket / auto 双版本统一出口）"""
+    edition = (edition if isinstance(edition, str) else "auto").strip().lower() or "auto"
     start_date = start_date if isinstance(start_date, str) else ""
     end_date = end_date if isinstance(end_date, str) else ""
     expected_run_uid = (
@@ -13964,7 +13967,8 @@ def recommended_stocks(
     if start_date or end_date:
         cache_key = f"recommended_stocks_range_{start_date or 'open'}_{end_date or 'open'}_{strategy or 'all'}_{signal_status or 'all'}"
     else:
-        cache_key = f"recommended_stocks_{trade_date or 'latest'}_{strategy or 'all'}_{signal_status or 'all'}{'_prefer_latest' if prefer_latest else ''}"
+        ed_suffix = f"_{edition}" if edition and edition != "auto" else ""
+        cache_key = f"recommended_stocks_{trade_date or 'latest'}_{strategy or 'all'}_{signal_status or 'all'}{ed_suffix}{'_prefer_latest' if prefer_latest else ''}"
     # A date-scoped result is a publication artifact, not a time-based cache
     # lookup.  Keeping it uncached also makes activation visible immediately
     # across API workers even though the legacy cache is process-local.
@@ -13992,6 +13996,47 @@ def recommended_stocks(
             )
         else:
             result = _recommended_stocks_v2(trade_date, strategy, signal_status)
+        if isinstance(result, dict) and not (start_date or end_date) and not exact_identity_requested:
+            try:
+                from server.engine.strategy_four_lanes import load_action_pool
+
+                res_td = str(result.get("date") or trade_date or "")[:10]
+                unified_pool = load_action_pool(get_engine(), trade_date=res_td or None, edition=edition)
+                if isinstance(unified_pool, dict) and unified_pool.get("status") == "READY":
+                    result["edition"] = str(unified_pool.get("edition") or "post_close")
+                    result["data_cutoff_at"] = str(unified_pool.get("data_cutoff_at") or "")
+                    result["action_policy"] = unified_pool.get("action_policy") or {}
+                    result["available_editions"] = unified_pool.get("available_editions") or ["post_close"]
+                    result["post_close_edition"] = unified_pool.get("post_close_summary")
+                    result["premarket_edition"] = unified_pool.get("premarket_summary")
+                    result["lanes"] = unified_pool.get("lanes") or {}
+                    if result["edition"] == "premarket" and isinstance(result.get("data"), list):
+                        pm_by_code = {
+                            str(it.get("stock_code") or "").zfill(6): it
+                            for it in (unified_pool.get("flat_items") or [])
+                        }
+                        removed_codes = {
+                            str(it.get("stock_code") or "").zfill(6)
+                            for it in (unified_pool.get("removed_items") or [])
+                        }
+                        overlaid = []
+                        for row in result["data"]:
+                            sc = str(row.get("stock_code") or "").zfill(6)
+                            if sc in removed_codes:
+                                continue
+                            pm_it = pm_by_code.get(sc)
+                            if pm_it:
+                                row["premarket_adjustment"] = pm_it.get("premarket_adjustment", "UNCHANGED")
+                                row["premarket_reasons"] = pm_it.get("premarket_reasons", [])
+                                row["action_level"] = pm_it.get("action_level")
+                                row["position_cap_pct"] = pm_it.get("position_cap_pct")
+                                row["single_stock_cap_pct"] = pm_it.get("single_stock_cap_pct")
+                            overlaid.append(row)
+                        result["data"] = overlaid
+                        result["total"] = len(overlaid)
+                        result["removed_items"] = unified_pool.get("removed_items") or []
+            except Exception:
+                pass
         if (
             cache_allowed
             and isinstance(result, dict)
