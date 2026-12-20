@@ -353,20 +353,38 @@ def build_solo_cockpit(engine, requested_date: str | None = None) -> dict[str, A
                 "FROM sm_stock_snapshot WHERE is_holding = 1"
             )
         ).mappings().all()
-        v2_hold = conn.execute(
+        v2_hold_raw = conn.execute(
             text(
                 """
-                SELECT l.stock_code, COALESCE(s.short_name, l.stock_code) AS short_name,
-                       COALESCE(s.industry, '') AS industry, 'PAPER_V2' AS source,
-                       ROUND(SUM(l.cost_price * l.remaining_quantity)/NULLIF(SUM(l.remaining_quantity),0), 2) AS cost_price,
-                       SUM(l.remaining_quantity) AS qty
-                FROM st_position_lot_v2 l
-                LEFT JOIN sm_stock_snapshot s ON l.stock_code = s.stock_code
-                WHERE l.remaining_quantity > 0
-                GROUP BY l.stock_code, s.short_name, s.industry
+                SELECT stock_code,
+                       ROUND(SUM(cost_price * remaining_quantity)/NULLIF(SUM(remaining_quantity),0), 2) AS cost_price,
+                       SUM(remaining_quantity) AS qty
+                FROM st_position_lot_v2
+                WHERE remaining_quantity > 0
+                GROUP BY stock_code
                 """
             )
         ).mappings().all()
+        v2_meta: dict[str, dict[str, Any]] = {}
+        if v2_hold_raw:
+            v2_codes = [str(r["stock_code"]) for r in v2_hold_raw]
+            v2_ph = ",".join(f":vc{i}" for i in range(len(v2_codes)))
+            v2_snap = conn.execute(
+                text(f"SELECT stock_code, short_name, industry FROM sm_stock_snapshot WHERE stock_code IN ({v2_ph})"),
+                {f"vc{i}": c for i, c in enumerate(v2_codes)},
+            ).mappings().all()
+            v2_meta = {str(r["stock_code"]): dict(r) for r in v2_snap}
+        v2_hold = [
+            {
+                "stock_code": str(r["stock_code"]),
+                "short_name": (v2_meta.get(str(r["stock_code"])) or {}).get("short_name") or str(r["stock_code"]),
+                "industry": (v2_meta.get(str(r["stock_code"])) or {}).get("industry") or "",
+                "source": "PAPER_V2",
+                "cost_price": r["cost_price"],
+                "qty": r["qty"],
+            }
+            for r in v2_hold_raw
+        ]
 
         hold_map: dict[str, dict[str, Any]] = {}
         for r in list(real_hold) + list(v2_hold):
