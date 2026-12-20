@@ -415,31 +415,13 @@ def evaluate_premarket_health(conn, td: str) -> dict[str, Any]:
     }
 
 
-def ensure_shadow_table(conn) -> None:
-    conn.execute(
-        text(
-            """
-            CREATE TABLE IF NOT EXISTS st_solo_shadow_ledger (
-                id BIGINT AUTO_INCREMENT PRIMARY KEY,
-                trade_date VARCHAR(10) NOT NULL,
-                track VARCHAR(24) NOT NULL,
-                stock_code VARCHAR(16) NOT NULL,
-                stock_name VARCHAR(64) NOT NULL DEFAULT '',
-                signal_close DECIMAL(12, 3) NOT NULL DEFAULT 0,
-                auction_open DECIMAL(12, 3) NULL,
-                auction_light VARCHAR(32) NOT NULL DEFAULT 'STANDBY',
-                rec_pos_pct DECIMAL(6, 2) NOT NULL DEFAULT 0,
-                hard_stop DECIMAL(12, 3) NULL,
-                recorded_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE KEY uk_solo_shadow (trade_date, track, stock_code)
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-            """
-        )
-    )
+KEY_SHADOW_LEDGER = "_solo_shadow_ledger"
 
 
 def record_shadow_snapshot(engine, cockpit_payload: dict[str, Any]) -> dict[str, Any]:
-    """Idempotently record today's immutable 09:26 shadow-ledger signals (never touches real broker)."""
+    """Idempotently record today's immutable 09:26 shadow-ledger signals (zero-DDL, never touches real broker)."""
+    from server.engine.gj_live_broker import _kv_get, _kv_set
+
     td = str(cockpit_payload.get("trade_date") or "")[:10]
     if not td:
         return {"recorded": 0, "trade_date": "", "status": "empty"}
@@ -450,67 +432,45 @@ def record_shadow_snapshot(engine, cockpit_payload: dict[str, Any]) -> dict[str,
         ("TRACK_B_ALL_WEATHER", x) for x in (pb.get("pullbacks") or [])[:3]
     ]
     recorded = 0
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with engine.begin() as conn:
-        ensure_shadow_table(conn)
+        rows = list(_kv_get(conn, KEY_SHADOW_LEDGER, []) or [])
+        existing = {(str(r.get("trade_date")), str(r.get("track")), str(r.get("stock_code"))) for r in rows}
         for track, x in items:
             code = str(x.get("stock_code") or "")
-            if not code:
+            if not code or (td, track, code) in existing:
                 continue
             lt = x.get("auction_light") or {}
-            res = conn.execute(
-                text(
-                    """
-                    INSERT IGNORE INTO st_solo_shadow_ledger
-                        (trade_date, track, stock_code, stock_name, signal_close, auction_open, auction_light, rec_pos_pct, hard_stop)
-                    VALUES
-                        (:td, :tr, :c, :nm, :cls, :opn, :lt, :pos, :hs)
-                    """
-                ),
+            rows.insert(
+                0,
                 {
-                    "td": td,
-                    "tr": track,
-                    "c": code,
-                    "nm": str(x.get("stock_name") or code)[:60],
-                    "cls": float(x.get("close") or 0),
-                    "opn": _sf(lt.get("live_open")),
-                    "lt": str(lt.get("code") or "STANDBY")[:32],
-                    "pos": float((x.get("atr_sizing") or {}).get("rec_pos_pct") or 0),
-                    "hs": _sf(x.get("hard_stop")),
+                    "trade_date": td,
+                    "track": track,
+                    "stock_code": code,
+                    "stock_name": str(x.get("stock_name") or code)[:60],
+                    "signal_close": float(x.get("close") or 0),
+                    "auction_open": _sf(lt.get("live_open")),
+                    "auction_light": str(lt.get("code") or "STANDBY")[:32],
+                    "rec_pos_pct": float((x.get("atr_sizing") or {}).get("rec_pos_pct") or 0),
+                    "hard_stop": _sf(x.get("hard_stop")),
+                    "recorded_at": now_str,
                 },
             )
-            if res.rowcount:
-                recorded += 1
+            existing.add((td, track, code))
+            recorded += 1
+        if recorded:
+            _kv_set(conn, KEY_SHADOW_LEDGER, rows[:200], updated_by="solo_shadow")
     return {"status": "ok", "trade_date": td, "recorded": recorded, "total_candidates": len(items)}
 
 
 def get_shadow_and_deviation_summary(conn, td: str, actual_holding_codes: set[str]) -> dict[str, Any]:
     """Return forward shadow-ledger stats + execution deviation ledger (Signal vs Actual)."""
+    from server.engine.gj_live_broker import _kv_get
+
     try:
-        rows = conn.execute(
-            text(
-                """
-                SELECT trade_date, track, stock_code, stock_name, signal_close, auction_open,
-                       auction_light, rec_pos_pct, hard_stop, recorded_at
-                FROM st_solo_shadow_ledger
-                ORDER BY trade_date DESC, id DESC
-                LIMIT 30
-                """
-            )
-        ).mappings().all()
+        rows = list(_kv_get(conn, KEY_SHADOW_LEDGER, []) or [])[:30]
     except Exception:
-        return {
-            "total_records": 0,
-            "settled_count": 0,
-            "win_rate_pct": None,
-            "avg_ret_pct": None,
-            "recent": [],
-            "execution_deviation": {
-                "followed_count": 0,
-                "missed_count": 0,
-                "unplanned_holdings": sorted(actual_holding_codes),
-                "summary": "尚未记录 09:26 影子快照；点击「📌 锁定今日影子快照」开启真实前瞻追踪。",
-            },
-        }
+        rows = []
 
     if not rows:
         return {

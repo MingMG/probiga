@@ -1,8 +1,11 @@
 # -*- coding: utf-8 -*-
 """Guojin Securities (国金证券) QMT Semi-Auto Live Broker Control Plane & Hard Risk Gate.
 
+Zero-DDL persistence via `st_strategy_center_config` (enabled=0, private `_gj_qmt_*` keys)
+so least-privilege `probiga_runtime` works identically on Linux API and Windows MiniQMT bridge.
+
 Triple fail-closed safety architecture:
-1. Web UI Master Switch (`st_live_broker_config.live_switch_enabled`, default 0 = OFF).
+1. Web UI Master Switch (`live_switch_enabled`, default False = OFF).
 2. Local Windows Bridge Arming Lock (`GJ_LIVE_TRADING_ARMED=1`, default 0 = READONLY_SYNC).
 3. Hard Risk-Control Gateway (lot size, single-order cap, daily buy cap, drawdown circuit breaker,
    30s duplicate-order debounce), enforced both on API submission and again inside the Windows bridge.
@@ -18,83 +21,60 @@ from typing import Any
 from sqlalchemy import text
 
 BROKER_ID = "gj_qmt"
+KEY_CONFIG = "_gj_qmt_config"
+KEY_SNAPSHOT = "_gj_qmt_snapshot"
+KEY_ORDERS = "_gj_qmt_orders"
 HEARTBEAT_STALE_SECONDS = 45
 
 
-def ensure_live_broker_tables(conn) -> None:
+def _kv_get(conn, key: str, default: Any) -> Any:
+    row = conn.execute(
+        text("SELECT config_json FROM st_strategy_center_config WHERE strategy_key = :k"),
+        {"k": key},
+    ).scalar()
+    if not row:
+        return default
+    try:
+        return json.loads(row)
+    except Exception:
+        return default
+
+
+def _kv_set(conn, key: str, value: Any, updated_by: str = "gj_live_broker") -> None:
+    payload = json.dumps(value, ensure_ascii=False)
     conn.execute(
         text(
             """
-            CREATE TABLE IF NOT EXISTS st_live_broker_config (
-                broker_id VARCHAR(32) PRIMARY KEY,
-                broker_name VARCHAR(64) NOT NULL DEFAULT '国金证券 QMT',
-                account_mask VARCHAR(32) NOT NULL DEFAULT '',
-                live_switch_enabled TINYINT(1) NOT NULL DEFAULT 0,
-                max_single_order_yuan DECIMAL(14, 2) NOT NULL DEFAULT 20000.00,
-                max_daily_buy_yuan DECIMAL(14, 2) NOT NULL DEFAULT 50000.00,
-                max_daily_loss_pct DECIMAL(6, 2) NOT NULL DEFAULT 2.00,
-                bridge_status VARCHAR(24) NOT NULL DEFAULT 'OFFLINE',
-                bridge_mode VARCHAR(24) NOT NULL DEFAULT 'READONLY_SYNC',
-                bridge_heartbeat_at DATETIME NULL,
-                bridge_note VARCHAR(255) NOT NULL DEFAULT '',
-                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-            """
-        )
-    )
-    conn.execute(
-        text(
-            """
-            CREATE TABLE IF NOT EXISTS st_live_broker_snapshot (
-                broker_id VARCHAR(32) PRIMARY KEY,
-                account_mask VARCHAR(32) NOT NULL DEFAULT '',
-                total_asset DECIMAL(16, 2) NOT NULL DEFAULT 0.00,
-                cash DECIMAL(16, 2) NOT NULL DEFAULT 0.00,
-                market_value DECIMAL(16, 2) NOT NULL DEFAULT 0.00,
-                frozen_cash DECIMAL(16, 2) NOT NULL DEFAULT 0.00,
-                peak_asset DECIMAL(16, 2) NOT NULL DEFAULT 0.00,
-                drawdown_pct DECIMAL(6, 2) NOT NULL DEFAULT 0.00,
-                positions_json MEDIUMTEXT NULL,
-                synced_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-            """
-        )
-    )
-    conn.execute(
-        text(
-            """
-            CREATE TABLE IF NOT EXISTS st_live_order_queue (
-                id BIGINT AUTO_INCREMENT PRIMARY KEY,
-                order_uid VARCHAR(40) NOT NULL UNIQUE,
-                broker_id VARCHAR(32) NOT NULL DEFAULT 'gj_qmt',
-                stock_code VARCHAR(16) NOT NULL,
-                stock_name VARCHAR(64) NOT NULL DEFAULT '',
-                side VARCHAR(8) NOT NULL,
-                price_type VARCHAR(16) NOT NULL DEFAULT 'LIMIT',
-                limit_price DECIMAL(12, 3) NOT NULL DEFAULT 0.000,
-                quantity INT NOT NULL DEFAULT 0,
-                est_amount DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
-                source_track VARCHAR(32) NOT NULL DEFAULT 'MANUAL',
-                risk_check_json TEXT NULL,
-                status VARCHAR(24) NOT NULL DEFAULT 'QUEUED',
-                broker_order_id VARCHAR(64) NULL,
-                broker_msg VARCHAR(255) NOT NULL DEFAULT '',
-                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-                INDEX idx_live_order_status (broker_id, status, created_at)
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-            """
-        )
-    )
-    conn.execute(
-        text(
-            """
-            INSERT IGNORE INTO st_live_broker_config (broker_id, broker_name, live_switch_enabled)
-            VALUES (:bid, '国金证券 QMT', 0)
+            INSERT INTO st_strategy_center_config
+                (strategy_key, enabled, base_weight, config_json, version, updated_by, updated_at)
+            VALUES
+                (:k, 0, 0, :j, 1, :ub, NOW())
+            ON DUPLICATE KEY UPDATE
+                enabled = 0,
+                config_json = VALUES(config_json),
+                version = version + 1,
+                updated_by = VALUES(updated_by),
+                updated_at = NOW()
             """
         ),
-        {"bid": BROKER_ID},
+        {"k": key, "j": payload, "ub": updated_by[:80]},
     )
+
+
+def _default_config() -> dict[str, Any]:
+    return {
+        "broker_id": BROKER_ID,
+        "broker_name": "国金证券 QMT",
+        "account_mask": "",
+        "live_switch_enabled": False,
+        "max_single_order_yuan": 20000.0,
+        "max_daily_buy_yuan": 50000.0,
+        "max_daily_loss_pct": 2.0,
+        "bridge_status": "OFFLINE",
+        "bridge_mode": "READONLY_SYNC",
+        "bridge_heartbeat_at": None,
+        "bridge_note": "",
+    }
 
 
 def evaluate_order_risk_gate(
@@ -146,102 +126,59 @@ def evaluate_order_risk_gate(
 
 def get_live_broker_status(engine) -> dict[str, Any]:
     """Return Guojin QMT switch state, bridge heartbeat, synced real account/positions, and today's order queue."""
-    with engine.begin() as conn:
-        ensure_live_broker_tables(conn)
-        cfg = conn.execute(
-            text("SELECT * FROM st_live_broker_config WHERE broker_id = :bid"),
-            {"bid": BROKER_ID},
-        ).mappings().first()
-        snap = conn.execute(
-            text("SELECT * FROM st_live_broker_snapshot WHERE broker_id = :bid"),
-            {"bid": BROKER_ID},
-        ).mappings().first()
-        today_str = datetime.now().strftime("%Y-%m-%d")
-        orders = conn.execute(
-            text(
-                """
-                SELECT order_uid, stock_code, stock_name, side, price_type, limit_price, quantity,
-                       est_amount, source_track, status, broker_order_id, broker_msg, created_at, updated_at
-                FROM st_live_order_queue
-                WHERE broker_id = :bid AND DATE(created_at) = :d
-                ORDER BY id DESC
-                LIMIT 30
-                """
-            ),
-            {"bid": BROKER_ID, "d": today_str},
-        ).mappings().all()
+    with engine.connect() as conn:
+        cfg = {**_default_config(), **(_kv_get(conn, KEY_CONFIG, {}) or {})}
+        snap = _kv_get(conn, KEY_SNAPSHOT, None) or {}
+        all_orders = _kv_get(conn, KEY_ORDERS, []) or []
 
-    cfg_d = dict(cfg) if cfg else {}
-    hb = cfg_d.get("bridge_heartbeat_at")
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    orders = [o for o in all_orders if str(o.get("created_at") or "").startswith(today_str)]
+
+    hb = cfg.get("bridge_heartbeat_at")
     bridge_online = False
-    if isinstance(hb, datetime):
-        bridge_online = (datetime.now() - hb).total_seconds() <= HEARTBEAT_STALE_SECONDS
-    elif isinstance(hb, str) and hb:
+    if isinstance(hb, str) and hb:
         try:
             bridge_online = (datetime.now() - datetime.fromisoformat(hb[:19])).total_seconds() <= HEARTBEAT_STALE_SECONDS
         except Exception:
             bridge_online = False
 
-    positions: list[dict[str, Any]] = []
-    if snap and snap.get("positions_json"):
-        try:
-            positions = json.loads(snap["positions_json"]) or []
-        except Exception:
-            positions = []
-
+    positions = snap.get("positions") if isinstance(snap.get("positions"), list) else []
     today_buy_yuan = sum(
-        float(o["est_amount"] or 0)
+        float(o.get("est_amount") or 0)
         for o in orders
-        if str(o["side"]).upper() == "BUY" and str(o["status"]) in ("QUEUED", "SUBMITTED", "FILLED")
+        if str(o.get("side") or "").upper() == "BUY" and str(o.get("status") or "") in ("QUEUED", "SUBMITTED", "FILLED")
     )
 
     return {
         "status": "ok",
         "broker_id": BROKER_ID,
-        "broker_name": str(cfg_d.get("broker_name") or "国金证券 QMT"),
-        "account_mask": str(cfg_d.get("account_mask") or (snap or {}).get("account_mask") or ""),
-        "live_switch_enabled": bool(cfg_d.get("live_switch_enabled")),
+        "broker_name": str(cfg.get("broker_name") or "国金证券 QMT"),
+        "account_mask": str(cfg.get("account_mask") or snap.get("account_mask") or ""),
+        "live_switch_enabled": bool(cfg.get("live_switch_enabled")),
         "bridge_online": bridge_online,
-        "bridge_status": str(cfg_d.get("bridge_status") or "OFFLINE") if bridge_online else "OFFLINE",
-        "bridge_mode": str(cfg_d.get("bridge_mode") or "READONLY_SYNC"),
+        "bridge_status": str(cfg.get("bridge_status") or "OFFLINE") if bridge_online else "OFFLINE",
+        "bridge_mode": str(cfg.get("bridge_mode") or "READONLY_SYNC"),
         "bridge_heartbeat_at": str(hb)[:19] if hb else None,
-        "bridge_note": str(cfg_d.get("bridge_note") or ""),
+        "bridge_note": str(cfg.get("bridge_note") or ""),
         "risk_limits": {
-            "max_single_order_yuan": float(cfg_d.get("max_single_order_yuan") or 20000.0),
-            "max_daily_buy_yuan": float(cfg_d.get("max_daily_buy_yuan") or 50000.0),
-            "max_daily_loss_pct": float(cfg_d.get("max_daily_loss_pct") or 2.0),
+            "max_single_order_yuan": float(cfg.get("max_single_order_yuan") or 20000.0),
+            "max_daily_buy_yuan": float(cfg.get("max_daily_buy_yuan") or 50000.0),
+            "max_daily_loss_pct": float(cfg.get("max_daily_loss_pct") or 2.0),
             "today_buy_yuan": round(today_buy_yuan, 2),
         },
         "account": {
-            "synced": bool(snap),
-            "synced_at": str(snap["synced_at"])[:19] if snap and snap.get("synced_at") else None,
-            "total_asset": float(snap["total_asset"]) if snap else 0.0,
-            "cash": float(snap["cash"]) if snap else 0.0,
-            "market_value": float(snap["market_value"]) if snap else 0.0,
-            "frozen_cash": float(snap["frozen_cash"]) if snap else 0.0,
-            "peak_asset": float(snap["peak_asset"]) if snap else 0.0,
-            "drawdown_pct": float(snap["drawdown_pct"]) if snap else 0.0,
+            "synced": bool(snap.get("synced_at")),
+            "synced_at": str(snap.get("synced_at"))[:19] if snap.get("synced_at") else None,
+            "total_asset": float(snap.get("total_asset") or 0.0),
+            "cash": float(snap.get("cash") or 0.0),
+            "market_value": float(snap.get("market_value") or 0.0),
+            "frozen_cash": float(snap.get("frozen_cash") or 0.0),
+            "peak_asset": float(snap.get("peak_asset") or 0.0),
+            "drawdown_pct": float(snap.get("drawdown_pct") or 0.0),
             "position_count": len(positions),
             "positions": positions,
         },
-        "orders_today": [
-            {
-                "order_uid": str(o["order_uid"]),
-                "stock_code": str(o["stock_code"]),
-                "stock_name": str(o["stock_name"] or ""),
-                "side": str(o["side"]),
-                "price_type": str(o["price_type"]),
-                "limit_price": float(o["limit_price"] or 0),
-                "quantity": int(o["quantity"] or 0),
-                "est_amount": float(o["est_amount"] or 0),
-                "source_track": str(o["source_track"] or ""),
-                "status": str(o["status"]),
-                "broker_order_id": str(o["broker_order_id"] or ""),
-                "broker_msg": str(o["broker_msg"] or ""),
-                "created_at": str(o["created_at"])[:19],
-            }
-            for o in orders
-        ],
+        "orders_today": orders[:30],
     }
 
 
@@ -254,22 +191,15 @@ def update_live_broker_switch(
     max_daily_loss_pct: float | None = None,
 ) -> dict[str, Any]:
     with engine.begin() as conn:
-        ensure_live_broker_tables(conn)
-        sets = ["live_switch_enabled = :en"]
-        params: dict[str, Any] = {"bid": BROKER_ID, "en": 1 if enabled else 0}
+        cfg = {**_default_config(), **(_kv_get(conn, KEY_CONFIG, {}) or {})}
+        cfg["live_switch_enabled"] = bool(enabled)
         if max_single_order_yuan is not None and max_single_order_yuan >= 1000:
-            sets.append("max_single_order_yuan = :ms")
-            params["ms"] = round(float(max_single_order_yuan), 2)
+            cfg["max_single_order_yuan"] = round(float(max_single_order_yuan), 2)
         if max_daily_buy_yuan is not None and max_daily_buy_yuan >= 1000:
-            sets.append("max_daily_buy_yuan = :md")
-            params["md"] = round(float(max_daily_buy_yuan), 2)
+            cfg["max_daily_buy_yuan"] = round(float(max_daily_buy_yuan), 2)
         if max_daily_loss_pct is not None and 0.5 <= max_daily_loss_pct <= 20.0:
-            sets.append("max_daily_loss_pct = :ml")
-            params["ml"] = round(float(max_daily_loss_pct), 2)
-        conn.execute(
-            text(f"UPDATE st_live_broker_config SET {', '.join(sets)} WHERE broker_id = :bid"),
-            params,
-        )
+            cfg["max_daily_loss_pct"] = round(float(max_daily_loss_pct), 2)
+        _kv_set(conn, KEY_CONFIG, cfg, updated_by="web_switch")
     return get_live_broker_status(engine)
 
 
@@ -289,61 +219,49 @@ def submit_semi_auto_order(
     sd = str(side or "").strip().upper()
     est_amount = round(float(quantity) * float(limit_price), 2)
     order_uid = uuid.uuid4().hex[:24]
+    now = datetime.now()
+    now_str = now.strftime("%Y-%m-%d %H:%M:%S")
+    today_str = now.strftime("%Y-%m-%d")
+    dup_cutoff = now - timedelta(seconds=30)
 
     with engine.begin() as conn:
-        ensure_live_broker_tables(conn)
-        cfg = conn.execute(
-            text("SELECT * FROM st_live_broker_config WHERE broker_id = :bid"),
-            {"bid": BROKER_ID},
-        ).mappings().one()
-        snap = conn.execute(
-            text("SELECT drawdown_pct FROM st_live_broker_snapshot WHERE broker_id = :bid"),
-            {"bid": BROKER_ID},
-        ).mappings().first()
-        today_str = datetime.now().strftime("%Y-%m-%d")
-        today_buy = float(
-            conn.execute(
-                text(
-                    """
-                    SELECT COALESCE(SUM(est_amount), 0)
-                    FROM st_live_order_queue
-                    WHERE broker_id = :bid AND DATE(created_at) = :d
-                      AND side = 'BUY' AND status IN ('QUEUED', 'SUBMITTED', 'FILLED')
-                    """
-                ),
-                {"bid": BROKER_ID, "d": today_str},
-            ).scalar()
-            or 0.0
+        cfg = {**_default_config(), **(_kv_get(conn, KEY_CONFIG, {}) or {})}
+        snap = _kv_get(conn, KEY_SNAPSHOT, {}) or {}
+        all_orders = list(_kv_get(conn, KEY_ORDERS, []) or [])
+
+        today_buy = sum(
+            float(o.get("est_amount") or 0)
+            for o in all_orders
+            if str(o.get("created_at") or "").startswith(today_str)
+            and str(o.get("side") or "").upper() == "BUY"
+            and str(o.get("status") or "") in ("QUEUED", "SUBMITTED", "FILLED")
         )
-        dup_cutoff = (datetime.now() - timedelta(seconds=30)).strftime("%Y-%m-%d %H:%M:%S")
-        dup_cnt = int(
-            conn.execute(
-                text(
-                    """
-                    SELECT COUNT(*)
-                    FROM st_live_order_queue
-                    WHERE broker_id = :bid AND stock_code = :c AND side = :sd
-                      AND status IN ('QUEUED', 'SUBMITTED', 'FILLED')
-                      AND created_at >= :cut
-                    """
-                ),
-                {"bid": BROKER_ID, "c": code, "sd": sd, "cut": dup_cutoff},
-            ).scalar()
-            or 0
-        )
+        has_dup = False
+        for o in all_orders:
+            if (
+                str(o.get("stock_code")) == code
+                and str(o.get("side") or "").upper() == sd
+                and str(o.get("status") or "") in ("QUEUED", "SUBMITTED", "FILLED")
+            ):
+                try:
+                    if datetime.fromisoformat(str(o.get("created_at") or "")[:19]) >= dup_cutoff:
+                        has_dup = True
+                        break
+                except Exception:
+                    pass
 
         ok, reasons = evaluate_order_risk_gate(
-            live_switch_enabled=bool(cfg["live_switch_enabled"]),
+            live_switch_enabled=bool(cfg.get("live_switch_enabled")),
             stock_code=code,
             side=sd,
             quantity=int(quantity),
             limit_price=float(limit_price),
-            max_single_order_yuan=float(cfg["max_single_order_yuan"] or 20000.0),
-            max_daily_buy_yuan=float(cfg["max_daily_buy_yuan"] or 50000.0),
+            max_single_order_yuan=float(cfg.get("max_single_order_yuan") or 20000.0),
+            max_daily_buy_yuan=float(cfg.get("max_daily_buy_yuan") or 50000.0),
             today_buy_yuan=today_buy,
-            max_daily_loss_pct=float(cfg["max_daily_loss_pct"] or 2.0),
-            current_drawdown_pct=float((snap or {}).get("drawdown_pct") or 0.0),
-            has_recent_duplicate=dup_cnt > 0,
+            max_daily_loss_pct=float(cfg.get("max_daily_loss_pct") or 2.0),
+            current_drawdown_pct=float(snap.get("drawdown_pct") or 0.0),
+            has_recent_duplicate=has_dup,
         )
         if not ok:
             return {
@@ -353,30 +271,24 @@ def submit_semi_auto_order(
                 "message": "；".join(reasons),
             }
 
-        conn.execute(
-            text(
-                """
-                INSERT INTO st_live_order_queue
-                    (order_uid, broker_id, stock_code, stock_name, side, price_type, limit_price,
-                     quantity, est_amount, source_track, risk_check_json, status, broker_msg)
-                VALUES
-                    (:uid, :bid, :c, :nm, :sd, :pt, :px, :qty, :amt, :tr, :rk, 'QUEUED', '已入队等待本机国金QMT桥接执行')
-                """
-            ),
-            {
-                "uid": order_uid,
-                "bid": BROKER_ID,
-                "c": code,
-                "nm": str(stock_name or code)[:60],
-                "sd": sd,
-                "pt": "LATEST" if str(price_type).upper() == "LATEST" else "LIMIT",
-                "px": round(float(limit_price), 3),
-                "qty": int(quantity),
-                "amt": est_amount,
-                "tr": str(source_track or "COCKPIT")[:30],
-                "rk": json.dumps({"passed": True, "today_buy_before": today_buy}, ensure_ascii=False),
-            },
-        )
+        ticket = {
+            "order_uid": order_uid,
+            "stock_code": code,
+            "stock_name": str(stock_name or code)[:60],
+            "side": sd,
+            "price_type": "LATEST" if str(price_type).upper() == "LATEST" else "LIMIT",
+            "limit_price": round(float(limit_price), 3),
+            "quantity": int(quantity),
+            "est_amount": est_amount,
+            "source_track": str(source_track or "COCKPIT")[:30],
+            "status": "QUEUED",
+            "broker_order_id": "",
+            "broker_msg": "已入队等待本机国金QMT桥接执行",
+            "created_at": now_str,
+            "updated_at": now_str,
+        }
+        all_orders.insert(0, ticket)
+        _kv_set(conn, KEY_ORDERS, all_orders[:100], updated_by="web_order")
 
     return {
         "status": "ok",
@@ -387,35 +299,31 @@ def submit_semi_auto_order(
 
 
 def cancel_queued_order(engine, order_uid: str) -> dict[str, Any]:
+    uid = str(order_uid or "").strip()
+    cancelled = False
     with engine.begin() as conn:
-        ensure_live_broker_tables(conn)
-        res = conn.execute(
-            text(
-                """
-                UPDATE st_live_order_queue
-                SET status = 'CANCELLED', broker_msg = '用户已取消排队委托'
-                WHERE order_uid = :uid AND status = 'QUEUED'
-                """
-            ),
-            {"uid": str(order_uid or "").strip()},
-        )
+        all_orders = list(_kv_get(conn, KEY_ORDERS, []) or [])
+        for o in all_orders:
+            if str(o.get("order_uid")) == uid and str(o.get("status")) == "QUEUED":
+                o["status"] = "CANCELLED"
+                o["broker_msg"] = "用户已取消排队委托"
+                o["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                cancelled = True
+                break
+        if cancelled:
+            _kv_set(conn, KEY_ORDERS, all_orders, updated_by="web_cancel")
     return {
         "status": "ok",
-        "cancelled": res.rowcount > 0,
-        "message": "已撤销排队委托" if res.rowcount > 0 else "该委托已提交或不存在，无法队列撤销",
+        "cancelled": cancelled,
+        "message": "已撤销排队委托" if cancelled else "该委托已提交或不存在，无法队列撤销",
     }
 
 
 def load_real_guojin_positions(conn) -> list[dict[str, Any]]:
-    """Read synced Guojin real holdings for STEP 4 Holding Guard (non-failing if table missing)."""
+    """Read synced Guojin real holdings for STEP 4 Holding Guard (non-failing)."""
     try:
-        snap = conn.execute(
-            text("SELECT positions_json, synced_at FROM st_live_broker_snapshot WHERE broker_id = :bid"),
-            {"bid": BROKER_ID},
-        ).mappings().first()
-        if not snap or not snap.get("positions_json"):
-            return []
-        raw = json.loads(snap["positions_json"]) or []
+        snap = _kv_get(conn, KEY_SNAPSHOT, None) or {}
+        raw = snap.get("positions") or []
         out = []
         for p in raw:
             qty = int(p.get("qty") or 0)

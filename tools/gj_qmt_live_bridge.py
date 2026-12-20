@@ -2,22 +2,12 @@
 """Windows Local Guojin MiniQMT (国金证券 xttrader) Live Sync & Semi-Auto Execution Bridge.
 
 Run with: E:\\My Code\\ProBigA\\runtime\\qmt-py313\\Scripts\\python.exe tools/gj_qmt_live_bridge.py
-
-Safety Locks:
-- By default (`GJ_LIVE_TRADING_ARMED=0`), runs in READONLY_SYNC mode:
-  syncs your REAL Guojin cash, total asset, and holdings into ProBigA every 10s,
-  and NEVER submits any broker order even if the Web UI switch is turned ON.
-- Only when BOTH:
-  (1) Web UI switch `st_live_broker_config.live_switch_enabled == 1`
-  AND
-  (2) Local env `GJ_LIVE_TRADING_ARMED=1`
-  will queued semi-auto orders in `st_live_order_queue` be submitted to Guojin MiniQMT!
+Zero-DDL persistence via `st_strategy_center_config` (`_gj_qmt_*` keys).
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
 import time
@@ -25,20 +15,26 @@ from datetime import datetime
 from pathlib import Path
 
 from dotenv import dotenv_values
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from server.engine.gj_live_broker import BROKER_ID, ensure_live_broker_tables, evaluate_order_risk_gate
+from server.engine.gj_live_broker import (
+    KEY_CONFIG,
+    KEY_ORDERS,
+    KEY_SNAPSHOT,
+    _default_config,
+    _kv_get,
+    _kv_set,
+    evaluate_order_risk_gate,
+)
 
 
 def _mask_account(acc: str) -> str:
     s = str(acc or "").strip()
-    if len(s) <= 4:
-        return s
-    return f"{s[:2]}****{s[-4:]}"
+    return s if len(s) <= 4 else f"{s[:2]}****{s[-4:]}"
 
 
 def _to_qmt_code(code: str) -> str:
@@ -54,8 +50,7 @@ def _load_env() -> dict[str, str]:
     merged: dict[str, str] = {}
     for p in (Path(r"E:\My Code\ProBigA\.env"), ROOT / ".env"):
         if p.exists():
-            raw = dotenv_values(str(p))
-            for k, v in raw.items():
+            for k, v in dotenv_values(str(p)).items():
                 if v is not None:
                     merged[k.lstrip("\ufeff")] = v
     for k, v in os.environ.items():
@@ -65,7 +60,7 @@ def _load_env() -> dict[str, str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Guojin MiniQMT Live Sync & Semi-Auto Order Bridge")
-    parser.add_argument("--mini-path", default="", help="Path to Guojin userdata_mini (default D:\\国金证券QMT交易端\\userdata_mini)")
+    parser.add_argument("--mini-path", default="", help="Path to Guojin userdata_mini")
     parser.add_argument("--account", default="", help="Guojin Stock Account ID (or env GJ_QMT_ACCOUNT_ID)")
     parser.add_argument("--interval", type=int, default=10, help="Sync/poll interval seconds (default 10)")
     parser.add_argument("--once", action="store_true", help="Run one sync/poll cycle and exit")
@@ -91,9 +86,6 @@ def main() -> int:
     from xtquant.xttype import StockAccount
 
     eng = create_engine(db_url, pool_pre_ping=True, future=True)
-    with eng.begin() as conn:
-        ensure_live_broker_tables(conn)
-
     session_id = int(time.time()) % 900000 + 100000
     print(f"[INFO] Connecting Guojin MiniQMT path={mini_path} account={_mask_account(account_id)} mode={bridge_mode}")
     trader = XtQuantTrader(mini_path, session_id)
@@ -102,13 +94,14 @@ def main() -> int:
     if conn_res != 0:
         print(f"[ERROR] XtQuantTrader.connect() failed code={conn_res}. 请确认已以「极简模式/独立交易」登录国金QMT！")
         with eng.begin() as conn:
-            conn.execute(
-                text(
-                    "UPDATE st_live_broker_config SET bridge_status='CONNECT_FAILED', bridge_mode=:m, "
-                    "bridge_note=:nt, bridge_heartbeat_at=NOW() WHERE broker_id=:bid"
-                ),
-                {"m": bridge_mode, "nt": f"MiniQMT连接失败(code={conn_res})，请勾选极简模式登录", "bid": BROKER_ID},
-            )
+            cfg = {**_default_config(), **(_kv_get(conn, KEY_CONFIG, {}) or {})}
+            cfg.update({
+                "bridge_status": "CONNECT_FAILED",
+                "bridge_mode": bridge_mode,
+                "bridge_heartbeat_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "bridge_note": f"MiniQMT连接失败(code={conn_res})，请勾选极简模式登录",
+            })
+            _kv_set(conn, KEY_CONFIG, cfg, updated_by="win_bridge")
         return 2
 
     acc = StockAccount(account_id, "STOCK")
@@ -147,150 +140,97 @@ def main() -> int:
                     "pnl_pct": pnl_pct,
                 })
 
+            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            today_str = now_str[:10]
             with eng.begin() as conn:
-                prev_peak = float(
-                    conn.execute(
-                        text("SELECT COALESCE(peak_asset, 0) FROM st_live_broker_snapshot WHERE broker_id=:bid"),
-                        {"bid": BROKER_ID},
-                    ).scalar()
-                    or 0.0
-                )
+                prev_snap = _kv_get(conn, KEY_SNAPSHOT, {}) or {}
+                prev_peak = float(prev_snap.get("peak_asset") or 0.0)
                 peak_asset_cache = max(peak_asset_cache, prev_peak, total_asset)
                 dd_pct = round(max(0.0, (1.0 - total_asset / peak_asset_cache) * 100.0), 2) if peak_asset_cache > 0 else 0.0
 
-                conn.execute(
-                    text(
-                        """
-                        INSERT INTO st_live_broker_snapshot
-                            (broker_id, account_mask, total_asset, cash, market_value, frozen_cash,
-                             peak_asset, drawdown_pct, positions_json, synced_at)
-                        VALUES
-                            (:bid, :mask, :ta, :cash, :mv, :frz, :pk, :dd, :pj, NOW())
-                        ON DUPLICATE KEY UPDATE
-                            account_mask=VALUES(account_mask), total_asset=VALUES(total_asset),
-                            cash=VALUES(cash), market_value=VALUES(market_value),
-                            frozen_cash=VALUES(frozen_cash), peak_asset=VALUES(peak_asset),
-                            drawdown_pct=VALUES(drawdown_pct), positions_json=VALUES(positions_json),
-                            synced_at=NOW()
-                        """
-                    ),
+                _kv_set(
+                    conn,
+                    KEY_SNAPSHOT,
                     {
-                        "bid": BROKER_ID,
-                        "mask": _mask_account(account_id),
-                        "ta": round(total_asset, 2),
+                        "account_mask": _mask_account(account_id),
+                        "total_asset": round(total_asset, 2),
                         "cash": round(cash, 2),
-                        "mv": round(mkt_val, 2),
-                        "frz": round(frozen, 2),
-                        "pk": round(peak_asset_cache, 2),
-                        "dd": dd_pct,
-                        "pj": json.dumps(positions, ensure_ascii=False),
+                        "market_value": round(mkt_val, 2),
+                        "frozen_cash": round(frozen, 2),
+                        "peak_asset": round(peak_asset_cache, 2),
+                        "drawdown_pct": dd_pct,
+                        "positions": positions,
+                        "synced_at": now_str,
                     },
-                )
-                conn.execute(
-                    text(
-                        """
-                        UPDATE st_live_broker_config
-                        SET account_mask=:mask, bridge_status='CONNECTED', bridge_mode=:m,
-                            bridge_heartbeat_at=NOW(), bridge_note=:nt
-                        WHERE broker_id=:bid
-                        """
-                    ),
-                    {
-                        "mask": _mask_account(account_id),
-                        "m": bridge_mode,
-                        "nt": f"已连接国金MiniQMT（持仓 {len(positions)} 只 · 可用 ¥{cash:,.0f}）",
-                        "bid": BROKER_ID,
-                    },
+                    updated_by="win_bridge",
                 )
 
-                # Poll queued orders
-                cfg = conn.execute(
-                    text("SELECT * FROM st_live_broker_config WHERE broker_id=:bid"),
-                    {"bid": BROKER_ID},
-                ).mappings().one()
-                queued = conn.execute(
-                    text(
-                        "SELECT * FROM st_live_order_queue WHERE broker_id=:bid AND status='QUEUED' ORDER BY id ASC LIMIT 5"
-                    ),
-                    {"bid": BROKER_ID},
-                ).mappings().all()
+                cfg = {**_default_config(), **(_kv_get(conn, KEY_CONFIG, {}) or {})}
+                cfg.update({
+                    "account_mask": _mask_account(account_id),
+                    "bridge_status": "CONNECTED",
+                    "bridge_mode": bridge_mode,
+                    "bridge_heartbeat_at": now_str,
+                    "bridge_note": f"已连接国金MiniQMT（持仓 {len(positions)} 只 · 可用 ¥{cash:,.0f}）",
+                })
+                _kv_set(conn, KEY_CONFIG, cfg, updated_by="win_bridge")
 
-                today_str = datetime.now().strftime("%Y-%m-%d")
-                today_buy = float(
-                    conn.execute(
-                        text(
-                            "SELECT COALESCE(SUM(est_amount),0) FROM st_live_order_queue "
-                            "WHERE broker_id=:bid AND DATE(created_at)=:d AND side='BUY' AND status IN ('SUBMITTED','FILLED')"
-                        ),
-                        {"bid": BROKER_ID, "d": today_str},
-                    ).scalar()
-                    or 0.0
+                all_orders = list(_kv_get(conn, KEY_ORDERS, []) or [])
+                today_buy = sum(
+                    float(o.get("est_amount") or 0)
+                    for o in all_orders
+                    if str(o.get("created_at") or "").startswith(today_str)
+                    and str(o.get("side") or "").upper() == "BUY"
+                    and str(o.get("status") or "") in ("SUBMITTED", "FILLED")
                 )
-
-                for o in queued:
+                changed = False
+                for o in reversed(all_orders):
+                    if str(o.get("status")) != "QUEUED":
+                        continue
+                    changed = True
+                    o["updated_at"] = now_str
                     if not local_armed:
-                        conn.execute(
-                            text(
-                                "UPDATE st_live_order_queue SET status='BLOCKED', "
-                                "broker_msg='本机安全锁未开启(GJ_LIVE_TRADING_ARMED=0)，已拦截' WHERE id=:id"
-                            ),
-                            {"id": o["id"]},
-                        )
+                        o["status"] = "BLOCKED"
+                        o["broker_msg"] = "本机安全锁未开启(GJ_LIVE_TRADING_ARMED=0)，已拦截"
                         continue
                     ok, reasons = evaluate_order_risk_gate(
-                        live_switch_enabled=bool(cfg["live_switch_enabled"]),
-                        stock_code=str(o["stock_code"]),
-                        side=str(o["side"]),
-                        quantity=int(o["quantity"]),
-                        limit_price=float(o["limit_price"]),
-                        max_single_order_yuan=float(cfg["max_single_order_yuan"]),
-                        max_daily_buy_yuan=float(cfg["max_daily_buy_yuan"]),
+                        live_switch_enabled=bool(cfg.get("live_switch_enabled")),
+                        stock_code=str(o.get("stock_code") or ""),
+                        side=str(o.get("side") or ""),
+                        quantity=int(o.get("quantity") or 0),
+                        limit_price=float(o.get("limit_price") or 0),
+                        max_single_order_yuan=float(cfg.get("max_single_order_yuan") or 20000.0),
+                        max_daily_buy_yuan=float(cfg.get("max_daily_buy_yuan") or 50000.0),
                         today_buy_yuan=today_buy,
-                        max_daily_loss_pct=float(cfg["max_daily_loss_pct"]),
+                        max_daily_loss_pct=float(cfg.get("max_daily_loss_pct") or 2.0),
                         current_drawdown_pct=dd_pct,
                         has_recent_duplicate=False,
                     )
                     if not ok:
-                        conn.execute(
-                            text("UPDATE st_live_order_queue SET status='BLOCKED', broker_msg=:m WHERE id=:id"),
-                            {"m": "；".join(reasons)[:250], "id": o["id"]},
-                        )
+                        o["status"] = "BLOCKED"
+                        o["broker_msg"] = "；".join(reasons)[:250]
                         continue
-
                     qcode = _to_qmt_code(str(o["stock_code"]))
                     order_type = xtconstant.STOCK_BUY if str(o["side"]).upper() == "BUY" else xtconstant.STOCK_SELL
-                    px_type = xtconstant.LATEST_PRICE if str(o["price_type"]).upper() == "LATEST" else xtconstant.FIX_PRICE
+                    px_type = xtconstant.LATEST_PRICE if str(o.get("price_type")).upper() == "LATEST" else xtconstant.FIX_PRICE
                     oid = trader.order_stock(
-                        acc,
-                        qcode,
-                        order_type,
-                        int(o["quantity"]),
-                        px_type,
-                        float(o["limit_price"]),
-                        "probiga_semi_auto",
-                        str(o["order_uid"]),
+                        acc, qcode, order_type, int(o["quantity"]), px_type,
+                        float(o["limit_price"]), "probiga_semi_auto", str(o["order_uid"]),
                     )
                     if oid and int(oid) > 0:
                         if str(o["side"]).upper() == "BUY":
-                            today_buy += float(o["est_amount"] or 0)
-                        conn.execute(
-                            text(
-                                "UPDATE st_live_order_queue SET status='SUBMITTED', broker_order_id=:boid, "
-                                "broker_msg='已成功报送国金证券MiniQMT' WHERE id=:id"
-                            ),
-                            {"boid": str(oid), "id": o["id"]},
-                        )
+                            today_buy += float(o.get("est_amount") or 0)
+                        o["status"] = "SUBMITTED"
+                        o["broker_order_id"] = str(oid)
+                        o["broker_msg"] = "已成功报送国金证券MiniQMT"
                         print(f"[ORDER SUBMITTED] {o['side']} {qcode} qty={o['quantity']} px={o['limit_price']} oid={oid}")
                     else:
-                        conn.execute(
-                            text(
-                                "UPDATE st_live_order_queue SET status='REJECTED', "
-                                "broker_msg=:m WHERE id=:id"
-                            ),
-                            {"m": f"国金MiniQMT拒单(返回值={oid})", "id": o["id"]},
-                        )
+                        o["status"] = "REJECTED"
+                        o["broker_msg"] = f"国金MiniQMT拒单(返回值={oid})"
+                if changed:
+                    _kv_set(conn, KEY_ORDERS, all_orders[:100], updated_by="win_bridge")
 
-            print(f"[{datetime.now().strftime('%H:%M:%S')}] Synced asset=¥{total_asset:,.2f} cash=¥{cash:,.2f} pos={len(positions)} mode={bridge_mode}")
+            print(f"[{now_str[11:]}] Synced asset=¥{total_asset:,.2f} cash=¥{cash:,.2f} pos={len(positions)} mode={bridge_mode}")
             if args.once:
                 break
             time.sleep(max(3, int(args.interval)))
