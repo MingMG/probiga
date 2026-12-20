@@ -8,9 +8,11 @@ from pydantic import BaseModel, Field
 
 from server.api.routers._engine import get_engine
 from server.engine.gj_live_broker import (
+    ack_bridge_order,
     cancel_queued_order,
     get_live_broker_status,
     submit_semi_auto_order,
+    sync_from_bigqmt_bridge,
     update_live_broker_switch,
 )
 
@@ -67,3 +69,47 @@ def live_broker_order(payload: SemiAutoOrderPayload):
 @router.post("/order/{order_uid}/cancel")
 def live_broker_cancel(order_uid: str = Path(..., min_length=8, max_length=40)):
     return cancel_queued_order(get_engine(), order_uid)
+
+
+class BridgeSyncPayload(BaseModel):
+    account_mask: str = Field(default="")
+    total_asset: float = Field(default=0.0)
+    cash: float = Field(default=0.0)
+    market_value: float = Field(default=0.0)
+    frozen_cash: float = Field(default=0.0)
+    positions: list[dict] = Field(default_factory=list)
+    bridge_mode: str = Field(default="READONLY_SYNC")
+    bridge_note: str = Field(default="")
+
+
+class BridgeOrderAckPayload(BaseModel):
+    order_uid: str = Field(..., min_length=8, max_length=40)
+    status: str = Field(..., pattern=r"^(SUBMITTED|FILLED|BLOCKED|REJECTED|CANCELLED)$")
+    broker_order_id: str = Field(default="")
+    broker_msg: str = Field(default="")
+
+
+@router.post("/bridge/sync")
+def live_broker_bridge_sync(payload: BridgeSyncPayload):
+    return sync_from_bigqmt_bridge(
+        get_engine(),
+        account_mask=payload.account_mask,
+        total_asset=payload.total_asset,
+        cash=payload.cash,
+        market_value=payload.market_value,
+        frozen_cash=payload.frozen_cash,
+        positions=payload.positions,
+        bridge_mode=payload.bridge_mode,
+        bridge_note=payload.bridge_note,
+    )
+
+
+@router.post("/bridge/order-ack")
+def live_broker_bridge_ack(payload: BridgeOrderAckPayload):
+    return ack_bridge_order(
+        get_engine(),
+        order_uid=payload.order_uid,
+        status=payload.status,
+        broker_order_id=payload.broker_order_id,
+        broker_msg=payload.broker_msg,
+    )

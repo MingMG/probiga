@@ -319,6 +319,122 @@ def cancel_queued_order(engine, order_uid: str) -> dict[str, Any]:
     }
 
 
+def sync_from_bigqmt_bridge(
+    engine,
+    *,
+    account_mask: str,
+    total_asset: float,
+    cash: float,
+    market_value: float,
+    frozen_cash: float,
+    positions: list[dict[str, Any]],
+    bridge_mode: str = "READONLY_SYNC",
+    bridge_note: str = "",
+) -> dict[str, Any]:
+    """Receive real Guojin Big-QMT account/holdings snapshot and return any QUEUED semi-auto orders."""
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    today_str = now_str[:10]
+    mode = "LIVE_ARMED" if str(bridge_mode).upper() == "LIVE_ARMED" else "READONLY_SYNC"
+
+    with engine.begin() as conn:
+        prev_snap = _kv_get(conn, KEY_SNAPSHOT, {}) or {}
+        prev_peak = float(prev_snap.get("peak_asset") or 0.0)
+        peak = max(prev_peak, float(total_asset or 0.0))
+        dd_pct = round(max(0.0, (1.0 - float(total_asset or 0.0) / peak) * 100.0), 2) if peak > 0 else 0.0
+
+        clean_pos = []
+        for p in positions or []:
+            qty = int(p.get("qty") or 0)
+            code = str(p.get("stock_code") or "").strip()[:6]
+            if qty > 0 and len(code) == 6 and code.isdigit():
+                clean_pos.append({
+                    "stock_code": code,
+                    "stock_name": str(p.get("stock_name") or code)[:40],
+                    "qty": qty,
+                    "can_use_qty": int(p.get("can_use_qty") or 0),
+                    "avg_price": round(float(p.get("avg_price") or 0), 3),
+                    "market_value": round(float(p.get("market_value") or 0), 2),
+                    "pnl_pct": p.get("pnl_pct"),
+                })
+
+        _kv_set(
+            conn,
+            KEY_SNAPSHOT,
+            {
+                "account_mask": str(account_mask or "")[:32],
+                "total_asset": round(float(total_asset or 0), 2),
+                "cash": round(float(cash or 0), 2),
+                "market_value": round(float(market_value or 0), 2),
+                "frozen_cash": round(float(frozen_cash or 0), 2),
+                "peak_asset": round(peak, 2),
+                "drawdown_pct": dd_pct,
+                "positions": clean_pos,
+                "synced_at": now_str,
+            },
+            updated_by="bigqmt_bridge",
+        )
+
+        cfg = {**_default_config(), **(_kv_get(conn, KEY_CONFIG, {}) or {})}
+        cfg.update({
+            "account_mask": str(account_mask or cfg.get("account_mask") or "")[:32],
+            "bridge_status": "CONNECTED",
+            "bridge_mode": mode,
+            "bridge_heartbeat_at": now_str,
+            "bridge_note": str(bridge_note or f"大QMT已同步（持仓 {len(clean_pos)} 只 · 可用 ¥{cash:,.2f}）")[:200],
+        })
+        _kv_set(conn, KEY_CONFIG, cfg, updated_by="bigqmt_bridge")
+
+        all_orders = list(_kv_get(conn, KEY_ORDERS, []) or [])
+        queued = [
+            o for o in all_orders
+            if str(o.get("created_at") or "").startswith(today_str) and str(o.get("status")) == "QUEUED"
+        ]
+
+    return {
+        "status": "ok",
+        "synced_at": now_str,
+        "live_switch_enabled": bool(cfg.get("live_switch_enabled")),
+        "risk_limits": {
+            "max_single_order_yuan": float(cfg.get("max_single_order_yuan") or 20000.0),
+            "max_daily_buy_yuan": float(cfg.get("max_daily_buy_yuan") or 50000.0),
+            "max_daily_loss_pct": float(cfg.get("max_daily_loss_pct") or 2.0),
+        },
+        "drawdown_pct": dd_pct,
+        "queued_orders": queued,
+    }
+
+
+def ack_bridge_order(
+    engine,
+    *,
+    order_uid: str,
+    status: str,
+    broker_order_id: str = "",
+    broker_msg: str = "",
+) -> dict[str, Any]:
+    """Update a QUEUED order ticket with execution result from Big-QMT strategy."""
+    uid = str(order_uid or "").strip()
+    st = str(status or "").upper()
+    if st not in ("SUBMITTED", "FILLED", "BLOCKED", "REJECTED", "CANCELLED"):
+        return {"status": "error", "updated": False, "message": "invalid status"}
+    updated = False
+    with engine.begin() as conn:
+        all_orders = list(_kv_get(conn, KEY_ORDERS, []) or [])
+        for o in all_orders:
+            if str(o.get("order_uid")) == uid:
+                o["status"] = st
+                if broker_order_id:
+                    o["broker_order_id"] = str(broker_order_id)[:64]
+                if broker_msg:
+                    o["broker_msg"] = str(broker_msg)[:250]
+                o["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                updated = True
+                break
+        if updated:
+            _kv_set(conn, KEY_ORDERS, all_orders[:100], updated_by="bigqmt_ack")
+    return {"status": "ok", "updated": updated, "order_uid": uid}
+
+
 def load_real_guojin_positions(conn) -> list[dict[str, Any]]:
     """Read synced Guojin real holdings for STEP 4 Holding Guard (non-failing)."""
     try:
