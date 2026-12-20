@@ -6366,6 +6366,9 @@
                 var finalizeRender = function (displayGovernance) {
                     window._strategyCenterGovernance = displayGovernance;
                     renderStrategyCenter(container, data || {}, displayGovernance, history);
+                    if (window.SoloCockpit && typeof window.SoloCockpit.mountBacktestScorecard === 'function') {
+                        window.SoloCockpit.mountBacktestScorecard(container);
+                    }
                     var governanceDegraded = displayGovernance.status === 'degraded' || displayGovernance.input_ready === false;
                     var diagnosticsDegraded = data.status === 'degraded' || data.is_stale === true;
                     setStatus(governanceDegraded ? (displayGovernance._fallback_canonical_date ? '当前展示 ' + displayGovernance._fallback_canonical_date + ' 最近已完成榜单（今日尚未产出）' : '规范策略治理数据降级') : (diagnosticsDegraded ? '规范策略治理已就绪；研究输入诊断降级' : '动态策略治理已就绪'), governanceDegraded);

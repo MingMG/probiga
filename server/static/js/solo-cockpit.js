@@ -392,39 +392,16 @@
         }
         html += '</section>';
 
-        // Row 3.5: 2-Year Empirical Backtest Proof Scorecard
-        var bt = data.backtest_scorecard || {};
-        var btRows = bt.rows || [];
-        if (btRows.length) {
-            html += '<section style="' + cardStyle + '">' +
-                '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">' +
-                '<div><div style="font-size:11px;color:#64748b;font-weight:600">📊 2 年全市场实证回测绩效对比（' + esc(bt.period || '2024-12-20 ~ 2026-12-18') + ' · ' + esc(bt.trading_days || 484) + ' 交易日）</div>' +
-                '<h3 style="margin:2px 0 0;font-size:16px">不拍脑袋选股：只保留 2 年样本内外双正的赚钱引擎</h3></div>' +
-                '<span style="font-size:11.5px;color:#64748b">' + esc(bt.cost_model || '') + '</span>' +
-                '</div>' +
-                '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse"><thead><tr>' +
-                '<th style="' + thStyle + '">策略 / 轨道</th><th style="' + thStyle + '">胜率 / 盈亏比</th><th style="' + thStyle + '">IS (2025)</th><th style="' + thStyle + '">OOS (2026)</th><th style="' + thStyle + '">2年累计收益</th><th style="' + thStyle + '">最大回撤</th><th style="' + thStyle + '">实盘状态与纪律</th>' +
-                '</tr></thead><tbody>' +
-                btRows.map(function (b) {
-                    var dim = b.tone === 'danger' ? 'opacity:0.72;background:#fef2f2' : '';
-                    return '<tr style="' + dim + '"><td style="' + tdStyle + '"><b>' + esc(b.name) + '</b><br><span style="font-size:11px;color:#64748b">' + esc(b.note || '') + '</span></td>' +
-                        '<td style="' + tdStyle + ';white-space:nowrap">' + esc(b.win_rate) + '<br><span style="color:#64748b;font-size:11px">' + esc(b.avg_ret) + '</span></td>' +
-                        '<td style="' + tdStyle + ';white-space:nowrap"><b>' + esc(b.is_2025) + '</b></td>' +
-                        '<td style="' + tdStyle + ';white-space:nowrap"><b>' + esc(b.oos_2026) + '</b></td>' +
-                        '<td style="' + tdStyle + ';white-space:nowrap"><b>' + esc(b.cum_2y) + '</b></td>' +
-                        '<td style="' + tdStyle + ';white-space:nowrap;color:#b91c1c"><b>' + esc(b.max_dd) + '</b></td>' +
-                        '<td style="' + tdStyle + ';white-space:nowrap">' + badge(b.status, b.tone) + '</td></tr>';
-                }).join('') + '</tbody></table></div></section>';
-        }
-
         // Row 4: 2Y-Verified Dual-Track Individual Stock Pool + Landmine Veto + ATR Sizing + 09:26 Auction Light
         html += '<section style="' + cardStyle + '">' +
             '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">' +
             '<div style="font-size:11px;color:#64748b;font-weight:600">STEP 5 · 实证双轨 A 股精选池（已过 7 日公告/资金流硬排雷 · 单票 ATR 控风险 ≤1.2%本金）</div>' +
+            '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
+            '<button type="button" onclick="switchTab(\'strategy-center\')" style="padding:3px 10px;border:1px solid #cbd5e1;border-radius:999px;background:#f8fafc;color:#1d4ed8;font-size:11.5px;font-weight:600;cursor:pointer">📊 查看2年实证回测对比 →</button>' +
             (lmBlocked.length
                 ? badge('💣 已排雷拦截 ' + lmBlocked.length + ' 只', 'danger')
                 : badge('🟢 今日候选池 0 踩雷', 'safe')) +
-            '</div>' +
+            '</div></div>' +
             (lmBlocked.length ? '<div style="background:#fef2f2;border:1px solid #fecaca;border-radius:8px;padding:8px 10px;font-size:12px;color:#991b1b;margin-bottom:12px"><b>💣 一票排雷已自动剔除：</b>' +
                 lmBlocked.map(function (b) { return esc(b.stock_code + ' ' + b.stock_name) + '（' + esc((b.reasons || []).join('；')) + '）'; }).join(' ｜ ') + '</div>' : '') +
             '<h3 style="margin:0 0 10px;font-size:16px">轨道 A：实盘冠军主线身位龙（2年实证：胜率 52.1% / 笔均 +0.57% · 严守隔日不板即兑现，禁拿3天）</h3>' +
@@ -575,7 +552,48 @@
         });
     }
 
+    function renderBacktestCardHtml(bt) {
+        var btRows = (bt && bt.rows) || [];
+        if (!btRows.length) return '';
+        var cardStyle = 'background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:16px;margin-bottom:14px;box-shadow:0 1px 2px rgba(15,23,42,.04)';
+        var thStyle = 'text-align:left;padding:8px 6px;border-bottom:1px solid #e2e8f0;font-size:12px;color:#475569;white-space:nowrap';
+        var tdStyle = 'padding:8px 6px;border-bottom:1px solid #f1f5f9;font-size:12.5px;vertical-align:top';
+        return '<section id="sc2yBacktestCard" style="' + cardStyle + '">' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">' +
+            '<div><div style="font-size:11px;color:#64748b;font-weight:600">📊 2 年全市场实证回测绩效对比（' + esc(bt.period || '2024-12-20 ~ 2026-12-18') + ' · ' + esc(bt.trading_days || 484) + ' 交易日）</div>' +
+            '<h3 style="margin:2px 0 0;font-size:16px">不拍脑袋选股：只保留 2 年样本内外双正的赚钱引擎</h3></div>' +
+            '<span style="font-size:11.5px;color:#64748b">' + esc(bt.cost_model || '') + '</span>' +
+            '</div>' +
+            '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse"><thead><tr>' +
+            '<th style="' + thStyle + '">策略 / 轨道</th><th style="' + thStyle + '">胜率 / 盈亏比</th><th style="' + thStyle + '">IS (2025)</th><th style="' + thStyle + '">OOS (2026)</th><th style="' + thStyle + '">2年累计收益</th><th style="' + thStyle + '">最大回撤</th><th style="' + thStyle + '">实盘状态与纪律</th>' +
+            '</tr></thead><tbody>' +
+            btRows.map(function (b) {
+                var dim = b.tone === 'danger' ? 'opacity:0.72;background:#fef2f2' : '';
+                return '<tr style="' + dim + '"><td style="' + tdStyle + '"><b>' + esc(b.name) + '</b><br><span style="font-size:11px;color:#64748b">' + esc(b.note || '') + '</span></td>' +
+                    '<td style="' + tdStyle + ';white-space:nowrap">' + esc(b.win_rate) + '<br><span style="color:#64748b;font-size:11px">' + esc(b.avg_ret) + '</span></td>' +
+                    '<td style="' + tdStyle + ';white-space:nowrap"><b>' + esc(b.is_2025) + '</b></td>' +
+                    '<td style="' + tdStyle + ';white-space:nowrap"><b>' + esc(b.oos_2026) + '</b></td>' +
+                    '<td style="' + tdStyle + ';white-space:nowrap"><b>' + esc(b.cum_2y) + '</b></td>' +
+                    '<td style="' + tdStyle + ';white-space:nowrap;color:#b91c1c"><b>' + esc(b.max_dd) + '</b></td>' +
+                    '<td style="' + tdStyle + ';white-space:nowrap">' + badge(b.status, b.tone) + '</td></tr>';
+            }).join('') + '</tbody></table></div></section>';
+    }
+
     global.SoloCockpit = {
+        mountBacktestScorecard: function (container) {
+            if (!container) return;
+            var old = container.querySelector('#sc2yBacktestCard');
+            if (old) old.remove();
+            fetch('/api/strategy-center/solo-cockpit', { cache: 'no-store' })
+                .then(function (r) { return r.json(); })
+                .then(function (d) {
+                    if (!d || !d.backtest_scorecard) return;
+                    if (container.querySelector('#sc2yBacktestCard')) return;
+                    var wrap = document.createElement('div');
+                    wrap.innerHTML = renderBacktestCardHtml(d.backtest_scorecard);
+                    if (wrap.firstChild) container.insertBefore(wrap.firstChild, container.firstChild);
+                }).catch(function () {});
+        },
         load: function (dateStr, container, opts) {
             if (!container) return;
             container.innerHTML = '<div class="loading">正在加载我的实战交易台（情绪周期 / 板块轮动 / 三战法精选 / 持仓体检）…</div>';
