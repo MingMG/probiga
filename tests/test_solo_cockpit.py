@@ -53,3 +53,16 @@ def test_backtest_scorecard_2y_contains_verified_and_retired():
     keys = {r["key"] for r in rows}
     assert {"all_weather_dual", "dragon_t1", "retired_raw_pb", "benchmark_eq_a"} <= keys
     assert BACKTEST_SCORECARD_2Y["trading_days"] == 484
+
+
+def test_atr_sizing_and_wecom_formatter():
+    from server.engine.solo_risk_guard import compute_atr_sizing, format_window_wecom_message
+
+    high_vol = compute_atr_sizing([11.5] * 20, [9.5] * 20, [10.0] * 20, hard_stop=9.4, max_risk_pct=1.2, max_single_pct=15.0)
+    low_vol = compute_atr_sizing([10.2] * 20, [9.9] * 20, [10.0] * 20, hard_stop=9.6, max_risk_pct=1.2, max_single_pct=15.0)
+    assert low_vol["rec_pos_pct"] > high_vol["rec_pos_pct"]
+    halved = compute_atr_sizing([10.2] * 20, [9.9] * 20, [10.0] * 20, hard_stop=9.6, max_risk_pct=1.2, max_single_pct=15.0, governor_scale=0.5)
+    assert halved["rec_pos_pct"] <= low_vol["rec_pos_pct"]
+
+    msg = format_window_wecom_message({"trade_date": "2026-12-18", "market": {"cycle": "弱市", "position_cap_pct": 20}}, "premarket")
+    assert "09:10" in msg and "2026-12-18" in msg

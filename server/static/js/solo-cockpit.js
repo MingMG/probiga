@@ -56,13 +56,14 @@
                 out.innerHTML = '<div style="color:#b91c1c;font-size:13px">' + esc((d && d.error) || '诊断失败') + '</div>';
                 return;
             }
-            var m = d.metrics || {}, diag = d.diagnosis || {}, scs = d.scenarios || [];
+            var m = d.metrics || {}, diag = d.diagnosis || {}, scs = d.scenarios || [], lms = d.landmine_alerts || [];
             out.innerHTML =
                 '<div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:12px;margin-top:8px">' +
                 '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;margin-bottom:8px">' +
                 '<strong style="font-size:15px">' + esc(d.stock_code + ' ' + d.stock_name) + ' <span style="font-weight:400;color:#64748b;font-size:12px">(' + esc(d.industry) + ' · ' + esc(d.trade_date) + ')</span></strong>' +
                 badge(diag.label || '已诊断', diag.severity || 'neutral') +
                 '</div>' +
+                (lms.length ? '<div style="background:#fef2f2;border:1px solid #fca5a5;color:#991b1b;border-radius:6px;padding:6px 8px;font-size:12px;margin-bottom:8px">💣 <b>一票排雷告警：</b>' + esc(lms.join('；')) + '</div>' : '') +
                 '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:6px;font-size:12px;margin-bottom:8px">' +
                 '<div>收盘：<b>' + fmtNum(m.close) + '</b> (' + fmtPct(m.change_pct) + ')</div>' +
                 '<div>成交额：<b>' + fmtNum(m.amount_yi, 1) + '亿</b></div>' +
@@ -70,6 +71,7 @@
                 '<div>MA5 / MA20：<b>' + fmtNum(m.ma5) + ' / ' + fmtNum(m.ma20) + '</b></div>' +
                 '<div>支撑 / 压力：<b>' + fmtNum(m.support_ref) + ' / ' + fmtNum(m.resistance_20d) + '</b></div>' +
                 '<div>硬止损位：<b style="color:#b91c1c">' + fmtNum(m.hard_stop) + '</b></div>' +
+                '<div>20日ATR / 建议仓：<b style="color:#1d4ed8">' + (m.atr_pct == null ? '—' : fmtNum(m.atr_pct, 1) + '%') + ' / ≤' + (m.rec_pos_pct == null ? '—' : fmtNum(m.rec_pos_pct, 1) + '%') + '</b></div>' +
                 '</div>' +
                 '<div style="font-size:12px;color:#0f172a;margin-bottom:6px"><b>核心结论：</b>' + esc(diag.action || '') + '</div>' +
                 '<ul style="margin:0;padding-left:18px;font-size:12px;color:#334155;line-height:1.6">' +
@@ -103,12 +105,28 @@
         var sec = data.sector_rotation || {}, pb = data.playbooks || {}, hg = data.holdings_guard || {};
         var dragons = pb.dragons || [], pullbacks = pb.pullbacks || [], holdings = hg.items || [];
         var nuc = mk.nuclear_feedback || [];
+        var hlth = data.premarket_health || {}, ext = data.external_gate || {}, gov = data.drawdown_governor || {};
+        var lmBlocked = data.landmines_blocked || [], shd = data.shadow_ledger || {};
 
         var cardStyle = 'background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:16px;margin-bottom:14px;box-shadow:0 1px 2px rgba(15,23,42,.04)';
         var thStyle = 'text-align:left;padding:8px 6px;border-bottom:1px solid #e2e8f0;font-size:12px;color:#475569;white-space:nowrap';
         var tdStyle = 'padding:8px 6px;border-bottom:1px solid #f1f5f9;font-size:12.5px;vertical-align:top';
 
         var html = '<div style="max-width:1360px;margin:0 auto;padding:4px 0 24px">';
+
+        // Row 0: Pre-market Health + External Market Gate + Account Drawdown Governor
+        html += '<section style="' + cardStyle + ';padding:12px 16px;background:linear-gradient(90deg,#f8fafc,#ffffff)">' +
+            '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:10px;font-size:12px">' +
+            '<div><div style="color:#64748b;font-weight:600;margin-bottom:4px">🩺 09:10 战前体检（P0核心链路）</div>' +
+            badge(hlth.label || '待检测', hlth.tone || 'neutral') +
+            '<div style="color:#475569;margin-top:4px">' + (hlth.checks || []).map(function (c) { return (c.ok ? '✅' : '⚠️') + esc(c.name); }).join(' · ') + '</div></div>' +
+            '<div><div style="color:#64748b;font-weight:600;margin-bottom:4px">🌍 09:15 外盘门禁（A50 / 纳指 / 汇率）</div>' +
+            badge(ext.label || '待同步', ext.tone || 'neutral') +
+            '<div style="color:#475569;margin-top:4px">' + (ext.items || []).slice(0, 4).map(function (x) { return esc(x.name.replace('美股', '').replace('富时中国', '').replace('港股', '')) + ' ' + fmtPct(x.change_pct); }).join(' · ') + '</div></div>' +
+            '<div><div style="color:#64748b;font-weight:600;margin-bottom:4px">🛡️ 账户回撤自动降档（&gt;5%减半 / &gt;8%锁10%）</div>' +
+            badge(gov.label || '正常', gov.tone || 'safe') +
+            '<div style="color:#475569;margin-top:4px">净值 ' + (gov.total_equity ? '¥' + fmtNum(gov.total_equity, 0) : '—') + ' · 峰值 ' + (gov.peak_equity ? '¥' + fmtNum(gov.peak_equity, 0) : '—') + ' · 系数 ' + fmtNum(gov.position_scale, 2) + 'x</div></div>' +
+            '</div></section>';
 
         // Row 1: Market Regime + Instant Stock Diagnosis
         html += '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:14px;margin-bottom:14px">';
@@ -148,13 +166,15 @@
             '</section>';
         html += '</div>';
 
-        // Row 2: Sector Rotation (Leading vs Lagging)
+        // Row 2: Sector Rotation (Leading vs Lagging + Crowding Brake)
         html += '<section style="' + cardStyle + '">' +
-            '<div style="font-size:11px;color:#64748b;font-weight:600;margin-bottom:6px">STEP 3 · 板块强弱轮动（一眼看清谁在领涨、谁在砸盘）</div>' +
+            '<div style="font-size:11px;color:#64748b;font-weight:600;margin-bottom:6px">STEP 3 · 板块强弱轮动与拥挤度刹车（领涨主线 &gt;95% 拥挤度自动刹车防见顶）</div>' +
             '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px">' +
-            '<div><div style="font-size:12.5px;font-weight:700;color:#b91c1c;margin-bottom:6px">🔥 领涨主线 Top 5</div><div style="display:flex;flex-wrap:wrap;gap:6px">' +
+            '<div><div style="font-size:12.5px;font-weight:700;color:#b91c1c;margin-bottom:6px">🔥 领涨主线 Top 5（含拥挤度监测）</div><div style="display:flex;flex-wrap:wrap;gap:6px">' +
             (sec.leading || []).map(function (s) {
-                return '<div style="background:#fef2f2;border:1px solid #fecaca;border-radius:8px;padding:6px 10px;font-size:12px"><b>' + esc(s.industry) + '</b> ' + fmtPct(s.avg_pct) + ' · 涨停' + esc(s.limit_up_cnt) + ' · 净流' + fmtNum(s.net_inflow_yi, 1) + '亿</div>';
+                var cr = s.crowding || {};
+                var crTag = cr.brake_label ? ' · <span style="font-size:11px">' + esc(cr.brake_label) + (cr.crowding_pct_rank != null ? '(' + cr.crowding_pct_rank + '%)' : '') + '</span>' : '';
+                return '<div style="background:#fef2f2;border:1px solid #fecaca;border-radius:8px;padding:6px 10px;font-size:12px"><b>' + esc(s.industry) + '</b> ' + fmtPct(s.avg_pct) + ' · 涨停' + esc(s.limit_up_cnt) + ' · 净流' + fmtNum(s.net_inflow_yi, 1) + '亿' + crTag + '</div>';
             }).join('') + '</div></div>' +
             '<div><div style="font-size:12.5px;font-weight:700;color:#15803d;margin-bottom:6px">🧊 砸盘领跌 Top 3</div><div style="display:flex;flex-wrap:wrap;gap:6px">' +
             (sec.lagging || []).map(function (s) {
@@ -211,37 +231,76 @@
                 }).join('') + '</tbody></table></div></section>';
         }
 
-        // Row 4: 2Y-Verified Dual-Track Individual Stock Pool + 09:26 Auction Light
+        // Row 4: 2Y-Verified Dual-Track Individual Stock Pool + Landmine Veto + ATR Sizing + 09:26 Auction Light
         html += '<section style="' + cardStyle + '">' +
-            '<div style="font-size:11px;color:#64748b;font-weight:600;margin-bottom:4px">STEP 5 · 实证双轨 A 股个股精选池（含 09:26 竞价红绿灯 · 仅供研究不自动下单）</div>' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">' +
+            '<div style="font-size:11px;color:#64748b;font-weight:600">STEP 5 · 实证双轨 A 股精选池（已过 7 日公告/资金流硬排雷 · 单票 ATR 控风险 ≤1.2%本金）</div>' +
+            (lmBlocked.length
+                ? badge('💣 已排雷拦截 ' + lmBlocked.length + ' 只', 'danger')
+                : badge('🟢 今日候选池 0 踩雷', 'safe')) +
+            '</div>' +
+            (lmBlocked.length ? '<div style="background:#fef2f2;border:1px solid #fecaca;border-radius:8px;padding:8px 10px;font-size:12px;color:#991b1b;margin-bottom:12px"><b>💣 一票排雷已自动剔除：</b>' +
+                lmBlocked.map(function (b) { return esc(b.stock_code + ' ' + b.stock_name) + '（' + esc((b.reasons || []).join('；')) + '）'; }).join(' ｜ ') + '</div>' : '') +
             '<h3 style="margin:0 0 10px;font-size:16px">轨道 A：实盘冠军主线身位龙（2年实证：胜率 52.1% / 笔均 +0.57% · 严守隔日不板即兑现，禁拿3天）</h3>' +
             '<div style="overflow-x:auto;margin-bottom:16px"><table style="width:100%;border-collapse:collapse"><thead><tr>' +
-            '<th style="' + thStyle + '">股票 / 行业</th><th style="' + thStyle + '">身位角色</th><th style="' + thStyle + '">收盘 / 成交 / 换手 / 净流</th><th style="' + thStyle + '">09:26 竞价灯</th><th style="' + thStyle + '">触发条件</th><th style="' + thStyle + '">卖点铁律</th>' +
+            '<th style="' + thStyle + '">股票 / 行业</th><th style="' + thStyle + '">身位角色</th><th style="' + thStyle + '">收盘 / 成交 / 换手</th><th style="' + thStyle + '">ATR建议仓</th><th style="' + thStyle + '">09:26 竞价灯</th><th style="' + thStyle + '">触发与卖点铁律</th>' +
             '</tr></thead><tbody>' +
             (dragons.length ? dragons.map(function (x) {
-                var lt = x.auction_light || {};
-                return '<tr><td style="' + tdStyle + '">' + stockLink(x.stock_code, x.stock_name) + '<br><span style="font-size:11px;color:#64748b">' + esc(x.industry) + '</span></td>' +
+                var lt = x.auction_light || {}, atr = x.atr_sizing || {};
+                var tags = (x.in_mainline ? ' <span style="color:#b91c1c;font-weight:700">[主线]</span>' : '') + (x.crowding_overheated ? ' <span style="color:#b91c1c">[拥挤刹车]</span>' : '');
+                return '<tr><td style="' + tdStyle + '">' + stockLink(x.stock_code, x.stock_name) + '<br><span style="font-size:11px;color:#64748b">' + esc(x.industry) + '</span>' + tags + '</td>' +
                     '<td style="' + tdStyle + '"><b>' + esc(x.role) + '</b></td>' +
-                    '<td style="' + tdStyle + '"><b>' + fmtNum(x.close) + '</b> (' + fmtPct(x.change_pct) + ')<br><span style="color:#64748b">' + fmtNum(x.amount_yi, 1) + '亿 · 换' + fmtNum(x.turnover_pct, 1) + '% · 净' + fmtNum(x.net_inflow_yi, 1) + '亿</span></td>' +
+                    '<td style="' + tdStyle + '"><b>' + fmtNum(x.close) + '</b> (' + fmtPct(x.change_pct) + ')<br><span style="color:#64748b">' + fmtNum(x.amount_yi, 1) + '亿 · 换' + fmtNum(x.turnover_pct, 1) + '%</span></td>' +
+                    '<td style="' + tdStyle + ';white-space:nowrap"><b style="color:#1d4ed8">≤' + fmtNum(atr.rec_pos_pct, 1) + '%</b><br><span style="font-size:11px;color:#64748b">ATR ' + fmtNum(atr.atr_pct, 1) + '%</span></td>' +
                     '<td style="' + tdStyle + '">' + badge(lt.label || '待竞价', lt.tone || 'neutral') + '</td>' +
-                    '<td style="' + tdStyle + '">' + esc(x.trigger) + '</td>' +
-                    '<td style="' + tdStyle + '">' + esc(x.stop_rule) + '</td></tr>';
-            }).join('') : '<tr><td colspan="6" style="' + tdStyle + ';color:#64748b">当日无符合 5亿+ 连板条件的非 ST 标的</td></tr>') +
+                    '<td style="' + tdStyle + '">' + esc(x.trigger) + '<br><span style="color:#b91c1c;font-size:11.5px">' + esc(x.stop_rule) + '</span></td></tr>';
+            }).join('') : '<tr><td colspan="6" style="' + tdStyle + ';color:#64748b">当日无通过排雷且符合 5亿+ 连板条件的非 ST 标的</td></tr>') +
             '</tbody></table></div>' +
             '<h3 style="margin:0 0 10px;font-size:16px">轨道 B：2年实证正收益 · 全天候双引擎（A1 低波强趋势 / A2 冰点反攻 · +30.5% / 回撤 -9.2%）</h3>' +
             '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse"><thead><tr>' +
-            '<th style="' + thStyle + '">股票 / 行业 / 引擎</th><th style="' + thStyle + '">收盘 / 涨跌</th><th style="' + thStyle + '">成交额 / 5日量比 / 20日涨</th><th style="' + thStyle + '">09:26 竞价灯</th><th style="' + thStyle + '">入场纪律</th><th style="' + thStyle + '">止盈止损铁律</th>' +
+            '<th style="' + thStyle + '">股票 / 行业 / 引擎</th><th style="' + thStyle + '">收盘 / 涨跌</th><th style="' + thStyle + '">成交额 / 量比 / 20日涨</th><th style="' + thStyle + '">ATR建议仓</th><th style="' + thStyle + '">09:26 竞价灯</th><th style="' + thStyle + '">入场与止盈止损</th>' +
             '</tr></thead><tbody>' +
             (pullbacks.length ? pullbacks.map(function (x) {
-                var lt = x.auction_light || {};
-                return '<tr><td style="' + tdStyle + '">' + stockLink(x.stock_code, x.stock_name) + '<br><span style="font-size:11px;color:#64748b">' + esc(x.industry) + (x.engine_label ? ' · ' + esc(x.engine_label) : '') + '</span></td>' +
+                var lt = x.auction_light || {}, atr = x.atr_sizing || {};
+                var tags = (x.in_mainline ? ' <span style="color:#b91c1c;font-weight:700">[主线]</span>' : '') + (x.crowding_overheated ? ' <span style="color:#b91c1c">[拥挤刹车]</span>' : '');
+                return '<tr><td style="' + tdStyle + '">' + stockLink(x.stock_code, x.stock_name) + '<br><span style="font-size:11px;color:#64748b">' + esc(x.industry) + (x.engine_label ? ' · ' + esc(x.engine_label) : '') + '</span>' + tags + '</td>' +
                     '<td style="' + tdStyle + '"><b>' + fmtNum(x.close) + '</b><br>' + fmtPct(x.change_pct) + '</td>' +
                     '<td style="' + tdStyle + '">' + fmtNum(x.amount_yi, 1) + '亿 · <b>' + (x.vol_ratio_5d == null ? '—' : fmtNum(x.vol_ratio_5d) + 'x') + '</b><br><span style="color:#64748b">20日 ' + fmtPct(x.chg_20d_pct) + '</span></td>' +
+                    '<td style="' + tdStyle + ';white-space:nowrap"><b style="color:#1d4ed8">≤' + fmtNum(atr.rec_pos_pct, 1) + '%</b><br><span style="font-size:11px;color:#64748b">ATR ' + fmtNum(atr.atr_pct, 1) + '%</span></td>' +
                     '<td style="' + tdStyle + '">' + badge(lt.label || '待竞价', lt.tone || 'neutral') + '</td>' +
-                    '<td style="' + tdStyle + '">' + esc(x.trigger) + '</td>' +
-                    '<td style="' + tdStyle + '">' + esc(x.stop_rule) + '</td></tr>';
+                    '<td style="' + tdStyle + '">' + esc(x.trigger) + '<br><span style="color:#b91c1c;font-size:11.5px">' + esc(x.stop_rule) + '</span></td></tr>';
             }).join('') : '<tr><td colspan="6" style="' + tdStyle + ';background:#fffbeb;color:#92400e;font-weight:600">🛡️ 当前大盘处于弱势防守区（等权全A &lt; MA60 且非冰点反攻日），轨道 B 严格执行空仓防守（绝不抄底下跌中继）；原“裸缩量回踩MA5”经2年实证亏 -32.0% 已淘汰。</td></tr>') +
             '</tbody></table></div></section>';
+
+        // Row 5: STEP 6 Shadow Ledger Forward Tracker + Execution Deviation + 4-Window WeCom Dispatcher
+        var dev = shd.execution_deviation || {};
+        var shRec = shd.recent || [];
+        html += '<section style="' + cardStyle + '">' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">' +
+            '<div><div style="font-size:11px;color:#64748b;font-weight:600">STEP 6 · 09:26 不可篡改影子账本 &amp; 执行偏差账单（绝不碰实盘）</div>' +
+            '<h3 style="margin:2px 0 0;font-size:16px">累计影子信号 ' + esc(shd.total_records || 0) + ' 条 · 已结算 ' + esc(shd.settled_count || 0) + ' 条' +
+            (shd.win_rate_pct != null ? ' · 胜率 ' + esc(shd.win_rate_pct) + '% / 均益 ' + fmtPct(shd.avg_ret_pct) : '') + '</h3></div>' +
+            '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
+            '<button type="button" id="scShadowSnapBtn" style="padding:6px 12px;border:1px solid #0f766e;border-radius:8px;background:#f0fdfa;color:#0f766e;font-weight:600;cursor:pointer;font-size:12px">📌 锁定今日影子快照</button>' +
+            '<select id="scWecomWinSel" style="padding:5px 8px;border:1px solid #cbd5e1;border-radius:6px;font-size:12px">' +
+            '<option value="premarket">09:10 战前体检</option><option value="auction">09:26 竞价红绿灯</option><option value="intraday">盘中持仓秒预警</option><option value="close">14:45 尾盘确认</option><option value="review" selected>17:30 盘后一屏计划</option>' +
+            '</select>' +
+            '<button type="button" id="scWecomWinBtn" style="padding:6px 12px;border:1px solid #2563eb;border-radius:8px;background:#eff6ff;color:#1d4ed8;font-weight:600;cursor:pointer;font-size:12px">📲 推送选定时间窗</button>' +
+            '</div></div>' +
+            '<div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-size:12.5px;color:#334155;margin-bottom:8px"><b>执行偏差对照：</b>' + esc(dev.summary || '—') + '</div>' +
+            (shRec.length ? '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse"><thead><tr>' +
+                '<th style="' + thStyle + '">信号日</th><th style="' + thStyle + '">轨道</th><th style="' + thStyle + '">股票</th><th style="' + thStyle + '">入场基准 / 现价</th><th style="' + thStyle + '">前瞻净收益</th><th style="' + thStyle + '">ATR建议仓</th><th style="' + thStyle + '">是否跟单</th>' +
+                '</tr></thead><tbody>' +
+                shRec.map(function (r) {
+                    return '<tr><td style="' + tdStyle + '">' + esc(r.trade_date) + '</td>' +
+                        '<td style="' + tdStyle + '">' + esc(r.track === 'TRACK_A_DRAGON' ? '轨道A龙头' : '轨道B双引擎') + '</td>' +
+                        '<td style="' + tdStyle + '">' + stockLink(r.stock_code, r.stock_name) + '</td>' +
+                        '<td style="' + tdStyle + '">' + fmtNum(r.entry_px) + ' / ' + (r.latest_px ? fmtNum(r.latest_px) : '待收盘') + '</td>' +
+                        '<td style="' + tdStyle + '">' + (r.ret_pct == null ? '<span style="color:#64748b">待结算</span>' : fmtPct(r.ret_pct)) + '</td>' +
+                        '<td style="' + tdStyle + '">≤' + fmtNum(r.rec_pos_pct, 1) + '%</td>' +
+                        '<td style="' + tdStyle + '">' + (r.in_actual_holdings ? badge('已跟单', 'safe') : badge('未跟单', 'neutral')) + '</td></tr>';
+                }).join('') + '</tbody></table></div>' : '') +
+            '</section>';
 
         html += '</div>';
         container.innerHTML = html;
@@ -258,6 +317,41 @@
         var pushBtn = container.querySelector('#scPushWecomBtn');
         if (pushBtn) {
             pushBtn.addEventListener('click', function () { sendHoldingNotify(pushBtn); });
+        }
+        var snapBtn = container.querySelector('#scShadowSnapBtn');
+        if (snapBtn) {
+            snapBtn.addEventListener('click', function () {
+                snapBtn.disabled = true;
+                snapBtn.textContent = '锁定中…';
+                var u = '/api/strategy-center/solo-cockpit/shadow-snapshot' + (currentTradeDate ? '?trade_date=' + encodeURIComponent(currentTradeDate) : '');
+                fetch(u, { method: 'POST' }).then(function (r) { return r.json(); }).then(function (d) {
+                    snapBtn.disabled = false;
+                    snapBtn.textContent = '✅ 已锁定 ' + ((d && d.recorded) || 0) + ' 条新记录';
+                    setTimeout(function () { global.SoloCockpit.load(currentTradeDate, container, opts); }, 600);
+                }).catch(function () {
+                    snapBtn.disabled = false;
+                    snapBtn.textContent = '❌ 锁定失败';
+                });
+            });
+        }
+        var winBtn = container.querySelector('#scWecomWinBtn');
+        if (winBtn) {
+            winBtn.addEventListener('click', function () {
+                var sel = container.querySelector('#scWecomWinSel');
+                var w = (sel && sel.value) || 'review';
+                winBtn.disabled = true;
+                winBtn.textContent = '推送中…';
+                var u = '/api/strategy-center/solo-cockpit/wecom-dispatch?window=' + encodeURIComponent(w) + (currentTradeDate ? '&trade_date=' + encodeURIComponent(currentTradeDate) : '');
+                fetch(u, { method: 'POST' }).then(function (r) { return r.json(); }).then(function (d) {
+                    winBtn.disabled = false;
+                    winBtn.textContent = (d && d.sent) ? '✅ 已推送' : ('⚠️ ' + ((d && d.reason) || '未配置Webhook'));
+                    setTimeout(function () { winBtn.textContent = '📲 推送选定时间窗'; }, 3500);
+                }).catch(function () {
+                    winBtn.disabled = false;
+                    winBtn.textContent = '❌ 推送失败';
+                    setTimeout(function () { winBtn.textContent = '📲 推送选定时间窗'; }, 3000);
+                });
+            });
         }
         container.addEventListener('click', function (ev) {
             var diagEl = ev.target && ev.target.closest ? ev.target.closest('[data-sc-diag]') : null;

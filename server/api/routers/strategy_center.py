@@ -2296,6 +2296,71 @@ def strategy_center_holding_guard_notify(
         return _safe_read_degraded(exc, operation="holding_guard_notify", sent=False)
 
 
+@router.get("/strategy-center/solo-cockpit/health")
+def strategy_center_solo_cockpit_health(trade_date: str | None = Query(default=None)):
+    """09:10 5-second pre-market full-pipeline health check."""
+    try:
+        from server.engine.solo_cockpit import _resolve_date
+        from server.engine.solo_risk_guard import evaluate_external_market_gate, evaluate_premarket_health
+
+        eng = get_engine()
+        with eng.connect() as conn:
+            td = _resolve_date(conn, trade_date) or ""
+            return {
+                "status": "ok",
+                "trade_date": td,
+                "health": evaluate_premarket_health(conn, td),
+                "external_gate": evaluate_external_market_gate(conn),
+                "real_order_authority": False,
+            }
+    except Exception as exc:
+        return _safe_read_degraded(exc, operation="solo_cockpit_health")
+
+
+@router.post("/strategy-center/solo-cockpit/shadow-snapshot")
+def strategy_center_solo_cockpit_shadow_snapshot(trade_date: str | None = Query(default=None)):
+    """Idempotently lock today's immutable 09:26 shadow-ledger signal snapshot (no real orders)."""
+    try:
+        from server.engine.solo_cockpit import _CACHE, _CACHE_LOCK, build_solo_cockpit
+        from server.engine.solo_risk_guard import record_shadow_snapshot
+
+        eng = get_engine()
+        snap = build_solo_cockpit(eng, requested_date=trade_date)
+        res = record_shadow_snapshot(eng, snap)
+        with _CACHE_LOCK:
+            _CACHE.clear()
+        return {**res, "automatic_real_order_submission": False, "real_order_authority": False}
+    except Exception as exc:
+        return _safe_read_degraded(exc, operation="solo_shadow_snapshot", recorded=0)
+
+
+@router.post("/strategy-center/solo-cockpit/wecom-dispatch")
+def strategy_center_solo_cockpit_wecom_dispatch(
+    window: str = Query(default="review", pattern=r"^(premarket|auction|intraday|close|review)$"),
+    trade_date: str | None = Query(default=None),
+):
+    """Dispatch concise 4-window solo-trader alert (09:10/09:26/intraday/14:45/17:30) to WeCom."""
+    try:
+        import urllib.request
+        from server.common.config import get_wecom_webhook_url
+        from server.engine.solo_cockpit import build_solo_cockpit
+        from server.engine.solo_risk_guard import format_window_wecom_message
+
+        channel = "holding_t0" if window in ("intraday", "close") else "briefing"
+        webhook = get_wecom_webhook_url(channel) or get_wecom_webhook_url("holding_t0")
+        snap = build_solo_cockpit(get_engine(), requested_date=trade_date)
+        content = format_window_wecom_message(snap, window)
+        if not webhook:
+            return {"status": "ok", "sent": False, "window": window, "reason": "未配置企微Webhook", "preview": content}
+        body = json.dumps({"msgtype": "markdown", "markdown": {"content": content}}, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(webhook, data=body, headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+        return {"status": "ok", "sent": int(res.get("errcode", -1)) == 0, "window": window, "wecom": res}
+    except Exception as exc:
+        return _safe_read_degraded(exc, operation="solo_wecom_dispatch", sent=False)
+
+
 @router.post("/strategy-center/run")
 def strategy_center_run(
     payload: StrategyRunRequest | None = Body(default=None),

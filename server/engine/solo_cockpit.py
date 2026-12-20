@@ -21,6 +21,15 @@ import pandas as pd
 from sqlalchemy import text
 
 from server.engine.all_weather_alpha import compute_all_weather_alpha
+from server.engine.solo_risk_guard import (
+    compute_atr_sizing,
+    evaluate_account_drawdown_governor,
+    evaluate_external_market_gate,
+    evaluate_premarket_health,
+    evaluate_sector_crowding,
+    get_shadow_and_deviation_summary,
+    screen_landmines,
+)
 
 _CACHE_TTL = 1800.0
 _CACHE_LOCK = threading.Lock()
@@ -485,6 +494,49 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
             sev_ord = {"danger": 0, "warning": 1, "safe": 2}
             holdings_diag.sort(key=lambda x: (sev_ord.get(x["severity"], 9), x["stock_code"]))
 
+        # 7. Full-loop risk guards: External market gate, Drawdown governor, Pre-market health, Crowding, Landmines, ATR sizing, Shadow ledger
+        external_gate = evaluate_external_market_gate(conn)
+        drawdown_governor = evaluate_account_drawdown_governor(conn)
+        premarket_health = evaluate_premarket_health(conn, td)
+        crowding_map = evaluate_sector_crowding(conn, td, [str(s["industry"]) for s in leading_sectors])
+        for s in leading_sectors:
+            cr = crowding_map.get(str(s["industry"]))
+            if cr:
+                s["crowding"] = cr
+
+        all_cand_codes = list({str(r["stock_code"]) for r in dragon_rows} | {str(c.get("stock_code") or "") for c in aw_cands if c.get("stock_code")})
+        snap_flow_map = {
+            str(r["stock_code"]): (float(r.get("net_yi") or 0), float(r.get("turn_pct") or 0))
+            for r in dragon_rows
+        }
+        landmine_map = screen_landmines(conn, all_cand_codes, td, snap_flow_map)
+
+        # Batch 20-day H/L/C bars for ATR sizing on surviving candidates
+        surviving_codes = [c for c in all_cand_codes if c not in landmine_map]
+        atr_bars: dict[str, tuple[list[float], list[float], list[float]]] = {}
+        if surviving_codes:
+            a_ph = ",".join(f":at{i}" for i in range(len(surviving_codes)))
+            a_rows = conn.execute(
+                text(
+                    f"""
+                    SELECT stock_code, high, low, close
+                    FROM sm_stock_kline
+                    WHERE stock_code IN ({a_ph}) AND trade_date BETWEEN :s40 AND :d
+                    ORDER BY stock_code, trade_date DESC
+                    """
+                ),
+                {"s40": start_40d, "d": td, **{f"at{i}": c for i, c in enumerate(surviving_codes)}},
+            ).mappings().all()
+            for ar in a_rows:
+                sc = str(ar["stock_code"])
+                hs, ls, cs = atr_bars.setdefault(sc, ([], [], []))
+                if len(cs) < 21:
+                    hs.append(float(ar["high"] or ar["close"] or 0))
+                    ls.append(float(ar["low"] or ar["close"] or 0))
+                    cs.append(float(ar["close"] or 0))
+
+        shadow_ledger = get_shadow_and_deviation_summary(conn, td, set(hold_map.keys()))
+
     # Market style routing ("分歧切核心，弱势切抱团")
     total = int(m_row["total"] or 1)
     up_cnt = int(m_row["up_cnt"] or 0)
@@ -518,9 +570,32 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
         pos_cap_pct = 30
         headline = f"震荡轮动（成交 {amt_yi:.0f}亿、红盘率 {breadth_pct}%）：放弃后排跟风，只围绕领涨前2主线核心与缩量回踩5日线中军操作。"
 
+    # Apply Account Drawdown Governor & External Market Anti-Nuclear Gate
+    gov_scale = float(drawdown_governor.get("position_scale", 1.0))
+    if drawdown_governor.get("cap_override_pct") is not None:
+        pos_cap_pct = min(pos_cap_pct, int(drawdown_governor["cap_override_pct"]))
+    elif gov_scale < 1.0:
+        pos_cap_pct = max(10, int(round(pos_cap_pct * gov_scale)))
+    if external_gate.get("anti_nuclear"):
+        pos_cap_pct = min(pos_cap_pct, 20)
+        headline = f"【外盘防核】{external_gate.get('advice', '')} " + headline
+
+    top3_mainlines = {str(s["industry"]) for s in leading_sectors[:3]}
+    landmines_blocked: list[dict[str, Any]] = []
+
     dragons = []
     for r in dragon_rows:
+        code = str(r["stock_code"])
+        if code in landmine_map:
+            landmines_blocked.append({
+                "stock_code": code,
+                "stock_name": str(r["short_name"]),
+                "track": "轨道A龙头",
+                "reasons": landmine_map[code],
+            })
+            continue
         cls = float(r["cls"])
+        ind = str(r["industry"] or "")
         snap_same = str(r["snap_date"] or "")[:10] > td
         light = evaluate_auction_light(
             track="DRAGON", prev_close=cls,
@@ -529,10 +604,16 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
         )
         turn = float(r["turn_pct"] or 0)
         health = "换手健康" if turn <= 22 else "高换手强博弈"
+        hard_stop = round(cls * 0.94, 2)
+        hs, ls, cs = atr_bars.get(code, ([cls * 1.05], [cls * 0.95], [cls]))
+        atr_sz = compute_atr_sizing(hs, ls, cs, hard_stop, max_risk_pct=1.0, max_single_pct=10.0, governor_scale=gov_scale)
+        cr = crowding_map.get(ind) or {}
         dragons.append({
-            "stock_code": str(r["stock_code"]),
+            "stock_code": code,
             "stock_name": str(r["short_name"]),
-            "industry": str(r["industry"] or ""),
+            "industry": ind,
+            "in_mainline": ind in top3_mainlines,
+            "crowding_overheated": bool(cr.get("overheated")),
             "boards_6d": int(r["boards_6d"] or 1),
             "close": cls,
             "change_pct": float(r["pct"]),
@@ -542,13 +623,24 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
             "role": f"6日{int(r['boards_6d'] or 1)}板 · {health}",
             "trigger": f"竞价高开 +1.5%~+5.5% 放量弱转强（{cls*1.015:.2f}~{cls*1.055:.2f}），不追一字",
             "stop_rule": "次日不板/炸板回封无力果断兑现，硬止损 -6%",
+            "hard_stop": hard_stop,
+            "atr_sizing": atr_sz,
             "auction_light": light,
         })
 
     pullbacks = []
     for c in aw_cands:
         code = str(c.get("stock_code") or "")
+        if code in landmine_map:
+            landmines_blocked.append({
+                "stock_code": code,
+                "stock_name": str(c.get("stock_name") or code),
+                "track": "轨道B双引擎",
+                "reasons": landmine_map[code],
+            })
+            continue
         cls = float(c.get("close") or 0)
+        ind = str(c.get("industry") or "")
         sn = aw_snap_map.get(code) or {}
         snap_same = str(sn.get("snap_date") or "")[:10] > td
         light = evaluate_auction_light(
@@ -556,12 +648,18 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
             live_open=_safe_float(sn.get("snap_open")), live_price=_safe_float(sn.get("snap_price")),
             is_same_day_live=snap_same,
         )
+        hard_stop = float(c.get("stop_loss") or round(cls * 0.94, 2))
+        hs, ls, cs = atr_bars.get(code, ([cls * 1.03], [cls * 0.97], [cls]))
+        atr_sz = compute_atr_sizing(hs, ls, cs, hard_stop, max_risk_pct=1.2, max_single_pct=20.0, governor_scale=gov_scale)
+        cr = crowding_map.get(ind) or {}
         pullbacks.append({
             "engine": str(c.get("engine") or ""),
             "engine_label": str(c.get("engine_label") or "全天候双引擎"),
             "stock_code": code,
             "stock_name": str(c.get("stock_name") or code),
-            "industry": str(c.get("industry") or ""),
+            "industry": ind,
+            "in_mainline": ind in top3_mainlines,
+            "crowding_overheated": bool(cr.get("overheated")),
             "close": cls,
             "change_pct": float(c.get("change_pct") or 0),
             "amount_yi": float(c.get("amount_yi") or 0),
@@ -569,12 +667,19 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
             "chg_20d_pct": _safe_float(c.get("chg_20d_pct")),
             "trigger": str(c.get("entry_rule") or ""),
             "stop_rule": f"硬止损 {c.get('stop_loss')} / 止盈 {c.get('take_profit')} / 最长持有 {c.get('max_hold_days')}日",
+            "hard_stop": hard_stop,
+            "atr_sizing": atr_sz,
             "auction_light": light,
         })
 
     payload = {
         "status": "ok",
         "trade_date": td,
+        "premarket_health": premarket_health,
+        "external_gate": external_gate,
+        "drawdown_governor": drawdown_governor,
+        "landmines_blocked": landmines_blocked,
+        "shadow_ledger": shadow_ledger,
         "backtest_scorecard": BACKTEST_SCORECARD_2Y,
         "market": {
             "up_count": up_cnt,
@@ -662,6 +767,7 @@ def diagnose_single_stock(engine, stock_code: str, requested_date: str | None = 
     amt_yi = round(float(latest["amount"]) / 1e8, 2)
     closes = [float(b["close"]) for b in bars]
     highs = [float(b["high"]) for b in bars]
+    lows = [float(b["low"]) for b in bars]
     vols = [float(b["volume"]) for b in bars]
 
     ma5 = round(float(np.mean(closes[:5])), 2) if len(closes) >= 5 else None
@@ -681,10 +787,14 @@ def diagnose_single_stock(engine, stock_code: str, requested_date: str | None = 
     )
     support = ma5 if (ma5 and cls >= ma5) else (ma20 or round(cls * 0.96, 2))
     hard_stop = ma20 if (ma20 and cls >= ma20) else round(cls * 0.95, 2)
+    atr_sz = compute_atr_sizing(highs, lows, closes, hard_stop, max_risk_pct=1.2, max_single_pct=15.0)
+    with engine.connect() as conn:
+        lm = screen_landmines(conn, [code], str(latest["trade_date"])[:10])
+    landmine_alerts = lm.get(code) or []
 
     scenarios = [
         f"强剧本（弱转强/放量突破）：明日竞价高开 +1%~+4% 且开盘 15 分钟放量站稳 {max(cls, res20):.2f}，顺势看高一线，沿 5 日线（{ma5 or cls:.2f}）持有。",
-        f"中性剧本（缩量回踩低吸）：明日小幅低开或回踩 {support:.2f} 附近明显缩量企稳，可轻仓试错（≤10%），不追高。",
+        f"中性剧本（缩量回踩低吸）：明日小幅低开或回踩 {support:.2f} 附近明显缩量企稳，按 ATR 建议仓位 ≤{atr_sz.get('rec_pos_pct', 10)}% 试错，不追高。",
         f"弱剧本（破位/高开低走防守）：若高开低走或放量有效跌破 {hard_stop:.2f}，按纪律果断减仓/止损，绝不死扛摊平。",
     ]
 
@@ -710,7 +820,10 @@ def diagnose_single_stock(engine, stock_code: str, requested_date: str | None = 
             "support_ref": round(support, 2),
             "hard_stop": round(hard_stop, 2),
             "boards_6d": boards_6d,
+            "atr_pct": atr_sz.get("atr_pct"),
+            "rec_pos_pct": atr_sz.get("rec_pos_pct"),
         },
+        "landmine_alerts": landmine_alerts,
         "diagnosis": diag,
         "scenarios": scenarios,
         "real_order_authority": False,
