@@ -180,35 +180,59 @@ def evaluate_account_drawdown_governor(conn, account_id: str = "paper-main-v2") 
 
 
 def evaluate_sector_crowding(conn, td: str, leading_industries: list[str]) -> dict[str, dict[str, Any]]:
-    """Compute 15-day sector turnover-share crowding ratio for leading industries (<0.4s)."""
+    """Compute 10-day sector turnover-share crowding ratio for leading industries (zero-JOIN indexed <0.3s)."""
     if not leading_industries:
         return {}
-    start_25d = (date.fromisoformat(td) - timedelta(days=25)).isoformat()
+    start_16d = (date.fromisoformat(td) - timedelta(days=16)).isoformat()
     try:
-        rows = conn.execute(
+        # Step 1: Total daily market turnover (single index scan on trade_date)
+        tot_rows = conn.execute(
             text(
                 """
-                SELECT k.trade_date, s.industry, SUM(k.amount) AS sec_amt
-                FROM sm_stock_kline k
-                JOIN sm_stock_snapshot s ON k.stock_code = s.stock_code
-                WHERE k.trade_date BETWEEN :s AND :d
-                  AND s.industry IS NOT NULL AND s.industry <> ''
-                GROUP BY k.trade_date, s.industry
+                SELECT trade_date, SUM(amount) AS mkt_amt
+                FROM sm_stock_kline
+                WHERE trade_date BETWEEN :s AND :d
+                GROUP BY trade_date
                 """
             ),
-            {"s": start_25d, "d": td},
+            {"s": start_16d, "d": td},
+        ).mappings().all()
+        day_totals = {str(r["trade_date"])[:10]: float(r["mkt_amt"] or 0) for r in tot_rows}
+
+        # Step 2: Only stocks belonging to the Top-5 leading industries (~250 stocks)
+        i_ph = ",".join(f":ind{i}" for i in range(len(leading_industries)))
+        s_rows = conn.execute(
+            text(f"SELECT stock_code, industry FROM sm_stock_snapshot WHERE industry IN ({i_ph})"),
+            {f"ind{i}": ind for i, ind in enumerate(leading_industries)},
+        ).mappings().all()
+        code_to_ind = {str(r["stock_code"]): str(r["industry"]) for r in s_rows}
+        if not code_to_ind:
+            return {}
+
+        c_list = list(code_to_ind.keys())
+        c_ph = ",".join(f":sc{i}" for i in range(len(c_list)))
+        k_rows = conn.execute(
+            text(
+                f"""
+                SELECT trade_date, stock_code, amount
+                FROM sm_stock_kline
+                WHERE stock_code IN ({c_ph}) AND trade_date BETWEEN :s AND :d
+                """
+            ),
+            {"s": start_16d, "d": td, **{f"sc{i}": c for i, c in enumerate(c_list)}},
         ).mappings().all()
     except Exception:
         return {}
 
-    day_totals: dict[str, float] = {}
     ind_day: dict[str, dict[str, float]] = {}
-    for r in rows:
+    for r in k_rows:
         dt = str(r["trade_date"])[:10]
-        ind = str(r["industry"])
-        amt = float(r["sec_amt"] or 0)
-        day_totals[dt] = day_totals.get(dt, 0.0) + amt
-        ind_day.setdefault(ind, {})[dt] = amt
+        ind = code_to_ind.get(str(r["stock_code"]))
+        if not ind:
+            continue
+        amt = float(r["amount"] or 0)
+        dmap = ind_day.setdefault(ind, {})
+        dmap[dt] = dmap.get(dt, 0.0) + amt
 
     result: dict[str, dict[str, Any]] = {}
     for ind in leading_industries:
@@ -323,7 +347,7 @@ def compute_atr_sizing(
 
 def evaluate_premarket_health(conn, td: str) -> dict[str, Any]:
     """09:10 5-second pre-market health check across DB, quotes, P0 scheduler, and WeCom."""
-    from server.common.config import get_wecom_webhook_url
+    from server.common.config import get_wecom_webhook
 
     checks: list[dict[str, Any]] = []
     # 1. Kline freshness
@@ -368,7 +392,7 @@ def evaluate_premarket_health(conn, td: str) -> dict[str, Any]:
         "detail": f"P0正常 {p0_ok} / 异常 {p0_fail}（旁路P2异常 {p2_fail} 已隔离）",
     })
     # 4. WeCom webhook
-    has_wecom = bool(get_wecom_webhook_url("holding_t0") or get_wecom_webhook_url("briefing"))
+    has_wecom = bool(get_wecom_webhook("holding_t0") or get_wecom_webhook("briefing"))
     checks.append({
         "name": "企微预警通道",
         "ok": has_wecom,

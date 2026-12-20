@@ -2263,10 +2263,10 @@ def strategy_center_holding_guard_notify(
 ):
     try:
         import urllib.request
-        from server.common.config import get_wecom_webhook_url
+        from server.common.config import get_wecom_webhook
         from server.engine.solo_cockpit import build_solo_cockpit
 
-        webhook = get_wecom_webhook_url("holding_t0")
+        webhook = get_wecom_webhook("holding_t0")
         if not webhook:
             return {"status": "ok", "sent": False, "reason": "未配置 WECOM_HOLDING_T0_WEBHOOK_URL"}
         snap = build_solo_cockpit(get_engine(), requested_date=trade_date)
@@ -2342,12 +2342,12 @@ def strategy_center_solo_cockpit_wecom_dispatch(
     """Dispatch concise 4-window solo-trader alert (09:10/09:26/intraday/14:45/17:30) to WeCom."""
     try:
         import urllib.request
-        from server.common.config import get_wecom_webhook_url
+        from server.common.config import get_wecom_webhook
         from server.engine.solo_cockpit import build_solo_cockpit
         from server.engine.solo_risk_guard import format_window_wecom_message
 
         channel = "holding_t0" if window in ("intraday", "close") else "briefing"
-        webhook = get_wecom_webhook_url(channel) or get_wecom_webhook_url("holding_t0")
+        webhook = get_wecom_webhook(channel) or get_wecom_webhook("holding_t0")
         snap = build_solo_cockpit(get_engine(), requested_date=trade_date)
         content = format_window_wecom_message(snap, window)
         if not webhook:
