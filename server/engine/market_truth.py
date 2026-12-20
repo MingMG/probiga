@@ -270,6 +270,139 @@ def evaluate_recommend_action_policy(
     }
 
 
+def evaluate_active_styles(
+    metrics: Mapping[str, Any],
+    *,
+    recent_metrics: Sequence[Mapping[str, Any]] = (),
+    mainlines: Sequence[Mapping[str, Any]] = (),
+    action_policy: Mapping[str, Any] | None = None,
+    style_switch_facts: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Market-first style activation (1-3 active styles; invalid styles dormant = 0 picks).
+
+    Decides strictly from recent 3-5 session money-making reality rather than rigid quotas:
+      - short_term: 3d max_boards >= 3 & positive ZT next-day premium, OR icepoint first repair
+      - mainline: >=1 active/confirmed Top-3 mainline (not rotation chaos)
+      - main_wave: non-defensive START/FERMENT/CLIMAX with expanding bull trend or active mainline
+      - swing: defensive (ICE/EBB), CLIMAX divergence, shrink/differentiation, or safe fallback
+    """
+    pol = dict(action_policy or evaluate_recommend_action_policy(metrics, recent_metrics=recent_metrics))
+    facts = dict(style_switch_facts or {})
+    cycle = str(pol.get("cycle") or "EBB").upper()
+    is_def = bool(pol.get("is_defensive"))
+    ice_rep = bool(pol.get("icepoint_repair"))
+    ext_stop = bool(pol.get("extreme_stop"))
+    rotation_chaos = bool(facts.get("rotation_chaos"))
+    huddle_collapse = bool(facts.get("huddle_collapse"))
+
+    hist = [dict(m) for m in recent_metrics if isinstance(m, Mapping)]
+    win3 = (hist[-2:] + [dict(metrics)]) if hist else [dict(metrics)]
+    recent_boards = max(int(m.get("max_boards") or 0) for m in win3)
+    zt_prems = [float(m["prev_zt_avg_chg_pct"]) for m in win3 if m.get("prev_zt_avg_chg_pct") is not None]
+    avg_zt_prem = (sum(zt_prems) / len(zt_prems)) if zt_prems else None
+    today_zt_prem = _num(metrics.get("prev_zt_avg_chg_pct"))
+    up_pct = _num(metrics.get("up_coverage_pct"), 50.0) or 0.0
+    amt_chg = _num(metrics.get("amount_change_pct"), 0.0) or 0.0
+    zt_cnt = int(metrics.get("limit_up_count") or 0)
+    bull_ratio = _num(metrics.get("bull_trend_ratio_pct"), 0.0) or 0.0
+    prev_bull = [float(_num(m.get("bull_trend_ratio_pct"), 0.0) or 0.0) for m in hist[-3:] if m.get("bull_trend_ratio_pct") is not None]
+    bull_expanding = bool(bull_ratio >= 38.0 or (prev_bull and bull_ratio > (sum(prev_bull) / len(prev_bull)) + 1.5))
+
+    active_mls = [m for m in mainlines if str(m.get("stage") or "") in {"START", "FERMENT"}]
+    has_active_ml = bool(active_mls) and not rotation_chaos
+
+    if ext_stop:
+        return {
+            "active_styles": ["swing"],
+            "dormant_styles": ["short_term", "main_wave", "mainline"],
+            "reasons": {
+                "swing": "连续极端弱市，仅保留防守抗跌观察名单（仓位 0%）",
+                "short_term": "休眠（连续极端弱市）",
+                "main_wave": "休眠（连续极端弱市）",
+                "mainline": "休眠（连续极端弱市）",
+            },
+        }
+
+    active: list[str] = []
+    reasons: dict[str, str] = {}
+
+    # 1. Short-term sentiment style
+    st_ok = bool(
+        ice_rep
+        or (
+            recent_boards >= 3
+            and (
+                (today_zt_prem is not None and today_zt_prem > 0.0)
+                or (avg_zt_prem is not None and avg_zt_prem > 0.5)
+            )
+            and (not is_def or (today_zt_prem is not None and today_zt_prem >= 1.0))
+        )
+        or (
+            cycle in {"START", "FERMENT"}
+            and zt_cnt >= 50
+            and (today_zt_prem is None or today_zt_prem >= 0.0)
+        )
+    )
+    if st_ok:
+        active.append("short_term")
+        reasons["short_term"] = (
+            "冰点首日修复激活短线情绪试错" if ice_rep
+            else f"近3日连板高度{recent_boards}板且昨涨停溢价为正({today_zt_prem if today_zt_prem is not None else 0.0:+.2f}%)"
+        )
+    else:
+        reasons["short_term"] = f"休眠（连板{recent_boards}板 / 昨涨停溢价{today_zt_prem if today_zt_prem is not None else 0.0:+.2f}% / {cycle}）"
+
+    # 2. Mainline style (strictly requires real non-chaos Top-3 mainline)
+    if has_active_ml and not (cycle == "ICE" and not ice_rep):
+        active.append("mainline")
+        ml_names = "、".join(str(m.get("name") or "") for m in active_mls[:3])
+        reasons["mainline"] = f"Top-3 主线延续走强（{ml_names}）"
+    else:
+        reasons["mainline"] = "休眠（电风扇轮动/当前无持续确立主线）" if rotation_chaos else "休眠（当前无持续 Top-3 主线）"
+
+    # 3. Main-wave trend style
+    mw_ok = bool(
+        not is_def
+        and cycle in {"START", "FERMENT", "CLIMAX"}
+        and (bull_expanding or has_active_ml)
+    )
+    if mw_ok:
+        active.append("main_wave")
+        reasons["main_wave"] = f"多头趋势扩张（占比 {bull_ratio:.1f}%），主升趋势风格有效"
+    else:
+        reasons["main_wave"] = f"休眠（{cycle} 防守或趋势股未扩张）"
+
+    # 4. Defensive / low-buy swing style
+    sw_ok = bool(
+        is_def
+        or cycle == "CLIMAX"
+        or rotation_chaos
+        or huddle_collapse
+        or up_pct < 55.0
+        or amt_chg < -3.0
+        or not active
+    )
+    if sw_ok and len(active) < 3:
+        active.append("swing")
+        reasons["swing"] = (
+            "防守弱市激活逆势抗跌+资金承接低吸风格" if is_def
+            else ("抱团瓦解/分化市激活低位回踩低吸风格" if huddle_collapse else "缩量/分化市激活波段回踩低吸风格")
+        )
+    elif sw_ok and is_def:
+        active = ["swing"] + [s for s in active if s != "swing"][:2]
+        reasons["swing"] = "防守弱市优先激活逆势抗跌+资金承接低吸风格"
+    else:
+        reasons["swing"] = "休眠（强势主升/情绪市优先进攻风格）"
+
+    active = active[:3]
+    dormant = [s for s in ("short_term", "swing", "main_wave", "mainline") if s not in active]
+    return {
+        "active_styles": active,
+        "dormant_styles": dormant,
+        "reasons": reasons,
+    }
+
+
 def _now_shanghai() -> datetime:
     return datetime.now(SHANGHAI).replace(tzinfo=None, microsecond=0)
 
@@ -939,6 +1072,42 @@ def collect_market_metrics(engine: Engine, trade_date: str) -> dict[str, Any]:
 
         amt_chg_pct = ((total_amt - prev_amt) * 100.0 / prev_amt) if prev_amt > 0 else 0.0
 
+        # Bull-trend stock ratio (% of stocks closing above MA20 with MA5 > MA20 over recent 20d)
+        bull_trend_ratio_pct = 0.0
+        try:
+            start_20d = tds[max(0, idx - 19)] if tds else trade_date
+            ma_rows = conn.execute(
+                text(
+                    """
+                    SELECT stock_code, trade_date, close
+                      FROM sm_stock_kline
+                     WHERE k_type = 1 AND adjust_type = 0
+                       AND trade_date BETWEEN :s20 AND :e
+                       AND close > 0
+                     ORDER BY stock_code, trade_date ASC
+                    """
+                ),
+                {"s20": start_20d, "e": trade_date},
+            ).fetchall()
+            if ma_rows:
+                closes_by_code: dict[str, list[float]] = defaultdict(list)
+                for sc_m, _, cl_m in ma_rows:
+                    cs = str(sc_m)
+                    if cs.startswith(("00", "30", "60", "68")):
+                        closes_by_code[cs].append(float(cl_m))
+                bull_n = tot_ma = 0
+                for vals in closes_by_code.values():
+                    if len(vals) >= 15:
+                        tot_ma += 1
+                        ma5_v = sum(vals[-5:]) / 5.0
+                        ma20_v = sum(vals[-20:]) / min(20, len(vals))
+                        if vals[-1] > ma20_v and ma5_v > ma20_v:
+                            bull_n += 1
+                if tot_ma > 0:
+                    bull_trend_ratio_pct = bull_n * 100.0 / tot_ma
+        except Exception:
+            pass
+
         # Consecutive negative median days (from st_quant_review_digest if present, plus today)
         neg_streak = 1 if med_pct < 0 else 0
         if neg_streak:
@@ -977,7 +1146,163 @@ def collect_market_metrics(engine: Engine, trade_date: str) -> dict[str, Any]:
         "prev_zt_avg_chg_pct": _round2(prev_zt_avg_chg),
         "total_amount_yi": round(total_amt / 1e8, 1),
         "amount_change_pct": _round2(amt_chg_pct),
+        "bull_trend_ratio_pct": _round2(bull_trend_ratio_pct),
         "negative_median_streak": neg_streak,
+    }
+
+
+def compute_style_switch_facts(
+    engine: Engine,
+    trade_date: str,
+    *,
+    metrics: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compute 3 objective market style-switch facts (Item 6, zero-lookahead):
+      1. rotation_chaos: yesterday Top-5 concepts' today Top-10 retention & next-day avg return
+      2. huddle_collapse: Top-10 prior-5d counter-trend huddle cores breaking MA5 / dumping on broad rebound
+      3. mainline confirmation metadata consumed by compute_eastmoney_mainlines
+    """
+    tds = _recent_trade_dates(engine, trade_date, limit=10)
+    if not tds or trade_date not in tds:
+        tds = sorted({*tds, trade_date})
+    idx = tds.index(trade_date)
+    prev_td = tds[idx - 1] if idx > 0 else None
+    start_6d = tds[max(0, idx - 5)]
+
+    rotation_chaos = False
+    retention_top10_pct: float | None = None
+    prev_top5_avg_chg: float | None = None
+    prev_top5_names: list[str] = []
+    huddle_collapse = False
+    huddle_break_ratio: float | None = None
+    huddle_avg_chg: float | None = None
+    huddle_cores: list[dict[str, Any]] = []
+
+    up_pct = _num((metrics or {}).get("up_coverage_pct"), 50.0) or 50.0
+    med_pct = _num((metrics or {}).get("return_median_pct"), 0.0) or 0.0
+
+    with engine.connect() as conn:
+        # 1. Electric-fan rotation / no-mainline check from sm_concept_east_kline
+        if prev_td:
+            try:
+                bk_nm: dict[str, str] = {}
+                try:
+                    for fic, fnm in conn.execute(
+                        text("SELECT DISTINCT index_code, index_name FROM sm_concept_capital_flow_east WHERE index_code IS NOT NULL AND index_name IS NOT NULL")
+                    ).fetchall():
+                        if fic and fnm:
+                            bk_nm[str(fic).strip()] = str(fnm).strip()
+                except Exception:
+                    pass
+                c_rows = conn.execute(
+                    text(
+                        """
+                        SELECT k.index_code, COALESCE(c.name, k.index_code) AS cname,
+                               k.trade_date, k.change_pct
+                          FROM sm_concept_east_kline k
+                          LEFT JOIN si_concept_code_east c ON c.concept_code = k.index_code
+                         WHERE k.k_type = 1 AND k.trade_date IN (:p, :t)
+                        """
+                    ),
+                    {"p": prev_td, "t": trade_date},
+                ).fetchall()
+                prev_list: list[tuple[str, str, float]] = []
+                today_list: list[tuple[str, str, float]] = []
+                for ic, cn, td_v, pct in c_rows:
+                    ic_s = str(ic)
+                    nm = bk_nm.get(ic_s) or str(cn or ic_s)
+                    if any(sk in nm for sk in ("昨日", "融资融券", "深股通", "沪股通", "MSCI", "ST股", "百元股", "富时", "次新股")):
+                        continue
+                    item = (str(ic), nm, float(_num(pct, 0.0) or 0.0))
+                    if str(td_v)[:10] == prev_td:
+                        prev_list.append(item)
+                    elif str(td_v)[:10] == trade_date:
+                        today_list.append(item)
+                if len(prev_list) >= 10 and len(today_list) >= 10:
+                    prev_top5 = sorted(prev_list, key=lambda x: x[2], reverse=True)[:5]
+                    today_top10_codes = {x[0] for x in sorted(today_list, key=lambda x: x[2], reverse=True)[:10]}
+                    today_chg_map = {x[0]: x[2] for x in today_list}
+                    retained = sum(1 for x in prev_top5 if x[0] in today_top10_codes)
+                    next_chgs = [today_chg_map[x[0]] for x in prev_top5 if x[0] in today_chg_map]
+                    retention_top10_pct = round(retained * 100.0 / len(prev_top5), 1)
+                    prev_top5_avg_chg = round(statistics.mean(next_chgs), 2) if next_chgs else None
+                    prev_top5_names = [x[1] for x in prev_top5]
+                    if retention_top10_pct <= 20.0 and prev_top5_avg_chg is not None and prev_top5_avg_chg < 0.0:
+                        rotation_chaos = True
+            except Exception:
+                pass
+
+        # 2. Huddle-core strength & collapse seesaw (prior 5d liquid outperformers)
+        if prev_td and len(tds) >= 6:
+            try:
+                k_rows = conn.execute(
+                    text(
+                        """
+                        SELECT stock_code, trade_date, close, change_pct, amount
+                          FROM sm_stock_kline
+                         WHERE k_type = 1 AND adjust_type = 0
+                           AND trade_date BETWEEN :s6 AND :e
+                           AND close > 0
+                         ORDER BY stock_code, trade_date ASC
+                        """
+                    ),
+                    {"s6": start_6d, "e": trade_date},
+                ).fetchall()
+                by_code: dict[str, list[tuple[str, float, float, float]]] = defaultdict(list)
+                for sc, td_v, cl, pct, amt in k_rows:
+                    cs = str(sc)
+                    if cs.startswith(("00", "30", "60", "68")):
+                        by_code[cs].append((str(td_v)[:10], float(cl or 0), float(_num(pct, 0.0) or 0.0), float(amt or 0)))
+
+                prior_cands: list[tuple[float, str, float, float, float, bool]] = []
+                for cs, bars in by_code.items():
+                    if len(bars) < 5 or bars[-1][0] != trade_date:
+                        continue
+                    prior_bars = bars[:-1]
+                    if len(prior_bars) < 4:
+                        continue
+                    avg_amt = sum(b[3] for b in prior_bars) / len(prior_bars)
+                    if avg_amt < 300_000_000:
+                        continue
+                    cum_prior = sum(b[2] for b in prior_bars[-5:])
+                    if cum_prior < 8.0:
+                        continue
+                    ma5_now = sum(b[1] for b in bars[-5:]) / 5.0
+                    today_cl, today_chg, today_amt = bars[-1][1], bars[-1][2], bars[-1][3]
+                    broke = (today_cl < ma5_now) or (today_chg <= -3.0 and today_amt >= avg_amt * 1.1)
+                    prior_cands.append((cum_prior, cs, today_chg, today_cl, ma5_now, broke))
+
+                if len(prior_cands) >= 5:
+                    prior_cands.sort(key=lambda x: x[0], reverse=True)
+                    top10 = prior_cands[:10]
+                    huddle_avg_chg = round(statistics.mean(x[2] for x in top10), 2)
+                    huddle_break_ratio = round(sum(1 for x in top10 if x[5]) * 100.0 / len(top10), 1)
+                    huddle_cores = [
+                        {
+                            "stock_code": x[1],
+                            "prior_5d_pct": round(x[0], 1),
+                            "today_chg_pct": round(x[2], 2),
+                            "broke_ma5": x[5],
+                        }
+                        for x in top10[:5]
+                    ]
+                    broad_rebound = (up_pct >= 55.0 or med_pct >= 0.5)
+                    if broad_rebound and (huddle_break_ratio >= 50.0 or huddle_avg_chg <= -2.5):
+                        huddle_collapse = True
+            except Exception:
+                pass
+
+    return {
+        "rotation_chaos": rotation_chaos,
+        "rotation_label": "电风扇轮动 · 当前无主线" if rotation_chaos else "板块轮动正常",
+        "prev_top5_retention_top10_pct": retention_top10_pct,
+        "prev_top5_next_avg_chg_pct": prev_top5_avg_chg,
+        "prev_top5_concepts": prev_top5_names,
+        "huddle_collapse": huddle_collapse,
+        "huddle_label": "抱团瓦解：旧抱团只卖不买，防接飞刀" if huddle_collapse else "抱团结构正常",
+        "huddle_break_ma5_ratio_pct": huddle_break_ratio,
+        "huddle_top10_avg_chg_pct": huddle_avg_chg,
+        "huddle_cores": huddle_cores,
     }
 
 
@@ -986,6 +1311,7 @@ def compute_eastmoney_mainlines(
     trade_date: str,
     *,
     catalyst_themes: Sequence[str] = (),
+    rotation_chaos: bool = False,
 ) -> tuple[list[dict[str, Any]], str]:
     """Identify Top 3 Eastmoney concept mainlines and their 4 lifecycle stages.
 
@@ -1217,9 +1543,28 @@ def compute_eastmoney_mainlines(
             reverse=True,
         )[:2]
 
+        # Item 6: Mainline divergence confirmation check
+        # Requires >=2d persistence + net inflow + survived divergence (not pure 1-day pop) + leader & midcap echelon
+        survived_divergence = bool(
+            len(hist) >= 3 and any(h[1] <= 1.2 for h in hist[-4:-1]) and cum_3d_pct > 1.5
+        )
+        mainline_confirmed = bool(
+            persist_5d >= 2
+            and net_flow > 0
+            and (survived_divergence or persist_5d >= 3)
+            and len(leaders) >= 1
+            and len(mid_caps) >= 1
+            and stage in {"START", "FERMENT"}
+        )
+        confirmation_status = "CONFIRMED" if mainline_confirmed else "TENTATIVE"
+        confirmation_label = "主线确立" if mainline_confirmed else "试探题材"
+        if rotation_chaos and not mainline_confirmed:
+            continue
+
         amt_share = amt * 100.0 / total_concept_amt
         score = round(
-            chg_pct * 8.0 + zt_cnt * 6.0 + persist_5d * 5.0 + min(15.0, amt_share * 4.0) + (8.0 if has_catalyst else 0.0),
+            chg_pct * 8.0 + zt_cnt * 6.0 + persist_5d * 5.0 + min(15.0, amt_share * 4.0)
+            + (8.0 if has_catalyst else 0.0) + (6.0 if mainline_confirmed else 0.0),
             1,
         )
         qualified.append(
@@ -1228,6 +1573,8 @@ def compute_eastmoney_mainlines(
                 "name": name,
                 "stage": stage,
                 "stage_label": MAINLINE_STAGE_LABELS[stage],
+                "confirmation_status": confirmation_status,
+                "confirmation_label": confirmation_label,
                 "score": score,
                 "change_pct": round(chg_pct, 2),
                 "cum_3d_pct": round(cum_3d_pct, 2),
@@ -1239,17 +1586,18 @@ def compute_eastmoney_mainlines(
                 "persistence_5d": persist_5d,
                 "crowding_high": crowding_high,
                 "has_catalyst": has_catalyst,
+                "member_codes": [m["stock_code"] for m in members],
                 "leaders": leaders,
                 "mid_caps": mid_caps,
                 "low_catchups": low_catchups,
             }
         )
 
-    qualified.sort(key=lambda m: m["score"], reverse=True)
+    qualified.sort(key=lambda m: (1 if m.get("confirmation_status") == "CONFIRMED" else 0, m["score"]), reverse=True)
     top3 = qualified[:3]
     if not top3:
-        return [], "今日无明确主线（电风扇轮动）"
-    summary = "、".join(f"{m['name']}({m['stage_label']})" for m in top3)
+        return [], "电风扇轮动 · 当前无主线" if rotation_chaos else "今日无明确主线（电风扇轮动）"
+    summary = "、".join(f"{m['name']}({m['stage_label']}/{m['confirmation_label']})" for m in top3)
     return top3, summary
 
 
@@ -1323,7 +1671,13 @@ def build_market_truth_snapshot(
     ]
 
     metrics = collect_market_metrics(engine, td)
-    mainlines, mainline_summary = compute_eastmoney_mainlines(engine, td, catalyst_themes=catalyst_themes)
+    style_switch_facts = compute_style_switch_facts(engine, td, metrics=metrics)
+    mainlines, mainline_summary = compute_eastmoney_mainlines(
+        engine,
+        td,
+        catalyst_themes=catalyst_themes,
+        rotation_chaos=bool(style_switch_facts.get("rotation_chaos")),
+    )
     sentiment = classify_sentiment_cycle(metrics, previous_truth=previous_truth, mainline_count=len(mainlines))
     ext_gate = _load_external_gate_summary(engine)
     no_trade_gate = evaluate_no_trade_gate(
@@ -1341,6 +1695,19 @@ def build_market_truth_snapshot(
         recent_metrics=recent_metrics,
         external_gate=ext_gate,
     )
+    active_styles_info = evaluate_active_styles(
+        metrics,
+        recent_metrics=recent_metrics,
+        mainlines=mainlines,
+        action_policy=action_policy,
+        style_switch_facts=style_switch_facts,
+    )
+    action_policy["active_styles"] = active_styles_info["active_styles"]
+    action_policy["dormant_styles"] = active_styles_info["dormant_styles"]
+    action_policy["style_reasons"] = active_styles_info["reasons"]
+    action_policy["rotation_chaos"] = bool(style_switch_facts.get("rotation_chaos"))
+    action_policy["huddle_collapse"] = bool(style_switch_facts.get("huddle_collapse"))
+    action_policy["market_median_pct"] = _num(metrics.get("return_median_pct"), 0.0) or 0.0
 
     observed_at = _now_shanghai().strftime("%Y-%m-%d %H:%M:%S")
     core_payload = {
@@ -1352,6 +1719,8 @@ def build_market_truth_snapshot(
         "market_mood_score": action_policy["market_mood_score"],
         "sentiment": sentiment,
         "action_policy": action_policy,
+        "active_styles": active_styles_info,
+        "style_switch_facts": style_switch_facts,
         "mainlines": mainlines,
         "mainline_summary": mainline_summary,
         "external_gate": ext_gate,
@@ -1362,6 +1731,9 @@ def build_market_truth_snapshot(
             "trade_date": td,
             "sentiment": sentiment["cycle"],
             "light": no_trade_gate["light"],
+            "active_styles": active_styles_info["active_styles"],
+            "rotation_chaos": bool(style_switch_facts.get("rotation_chaos")),
+            "huddle_collapse": bool(style_switch_facts.get("huddle_collapse")),
             "mainlines": [(m["concept_code"], m["stage"]) for m in mainlines],
         }
     )

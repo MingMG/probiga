@@ -324,6 +324,137 @@ def build_and_persist_event_stream(
     return doc
 
 
+def apply_intraday_sector_resonance(
+    engine: Engine,
+    events: Sequence[Mapping[str, Any]],
+    *,
+    mainlines: Sequence[Mapping[str, Any]] = (),
+    window_minutes: int = 10,
+    min_window_gain_pct: float = 0.5,
+) -> list[dict[str, Any]]:
+    """Item 8: Verify whether each intraday P0/P1 event actually triggered real sector price/capital resonance.
+
+    Checks recent 3-10m concept minute impulse (``sm_concept_east_minute``) and latest concept flow
+    (``sm_concept_capital_flow_east`` / ``sm_concept_east_current``), attaching top leading stock and
+    sector net inflow so WeCom intraday push drops unresonated news noise.
+    """
+    out = [dict(e) for e in events]
+    if not out:
+        return out
+
+    ml_by_name = {str(m.get("name") or ""): dict(m) for m in mainlines if m.get("name")}
+    target_names: set[str] = set()
+    for ev in out:
+        for nm in (ev.get("matched_mainlines") or []):
+            target_names.add(str(nm))
+
+    # Query latest sector short-window impulse + net flow (fail-safe on minimal SQLite DB)
+    sec_stats: dict[str, dict[str, Any]] = {}
+    if target_names:
+        now_dt = _now_shanghai()
+        win_start = (now_dt - timedelta(minutes=max(3, int(window_minutes)))).strftime("%Y-%m-%d %H:%M:%S")
+        with engine.connect() as conn:
+            code_to_name: dict[str, str] = {}
+            for nm in target_names:
+                ml = ml_by_name.get(nm) or {}
+                cc = str(ml.get("concept_code") or "")
+                if cc:
+                    code_to_name[cc] = nm
+            try:
+                flow_rows = conn.execute(
+                    text(
+                        "SELECT index_code, index_name, change_pct, main_net_inflow, stock_code, stock_name "
+                        "FROM sm_concept_capital_flow_east WHERE days_type = 1 ORDER BY snapshot_at DESC LIMIT 400"
+                    )
+                ).fetchall()
+                for ic, inm, chg, net, lsc, lsn in flow_rows:
+                    nm_key = str(inm or "")
+                    if nm_key not in target_names and str(ic or "") not in code_to_name:
+                        continue
+                    resolved = nm_key if nm_key in target_names else code_to_name[str(ic)]
+                    if resolved not in sec_stats:
+                        sec_stats[resolved] = {
+                            "concept_code": str(ic or ""),
+                            "change_pct": float(chg or 0.0),
+                            "net_inflow_yi": round(float(net or 0.0) / 1e8, 2),
+                            "leader_code": str(lsc or ""),
+                            "leader_name": str(lsn or ""),
+                            "window_gain_pct": None,
+                        }
+            except Exception:
+                pass
+
+            c_codes = [v["concept_code"] for v in sec_stats.values() if v.get("concept_code")] or list(code_to_name.keys())
+            if c_codes:
+                ph = ",".join(f":mc{i}" for i in range(len(c_codes)))
+                try:
+                    m_rows = conn.execute(
+                        text(
+                            f"SELECT index_code, trade_time, price, change_pct "
+                            f"FROM sm_concept_east_minute "
+                            f"WHERE index_code IN ({ph}) AND trade_time >= :ws "
+                            f"ORDER BY index_code, trade_time ASC"
+                        ),
+                        {"ws": win_start, **{f"mc{i}": c for i, c in enumerate(c_codes)}},
+                    ).fetchall()
+                    by_ic: dict[str, list[tuple[float, float]]] = {}
+                    for ic, _, px, chg in m_rows:
+                        by_ic.setdefault(str(ic), []).append((float(px or 0.0), float(chg or 0.0)))
+                    for nm_key, st in sec_stats.items():
+                        pts = by_ic.get(st.get("concept_code") or "")
+                        if pts and len(pts) >= 2 and pts[0][0] > 0:
+                            st["window_gain_pct"] = round((pts[-1][0] / pts[0][0] - 1.0) * 100.0, 2)
+                            st["change_pct"] = round(pts[-1][1], 2)
+                except Exception:
+                    pass
+
+    for ev in out:
+        best_res: dict[str, Any] | None = None
+        best_nm = ""
+        for nm in (ev.get("matched_mainlines") or []):
+            st = sec_stats.get(str(nm))
+            if not st:
+                ml = ml_by_name.get(str(nm))
+                if ml:
+                    ld0 = (ml.get("leaders") or [{}])[0]
+                    st = {
+                        "change_pct": float(ml.get("change_pct") or 0.0),
+                        "net_inflow_yi": float(ml.get("net_inflow_yi") or 0.0),
+                        "leader_code": str(ld0.get("stock_code") or ""),
+                        "leader_name": str(ld0.get("stock_name") or ""),
+                        "window_gain_pct": None,
+                    }
+            if st:
+                if best_res is None or float(st.get("change_pct") or 0.0) > float(best_res.get("change_pct") or 0.0):
+                    best_res = st
+                    best_nm = str(nm)
+
+        if best_res is not None:
+            w_gain = best_res.get("window_gain_pct")
+            day_chg = float(best_res.get("change_pct") or 0.0)
+            net_yi = float(best_res.get("net_inflow_yi") or 0.0)
+            resonated = bool(
+                (w_gain is not None and w_gain >= min_window_gain_pct and net_yi >= 0.0)
+                or (day_chg >= 0.8 and net_yi > 0.0)
+            )
+            ld_txt = f"龙头 {best_res['leader_name']}({best_res['leader_code']})" if best_res.get("leader_name") else ""
+            w_txt = f"短窗 {w_gain:+.2f}% / " if w_gain is not None else ""
+            ev["capital_resonated"] = resonated
+            ev["resonance_sector"] = best_nm
+            ev["resonance_net_inflow_yi"] = net_yi
+            ev["resonance_leader"] = ld_txt
+            ev["resonance_note"] = (
+                f"资金真认了：{best_nm} {w_txt}日涨 {day_chg:+.2f}% · 净流入 {net_yi:+.2f}亿"
+                + (f" · {ld_txt}" if ld_txt else "")
+                if resonated
+                else f"资金未共振({best_nm} {w_txt}日涨 {day_chg:+.2f}% / 净流入 {net_yi:+.2f}亿)，过滤不推"
+            )
+        else:
+            ev["capital_resonated"] = False
+            ev["resonance_note"] = "未匹配到板块资金共振，过滤噪声"
+    return out
+
+
 def load_event_stream(engine: Engine) -> dict[str, Any]:
     doc = _kv_read(engine, EVENT_STREAM_KEY)
     if doc and isinstance(doc.get("events"), list):

@@ -5915,6 +5915,8 @@ def _prepare_batch_outputs(
                 )
             for ml in mt_snap.get("mainlines") or []:
                 ml_nm = str(ml.get("name") or "")
+                for sc_m in ml.get("member_codes") or []:
+                    mainline_code_to_name.setdefault(str(sc_m).strip().zfill(6), ml_nm)
                 for grp in ("leaders", "mid_caps", "low_catchups"):
                     for it in ml.get(grp) or []:
                         mainline_code_to_name.setdefault(str(it["stock_code"]).zfill(6), ml_nm)

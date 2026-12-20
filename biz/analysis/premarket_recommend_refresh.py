@@ -14,6 +14,7 @@ from __future__ import annotations
 from datetime import datetime
 import json
 import logging
+import re
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
@@ -23,11 +24,14 @@ from sqlalchemy.engine import Engine
 from server.engine.market_truth import (
     evaluate_recommend_action_policy,
     load_market_truth,
+    price_limit_threshold_pct,
 )
 from server.engine.strategy_four_lanes import (
     LANE_ORDER,
     POOL_SCHEMA,
+    _make_candidate,
     build_four_lane_pool,
+    compute_structural_trade_levels,
     load_action_pool,
     save_premarket_action_pool,
 )
@@ -97,14 +101,14 @@ def refresh_premarket_recommend_pool(
         return {"status": "UNAVAILABLE", "reason": "previous_trade_date_unavailable", "execution_date": exec_d}
 
     base_pool = load_action_pool(engine, trade_date=prev_td, edition="post_close")
-    if base_pool.get("status") != "READY" or not base_pool.get("flat_items"):
+    if base_pool.get("status") != "READY":
         truth = load_market_truth(engine, trade_date=prev_td, auto_build=True)
         if truth.get("status") == "READY":
             base_pool = build_four_lane_pool(engine, truth, trade_date=prev_td, persist=persist)
-    if base_pool.get("status") != "READY" or not base_pool.get("flat_items"):
+    if base_pool.get("status") != "READY":
         return {
             "status": "UNAVAILABLE",
-            "reason": "post_close_pool_empty",
+            "reason": "post_close_pool_unavailable",
             "trade_date": prev_td,
             "execution_date": exec_d,
             "data_cutoff_at": cutoff_str,
@@ -117,6 +121,7 @@ def refresh_premarket_recommend_pool(
     notices_by_code: dict[str, list[dict[str, Any]]] = {c: [] for c in codes}
     news_by_code: dict[str, list[dict[str, Any]]] = {c: [] for c in codes}
     theme_by_code: dict[str, list[dict[str, Any]]] = {c: [] for c in codes}
+    catalyst_pool: dict[str, dict[str, Any]] = {}
     ext_gate: dict[str, Any] = {}
     news_total_scanned = 0
 
@@ -174,46 +179,79 @@ def refresh_premarket_recommend_pool(
                 for it in base_items
             }
             for fr in frows:
-                hay = f"{fr.get('stocks') or ''} {fr.get('title') or ''} {str(fr.get('content') or '')[:240]}"
+                title_s = str(fr.get("title") or "")
+                content_s = str(fr.get("content") or "")[:240]
+                stocks_s = str(fr.get("stocks") or "")
+                lvl_s = str(fr.get("level") or "C").upper()
+                pub_s = str(fr.get("publish_time") or "")[:19]
+                hay = f"{stocks_s} {title_s} {content_s}"
                 for sc in codes:
                     nm = name_map.get(sc, "")
                     if sc in hay or (len(nm) >= 2 and nm in hay):
                         news_by_code[sc].append({
-                            "title": str(fr.get("title") or "")[:160],
-                            "publish_time": str(fr.get("publish_time") or "")[:19],
-                            "level": str(fr.get("level") or "C"),
+                            "title": title_s[:160],
+                            "publish_time": pub_s,
+                            "level": lvl_s,
                         })
+                # Item 3: Discover overnight/weekend P0/P1 positive catalyst stocks (strictly <= cutoff_str)
+                is_pos_flash = any(k in title_s for k in _POS_NEWS_KEYWORDS)
+                is_neg_flash = any(k in title_s for k in _CRIT_NEWS_KEYWORDS) or any(k in title_s for k in _NEG_NEWS_KEYWORDS)
+                if not is_neg_flash and (lvl_s in {"A", "S", "P0", "P1", "1"} or is_pos_flash):
+                    for raw_sc in re.findall(r"\b(?:00|30|60|68)\d{4}\b", stocks_s):
+                        if raw_sc in codes:
+                            continue
+                        bonus_sc = 78.0 if lvl_s in {"A", "S", "P0", "1"} else 72.0
+                        if is_pos_flash:
+                            bonus_sc += 6.0
+                        prev_c = catalyst_pool.get(raw_sc)
+                        if not prev_c or bonus_sc > prev_c["catalyst_score"]:
+                            catalyst_pool[raw_sc] = {
+                                "stock_code": raw_sc,
+                                "theme_name": "隔夜快讯催化",
+                                "catalyst_score": bonus_sc,
+                                "evidence": f"隔夜/周末快讯({pub_s}): {title_s[:64]}",
+                                "source": "news_flash",
+                            }
         except Exception as exc:
             _LOG.warning("premarket news_flash query failed: %s", exc)
 
-        if codes:
-            ph = ",".join(f":tc{i}" for i in range(len(codes)))
-            tparams = {"ex_d": exec_d, "cutoff": cutoff_str, **{f"tc{i}": c for i, c in enumerate(codes)}}
-            try:
-                trows = conn.execute(
-                    text(
-                        f"""
-                        SELECT c.stock_code, c.theme_name, c.candidate_score
-                          FROM st_premarket_theme_stock_candidate c
-                          JOIN st_premarket_theme_forecast_run r ON r.run_uid = c.run_uid
-                         WHERE r.session_date = :ex_d
-                           AND r.cutoff_at <= :cutoff
-                           AND c.created_at <= :cutoff
-                           AND c.stock_code IN ({ph})
-                         ORDER BY c.candidate_score DESC
-                        """
-                    ),
-                    tparams,
-                ).mappings().all()
-                for tr in trows:
-                    sc = str(tr["stock_code"]).strip().zfill(6)
-                    if sc in theme_by_code:
-                        theme_by_code[sc].append({
-                            "theme_name": str(tr["theme_name"] or ""),
-                            "candidate_score": float(tr["candidate_score"] or 0.0),
-                        })
-            except Exception as exc:
-                _LOG.warning("premarket theme forecast query failed: %s", exc)
+        # Premarket theme forecast hits (strictly cutoff_at <= cutoff AND created_at <= cutoff)
+        try:
+            trows = conn.execute(
+                text(
+                    """
+                    SELECT c.stock_code, c.stock_name, c.theme_name, c.candidate_score, c.signal_status, c.reason
+                      FROM st_premarket_theme_stock_candidate c
+                      JOIN st_premarket_theme_forecast_run r ON r.run_uid = c.run_uid
+                     WHERE r.session_date = :ex_d
+                       AND r.cutoff_at <= :cutoff
+                       AND c.created_at <= :cutoff
+                     ORDER BY c.candidate_score DESC
+                     LIMIT 40
+                    """
+                ),
+                {"ex_d": exec_d, "cutoff": cutoff_str},
+            ).mappings().all()
+            for tr in trows:
+                sc = str(tr["stock_code"]).strip().zfill(6)
+                cand_sc = float(tr["candidate_score"] or 0.0)
+                t_name = str(tr["theme_name"] or "")
+                sig_st = str(tr.get("signal_status") or "")
+                if sc in theme_by_code:
+                    theme_by_code[sc].append({"theme_name": t_name, "candidate_score": cand_sc})
+                elif cand_sc >= 65.0 and not any(bad in sig_st for bad in ("排除", "禁买", "BLOCK")):
+                    prev_c = catalyst_pool.get(sc)
+                    if not prev_c or cand_sc > prev_c["catalyst_score"]:
+                        catalyst_pool[sc] = {
+                            "stock_code": sc,
+                            "stock_name": str(tr.get("stock_name") or ""),
+                            "theme_name": t_name,
+                            "catalyst_score": cand_sc,
+                            "evidence": f"08:30盘前题材({t_name} 分{cand_sc:.1f}): {str(tr.get('reason') or '')[:50]}",
+                            "source": "premarket_theme",
+                        }
+        except Exception as exc:
+            _LOG.warning("premarket theme forecast query failed: %s", exc)
 
     policy = dict(base_pool.get("action_policy") or {})
     if not policy:
@@ -290,6 +328,7 @@ def refresh_premarket_recommend_pool(
 
         item["premarket_adjustment"] = "REMOVED" if exclude else adj
         item["premarket_reasons"] = reasons
+        item["stage"] = "PREMARKET_EXCLUDED" if exclude else "PRE_AUCTION_WATCH"
         item["action_level"] = str(policy.get("action_level") or item.get("action_level") or "LIGHT_TRIAL")
         item["action_label"] = str(policy.get("action_label") or item.get("action_label") or "轻仓试错")
         item["position_cap_pct"] = pos_cap
@@ -313,6 +352,120 @@ def refresh_premarket_recommend_pool(
         lanes_out[lane_key].append(item)
         kept.append(item)
 
+    # Item 3: Dynamic Catalyst Addition (1-2 leaders passing liquidity, non-ST, zero negative notice <= 08:30)
+    added_items: list[dict[str, Any]] = []
+    act_lvl_now = str(policy.get("action_level") or "LIGHT_TRIAL")
+    max_add = 0 if (act_lvl_now == "WATCH_ONLY" or ext_anti_nuclear) else (1 if act_lvl_now == "LIGHT_TRIAL" else 2)
+    existing_codes = {str(x.get("stock_code") or "").zfill(6) for x in kept} | {str(x.get("stock_code") or "").zfill(6) for x in removed}
+    cand_add_list = [
+        v for sc, v in sorted(catalyst_pool.items(), key=lambda kv: (-float(kv[1]["catalyst_score"]), kv[0]))
+        if sc not in existing_codes and re.match(r"^(0|3|6)\d{5}$", sc)
+    ][:8]
+
+    if max_add > 0 and cand_add_list:
+        add_codes = [c["stock_code"] for c in cand_add_list]
+        ph_a = ",".join(f":a{i}" for i in range(len(add_codes)))
+        params_a = {"prev_td": prev_td, "cutoff": cutoff_str, **{f"a{i}": c for i, c in enumerate(add_codes)}}
+        bad_add_codes: set[str] = set()
+        kline_add: dict[str, dict[str, Any]] = {}
+        with engine.connect() as conn:
+            try:
+                nr_a = conn.execute(
+                    text(
+                        f"SELECT stock_code, title FROM si_notice_eastmoney "
+                        f"WHERE stock_code IN ({ph_a}) AND notice_date >= :prev_td "
+                        f"AND COALESCE(source_time, received_at, etl_sync_at) <= :cutoff"
+                    ),
+                    params_a,
+                ).fetchall()
+                for sc_n, title_n in nr_a:
+                    sent_n = classify_notice_title(str(title_n or ""))
+                    if sent_n in {"CRITICAL", "NEGATIVE"} or any(k in str(title_n or "") for k in _NEG_NEWS_KEYWORDS):
+                        bad_add_codes.add(str(sc_n).strip().zfill(6))
+            except Exception:
+                pass
+            try:
+                kr_a = conn.execute(
+                    text(
+                        f"SELECT k.stock_code, COALESCE(s.short_name, k.stock_code) AS short_name, "
+                        f"COALESCE(s.industry, '') AS industry, k.open, k.high, k.low, k.close, k.change_pct, k.amount "
+                        f"FROM sm_stock_kline k "
+                        f"LEFT JOIN sm_stock_snapshot s ON s.stock_code = k.stock_code "
+                        f"WHERE k.k_type = 1 AND k.adjust_type = 0 AND k.trade_date = :prev_td "
+                        f"AND k.stock_code IN ({ph_a}) AND k.close > 0"
+                    ),
+                    params_a,
+                ).mappings().all()
+                for r in kr_a:
+                    kline_add[str(r["stock_code"]).strip().zfill(6)] = dict(r)
+            except Exception:
+                pass
+
+        pool_cap = max(8, int(base_pool.get("top_n") or 8))
+        for c_meta in cand_add_list:
+            if len(added_items) >= max_add:
+                break
+            sc = c_meta["stock_code"]
+            if sc in bad_add_codes:
+                continue
+            kr = kline_add.get(sc)
+            if not kr:
+                continue
+            nm = str(kr.get("short_name") or c_meta.get("stock_name") or sc)
+            if "ST" in nm.upper() or "退" in nm:
+                continue
+            cl = float(kr.get("close") or 0.0)
+            op = float(kr.get("open") or 0.0)
+            hi = float(kr.get("high") or 0.0)
+            lo = float(kr.get("low") or 0.0)
+            chg = float(kr.get("change_pct") or 0.0)
+            amt = float(kr.get("amount") or 0.0)
+            lim_t = price_limit_threshold_pct(sc, nm, trade_date=prev_td)
+            is_one_word = op > 0 and op == hi == lo and chg >= lim_t
+            if amt < 80_000_000 or chg <= -7.0 or is_one_word:
+                continue
+
+            lane_k = "mainline" if c_meta.get("source") == "premarket_theme" else "short_term"
+            levels = compute_structural_trade_levels(close=cl, lane=lane_k, code=sc)
+            ev_txt = str(c_meta.get("evidence") or "")
+            new_cand = _make_candidate(
+                lane=lane_k,
+                stock_code=sc,
+                stock_name=nm,
+                industry=str(kr.get("industry") or c_meta.get("theme_name") or ""),
+                close=cl,
+                change_pct=chg,
+                amount_yi=amt / 1e8,
+                net_inflow_yi=0.0,
+                role=f"盘前催化增补·{c_meta.get('theme_name') or '热点'}",
+                entry_rule="09:26 竞价确认催化承接（高开 1%~5% 放量优先，禁追一字板）",
+                mainline_name=str(c_meta.get("theme_name") or ""),
+                score=min(95.0, max(78.0, float(c_meta.get("catalyst_score") or 80.0))),
+                action_policy=policy,
+                watch_only=False,
+                sub_strategy="st_vol_launch_relay" if lane_k == "short_term" else "ml_core_leader_midcap",
+                levels=levels,
+                reason=f"[盘前ADDED_CATALYST] {ev_txt}",
+            )
+            new_cand["premarket_adjustment"] = "ADDED_CATALYST"
+            new_cand["premarket_reasons"] = [ev_txt]
+            new_cand["catalyst_evidence"] = [ev_txt]
+            new_cand["stage"] = "PRE_AUCTION_WATCH"
+
+            # Respect max pool size (replace weakest unboosted tail item if already at pool_cap)
+            if len(kept) >= pool_cap:
+                replaceable = [x for x in kept if x.get("premarket_adjustment") not in {"BOOSTED", "ADDED_CATALYST"}]
+                if not replaceable:
+                    break
+                weakest = min(replaceable, key=lambda x: float(x.get("score") or 0.0))
+                kept.remove(weakest)
+                w_lane = str(weakest.get("lane") or "short_term")
+                if w_lane in lanes_out and weakest in lanes_out[w_lane]:
+                    lanes_out[w_lane].remove(weakest)
+            lanes_out[lane_k].append(new_cand)
+            kept.append(new_cand)
+            added_items.append(new_cand)
+
     for k in LANE_ORDER:
         lanes_out[k].sort(key=lambda x: (float(x.get("score") or 0.0), str(x.get("stock_code") or "")), reverse=True)
     kept.sort(key=lambda x: (float(x.get("score") or 0.0), str(x.get("stock_code") or "")), reverse=True)
@@ -321,11 +474,14 @@ def refresh_premarket_recommend_pool(
         "execution_date": exec_d,
         "source_trade_date": prev_td,
         "data_cutoff_at": cutoff_str,
+        "stage": "PRE_AUCTION_WATCH",
         "news_scanned": news_total_scanned,
         "external_label": str(ext_gate.get("label") or ""),
         "external_anti_nuclear": ext_anti_nuclear,
         "kept_count": len(kept),
         "removed_count": len(removed),
+        "added_count": len(added_items),
+        "added_codes": [x["stock_code"] for x in added_items],
         "boosted_count": sum(1 for x in kept if x["premarket_adjustment"] == "BOOSTED"),
         "downgraded_count": sum(1 for x in kept if x["premarket_adjustment"] == "DOWNGRADED"),
     }
@@ -334,6 +490,7 @@ def refresh_premarket_recommend_pool(
         "schema": POOL_SCHEMA,
         "status": "READY",
         "edition": "premarket",
+        "stage": "PRE_AUCTION_WATCH",
         "trade_date": prev_td,
         "execution_date": exec_d,
         "data_cutoff_at": cutoff_str,
@@ -343,17 +500,22 @@ def refresh_premarket_recommend_pool(
         "sentiment_cycle": base_pool.get("sentiment_cycle"),
         "sentiment_label": base_pool.get("sentiment_label"),
         "action_policy": policy,
+        "active_styles": base_pool.get("active_styles") or [],
+        "dormant_styles": base_pool.get("dormant_styles") or [],
+        "style_reasons": base_pool.get("style_reasons") or {},
+        "style_switch_facts": base_pool.get("style_switch_facts") or {},
         "no_trade": bool(policy.get("action_level") == "WATCH_ONLY"),
         "light": base_pool.get("light", "YELLOW"),
         "position_cap_pct": pos_cap,
         "single_stock_cap_pct": single_cap,
         "lane_notes": {
-            k: f"盘前版(截止 {cutoff_str[11:16]}) · 总仓≤{pos_cap}% · {len(lanes_out[k])} 只"
+            k: f"盘前版(截止 {cutoff_str[11:16]} · 待09:26拍板) · 总仓≤{pos_cap}% · {len(lanes_out[k])} 只"
             for k in LANE_ORDER
         },
         "lanes": lanes_out,
         "flat_items": kept,
         "removed_items": removed,
+        "added_items": added_items,
         "premarket_context": ctx,
         "total_candidates": len(kept),
         "auction_confirmed_at": None,

@@ -32,12 +32,14 @@ from server.engine.market_truth import (
     _kv_write,
     _recent_trade_dates,
     compute_market_mood_score,
+    evaluate_active_styles,
     evaluate_recommend_action_policy,
     load_market_truth,
     price_limit_threshold_pct,
 )
 
-POOL_SCHEMA = "probiga.daily-action-pool.v2"
+POOL_SCHEMA = "probiga.daily-action-pool.v3"
+DEFAULT_MIN_QUALITY_SCORE = 84.0
 SCORECARD_SCHEMA = "probiga.four-lane-scorecard.v1"
 ACTION_POOL_KEY = "_daily_action_pool"
 SCORECARD_KEY = "_battle_chain_scorecard"
@@ -294,6 +296,8 @@ def _make_candidate(
     reason: str = "",
     sub_strategy: str = "",
     levels: Mapping[str, Any] | None = None,
+    volume_price_tag: str = "",
+    volume_price_features: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     meta = LANE_META[lane]
     cap_pct = _no_chase_cap_pct(stock_code)
@@ -354,7 +358,10 @@ def _make_candidate(
         "hold_rule": meta["hold_rule"],
         "exit_rule": meta["exit_rule"],
         "reason": reason or f"{meta['name']}评分 {score:.1f} · {role}",
+        "volume_price_tag": volume_price_tag or "量价均衡",
+        "volume_price_features": dict(volume_price_features or {}),
         "watch_only": is_watch,
+        "stage": "WATCH_ONLY" if is_watch else "PRE_AUCTION_WATCH",
         "auction_status": auc_status,
         "auction_note": auc_note,
     }
@@ -368,8 +375,9 @@ def score_four_lanes_frame(
     trade_date: str = "",
     top_n: int = DEFAULT_RECOMMEND_TOP_N,
     critical_risk_codes: set[str] | None = None,
+    min_quality_score: float | None = None,
 ) -> dict[str, Any]:
-    """OOS-verified 4-category independent scorer & round-robin Top-N selector.
+    """Market-First unified selector (0..top_n, active-style gated, hard quality floor, post-hoc tagging).
 
     Pure function shared verbatim by production ``build_four_lane_pool``,
     ``sync_analysis_fast`` publication mapping, and zero-lookahead OOS backtests.
@@ -379,7 +387,15 @@ def score_four_lanes_frame(
     if day_df is None or day_df.empty:
         for k in LANE_ORDER:
             lane_notes[k] = "无可用行情标的"
-        return {"lanes": lanes, "flat_items": [], "lane_notes": lane_notes, "scored_df": pd.DataFrame()}
+        return {
+            "lanes": lanes,
+            "flat_items": [],
+            "lane_notes": lane_notes,
+            "active_styles": [],
+            "dormant_styles": list(LANE_ORDER),
+            "style_reasons": {},
+            "scored_df": pd.DataFrame(),
+        }
 
     df = day_df.copy()
     codes = df["stock_code"].astype(str).str.strip().str.zfill(6)
@@ -411,17 +427,21 @@ def score_four_lanes_frame(
     dist_ma5 = _num_col(df, "dist_ma5")
     if dist_ma5.isna().all() and ma5.notna().any():
         dist_ma5 = (close / ma5.replace(0, np.nan) - 1.0) * 100.0
+    df["dist_ma5"] = dist_ma5
     dist_ma20 = _num_col(df, "dist_ma20")
     if dist_ma20.isna().all() and ma20.notna().any():
         dist_ma20 = (close / ma20.replace(0, np.nan) - 1.0) * 100.0
+    df["dist_ma20"] = dist_ma20
     amount_ratio_5 = _num_col(df, "amount_ratio_5")
     if amount_ratio_5.isna().all() and amount_ma5.notna().any():
         amount_ratio_5 = amount / amount_ma5.replace(0, np.nan)
+    df["amount_ratio_5"] = amount_ratio_5
 
     main_net = _num_col(df, "main_net_inflow")
     flow_5d = _num_col(df, "flow_5d")
     flow_20d = _num_col(df, "flow_20d")
     zt_5d = _num_col(df, "zt_5d", 0.0).fillna(0.0)
+    hot_rank = _num_col(df, "fused_rank")
 
     # Board / security-type / date versioned limit threshold
     lim_pct = pd.Series(
@@ -432,8 +452,152 @@ def score_four_lanes_frame(
     is_st = names.str.upper().str.contains("ST|退", regex=True)
     is_zt = change_pct >= lim_pct
     is_one_word_up = (open_px > 0) & (open_px == high_px) & (open_px == low_px) & is_zt
+    prev_one_word = _num_col(df, "prev_one_word_2d", 0.0).fillna(0.0)
+    prev_divergence = _num_col(df, "prev_divergence", 0.0).fillna(0.0)
+    prev_high_20 = _num_col(df, "prev_high_20").fillna(high_20)
+    prev_ar5 = _num_col(df, "prev_amount_ratio_5", 1.0).fillna(1.0)
+    amount_min_20 = _num_col(df, "amount_min_20")
+    pre_close_px = _num_col(df, "pre_close")
 
-    # Base factor scores (identical to OOS-verified equations; preserve pre-scored columns in minimal test frames)
+    # Item 2.5: Complete Volume-Price System (bad VP hard vetoes + top divergence + pattern-matched good VP bonuses)
+    has_ohlc = (open_px > 0) & (high_px >= low_px) & (high_px > 0)
+    bar_range = (high_px - low_px).where((high_px - low_px) > 1e-6, np.nan)
+    body = (close - open_px).abs()
+    upper_shadow = (high_px - np.maximum(open_px, close)).clip(lower=0.0)
+    lower_shadow = (np.minimum(open_px, close) - low_px).clip(lower=0.0)
+    upper_shadow_ratio = (upper_shadow / bar_range).fillna(0.0).clip(0.0, 1.0)
+    lower_shadow_ratio = (lower_shadow / bar_range).fillna(0.0).clip(0.0, 1.0)
+    close_pos = ((close - low_px) / bar_range).fillna(0.5).clip(0.0, 1.0)
+    body_ratio = (body / bar_range).fillna(0.5).clip(0.0, 1.0)
+    ar5_val = amount_ratio_5.fillna(1.0)
+
+    # Good Volume-Price Pattern Bonuses (computed first so strong divergence-to-consensus dragons are never misfired)
+    vp_good_wrap_back = (
+        has_ohlc
+        & (prev_divergence >= 1.0)
+        & (close >= open_px)
+        & (change_pct >= 1.5)
+        & (close_pos >= 0.70)
+        & ((ar5_val <= 2.2) | is_zt)
+        & (pre_close_px.isna() | (close >= pre_close_px * 1.015))
+    )
+    vp_good_platform_break = (
+        has_ohlc
+        & prev_high_20.notna()
+        & (close >= prev_high_20 * 0.995)
+        & (pct_5 <= 8.0) & (dist_ma20.fillna(0.0) <= 10.0)
+        & (ar5_val >= 1.4) & (ar5_val <= 2.8)
+        & (close >= open_px) & (change_pct > 0.0)
+        & (close_pos >= 0.72) & (upper_shadow_ratio <= 0.25)
+    )
+    vp_good_lock_accel = (
+        has_ohlc
+        & (zt_5d >= 1.0)
+        & (prev_ar5 >= 1.6)
+        & (ar5_val <= 1.15)
+        & (change_pct >= 3.0)
+        & (close_pos >= 0.80)
+    )
+    vp_good_breakout = (
+        has_ohlc
+        & (ar5_val >= 1.2) & (ar5_val <= 3.5)
+        & (close >= open_px) & (change_pct > 0.0)
+        & (close_pos >= 0.72) & (upper_shadow_ratio <= 0.25)
+    )
+    dist_ma10 = (close / ma10.replace(0, np.nan) - 1.0) * 100.0 if ma10.notna().any() else pd.Series(np.nan, index=df.index)
+    near_any_ma = (
+        (dist_ma5.abs() <= 2.5).fillna(False)
+        | (dist_ma10.abs() <= 2.5).fillna(False)
+        | (dist_ma20.abs() <= 3.0).fillna(False)
+    )
+    vp_good_ground_vol = (
+        near_any_ma
+        & amount_min_20.notna() & (amount <= amount_min_20 * 1.15)
+        & (ar5_val <= 0.65)
+        & (change_pct >= -1.5) & (change_pct <= 3.0)
+        & ((lower_shadow_ratio >= 0.25) | (close >= open_px))
+    )
+    vp_good_pullback = (
+        near_any_ma
+        & (ar5_val < 0.85) & (ar5_val > 0.25)
+        & (change_pct >= -2.0) & (change_pct <= 3.0)
+        & ((lower_shadow_ratio >= 0.25) | (body_ratio <= 0.45) | (close >= open_px))
+    )
+
+    # 6 Bad Volume-Price Hard Vetoes + High Top-Divergence Warning (never buy distribution, never kill healthy wrap-back dragons)
+    vp_bad_high_stall = (
+        has_ohlc
+        & ~vp_good_wrap_back
+        & (ar5_val >= 2.5)
+        & ((pct_5 >= 8.0) | (dist_ma20.fillna(0.0) >= 12.0))
+        & ((upper_shadow > body * 1.1) | (close < open_px) | (change_pct < 2.0))
+    )
+    vp_bad_vol_breakdown = (
+        (ar5_val >= 1.3)
+        & (change_pct <= -1.5)
+        & (
+            (ma5.notna() & ma10.notna() & (close < ma5) & (close < ma10))
+            | (ma20.notna() & (close < ma20))
+        )
+    )
+    vp_bad_oneword_dump = (
+        has_ohlc
+        & (prev_one_word >= 1.0)
+        & (ar5_val >= 2.5)
+        & ~is_zt
+        & ((close < open_px) | (upper_shadow_ratio >= 0.35))
+    )
+    vp_bad_shrink_bleed = (
+        ma5.notna() & ma10.notna() & ma20.notna()
+        & (close < ma5) & (ma5 < ma10) & (ma10 < ma20)
+        & (ar5_val < 0.85) & (change_pct < 0.0)
+    )
+    vp_bad_death_turnover = (
+        has_ohlc
+        & ((pct_5 >= 10.0) | (dist_ma20.fillna(0.0) >= 12.0))
+        & (turnover.fillna(0.0) >= 25.0)
+        & ~is_zt
+        & ((close < open_px) | (close_pos <= 0.55) | (upper_shadow_ratio >= 0.30))
+    )
+    vp_bad_fake_breakout = (
+        has_ohlc
+        & prev_high_20.notna()
+        & (high_px >= prev_high_20 * 0.995)
+        & (close < prev_high_20 * 0.97)
+        & (ar5_val < 0.95)
+        & (upper_shadow_ratio >= 0.35)
+    )
+    vp_top_divergence = (
+        has_ohlc
+        & prev_high_20.notna()
+        & (close >= prev_high_20 * 0.98)
+        & (ar5_val < 0.80)
+        & (main_net.fillna(0.0) < 0.0)
+    )
+    bad_vp_veto = (
+        vp_bad_high_stall
+        | vp_bad_vol_breakdown
+        | vp_bad_oneword_dump
+        | vp_bad_shrink_bleed
+        | vp_bad_death_turnover
+        | vp_bad_fake_breakout
+    )
+
+    df["_vp_ar5"] = ar5_val
+    df["_vp_upper_shadow"] = upper_shadow_ratio
+    df["_vp_lower_shadow"] = lower_shadow_ratio
+    df["_vp_close_pos"] = close_pos
+    df["_vp_body_ratio"] = body_ratio
+    df["_vp_good_wrap_back"] = vp_good_wrap_back
+    df["_vp_good_platform_break"] = vp_good_platform_break
+    df["_vp_good_lock_accel"] = vp_good_lock_accel
+    df["_vp_good_breakout"] = vp_good_breakout
+    df["_vp_good_ground_vol"] = vp_good_ground_vol
+    df["_vp_good_pullback"] = vp_good_pullback
+    df["_vp_top_divergence"] = vp_top_divergence
+    df["_dist_ma10"] = dist_ma10
+
+    # Base technical score (removed anti-market volatility penalty)
     has_ma_bars = ma5.notna().any() or ma20.notna().any()
     if has_ma_bars:
         trend_score = (
@@ -447,14 +611,13 @@ def score_four_lanes_frame(
             30.0 + trend_score
             + (_series_score(pct_5, -8.0, 12.0) - 50.0) * 0.18
             + (_series_score(dist_ma20, -15.0, 12.0) - 50.0) * 0.12
-            + (_series_score(amount_ratio_5, 0.5, 2.2) - 50.0) * 0.10
+            + (_series_score(amount_ratio_5, 0.5, 2.5) - 50.0) * 0.10
             + (_series_score(turnover, 0.5, 8.0) - 50.0) * 0.08
-            - (_series_score(volatility_20, 2.5, 9.0) - 50.0).clip(lower=0.0) * 0.10
         ).clip(0.0, 100.0)
     else:
         df["technical_score"] = _num_col(df, "technical_score", 60.0).fillna(_num_col(df, "short_term_score", 60.0)).fillna(60.0).clip(0.0, 100.0)
 
-    # Fundamental / growth / valuation / risk (PIT finance; neutral 50 when unavailable in tiny test DB)
+    # Fundamental / growth / valuation / risk (PIT finance; neutral 55 when unavailable in tiny test DB)
     if "roe_wtd" in df.columns and df["roe_wtd"].notna().any():
         roe = _series_score(df["roe_wtd"], -5.0, 18.0)
         gm = _series_score(_num_col(df, "gross_margin"), 5.0, 45.0)
@@ -501,7 +664,7 @@ def score_four_lanes_frame(
             + _pct_score(flow20_ratio) * 0.35
         ).clip(0.0, 100.0)
     else:
-        df["capital_score"] = _num_col(df, "capital_score", 50.0).fillna(50.0).clip(0.0, 100.0)
+        df["capital_score"] = _num_col(df, "capital_score", 55.0).fillna(55.0).clip(0.0, 100.0)
 
     mood_score = float(action_policy.get("market_mood_score") or compute_market_mood_score(df, trade_date=trade_date))
     if has_ma_bars or "short_term_score" not in df.columns:
@@ -516,7 +679,39 @@ def score_four_lanes_frame(
     df["ai_score"] = (df["short_term_score"] * 0.50 + df["long_term_score"] * 0.50).clip(0.0, 100.0)
     df["amt_pct"] = amount.rank(pct=True) * 100.0
 
-    # 4 Strategy-Aligned Independent Category Scores (OOS-verified)
+    # Market-First Active Style Gating (1-3 active styles; invalid styles dormant = 0 picks)
+    ml_map = {str(k).strip().zfill(6): str(v) for k, v in (mainline_code_to_name or {}).items() if v}
+    in_ml = codes.isin(ml_map)
+    is_def = bool(action_policy.get("is_defensive"))
+    action_level = str(action_policy.get("action_level") or "EXECUTABLE")
+    is_watch_only = action_level == "WATCH_ONLY"
+    mkt_med = float(
+        action_policy.get("market_median_pct")
+        if action_policy.get("market_median_pct") is not None
+        else (float(change_pct.median()) if len(change_pct) else 0.0)
+    )
+
+    raw_active = action_policy.get("active_styles")
+    if isinstance(raw_active, (list, tuple)) and raw_active:
+        active_styles = [str(s) for s in raw_active if str(s) in LANE_ORDER][:3]
+        style_reasons = dict(action_policy.get("style_reasons") or {})
+    else:
+        inferred = evaluate_active_styles(
+            {
+                "up_coverage_pct": float((change_pct > 0).mean() * 100.0) if len(change_pct) else 50.0,
+                "return_median_pct": mkt_med,
+                "limit_up_count": int(is_zt.sum()),
+                "max_boards": 3 if int(is_zt.sum()) >= 30 else (2 if int(is_zt.sum()) >= 1 else 0),
+                "bull_trend_ratio_pct": float(((close > ma20) & (ma5 > ma20)).mean() * 100.0) if ma20.notna().any() else 40.0,
+            },
+            mainlines=[{"name": "主线", "stage": "START"}] if ml_map else [],
+            action_policy=action_policy,
+        )
+        active_styles = list(inferred["active_styles"])
+        style_reasons = dict(inferred["reasons"])
+    dormant_styles = [s for s in LANE_ORDER if s not in active_styles]
+
+    # Factor building blocks (3 anti-market fixes verified on 2025 IS + 2026 Blind OOS)
     low_vol_score = 100.0 - _series_score(volatility_20, 1.2, 5.5, default=50.0)
     trend_align = (
         (close > ma5).astype(float) * 20.0
@@ -529,50 +724,97 @@ def score_four_lanes_frame(
         _series_score((close / high_20.replace(0, np.nan)) * 100.0, 88.0, 100.0, default=45.0),
         _series_score((close / high_60.replace(0, np.nan)) * 100.0, 85.0, 100.0, default=45.0),
     )
-    mod_vol_launch = (100.0 - (amount_ratio_5.fillna(1.0) - 1.6).abs() * 35.0).clip(20.0, 100.0)
+
+    # Fix 1 (Short-Term): Remove low_vol 12% & >1.6x volume penalty; reward capital burst + volume expansion + ZT + hot_rank
+    vol_launch = _series_score(amount_ratio_5, 0.9, 2.8, default=48.0)
+    leader_vis = pd.Series(np.where(zt_5d >= 2, 95.0, np.where(zt_5d == 1, 84.0, 45.0)), index=df.index, dtype=float)
+    has_hot = bool(hot_rank.notna().any())
+    hot_bonus = (
+        (100.0 - (hot_rank.clip(1, 100) - 1.0) * 0.55).fillna(48.0)
+        if has_hot
+        else (leader_vis * 0.60 + df["amt_pct"] * 0.40)
+    )
+    # Fix 3 (Defensive / Low-Buy Swing) & shared pullback_score (also anchors mainline anti-chase low-buy)
     shrink_v = 100.0 - _series_score(amount_ratio_5, 0.50, 1.35, default=50.0)
     near_ma5 = 100.0 - _series_score(dist_ma5.abs(), 0.0, 6.0, default=50.0)
     hold_ma20 = (
-        (close >= ma20 * 0.98).astype(float) * 60.0
-        + (ma20.notna() & ma60.notna() & (ma20 >= ma60 * 0.97)).astype(float) * 40.0
+        np.where(ma20.notna(), (close >= ma20 * 0.98).astype(float) * 60.0, 60.0)
+        + np.where(ma20.notna() & ma60.notna(), (ma20 >= ma60 * 0.97).astype(float) * 40.0, np.where(ma20.isna(), 20.0, 0.0))
     )
     pullback_score = (shrink_v * 0.35 + near_ma5 * 0.25 + hold_ma20 * 0.25 + low_vol_score * 0.15).clip(0.0, 100.0)
-    leader_vis = pd.Series(np.where(zt_5d >= 2, 90.0, np.where(zt_5d == 1, 78.0, 50.0)), index=df.index, dtype=float)
 
-    ml_map = dict(mainline_code_to_name or {})
-    in_ml_bonus = codes.map(lambda c: 6.0 if c in ml_map else 0.0).astype(float)
-
+    vp_div_pen = np.where(vp_top_divergence, 6.0, 0.0)
+    vp_st_bonus = np.where(vp_good_wrap_back, 1.5, np.where(vp_good_lock_accel, 1.0, np.where(vp_good_platform_break, 0.5, 0.0)))
     df["score_short_term"] = (
-        df["capital_score"] * 0.32
-        + mod_vol_launch * 0.22
-        + df["technical_score"] * 0.20
-        + leader_vis * 0.14
-        + low_vol_score * 0.12
+        df["capital_score"] * 0.34
+        + vol_launch * 0.18
+        + df["technical_score"] * 0.18
+        + leader_vis * 0.18
+        + hot_bonus * 0.12
+        + vp_st_bonus
+        - vp_div_pen
     ).clip(0.0, 100.0)
-    df["score_swing"] = (
-        df["long_term_score"] * 0.32
-        + pullback_score * 0.26
-        + df["valuation_score"] * 0.16
-        + low_vol_score * 0.14
-        + df["capital_score"] * 0.12
+
+    # Fix 2 (Mainline): Hard-bound strictly to Top-3 mainline constituents; reward capital + pullback/core strength (no peak chasing)
+    df["score_mainline"] = (
+        df["amt_pct"] * 0.22
+        + df["capital_score"] * 0.28
+        + df["long_term_score"] * 0.20
+        + pullback_score * 0.16
+        + trend_align * 0.14
+        + np.where(vp_good_pullback | vp_good_wrap_back, 1.2, 0.0)
+        - vp_div_pen
     ).clip(0.0, 100.0)
+
+    # Main-Wave trend score
     df["score_main_wave"] = (
         trend_align * 0.30
         + near_high_score * 0.25
-        + low_vol_score * 0.22
-        + df["capital_score"] * 0.13
+        + low_vol_score * 0.20
+        + df["capital_score"] * 0.15
         + df["long_term_score"] * 0.10
-    ).clip(0.0, 100.0)
-    df["score_mainline"] = (
-        df["amt_pct"] * 0.28
-        + df["capital_score"] * 0.24
-        + df["long_term_score"] * 0.20
-        + trend_align * 0.16
-        + near_high_score * 0.12
-        + in_ml_bonus
+        + np.where(vp_good_platform_break | vp_good_lock_accel, 1.0, 0.0)
+        - vp_div_pen
     ).clip(0.0, 100.0)
 
-    # Hard individual-stock exclusions (market regime NEVER wipes this pool to 0)
+    if is_def:
+        excess_chg = change_pct - mkt_med
+        resil_alpha = (
+            _series_score(excess_chg, 0.0, 4.5, default=45.0) * 0.55
+            + (change_pct > 0.0).astype(float) * 45.0
+        ).clip(0.0, 100.0)
+        def_resil_leader = (
+            df["capital_score"] * 0.34
+            + df["technical_score"] * 0.20
+            + leader_vis * 0.20
+            + resil_alpha * 0.14
+            + vol_launch * 0.12
+        ).clip(0.0, 100.0)
+        def_pullback = (
+            df["long_term_score"] * 0.28
+            + pullback_score * 0.26
+            + df["capital_score"] * 0.24
+            + resil_alpha * 0.12
+            + df["valuation_score"] * 0.10
+            + np.where(in_ml & (hold_ma20 >= 60.0), 6.0, 0.0)
+        ).clip(0.0, 100.0)
+        df["score_swing"] = np.maximum(def_resil_leader, def_pullback)
+        vp_sw_bonus = np.where(vp_good_ground_vol, 1.5, np.where(vp_good_pullback, 1.0, np.where(vp_good_wrap_back | vp_good_breakout, 1.0, 0.0)))
+        df["score_swing"] = (df["score_swing"] + vp_sw_bonus - vp_div_pen).clip(0.0, 100.0)
+    else:
+        vp_sw_bonus = np.where(vp_good_ground_vol, 1.5, np.where(vp_good_pullback, 1.0, 0.0))
+        df["score_swing"] = (
+            df["long_term_score"] * 0.30
+            + pullback_score * 0.28
+            + df["valuation_score"] * 0.14
+            + low_vol_score * 0.12
+            + df["capital_score"] * 0.16
+            + np.where(in_ml, 4.0, 0.0)
+            + vp_sw_bonus
+            - vp_div_pen
+        ).clip(0.0, 100.0)
+
+    # Hard stock-level base exclusions (including Item 2.5 bad volume-price hard veto)
     crit_set = set(critical_risk_codes or ())
     has_fin_ok = (
         df["has_finance"].astype(bool)
@@ -585,10 +827,10 @@ def score_four_lanes_frame(
         & ~codes.isin(crit_set)
         & (close > 0.0)
         & (change_pct > -7.0)
-        & (df["short_term_score"] >= 40.0)
         & (df["long_term_score"] >= 35.0)
         & has_fin_ok
         & ~is_one_word_up
+        & ~bad_vp_veto
     )
     target_n = max(1, int(top_n))
     hard_liq = hard_base & (amount >= 80_000_000)
@@ -596,17 +838,13 @@ def score_four_lanes_frame(
     if int(hard.sum()) == 0:
         hard = hard_base
 
-    is_def = bool(action_policy.get("is_defensive"))
-    action_level = str(action_policy.get("action_level") or "EXECUTABLE")
-    is_watch_only = action_level == "WATCH_ONLY"
-
+    ml_liq = 150_000_000 if int((hard & in_ml & (amount >= 150_000_000)).sum()) >= 1 else 80_000_000
     elig_map: dict[str, pd.Series] = {
-        "short_term": hard & (change_pct < (6.5 if is_def else lim_pct + 0.5)),
-        "swing": hard & (change_pct < (5.0 if is_def else 7.0)) & (dist_ma20.fillna(0.0) < (10.0 if is_def else 14.0)),
-        "main_wave": hard & (ma20.isna() | (ma20 <= 0) | (close >= ma20 * 0.99)) & (change_pct < (6.0 if is_def else 8.5)) & (dist_ma20.fillna(0.0) < 22.0),
-        "mainline": hard & (amount >= (200_000_000 if int((hard & (amount >= 200_000_000)).sum()) >= 2 else 80_000_000)) & (change_pct < (6.0 if is_def else 9.0)),
+        "short_term": hard & (change_pct < (6.5 if is_def else lim_pct + 0.5)) & (change_pct > -2.5),
+        "mainline": hard & in_ml & (amount >= ml_liq) & (change_pct < (5.0 if is_def else 6.0)) & (dist_ma20.fillna(0.0) < 15.0),
+        "main_wave": hard & (ma20.isna() | (ma20 <= 0) | (close >= ma20 * 0.99)) & (change_pct < 8.5) & (dist_ma20.fillna(0.0) < 22.0),
+        "swing": hard & (change_pct < (6.0 if is_def else 7.0)) & (dist_ma20.fillna(0.0) < (12.0 if is_def else 14.0)),
     }
-
     score_col_map = {
         "short_term": "score_short_term",
         "swing": "score_swing",
@@ -614,56 +852,47 @@ def score_four_lanes_frame(
         "mainline": "score_mainline",
     }
 
-    # Build per-lane ranked lists with fallback to hard pool when narrow
-    ranked_by_lane: dict[str, list[tuple[Any, float, str]]] = {}
-    hard_df = df.loc[hard]
-    for lane_key in LANE_ORDER:
-        sub = df.loc[elig_map[lane_key]]
-        if len(sub) < max(2, target_n // len(LANE_ORDER)):
-            sub = hard_df
-        if sub.empty:
-            ranked_by_lane[lane_key] = []
-            continue
-        sc_col = score_col_map[lane_key]
-        ordered = sub.assign(_sc=sub[sc_col].fillna(0.0)).sort_values(
-            ["_sc", "stock_code"], ascending=[False, True], kind="mergesort"
-        )
-        ranked_by_lane[lane_key] = [
-            (idx, float(sc), str(code))
-            for idx, sc, code in zip(ordered.index, ordered["_sc"], ordered["stock_code"])
-        ]
+    # Unified Market-First ranking across ONLY active_styles (NO round-robin 2+2+2+2, NO backfill!)
+    best_sc = pd.Series(-1.0, index=df.index, dtype=float)
+    best_style = pd.Series("", index=df.index, dtype=object)
+    hit_count = pd.Series(0, index=df.index, dtype=int)
+    for st_key in active_styles:
+        mask = elig_map[st_key]
+        sc = df[score_col_map[st_key]].fillna(0.0)
+        hit_count = hit_count + mask.astype(int)
+        better = mask & (sc > best_sc)
+        best_sc = best_sc.where(~better, sc)
+        best_style = best_style.where(~better, st_key)
 
-    # Round-robin deduplicated allocation across all 4 lanes up to target_n (default 8 = 2 per lane)
-    selected: list[tuple[Any, str, float]] = []
-    used_codes: set[str] = set()
-    cursors = {k: 0 for k in LANE_ORDER}
-    while len(selected) < target_n:
-        progressed = False
-        for lane_key in LANE_ORDER:
-            if len(selected) >= target_n:
-                break
-            items = ranked_by_lane[lane_key]
-            ptr = cursors[lane_key]
-            while ptr < len(items):
-                r_idx, sc_val, sc_code = items[ptr]
-                ptr += 1
-                if sc_code in used_codes:
-                    continue
-                used_codes.add(sc_code)
-                selected.append((r_idx, lane_key, sc_val))
-                progressed = True
-                break
-            cursors[lane_key] = ptr
-        if not progressed:
-            break
+    unified_score = (best_sc + np.where(hit_count >= 2, 2.0, 0.0)).clip(0.0, 100.0)
+    df["unified_score"] = unified_score
+    df["best_style"] = best_style
+    df["_trend_align"] = trend_align
+    df["_near_high"] = near_high_score
+
+    # Hard quality floor: 宁缺毋滥 (0..target_n picks; calibrated on 2025 IS & validated blind on 2026 OOS)
+    if min_quality_score is not None:
+        eff_floor = float(min_quality_score)
+    elif not has_ma_bars:
+        eff_floor = 62.0
+    else:
+        base_floor = DEFAULT_MIN_QUALITY_SCORE if has_flow else (DEFAULT_MIN_QUALITY_SCORE - 6.0)
+        eff_floor = base_floor if len(df) >= 25 else min(base_floor, 68.0)
+
+    pass_mask = (hit_count > 0) & (unified_score >= eff_floor)
+    passed_df = df.loc[pass_mask].sort_values(
+        ["unified_score", "capital_score", "stock_code"],
+        ascending=[False, False, True],
+        kind="mergesort",
+    )
 
     role_entry_map = {
         "short_term": (
-            "量价启动/龙头辨识度",
-            "09:26 竞价承接确认（高开 -1%~+5% 低吸/弱转强，禁追一字板）",
+            "量价启动/情绪辨识度",
+            "09:26 竞价承接确认（高开 -1%~+5% 承接/弱转强，禁追一字板）",
         ),
         "swing": (
-            "缩量回踩+基本面承接",
+            "防守逆势承接/缩量回踩低吸" if is_def else "缩量回踩+基本面承接",
             "回踩 MA5/MA10/MA20 缩量企稳低吸（禁追高）",
         ),
         "main_wave": (
@@ -671,14 +900,15 @@ def score_four_lanes_frame(
             "次日平开/小幅高开 ≤3% 或回踩 5 日线承接确认",
         ),
         "mainline": (
-            "主线高流动性核心中军",
+            "Top-3 主线高流动性核心",
             "围绕主线核心低吸/承接（高开 ≤5% 优先，禁追过度一致）",
         ),
     }
 
     flat_items: list[dict[str, Any]] = []
-    for r_idx, lane_key, sc_val in selected:
-        row = df.loc[r_idx]
+    for _, row in passed_df.iterrows():
+        if len(flat_items) >= target_n:
+            break
         code = str(row["stock_code"])
         name = str(row["short_name"] or code)
         ind = str(row["industry"] or "")
@@ -687,13 +917,26 @@ def score_four_lanes_frame(
         chg = float(row.get("change_pct") if pd.notna(row.get("change_pct")) else 0.0)
         amt_yi = float(row.get("amount") if pd.notna(row.get("amount")) else 0.0) / 1e8
         net_yi = float(row["main_net_inflow"] or 0.0) / 1e8 if pd.notna(row.get("main_net_inflow")) else 0.0
-        base_role, base_entry = role_entry_map[lane_key]
-        role = f"{ml_name}·{base_role}" if (lane_key == "mainline" and ml_name) else base_role
-        sub_strat_key = (
-            ("st_defensive_resilient" if is_def else "st_vol_launch_relay") if lane_key == "short_term"
-            else ("sw_shrink_pullback_ma" if lane_key == "swing"
-                  else ("mw_trend_near_high" if lane_key == "main_wave" else "ml_core_leader_midcap"))
-        )
+        sc_val = float(row["unified_score"])
+        bs = str(row["best_style"] or "swing")
+        r_zt5 = float(row.get("zt_5d") or 0.0) if pd.notna(row.get("zt_5d")) else 0.0
+        r_ar5 = float(row.get("amount_ratio_5") or 1.0) if pd.notna(row.get("amount_ratio_5")) else 1.0
+        r_hr = float(row.get("fused_rank")) if ("fused_rank" in row and pd.notna(row.get("fused_rank"))) else 999.0
+        r_ta = float(row.get("_trend_align") or 0.0)
+        r_nh = float(row.get("_near_high") or 0.0)
+
+        # Post-hoc tagging strictly by each winner's own price-volume-mainline structure
+        if ml_name and "mainline" in active_styles and amt_yi >= 1.5:
+            lane_key = "mainline"
+        elif (r_zt5 >= 1.0 or r_hr <= 50.0 or (r_ar5 >= 1.8 and chg >= 3.0)) and (
+            "short_term" in active_styles or (is_def and chg >= 2.0 and r_ar5 >= 1.3)
+        ):
+            lane_key = "short_term"
+        elif r_ta >= 80.0 and r_nh >= 75.0 and "main_wave" in active_styles:
+            lane_key = "main_wave"
+        else:
+            lane_key = bs if bs in LANE_ORDER else "swing"
+
         levels = compute_structural_trade_levels(
             close=cl,
             lane=lane_key,
@@ -706,6 +949,59 @@ def score_four_lanes_frame(
             high_60=row.get("high_60") if pd.notna(row.get("high_60")) else None,
             volatility_20=row.get("volatility_20") if pd.notna(row.get("volatility_20")) else None,
         )
+        if float(levels.get("risk_reward_ratio") or 0.0) < 1.1:
+            continue
+
+        base_role, base_entry = role_entry_map[lane_key]
+        role = f"{ml_name}·{base_role}" if (lane_key == "mainline" and ml_name) else base_role
+        sub_strat_key = (
+            ("st_defensive_resilient" if is_def else "st_vol_launch_relay") if lane_key == "short_term"
+            else ("sw_shrink_pullback_ma" if lane_key == "swing"
+                  else ("mw_trend_near_high" if lane_key == "main_wave" else "ml_core_leader_midcap"))
+        )
+        hot_note = f" | 热股#{int(r_hr)}" if r_hr <= 100 else ""
+        # Item 2.5 explicit volume-price tag & candle/volume features
+        r_us = float(row.get("_vp_upper_shadow") or 0.0)
+        r_ls = float(row.get("_vp_lower_shadow") or 0.0)
+        r_cp = float(row.get("_vp_close_pos") or 0.5)
+        r_br = float(row.get("_vp_body_ratio") or 0.5)
+        r_dm5 = abs(float(row.get("dist_ma5"))) if pd.notna(row.get("dist_ma5")) else 99.0
+        r_dm10 = abs(float(row.get("_dist_ma10"))) if pd.notna(row.get("_dist_ma10")) else 99.0
+        r_dm20 = abs(float(row.get("dist_ma20"))) if pd.notna(row.get("dist_ma20")) else 99.0
+        if bool(row.get("_vp_top_divergence")):
+            vp_tag = "高位量价顶背离警示"
+        elif bool(row.get("_vp_good_wrap_back")):
+            vp_tag = "分歧转一致反包"
+        elif bool(row.get("_vp_good_lock_accel")):
+            vp_tag = "分歧后缩量锁仓加速"
+        elif bool(row.get("_vp_good_platform_break")):
+            vp_tag = "放量突破前高"
+        elif bool(row.get("_vp_good_breakout")):
+            vp_tag = "放量实体突破" if r_ar5 >= 1.5 else "温和放量承接"
+        elif bool(row.get("_vp_good_ground_vol")):
+            vp_tag = "地量企稳低吸"
+        elif bool(row.get("_vp_good_pullback")):
+            if r_dm5 <= 2.5:
+                vp_tag = "缩量回踩MA5"
+            elif r_dm10 <= 2.5:
+                vp_tag = "缩量回踩MA10"
+            elif r_dm20 <= 3.0:
+                vp_tag = "缩量回踩MA20"
+            else:
+                vp_tag = "下影缩量企稳"
+        elif r_ar5 >= 1.2 and chg > 0 and r_cp >= 0.60:
+            vp_tag = "温和放量承接"
+        elif r_ar5 < 0.85 and r_ls >= 0.25:
+            vp_tag = "缩量下影企稳"
+        else:
+            vp_tag = "量价均衡"
+        vp_feats = {
+            "amount_ratio_5": round(r_ar5, 2),
+            "upper_shadow_ratio": round(r_us, 2),
+            "lower_shadow_ratio": round(r_ls, 2),
+            "close_pos": round(r_cp, 2),
+            "body_ratio": round(r_br, 2),
+        }
         cand = _make_candidate(
             lane=lane_key,
             stock_code=code,
@@ -730,9 +1026,11 @@ def score_four_lanes_frame(
             valuation_score=float(row["valuation_score"]),
             sub_strategy=sub_strat_key,
             levels=levels,
+            volume_price_tag=vp_tag,
+            volume_price_features=vp_feats,
             reason=(
-                f"{LANE_META[lane_key]['name']}分 {sc_val:.1f} | "
-                f"综合 {float(row['ai_score']):.1f}(短{float(row['short_term_score']):.1f}/长{float(row['long_term_score']):.1f}) | "
+                f"市场统一分 {sc_val:.1f}（{LANE_META[lane_key]['name']}·{vp_tag}·量比{r_ar5:.2f}）| "
+                f"资金 {float(row['capital_score']):.1f}/技术 {float(row['technical_score']):.1f}{hot_note} | "
                 f"盈亏比 {levels['risk_reward_ratio']}:1 | "
                 f"{action_policy.get('action_label', '可执行')}(总仓≤{action_policy.get('position_cap_pct', 60)}%)"
             ),
@@ -744,17 +1042,25 @@ def score_four_lanes_frame(
     pos_cap = int(action_policy.get("position_cap_pct") or 0)
     for lane_key in LANE_ORDER:
         cnt = len(lanes[lane_key])
-        if is_watch_only:
+        if lane_key in dormant_styles and cnt == 0:
+            lane_notes[lane_key] = style_reasons.get(lane_key) or "当前市场风格休眠（0 只）"
+        elif cnt == 0:
+            lane_notes[lane_key] = f"未达硬及格线(≥{eff_floor:.0f})，宁缺毋滥（0 只）"
+        elif is_watch_only:
             lane_notes[lane_key] = f"连续极端弱市只观察（{cnt} 只，仓位上限 0%）"
         elif is_def:
-            lane_notes[lane_key] = f"{act_lbl}（收紧追高，总仓≤{pos_cap}%，筛出 {cnt} 只）"
+            lane_notes[lane_key] = f"{act_lbl}（总仓≤{pos_cap}%，精选 {cnt} 只，待 09:26 竞价拍板）"
         else:
-            lane_notes[lane_key] = f"{act_lbl}（总仓≤{pos_cap}%，筛出 {cnt} 只）"
+            lane_notes[lane_key] = f"{act_lbl}（总仓≤{pos_cap}%，精选 {cnt} 只，待 09:26 竞价拍板）"
 
     return {
         "lanes": lanes,
         "flat_items": flat_items,
         "lane_notes": lane_notes,
+        "active_styles": active_styles,
+        "dormant_styles": dormant_styles,
+        "style_reasons": style_reasons,
+        "min_quality_score": eff_floor,
         "scored_df": df,
     }
 
@@ -831,7 +1137,7 @@ def _fetch_universe_frame(engine: Engine, trade_date: str) -> tuple[pd.DataFrame
         h_rows = conn.execute(
             text(
                 """
-                SELECT stock_code, trade_date, high, low, close, amount, change_pct
+                SELECT stock_code, trade_date, open, high, low, close, amount, change_pct
                   FROM sm_stock_kline
                  WHERE k_type = 1 AND adjust_type = 0
                    AND trade_date BETWEEN :s AND :e
@@ -842,11 +1148,11 @@ def _fetch_universe_frame(engine: Engine, trade_date: str) -> tuple[pd.DataFrame
         ).fetchall()
 
         if h_rows:
-            hdf = pd.DataFrame(h_rows, columns=["stock_code", "trade_date", "high", "low", "close", "amount", "change_pct"])
+            hdf = pd.DataFrame(h_rows, columns=["stock_code", "trade_date", "open", "high", "low", "close", "amount", "change_pct"])
             hdf["stock_code"] = hdf["stock_code"].astype(str).str.strip().str.zfill(6)
             hdf = hdf[hdf["stock_code"].isin(code_set)].copy()
             if not hdf.empty:
-                for c in ("high", "low", "close", "amount", "change_pct"):
+                for c in ("open", "high", "low", "close", "amount", "change_pct"):
                     hdf[c] = pd.to_numeric(hdf[c], errors="coerce")
                 name_lookup = dict(zip(active_df["stock_code"], active_df["short_name"]))
                 sc_s = hdf["stock_code"]
@@ -855,6 +1161,7 @@ def _fetch_universe_frame(engine: Engine, trade_date: str) -> tuple[pd.DataFrame
                 is_30_h = sc_s.str.startswith(("8", "4", "92"))
                 hdf["lim_pct"] = np.where(is_st_h, 4.8, np.where(is_30_h, 29.5, np.where(is_20_h, 19.5, 9.7)))
                 hdf["is_zt"] = (hdf["change_pct"] >= hdf["lim_pct"]).astype(float)
+                hdf["is_one_word"] = ((hdf["open"] > 0) & (hdf["open"] == hdf["high"]) & (hdf["open"] == hdf["low"]) & (hdf["is_zt"] > 0)).astype(float)
 
                 g = hdf.groupby("stock_code", sort=False)
                 hdf["ma5"] = g["close"].transform(lambda s: s.rolling(5, min_periods=5).mean())
@@ -863,21 +1170,29 @@ def _fetch_universe_frame(engine: Engine, trade_date: str) -> tuple[pd.DataFrame
                 hdf["ma60"] = g["close"].transform(lambda s: s.rolling(60, min_periods=60).mean())
                 hdf["amount_ma5"] = g["amount"].transform(lambda s: s.rolling(5, min_periods=5).mean())
                 hdf["amount_ma20"] = g["amount"].transform(lambda s: s.rolling(20, min_periods=20).mean())
+                hdf["amount_min_20"] = g["amount"].transform(lambda s: s.rolling(20, min_periods=10).min())
                 hdf["pct_5"] = (hdf["close"] / g["close"].shift(5).replace(0, np.nan) - 1.0) * 100.0
                 hdf["volatility_20"] = g["change_pct"].transform(lambda s: s.rolling(20, min_periods=10).std()).fillna(2.5)
                 hdf["high_20"] = g["high"].transform(lambda s: s.rolling(20, min_periods=5).max())
+                hdf["prev_high_20"] = g["high_20"].shift(1).fillna(hdf["high_20"])
                 hdf["high_60"] = g["high"].transform(lambda s: s.rolling(60, min_periods=10).max()).fillna(hdf["high_20"])
                 hdf["low_20"] = g["low"].transform(lambda s: s.rolling(20, min_periods=5).min())
                 hdf["zt_5d"] = g["is_zt"].transform(lambda s: s.rolling(5, min_periods=1).sum())
+                hdf["prev_one_word_2d"] = g["is_one_word"].shift(1).fillna(0.0).groupby(hdf["stock_code"]).transform(lambda s: s.rolling(2, min_periods=1).sum())
                 hdf["dist_ma5"] = (hdf["close"] / hdf["ma5"].replace(0, np.nan) - 1.0) * 100.0
                 hdf["dist_ma20"] = (hdf["close"] / hdf["ma20"].replace(0, np.nan) - 1.0) * 100.0
                 hdf["amount_ratio_5"] = hdf["amount"] / hdf["amount_ma5"].replace(0, np.nan)
+                hdf["prev_amount_ratio_5"] = g["amount_ratio_5"].shift(1)
+                h_rng = (hdf["high"] - hdf["low"]).where((hdf["high"] - hdf["low"]) > 1e-6, np.nan)
+                h_us = ((hdf["high"] - np.maximum(hdf["open"], hdf["close"])).clip(lower=0.0) / h_rng).fillna(0.0)
+                is_div_day = ((hdf["change_pct"] < 0.0) | (h_us >= 0.35)) & (hdf["amount_ratio_5"].fillna(1.0) >= 1.2)
+                hdf["prev_divergence"] = is_div_day.astype(float).groupby(hdf["stock_code"]).shift(1).fillna(0.0)
 
                 last_feat = hdf.groupby("stock_code", sort=False).tail(1)[[
                     "stock_code", "ma5", "ma10", "ma20", "ma60",
-                    "amount_ma5", "amount_ma20", "pct_5", "volatility_20",
-                    "high_20", "high_60", "low_20", "dist_ma5", "dist_ma20",
-                    "amount_ratio_5", "zt_5d",
+                    "amount_ma5", "amount_ma20", "amount_min_20", "pct_5", "volatility_20",
+                    "high_20", "prev_high_20", "high_60", "low_20", "dist_ma5", "dist_ma20",
+                    "amount_ratio_5", "prev_amount_ratio_5", "zt_5d", "prev_one_word_2d", "prev_divergence",
                 ]]
                 active_df = active_df.merge(last_feat, on="stock_code", how="left")
 
@@ -956,7 +1271,24 @@ def _fetch_universe_frame(engine: Engine, trade_date: str) -> tuple[pd.DataFrame
         except Exception:
             pass
 
-        # 5. Recent 7d critical risk announcements (PIT notice_date <= trade_date)
+        # 5. Same-day hot-rank recognition (strictly snapshot_date = trade_date, zero look-ahead)
+        try:
+            hr_rows = conn.execute(
+                text(
+                    "SELECT stock_code, MIN(fused_rank) AS fused_rank "
+                    "FROM st_hot_rank_fused WHERE snapshot_date = :d GROUP BY stock_code"
+                ),
+                {"d": trade_date},
+            ).fetchall()
+            if hr_rows:
+                hr_df = pd.DataFrame(hr_rows, columns=["stock_code", "fused_rank"])
+                hr_df["stock_code"] = hr_df["stock_code"].astype(str).str.strip().str.zfill(6)
+                hr_df["fused_rank"] = pd.to_numeric(hr_df["fused_rank"], errors="coerce")
+                active_df = active_df.merge(hr_df, on="stock_code", how="left")
+        except Exception:
+            pass
+
+        # 6. Recent 7d critical risk announcements (PIT notice_date <= trade_date)
         critical_codes: set[str] = set()
         try:
             n_rows = conn.execute(
@@ -1040,9 +1372,12 @@ def build_four_lane_pool(
 
     mainline_code_to_name: dict[str, str] = {}
     for ml in (active_mainlines or mainlines):
+        ml_name_s = str(ml.get("name") or "")
+        for sc_m in (ml.get("member_codes") or []):
+            mainline_code_to_name.setdefault(str(sc_m).strip().zfill(6), ml_name_s)
         for grp in ("leaders", "mid_caps", "low_catchups"):
             for item in ml.get(grp) or []:
-                mainline_code_to_name.setdefault(str(item["stock_code"]).zfill(6), str(ml["name"]))
+                mainline_code_to_name.setdefault(str(item["stock_code"]).zfill(6), ml_name_s)
 
     universe_df, critical_codes = _fetch_universe_frame(engine, td)
     scored = score_four_lanes_frame(
@@ -1061,6 +1396,7 @@ def build_four_lane_pool(
         "schema": POOL_SCHEMA,
         "status": "READY",
         "edition": "post_close",
+        "stage": "PRE_AUCTION_WATCH",
         "trade_date": td,
         "data_cutoff_at": f"{td} 15:00:00",
         "observed_at": observed_at,
@@ -1069,6 +1405,11 @@ def build_four_lane_pool(
         "sentiment_cycle": cycle,
         "sentiment_label": sentiment.get("label", cycle),
         "action_policy": action_policy,
+        "active_styles": scored.get("active_styles") or [],
+        "dormant_styles": scored.get("dormant_styles") or [],
+        "style_reasons": scored.get("style_reasons") or {},
+        "min_quality_score": scored.get("min_quality_score"),
+        "style_switch_facts": truth.get("style_switch_facts") or {},
         "no_trade": bool(action_policy.get("action_level") == "WATCH_ONLY"),
         "light": gate.get("light", "YELLOW"),
         "position_cap_pct": int(action_policy.get("position_cap_pct") or 0),
@@ -1143,14 +1484,17 @@ def confirm_auction_pool(
     pool_doc: Mapping[str, Any],
     *,
     quotes_by_code: Mapping[str, Mapping[str, Any]] | None = None,
+    sector_quotes: Mapping[str, Mapping[str, Any]] | None = None,
     persist: bool = True,
 ) -> dict[str, Any]:
-    """09:26 auction check: classify candidates into EXECUTABLE / UNFILLABLE_SKIP / REJECT_WEAK."""
+    """09:26 execution gate: upgrade valid opens to EXECUTABLE; invalidate over-consensus/nuclear/weak-vs-sector opens."""
     updated = json.loads(json.dumps(pool_doc, ensure_ascii=False, default=str))
     lanes = updated.get("lanes") or {}
     all_codes = sorted({item["stock_code"] for items in lanes.values() for item in items})
     qmap: dict[str, dict[str, Any]] = {str(k): dict(v) for k, v in (quotes_by_code or {}).items()}
+    smap: dict[str, dict[str, Any]] = {str(k): dict(v) for k, v in (sector_quotes or {}).items()}
     td = str(updated.get("trade_date") or "")
+    is_def = bool((updated.get("action_policy") or {}).get("is_defensive"))
 
     if not qmap and all_codes:
         ph = ",".join(f":q{i}" for i in range(len(all_codes)))
@@ -1158,32 +1502,54 @@ def confirm_auction_pool(
             with engine.connect() as conn:
                 rows = conn.execute(
                     text(
-                        f"SELECT stock_code, open, price, pre_close, change_pct "
+                        f"SELECT stock_code, open, price, pre_close, change_pct, amount "
                         f"FROM sm_stock_snapshot WHERE stock_code IN ({ph})"
                     ),
                     {f"q{i}": c for i, c in enumerate(all_codes)},
                 ).fetchall()
-            for sc, op, px, pre, pct in rows:
+            for sc, op, px, pre, pct, amt in rows:
                 qmap[str(sc).zfill(6)] = {
                     "open": float(op or px or 0),
                     "pre_close": float(pre or 0),
                     "change_pct": float(pct or 0),
+                    "auction_amount": float(amt or 0),
                 }
         except Exception:
             pass
 
+    if not smap:
+        try:
+            with engine.connect() as conn:
+                c_rows = conn.execute(
+                    text(
+                        "SELECT COALESCE(c.name, cur.index_code), cur.change_pct "
+                        "FROM sm_concept_east_current cur "
+                        "LEFT JOIN si_concept_code_east c ON c.concept_code = cur.index_code"
+                    )
+                ).fetchall()
+            for nm, pct in c_rows:
+                if nm and pct is not None:
+                    smap[str(nm)] = {"change_pct": float(pct)}
+        except Exception:
+            pass
+
     flat_out: list[dict[str, Any]] = []
+    exec_cnt = inv_cnt = watch_cnt = pend_cnt = 0
     for lane_key in LANE_ORDER:
         for item in lanes.get(lane_key) or []:
             if item.get("watch_only"):
                 item["auction_status"] = "WATCH_ONLY"
+                item["stage"] = "WATCH_ONLY"
+                watch_cnt += 1
                 flat_out.append(item)
                 continue
             sc = str(item["stock_code"]).zfill(6)
             q = qmap.get(sc)
             if not q or float(q.get("open") or 0) <= 0:
                 item["auction_status"] = "PENDING_AUCTION"
+                item["stage"] = "PRE_AUCTION_WATCH"
                 item["auction_note"] = "竞价快照暂缺，待开盘观察"
+                pend_cnt += 1
                 flat_out.append(item)
                 continue
             op = float(q["open"])
@@ -1191,20 +1557,74 @@ def confirm_auction_pool(
             gap_pct = ((op / pre - 1.0) * 100.0) if pre > 0 else float(q.get("change_pct") or 0)
             lim = _limit_ratio(sc, item.get("stock_name", ""), trade_date=td or None)
             no_chase_pct = float(item.get("no_chase_pct") or _no_chase_cap_pct(sc))
+            sector_key = str(item.get("mainline_name") or item.get("industry") or "")
+            sec_q = smap.get(sector_key) or {}
+            sec_gap = float(sec_q["change_pct"]) if sec_q.get("change_pct") is not None else None
+            auc_amt = float(q.get("auction_amount") or 0.0)
+            prev_amt = float(item.get("amount_yi") or 0.0) * 1e8
+            auc_ratio = (auc_amt / prev_amt) if (auc_amt > 0 and prev_amt > 0) else None
+
             item["auction_open"] = round(op, 2)
             item["auction_gap_pct"] = round(gap_pct, 2)
+            if sec_gap is not None:
+                item["sector_auction_gap_pct"] = round(sec_gap, 2)
+            if auc_ratio is not None:
+                item["auction_vol_ratio"] = round(auc_ratio, 4)
+
+            weak_floor = -2.5 if is_def else -4.0
             if (pre > 0 and op >= pre * lim * 0.997) or gap_pct >= no_chase_pct:
-                item["auction_status"] = "UNFILLABLE_SKIP"
-                item["auction_note"] = f"竞价过高/涨停({gap_pct:+.2f}%)，买不到且不追高"
-            elif gap_pct <= -4.0:
-                item["auction_status"] = "REJECT_WEAK"
-                item["auction_note"] = f"竞价大幅低开({gap_pct:+.2f}%)破承接，放弃"
+                item["auction_status"] = "INVALIDATED"
+                item["auction_reason_code"] = "OVER_CONSENSUS_OR_LIMIT"
+                item["stage"] = "INVALIDATED"
+                item["auction_note"] = f"竞价过度一致/涨停({gap_pct:+.2f}%)，买不到且禁追高，当场作废"
+                inv_cnt += 1
+            elif gap_pct <= weak_floor:
+                item["auction_status"] = "INVALIDATED"
+                item["auction_reason_code"] = "NUCLEAR_WEAK_OPEN"
+                item["stage"] = "INVALIDATED"
+                item["auction_note"] = f"竞价核按钮/大幅低开({gap_pct:+.2f}%)破承接，当场作废"
+                inv_cnt += 1
+            elif sec_gap is not None and sec_gap >= 0.8 and gap_pct < sec_gap - 2.5:
+                item["auction_status"] = "INVALIDATED"
+                item["auction_reason_code"] = "WEAKER_THAN_SECTOR"
+                item["stage"] = "INVALIDATED"
+                item["auction_note"] = f"明显弱于板块({sector_key} {sec_gap:+.2f}% vs 个股 {gap_pct:+.2f}%)，弃弱留强作废"
+                inv_cnt += 1
+            elif auc_ratio is not None and gap_pct >= 2.5 and auc_ratio < 0.015:
+                item["auction_status"] = "INVALIDATED"
+                item["auction_reason_code"] = "LOW_VOL_FAKE_HIGH"
+                item["stage"] = "INVALIDATED"
+                item["auction_note"] = f"竞价无量虚高({gap_pct:+.2f}% / 竞价量比{auc_ratio*100:.1f}%)，防诱多作废"
+                inv_cnt += 1
+            elif auc_ratio is not None and gap_pct <= -2.0 and auc_ratio >= 0.08:
+                item["auction_status"] = "INVALIDATED"
+                item["auction_reason_code"] = "NUCLEAR_VOLUME_DUMP"
+                item["stage"] = "INVALIDATED"
+                item["auction_note"] = f"竞价爆量核按钮({gap_pct:+.2f}% / 竞价量比{auc_ratio*100:.1f}%)，当场作废"
+                inv_cnt += 1
+            elif auc_ratio is not None and auc_ratio < 0.01 and gap_pct < 0 and lane_key == "short_term":
+                item["auction_status"] = "INVALIDATED"
+                item["auction_reason_code"] = "WEAK_AUCTION_SUPPORT"
+                item["stage"] = "INVALIDATED"
+                item["auction_note"] = f"短线低开({gap_pct:+.2f}%)且竞价承接量能不足({auc_ratio*100:.1f}%)，作废"
+                inv_cnt += 1
             else:
                 item["auction_status"] = "EXECUTABLE"
-                item["auction_note"] = f"竞价 {gap_pct:+.2f}% 处于可执行区间，按计划低吸/承接"
+                item["auction_reason_code"] = "AUCTION_PASS"
+                item["stage"] = "EXECUTABLE"
+                sec_txt = f"｜板块 {sec_gap:+.2f}%" if sec_gap is not None else ""
+                item["auction_note"] = f"🟢 竞价 {gap_pct:+.2f}% 拍板绿灯可执行{sec_txt}"
+                exec_cnt += 1
             flat_out.append(item)
 
     updated["flat_items"] = flat_out
+    updated["stage"] = "AUCTION_CONFIRMED"
+    updated["auction_summary"] = {
+        "executable": exec_cnt,
+        "invalidated": inv_cnt,
+        "watch_only": watch_cnt,
+        "pending": pend_cnt,
+    }
     updated["auction_confirmed_at"] = _now_shanghai().strftime("%Y-%m-%d %H:%M:%S")
     if persist and td:
         hist_doc = _kv_read(engine, ACTION_POOL_KEY) or {"schema": POOL_SCHEMA, "by_date": {}}
@@ -1231,26 +1651,46 @@ def evaluate_holding_handoffs(
     holdings: Sequence[Mapping[str, Any]],
     market_truth: Mapping[str, Any],
 ) -> list[dict[str, Any]]:
-    """Apply explicit 4-lane handoff rules and one-way anti-bagholding stop redline."""
-    mainlines = {str(m.get("name")): str(m.get("stage")) for m in (market_truth.get("mainlines") or [])}
+    """Apply explicit dynamic handoff rules and one-way anti-bagholding stop redline (Item 5)."""
+    mainlines_list = list(market_truth.get("mainlines") or [])
+    mainlines = {str(m.get("name")): str(m.get("stage")) for m in mainlines_list}
+    top3_member_codes: set[str] = set()
+    for m in mainlines_list:
+        for c in (m.get("member_codes") or []):
+            top3_member_codes.add(str(c).strip().zfill(6))
+        for grp in ("leaders", "mid_caps", "low_catchups"):
+            for it in (m.get(grp) or []):
+                top3_member_codes.add(str(it.get("stock_code") or "").strip().zfill(6))
+
+    huddle_collapse = bool((market_truth.get("style_switch_facts") or {}).get("huddle_collapse"))
     actions: list[dict[str, Any]] = []
     for h in holdings:
-        code = str(h.get("stock_code") or "")
-        name = str(h.get("stock_name") or code)
+        code = str(h.get("stock_code") or "").strip().zfill(6)
+        name = str(h.get("stock_name") or h.get("short_name") or code)
         lane = str(h.get("lane") or "swing")
         close = float(h.get("close") or 0)
         ma5 = float(h.get("ma5") or 0)
         ma10 = float(h.get("ma10") or 0)
         ma20 = float(h.get("ma20") or 0)
         pnl_pct = float(h.get("pnl_pct") or 0)
+        chg_pct = float(h.get("change_pct") or 0)
         ml_name = str(h.get("mainline_name") or h.get("industry") or "")
         ml_stage = mainlines.get(ml_name, "")
+        in_top3_ml = bool(ml_stage in {"START", "FERMENT"} or code in top3_member_codes)
         vol_ratio = float(h.get("vol_ratio_5d") or 1.0)
         chg_2d = float(h.get("change_2d_pct") or 0)
+        stop_px = float(h.get("stop_loss_price") or h.get("hard_stop_price") or 0)
+        vwap = float(h.get("vwap") or h.get("intraday_avg_price") or 0)
+        intraday_vol_ratio = float(h.get("intraday_vol_ratio") or vol_ratio or 1.0)
+        is_limit_up = bool(h.get("is_limit_up")) or chg_pct >= price_limit_threshold_pct(code, name)
 
-        # Redline: NEVER downgrade a losing position into a longer lane!
+        # Redline 1: Structural stop breach OR hard drawdown stop (NEVER downgrade losing position into longer lane!)
         stop_limit = -5.0 if lane == "short_term" else (-6.0 if lane == "swing" else -7.0)
-        if pnl_pct <= stop_limit or (ma10 > 0 and close < ma10 * 0.985 and pnl_pct < 0):
+        if (
+            (stop_px > 0 and close > 0 and close < stop_px)
+            or pnl_pct <= stop_limit
+            or (ma10 > 0 and close > 0 and close < ma10 * 0.985 and pnl_pct < 0)
+        ):
             actions.append(
                 {
                     "stock_code": code,
@@ -1258,23 +1698,54 @@ def evaluate_holding_handoffs(
                     "from_lane": lane,
                     "to_lane": "EXIT_STOP",
                     "rule": "反死扛硬红线",
-                    "action": f"触及止损/破10日线（浮盈 {pnl_pct:+.1f}%），严禁降级转长线死扛，果断止损出局",
+                    "action": f"触及结构止损/破10日线（浮盈 {pnl_pct:+.1f}%），严禁将短线拿成波段死扛，果断止损出局",
                 }
             )
             continue
 
-        if lane == "short_term" and ma5 > 0 and close >= ma5 and pnl_pct >= 3.0 and ml_stage == "FERMENT":
+        # Redline 2: Short-term promoted to trend/main_wave when entering Top-3 mainline & trending along MA5/MA10
+        if (
+            lane == "short_term"
+            and in_top3_ml
+            and pnl_pct >= 2.0
+            and ((ma5 > 0 and close >= ma5) or (ma10 > 0 and ma5 >= ma10 and close >= ma10))
+        ):
             actions.append(
                 {
                     "stock_code": code,
                     "stock_name": name,
                     "from_lane": "short_term",
                     "to_lane": "main_wave",
-                    "rule": "短线→主升浪交接",
-                    "action": "沿5日线走强且主线处于发酵期，升格为主升浪锁仓（破5日线减半、破10日线清仓）",
+                    "rule": "短线→主升/趋势换轨",
+                    "action": "走强进入 Top-3 主线且沿 MA5/MA10 走趋势，自动切换为主升/趋势锁仓（破5日线减半、破10日线清仓）",
                 }
             )
-        elif lane == "mainline" and ml_stage in {"CLIMAX", "EBB"}:
+            continue
+
+        # Redline 3: Short-term next-day below expectation / VWAP volume breakdown -> cash in!
+        if lane == "short_term" and not is_limit_up:
+            vwap_broken = bool(vwap > 0 and close > 0 and close < vwap and intraday_vol_ratio >= 1.0)
+            broken_support = bool(
+                (ma5 > 0 and close > 0 and close < ma5)
+                or vwap_broken
+                or (chg_pct < 0 and pnl_pct < 2.0)
+                or huddle_collapse
+            )
+            if broken_support:
+                reason_vwap = "放量砸破 VWAP 分时均价线且反抽无力" if vwap_broken else "次日不板/破5日线承接（含抱团瓦解风险）"
+                actions.append(
+                    {
+                        "stock_code": code,
+                        "stock_name": name,
+                        "from_lane": "short_term",
+                        "to_lane": "EXIT_CASH_IN",
+                        "rule": "短线不及预期/破VWAP兑现",
+                        "action": f"{reason_vwap}，果断兑现，严禁把短线拿成波段死扛",
+                    }
+                )
+                continue
+
+        if lane == "mainline" and ml_stage in {"CLIMAX", "EBB"}:
             if ma20 > 0 and close >= ma20 and vol_ratio <= 1.1 and pnl_pct >= -2.0:
                 actions.append(
                     {

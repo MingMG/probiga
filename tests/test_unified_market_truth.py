@@ -203,7 +203,7 @@ def test_four_lanes_auction_handoffs_and_battle_chain_delivery(monkeypatch):
     assert pool["status"] == "READY"
     assert pool["total_candidates"] >= 1
 
-    # Auction gate marks limit-up open as UNFILLABLE_SKIP and weak open as REJECT_WEAK
+    # Auction gate marks limit-up/over-consensus & weak/nuclear opens as INVALIDATED, valid open as EXECUTABLE
     confirmed = confirm_auction_pool(
         engine,
         pool,
@@ -211,28 +211,33 @@ def test_four_lanes_auction_handoffs_and_battle_chain_delivery(monkeypatch):
             "000001": {"open": 12.10, "pre_close": 11.00, "change_pct": 10.0},
             "000002": {"open": 19.00, "pre_close": 20.00, "change_pct": -5.0},
             "000003": {"open": 30.60, "pre_close": 30.00, "change_pct": 2.0},
+            "000004": {"open": 15.30, "pre_close": 15.00, "change_pct": 2.0},
         },
+        sector_quotes={"算力芯片": {"change_pct": 2.2}},
         persist=True,
     )
-    statuses = {it["stock_code"]: it["auction_status"] for items in confirmed["lanes"].values() for it in items}
+    assert confirmed["stage"] == "AUCTION_CONFIRMED"
+    statuses = {it["stock_code"]: (it["auction_status"], it.get("auction_reason_code")) for items in confirmed["lanes"].values() for it in items}
     if "000001" in statuses:
-        assert statuses["000001"] == "UNFILLABLE_SKIP"
+        assert statuses["000001"] == ("INVALIDATED", "OVER_CONSENSUS_OR_LIMIT")
     if "000002" in statuses:
-        assert statuses["000002"] == "REJECT_WEAK"
+        assert statuses["000002"] == ("INVALIDATED", "NUCLEAR_WEAK_OPEN")
     if "000003" in statuses:
-        assert statuses["000003"] == "EXECUTABLE"
+        assert statuses["000003"][0] == "EXECUTABLE"
 
-    # 2. Holding handoffs + anti-bagholding redline
+    # 2. Holding handoffs + anti-bagholding redline + short-term next-day cash-in
     handoffs = evaluate_holding_handoffs(
         [
             {"stock_code": "000001", "stock_name": "龙头科技", "lane": "short_term", "close": 12.0, "ma5": 11.2, "ma10": 10.5, "ma20": 10.0, "pnl_pct": 6.0, "mainline_name": "算力芯片"},
             {"stock_code": "000009", "stock_name": "破位反例", "lane": "short_term", "close": 9.0, "ma5": 9.8, "ma10": 10.0, "ma20": 10.2, "pnl_pct": -6.5},
+            {"stock_code": "000008", "stock_name": "次日不及预期", "lane": "short_term", "close": 10.1, "ma5": 10.4, "ma10": 9.9, "ma20": 9.5, "pnl_pct": 0.5, "change_pct": -1.2},
         ],
         {"mainlines": [{"name": "算力芯片", "stage": "FERMENT"}]},
     )
     by_c = {h["stock_code"]: h["to_lane"] for h in handoffs}
     assert by_c["000001"] == "main_wave"
     assert by_c["000009"] == "EXIT_STOP"
+    assert by_c["000008"] == "EXIT_CASH_IN"
 
     # 3. Dual-metric scorecard (ALL vs FILLABLE)
     sc = compute_four_lane_scorecard(engine, as_of_date=days[-1].isoformat(), persist=True)
