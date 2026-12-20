@@ -67,6 +67,7 @@ def _default_config() -> dict[str, Any]:
         "broker_name": "国金证券 QMT",
         "account_mask": "",
         "live_switch_enabled": False,
+        "execution_mode": "SEMI_AUTO",  # SEMI_AUTO | FULL_AUTO
         "max_single_order_yuan": 20000.0,
         "max_daily_buy_yuan": 50000.0,
         "max_daily_loss_pct": 2.0,
@@ -155,6 +156,7 @@ def get_live_broker_status(engine) -> dict[str, Any]:
         "broker_name": str(cfg.get("broker_name") or "国金证券 QMT"),
         "account_mask": str(cfg.get("account_mask") or snap.get("account_mask") or ""),
         "live_switch_enabled": bool(cfg.get("live_switch_enabled")),
+        "execution_mode": "FULL_AUTO" if str(cfg.get("execution_mode") or "").upper() == "FULL_AUTO" else "SEMI_AUTO",
         "bridge_online": bridge_online,
         "bridge_status": str(cfg.get("bridge_status") or "OFFLINE") if bridge_online else "OFFLINE",
         "bridge_mode": str(cfg.get("bridge_mode") or "READONLY_SYNC"),
@@ -186,6 +188,7 @@ def update_live_broker_switch(
     engine,
     *,
     enabled: bool,
+    execution_mode: str | None = None,
     max_single_order_yuan: float | None = None,
     max_daily_buy_yuan: float | None = None,
     max_daily_loss_pct: float | None = None,
@@ -193,6 +196,10 @@ def update_live_broker_switch(
     with engine.begin() as conn:
         cfg = {**_default_config(), **(_kv_get(conn, KEY_CONFIG, {}) or {})}
         cfg["live_switch_enabled"] = bool(enabled)
+        if execution_mode is not None:
+            em = str(execution_mode).strip().upper()
+            if em in ("SEMI_AUTO", "FULL_AUTO"):
+                cfg["execution_mode"] = em
         if max_single_order_yuan is not None and max_single_order_yuan >= 1000:
             cfg["max_single_order_yuan"] = round(float(max_single_order_yuan), 2)
         if max_daily_buy_yuan is not None and max_daily_buy_yuan >= 1000:
@@ -385,6 +392,133 @@ def sync_from_bigqmt_bridge(
         _kv_set(conn, KEY_CONFIG, cfg, updated_by="bigqmt_bridge")
 
         all_orders = list(_kv_get(conn, KEY_ORDERS, []) or [])
+
+        # Optional FULL_AUTO execution: ONLY during A-share live trading hours (09:26~14:55 weekdays)
+        # when BOTH Web switch=ON, execution_mode=FULL_AUTO, and Windows bridge=LIVE_ARMED.
+        now_dt = datetime.now()
+        hhmm = now_dt.hour * 100 + now_dt.minute
+        in_live_window = (now_dt.weekday() < 5) and ((926 <= hhmm <= 1130) or (1300 <= hhmm <= 1455))
+        if (
+            in_live_window
+            and bool(cfg.get("live_switch_enabled"))
+            and str(cfg.get("execution_mode") or "").upper() == "FULL_AUTO"
+            and mode == "LIVE_ARMED"
+        ):
+            try:
+                from server.engine.solo_cockpit import build_solo_cockpit
+
+                cockpit = build_solo_cockpit(engine)
+                today_ordered_keys = {
+                    (str(o.get("stock_code")), str(o.get("side") or "").upper())
+                    for o in all_orders
+                    if str(o.get("created_at") or "").startswith(today_str)
+                    and str(o.get("status") or "") in ("QUEUED", "SUBMITTED", "FILLED")
+                }
+                today_buy = sum(
+                    float(o.get("est_amount") or 0)
+                    for o in all_orders
+                    if str(o.get("created_at") or "").startswith(today_str)
+                    and str(o.get("side") or "").upper() == "BUY"
+                    and str(o.get("status") or "") in ("QUEUED", "SUBMITTED", "FILLED")
+                )
+                auto_added = False
+
+                # 1. Auto-SELL: Danger holdings with T+1 sellable shares (can_use_qty > 0)
+                pos_by_code = {p["stock_code"]: p for p in clean_pos}
+                for h in (cockpit.get("holdings_guard") or {}).get("items") or []:
+                    code = str(h.get("stock_code") or "")
+                    p = pos_by_code.get(code)
+                    if h.get("severity") != "danger" or not p or int(p.get("can_use_qty") or 0) <= 0:
+                        continue
+                    if (code, "SELL") in today_ordered_keys:
+                        continue
+                    px = float(h.get("close") or p.get("avg_price") or 0)
+                    qty = int(p["can_use_qty"])
+                    ok, _ = evaluate_order_risk_gate(
+                        live_switch_enabled=True, stock_code=code, side="SELL", quantity=qty, limit_price=px,
+                        max_single_order_yuan=float(cfg.get("max_single_order_yuan") or 20000.0),
+                        max_daily_buy_yuan=float(cfg.get("max_daily_buy_yuan") or 50000.0),
+                        today_buy_yuan=today_buy,
+                        max_daily_loss_pct=float(cfg.get("max_daily_loss_pct") or 2.0),
+                        current_drawdown_pct=dd_pct, has_recent_duplicate=False,
+                    )
+                    if ok:
+                        all_orders.insert(0, {
+                            "order_uid": uuid.uuid4().hex[:24],
+                            "stock_code": code,
+                            "stock_name": str(h.get("stock_name") or code)[:60],
+                            "side": "SELL",
+                            "price_type": "LATEST",
+                            "limit_price": round(px, 3),
+                            "quantity": qty,
+                            "est_amount": round(px * qty, 2),
+                            "source_track": "FULL_AUTO_STOP",
+                            "status": "QUEUED",
+                            "broker_order_id": "",
+                            "broker_msg": f"全自动硬止损入队：{h.get('label', '破位预警')}",
+                            "created_at": now_str,
+                            "updated_at": now_str,
+                        })
+                        today_ordered_keys.add((code, "SELL"))
+                        auto_added = True
+
+                # 2. Auto-BUY: 09:26~09:40 green auction light candidates
+                if 926 <= hhmm <= 940 and float(cash or 0) >= 1000:
+                    pb = cockpit.get("playbooks") or {}
+                    cands = list(pb.get("pullbacks") or []) + list(pb.get("dragons") or [])
+                    for x in cands:
+                        code = str(x.get("stock_code") or "")
+                        if code in pos_by_code or (code, "BUY") in today_ordered_keys:
+                            continue
+                        if str((x.get("auction_light") or {}).get("code") or "") != "GREEN":
+                            continue
+                        px = float(x.get("close") or 0)
+                        if px <= 0:
+                            continue
+                        rec_pct = float((x.get("atr_sizing") or {}).get("rec_pos_pct") or 10.0)
+                        budget = min(
+                            float(cash or 0) * 0.95,
+                            float(total_asset or 0) * (rec_pct / 100.0),
+                            float(cfg.get("max_single_order_yuan") or 20000.0),
+                        )
+                        qty = int(budget // (px * 100.0)) * 100
+                        if qty < 100:
+                            continue
+                        ok, _ = evaluate_order_risk_gate(
+                            live_switch_enabled=True, stock_code=code, side="BUY", quantity=qty, limit_price=px,
+                            max_single_order_yuan=float(cfg.get("max_single_order_yuan") or 20000.0),
+                            max_daily_buy_yuan=float(cfg.get("max_daily_buy_yuan") or 50000.0),
+                            today_buy_yuan=today_buy,
+                            max_daily_loss_pct=float(cfg.get("max_daily_loss_pct") or 2.0),
+                            current_drawdown_pct=dd_pct, has_recent_duplicate=False,
+                        )
+                        if ok:
+                            est = round(px * qty, 2)
+                            all_orders.insert(0, {
+                                "order_uid": uuid.uuid4().hex[:24],
+                                "stock_code": code,
+                                "stock_name": str(x.get("stock_name") or code)[:60],
+                                "side": "BUY",
+                                "price_type": "LATEST",
+                                "limit_price": round(px, 3),
+                                "quantity": qty,
+                                "est_amount": est,
+                                "source_track": "FULL_AUTO_SIGNAL",
+                                "status": "QUEUED",
+                                "broker_order_id": "",
+                                "broker_msg": "全自动09:26绿灯信号入队",
+                                "created_at": now_str,
+                                "updated_at": now_str,
+                            })
+                            today_buy += est
+                            today_ordered_keys.add((code, "BUY"))
+                            auto_added = True
+
+                if auto_added:
+                    _kv_set(conn, KEY_ORDERS, all_orders[:100], updated_by="full_auto_engine")
+            except Exception:
+                pass
+
         queued = [
             o for o in all_orders
             if str(o.get("created_at") or "").startswith(today_str) and str(o.get("status")) == "QUEUED"
@@ -394,6 +528,7 @@ def sync_from_bigqmt_bridge(
         "status": "ok",
         "synced_at": now_str,
         "live_switch_enabled": bool(cfg.get("live_switch_enabled")),
+        "execution_mode": "FULL_AUTO" if str(cfg.get("execution_mode") or "").upper() == "FULL_AUTO" else "SEMI_AUTO",
         "risk_limits": {
             "max_single_order_yuan": float(cfg.get("max_single_order_yuan") or 20000.0),
             "max_daily_buy_yuan": float(cfg.get("max_daily_buy_yuan") or 50000.0),

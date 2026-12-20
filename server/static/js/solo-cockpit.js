@@ -50,19 +50,27 @@
     function renderLiveBrokerCard(st, box, rootEl) {
         if (!st || !box) return;
         var on = !!st.live_switch_enabled;
+        var execMode = st.execution_mode === 'FULL_AUTO' ? 'FULL_AUTO' : 'SEMI_AUTO';
         var rl = st.risk_limits || {}, acc = st.account || {}, orders = st.orders_today || [];
         var switchBtnStyle = on
             ? 'padding:7px 14px;border:none;border-radius:8px;background:#dc2626;color:#fff;font-weight:700;cursor:pointer;font-size:12.5px'
             : 'padding:7px 14px;border:1px solid #475569;border-radius:8px;background:#0f172a;color:#f8fafc;font-weight:700;cursor:pointer;font-size:12.5px';
         var h = '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:10px">' +
-            '<div><div style="font-size:11px;color:#64748b;font-weight:600">🏦 国金证券 QMT 半自动实盘总控台（网页开关 + 本机安全锁 + 硬风控熔断）</div>' +
+            '<div><div style="font-size:11px;color:#64748b;font-weight:600">🏦 国金证券 QMT 实盘总控台（网页开关 + 本机安全锁 + 硬风控熔断）</div>' +
             '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:4px">' +
-            badge(on ? '🔥 国金实盘总开关：已开启（半自动确认）' : '🔒 国金实盘总开关：已关闭（模拟/只读）', on ? 'danger' : 'safe') +
-            badge(st.bridge_online ? ('🟢 本机MiniQMT在线 · ' + (st.bridge_mode === 'LIVE_ARMED' ? '已解锁实盘' : '只读同步')) : '⚪ 本机MiniQMT桥接未运行', st.bridge_online ? (st.bridge_mode === 'LIVE_ARMED' ? 'warning' : 'safe') : 'neutral') +
+            badge(on ? '🔥 国金实盘总开关：已开启' : '🔒 国金实盘总开关：已关闭（模拟/只读）', on ? 'danger' : 'safe') +
+            badge(execMode === 'FULL_AUTO' ? '⚡ 执行模式：全自动执行' : '🖐️ 执行模式：半自动确认', execMode === 'FULL_AUTO' ? 'warning' : 'neutral') +
+            badge(st.bridge_online ? ('🟢 本机QMT在线 · ' + (st.bridge_mode === 'LIVE_ARMED' ? '已解锁实盘' : '只读同步')) : '⚪ 本机QMT桥接未运行', st.bridge_online ? (st.bridge_mode === 'LIVE_ARMED' ? 'warning' : 'safe') : 'neutral') +
             (st.account_mask ? '<span style="font-size:12px;color:#475569">账号 ' + esc(st.account_mask) + '</span>' : '') +
             '</div></div>' +
+            '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
+            '<label style="font-size:12px;color:#334155;font-weight:600">执行模式：</label>' +
+            '<select id="scExecModeSel" style="padding:6px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:12.5px;font-weight:600;background:#fff;cursor:pointer">' +
+            '<option value="SEMI_AUTO"' + (execMode === 'SEMI_AUTO' ? ' selected' : '') + '>🖐️ 半自动确认（点确认才报单）</option>' +
+            '<option value="FULL_AUTO"' + (execMode === 'FULL_AUTO' ? ' selected' : '') + '>⚡ 全自动执行（绿灯买/破位卖）</option>' +
+            '</select>' +
             '<button type="button" id="scLiveSwitchBtn" style="' + switchBtnStyle + '">' +
-            (on ? '⏹ 立即关闭实盘（切回模拟）' : '🔓 开启国金实盘开关') + '</button></div>';
+            (on ? '⏹ 立即关闭实盘（切回模拟）' : '🔓 开启国金实盘开关') + '</button></div></div>';
 
         h += '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px;font-size:12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;margin-bottom:8px">' +
             '<div><span style="color:#64748b">国金真实总资产 / 可用现金</span><br><b>' + (acc.synced ? ('¥' + fmtNum(acc.total_asset, 0) + ' / ¥' + fmtNum(acc.cash, 0)) : '待本机桥接同步') + '</b></div>' +
@@ -91,6 +99,25 @@
         }
         box.innerHTML = h;
 
+        var modeSel = box.querySelector('#scExecModeSel');
+        if (modeSel) {
+            modeSel.addEventListener('change', function () {
+                var nextMode = modeSel.value === 'FULL_AUTO' ? 'FULL_AUTO' : 'SEMI_AUTO';
+                if (nextMode === 'FULL_AUTO' && !window.confirm('确认切换为【⚡ 全自动执行】模式？\n当实盘总开关 + 本机安全锁同时开启时，系统将在交易时段自动执行 09:26 绿灯买入与破位硬止损卖出（仍受单笔/单日/回撤硬风控保护）。')) {
+                    modeSel.value = execMode;
+                    return;
+                }
+                modeSel.disabled = true;
+                fetch('/api/live-broker/switch', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ enabled: on, execution_mode: nextMode })
+                }).then(function (r) { return r.json(); }).then(function (ns) {
+                    liveBrokerState = ns;
+                    renderLiveBrokerCard(ns, box, rootEl);
+                }).catch(function () { modeSel.disabled = false; modeSel.value = execMode; });
+            });
+        }
         var swBtn = box.querySelector('#scLiveSwitchBtn');
         if (swBtn) {
             swBtn.addEventListener('click', function () {

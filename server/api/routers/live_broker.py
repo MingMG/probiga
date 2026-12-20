@@ -21,6 +21,7 @@ router = APIRouter(prefix="/live-broker", tags=["live-broker"])
 
 class LiveSwitchPayload(BaseModel):
     enabled: bool
+    execution_mode: str | None = Field(default=None, pattern=r"^(SEMI_AUTO|FULL_AUTO)$")
     max_single_order_yuan: float | None = Field(default=None, ge=1000, le=5000000)
     max_daily_buy_yuan: float | None = Field(default=None, ge=1000, le=20000000)
     max_daily_loss_pct: float | None = Field(default=None, ge=0.5, le=20.0)
@@ -46,6 +47,7 @@ def live_broker_switch(payload: LiveSwitchPayload):
     return update_live_broker_switch(
         get_engine(),
         enabled=payload.enabled,
+        execution_mode=payload.execution_mode,
         max_single_order_yuan=payload.max_single_order_yuan,
         max_daily_buy_yuan=payload.max_daily_buy_yuan,
         max_daily_loss_pct=payload.max_daily_loss_pct,
