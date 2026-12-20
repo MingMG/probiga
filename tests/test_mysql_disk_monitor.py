@@ -199,3 +199,48 @@ def test_bom_dotenv_and_schedule_slot(monkeypatch, tmp_path: Path):
     assert nxt1 == datetime(2026, 12, 20, 8, 40, 0)
     nxt2 = _next_scheduled_run(datetime(2026, 12, 20, 19, 5, 0), ["08:40", "19:00"])
     assert nxt2 == datetime(2026, 12, 21, 8, 40, 0)
+
+
+def test_recent_2h_surge_takes_pessimistic_runway_and_triggers_immediate_alert(monkeypatch, tmp_path: Path):
+    """A 1.5 GB/h surge on 14 GB free (<24h runway) must trigger IMMEDIATE even when daily avg looks OK."""
+    cal = _weekdays(date(2026, 12, 14), 40)
+    snapshots = [
+        {"date": "2026-12-14", "drive_free_gb": 17.0, "drive_total_gb": 431.2, "drive_used_gb": 414.2, "mysql_total_gb": 250.0},
+        {"date": "2026-12-20", "drive_free_gb": 14.0, "drive_total_gb": 431.2, "drive_used_gb": 417.2, "mysql_total_gb": 261.0},
+    ]
+    # Daily avg: 3.0 GB over 5 td = 0.6 GB/td -> 23.3 days (would be OK!)
+    # Recent 2h: 3.0 GB burned in 2h = 1.5 GB/h -> 9.3 hours (<24h -> IMMEDIATE!)
+    recent = [
+        {"measured_at": "2026-12-20 18:30:00", "drive_free_gb": 17.0, "mysql_total_gb": 258.0},
+        {"measured_at": "2026-12-20 19:00:00", "drive_free_gb": 16.25, "mysql_total_gb": 258.75},
+        {"measured_at": "2026-12-20 20:30:00", "drive_free_gb": 14.0, "mysql_total_gb": 261.0},
+    ]
+    ev = evaluate_disk_runway(snapshots, trading_dates=cal, recent_samples=recent)
+    assert ev["pessimistic_source"] == "recent_2h"
+    assert ev["recent_2h"]["hourly_growth_gb"] == 1.5
+    assert ev["remaining_hours"] < 24.0
+    assert ev["status"] == "IMMEDIATE"
+    md = render_disk_alert_markdown(ev, host_name="WIN-TEST", observed_at="2026-12-20 20:30:00")
+    assert "立即告警" in md
+    assert "1.500 GB/h" in md
+
+    # Verify IMMEDIATE alert uses hourly dedup key so it fires even if a daily CRITICAL already went out.
+    engine = _sqlite_engine()
+    sent: list[dict] = []
+    monkeypatch.setattr("server.common.config.get_wecom_webhook", lambda kind="default", required=False: "https://example.invalid/hook")
+    monkeypatch.setattr(
+        "integrations.wecom.delivery.deliver_markdown",
+        lambda webhook, message, **kw: (sent.append(kw["idempotency_key"]) or SimpleNamespace(delivery_id="d-imm", idempotent_replay=False)),
+    )
+    res = send_disk_alert_if_needed(engine, ev, host_name="WIN-TEST", observed_at="2026-12-20 20:30:00")
+    assert res["status"] == "DELIVERED"
+    assert sent == ["mysql-disk-alert:2026-12-20:20:immediate"]
+
+    # When recent 2h is calm (0 GB/h), fall back to daily avg (pessimistic).
+    calm_recent = [
+        {"measured_at": "2026-12-20 18:30:00", "drive_free_gb": 14.0, "mysql_total_gb": 261.0},
+        {"measured_at": "2026-12-20 20:30:00", "drive_free_gb": 14.0, "mysql_total_gb": 261.0},
+    ]
+    ev_calm = evaluate_disk_runway(snapshots, trading_dates=cal, recent_samples=calm_recent)
+    assert ev_calm["pessimistic_source"] == "daily_avg"
+    assert ev_calm["status"] == "OK"

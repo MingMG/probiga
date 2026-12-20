@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import os
 import sys
 import time
 import urllib.error
@@ -20,12 +21,15 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 
-def _check_endpoint(base_url: str, spec: dict, timeout: float = 20.0) -> dict:
+def _check_endpoint(base_url: str, spec: dict, timeout: float = 20.0, admin_token: str = "") -> dict:
     path = spec["path"]
     url = base_url.rstrip("/") + path
     t0 = time.time()
+    headers = {"Accept": "application/json"}
+    if admin_token:
+        headers["X-ProBigA-Admin-Token"] = admin_token
     try:
-        req = urllib.request.Request(url, headers={"Accept": "application/json"})
+        req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
             ms = round((time.time() - t0) * 1000)
@@ -202,13 +206,15 @@ def main() -> int:
     parser.add_argument("--base-url", default="http://47.113.123.190")
     parser.add_argument("--trade-date", default="2026-12-18")
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--admin-token", default="")
     parser.add_argument("--json-out", default="")
     args = parser.parse_args()
 
+    admin_token = (args.admin_token or os.environ.get("PROBIGA_ADMIN_TOKEN", "")).strip()
     specs = build_specs(args.trade_date)
     results = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
-        for res in pool.map(lambda s: _check_endpoint(args.base_url, s), specs):
+        for res in pool.map(lambda s: _check_endpoint(args.base_url, s, admin_token=admin_token), specs):
             results.append(res)
 
     counts = {"PASS": 0, "WARN": 0, "FAIL": 0}

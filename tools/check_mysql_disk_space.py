@@ -35,9 +35,13 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 DEFAULT_DATADIR = r"E:\MySQL84\Data"
 DEFAULT_WARN_DAYS = 15.0
 DEFAULT_CRITICAL_DAYS = 10.0
+DEFAULT_IMMEDIATE_HOURS = 24.0
 DEFAULT_WINDOW_TRADING_DAYS = 10
+DEFAULT_RECENT_WINDOW_HOURS = 2.0
+DEFAULT_INTERVAL_MINUTES = 30
 DEFAULT_FALLBACK_GROWTH_GB = 1.0
 MAX_STORED_SNAPSHOTS = 90
+MAX_RECENT_SAMPLES = 96
 GIB = 1024 ** 3
 
 
@@ -266,16 +270,112 @@ def project_full_date(
     return base_date + timedelta(days=extra_calendar)
 
 
+def _parse_measured_at(value: object) -> datetime | None:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(raw[:19])
+    except ValueError:
+        return None
+
+
+def upsert_recent_sample(
+    samples: Sequence[Mapping[str, Any]],
+    snapshot: Mapping[str, Any],
+    *,
+    max_samples: int = MAX_RECENT_SAMPLES,
+    max_age_hours: float = 48.0,
+) -> list[dict[str, Any]]:
+    """Keep a bounded rolling buffer of timestamped samples for short-window burn-rate detection."""
+    by_ts: dict[str, dict[str, Any]] = {}
+    for item in samples:
+        ts = _parse_measured_at(item.get("measured_at"))
+        if ts is None:
+            continue
+        key = ts.strftime("%Y-%m-%d %H:%M:%S")
+        by_ts[key] = {
+            "measured_at": key,
+            "drive_free_gb": _round3(float(item.get("drive_free_gb") or 0.0)),
+            "mysql_total_gb": _round3(float(item.get("mysql_total_gb") or 0.0)),
+        }
+    snap_ts = _parse_measured_at(snapshot.get("measured_at"))
+    if snap_ts is not None:
+        key = snap_ts.strftime("%Y-%m-%d %H:%M:%S")
+        by_ts[key] = {
+            "measured_at": key,
+            "drive_free_gb": _round3(float(snapshot.get("drive_free_gb") or 0.0)),
+            "mysql_total_gb": _round3(float(snapshot.get("mysql_total_gb") or 0.0)),
+        }
+    ordered = [by_ts[k] for k in sorted(by_ts)]
+    if ordered and max_age_hours > 0:
+        latest_ts = _parse_measured_at(ordered[-1]["measured_at"])
+        if latest_ts is not None:
+            cutoff = latest_ts - timedelta(hours=float(max_age_hours))
+            ordered = [
+                item for item in ordered
+                if (_parse_measured_at(item["measured_at"]) or cutoff) >= cutoff
+            ]
+    return ordered[-max(2, int(max_samples)):]
+
+
+def _recent_burn_rate(
+    recent_samples: Sequence[Mapping[str, Any]] | None,
+    *,
+    window_hours: float = DEFAULT_RECENT_WINDOW_HOURS,
+    min_elapsed_minutes: float = 15.0,
+) -> dict[str, Any]:
+    """Estimate short-window hourly/24h disk burn rate over roughly the last 2 hours."""
+    parsed: list[tuple[datetime, Mapping[str, Any]]] = []
+    for item in recent_samples or ():
+        ts = _parse_measured_at(item.get("measured_at"))
+        if ts is not None:
+            parsed.append((ts, item))
+    parsed.sort(key=lambda pair: pair[0])
+    if len(parsed) < 2:
+        return {"available": False, "hourly_growth_gb": 0.0, "daily_growth_gb": 0.0}
+    latest_ts, latest = parsed[-1]
+    min_sec = max(60.0, float(min_elapsed_minutes) * 60.0)
+    target_sec = max(min_sec, float(window_hours) * 3600.0)
+    max_sec = max(target_sec * 2.5, target_sec + 3600.0)
+    candidates = [
+        (ts, item, (latest_ts - ts).total_seconds())
+        for ts, item in parsed[:-1]
+        if min_sec <= (latest_ts - ts).total_seconds() <= max_sec
+    ]
+    if not candidates:
+        return {"available": False, "hourly_growth_gb": 0.0, "daily_growth_gb": 0.0}
+    # Prefer the sample closest to the configured 2h lookback window.
+    ref_ts, ref, elapsed_sec = min(candidates, key=lambda row: abs(row[2] - target_sec))
+    elapsed_hours = elapsed_sec / 3600.0
+    free_drop = float(ref.get("drive_free_gb") or 0.0) - float(latest.get("drive_free_gb") or 0.0)
+    mysql_growth = float(latest.get("mysql_total_gb") or 0.0) - float(ref.get("mysql_total_gb") or 0.0)
+    burn_gb = max(free_drop, mysql_growth, 0.0)
+    hourly_gb = burn_gb / elapsed_hours if elapsed_hours > 0 else 0.0
+    return {
+        "available": True,
+        "from_at": ref_ts.strftime("%Y-%m-%d %H:%M:%S"),
+        "to_at": latest_ts.strftime("%Y-%m-%d %H:%M:%S"),
+        "elapsed_hours": _round3(elapsed_hours),
+        "burn_gb": _round3(burn_gb),
+        "hourly_growth_gb": _round3(hourly_gb),
+        "daily_growth_gb": _round3(hourly_gb * 24.0),
+    }
+
+
 def evaluate_disk_runway(
     snapshots: Sequence[Mapping[str, Any]],
     *,
     trading_dates: Sequence[date],
+    recent_samples: Sequence[Mapping[str, Any]] | None = None,
     warn_days: float = DEFAULT_WARN_DAYS,
     critical_days: float = DEFAULT_CRITICAL_DAYS,
+    immediate_hours: float = DEFAULT_IMMEDIATE_HOURS,
     window_trading_days: int = DEFAULT_WINDOW_TRADING_DAYS,
+    recent_window_hours: float = DEFAULT_RECENT_WINDOW_HOURS,
     fallback_growth_gb: float = DEFAULT_FALLBACK_GROWTH_GB,
 ) -> dict[str, Any]:
-    """Compute measured daily average growth, runway days, full date, and status."""
+    """Compute pessimistic disk runway from both daily average and recent-2h burn rate."""
     if not snapshots:
         raise ValueError("at least one disk snapshot is required")
     ordered = sorted(snapshots, key=lambda item: str(item["date"]))
@@ -322,21 +422,47 @@ def evaluate_disk_runway(
 
     if selected and accumulated_td > 0:
         total_growth = sum(float(item["growth_gb"]) for item in selected)
-        daily_growth_gb = max(0.001, total_growth / accumulated_td)
+        daily_avg_growth_gb = max(0.001, total_growth / accumulated_td)
         growth_source = "measured"
         growth_note = f"基于最近 {accumulated_td} 个交易日实测（{len(selected)} 个观测区间）"
     else:
-        daily_growth_gb = max(0.001, float(fallback_growth_gb))
+        daily_avg_growth_gb = max(0.001, float(fallback_growth_gb))
         growth_source = "conservative_fallback"
         growth_note = (
             f"实测交易日样本不足（已记录 {len(ordered)} 天，有效增量区间 0 个），"
-            f"暂按保守估算 {daily_growth_gb:.2f} GB/交易日"
+            f"暂按保守估算 {daily_avg_growth_gb:.2f} GB/交易日"
         )
 
-    remaining_days = free_gb / daily_growth_gb
+    daily_avg_remaining_days = free_gb / daily_avg_growth_gb
+    daily_avg_remaining_hours = daily_avg_remaining_days * 24.0
+
+    recent_2h = _recent_burn_rate(recent_samples, window_hours=recent_window_hours)
+    recent_2h_remaining_hours: float | None = None
+    recent_2h_remaining_days: float | None = None
+    if recent_2h.get("available") and float(recent_2h.get("hourly_growth_gb") or 0.0) > 0.0:
+        recent_2h_remaining_hours = free_gb / float(recent_2h["hourly_growth_gb"])
+        recent_2h_remaining_days = recent_2h_remaining_hours / 24.0
+
+    if recent_2h_remaining_days is not None and recent_2h_remaining_days < daily_avg_remaining_days:
+        remaining_days = recent_2h_remaining_days
+        remaining_hours = recent_2h_remaining_hours
+        effective_daily_growth_gb = float(recent_2h["daily_growth_gb"])
+        pessimistic_source = "recent_2h"
+        growth_note = (
+            f"按更悲观的近2小时增速 {recent_2h['hourly_growth_gb']:.3f} GB/h"
+            f"（折合 {effective_daily_growth_gb:.2f} GB/日；日均 {daily_avg_growth_gb:.3f} GB/交易日）"
+        )
+    else:
+        remaining_days = daily_avg_remaining_days
+        remaining_hours = daily_avg_remaining_hours
+        effective_daily_growth_gb = daily_avg_growth_gb
+        pessimistic_source = "daily_avg"
+
     full_date = project_full_date(latest_day, remaining_days, trading_dates)
 
-    if remaining_days < critical_days:
+    if remaining_hours < immediate_hours:
+        level = "IMMEDIATE"
+    elif remaining_days < critical_days:
         level = "CRITICAL"
     elif remaining_days < warn_days:
         level = "WARNING"
@@ -353,15 +479,23 @@ def evaluate_disk_runway(
         "mysql_total_gb": _round3(float(latest.get("mysql_total_gb") or 0.0)),
         "schemas_gb": dict(latest.get("schemas_gb") or {}),
         "top_tables": list(latest.get("top_tables") or []),
-        "daily_growth_gb": _round3(daily_growth_gb),
+        "daily_growth_gb": _round3(effective_daily_growth_gb),
+        "daily_avg_growth_gb": _round3(daily_avg_growth_gb),
+        "daily_avg_remaining_days": round(daily_avg_remaining_days, 1),
+        "recent_2h": recent_2h,
+        "recent_2h_remaining_days": round(recent_2h_remaining_days, 2) if recent_2h_remaining_days is not None else None,
+        "recent_2h_remaining_hours": round(recent_2h_remaining_hours, 1) if recent_2h_remaining_hours is not None else None,
+        "pessimistic_source": pessimistic_source,
         "growth_source": growth_source,
         "growth_note": growth_note,
         "measured_trading_days": accumulated_td,
         "measured_intervals": selected,
         "remaining_trading_days": round(remaining_days, 1),
+        "remaining_hours": round(remaining_hours, 1),
         "estimated_full_date": full_date.isoformat(),
         "warn_days": float(warn_days),
         "critical_days": float(critical_days),
+        "immediate_hours": float(immediate_hours),
         "status": level,
         "snapshot_count": len(ordered),
     }
@@ -374,22 +508,37 @@ def render_disk_alert_markdown(
     observed_at: str,
 ) -> str:
     status = str(evaluation["status"]).upper()
-    label = "紧急告警" if status == "CRITICAL" else "预警通知"
+    if status == "IMMEDIATE":
+        label = "立即告警（不足24小时）"
+        headline = f"## MySQL 数据盘空间{label}｜剩余约 {evaluation['remaining_hours']:.1f} 小时\n\n"
+    elif status == "CRITICAL":
+        label = "紧急告警"
+        headline = f"## MySQL 数据盘空间{label}｜剩余约 {evaluation['remaining_trading_days']:.1f} 天\n\n"
+    else:
+        label = "预警通知"
+        headline = f"## MySQL 数据盘空间{label}｜剩余约 {evaluation['remaining_trading_days']:.1f} 天\n\n"
     top_lines = []
     for item in list(evaluation.get("top_tables") or [])[:5]:
         top_lines.append(
             f"  - `{item['schema']}.{item['table']}`：`{item['total_gb']:.2f} GB`"
         )
     top_block = "\n".join(top_lines) if top_lines else "  - (无表统计)"
+    recent = evaluation.get("recent_2h") or {}
+    recent_line = (
+        f"`{recent.get('hourly_growth_gb', 0.0):.3f} GB/h`（折合 `{recent.get('daily_growth_gb', 0.0):.2f} GB/日`，窗口 `{recent.get('elapsed_hours', 0.0):.2f}h`）"
+        if recent.get("available")
+        else "样本积累中"
+    )
     return (
-        f"## MySQL 数据盘空间{label}｜剩余约 {evaluation['remaining_trading_days']:.1f} 个交易日\n\n"
-        f"- **告警级别**：`{status}`（预警阈值 `< {evaluation['warn_days']:.0f}` 天，紧急阈值 `< {evaluation['critical_days']:.0f}` 天）\n"
-        f"- **当前剩余空间**：`{evaluation['drive_free_gb']:.2f} GB` / 总容量 `{evaluation['drive_total_gb']:.2f} GB`（目录 `{evaluation['datadir']}`）\n"
-        f"- **日均增量**：`{evaluation['daily_growth_gb']:.3f} GB/交易日`（{evaluation['growth_note']}）\n"
-        f"- **预计写满日期**：`{evaluation['estimated_full_date']}`（约 `{evaluation['remaining_trading_days']:.1f}` 个交易日后）\n"
-        f"- **数据库逻辑总量**：`{evaluation['mysql_total_gb']:.2f} GB`\n"
-        f"- **主机与检测时间**：`{host_name}` · `{observed_at}`\n"
-        f"- **Top 5 占用表**：\n{top_block}"
+        headline
+        + f"- **告警级别**：`{status}`（立即阈值 `< {evaluation.get('immediate_hours', DEFAULT_IMMEDIATE_HOURS):.0f}h`，紧急 `< {evaluation['critical_days']:.0f}` 天，预警 `< {evaluation['warn_days']:.0f}` 天）\n"
+        + f"- **当前剩余空间**：`{evaluation['drive_free_gb']:.2f} GB` / 总容量 `{evaluation['drive_total_gb']:.2f} GB`（目录 `{evaluation['datadir']}`）\n"
+        + f"- **采信增速（更悲观）**：`{evaluation['daily_growth_gb']:.3f} GB/日`（{evaluation['growth_note']}）\n"
+        + f"- **近2小时增速**：{recent_line}｜**日均增速**：`{evaluation.get('daily_avg_growth_gb', evaluation['daily_growth_gb']):.3f} GB/交易日`\n"
+        + f"- **预计写满**：`{evaluation['estimated_full_date']}`（约 `{evaluation['remaining_trading_days']:.1f}` 天 / `{evaluation.get('remaining_hours', evaluation['remaining_trading_days'] * 24.0):.1f}` 小时）\n"
+        + f"- **数据库逻辑总量**：`{evaluation['mysql_total_gb']:.2f} GB`\n"
+        + f"- **主机与检测时间**：`{host_name}` · `{observed_at}`\n"
+        + f"- **Top 5 占用表**：\n{top_block}"
     )
 
 
@@ -478,7 +627,7 @@ def send_disk_alert_if_needed(
     no_notify: bool = False,
 ) -> dict[str, Any]:
     status = str(evaluation["status"]).upper()
-    if status not in {"WARNING", "CRITICAL"}:
+    if status not in {"WARNING", "CRITICAL", "IMMEDIATE"}:
         return {"status": "NOT_NEEDED", "reason": "disk_runway_ok"}
     if no_notify:
         return {"status": "SKIPPED", "reason": "no_notify"}
@@ -498,7 +647,11 @@ def send_disk_alert_if_needed(
     message = render_disk_alert_markdown(
         evaluation, host_name=host_name, observed_at=observed_at
     )
-    key = f"mysql-disk-alert:{day}:{status.lower()}"
+    if status == "IMMEDIATE":
+        hour_bucket = str(observed_at or "")[11:13] or "00"
+        key = f"mysql-disk-alert:{day}:{hour_bucket}:immediate"
+    else:
+        key = f"mysql-disk-alert:{day}:{status.lower()}"
     delivery = deliver_markdown(
         webhook,
         message,
@@ -532,7 +685,9 @@ def run_disk_check(
     datadir: str | None = None,
     warn_days: float = DEFAULT_WARN_DAYS,
     critical_days: float = DEFAULT_CRITICAL_DAYS,
+    immediate_hours: float = DEFAULT_IMMEDIATE_HOURS,
     window_trading_days: int = DEFAULT_WINDOW_TRADING_DAYS,
+    recent_window_hours: float = DEFAULT_RECENT_WINDOW_HOURS,
     fallback_growth_gb: float = DEFAULT_FALLBACK_GROWTH_GB,
     persist: bool = True,
     no_notify: bool = False,
@@ -563,6 +718,7 @@ def run_disk_check(
 
     prior_state = load_monitor_state(engine)
     snapshots = upsert_daily_snapshot(prior_state.get("snapshots") or [], snapshot)
+    recent_samples = upsert_recent_sample(prior_state.get("recent_samples") or [], snapshot)
     earliest = date.fromisoformat(str(snapshots[0]["date"])[:10])
     horizon_end = today + timedelta(days=365)
     trading_dates = load_trading_dates(engine, earliest, horizon_end)
@@ -570,9 +726,12 @@ def run_disk_check(
     evaluation = evaluate_disk_runway(
         snapshots,
         trading_dates=trading_dates,
+        recent_samples=recent_samples,
         warn_days=warn_days,
         critical_days=critical_days,
+        immediate_hours=immediate_hours,
         window_trading_days=window_trading_days,
+        recent_window_hours=recent_window_hours,
         fallback_growth_gb=fallback_growth_gb,
     )
     notification = send_disk_alert_if_needed(
@@ -597,6 +756,7 @@ def run_disk_check(
                 "updated_at": observed_at,
                 "latest": report,
                 "snapshots": snapshots,
+                "recent_samples": recent_samples,
             },
         )
     target_receipt = receipt_path or _default_receipt_path()
@@ -616,14 +776,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--datadir", default=None, help="Override MySQL datadir path.")
     parser.add_argument("--warn-days", type=float, default=DEFAULT_WARN_DAYS)
     parser.add_argument("--critical-days", type=float, default=DEFAULT_CRITICAL_DAYS)
+    parser.add_argument("--immediate-hours", type=float, default=DEFAULT_IMMEDIATE_HOURS)
     parser.add_argument("--window-trading-days", type=int, default=DEFAULT_WINDOW_TRADING_DAYS)
+    parser.add_argument("--recent-window-hours", type=float, default=DEFAULT_RECENT_WINDOW_HOURS)
     parser.add_argument("--fallback-gb", type=float, default=DEFAULT_FALLBACK_GROWTH_GB)
     parser.add_argument("--no-notify", action="store_true")
     parser.add_argument("--no-persist", action="store_true")
     parser.add_argument("--receipt-path", default=None)
     parser.add_argument("--json", action="store_true")
-    parser.add_argument("--daemon", action="store_true", help="Run continuously at daily Shanghai schedule times.")
-    parser.add_argument("--schedule", default="08:40,19:00", help="Comma-separated HH:MM Shanghai run times in daemon mode.")
+    parser.add_argument("--daemon", action="store_true", help="Run continuously on a periodic interval (default 30m).")
+    parser.add_argument("--interval-minutes", type=int, default=DEFAULT_INTERVAL_MINUTES, help="Check interval in minutes in daemon mode (default 30).")
+    parser.add_argument("--schedule", default="", help="Optional comma-separated HH:MM Shanghai run times instead of interval.")
     args = parser.parse_args(argv)
 
     _load_dotenv_bom_safe()
@@ -639,7 +802,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 datadir=args.datadir,
                 warn_days=args.warn_days,
                 critical_days=args.critical_days,
+                immediate_hours=args.immediate_hours,
                 window_trading_days=args.window_trading_days,
+                recent_window_hours=args.recent_window_hours,
                 fallback_growth_gb=args.fallback_gb,
                 persist=not args.no_persist,
                 no_notify=args.no_notify,
@@ -651,20 +816,31 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.daemon:
         _mutex = _acquire_single_instance_mutex()
         slots = [s.strip() for s in str(args.schedule).split(",") if s.strip()]
+        interval_sec = max(60, int(args.interval_minutes) * 60)
         try:
             _run_once()
         except Exception:
             pass
-        while True:
-            nxt = _next_scheduled_run(_now_shanghai(), slots)
-            sleep_sec = max(5.0, (nxt - _now_shanghai()).total_seconds())
-            time.sleep(min(sleep_sec, 300.0))
-            if _now_shanghai() >= nxt:
+        if slots:
+            while True:
+                nxt = _next_scheduled_run(_now_shanghai(), slots)
+                sleep_sec = max(5.0, (nxt - _now_shanghai()).total_seconds())
+                time.sleep(min(sleep_sec, 300.0))
+                if _now_shanghai() >= nxt:
+                    try:
+                        _run_once()
+                    except Exception:
+                        pass
+                    time.sleep(65.0)
+        else:
+            while True:
+                deadline = time.monotonic() + interval_sec
+                while time.monotonic() < deadline:
+                    time.sleep(min(60.0, max(1.0, deadline - time.monotonic())))
                 try:
                     _run_once()
                 except Exception:
                     pass
-                time.sleep(65.0)
         return 0
 
     report = _run_once()
