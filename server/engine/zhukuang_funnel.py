@@ -1722,3 +1722,353 @@ def run_daily_zhukuang_funnel(
         )
 
     return clean_result
+
+
+# ---------------------------------------------------------------------------
+# Standalone Paper-Tracking Scorecard (30-Trading-Day Live Observation, No Push)
+# ---------------------------------------------------------------------------
+
+PAPER_TRACKING_TARGET_DAYS = 30
+BACKTEST_REFERENCE_SUMMARY: dict[str, Any] = {
+    "version": "V2 (缩量回踩低吸 + 大盘20日生命线门禁 + -8%硬底线/5日复评)",
+    "in_sample_2025": {
+        "portfolio_return_pct": 23.64,
+        "benchmark_return_pct": 39.30,
+        "max_drawdown_pct": -7.68,
+        "win_rate_pct": 51.00,
+        "profit_loss_ratio": 2.14,
+        "avg_exposure_pct": 27.76,
+        "fillable_5d_pct": 1.104,
+        "fillable_5d_excess_pct": 0.183,
+    },
+    "out_of_sample_2026": {
+        "portfolio_return_pct": -0.17,
+        "benchmark_return_pct": -13.70,
+        "excess_return_pct": 13.53,
+        "max_drawdown_pct": -12.11,
+        "win_rate_pct": 39.47,
+        "profit_loss_ratio": 1.272,
+        "avg_exposure_pct": 22.69,
+        "fillable_3d_pct": 0.752,
+        "fillable_5d_pct": 0.776,
+        "fillable_5d_excess_pct": 0.786,
+        "gates_passed": "3/4 (G1/G3/G4通过，G2差0.23盈亏比；进入30日真盘模拟跟踪期)",
+    },
+}
+
+
+def update_zhukuang_paper_scorecard(
+    engine: Engine,
+    *,
+    as_of_date: str | None = None,
+    persist: bool = True,
+    cost_rate: float = 0.0015,
+) -> dict[str, Any]:
+    """Evaluate realized forward outcomes of stored daily Zhukuang focus picks (zero look-ahead)."""
+    stored = _kv_read(engine, FUNNEL_DAILY_KEY) or {}
+    by_date: dict[str, dict[str, Any]] = dict(stored.get("by_date") or {})
+    tracked_dates = sorted(by_date.keys())
+
+    if not tracked_dates:
+        payload = {
+            "schema": SCHEMA,
+            "mode": "PAPER_TRACKING_ONLY",
+            "wecom_push_enabled": False,
+            "as_of_date": as_of_date or "",
+            "tracked_days": 0,
+            "target_days": PAPER_TRACKING_TARGET_DAYS,
+            "ready_for_promotion": False,
+            "total_signals": 0,
+            "fillable_signals": 0,
+            "skipped_signals": {},
+            "horizons_fillable": {},
+            "horizons_all": {},
+            "recent_signals": [],
+            "backtest_reference": BACKTEST_REFERENCE_SUMMARY,
+            "updated_at": _now_shanghai().isoformat(sep=" "),
+        }
+        if persist:
+            _kv_write(engine, SCORECARD_KEY, payload, updated_by="zhukuang_funnel")
+        return payload
+
+    first_sig_date = tracked_dates[0]
+    with engine.connect() as conn:
+        latest_db_date = conn.execute(
+            text(
+                "SELECT MAX(trade_date) FROM sm_stock_kline "
+                "WHERE k_type = 1 AND adjust_type = 0"
+            )
+        ).scalar()
+        eff_end = str(as_of_date or latest_db_date or tracked_dates[-1])[:10]
+
+        # Collect all signal stock codes across stored days
+        sig_codes: set[str] = set()
+        for d in tracked_dates:
+            for item in by_date[d].get("focus") or []:
+                c = str(item.get("stock_code") or "").strip().split(".")[0]
+                if c:
+                    sig_codes.add(c)
+
+        # Load trading calendar dates >= first_sig_date
+        td_rows = conn.execute(
+            text(
+                "SELECT DISTINCT trade_date FROM sm_stock_kline "
+                "WHERE trade_date BETWEEN :sd AND :ed AND k_type = 1 AND adjust_type = 0 "
+                "ORDER BY trade_date ASC"
+            ),
+            {"sd": first_sig_date, "ed": eff_end},
+        ).fetchall()
+        all_tds = [str(r[0])[:10] for r in td_rows if r[0] is not None]
+        td_to_idx = {d: i for i, d in enumerate(all_tds)}
+
+        # Equal-weight benchmark daily average return on [first_sig_date, eff_end]
+        bench_nav: dict[str, float] = {}
+        if all_tds:
+            bm_rows = conn.execute(
+                text(
+                    "SELECT trade_date, "
+                    "AVG(CASE WHEN change_pct > 22 THEN 22 WHEN change_pct < -22 THEN -22 ELSE change_pct END) "
+                    "FROM sm_stock_kline "
+                    "WHERE trade_date BETWEEN :sd AND :ed AND k_type = 1 AND adjust_type = 0 "
+                    "AND close > 0 AND volume > 0 "
+                    "AND (short_name IS NULL OR (UPPER(short_name) NOT LIKE '%ST%' AND short_name NOT LIKE '%退%')) "
+                    "GROUP BY trade_date ORDER BY trade_date ASC"
+                ),
+                {"sd": first_sig_date, "ed": eff_end},
+            ).fetchall()
+            nav = 1.0
+            for idx_b, (btd, avg_p) in enumerate(bm_rows):
+                bds = str(btd)[:10]
+                if idx_b > 0 and avg_p is not None:
+                    nav *= 1.0 + float(avg_p) / 100.0
+                bench_nav[bds] = nav
+
+        # Load klines for signaled stocks only (tiny fast query)
+        bars_by_code: dict[str, dict[str, tuple[float, float, float, float, float, float]]] = defaultdict(dict)
+        if sig_codes and all_tds:
+            sorted_codes = sorted(sig_codes)
+            ph = ",".join(f":sc{i}" for i in range(len(sorted_codes)))
+            k_rows = conn.execute(
+                text(
+                    f"SELECT stock_code, trade_date, open, high, low, close, pre_close, volume "
+                    f"FROM sm_stock_kline "
+                    f"WHERE stock_code IN ({ph}) AND trade_date BETWEEN :sd AND :ed "
+                    f"AND k_type = 1 AND adjust_type = 0 "
+                    f"ORDER BY stock_code ASC, trade_date ASC"
+                ),
+                {"sd": first_sig_date, "ed": eff_end, **{f"sc{i}": c for i, c in enumerate(sorted_codes)}},
+            ).fetchall()
+            # Build causal split-adjusted series per signaled stock
+            factor_by_code: dict[str, float] = {}
+            last_raw_c: dict[str, float] = {}
+            for sc, td, op, hi, lo, cl, pc, vo in k_rows:
+                sc_s = str(sc or "").strip().split(".")[0]
+                td_s = str(td)[:10]
+                if cl is None or vo is None or float(cl) <= 0 or float(vo) <= 0:
+                    continue
+                f_cur = factor_by_code.get(sc_s, 1.0)
+                prev_c = last_raw_c.get(sc_s)
+                pc_f = float(pc) if pc is not None else 0.0
+                if prev_c and pc_f > 0 and abs(pc_f - prev_c) / prev_c > 1e-4:
+                    ratio = prev_c / pc_f
+                    if 0.1 < ratio < 10.0:
+                        f_cur *= ratio
+                factor_by_code[sc_s] = f_cur
+                last_raw_c[sc_s] = float(cl)
+                bars_by_code[sc_s][td_s] = (
+                    float(op or cl),
+                    float(hi or cl),
+                    float(lo or cl),
+                    float(cl),
+                    pc_f,
+                    f_cur,
+                )
+
+    all_records: list[dict[str, Any]] = []
+    fillable_records: list[dict[str, Any]] = []
+    skipped_counts: dict[str, int] = defaultdict(int)
+
+    for sig_date in tracked_dates:
+        day_obj = by_date[sig_date]
+        gate = day_obj.get("market_gate") or {}
+        if gate.get("no_trade"):
+            continue
+        t_i = td_to_idx.get(sig_date)
+        if t_i is None:
+            continue
+        next_i = t_i + 1
+        next_date = all_tds[next_i] if next_i < len(all_tds) else None
+
+        for item in day_obj.get("focus") or []:
+            code = str(item.get("stock_code") or "").strip().split(".")[0]
+            name = str(item.get("stock_name") or code)
+            is_20 = _is_20cm(code)
+            zt_th = 19.5 if is_20 else 9.5
+            chase_th = 8.0 if is_20 else 5.0
+
+            rec: dict[str, Any] = {
+                "signal_date": sig_date,
+                "entry_date": next_date,
+                "stock_code": code,
+                "stock_name": name,
+                "score_4d": item.get("score_4d"),
+                "primary_sector": item.get("primary_sector") or "",
+                "status": "PENDING_NEXT_DAY",
+                "open_pct": None,
+                "ret_1d": None,
+                "ret_3d": None,
+                "ret_5d": None,
+                "ret_10d": None,
+                "bench_1d": None,
+                "bench_3d": None,
+                "bench_5d": None,
+                "bench_10d": None,
+            }
+            if next_date is None:
+                all_records.append(rec)
+                continue
+
+            bar_n = bars_by_code.get(code, {}).get(next_date)
+            if not bar_n:
+                rec["status"] = "SUSPENDED"
+                skipped_counts["SUSPENDED"] += 1
+                all_records.append(rec)
+                continue
+
+            ro, rh, rl, rc, rpc, fac_n = bar_n
+            open_pct = ((ro / rpc - 1.0) * 100.0) if rpc > 0 else 0.0
+            rec["open_pct"] = round(open_pct, 2)
+            if rl == rh and open_pct >= zt_th - 0.5:
+                rec["status"] = "ONE_WORD_ZT"
+            elif open_pct >= zt_th:
+                rec["status"] = "OPEN_ZT"
+            elif open_pct >= chase_th:
+                rec["status"] = "OPEN_CHASE_VETO"
+            elif open_pct < -3.0:
+                rec["status"] = "GAP_DOWN_SKIP"
+            elif open_pct > 3.5:
+                rec["status"] = "OPEN_ABOVE_BAND"
+            else:
+                rec["status"] = "FILLABLE_OPEN"
+
+            adj_entry = ro * fac_n
+            if adj_entry > 0:
+                for h in (1, 3, 5, 10):
+                    ex_i = next_i + h
+                    if ex_i < len(all_tds):
+                        ex_date = all_tds[ex_i]
+                        bar_ex = bars_by_code.get(code, {}).get(ex_date)
+                        if bar_ex:
+                            adj_ex = bar_ex[3] * bar_ex[5]
+                            rec[f"ret_{h}d"] = round((adj_ex / adj_entry - 1.0 - cost_rate) * 100.0, 2)
+                            bn0 = bench_nav.get(next_date)
+                            bn1 = bench_nav.get(ex_date)
+                            if bn0 and bn1 and bn0 > 0:
+                                rec[f"bench_{h}d"] = round((bn1 / bn0 - 1.0) * 100.0, 2)
+
+            all_records.append(rec)
+            if rec["status"] == "FILLABLE_OPEN":
+                fillable_records.append(rec)
+            else:
+                skipped_counts[rec["status"]] += 1
+
+    def _agg(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for h in (1, 3, 5, 10):
+            rk, bk = f"ret_{h}d", f"bench_{h}d"
+            vals = [float(r[rk]) for r in rows if r.get(rk) is not None]
+            bvals = [float(r[bk]) for r in rows if r.get(rk) is not None and r.get(bk) is not None]
+            if not vals:
+                out[f"{h}d"] = {"n": 0, "mean_pct": None, "win_rate_pct": None, "bench_pct": None, "excess_pct": None}
+            else:
+                m = sum(vals) / len(vals)
+                wr = sum(1 for v in vals if v > 0) / len(vals) * 100.0
+                bm = (sum(bvals) / len(bvals)) if bvals else 0.0
+                out[f"{h}d"] = {
+                    "n": len(vals),
+                    "mean_pct": round(m, 2),
+                    "win_rate_pct": round(wr, 1),
+                    "bench_pct": round(bm, 2),
+                    "excess_pct": round(m - bm, 2),
+                }
+        return out
+
+    payload = {
+        "schema": SCHEMA,
+        "mode": "PAPER_TRACKING_ONLY",
+        "wecom_push_enabled": False,
+        "as_of_date": eff_end,
+        "tracked_days": len(tracked_dates),
+        "target_days": PAPER_TRACKING_TARGET_DAYS,
+        "ready_for_promotion": len(tracked_dates) >= PAPER_TRACKING_TARGET_DAYS,
+        "total_signals": len(all_records),
+        "fillable_signals": len(fillable_records),
+        "skipped_signals": dict(skipped_counts),
+        "horizons_fillable": _agg(fillable_records),
+        "horizons_all": _agg(all_records),
+        "recent_signals": list(reversed(all_records[-30:])),
+        "backtest_reference": BACKTEST_REFERENCE_SUMMARY,
+        "updated_at": _now_shanghai().isoformat(sep=" "),
+    }
+    if persist:
+        _kv_write(engine, SCORECARD_KEY, payload, updated_by="zhukuang_funnel")
+    return payload
+
+
+def load_zhukuang_funnel_view(
+    engine: Engine,
+    *,
+    trade_date: str | None = None,
+) -> dict[str, Any]:
+    """Fast read-only API payload for standalone 「竹筐盲选复盘」 Web tab."""
+    daily_store = _kv_read(engine, FUNNEL_DAILY_KEY) or {}
+    cold_store = _kv_read(engine, COLD_POOL_KEY) or {}
+    scorecard = _kv_read(engine, SCORECARD_KEY) or {
+        "schema": SCHEMA,
+        "mode": "PAPER_TRACKING_ONLY",
+        "wecom_push_enabled": False,
+        "tracked_days": 0,
+        "target_days": PAPER_TRACKING_TARGET_DAYS,
+        "ready_for_promotion": False,
+        "total_signals": 0,
+        "fillable_signals": 0,
+        "horizons_fillable": {},
+        "horizons_all": {},
+        "recent_signals": [],
+        "backtest_reference": BACKTEST_REFERENCE_SUMMARY,
+    }
+    by_date: dict[str, dict[str, Any]] = dict(daily_store.get("by_date") or {})
+    available_dates = sorted(by_date.keys(), reverse=True)
+
+    selected_date = ""
+    daily_payload: dict[str, Any] | None = None
+    if trade_date and trade_date in by_date:
+        selected_date = trade_date
+        daily_payload = by_date[trade_date]
+    elif available_dates:
+        # Pick requested or nearest earlier stored date, else latest
+        if trade_date:
+            earlier = [d for d in available_dates if d <= trade_date]
+            selected_date = earlier[0] if earlier else available_dates[0]
+        else:
+            selected_date = available_dates[0]
+        daily_payload = by_date[selected_date]
+
+    return {
+        "schema": SCHEMA,
+        "status": "ok" if daily_payload else "empty",
+        "mode": "PAPER_TRACKING_ONLY",
+        "wecom_push_enabled": False,
+        "requested_date": trade_date or "",
+        "trade_date": selected_date,
+        "latest_date": daily_store.get("latest_date") or (available_dates[0] if available_dates else ""),
+        "updated_at": daily_store.get("updated_at") or "",
+        "available_dates": available_dates[:60],
+        "cold_pool": {
+            "refreshed_date": cold_store.get("refreshed_date") or "",
+            "size": int(cold_store.get("size") or 0),
+            "updated_at": cold_store.get("updated_at") or "",
+        },
+        "daily": daily_payload,
+        "scorecard": scorecard,
+    }

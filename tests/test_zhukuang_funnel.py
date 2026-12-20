@@ -297,3 +297,103 @@ def test_admission_gate_evaluator():
     res = evaluate_admission_gates(failing_oos)
     assert res["passed"] is False
     assert res["verdict"] == "FAIL"
+
+
+def test_zhukuang_api_route_and_paper_scorecard(monkeypatch):
+    """GET /api/strategy-center/zhukuang-funnel serves persisted view & paper scorecard read-only."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.pool import StaticPool
+
+    from server.api.routers import strategy_center as sc_router
+    from server.engine.market_truth import _kv_write
+    from server.engine.zhukuang_funnel import (
+        COLD_POOL_KEY,
+        FUNNEL_DAILY_KEY,
+        SCHEMA,
+        update_zhukuang_paper_scorecard,
+    )
+
+    eng = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    with eng.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE TABLE st_strategy_center_config ("
+                "strategy_key TEXT PRIMARY KEY, enabled INTEGER, base_weight REAL, "
+                "config_json TEXT, version INTEGER, updated_by TEXT, updated_at TEXT)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE TABLE sm_stock_kline ("
+                "stock_code TEXT, short_name TEXT, trade_date TEXT, k_type INTEGER, adjust_type INTEGER, "
+                "open REAL, high REAL, low REAL, close REAL, pre_close REAL, change_pct REAL, volume REAL)"
+            )
+        )
+        # Insert 3 trading days for 000001
+        for td, op, hi, lo, cl, pc, pct in [
+            ("2026-12-16", 10.0, 10.2, 9.9, 10.0, 10.1, -1.0),
+            ("2026-12-17", 10.05, 10.4, 10.0, 10.3, 10.0, 3.0),
+            ("2026-12-18", 10.3, 10.7, 10.25, 10.6, 10.3, 2.91),
+        ]:
+            conn.execute(
+                text(
+                    "INSERT INTO sm_stock_kline VALUES "
+                    "('000001','平安银行',:td,1,0,:op,:hi,:lo,:cl,:pc,:pct,100000)"
+                ),
+                {"td": td, "op": op, "hi": hi, "lo": lo, "cl": cl, "pc": pc, "pct": pct},
+            )
+
+    _kv_write(
+        eng,
+        COLD_POOL_KEY,
+        {"schema": SCHEMA, "refreshed_date": "2026-12-16", "size": 1, "codes": ["000001"]},
+        updated_by="test",
+    )
+    _kv_write(
+        eng,
+        FUNNEL_DAILY_KEY,
+        {
+            "schema": SCHEMA,
+            "latest_date": "2026-12-16",
+            "by_date": {
+                "2026-12-16": {
+                    "trade_date": "2026-12-16",
+                    "cold_pool_size": 1,
+                    "market_gate": {"light": "GREEN", "no_trade": False, "strategy_position_cap_pct": 45.0},
+                    "funnel_counts": {"cold_pool": 1, "pass_daily": 1, "pass_weekly": 1, "pass_monthly": 1, "backup": 1},
+                    "reverse_sort_review": {"mode": "NORMAL_DIVERGENCE", "pullback_top": [], "resilient_top": []},
+                    "resonance": {"mainline_resonance_count": 0, "resonance_sectors": [], "persistent_cores": []},
+                    "backup": [{"stock_code": "000001", "stock_name": "平安银行"}],
+                    "focus": [{"stock_code": "000001", "stock_name": "平安银行", "score_4d": 76.0, "primary_sector": "银行"}],
+                }
+            },
+        },
+        updated_by="test",
+    )
+
+    sc = update_zhukuang_paper_scorecard(eng, as_of_date="2026-12-18", persist=True)
+    assert sc["wecom_push_enabled"] is False
+    assert sc["tracked_days"] == 1
+    assert sc["fillable_signals"] == 1
+    assert sc["horizons_fillable"]["1d"]["n"] == 1
+    assert sc["horizons_fillable"]["1d"]["mean_pct"] > 5.0  # 10.6 / 10.05 - 1 - 0.15%
+
+    monkeypatch.setattr(sc_router, "get_engine", lambda: eng)
+    app = FastAPI()
+    app.include_router(sc_router.router, prefix="/api")
+    client = TestClient(app)
+    resp = client.get("/api/strategy-center/zhukuang-funnel")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "ok"
+    assert body["mode"] == "PAPER_TRACKING_ONLY"
+    assert body["wecom_push_enabled"] is False
+    assert body["trade_date"] == "2026-12-16"
+    assert body["scorecard"]["tracked_days"] == 1
+    eng.dispose()
