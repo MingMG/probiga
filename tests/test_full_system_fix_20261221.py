@@ -351,7 +351,7 @@ def test_item5_scheduler_recognizes_legitimate_skips_for_148_and_140():
 # Item 6: Task 101 preliminary snapshot lossless provenance compaction
 # ---------------------------------------------------------------------------
 def test_item6_preliminary_snapshot_compacts_shared_provenance_losslessly():
-    # Build a realistic 35KB shared pit_reconstruction_provenance object
+    # Build a realistic >80KB shared pit_reconstruction_provenance object (matching production ~85KB)
     core_proof = {
         "schema": "probiga.qmt-announcement-historical-reconstruction.v2",
         "mode": "HISTORICAL_RECONSTRUCTION",
@@ -362,12 +362,13 @@ def test_item6_preliminary_snapshot_compacts_shared_provenance_losslessly():
         "known_at": "2026-12-21T21:10:00",
         "automatic_real_order_submission": False,
         "real_order_authority": False,
-        "authority": {"batch_ids": [f"batch_{i:04d}_{'a'*48}" for i in range(400)]},
+        "authority": {"batch_ids": [f"batch_{i:04d}_{'a'*64}" for i in range(1100)]},
     }
     digest = hashlib.sha256(
         json.dumps(core_proof, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
     proof = {**core_proof, "reconstruction_sha256": digest}
+    assert len(json.dumps(proof, ensure_ascii=False).encode("utf-8")) > 65536
 
     analysis_rows = []
     scored_rows = []
@@ -375,6 +376,7 @@ def test_item6_preliminary_snapshot_compacts_shared_provenance_losslessly():
         code = f"{i:06d}"
         detail = json.dumps({
             "notice_count_14d": i % 7,
+            "event_coverage_id": float("nan"),  # matches legacy pandas NaN inside production event_risk_detail
             "pit_reconstruction_mode": proof["mode"],
             "pit_reconstruction_sha256": digest,
             "pit_reconstructed_at": proof["reconstructed_at"],

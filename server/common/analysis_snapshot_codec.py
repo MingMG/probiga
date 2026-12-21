@@ -25,8 +25,8 @@ _SCORE_RECONSTRUCTION_SCHEMA = "probiga.score-reconstruction-storage.v1"
 _RECONSTRUCTION_SCHEMA = "probiga.qmt-announcement-historical-reconstruction.v2"
 _RECONSTRUCTION_FIELD = "pit_reconstruction_provenance"
 _RECONSTRUCTION_MARKER = f'"{_RECONSTRUCTION_FIELD}":'
-_SCORE_SHARED_PROOF_MAX_BYTES = 64 * 1024
-_SCORE_REHYDRATION_TEXT_MAX_BYTES = 256 * 1024 * 1024
+_SCORE_SHARED_PROOF_MAX_BYTES = 256 * 1024
+_SCORE_REHYDRATION_TEXT_MAX_BYTES = 1024 * 1024 * 1024
 _CODE = re.compile(r"[0-9]{6}")
 
 
@@ -290,16 +290,20 @@ def _score_detail_span(detail: str) -> int:
     return start
 
 
+_FRAGMENT_DECODER = json.JSONDecoder(object_pairs_hook=_unique_object)
+
+
 def _validate_score_fragments(
     prefix: str, suffix: str, *, decoder: json.JSONDecoder, reference: dict[str, str],
 ) -> None:
     # Parse the stock-specific JSON with a sentinel instead of reparsing the
     # shared proof thousands of times. Its separately validated object fits
-    # exactly at the same top-level member value.
+    # exactly at the same top-level member value. Production event_risk_detail
+    # strings may contain legacy pandas NaN tokens inside string values.
     stub = prefix + "null" + suffix
     if _score_detail_span(stub) != len(prefix):
         raise ValueError("score reconstruction fragment boundary differs")
-    parsed = decoder.decode(stub)
+    parsed = _FRAGMENT_DECODER.decode(stub)
     if (
         type(parsed) is not dict or _RECONSTRUCTION_FIELD not in parsed or parsed[_RECONSTRUCTION_FIELD] is not None
         or any(parsed.get(key) != value for key, value in reference.items())
