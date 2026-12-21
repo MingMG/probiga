@@ -462,16 +462,10 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
             ).mappings().all()
             cand_snap_map = {str(r["stock_code"]).zfill(6): dict(r) for r in c_rows}
 
-        # Holdings Guard: Guojin real holdings + Watchlist real holdings + V2 paper open lots
-        from server.engine.gj_live_broker import load_real_guojin_positions
+        # Holdings Guard: User Main Portfolio (st_user_portfolio) + Guojin QMT Real + V2 paper open lots
+        from server.common.battle_chain_delivery import load_merged_real_positions
 
-        gj_hold = load_real_guojin_positions(conn)
-        real_hold = conn.execute(
-            text(
-                "SELECT stock_code, short_name, industry, 'REAL' AS source, NULL AS cost_price, NULL AS qty "
-                "FROM sm_stock_snapshot WHERE is_holding = 1"
-            )
-        ).mappings().all()
+        merged_real_hold = load_merged_real_positions(conn)
         v2_hold_raw = conn.execute(
             text(
                 """
@@ -505,15 +499,24 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
             for r in v2_hold_raw
         ]
 
+        # Keep distinct (stock_code, source) entries so main portfolio + Guojin small account both appear
+        hold_entries: list[dict[str, Any]] = []
+        seen_hold_keys: set[tuple[str, str]] = set()
         hold_map: dict[str, dict[str, Any]] = {}
-        for r in list(gj_hold) + list(real_hold) + list(v2_hold):
-            c = str(r["stock_code"])
-            if c not in hold_map or r["source"] == "GUOJIN_REAL":
-                hold_map[c] = dict(r)
+        for r in list(merged_real_hold) + list(v2_hold):
+            c = str(r["stock_code"]).strip().zfill(6)
+            src = str(r.get("source") or "REAL")
+            if (c, src) in seen_hold_keys:
+                continue
+            seen_hold_keys.add((c, src))
+            rec = {**dict(r), "stock_code": c, "source": src}
+            hold_entries.append(rec)
+            if c not in hold_map or src in {"USER_MAIN_PORTFOLIO", "GUOJIN_REAL"}:
+                hold_map[c] = rec
 
         holdings_diag: list[dict[str, Any]] = []
-        if hold_map:
-            h_codes = list(hold_map.keys())
+        if hold_entries:
+            h_codes = sorted({e["stock_code"] for e in hold_entries})
             ph = ",".join(f":hc{i}" for i in range(len(h_codes)))
             h_params = {"s40": start_40d, "d": td, **{f"hc{i}": c for i, c in enumerate(h_codes)}}
             h_rows = conn.execute(
@@ -523,7 +526,7 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
                         SELECT stock_code, trade_date, open, high, low, close, volume, amount, change_pct,
                                ROW_NUMBER() OVER (PARTITION BY stock_code ORDER BY trade_date DESC) AS rn
                         FROM sm_stock_kline
-                        WHERE trade_date BETWEEN :s40 AND :d AND stock_code IN ({ph})
+                        WHERE k_type = 1 AND adjust_type = 0 AND trade_date BETWEEN :s40 AND :d AND stock_code IN ({ph})
                     )
                     SELECT stock_code,
                            MAX(CASE WHEN rn=1 THEN open END) AS opn,
@@ -534,6 +537,7 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
                            MAX(CASE WHEN rn=1 THEN volume END) AS vol1,
                            AVG(CASE WHEN rn BETWEEN 2 AND 6 THEN volume END) AS avg_vol5,
                            AVG(CASE WHEN rn<=5 THEN close END) AS ma5,
+                           AVG(CASE WHEN rn<=10 THEN close END) AS ma10,
                            AVG(CASE WHEN rn<=20 THEN close END) AS ma20
                     FROM recent WHERE rn <= 20
                     GROUP BY stock_code
@@ -541,39 +545,112 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
                 ),
                 h_params,
             ).mappings().all()
-            for hr in h_rows:
-                code = str(hr["stock_code"])
-                hm = hold_map[code]
-                cls = float(hr["cls"] or 0)
-                opn = float(hr["opn"] or cls)
-                hi = float(hr["hi"] or cls)
-                pct = float(hr["pct"] or 0)
-                ma5 = _safe_float(hr["ma5"])
-                ma20 = _safe_float(hr["ma20"])
-                vr5 = _safe_float(float(hr["vol1"]) / float(hr["avg_vol5"])) if hr["avg_vol5"] else None
-                cost = _safe_float(hm.get("cost_price"))
-                pnl_pct = round((cls / cost - 1.0) * 100.0, 2) if cost and cost > 0 else None
+            bar_stats: dict[str, dict[str, Any]] = {str(r["stock_code"]).zfill(6): dict(r) for r in h_rows}
+
+            # ETF holdings (e.g., 588000, 562500) live in sm_etf_kline
+            missing_etf = [c for c in h_codes if c not in bar_stats]
+            if missing_etf:
+                eph = ",".join(f":ec{i}" for i in range(len(missing_etf)))
+                e_params = {"s40": start_40d, "d": td, **{f"ec{i}": c for i, c in enumerate(missing_etf)}}
+                try:
+                    e_rows = conn.execute(
+                        text(
+                            f"""
+                            WITH recent AS (
+                                SELECT etf_code AS stock_code, trade_date, open, high, low, close, volume, amount, change_pct,
+                                       ROW_NUMBER() OVER (PARTITION BY etf_code ORDER BY trade_date DESC) AS rn
+                                FROM sm_etf_kline
+                                WHERE k_type = 1 AND adjust_type = 0 AND trade_date BETWEEN :s40 AND :d AND etf_code IN ({eph})
+                            )
+                            SELECT stock_code,
+                                   MAX(CASE WHEN rn=1 THEN open END) AS opn,
+                                   MAX(CASE WHEN rn=1 THEN high END) AS hi,
+                                   MAX(CASE WHEN rn=1 THEN close END) AS cls,
+                                   MAX(CASE WHEN rn=1 THEN change_pct END) AS pct,
+                                   MAX(CASE WHEN rn=1 THEN amount END) AS amt,
+                                   MAX(CASE WHEN rn=1 THEN volume END) AS vol1,
+                                   AVG(CASE WHEN rn BETWEEN 2 AND 6 THEN volume END) AS avg_vol5,
+                                   AVG(CASE WHEN rn<=5 THEN close END) AS ma5,
+                                   AVG(CASE WHEN rn<=10 THEN close END) AS ma10,
+                                   AVG(CASE WHEN rn<=20 THEN close END) AS ma20
+                            FROM recent WHERE rn <= 20
+                            GROUP BY stock_code
+                            """
+                        ),
+                        e_params,
+                    ).mappings().all()
+                    for er in e_rows:
+                        bar_stats[str(er["stock_code"]).zfill(6)] = dict(er)
+                except Exception:
+                    pass
+
+            for hm in hold_entries:
+                code = hm["stock_code"]
+                hr = bar_stats.get(code)
+                if hr:
+                    cls = float(hr["cls"] or 0)
+                    opn = float(hr["opn"] or cls)
+                    hi = float(hr["hi"] or cls)
+                    pct = float(hr["pct"] or 0)
+                    ma5 = _safe_float(hr["ma5"], 4) if cls < 5 else _safe_float(hr["ma5"])
+                    ma10 = _safe_float(hr["ma10"], 4) if cls < 5 else _safe_float(hr["ma10"])
+                    ma20 = _safe_float(hr["ma20"], 4) if cls < 5 else _safe_float(hr["ma20"])
+                    vr5 = _safe_float(float(hr["vol1"]) / float(hr["avg_vol5"])) if hr["avg_vol5"] else None
+                else:
+                    cls = float(hm.get("last_price") or 0)
+                    opn, hi, pct = cls, cls, 0.0
+                    ma5 = ma10 = ma20 = vr5 = None
+                cost = _safe_float(hm.get("cost_price"), 4)
+                qty = int(hm["qty"]) if hm.get("qty") else None
+                mv = round(cls * qty, 2) if (cls > 0 and qty) else _safe_float(hm.get("market_value"))
+                if cost and cost > 0 and cls > 0:
+                    pnl_pct = round((cls / cost - 1.0) * 100.0, 2)
+                elif hm.get("pnl_pct") is not None:
+                    pnl_pct = round(float(hm["pnl_pct"]), 2)
+                else:
+                    pnl_pct = None
                 diag = diagnose_holding_bar(
                     close=cls, open_px=opn, high=hi, change_pct=pct,
                     ma5=ma5, ma20=ma20, vol_ratio_5d=vr5, turnover_ratio=None,
                 )
+                verdict = "HOLD"
+                if pnl_pct is not None and pnl_pct <= -8.0:
+                    verdict = "EXIT_STOP"
+                    diag = {
+                        **diag,
+                        "severity": "danger",
+                        "label": f"🔴 硬止损红线 ({pnl_pct:+.2f}%)",
+                        "action": f"单票深亏 {pnl_pct:+.2f}% 已破 -8% 硬红线（EXIT_STOP），严禁补仓死扛，反抽减仓/果断止损。",
+                    }
+                elif ma10 and cls > 0 and cls < ma10 * 0.985 and (pnl_pct or 0) < 0:
+                    verdict = "EXIT_STOP"
+                    if diag.get("severity") != "danger":
+                        diag = {
+                            **diag,
+                            "severity": "danger",
+                            "label": "🔴 破10日线止损警示",
+                            "action": f"收盘低于 MA10({ma10}) 且浮亏 {pnl_pct:+.2f}%，反抽减仓/止损控回撤。",
+                        }
                 holdings_diag.append({
                     "stock_code": code,
                     "stock_name": hm["short_name"],
-                    "industry": hm["industry"],
+                    "industry": hm.get("industry") or "",
                     "source": hm["source"],
-                    "qty": int(hm["qty"]) if hm.get("qty") else None,
+                    "qty": qty,
                     "cost_price": cost,
-                    "close": round(cls, 2),
+                    "market_value": mv,
+                    "close": round(cls, 4 if cls < 5 else 2) if cls > 0 else None,
                     "change_pct": round(pct, 2),
                     "pnl_pct": pnl_pct,
                     "ma5": ma5,
+                    "ma10": ma10,
                     "ma20": ma20,
                     "vol_ratio_5d": vr5,
+                    "verdict": verdict,
                     **diag,
                 })
             sev_ord = {"danger": 0, "warning": 1, "safe": 2}
-            holdings_diag.sort(key=lambda x: (sev_ord.get(x["severity"], 9), x["stock_code"]))
+            holdings_diag.sort(key=lambda x: (sev_ord.get(x["severity"], 9), -(x.get("market_value") or 0.0), x["stock_code"]))
 
         external_gate = evaluate_external_market_gate(conn)
         drawdown_governor = evaluate_account_drawdown_governor(conn)
@@ -624,6 +701,15 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
                     ls.append(float(ar["low"] or ar["close"] or 0))
                     cs.append(float(ar["close"] or 0))
         shadow_ledger = get_shadow_and_deviation_summary(conn, td, set(hold_map.keys()))
+        from server.engine.solo_risk_guard import get_unified_paper_ledger_summary
+        unified_paper_ledger = get_unified_paper_ledger_summary(conn)
+        shadow_ledger["unified_paper_ledger"] = unified_paper_ledger
+
+    try:
+        from server.engine.daily_ops_log import build_system_ops_health_summary
+        system_ops_health = build_system_ops_health_summary(engine)
+    except Exception:
+        system_ops_health = None
 
     # Derive market block EXCLUSIVELY from MarketTruthSnapshot + unified effective_caps (single source of truth)
     eff_caps = dict(unified_bundle.get("effective_caps") or {})
@@ -789,6 +875,8 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
         "drawdown_governor": drawdown_governor,
         "landmines_blocked": landmines_blocked,
         "shadow_ledger": shadow_ledger,
+        "unified_paper_ledger": unified_paper_ledger,
+        "system_ops_health": system_ops_health,
         "backtest_scorecard": BACKTEST_SCORECARD_2Y,
         "market": {
             "up_count": up_cnt,
@@ -865,13 +953,33 @@ def diagnose_single_stock(engine, stock_code: str, requested_date: str | None = 
                 """
                 SELECT trade_date, open, high, low, close, volume, amount, change_pct
                 FROM sm_stock_kline
-                WHERE stock_code = :c AND trade_date BETWEEN :s AND :e
+                WHERE k_type = 1 AND adjust_type = 0 AND stock_code = :c AND trade_date BETWEEN :s AND :e
                 ORDER BY trade_date DESC
                 LIMIT 25
                 """
             ),
             {"c": code, "s": start_40d, "e": td},
         ).mappings().all()
+        if not bars:
+            bars = conn.execute(
+                text(
+                    """
+                    SELECT trade_date, open, high, low, close, volume, amount, change_pct
+                    FROM sm_etf_kline
+                    WHERE k_type = 1 AND adjust_type = 0 AND etf_code = :c AND trade_date BETWEEN :s AND :e
+                    ORDER BY trade_date DESC
+                    LIMIT 25
+                    """
+                ),
+                {"c": code, "s": start_40d, "e": td},
+            ).mappings().all()
+            if bars and not snap:
+                etf_meta = conn.execute(
+                    text("SELECT short_name, asset_class AS industry FROM si_etf_code WHERE etf_code = :c LIMIT 1"),
+                    {"c": code},
+                ).mappings().first()
+                if etf_meta:
+                    snap = {"short_name": etf_meta["short_name"], "industry": etf_meta["industry"]}
 
     if not bars:
         return {"status": "error", "error": f"未找到 {code} 的历史行情"}

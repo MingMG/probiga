@@ -432,3 +432,174 @@ def _expand_score_reconstruction(payload: dict[str, Any]) -> dict[str, Any]:
         "analysis_rows": expanded_analysis,
         "scored_rows": expanded_scores,
     }
+
+
+_PRELIMINARY_SCHEMA = "probiga.analysis-preliminary-full-snapshot.v1"
+
+
+def _paired_preliminary_rows(payload: dict[str, Any]) -> tuple[list, list, list]:
+    if type(payload) is not dict or payload.get("schema") != _PRELIMINARY_SCHEMA:
+        raise ValueError("preliminary reconstruction payload scope differs")
+    analysis = payload.get("analysis_rows")
+    scores = payload.get("scored_rows")
+    candidates = payload.get("candidate_rows")
+    if (
+        type(analysis) is not list or type(scores) is not list or type(candidates) is not list
+        or not 0 < len(analysis) == len(scores) <= SNAPSHOT_MAX_ROWS
+        or len(candidates) > 80
+    ):
+        raise ValueError("preliminary reconstruction universe differs")
+    previous = ""
+    for item, score in zip(analysis, scores):
+        if type(item) is not dict or type(score) is not dict:
+            raise ValueError("preliminary reconstruction row shape differs")
+        code = item.get("stock_code")
+        if type(code) is not str or not _CODE.fullmatch(code) or code <= previous or score.get("stock_code") != code:
+            raise ValueError("preliminary reconstruction row identity differs")
+        previous = code
+    for cand in candidates:
+        if type(cand) is not dict or type(cand.get("stock_code")) is not str or not _CODE.fullmatch(cand["stock_code"]):
+            raise ValueError("preliminary reconstruction candidate identity differs")
+    return analysis, scores, candidates
+
+
+def _preliminary_proof_reference(proof: dict[str, Any]) -> dict[str, str]:
+    target = proof.get("target_trade_date") if isinstance(proof, dict) else None
+    return _score_proof_reference(proof, target)
+
+
+def compact_preliminary_reconstruction(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Hoist one shared pit_reconstruction_provenance out of preliminary rows losslessly."""
+    try:
+        analysis, scores, candidates = _paired_preliminary_rows(payload)
+        if SCORE_RECONSTRUCTION_STORAGE_KEY in payload:
+            return None
+        decoder = json.JSONDecoder(object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
+        first = analysis[0].get("event_risk_detail")
+        start = _score_detail_span(first)
+        proof, proof_length = decoder.raw_decode(first[start:start + _SCORE_SHARED_PROOF_MAX_BYTES])
+        proof_json = first[start:start + proof_length]
+        proof_bytes = len(proof_json.encode("utf-8"))
+        if proof_bytes > _SCORE_SHARED_PROOF_MAX_BYTES:
+            return None
+        reference = _preliminary_proof_reference(proof)
+        canonical_proof = _canonical_bytes(proof)
+        if (len(scores) + len(candidates)) * _score_proof_container_slots(proof) > SNAPSHOT_MAX_CELLS:
+            return None
+
+        compact_analysis, compact_scores, compact_candidates = [], [], []
+        added = 0
+        for item, score in zip(analysis, scores):
+            detail = item.get("event_risk_detail")
+            if (
+                _RECONSTRUCTION_FIELD in item
+                or detail != score.get("event_risk_detail")
+                or _canonical_bytes(score.get(_RECONSTRUCTION_FIELD)) != canonical_proof
+                or any(score.get(key) != value for key, value in reference.items())
+            ):
+                return None
+            pos = _score_detail_span(detail)
+            if not detail.startswith(proof_json, pos):
+                return None
+            prefix, suffix = detail[:pos], detail[pos + len(proof_json):]
+            added += _score_rehydration_text_bytes(prefix, suffix, proof_bytes)
+            if added > _SCORE_REHYDRATION_TEXT_MAX_BYTES:
+                return None
+            _validate_score_fragments(prefix, suffix, decoder=decoder, reference=reference)
+            compact_analysis.append({**item, "event_risk_detail": [prefix, suffix]})
+            compact_scores.append({
+                key: value for key, value in score.items()
+                if key not in ("event_risk_detail", _RECONSTRUCTION_FIELD)
+            })
+        for cand in candidates:
+            detail = cand.get("event_risk_detail")
+            if (
+                _canonical_bytes(cand.get(_RECONSTRUCTION_FIELD)) != canonical_proof
+                or any(cand.get(key) != value for key, value in reference.items())
+            ):
+                return None
+            pos = _score_detail_span(detail)
+            if not detail.startswith(proof_json, pos):
+                return None
+            prefix, suffix = detail[:pos], detail[pos + len(proof_json):]
+            _validate_score_fragments(prefix, suffix, decoder=decoder, reference=reference)
+            compact_candidates.append({
+                **{k: v for k, v in cand.items() if k != _RECONSTRUCTION_FIELD},
+                "event_risk_detail": [prefix, suffix],
+            })
+        return {
+            **payload,
+            SCORE_RECONSTRUCTION_STORAGE_KEY: {"schema": _SCORE_RECONSTRUCTION_SCHEMA, "provenance_json": proof_json},
+            "analysis_rows": compact_analysis,
+            "scored_rows": compact_scores,
+            "candidate_rows": compact_candidates,
+        }
+    except (TypeError, ValueError, OverflowError, RecursionError, UnicodeError):
+        return None
+
+
+def expand_preliminary_reconstruction(payload: dict[str, Any]) -> dict[str, Any]:
+    """Validate compact preliminary storage and recover the exact original logical rows."""
+    try:
+        analysis, scores, candidates = _paired_preliminary_rows(payload)
+        shared = payload.get(SCORE_RECONSTRUCTION_STORAGE_KEY)
+        if (
+            type(shared) is not dict or set(shared) != {"schema", "provenance_json"}
+            or shared["schema"] != _SCORE_RECONSTRUCTION_SCHEMA
+            or type(shared["provenance_json"]) is not str
+        ):
+            raise ValueError("preliminary reconstruction storage shape differs")
+        proof_json = shared["provenance_json"]
+        if not proof_json.startswith("{") or not proof_json.endswith("}") or _RECONSTRUCTION_MARKER in proof_json:
+            raise ValueError("preliminary reconstruction shared proof boundary differs")
+        proof_bytes = len(proof_json.encode("utf-8"))
+        if proof_bytes > _SCORE_SHARED_PROOF_MAX_BYTES:
+            raise ValueError("preliminary reconstruction shared proof exceeds contract")
+        decoder = json.JSONDecoder(object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
+        proof = decoder.decode(proof_json)
+        reference = _preliminary_proof_reference(proof)
+        if (len(scores) + len(candidates)) * _score_proof_container_slots(proof) > SNAPSHOT_MAX_CELLS:
+            raise ValueError("preliminary reconstruction repeated proof cells exceed contract")
+        canonical_proof = _canonical_bytes(proof)
+        normalized_proof = json.loads(canonical_proof)
+        added = 0
+        expanded_analysis, expanded_scores, expanded_candidates = [], [], []
+        for item, score in zip(analysis, scores):
+            fragments = item.get("event_risk_detail")
+            if (
+                type(fragments) is not list or len(fragments) != 2
+                or any(type(fragment) is not str for fragment in fragments)
+                or _RECONSTRUCTION_FIELD in item
+                or "event_risk_detail" in score or _RECONSTRUCTION_FIELD in score
+                or any(score.get(key) != value for key, value in reference.items())
+            ):
+                raise ValueError("preliminary reconstruction fragments or reference differ")
+            added += _score_rehydration_text_bytes(*fragments, proof_bytes)
+            if added > _SCORE_REHYDRATION_TEXT_MAX_BYTES:
+                raise ValueError("preliminary reconstruction rehydrated size exceeds contract")
+            _validate_score_fragments(*fragments, decoder=decoder, reference=reference)
+            prefix, suffix = fragments
+            detail = prefix + proof_json + suffix
+            expanded_analysis.append({**item, "event_risk_detail": detail})
+            expanded_scores.append({**score, "event_risk_detail": detail, _RECONSTRUCTION_FIELD: deepcopy(normalized_proof)})
+        for cand in candidates:
+            fragments = cand.get("event_risk_detail")
+            if (
+                type(fragments) is not list or len(fragments) != 2
+                or any(type(fragment) is not str for fragment in fragments)
+                or _RECONSTRUCTION_FIELD in cand
+                or any(cand.get(key) != value for key, value in reference.items())
+            ):
+                raise ValueError("preliminary reconstruction candidate fragments differ")
+            _validate_score_fragments(*fragments, decoder=decoder, reference=reference)
+            prefix, suffix = fragments
+            detail = prefix + proof_json + suffix
+            expanded_candidates.append({**cand, "event_risk_detail": detail, _RECONSTRUCTION_FIELD: deepcopy(normalized_proof)})
+        return {
+            **{key: value for key, value in payload.items() if key != SCORE_RECONSTRUCTION_STORAGE_KEY},
+            "analysis_rows": expanded_analysis,
+            "scored_rows": expanded_scores,
+            "candidate_rows": expanded_candidates,
+        }
+    except (TypeError, OverflowError, RecursionError, UnicodeError) as exc:
+        raise ValueError("preliminary reconstruction stored JSON is invalid") from exc
