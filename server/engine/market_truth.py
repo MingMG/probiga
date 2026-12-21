@@ -12,7 +12,7 @@ Also absorbs the V2 market-state transition helper formerly in ``market_state_v2
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time as datetime_time, timedelta
 import hashlib
 import json
 import math
@@ -1076,15 +1076,168 @@ def evaluate_no_trade_gate(
 # Database collectors (Read-only queries on authoritative base tables)
 # ---------------------------------------------------------------------------
 
-def resolve_latest_trade_date(engine: Engine, requested_date: str | None = None) -> str:
+def is_post_close_trade_date_ready(
+    engine: Engine,
+    trade_date: str,
+    *,
+    now: datetime | None = None,
+) -> tuple[bool, str]:
+    """Hard gate: refuse generating/persisting post_close truth/pool before 15:00 close or without daily kline."""
+    td = str(trade_date or "").strip()[:10]
+    if not td:
+        return False, "empty_trade_date"
+    current = now or _now_shanghai()
+    if current.tzinfo is not None:
+        current = current.astimezone(SHANGHAI).replace(tzinfo=None)
+    today_str = current.date().isoformat()
+    if td > today_str:
+        return False, "future_trade_date"
+    if td == today_str and current.time() < datetime_time(15, 0):
+        return False, "before_market_close_1500"
+    try:
+        with engine.connect() as conn:
+            cnt = conn.execute(
+                text(
+                    "SELECT COUNT(*) FROM sm_stock_kline "
+                    "WHERE k_type = 1 AND adjust_type = 0 AND trade_date = :d"
+                ),
+                {"d": td},
+            ).scalar()
+        if int(cnt or 0) <= 0:
+            return False, "no_closed_daily_kline"
+    except Exception:
+        return False, "kline_check_unavailable"
+    return True, "ok"
+
+
+def overlay_live_quotes_on_items(
+    engine: Engine,
+    items: Sequence[dict[str, Any]],
+    *,
+    pool_trade_date: str = "",
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Overlay real-time ``sm_stock_current`` quotes onto pool/cockpit candidate items during trading hours.
+
+    Always preserves ``signal_close`` and ``signal_change_pct`` from the pick date, while
+    binding ``price``/``close``/``change_pct`` to ``live_price``/``live_change_pct`` whenever
+    ``sm_stock_current`` has a fresher intraday quote (e.g., today >= 09:15 > pool_trade_date).
+    """
+    pool_td = str(pool_trade_date or "").strip()[:10]
+    codes = sorted({
+        str(it.get("stock_code") or "").strip().zfill(6)
+        for it in items
+        if isinstance(it, dict) and str(it.get("stock_code") or "").strip()
+    })
+    live_map: dict[str, dict[str, Any]] = {}
+    if codes:
+        ph = ",".join(f":lc{i}" for i in range(len(codes)))
+        try:
+            with engine.connect() as conn:
+                rows = conn.execute(
+                    text(
+                        f"SELECT stock_code, price, change_pct, snapshot_at "
+                        f"FROM sm_stock_current "
+                        f"WHERE price > 0 AND stock_code IN ({ph})"
+                    ),
+                    {f"lc{i}": c for i, c in enumerate(codes)},
+                ).fetchall()
+            current = now or _now_shanghai()
+            if current.tzinfo is not None:
+                current = current.astimezone(SHANGHAI).replace(tzinfo=None)
+            today_str = current.date().isoformat()
+            is_intraday_now = datetime_time(9, 15) <= current.time() < datetime_time(15, 5)
+            for sc, px, chg, snap_at in rows:
+                cs = str(sc or "").strip().zfill(6)
+                snap_str = str(snap_at or "").strip()[:19]
+                snap_d = snap_str[:10]
+                snap_t = snap_str[11:19]
+                if not snap_d or px is None:
+                    continue
+                is_fresher = bool(
+                    (pool_td and snap_d > pool_td and (not snap_t or snap_t >= "09:15:00"))
+                    or (pool_td and snap_d == pool_td and snap_d == today_str and is_intraday_now)
+                    or (not pool_td and snap_d == today_str and (not snap_t or snap_t >= "09:15:00"))
+                )
+                if not is_fresher:
+                    continue
+                prev = live_map.get(cs)
+                if prev is None or snap_str > str(prev.get("snapshot_at") or ""):
+                    live_map[cs] = {
+                        "price": round(float(px), 2),
+                        "change_pct": round(float(chg), 2) if chg is not None else None,
+                        "snapshot_at": snap_str,
+                    }
+        except Exception:
+            live_map = {}
+
+    latest_snap = ""
+    live_count = 0
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        cs = str(it.get("stock_code") or "").strip().zfill(6)
+        # Preserve original pick-date close & change_pct before applying live overlay
+        if "signal_close" not in it:
+            orig_px = it.get("close") if it.get("close") is not None else it.get("price")
+            it["signal_close"] = round(float(orig_px), 2) if orig_px is not None else None
+        if "signal_change_pct" not in it:
+            orig_chg = it.get("change_pct")
+            it["signal_change_pct"] = round(float(orig_chg), 2) if orig_chg is not None else None
+        q = live_map.get(cs)
+        if q:
+            it["live_price"] = q["price"]
+            it["live_change_pct"] = q["change_pct"]
+            it["live_snapshot_at"] = q["snapshot_at"]
+            it["quote_is_live"] = True
+            it["price"] = q["price"]
+            it["close"] = q["price"]
+            if q["change_pct"] is not None:
+                it["change_pct"] = q["change_pct"]
+            live_count += 1
+            if q["snapshot_at"] > latest_snap:
+                latest_snap = q["snapshot_at"]
+        else:
+            it["live_price"] = None
+            it["live_change_pct"] = None
+            it["live_snapshot_at"] = None
+            it["quote_is_live"] = False
+
+    return {
+        "quote_is_live": live_count > 0,
+        "live_snapshot_at": latest_snap or None,
+        "live_count": live_count,
+    }
+
+
+def resolve_latest_trade_date(
+    engine: Engine,
+    requested_date: str | None = None,
+    *,
+    now: datetime | None = None,
+) -> str:
+    current = now or _now_shanghai()
+    if current.tzinfo is not None:
+        current = current.astimezone(SHANGHAI).replace(tzinfo=None)
+    today_str = current.date().isoformat()
+    before_close = current.time() < datetime_time(15, 0)
+
     if requested_date:
-        return str(requested_date).strip()[:10]
+        req_d = str(requested_date).strip()[:10]
+        # Never allow today before 15:00 close (or future date) to trigger a bogus post_close build!
+        if req_d > today_str or (req_d == today_str and before_close):
+            pass  # fall through to latest closed kline date strictly < today_str
+        else:
+            return req_d
+
+    comparator = "<" if before_close else "<="
     with engine.connect() as conn:
         d = conn.execute(
             text(
-                "SELECT MAX(trade_date) FROM sm_stock_kline "
-                "WHERE k_type = 1 AND adjust_type = 0"
-            )
+                f"SELECT MAX(trade_date) FROM sm_stock_kline "
+                f"WHERE k_type = 1 AND adjust_type = 0 AND trade_date {comparator} :today"
+            ),
+            {"today": today_str},
         ).scalar()
     return str(d)[:10] if d else ""
 
@@ -1827,6 +1980,14 @@ def build_market_truth_snapshot(
             "trade_date": "",
             "reason": "no_kline_data",
         }
+    ready, block_reason = is_post_close_trade_date_ready(engine, td)
+    if not ready:
+        return {
+            "schema": SCHEMA,
+            "status": "UNAVAILABLE",
+            "trade_date": td,
+            "reason": block_reason,
+        }
 
     history_doc = _kv_read(engine, TRUTH_DAILY_KEY) or {"schema": SCHEMA, "by_date": {}}
     by_date: dict[str, dict[str, Any]] = dict(history_doc.get("by_date") or {})
@@ -1919,16 +2080,39 @@ def build_market_truth_snapshot(
 
 
 def load_market_truth(engine: Engine, trade_date: str | None = None, *, auto_build: bool = True) -> dict[str, Any]:
-    """Read persisted MarketTruthSnapshot (<5ms) or build on demand."""
-    if not trade_date:
+    """Read persisted MarketTruthSnapshot (<5ms) or build on demand (blocks unclosed pre-15:00 today)."""
+    current = _now_shanghai()
+    today_str = current.date().isoformat()
+    before_close = current.time() < datetime_time(15, 0)
+
+    def _is_valid_closed_entry(doc: Any) -> bool:
+        if not isinstance(doc, dict) or doc.get("status") != "READY":
+            return False
+        d = str(doc.get("trade_date") or "")[:10]
+        if not d:
+            return False
+        if d > today_str or (d == today_str and before_close):
+            return False
+        return True
+
+    req_d = str(trade_date or "").strip()[:10]
+    if req_d and (req_d > today_str or (req_d == today_str and before_close)):
+        req_d = ""  # Fall back to latest valid closed session instead of unclosed today
+
+    if not req_d:
         latest = _kv_read(engine, TRUTH_LATEST_KEY)
-        if latest and latest.get("status") == "READY":
+        if _is_valid_closed_entry(latest):
             return latest
+        hist = _kv_read(engine, TRUTH_DAILY_KEY) or {}
+        by_date = hist.get("by_date") or {}
+        for d in sorted(by_date, reverse=True):
+            if _is_valid_closed_entry(by_date.get(d)):
+                return by_date[d]
     else:
         hist = _kv_read(engine, TRUTH_DAILY_KEY) or {}
-        hit = (hist.get("by_date") or {}).get(str(trade_date)[:10])
-        if hit and hit.get("status") == "READY":
+        hit = (hist.get("by_date") or {}).get(req_d)
+        if _is_valid_closed_entry(hit):
             return hit
     if auto_build:
-        return build_market_truth_snapshot(engine, trade_date=trade_date, persist=True)
-    return {"schema": SCHEMA, "status": "UNAVAILABLE", "trade_date": str(trade_date or "")}
+        return build_market_truth_snapshot(engine, trade_date=req_d or None, persist=True)
+    return {"schema": SCHEMA, "status": "UNAVAILABLE", "trade_date": req_d}

@@ -304,6 +304,11 @@ CRITICAL_CRON_CATCHUP_TASK_TYPES.update(
         "stock_dividend_eastmoney",
         "sync_concept_ths",
         "news_daily",
+        "recommend_premarket_refresh",
+        "battle_chain_auction",
+        "battle_chain_review",
+        "battle_chain_weekly",
+        "zhukuang_funnel_daily",
         "daily_review",
         "daily_pool",
         "evening_review",
@@ -372,6 +377,11 @@ CRITICAL_CRON_CATCHUP_WINDOWS_SECONDS = {
     "stock_dividend_eastmoney": 6 * 60 * 60,
     "sync_concept_ths": 18 * 60 * 60,
     "news_daily": EARLY_BRIEFING_CRON_CATCHUP_WINDOW_SECONDS,
+    "recommend_premarket_refresh": 55 * 60,
+    "battle_chain_auction": 15 * 60,
+    "battle_chain_review": USER_DELIVERY_CRON_CATCHUP_WINDOW_SECONDS,
+    "battle_chain_weekly": USER_DELIVERY_CRON_CATCHUP_WINDOW_SECONDS,
+    "zhukuang_funnel_daily": USER_DELIVERY_CRON_CATCHUP_WINDOW_SECONDS,
     "daily_review": USER_DELIVERY_CRON_CATCHUP_WINDOW_SECONDS,
     "daily_pool": USER_DELIVERY_CRON_CATCHUP_WINDOW_SECONDS,
     "evening_review": USER_DELIVERY_CRON_CATCHUP_WINDOW_SECONDS,
@@ -757,6 +767,11 @@ USER_DELIVERY_LANE_TASK_TYPES = {
     "daily_data_closeout_repair",
     "daily_data_closeout_verify",
     "news_daily",
+    "recommend_premarket_refresh",
+    "battle_chain_auction",
+    "battle_chain_review",
+    "battle_chain_weekly",
+    "zhukuang_funnel_daily",
     "daily_review",
     "daily_pool",
     "evening_review",
@@ -5214,6 +5229,13 @@ def _task_timeout_minutes(
         return max(1, DEFAULT_TASK_TIMEOUT_MINUTES)
     if _is_formal_initial_analysis(row):
         return max(1, LONG_TASK_TIMEOUT_MINUTES)
+    if (
+        task_type == "analysis_fast"
+        and str(row.get("_trigger_source") or "").strip().lower() == "release_catchup"
+    ):
+        # Bound release_catchup analysis_fast runs so a broken catch-up cannot
+        # hold the exclusive lane into the morning 08:30/08:45/09:26 window.
+        return 60
     # Other selection tasks retain their existing ownership and lease policy.
     if task_type in UNLIMITED_SELECTION_TASK_TYPES or task_type in DAILY_RESULT_RECOVERY_TASK_TYPES:
         return None
@@ -11172,6 +11194,10 @@ def _owns_pending_pool_publication(task_type: str, task_id: int, run_uid: str) -
     )
 
 
+_PENDING_TERMINAL_RELEASE_SECONDS = 900.0
+_pending_terminal_first_seen: dict[str, float] = {}
+
+
 def _retry_pending_terminal_writes(engine) -> None:
     global _last_terminal_retry
     now = time.monotonic()
@@ -11239,6 +11265,7 @@ def _retry_pending_terminal_writes(engine) -> None:
                 else:
                     continue
         task_type = str(values.get("task_type") or "")
+        first_seen = _pending_terminal_first_seen.setdefault(run_uid, now)
         try:
             _task_history_finish(engine, run_uid,
                 **{key: value for key, value in values.items() if key != "_durable"})
@@ -11253,6 +11280,24 @@ def _retry_pending_terminal_writes(engine) -> None:
         owner_to_stop = None
         with _running_lock:
             retained = _pending_terminal_writes.get(run_uid)
+            # Hard deadline: never let a permanently failing pending terminal write hold
+            # the exclusive lane (blocking 08:30/08:45/09:26 morning tasks) for hours!
+            pending_expired = bool(
+                retained is not None
+                and task_type in {"analysis_fast", "strategy_governance_daily"}
+                and (now - first_seen) >= _PENDING_TERMINAL_RELEASE_SECONDS
+            )
+            if pending_expired:
+                _pending_terminal_writes.pop(run_uid, None)
+                retained = None
+                logger.error(
+                    "Force-releasing exclusive lane after %.0fs stuck pending terminal write: task_type=%s run_uid=%s",
+                    now - first_seen,
+                    task_type,
+                    run_uid,
+                )
+            if retained is None:
+                _pending_terminal_first_seen.pop(run_uid, None)
             if run_uid in _terminal_worker_exited:
                 for task_id, uid in tuple(_running_history_uids.items()):
                     if uid != run_uid:

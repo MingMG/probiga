@@ -411,8 +411,9 @@
                         '<div style="font-size:11px;color:#64748b;margin-bottom:6px">' + esc(lNote) + '</div>' +
                         (lItems.length ? lItems.map(function (it) {
                             var aTone = it.auction_status === 'UNFILLABLE_SKIP' || it.auction_status === 'REJECT_WEAK' ? 'danger' : (it.auction_status === 'EXECUTABLE' ? 'safe' : 'neutral');
+                            var qSub = it.quote_is_live ? (' <span style="font-size:10px;color:#2563eb">[实时 ' + esc(String(it.live_snapshot_at || '').slice(11, 16)) + ']</span>') : ' <span style="font-size:10px;color:#94a3b8">[选股日收]</span>';
                             return '<div style="border-top:1px dashed #e2e8f0;padding:5px 0">' +
-                                stockLink(it.stock_code, it.stock_name) + ' ' + fmtPct(it.change_pct) + ' ' + badge(it.auction_status || '待竞价', aTone) +
+                                stockLink(it.stock_code, it.stock_name) + ' <b>' + fmtNum(it.live_price != null ? it.live_price : it.close) + '</b> ' + fmtPct(it.live_change_pct != null ? it.live_change_pct : it.change_pct) + qSub + ' ' + badge(it.auction_status || '待竞价', aTone) +
                                 '<div style="color:#475569;font-size:11px">' + esc(it.role) + ' · 禁追 ' + fmtNum(it.no_chase_price) + ' · 止损 ' + fmtNum(it.hard_stop_price) + '</div></div>';
                         }).join('') : '<div style="color:#94a3b8;font-size:11.5px">当前空池</div>') +
                         '</div>';
@@ -534,7 +535,7 @@
                 lmBlocked.map(function (b) { return esc(b.stock_code + ' ' + b.stock_name) + '（' + esc((b.reasons || []).join('；')) + '）'; }).join(' ｜ ') + '</div>' : '') +
             '<h3 style="margin:0 0 10px;font-size:16px">轨道 A：实盘冠军主线身位龙（2年实证：胜率 52.1% / 笔均 +0.57% · 严守隔日不板即兑现，禁拿3天）</h3>' +
             '<div style="overflow-x:auto;margin-bottom:16px"><table style="width:100%;border-collapse:collapse"><thead><tr>' +
-            '<th style="' + thStyle + '">股票 / 行业</th><th style="' + thStyle + '">身位角色</th><th style="' + thStyle + '">收盘 / 成交 / 换手</th><th style="' + thStyle + '">ATR建议仓</th><th style="' + thStyle + '">09:26 竞价灯</th><th style="' + thStyle + '">触发与卖点铁律</th>' +
+            '<th style="' + thStyle + '">股票 / 行业</th><th style="' + thStyle + '">身位角色</th><th style="' + thStyle + '">现价 / 涨跌 / 成交</th><th style="' + thStyle + '">ATR建议仓</th><th style="' + thStyle + '">09:26 竞价灯</th><th style="' + thStyle + '">触发与卖点铁律</th>' +
             '</tr></thead><tbody>' +
             (dragons.length ? dragons.map(function (x) {
                 var lt = x.auction_light || {}, atr = x.atr_sizing || {};
@@ -542,9 +543,12 @@
                     return ' <span style="display:inline-block;padding:1px 5px;border-radius:4px;background:#fef2f2;border:1px solid #fecaca;color:#b91c1c;font-size:10.5px;font-weight:700" title="命中AI新闻催化主线">🔥 ' + esc((th.rank_tier || '') + (th.score ? ' ' + th.score : '') + ' ' + String(th.name || '').slice(0, 10)) + '</span>';
                 }).join('');
                 var tags = (x.in_mainline ? ' <span style="color:#b91c1c;font-weight:700">[主线]</span>' : '') + (x.crowding_overheated ? ' <span style="color:#b91c1c">[拥挤刹车]</span>' : '') + aiTags;
+                var dPx = x.live_price != null ? x.live_price : x.close;
+                var dChg = x.live_change_pct != null ? x.live_change_pct : x.change_pct;
+                var dTag = x.quote_is_live ? ('实时 ' + String(x.live_snapshot_at || '').slice(11, 16)) : '选股日收';
                 return '<tr><td style="' + tdStyle + '">' + stockLink(x.stock_code, x.stock_name) + '<br><span style="font-size:11px;color:#64748b">' + esc(x.industry) + '</span>' + tags + '</td>' +
                     '<td style="' + tdStyle + '"><b>' + esc(x.role) + '</b></td>' +
-                    '<td style="' + tdStyle + '"><b>' + fmtNum(x.close) + '</b> (' + fmtPct(x.change_pct) + ')<br><span style="color:#64748b">' + fmtNum(x.amount_yi, 1) + '亿 · 换' + fmtNum(x.turnover_pct, 1) + '%</span></td>' +
+                    '<td style="' + tdStyle + '"><b>' + fmtNum(dPx) + '</b> (' + fmtPct(dChg) + ') <span style="font-size:10px;color:' + (x.quote_is_live ? '#2563eb' : '#94a3b8') + '">' + esc(dTag) + '</span><br><span style="color:#64748b">' + fmtNum(x.amount_yi, 1) + '亿 · 换' + fmtNum(x.turnover_pct, 1) + '%</span></td>' +
                     '<td style="' + tdStyle + ';white-space:nowrap"><b style="color:#1d4ed8">≤' + fmtNum(atr.rec_pos_pct, 1) + '%</b><br><span style="font-size:11px;color:#64748b">ATR ' + fmtNum(atr.atr_pct, 1) + '%</span></td>' +
                     '<td style="' + tdStyle + '">' + badge(lt.label || '待竞价', lt.tone || 'neutral') + '</td>' +
                     '<td style="' + tdStyle + '">' + esc(x.trigger) + '<br><span style="color:#b91c1c;font-size:11.5px">' + esc(x.stop_rule) + '</span>' +
@@ -553,7 +557,7 @@
             '</tbody></table></div>' +
             '<h3 style="margin:0 0 10px;font-size:16px">轨道 B：2年实证正收益 · 全天候双引擎（A1 低波强趋势 / A2 冰点反攻 · +30.5% / 回撤 -9.2%）</h3>' +
             '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse"><thead><tr>' +
-            '<th style="' + thStyle + '">股票 / 行业 / 引擎</th><th style="' + thStyle + '">收盘 / 涨跌</th><th style="' + thStyle + '">成交额 / 量比 / 20日涨</th><th style="' + thStyle + '">ATR建议仓</th><th style="' + thStyle + '">09:26 竞价灯</th><th style="' + thStyle + '">入场与止盈止损</th>' +
+            '<th style="' + thStyle + '">股票 / 行业 / 引擎</th><th style="' + thStyle + '">现价 / 涨跌</th><th style="' + thStyle + '">成交额 / 量比 / 20日涨</th><th style="' + thStyle + '">ATR建议仓</th><th style="' + thStyle + '">09:26 竞价灯</th><th style="' + thStyle + '">入场与止盈止损</th>' +
             '</tr></thead><tbody>' +
             (pullbacks.length ? pullbacks.map(function (x) {
                 var lt = x.auction_light || {}, atr = x.atr_sizing || {};
@@ -561,8 +565,11 @@
                     return ' <span style="display:inline-block;padding:1px 5px;border-radius:4px;background:#fef2f2;border:1px solid #fecaca;color:#b91c1c;font-size:10.5px;font-weight:700" title="命中AI新闻催化主线">🔥 ' + esc((th.rank_tier || '') + (th.score ? ' ' + th.score : '') + ' ' + String(th.name || '').slice(0, 10)) + '</span>';
                 }).join('');
                 var tags = (x.in_mainline ? ' <span style="color:#b91c1c;font-weight:700">[主线]</span>' : '') + (x.crowding_overheated ? ' <span style="color:#b91c1c">[拥挤刹车]</span>' : '') + aiTags;
+                var pPx = x.live_price != null ? x.live_price : x.close;
+                var pChg = x.live_change_pct != null ? x.live_change_pct : x.change_pct;
+                var pTag = x.quote_is_live ? ('实时 ' + String(x.live_snapshot_at || '').slice(11, 16)) : '选股日收';
                 return '<tr><td style="' + tdStyle + '">' + stockLink(x.stock_code, x.stock_name) + '<br><span style="font-size:11px;color:#64748b">' + esc(x.industry) + (x.engine_label ? ' · ' + esc(x.engine_label) : '') + '</span>' + tags + '</td>' +
-                    '<td style="' + tdStyle + '"><b>' + fmtNum(x.close) + '</b><br>' + fmtPct(x.change_pct) + '</td>' +
+                    '<td style="' + tdStyle + '"><b>' + fmtNum(pPx) + '</b><br>' + fmtPct(pChg) + '<br><span style="font-size:10px;color:' + (x.quote_is_live ? '#2563eb' : '#94a3b8') + '">' + esc(pTag) + '</span></td>' +
                     '<td style="' + tdStyle + '">' + fmtNum(x.amount_yi, 1) + '亿 · <b>' + (x.vol_ratio_5d == null ? '—' : fmtNum(x.vol_ratio_5d) + 'x') + '</b><br><span style="color:#64748b">20日 ' + fmtPct(x.chg_20d_pct) + '</span></td>' +
                     '<td style="' + tdStyle + ';white-space:nowrap"><b style="color:#1d4ed8">≤' + fmtNum(atr.rec_pos_pct, 1) + '%</b><br><span style="font-size:11px;color:#64748b">ATR ' + fmtNum(atr.atr_pct, 1) + '%</span></td>' +
                     '<td style="' + tdStyle + '">' + badge(lt.label || '待竞价', lt.tone || 'neutral') + '</td>' +

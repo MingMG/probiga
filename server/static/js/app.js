@@ -14182,7 +14182,7 @@
         h += '<table class="data-table" style="width:100%;">';
         h += '<thead><tr>';
         h += '<th style="width:40px;">序号</th>';
-        h += '<th>代码</th><th>名称</th>';
+        h += '<th>代码</th><th>名称</th><th>现价/涨跌</th>';
         if (hasNewFormat) {
             h += '<th>策略</th><th>状态</th><th>评级</th><th>交易分</th><th>质量</th><th>买点</th><th>空间</th><th>盈亏比</th><th>板块</th><th>证据</th><th>复盘</th><th>拥挤</th><th>可信</th><th>筹码</th><th>买入区间</th><th>止损</th><th>止盈</th><th>仓位</th><th>超短</th><th>波段</th><th>主升</th><th>持有</th><th>主升信号</th><th>趋势止损</th>';
         }
@@ -14223,6 +14223,18 @@
             h += '<td style="text-align:center;color:#888;">' + (i + 1) + '</td>';
             h += '<td style="font-family:monospace;font-weight:600;">' + r.stock_code + '</td>';
             h += '<td>' + (r.short_name || '-') + '</td>';
+            var dispPx = r.live_price != null ? r.live_price : (r.price != null ? r.price : r.close);
+            var dispChg = r.live_change_pct != null ? r.live_change_pct : r.change_pct;
+            var chgNum = dispChg != null && dispChg !== '' && !isNaN(dispChg) ? Number(dispChg) : null;
+            var chgCol = chgNum == null ? '#64748b' : (chgNum > 0 ? '#dc2626' : (chgNum < 0 ? '#16a34a' : '#475569'));
+            var chgStr = chgNum == null ? '-' : ((chgNum > 0 ? '+' : '') + chgNum.toFixed(2) + '%');
+            var quoteTag = r.quote_is_live
+                ? ('实时 ' + String(r.live_snapshot_at || '').slice(11, 16))
+                : ('选股日收盘');
+            var sigTip = r.signal_close != null
+                ? ('选股日(' + (r.pick_date || '') + ') 收 ' + recPrice(r.signal_close) + ' (' + (r.signal_change_pct != null ? (Number(r.signal_change_pct) >= 0 ? '+' : '') + Number(r.signal_change_pct).toFixed(2) + '%' : '-') + ')')
+                : '';
+            h += '<td style="text-align:right;font-family:monospace;white-space:nowrap;" title="' + escAttr(sigTip) + '"><div style="font-weight:800;color:' + chgCol + ';">' + recPrice(dispPx) + ' ' + chgStr + '</div><div style="font-size:10px;color:' + (r.quote_is_live ? '#2563eb' : '#94a3b8') + ';">' + safeText(quoteTag) + '</div></td>';
 
             if (hasNewFormat) {
                 var signalColor = recStatusColor(signalStatus);
