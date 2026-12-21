@@ -119,6 +119,7 @@ import threading as _threading
 
 _cache_lock = _threading.Lock()
 _cache_store: OrderedDict[str, tuple[float, object]] = OrderedDict()
+_recommended_cache_versions: dict[str, str] = {}
 _MARKET_SENTIMENT_LOCK_STRIPES = tuple(_threading.Lock() for _ in range(64))
 _job_lock = _threading.Lock()
 _job_running: dict[str, bool] = {
@@ -13973,13 +13974,25 @@ def recommended_stocks(
     # lookup.  Keeping it uncached also makes activation visible immediately
     # across API workers even though the legacy cache is process-local.
     cache_allowed = not exact_identity_requested and not explicit_trade_date
+    live_db_ver = ""
     if cache_allowed:
+        try:
+            from server.engine.market_truth import read_unified_db_version
+            live_db_ver = read_unified_db_version(get_engine())
+        except Exception:
+            live_db_ver = ""
         cached = _cache_get(
             cache_key,
             ttl_seconds=_trading_live_ttl_seconds(300, intraday_seconds=30),
         )
         if cached is not None:
-            return cached
+            with _cache_lock:
+                cached_ver = _recommended_cache_versions.get(cache_key)
+            if not live_db_ver or cached_ver is None or cached_ver == live_db_ver:
+                return cached
+            with _cache_lock:
+                _cache_store.pop(cache_key, None)
+                _recommended_cache_versions.pop(cache_key, None)
     try:
         if start_date or end_date:
             result = _recommended_stocks_v2(trade_date, strategy, signal_status, start_date, end_date)
@@ -13998,17 +14011,44 @@ def recommended_stocks(
             result = _recommended_stocks_v2(trade_date, strategy, signal_status)
         if isinstance(result, dict) and not (start_date or end_date) and not exact_identity_requested:
             try:
+                from server.common.battle_chain_delivery import build_cash_strategy, build_cool_off_guard
+                from server.engine.market_truth import (
+                    apply_effective_caps_to_execution_plan,
+                    apply_effective_caps_to_policy,
+                    load_market_truth,
+                    resolve_effective_position_caps,
+                )
                 from server.engine.strategy_four_lanes import load_action_pool
 
+                eng = get_engine()
                 req_td = str(trade_date or "").strip()[:10] or None
-                unified_pool = load_action_pool(get_engine(), trade_date=req_td, edition=edition)
+                unified_pool = load_action_pool(eng, trade_date=req_td, edition=edition)
                 if isinstance(unified_pool, dict) and unified_pool.get("status") == "READY":
-                    pol = unified_pool.get("action_policy") or {}
+                    raw_pol = dict(unified_pool.get("action_policy") or {})
+                    ext_gate = None
+                    try:
+                        mt_doc = load_market_truth(eng, trade_date=str(unified_pool.get("trade_date") or "") or None, auto_build=False)
+                        if isinstance(mt_doc, dict) and mt_doc.get("status") == "READY":
+                            ext_gate = mt_doc.get("external_gate")
+                    except Exception:
+                        ext_gate = None
+                    try:
+                        cool_off_guard = build_cool_off_guard(eng)
+                    except Exception:
+                        cool_off_guard = {"triggered": False, "cap_pct": None}
+                    pool_flat = list(unified_pool.get("flat_items") or [])
+                    effective_caps = resolve_effective_position_caps(
+                        raw_pol,
+                        external_gate=ext_gate,
+                        cool_off_guard=cool_off_guard,
+                        has_candidates=bool(pool_flat),
+                    )
+                    pol = apply_effective_caps_to_policy(raw_pol, effective_caps)
                     act_lvl = str(pol.get("action_level") or "LIGHT_TRIAL")
-                    pos_cap = int(pol.get("position_cap_pct") or 0)
-                    single_cap = int(pol.get("single_stock_cap_pct") or 0)
+                    pos_cap = int(effective_caps["effective_position_cap_pct"])
+                    single_cap = int(effective_caps["effective_single_cap_pct"])
                     unified_rows = []
-                    for it in unified_pool.get("flat_items") or []:
+                    for it in pool_flat:
                         lane_k = str(it.get("lane") or "short_term")
                         if strategy and strategy != "all" and lane_k != strategy:
                             continue
@@ -14021,6 +14061,7 @@ def recommended_stocks(
                         )
                         if signal_status and signal_status != "all" and sig_st != signal_status:
                             continue
+                        synced_ep = apply_effective_caps_to_execution_plan(it.get("execution_plan"), effective_caps)
                         unified_rows.append({
                             "stock_code": str(it.get("stock_code") or "").zfill(6),
                             "short_name": str(it.get("stock_name") or ""),
@@ -14053,17 +14094,19 @@ def recommended_stocks(
                             "risk_reward_ratio": it.get("risk_reward_ratio"),
                             "no_chase_price": it.get("no_chase_price"),
                             "invalidation_reason": it.get("invalidation_condition") or "",
-                            "recommend_status": "WATCH" if act_lvl == "WATCH_ONLY" else "ALLOW",
+                            "recommend_status": "WATCH" if (act_lvl == "WATCH_ONLY" or pos_cap <= 0) else "ALLOW",
                             "signal_status": sig_st,
                             "action_level": act_lvl,
                             "action_label": str(pol.get("action_label") or ""),
                             "position_cap_pct": pos_cap,
                             "single_stock_cap_pct": single_cap,
-                            "position_weight": 0.0 if act_lvl == "WATCH_ONLY" else round(min(float(single_cap), max(2.0, float(single_cap) * 0.85)), 2),
+                            "effective_position_cap_pct": pos_cap,
+                            "effective_single_cap_pct": single_cap,
+                            "position_weight": 0.0 if (act_lvl == "WATCH_ONLY" or single_cap <= 0) else round(min(float(single_cap), max(2.0, float(single_cap) * 0.85)), 2),
                             "reason": str(it.get("reason") or ""),
                             "volume_price_tag": str(it.get("volume_price_tag") or "量价均衡"),
                             "volume_price_features": dict(it.get("volume_price_features") or {}),
-                            "execution_plan": dict(it.get("execution_plan") or {}),
+                            "execution_plan": synced_ep,
                             "lifting_risk": dict(it.get("lifting_risk") or {"has_risk": False}),
                             "regulatory_anomaly_risk": dict(it.get("regulatory_anomaly_risk") or {"has_risk": False}),
                             "history_flaw_risk": dict(it.get("history_flaw_risk") or {"has_risk": False}),
@@ -14083,6 +14126,11 @@ def recommended_stocks(
                     result["stage"] = str(unified_pool.get("stage") or "PRE_AUCTION_WATCH")
                     result["data_cutoff_at"] = str(unified_pool.get("data_cutoff_at") or "")
                     result["action_policy"] = pol
+                    result["effective_position_cap_pct"] = pos_cap
+                    result["effective_single_cap_pct"] = single_cap
+                    result["cap_binding_source"] = effective_caps["binding_source"]
+                    result["cap_binding_label"] = effective_caps["binding_label"]
+                    result["effective_caps"] = effective_caps
                     result["active_styles"] = list(unified_pool.get("active_styles") or pol.get("active_styles") or [])
                     result["dormant_styles"] = list(unified_pool.get("dormant_styles") or pol.get("dormant_styles") or [])
                     result["style_switch_facts"] = unified_pool.get("style_switch_facts") or {}
@@ -14107,13 +14155,14 @@ def recommended_stocks(
                     })
                     result["freshness"] = freshness_obj
                     try:
-                        from server.common.battle_chain_delivery import build_cash_strategy, build_cool_off_guard
                         result["cash_strategy"] = build_cash_strategy(
-                            get_engine(),
-                            {"action_policy": pol, "style_switch_facts": result["style_switch_facts"]},
+                            eng,
+                            {"action_policy": pol, "style_switch_facts": result["style_switch_facts"], "external_gate": ext_gate},
                             unified_pool,
+                            effective_caps=effective_caps,
+                            cool_off_guard=cool_off_guard,
                         )
-                        result["cool_off_guard"] = build_cool_off_guard(get_engine())
+                        result["cool_off_guard"] = cool_off_guard
                     except Exception:
                         pass
                     result["available_editions"] = unified_pool.get("available_editions") or ["post_close"]
@@ -14132,6 +14181,9 @@ def recommended_stocks(
             and not result.get("error")
         ):
             _cache_set(cache_key, result)
+            if live_db_ver:
+                with _cache_lock:
+                    _recommended_cache_versions[cache_key] = live_db_ver
         return result
     except Exception as e:
         failure = {

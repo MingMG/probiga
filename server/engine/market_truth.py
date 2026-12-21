@@ -466,6 +466,177 @@ def _kv_write(engine: Engine, key: str, payload: Mapping[str, Any], *, updated_b
             )
 
 
+def resolve_effective_position_caps(
+    action_policy: Mapping[str, Any] | None = None,
+    *,
+    external_gate: Mapping[str, Any] | None = None,
+    cool_off_guard: Mapping[str, Any] | None = None,
+    has_candidates: bool | None = None,
+) -> dict[str, Any]:
+    """Single authoritative calculation of effective total & single-stock position caps.
+
+    Takes the strictest constraint across ``action_policy``, ``external_gate``,
+    ``cool_off_guard``, and empty-pool state so recommended-stocks, market-truth,
+    solo-cockpit, daily_playbook scenarios, cash_strategy, execution_plan, and
+    WeCom never emit conflicting numbers.
+    """
+    pol = dict(action_policy or {})
+    act_lvl = str(pol.get("action_level") or "LIGHT_TRIAL")
+    raw_pos = pol.get("raw_position_cap_pct")
+    if raw_pos is None:
+        raw_pos = pol.get("position_cap_pct")
+    base_pos = 0 if act_lvl == "WATCH_ONLY" else (int(raw_pos) if raw_pos is not None else 15)
+    raw_single = pol.get("raw_single_stock_cap_pct")
+    if raw_single is None:
+        raw_single = pol.get("single_stock_cap_pct")
+    base_single = 0 if act_lvl == "WATCH_ONLY" else (int(raw_single) if raw_single is not None else 5)
+    base_pos = max(0, min(100, base_pos))
+    base_single = max(0, min(base_pos, base_single)) if base_pos > 0 else 0
+
+    act_label = str(pol.get("action_label") or ("连续极端弱市只观察" if act_lvl == "WATCH_ONLY" else "情绪周期策略"))
+    act_reasons = [str(r) for r in (pol.get("reasons") or []) if r]
+    # Tuple: (cap_pct, single_cap_pct, tie_priority_lower_wins, source_key, label, reason)
+    constraints: list[tuple[int, int, int, str, str, str]] = [
+        (
+            base_pos,
+            base_single,
+            3,
+            "action_policy",
+            act_label,
+            "；".join(act_reasons[:2]) if act_reasons else f"按市场情绪周期策略（总仓 ≤{base_pos}%）",
+        )
+    ]
+
+    if isinstance(external_gate, Mapping) and external_gate:
+        worst_ext = _num(external_gate.get("worst_change_pct"))
+        major_bear = bool(external_gate.get("major_bearish_event"))
+        anti_nuc = bool(external_gate.get("anti_nuclear"))
+        ext_cap_raw = external_gate.get("cap_pct")
+        if ext_cap_raw is None and (anti_nuc or major_bear or (worst_ext is not None and worst_ext <= -2.5)):
+            ext_cap_raw = 15
+        if ext_cap_raw is not None:
+            ext_pos = max(0, min(100, int(ext_cap_raw)))
+            ext_single = 0 if ext_pos == 0 else min(base_single if base_single > 0 else 5, max(1, min(5, ext_pos // 2)))
+            ext_why = (
+                str(external_gate.get("advice") or "")
+                or f"外盘冲击（{external_gate.get('worst_name') or '外盘'} {worst_ext}%）"
+            )
+            constraints.append((ext_pos, ext_single, 2, "external_gate", "外盘门禁", ext_why))
+
+    if isinstance(cool_off_guard, Mapping) and bool(cool_off_guard.get("triggered")) and cool_off_guard.get("cap_pct") is not None:
+        c_pos = max(0, min(100, int(cool_off_guard["cap_pct"])))
+        c_single = 0 if c_pos == 0 else min(base_single if base_single > 0 else 5, max(1, c_pos // 2))
+        c_why = str(cool_off_guard.get("reason") or cool_off_guard.get("label") or "触发连亏/回撤冷静期刹车")
+        constraints.append((c_pos, c_single, 1, "cool_off_guard", "冷静期刹车", c_why))
+
+    if has_candidates is False:
+        constraints.append((0, 0, 0, "empty_pool", "空仓宁缺毋滥", "今日无通过硬及格线的标的"))
+
+    # Pick strictest total cap; on ties, prefer more urgent operational guard (lower tie_priority)
+    winner = min(constraints, key=lambda item: (item[0], item[2]))
+    eff_pos = winner[0]
+    eff_single = 0 if eff_pos == 0 else min(eff_pos, min(c[1] for c in constraints if c[0] == eff_pos or c[3] == winner[3]))
+    if eff_pos > 0 and eff_single <= 0:
+        eff_single = min(eff_pos, max(1, eff_pos // 2))
+    rec_cash = max(0, min(100, 100 - eff_pos))
+    probe_pct = 0.0 if eff_single <= 0 else round(eff_single * 0.5, 1)
+    add_pct = 0.0 if eff_single <= 0 else round(eff_single - probe_pct, 1)
+
+    return {
+        "effective_position_cap_pct": eff_pos,
+        "effective_single_cap_pct": eff_single,
+        "recommended_cash_pct": rec_cash,
+        "probe_tranche_pct": probe_pct,
+        "add_tranche_pct": add_pct,
+        "binding_source": winner[3],
+        "binding_label": winner[4],
+        "binding_reason": winner[5],
+        "raw_action_policy_cap_pct": base_pos,
+        "raw_single_cap_pct": base_single,
+    }
+
+
+def apply_effective_caps_to_policy(
+    action_policy: Mapping[str, Any] | None,
+    effective_caps: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Return a copy of ``action_policy`` synced to the single authoritative effective caps."""
+    pol = dict(action_policy or {})
+    if "raw_position_cap_pct" not in pol:
+        pol["raw_position_cap_pct"] = int(effective_caps.get("raw_action_policy_cap_pct") or 0)
+    if "raw_single_stock_cap_pct" not in pol:
+        pol["raw_single_stock_cap_pct"] = int(effective_caps.get("raw_single_cap_pct") or 0)
+    eff_pos = int(effective_caps.get("effective_position_cap_pct") or 0)
+    eff_single = int(effective_caps.get("effective_single_cap_pct") or 0)
+    pol["position_cap_pct"] = eff_pos
+    pol["single_stock_cap_pct"] = eff_single
+    pol["effective_position_cap_pct"] = eff_pos
+    pol["effective_single_cap_pct"] = eff_single
+    pol["cap_binding_source"] = str(effective_caps.get("binding_source") or "action_policy")
+    pol["cap_binding_label"] = str(effective_caps.get("binding_label") or "")
+    pol["cap_binding_reason"] = str(effective_caps.get("binding_reason") or "")
+    return pol
+
+
+def apply_effective_caps_to_execution_plan(
+    execution_plan: Mapping[str, Any] | None,
+    effective_caps: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Sync candidate execution_plan tranche percentages to the single authoritative effective cap."""
+    ep = dict(execution_plan or {})
+    eff_pos = int(effective_caps.get("effective_position_cap_pct") or 0)
+    eff_single = int(effective_caps.get("effective_single_cap_pct") or 0)
+    probe_pct = float(effective_caps.get("probe_tranche_pct") or 0.0)
+    add_pct = float(effective_caps.get("add_tranche_pct") or 0.0)
+    bind_lbl = str(effective_caps.get("binding_label") or "")
+    ep["effective_position_cap_pct"] = eff_pos
+    ep["effective_single_cap_pct"] = eff_single
+    ep["cap_binding_source"] = str(effective_caps.get("binding_source") or "action_policy")
+    ep["cap_binding_label"] = bind_lbl
+    ep["probe_tranche_pct"] = probe_pct
+    ep["add_tranche_pct"] = add_pct
+    if eff_single <= 0:
+        ep["add_tranche_rule"] = f"当前生效上限 0%（{bind_lbl or '空仓/只观察'}），暂不开新仓"
+    else:
+        bind_note = f"（{bind_lbl}封顶：总仓≤{eff_pos}%/单票≤{eff_single}%）" if bind_lbl else f"（总仓≤{eff_pos}%/单票≤{eff_single}%）"
+        ep["add_tranche_rule"] = (
+            f"分批建仓{bind_note}：底仓试错 50%({probe_pct}%)，"
+            f"次日走强确认符合剧本且站稳分时 VWAP 再加剩余 50%({add_pct}%)，走弱严禁补仓"
+        )
+    return ep
+
+
+UNIFIED_VERSION_KEYS: tuple[str, ...] = (
+    "_daily_action_pool",
+    "_daily_playbook_history",
+    "_market_truth_daily",
+    "_gj_qmt_snapshot",
+    "_gj_qmt_orders",
+)
+
+
+def read_unified_db_version(engine: Engine) -> str:
+    """Ultra-light DB version stamp across unified state keys to keep multi-worker caches in sync."""
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    "SELECT strategy_key, COALESCE(version, 0), COALESCE(updated_at, ''), "
+                    "LENGTH(COALESCE(config_json, '')) "
+                    "FROM st_strategy_center_config "
+                    "WHERE strategy_key IN ("
+                    "'_daily_action_pool','_daily_playbook_history','_market_truth_daily',"
+                    "'_gj_qmt_snapshot','_gj_qmt_orders') "
+                    "ORDER BY strategy_key"
+                )
+            ).fetchall()
+        if not rows:
+            return ""
+        return "|".join(f"{r[0]}:{r[1]}:{r[2]}:{r[3]}" for r in rows)
+    except Exception:
+        return ""
+
+
 def canonical_truth_hash(payload: Mapping[str, Any]) -> str:
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
