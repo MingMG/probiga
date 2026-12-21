@@ -2245,9 +2245,9 @@ controlled_guard_assert_unit_dropin_loaded() {
 controlled_guard_assert_unit_fenced() {
   local allowed_unit_file_states="$2"
   local active_state
-  local exec_main_exit_mono
   local exec_main_pid
   local main_pid
+  local tasks_current
   local unit="$1"
   local unit_file_state
   test "$(systemctl show -p LoadState --value "$unit")" = loaded || \
@@ -2265,17 +2265,18 @@ controlled_guard_assert_unit_fenced() {
   test "${main_pid:-0}" = 0 || \
     controlled_guard_fail "unit_main_pid_alive:$unit:$main_pid" || return 1
   if [ "${exec_main_pid:-0}" != 0 ]; then
-    # systemd retains historical ExecMainPID on stopped inactive units until GC;
-    # accept only when systemd recorded exit and the PID is absent from /proc.
-    exec_main_exit_mono="$(systemctl show -p ExecMainExitTimestampMonotonic --value "$unit" 2>/dev/null || true)"
-    case "${exec_main_exit_mono:-0}" in
-      ''|0|*[!0-9]*)
+    # systemd retains historical ExecMainPID on stopped/failed units until GC;
+    # accept only when the cgroup has zero live tasks and /proc/$pid is gone.
+    tasks_current="$(systemctl show -p TasksCurrent --value "$unit" 2>/dev/null || true)"
+    case "${tasks_current:-0}" in
+      ''|0|'[not set]'|18446744073709551615) ;;
+      *)
         controlled_guard_fail \
-          "unit_exec_main_pid_alive:$unit:$exec_main_pid" || return 1
+          "unit_exec_main_pid_alive:$unit:$exec_main_pid:tasks=$tasks_current" || return 1
         ;;
     esac
     test ! -d "/proc/$exec_main_pid" || controlled_guard_fail \
-      "unit_exec_main_pid_alive:$unit:$exec_main_pid" || return 1
+      "unit_exec_main_pid_alive:$unit:$exec_main_pid:proc" || return 1
   fi
   case ":$allowed_unit_file_states:" in
     *":$unit_file_state:"*) ;;
@@ -2292,6 +2293,7 @@ controlled_guard_normalize_unit_fenced() {
   local allowed_unit_file_states="$2"
   local exec_main_pid
   local main_pid
+  local tasks_current
   local unit="$1"
   local unit_file_state
   test "$(systemctl show -p LoadState --value "$unit")" = loaded || \
@@ -2317,8 +2319,18 @@ controlled_guard_normalize_unit_fenced() {
         controlled_guard_fail "unit_exec_main_pid:$unit" || return 1
       test "${main_pid:-0}" = 0 || \
         controlled_guard_fail "unit_main_pid_alive:$unit:$main_pid" || return 1
-      test "${exec_main_pid:-0}" = 0 || controlled_guard_fail \
-        "unit_exec_main_pid_alive:$unit:$exec_main_pid" || return 1
+      if [ "${exec_main_pid:-0}" != 0 ]; then
+        tasks_current="$(systemctl show -p TasksCurrent --value "$unit" 2>/dev/null || true)"
+        case "${tasks_current:-0}" in
+          ''|0|'[not set]'|18446744073709551615) ;;
+          *)
+            controlled_guard_fail \
+              "unit_exec_main_pid_alive:$unit:$exec_main_pid:tasks=$tasks_current" || return 1
+            ;;
+        esac
+        test ! -d "/proc/$exec_main_pid" || controlled_guard_fail \
+          "unit_exec_main_pid_alive:$unit:$exec_main_pid:proc" || return 1
+      fi
       systemctl stop "$unit" || \
         controlled_guard_fail "unit_stop_failed:$unit" || return 1
       systemctl reset-failed "$unit" || \

@@ -5758,28 +5758,35 @@ def test_guard_boundary_accepts_exited_historical_exec_main_pid(tmp_path: Path) 
     bodies = _shell_function_bodies(source)
     shell_functions = "".join(
         _function(name, bodies[name])
-        for name in ("controlled_guard_fail", "controlled_guard_assert_unit_fenced")
+        for name in (
+            "controlled_guard_fail",
+            "controlled_guard_assert_unit_fenced",
+            "controlled_guard_normalize_unit_fenced",
+        )
     )
     stderr_path = tmp_path / "stderr"
     harness = f"""
 set -u
-EXIT_MONO=0
+ACTIVE_STATE=failed
+TASKS_CURRENT=1
 systemctl() {{
   case "$*" in
+    'stop probiga-scheduler') return 0 ;;
+    'reset-failed probiga-scheduler') ACTIVE_STATE=inactive; return 0 ;;
     *'LoadState --value probiga-scheduler'*) printf 'loaded\n' ;;
-    *'ActiveState --value probiga-scheduler'*) printf 'inactive\n' ;;
+    *'ActiveState --value probiga-scheduler'*) printf '%s\n' "$ACTIVE_STATE" ;;
     *'UnitFileState --value probiga-scheduler'*) printf 'disabled\n' ;;
     *'-p MainPID --value probiga-scheduler'*) printf '0\n' ;;
     *'-p ExecMainPID --value probiga-scheduler'*) printf '4194300\n' ;;
-    *'-p ExecMainExitTimestampMonotonic --value probiga-scheduler'*) printf '%s\n' "$EXIT_MONO" ;;
+    *'-p TasksCurrent --value probiga-scheduler'*) printf '%s\n' "$TASKS_CURRENT" ;;
     *) printf '\n' ;;
   esac
 }}
 {shell_functions}
-if controlled_guard_assert_unit_fenced probiga-scheduler disabled \
+if controlled_guard_normalize_unit_fenced probiga-scheduler disabled \
     2> {stderr_path.as_posix()!r}; then exit 50; fi
-EXIT_MONO=681809967206
-controlled_guard_assert_unit_fenced probiga-scheduler disabled \
+TASKS_CURRENT='[not set]'
+controlled_guard_normalize_unit_fenced probiga-scheduler disabled \
     2>> {stderr_path.as_posix()!r} || exit 51
 """
     harness_path = tmp_path / "guard-exited-exec-main-pid-harness.sh"
@@ -5797,7 +5804,7 @@ controlled_guard_assert_unit_fenced probiga-scheduler disabled \
     reported = stderr_path.read_text(encoding="utf-8").splitlines()
     assert reported == [
         "database_writer_guard_boundary_failed="
-        "unit_exec_main_pid_alive:probiga-scheduler:4194300"
+        "unit_exec_main_pid_alive:probiga-scheduler:4194300:tasks=1"
     ]
 
 
