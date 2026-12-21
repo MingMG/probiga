@@ -31,17 +31,21 @@ from server.engine.solo_risk_guard import (
 _CACHE_TTL = 1800.0
 _DB_CACHE_KEY = "_solo_cockpit_cache"
 _CACHE_LOCK = threading.Lock()
-_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+# Maps cache_key -> (monotonic_ts, db_source_version, payload) so multi-worker caches never serve stale DB state
+_CACHE: dict[str, tuple[float, str, dict[str, Any]]] = {}
 _REFRESHING: set[str] = set()
 _LOG = logging.getLogger(__name__)
 
 
-def _db_cache_read(engine, cache_key: str) -> tuple[float, dict[str, Any]] | None:
+def _db_cache_read(engine, cache_key: str, *, expected_version: str = "") -> tuple[float, dict[str, Any]] | None:
     try:
         from server.engine.gj_live_broker import _kv_get
         with engine.connect() as conn:
             blob = _kv_get(conn, _DB_CACHE_KEY, None)
         if not isinstance(blob, dict) or not isinstance(blob.get("payload"), dict):
+            return None
+        blob_ver = str(blob.get("source_version") or "")
+        if expected_version and blob_ver != expected_version:
             return None
         payload = blob["payload"]
         blob_key = str(blob.get("cache_key") or "")
@@ -53,11 +57,16 @@ def _db_cache_read(engine, cache_key: str) -> tuple[float, dict[str, Any]] | Non
     return None
 
 
-def _db_cache_write(engine, cache_key: str, payload: dict[str, Any]) -> None:
+def _db_cache_write(engine, cache_key: str, payload: dict[str, Any], *, source_version: str = "") -> None:
     try:
         from server.engine.gj_live_broker import _kv_set
         with engine.begin() as conn:
-            _kv_set(conn, _DB_CACHE_KEY, {"cache_key": cache_key, "ts": time.time(), "payload": payload}, updated_by="solo_cache")
+            _kv_set(
+                conn,
+                _DB_CACHE_KEY,
+                {"cache_key": cache_key, "ts": time.time(), "source_version": source_version, "payload": payload},
+                updated_by="solo_cache",
+            )
     except Exception as exc:
         _LOG.warning("solo_cockpit db cache write failed: %s", exc)
 
@@ -309,31 +318,26 @@ def evaluate_auction_light(
 
 def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: bool = False) -> dict[str, Any]:
     """Build single-screen solo-trader cockpit strictly from the unified 4-lane chain (<1s cold, <50ms cached)."""
+    from server.engine.market_truth import read_unified_db_version
+
     cache_key = str(requested_date or "").strip()[:10] or "__LATEST__"
     now = time.monotonic()
+    live_ver = read_unified_db_version(engine)
     if not _force:
         with _CACHE_LOCK:
             hit = _CACHE.get(cache_key)
             if hit:
-                if (now - hit[0]) < _CACHE_TTL:
-                    return hit[1]
-                if cache_key not in _REFRESHING:
-                    _REFRESHING.add(cache_key)
-                    def _bg():
-                        try:
-                            build_solo_cockpit(engine, requested_date=requested_date, _force=True)
-                        except Exception:
-                            pass
-                        finally:
-                            with _CACHE_LOCK:
-                                _REFRESHING.discard(cache_key)
-                    threading.Thread(target=_bg, daemon=True).start()
-                return hit[1]
-        db_hit = _db_cache_read(engine, cache_key)
+                hit_ts, hit_ver, hit_payload = hit
+                if live_ver and hit_ver == live_ver and (now - hit_ts) < _CACHE_TTL:
+                    return hit_payload
+                if not live_ver and (now - hit_ts) < _CACHE_TTL:
+                    return hit_payload
+                _CACHE.pop(cache_key, None)
+        db_hit = _db_cache_read(engine, cache_key, expected_version=live_ver)
         if db_hit:
             db_ts, db_payload = db_hit
             with _CACHE_LOCK:
-                _CACHE[cache_key] = (now, db_payload)
+                _CACHE[cache_key] = (now, live_ver, db_payload)
                 if (time.time() - db_ts) >= _CACHE_TTL and cache_key not in _REFRESHING:
                     _REFRESHING.add(cache_key)
                     def _bg_db():
@@ -575,7 +579,8 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
                     cs.append(float(ar["close"] or 0))
         shadow_ledger = get_shadow_and_deviation_summary(conn, td, set(hold_map.keys()))
 
-    # Derive market block EXCLUSIVELY from MarketTruthSnapshot (single source of truth)
+    # Derive market block EXCLUSIVELY from MarketTruthSnapshot + unified effective_caps (single source of truth)
+    eff_caps = dict(unified_bundle.get("effective_caps") or {})
     total = int(mt_metrics.get("total_count") or 1)
     up_cnt = int(mt_metrics.get("up_count") or 0)
     down_cnt = int(mt_metrics.get("down_count") or 0)
@@ -583,18 +588,26 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
     limit_down = int(mt_metrics.get("limit_down_count") or 0)
     amt_yi = float(mt_metrics.get("total_amount_yi") or 0.0)
     breadth_pct = float(mt_metrics.get("up_coverage_pct") or 0.0)
-    pos_cap_pct = int(mt_policy.get("position_cap_pct") if mt_policy.get("position_cap_pct") is not None else mt_gate.get("position_cap_pct", 15))
+    pos_cap_pct = int(
+        eff_caps.get("effective_position_cap_pct")
+        if eff_caps.get("effective_position_cap_pct") is not None
+        else (mt_policy.get("position_cap_pct") if mt_policy.get("position_cap_pct") is not None else 0)
+    )
+    single_cap_pct = int(
+        eff_caps.get("effective_single_cap_pct")
+        if eff_caps.get("effective_single_cap_pct") is not None
+        else (mt_policy.get("single_stock_cap_pct") if mt_policy.get("single_stock_cap_pct") is not None else 0)
+    )
+    cap_binding_source = str(eff_caps.get("binding_source") or mt_policy.get("cap_binding_source") or "action_policy")
+    cap_binding_label = str(eff_caps.get("binding_label") or mt_policy.get("cap_binding_label") or "")
     gov_scale = float(drawdown_governor.get("position_scale", 1.0))
-    if drawdown_governor.get("cap_override_pct") is not None:
-        pos_cap_pct = min(pos_cap_pct, int(drawdown_governor["cap_override_pct"]))
-    elif gov_scale < 1.0:
-        pos_cap_pct = max(0, int(round(pos_cap_pct * gov_scale)))
 
     cycle_code = str(mt_sent.get("cycle") or "EBB")
     cycle = f"{cycle_code} · {mt_sent.get('label', cycle_code)}"
     action_label = str(mt_policy.get("action_label") or "轻仓试错")
-    style_route = f"{action_label}（单票≤{mt_policy.get('single_stock_cap_pct', 5)}%）"
-    headline = str(mt_gate.get("headline") or f"统一真相层：{cycle} · {action_label}（总仓上限 ≤{pos_cap_pct}%）")
+    bind_suffix = f" · {cap_binding_label}" if cap_binding_label and cap_binding_label != action_label else ""
+    style_route = f"{action_label}（总仓≤{pos_cap_pct}% / 单票≤{single_cap_pct}%{bind_suffix}）"
+    headline = str(mt_gate.get("headline") or f"统一真相层：{cycle} · {action_label}（生效总仓上限 ≤{pos_cap_pct}%{bind_suffix}）")
 
     top3_mainlines = {str(m.get("name") or "") for m in mt_mainlines[:3]}
     ai_themes_index, _ = _load_ai_theme_radar(engine, td)
@@ -616,7 +629,7 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
         )
         hard_stop = float(item.get("stop_loss_price") or item.get("hard_stop_price") or round(cls * 0.94, 2))
         hs, ls, cs = atr_bars.get(code, ([cls * 1.04], [cls * 0.96], [cls]))
-        atr_sz = compute_atr_sizing(hs, ls, cs, hard_stop, max_risk_pct=1.0, max_single_pct=float(item.get("single_stock_cap_pct") or 10.0), governor_scale=gov_scale)
+        atr_sz = compute_atr_sizing(hs, ls, cs, hard_stop, max_risk_pct=1.0, max_single_pct=float(single_cap_pct), governor_scale=gov_scale)
         dragons.append({
             "lane": item.get("lane"),
             "lane_name": item.get("lane_name"),
@@ -639,6 +652,7 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
             "take_profit_1": item.get("take_profit_1"),
             "risk_reward_ratio": item.get("risk_reward_ratio"),
             "action_level": item.get("action_level"),
+            "execution_plan": item.get("execution_plan"),
             "atr_sizing": atr_sz,
             "auction_light": light,
             "ai_themes": _match_stock_ai_themes(code, str(item.get("stock_name") or code), ind, ai_themes_index),
@@ -660,7 +674,7 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
         )
         hard_stop = float(item.get("stop_loss_price") or item.get("hard_stop_price") or round(cls * 0.94, 2))
         hs, ls, cs = atr_bars.get(code, ([cls * 1.03], [cls * 0.97], [cls]))
-        atr_sz = compute_atr_sizing(hs, ls, cs, hard_stop, max_risk_pct=1.2, max_single_pct=float(item.get("single_stock_cap_pct") or 15.0), governor_scale=gov_scale)
+        atr_sz = compute_atr_sizing(hs, ls, cs, hard_stop, max_risk_pct=1.2, max_single_pct=float(single_cap_pct), governor_scale=gov_scale)
         pullbacks.append({
             "lane": item.get("lane"),
             "lane_name": item.get("lane_name"),
@@ -682,6 +696,7 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
             "take_profit_1": item.get("take_profit_1"),
             "risk_reward_ratio": item.get("risk_reward_ratio"),
             "action_level": item.get("action_level"),
+            "execution_plan": item.get("execution_plan"),
             "atr_sizing": atr_sz,
             "auction_light": light,
             "ai_themes": _match_stock_ai_themes(code, str(item.get("stock_name") or code), ind, ai_themes_index),
@@ -707,6 +722,11 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
         "stage": str(pool.get("stage") or "PRE_AUCTION_WATCH"),
         "data_cutoff_at": str(pool.get("data_cutoff_at") or ""),
         "action_policy": mt_policy,
+        "effective_position_cap_pct": pos_cap_pct,
+        "effective_single_cap_pct": single_cap_pct,
+        "cap_binding_source": cap_binding_source,
+        "cap_binding_label": cap_binding_label,
+        "effective_caps": eff_caps,
         "active_styles": list(pool.get("active_styles") or mt_policy.get("active_styles") or []),
         "dormant_styles": list(pool.get("dormant_styles") or mt_policy.get("dormant_styles") or []),
         "style_switch_facts": mt.get("style_switch_facts") or {},
@@ -745,7 +765,9 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
                 "cycle": cycle_code,
                 "action_level": mt_policy.get("action_level"),
                 "position_cap_pct": pos_cap_pct,
-                "single_stock_cap_pct": mt_policy.get("single_stock_cap_pct"),
+                "single_stock_cap_pct": single_cap_pct,
+                "cap_binding_source": cap_binding_source,
+                "cap_binding_label": cap_binding_label,
             },
             "candidates": pullback_pool_items,
         },
@@ -767,10 +789,10 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
         "real_order_authority": False,
     }
     with _CACHE_LOCK:
-        _CACHE[cache_key] = (now, payload)
+        _CACHE[cache_key] = (now, live_ver, payload)
         if len(_CACHE) > 24:
             _CACHE.pop(next(iter(_CACHE)))
-    _db_cache_write(engine, cache_key, payload)
+    _db_cache_write(engine, cache_key, payload, source_version=live_ver)
     return payload
 
 

@@ -34,8 +34,11 @@ from server.engine.market_truth import (
     TRUTH_DAILY_KEY,
     _kv_read,
     _kv_write,
+    apply_effective_caps_to_execution_plan,
+    apply_effective_caps_to_policy,
     build_market_truth_snapshot,
     load_market_truth,
+    resolve_effective_position_caps,
 )
 from server.engine.strategy_four_lanes import (
     INTRADAY_TIME_WINDOWS,
@@ -218,6 +221,9 @@ def build_cash_strategy(
     engine: Engine,
     market_truth: Mapping[str, Any],
     action_pool: Mapping[str, Any],
+    *,
+    effective_caps: Mapping[str, Any] | None = None,
+    cool_off_guard: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Anti-Trap Detail 6: First-class explicit 'Empty Position = Primary Strategy' card with honest history."""
     pol = dict(market_truth.get("action_policy") or action_pool.get("action_policy") or {})
@@ -228,12 +234,29 @@ def build_cash_strategy(
     hud_col = bool(facts.get("huddle_collapse"))
     is_def = bool(pol.get("is_defensive"))
 
-    active = bool(len(items) == 0 or act_lvl == "WATCH_ONLY" or hud_col or (rot_chaos and is_def))
+    cog = dict(cool_off_guard) if isinstance(cool_off_guard, Mapping) else build_cool_off_guard(engine)
+    caps = (
+        dict(effective_caps)
+        if isinstance(effective_caps, Mapping)
+        else resolve_effective_position_caps(
+            pol,
+            external_gate=market_truth.get("external_gate"),
+            cool_off_guard=cog,
+            has_candidates=bool(items),
+        )
+    )
+    eff_pos = int(caps.get("effective_position_cap_pct") or 0)
+    eff_single = int(caps.get("effective_single_cap_pct") or 0)
+    rec_cash = int(caps.get("recommended_cash_pct") if caps.get("recommended_cash_pct") is not None else max(0, 100 - eff_pos))
+
+    active = bool(len(items) == 0 or eff_pos == 0 or act_lvl == "WATCH_ONLY" or hud_col or (rot_chaos and is_def))
     reasons: list[str] = []
     if len(items) == 0:
         reasons.append("今日全市场无通过硬及格线的标的（宁缺毋滥）")
     if act_lvl == "WATCH_ONLY":
         reasons.append("触发连续极端弱市只观察门禁（仓位上限 0%）")
+    if cog.get("triggered"):
+        reasons.append(f"冷静期刹车生效（生效总仓 ≤{eff_pos}% / 建议现金 ≥{rec_cash}%）")
     if rot_chaos:
         reasons.append("电风扇轮动无主线，追高大概率负溢价")
     if hud_col:
@@ -261,7 +284,11 @@ def build_cash_strategy(
     return {
         "active": active,
         "label": "空仓休息（一级策略）" if active else "按纪律轻仓/正常执行",
-        "recommended_cash_pct": 100 if (len(items) == 0 or act_lvl == "WATCH_ONLY") else max(0, 100 - int(pol.get("position_cap_pct") or 15)),
+        "recommended_cash_pct": rec_cash,
+        "effective_position_cap_pct": eff_pos,
+        "effective_single_cap_pct": eff_single,
+        "cap_binding_source": str(caps.get("binding_source") or "action_policy"),
+        "cap_binding_label": str(caps.get("binding_label") or ""),
         "reason": "；".join(reasons) if reasons else "市场存在有效风格且有达标标的",
         "avoided_drawdown_summary": avoided_summary,
     }
@@ -480,9 +507,18 @@ def build_daily_playbook_and_postmortem(
             "advice": advice,
         })
 
-    # ③ Tomorrow A/B/C Playbook & 09:26 Matching Conditions
-    pos_cap = int(pol.get("position_cap_pct") or 15)
-    single_cap = int(pol.get("single_stock_cap_pct") or 5)
+    # ③ Tomorrow A/B/C Playbook & 09:26 Matching Conditions (strictly referencing single effective_caps)
+    cool_off_guard = build_cool_off_guard(engine)
+    effective_caps = resolve_effective_position_caps(
+        pol,
+        external_gate=market_truth.get("external_gate"),
+        cool_off_guard=cool_off_guard,
+        has_candidates=bool(pool_items),
+    )
+    pos_cap = int(effective_caps["effective_position_cap_pct"])
+    single_cap = int(effective_caps["effective_single_cap_pct"])
+    bind_lbl = str(effective_caps.get("binding_label") or "")
+    bind_suffix = f" · {bind_lbl}封顶" if bind_lbl else ""
     active_styles = list(pol.get("active_styles") or action_pool.get("active_styles") or [])
     p0_p1_titles = [
         str(e.get("title") or "")[:45]
@@ -497,35 +533,20 @@ def build_daily_playbook_and_postmortem(
     ][:3]
     ml_names = [str(m.get("name") or "") for m in mainlines[:3]]
 
-    scenarios = [
-        {
-            "id": "A",
-            "title": "剧本 A｜顺势发酵 / 强承接",
-            "match_0926": f"09:26 竞价红盘 ≥50%、涨停溢价为正，且{'/'.join(ml_names) if ml_names else '备选核心'}高开 +0.8%~+3.5% 承接放量",
-            "action": f"按 09:26 竞价绿灯标的执行（总仓 ≤{pos_cap}% / 单票 ≤{single_cap}%），剔除过度一致高开与破位弱股",
-            "watch_targets": top_watch[:3] or ["当前活水池无达标标的，等待09:26新信号"],
-        },
-        {
-            "id": "B",
-            "title": "剧本 B｜风格切换 / 抱团瓦解切新方向",
-            "match_0926": "09:26 大盘普反 ≥55% 同时旧高位抱团集体低开破位，或隔夜新催化方向竞价放量领涨",
-            "action": "旧抱团只卖不买严防接飞刀；仅轻仓切入 08:30 催化增补或低位首启承接标的（单票 ≤5%）",
-            "watch_targets": cat_watch or top_watch[-2:] or (p0_p1_titles or ["关注08:30盘前催化增补"]),
-        },
-        {
-            "id": "C",
-            "title": "剧本 C｜电风扇缩量 / 不及预期管住手",
-            "match_0926": "09:26 竞价红盘 <35% 或昨强板块批量低开无承接、量能明显萎缩",
-            "action": "管住手不开新仓（或总仓 ≤10% 仅观察），优先按纪律处理现有持仓止损与兑现，绝不硬凑单",
-            "watch_targets": ["空仓防守 / 仅处理现有持仓"],
-        },
-    ]
+    scenarios = _build_playbook_scenarios(
+        effective_caps=effective_caps,
+        ml_names=ml_names,
+        top_watch=top_watch,
+        cat_watch=cat_watch,
+        p0_p1_titles=p0_p1_titles,
+    )
 
     from server.engine.market_events import build_global_macro_panorama
 
     llm_note = _optional_deepseek_playbook_note(trade_date=td, metrics=metrics, facts=facts, scenarios=scenarios) if allow_llm else ""
-    cash_strategy = build_cash_strategy(engine, market_truth, action_pool)
-    cool_off_guard = build_cool_off_guard(engine)
+    cash_strategy = build_cash_strategy(
+        engine, market_truth, action_pool, effective_caps=effective_caps, cool_off_guard=cool_off_guard
+    )
     ev_doc = dict(event_stream or {})
     all_evs = list(ev_doc.get("events") or [])
     dom_evs = list(ev_doc.get("domestic_events") or [e for e in all_evs if e.get("region") != "GLOBAL"])[:4]
@@ -550,6 +571,11 @@ def build_daily_playbook_and_postmortem(
         "cycle": sent.get("cycle"),
         "active_styles": active_styles,
         "expected_mainlines": ml_names,
+        "effective_position_cap_pct": pos_cap,
+        "effective_single_cap_pct": single_cap,
+        "cap_binding_source": effective_caps["binding_source"],
+        "cap_binding_label": bind_lbl,
+        "effective_caps": effective_caps,
         "postmortem": postmortem,
         "real_holdings_diagnosis": holdings_diagnosis,
         "scenarios": scenarios,
@@ -564,6 +590,89 @@ def build_daily_playbook_and_postmortem(
         trimmed = {k: by_date[k] for k in sorted(by_date)[-MAX_PLAYBOOK_DAYS:]}
         _kv_write(engine, PLAYBOOK_HISTORY_KEY, {"schema": PLAYBOOK_SCHEMA, "updated_at": playbook_doc["updated_at"], "by_date": trimmed}, updated_by="daily_playbook")
     return playbook_doc
+
+
+def _build_playbook_scenarios(
+    *,
+    effective_caps: Mapping[str, Any],
+    ml_names: Sequence[str],
+    top_watch: Sequence[str],
+    cat_watch: Sequence[str],
+    p0_p1_titles: Sequence[str],
+) -> list[dict[str, Any]]:
+    pos_cap = int(effective_caps.get("effective_position_cap_pct") or 0)
+    single_cap = int(effective_caps.get("effective_single_cap_pct") or 0)
+    bind_lbl = str(effective_caps.get("binding_label") or "")
+    bind_note = f" · {bind_lbl}生效" if bind_lbl else ""
+    def_cap = min(pos_cap, 10)
+    a_action = (
+        f"当前生效总仓上限 0%（{bind_lbl or '只观察/空仓'}），不开新仓，仅跟踪观察 09:26 竞价强弱"
+        if pos_cap <= 0
+        else f"按 09:26 竞价绿灯标的执行（生效总仓 ≤{pos_cap}% / 单票 ≤{single_cap}%{bind_note}），剔除过度一致高开与破位弱股"
+    )
+    b_action = (
+        f"旧抱团只卖不买严防接飞刀；当前生效上限 0%（{bind_lbl or '只观察'}），暂不开新仓"
+        if single_cap <= 0
+        else f"旧抱团只卖不买严防接飞刀；仅轻仓切入 08:30 催化增补或低位首启承接标的（单票 ≤{single_cap}%，总仓 ≤{pos_cap}%）"
+    )
+    c_action = (
+        "管住手不开新仓（总仓 0%），优先按纪律处理现有持仓止损与兑现，绝不硬凑单"
+        if def_cap <= 0
+        else f"管住手不开新仓（或极轻试错总仓 ≤{def_cap}% 仅观察），优先按纪律处理现有持仓止损与兑现，绝不硬凑单"
+    )
+    return [
+        {
+            "id": "A",
+            "title": "剧本 A｜顺势发酵 / 强承接",
+            "match_0926": f"09:26 竞价红盘 ≥50%、涨停溢价为正，且{'/'.join(ml_names) if ml_names else '备选核心'}高开 +0.8%~+3.5% 承接放量",
+            "action": a_action,
+            "watch_targets": list(top_watch[:3]) or ["当前活水池无达标标的，等待09:26新信号"],
+        },
+        {
+            "id": "B",
+            "title": "剧本 B｜风格切换 / 抱团瓦解切新方向",
+            "match_0926": "09:26 大盘普反 ≥55% 同时旧高位抱团集体低开破位，或隔夜新催化方向竞价放量领涨",
+            "action": b_action,
+            "watch_targets": list(cat_watch) or list(top_watch[-2:]) or (list(p0_p1_titles) or ["关注08:30盘前催化增补"]),
+        },
+        {
+            "id": "C",
+            "title": "剧本 C｜电风扇缩量 / 不及预期管住手",
+            "match_0926": "09:26 竞价红盘 <35% 或昨强板块批量低开无承接、量能明显萎缩",
+            "action": c_action,
+            "watch_targets": ["空仓防守 / 仅处理现有持仓"],
+        },
+    ]
+
+
+def _sync_pool_effective_caps(pool: dict[str, Any], effective_caps: Mapping[str, Any]) -> None:
+    """Propagate single authoritative effective_caps to pool header, lanes, and every candidate execution_plan."""
+    eff_pos = int(effective_caps.get("effective_position_cap_pct") or 0)
+    eff_single = int(effective_caps.get("effective_single_cap_pct") or 0)
+    pool["action_policy"] = apply_effective_caps_to_policy(pool.get("action_policy"), effective_caps)
+    pool["position_cap_pct"] = eff_pos
+    pool["single_stock_cap_pct"] = eff_single
+    pool["effective_position_cap_pct"] = eff_pos
+    pool["effective_single_cap_pct"] = eff_single
+    pool["cap_binding_source"] = str(effective_caps.get("binding_source") or "action_policy")
+    pool["cap_binding_label"] = str(effective_caps.get("binding_label") or "")
+    pool["effective_caps"] = dict(effective_caps)
+
+    def _sync_item(it: dict[str, Any]) -> None:
+        it["position_cap_pct"] = eff_pos
+        it["single_stock_cap_pct"] = eff_single
+        it["effective_position_cap_pct"] = eff_pos
+        it["effective_single_cap_pct"] = eff_single
+        if isinstance(it.get("execution_plan"), Mapping):
+            it["execution_plan"] = apply_effective_caps_to_execution_plan(it.get("execution_plan"), effective_caps)
+
+    for it in (pool.get("flat_items") or []):
+        if isinstance(it, dict):
+            _sync_item(it)
+    for lane_items in (pool.get("lanes") or {}).values():
+        for it in (lane_items or []):
+            if isinstance(it, dict):
+                _sync_item(it)
 
 
 def build_live_vs_pool_ledger(
@@ -664,14 +773,24 @@ def _fmt_mainlines(mainlines: Sequence[Mapping[str, Any]], summary: str) -> list
     return lines
 
 
-def _fmt_four_lanes(pool: Mapping[str, Any], *, include_auction: bool = False) -> list[str]:
+def _fmt_four_lanes(
+    pool: Mapping[str, Any],
+    *,
+    include_auction: bool = False,
+    effective_caps: Mapping[str, Any] | None = None,
+) -> list[str]:
     lanes = pool.get("lanes") or {}
     notes = pool.get("lane_notes") or {}
     ed_lbl = "盘前版" if str(pool.get("edition") or "") == "premarket" else "盘后版"
     cutoff = str(pool.get("data_cutoff_at") or "")
     pol = pool.get("action_policy") or {}
+    caps = dict(effective_caps or pool.get("effective_caps") or resolve_effective_position_caps(pol, has_candidates=bool(pool.get("flat_items"))))
+    eff_pos = int(caps.get("effective_position_cap_pct") or 0)
+    eff_single = int(caps.get("effective_single_cap_pct") or 0)
+    bind_lbl = str(caps.get("binding_label") or "")
     act_lbl = str(pol.get("action_label") or "")
-    cap_txt = f"｜行动 `{act_lbl}` 总仓 `≤{pol.get('position_cap_pct', pool.get('position_cap_pct', 15))}%` 单票 `≤{pol.get('single_stock_cap_pct', pool.get('single_stock_cap_pct', 5))}%`" if act_lbl else ""
+    bind_txt = f"({bind_lbl})" if bind_lbl and bind_lbl != act_lbl else ""
+    cap_txt = f"｜行动 `{act_lbl}` 生效总仓 `≤{eff_pos}%` 单票 `≤{eff_single}%`{bind_txt}" if (act_lbl or bind_lbl) else ""
     cutoff_txt = f" · 截止 `{cutoff}`" if cutoff else ""
     lines = [f"### 唯一活水备选池（{ed_lbl}{cutoff_txt}{cap_txt} · 待 09:26 竞价拍板）"]
     active_st = list(pool.get("active_styles") or [])
@@ -730,10 +849,27 @@ def render_battle_chain_markdown(
     title = f"{WINDOW_TITLES[window]}｜{td}"
     lines: list[str] = [title, ""]
 
+    # Single authoritative effective cap for banner, pool header, and scenarios
+    eff_caps = (
+        dict((daily_playbook or {}).get("effective_caps") or {})
+        or dict(pool.get("effective_caps") or {})
+        or resolve_effective_position_caps(
+            market_truth.get("action_policy") or pool.get("action_policy"),
+            external_gate=market_truth.get("external_gate"),
+            cool_off_guard=(daily_playbook or {}).get("cool_off_guard"),
+            has_candidates=bool(pool.get("flat_items")) if pool else None,
+        )
+    )
+    eff_pos = int(eff_caps.get("effective_position_cap_pct") or 0)
+    eff_single = int(eff_caps.get("effective_single_cap_pct") or 0)
+    bind_lbl = str(eff_caps.get("binding_label") or "")
+    bind_tag = f"（{bind_lbl}）" if bind_lbl else ""
+
     # Prominent No-Trade Banner on every decision window
     lines.append(f"> {light_icon} **{gate.get('headline') or '状态待更新'}**")
     lines.append(
-        f"- **情绪周期**：`{sent.get('cycle', '-')}` {sent.get('label', '—')}｜总仓位上限 `≤{gate.get('position_cap_pct', 40)}%`｜"
+        f"- **情绪周期**：`{sent.get('cycle', '-')}` {sent.get('label', '—')}｜"
+        f"生效总仓上限 `≤{eff_pos}%` / 单票 `≤{eff_single}%`{bind_tag}｜"
         f"红盘 `{metrics.get('up_coverage_pct', '-')}%`｜中位 `{metrics.get('return_median_pct', '-')}%`｜"
         f"涨停/跌停 `{metrics.get('limit_up_count', 0)}/{metrics.get('limit_down_count', 0)}`｜成交 `{metrics.get('total_amount_yi', '-')}亿`"
     )
@@ -811,7 +947,7 @@ def render_battle_chain_markdown(
         else:
             lines.append("- **海外宏观/美股/大宗映射**：隔夜外盘平稳，无重大海外冲击")
         lines.append("")
-        lines.extend(_fmt_four_lanes(pool, include_auction=(window == "auction")))
+        lines.extend(_fmt_four_lanes(pool, include_auction=(window == "auction"), effective_caps=eff_caps))
         if handoffs and not (daily_playbook and window in {"review", "premarket"}):
             lines.append("")
             lines.append("### 持仓策略交接与防死扛提醒")
@@ -936,6 +1072,16 @@ def dispatch_battle_chain(
         else None
     )
     live_ledger = build_live_vs_pool_ledger(engine, scorecard) if window == "weekly" else None
+    cool_off_live = build_cool_off_guard(engine, live_ledger)
+    eff_caps_live = resolve_effective_position_caps(
+        truth.get("action_policy") or pool.get("action_policy"),
+        external_gate=truth.get("external_gate"),
+        cool_off_guard=cool_off_live,
+        has_candidates=bool(pool.get("flat_items")),
+    )
+    truth["action_policy"] = apply_effective_caps_to_policy(truth.get("action_policy"), eff_caps_live)
+    if isinstance(pool, dict):
+        _sync_pool_effective_caps(pool, eff_caps_live)
     if window in {"review", "premarket"}:
         # Precompute solo-cockpit persistent cache after close/premarket so web reads stay <300ms.
         try:
@@ -1031,9 +1177,51 @@ def load_unified_battle_bundle(engine: Engine, trade_date: str | None = None) ->
             engine, truth, pool, event_stream=events, persist=True, allow_llm=False
         )
     live_ledger = build_live_vs_pool_ledger(engine, scorecard)
-    cash_strategy = build_cash_strategy(engine, truth, pool)
     cool_off_guard = build_cool_off_guard(engine, live_ledger)
+    effective_caps = resolve_effective_position_caps(
+        truth.get("action_policy") or pool.get("action_policy"),
+        external_gate=truth.get("external_gate"),
+        cool_off_guard=cool_off_guard,
+        has_candidates=bool(pool.get("flat_items")),
+    )
+    truth["action_policy"] = apply_effective_caps_to_policy(truth.get("action_policy"), effective_caps)
+    if isinstance(pool, dict):
+        _sync_pool_effective_caps(pool, effective_caps)
+    cash_strategy = build_cash_strategy(
+        engine, truth, pool, effective_caps=effective_caps, cool_off_guard=cool_off_guard
+    )
     if isinstance(daily_playbook, dict):
+        prev_eff = daily_playbook.get("effective_caps") or {}
+        if (
+            prev_eff.get("effective_position_cap_pct") != effective_caps["effective_position_cap_pct"]
+            or prev_eff.get("effective_single_cap_pct") != effective_caps["effective_single_cap_pct"]
+            or prev_eff.get("binding_source") != effective_caps["binding_source"]
+        ):
+            pool_items = list(pool.get("flat_items") or [])
+            top_watch = [f"{x['stock_code']} {x['stock_name']}({x['lane_name']}·{x.get('volume_price_tag', '量价均衡')})" for x in pool_items[:4]]
+            cat_watch = [
+                f"{x['stock_code']} {x['stock_name']}"
+                for x in pool_items
+                if x.get("premarket_adjustment") in {"ADDED_CATALYST", "BOOSTED"}
+            ][:3]
+            ml_names = [str(m.get("name") or "") for m in (truth.get("mainlines") or [])[:3]]
+            p0_p1_titles = [
+                str(e.get("title") or "")[:45]
+                for e in ((events or {}).get("events") or [])
+                if e.get("priority") in {"P0_CRITICAL", "P1_HIGH"}
+            ][:2]
+            daily_playbook["scenarios"] = _build_playbook_scenarios(
+                effective_caps=effective_caps,
+                ml_names=ml_names,
+                top_watch=top_watch,
+                cat_watch=cat_watch,
+                p0_p1_titles=p0_p1_titles,
+            )
+        daily_playbook["effective_position_cap_pct"] = effective_caps["effective_position_cap_pct"]
+        daily_playbook["effective_single_cap_pct"] = effective_caps["effective_single_cap_pct"]
+        daily_playbook["cap_binding_source"] = effective_caps["binding_source"]
+        daily_playbook["cap_binding_label"] = effective_caps["binding_label"]
+        daily_playbook["effective_caps"] = effective_caps
         daily_playbook["cash_strategy"] = cash_strategy
         daily_playbook["cool_off_guard"] = cool_off_guard
     rendered = render_battle_chain_markdown(
@@ -1050,6 +1238,11 @@ def load_unified_battle_bundle(engine: Engine, trade_date: str | None = None) ->
         "trade_date": td,
         "truth_hash": truth.get("truth_hash"),
         "content_sha256": rendered.get("content_sha256"),
+        "effective_position_cap_pct": effective_caps["effective_position_cap_pct"],
+        "effective_single_cap_pct": effective_caps["effective_single_cap_pct"],
+        "cap_binding_source": effective_caps["binding_source"],
+        "cap_binding_label": effective_caps["binding_label"],
+        "effective_caps": effective_caps,
         "market_truth": truth,
         "event_stream": events,
         "action_pool": pool,

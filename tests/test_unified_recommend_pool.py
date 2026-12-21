@@ -200,6 +200,8 @@ def test_premarket_refresh_zero_lookahead_and_dual_editions(monkeypatch):
     }
     _kv_write(engine, ACTION_POOL_KEY, {"schema": POOL_SCHEMA, "by_date": {prev_d: {**post_close, "editions": {"post_close": post_close}}}})
 
+    from datetime import datetime as _dt
+    monkeypatch.setattr("biz.analysis.premarket_recommend_refresh._now_shanghai", lambda: _dt(2026, 12, 21, 8, 30, 0))
     monkeypatch.setattr("server.engine.solo_risk_guard.evaluate_external_market_gate", lambda conn: {"label": "外盘平稳", "anti_nuclear": False, "items": []})
     res = refresh_premarket_recommend_pool(engine, execution_date=exec_d, cutoff_time="08:30:00", persist=True)
     assert res["status"] == "OK"
@@ -328,6 +330,8 @@ def test_premarket_dynamic_catalyst_addition_zero_lookahead(monkeypatch):
         "lanes": {k: [] for k in LANE_ORDER}, "flat_items": [], "total_candidates": 0,
     }
     _kv_write(engine, ACTION_POOL_KEY, {"schema": POOL_SCHEMA, "by_date": {prev_d: {**post_close, "editions": {"post_close": post_close}}}})
+    from datetime import datetime as _dt
+    monkeypatch.setattr("biz.analysis.premarket_recommend_refresh._now_shanghai", lambda: _dt(2026, 12, 21, 8, 30, 0))
     monkeypatch.setattr("server.engine.solo_risk_guard.evaluate_external_market_gate", lambda conn: {"label": "外盘平稳", "anti_nuclear": False, "items": []})
 
     res = refresh_premarket_recommend_pool(engine, execution_date=exec_d, cutoff_time="08:30:00", persist=True)
@@ -672,3 +676,235 @@ def test_item7_black_history_hard_veto_and_item8_global_panorama():
     pan = build_global_macro_panorama(engine, cutoff_at="2026-12-18 08:30:00")
     assert pan["status"] == "READY"
     assert "半导体" in pan["bullish_a_share_sectors"] and "黄金" in pan["bullish_a_share_sectors"]
+
+
+def test_bug_a_single_effective_position_cap_across_all_surfaces(monkeypatch):
+    """Bug A regression: single strictest effective_position_cap_pct across recommended-stocks, market-truth, playbook, cash_strategy, execution_plan & WeCom."""
+    from server.api.routers import hot_data as hd_router
+    from server.common.battle_chain_delivery import (
+        build_daily_playbook_and_postmortem,
+        load_unified_battle_bundle,
+        render_battle_chain_markdown,
+    )
+    from server.engine.gj_live_broker import KEY_SNAPSHOT, _kv_set
+    from server.engine.market_truth import (
+        TRUTH_DAILY_KEY,
+        _kv_write,
+        resolve_effective_position_caps,
+    )
+    from server.engine.strategy_four_lanes import ACTION_POOL_KEY, POOL_SCHEMA
+
+    # 1. Pure resolution rules: strictest of action_policy, external_gate, cool_off_guard, empty_pool
+    c1 = resolve_effective_position_caps(
+        {"action_level": "LIGHT_TRIAL", "action_label": "轻仓试错（防守）", "position_cap_pct": 15, "single_stock_cap_pct": 5},
+        cool_off_guard={"triggered": True, "cap_pct": 10, "reason": "浮亏 -19.27% 触发回撤刹车线(-8%)"},
+        has_candidates=True,
+    )
+    assert c1["effective_position_cap_pct"] == 10
+    assert c1["effective_single_cap_pct"] == 5
+    assert c1["recommended_cash_pct"] == 90
+    assert c1["binding_source"] == "cool_off_guard" and c1["binding_label"] == "冷静期刹车"
+
+    c2 = resolve_effective_position_caps(
+        {"action_level": "EXECUTABLE", "action_label": "可执行", "position_cap_pct": 60, "single_stock_cap_pct": 15},
+        external_gate={"worst_change_pct": -3.1, "worst_name": "纳指"},
+        cool_off_guard={"triggered": False, "cap_pct": None},
+        has_candidates=True,
+    )
+    assert c2["effective_position_cap_pct"] == 15 and c2["effective_single_cap_pct"] == 5
+    assert c2["binding_source"] == "external_gate" and c2["recommended_cash_pct"] == 85
+
+    c3 = resolve_effective_position_caps(
+        {"action_level": "WATCH_ONLY", "action_label": "只观察", "position_cap_pct": 0, "single_stock_cap_pct": 0},
+        cool_off_guard={"triggered": True, "cap_pct": 10},
+        has_candidates=True,
+    )
+    assert c3["effective_position_cap_pct"] == 0 and c3["effective_single_cap_pct"] == 0 and c3["recommended_cash_pct"] == 100
+
+    # 2. End-to-end consistency across market-truth bundle, playbook, WeCom markdown, and recommended-stocks API
+    engine = _sqlite_db()
+    with engine.begin() as conn:
+        _kv_set(conn, KEY_SNAPSHOT, {
+            "positions": [{
+                "stock_code": "588000", "stock_name": "科创50ETF华夏",
+                "qty": 600, "can_use_qty": 600, "avg_price": 1.754,
+                "market_value": 849.6, "pnl_pct": -19.28,
+            }],
+        })
+    raw_pol = {
+        "action_level": "LIGHT_TRIAL", "action_label": "轻仓试错（防守）",
+        "position_cap_pct": 15, "single_stock_cap_pct": 5, "is_defensive": True,
+        "active_styles": ["swing"], "dormant_styles": ["short_term", "main_wave", "mainline"],
+    }
+    truth_doc = {
+        "status": "READY", "trade_date": "2026-12-18", "truth_hash": "h1218",
+        "metrics": {"up_coverage_pct": 30.0, "return_median_pct": -0.61, "limit_up_count": 35, "limit_down_count": 12, "total_amount_yi": 14000},
+        "sentiment": {"cycle": "EBB", "label": "退潮防守期", "position_cap_pct": 15},
+        "no_trade_gate": {"light": "YELLOW", "headline": "退潮防守", "position_cap_pct": 40, "no_trade": False},
+        "action_policy": dict(raw_pol),
+        "style_switch_facts": {"rotation_chaos": True, "huddle_collapse": False},
+        "mainlines": [{"name": "AI算力", "stage": "FERMENT", "stage_label": "发酵", "change_pct": 2.1, "limit_up_count": 6, "persistence_5d": 3}],
+    }
+    item0 = {
+        "stock_code": "600785", "stock_name": "新华百货", "industry": "商贸零售", "lane": "swing", "lane_name": "波段",
+        "close": 11.8, "change_pct": 2.3, "amount_yi": 2.5, "score": 88.0, "role": "低吸",
+        "stop_loss_price": 10.7, "hard_stop_price": 10.7, "take_profit_1": 14.9, "risk_reward_ratio": 2.5,
+        "position_cap_pct": 15, "single_stock_cap_pct": 5,
+        "execution_plan": {"buy_order_style": "限价区间挂单", "stop_order_style": "对手价", "probe_tranche_pct": 7.5, "add_tranche_pct": 7.5},
+    }
+    pool_doc = {
+        "schema": POOL_SCHEMA, "status": "READY", "edition": "post_close", "stage": "PRE_AUCTION_WATCH",
+        "trade_date": "2026-12-18", "data_cutoff_at": "2026-12-18 15:00:00",
+        "action_policy": dict(raw_pol), "position_cap_pct": 15, "single_stock_cap_pct": 5,
+        "flat_items": [dict(item0)], "lanes": {"short_term": [], "swing": [dict(item0)], "main_wave": [], "mainline": []},
+    }
+    _kv_write(engine, TRUTH_DAILY_KEY, {"schema": "s", "updated_at": "2026-12-20 23:50:00", "by_date": {"2026-12-18": truth_doc}})
+    _kv_write(engine, ACTION_POOL_KEY, {"schema": POOL_SCHEMA, "updated_at": "2026-12-20 23:50:00", "by_date": {"2026-12-18": pool_doc}})
+    build_daily_playbook_and_postmortem(engine, truth_doc, pool_doc, persist=True, allow_llm=False)
+
+    bundle = load_unified_battle_bundle(engine, trade_date="2026-12-18")
+    assert bundle["effective_position_cap_pct"] == 10
+    assert bundle["effective_single_cap_pct"] == 5
+    assert bundle["cap_binding_label"] == "冷静期刹车"
+    assert bundle["market_truth"]["action_policy"]["position_cap_pct"] == 10
+    assert bundle["cash_strategy"]["recommended_cash_pct"] == 90
+    assert "≤10%" in bundle["daily_playbook"]["scenarios"][0]["action"]
+    assert "≤15%" not in bundle["daily_playbook"]["scenarios"][0]["action"]
+    assert bundle["action_pool"]["flat_items"][0]["execution_plan"]["probe_tranche_pct"] == 2.5
+
+    md = render_battle_chain_markdown(
+        "premarket",
+        market_truth=bundle["market_truth"],
+        action_pool=bundle["action_pool"],
+        daily_playbook=bundle["daily_playbook"],
+    )["markdown"]
+    assert "≤10%" in md and "冷静期刹车" in md and "≤40%" not in md and "总仓 `≤15%`" not in md
+
+    # Recommended-stocks API must report the exact same 10 / 5 / 90 / 2.5%
+    monkeypatch.setattr(hd_router, "get_engine", lambda: engine)
+    monkeypatch.setattr(hd_router, "_cache_get", lambda *a, **kw: None)
+    monkeypatch.setattr(hd_router, "_cache_set", lambda *a, **kw: None)
+    monkeypatch.setattr(hd_router, "_recommended_stocks_v2", lambda *a, **kw: {"date": "2026-12-18", "data": [], "total": 0})
+    rec = hd_router.recommended_stocks(
+        trade_date="2026-12-18", strategy="", signal_status="", start_date="", end_date="",
+        edition="auto", prefer_latest=False, expected_run_uid="", expected_build_sha="", expected_pool_sha256="",
+    )
+    assert rec["effective_position_cap_pct"] == 10
+    assert rec["effective_single_cap_pct"] == 5
+    assert rec["cap_binding_label"] == "冷静期刹车"
+    assert rec["action_policy"]["position_cap_pct"] == 10
+    assert rec["cash_strategy"]["recommended_cash_pct"] == 90
+    assert rec["data"][0]["position_cap_pct"] == 10
+    assert rec["data"][0]["execution_plan"]["probe_tranche_pct"] == 2.5
+
+
+def test_bug_b_multi_worker_cache_invalidation_on_db_version_bump(monkeypatch):
+    """Bug B regression: simulate 2 independent uvicorn worker caches; DB update invalidates BOTH workers immediately."""
+    from server.api.routers import hot_data as hd_router
+    from server.common.battle_chain_delivery import PLAYBOOK_HISTORY_KEY
+    from server.engine import solo_cockpit as sc_mod
+    from server.engine.market_truth import _kv_write, read_unified_db_version
+
+    engine = _sqlite_db()
+    # Version 1 in DB (old 23:27 playbook: 588000 pnl_pct=0.0, HOLD_WATCH)
+    _kv_write(engine, PLAYBOOK_HISTORY_KEY, {
+        "schema": "pb.v1",
+        "updated_at": "2026-12-20 23:27:00",
+        "by_date": {"2026-12-18": {"updated_at": "2026-12-20 23:27:00", "real_holdings_diagnosis": [{"stock_code": "588000", "pnl_pct": 0.0, "verdict": "HOLD_WATCH"}]}},
+    })
+    v1 = read_unified_db_version(engine)
+    assert v1
+
+    # Simulate two independent uvicorn workers with separate process-local _CACHE dicts
+    worker_a_cache: dict = {}
+    worker_b_cache: dict = {}
+    build_calls = {"n": 0}
+
+    def _fake_bundle(eng, trade_date=None):
+        from server.engine.market_truth import _kv_read
+        build_calls["n"] += 1
+        pb_doc = (_kv_read(eng, PLAYBOOK_HISTORY_KEY) or {}).get("by_date", {}).get("2026-12-18", {})
+        return {
+            "status": "READY", "trade_date": "2026-12-18",
+            "effective_caps": {"effective_position_cap_pct": 10, "effective_single_cap_pct": 5, "binding_source": "cool_off_guard", "binding_label": "冷静期刹车"},
+            "market_truth": {"trade_date": "2026-12-18", "metrics": {"total_count": 100, "up_count": 40, "down_count": 60, "up_coverage_pct": 40.0}, "sentiment": {"cycle": "EBB", "label": "退潮"}, "no_trade_gate": {"light": "YELLOW", "headline": "防守"}, "action_policy": {"action_level": "LIGHT_TRIAL", "action_label": "轻仓试错", "position_cap_pct": 10, "single_stock_cap_pct": 5}, "mainlines": []},
+            "action_pool": {"status": "READY", "edition": "post_close", "stage": "PRE_AUCTION_WATCH", "trade_date": "2026-12-18", "lanes": {}, "flat_items": []},
+            "daily_playbook": pb_doc,
+            "cash_strategy": {"recommended_cash_pct": 90},
+            "cool_off_guard": {"triggered": True, "cap_pct": 10},
+        }
+
+    monkeypatch.setattr("server.common.battle_chain_delivery.load_unified_battle_bundle", _fake_bundle)
+    monkeypatch.setattr(sc_mod, "evaluate_external_market_gate", lambda conn: {"status": "CLEAR"})
+    monkeypatch.setattr(sc_mod, "evaluate_account_drawdown_governor", lambda conn: {"position_scale": 1.0})
+    monkeypatch.setattr(sc_mod, "evaluate_premarket_health", lambda conn, td: {"status": "OK"})
+    monkeypatch.setattr(sc_mod, "evaluate_sector_crowding", lambda conn, td, inds: {})
+    monkeypatch.setattr(sc_mod, "screen_landmines", lambda conn, codes, td, fm=None: {})
+    monkeypatch.setattr(sc_mod, "get_shadow_and_deviation_summary", lambda conn, td, h: {})
+    monkeypatch.setattr(sc_mod, "_load_ai_theme_radar", lambda eng, td: ([], {}))
+    monkeypatch.setattr("server.engine.gj_live_broker.load_real_guojin_positions", lambda conn: [])
+    # Minimal tables for solo_cockpit read queries
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE IF NOT EXISTS st_position_lot_v2 (stock_code VARCHAR(16), cost_price REAL, remaining_quantity INTEGER)"))
+
+    # Warm BOTH workers on v1
+    monkeypatch.setattr(sc_mod, "_CACHE", worker_a_cache)
+    res_a1 = sc_mod.build_solo_cockpit(engine)
+    monkeypatch.setattr(sc_mod, "_CACHE", worker_b_cache)
+    res_b1 = sc_mod.build_solo_cockpit(engine)
+    assert res_a1["daily_playbook"]["real_holdings_diagnosis"][0]["verdict"] == "HOLD_WATCH"
+    assert res_b1["daily_playbook"]["real_holdings_diagnosis"][0]["verdict"] == "HOLD_WATCH"
+    assert len(worker_a_cache) == 1 and len(worker_b_cache) == 1
+
+    # DB updates to Version 2 (23:51 playbook: 588000 pnl_pct=-19.28, EXIT_STOP)
+    _kv_write(engine, PLAYBOOK_HISTORY_KEY, {
+        "schema": "pb.v1",
+        "updated_at": "2026-12-20 23:51:00",
+        "by_date": {"2026-12-18": {"updated_at": "2026-12-20 23:51:00", "real_holdings_diagnosis": [{"stock_code": "588000", "pnl_pct": -19.28, "verdict": "EXIT_STOP"}]}},
+    })
+    v2 = read_unified_db_version(engine)
+    assert v2 != v1
+
+    # BOTH workers (with warm in-memory caches still well inside 1800s TTL!) must immediately return v2!
+    monkeypatch.setattr(sc_mod, "_CACHE", worker_a_cache)
+    res_a2 = sc_mod.build_solo_cockpit(engine)
+    monkeypatch.setattr(sc_mod, "_CACHE", worker_b_cache)
+    res_b2 = sc_mod.build_solo_cockpit(engine)
+    assert res_a2["daily_playbook"]["real_holdings_diagnosis"][0]["pnl_pct"] == -19.28
+    assert res_a2["daily_playbook"]["real_holdings_diagnosis"][0]["verdict"] == "EXIT_STOP"
+    assert res_b2["daily_playbook"]["real_holdings_diagnosis"][0]["pnl_pct"] == -19.28
+    assert res_b2["daily_playbook"]["real_holdings_diagnosis"][0]["verdict"] == "EXIT_STOP"
+
+    # Also verify hot_data.recommended_stocks latest process cache invalidates on DB version bump across 2 workers
+    hd_worker_a_store: dict = {}
+    hd_worker_a_vers: dict = {}
+    hd_worker_b_store: dict = {}
+    hd_worker_b_vers: dict = {}
+    monkeypatch.setattr(hd_router, "get_engine", lambda: engine)
+    monkeypatch.setattr(hd_router, "_is_monitor_trading_time", lambda: False)
+    calls = {"n": 0}
+    def _fake_v2(*a, **kw):
+        calls["n"] += 1
+        return {"date": "2026-12-18", "data": [], "total": 0, "seq": calls["n"]}
+    monkeypatch.setattr(hd_router, "_recommended_stocks_v2", _fake_v2)
+
+    from collections import OrderedDict
+    hd_worker_a_store = OrderedDict()
+    hd_worker_b_store = OrderedDict()
+    monkeypatch.setattr(hd_router, "_cache_store", hd_worker_a_store)
+    monkeypatch.setattr(hd_router, "_recommended_cache_versions", hd_worker_a_vers)
+    ra1 = hd_router.recommended_stocks("", "", "")
+    monkeypatch.setattr(hd_router, "_cache_store", hd_worker_b_store)
+    monkeypatch.setattr(hd_router, "_recommended_cache_versions", hd_worker_b_vers)
+    rb1 = hd_router.recommended_stocks("", "", "")
+    assert ra1["seq"] == 1 and rb1["seq"] == 2
+
+    # Bump DB version -> BOTH workers must miss stale cache and recompute!
+    _kv_write(engine, PLAYBOOK_HISTORY_KEY, {"schema": "pb.v1", "updated_at": "2026-12-21 08:30:05", "by_date": {}})
+    monkeypatch.setattr(hd_router, "_cache_store", hd_worker_a_store)
+    monkeypatch.setattr(hd_router, "_recommended_cache_versions", hd_worker_a_vers)
+    ra2 = hd_router.recommended_stocks("", "", "")
+    monkeypatch.setattr(hd_router, "_cache_store", hd_worker_b_store)
+    monkeypatch.setattr(hd_router, "_recommended_cache_versions", hd_worker_b_vers)
+    rb2 = hd_router.recommended_stocks("", "", "")
+    assert ra2["seq"] == 3 and rb2["seq"] == 4
