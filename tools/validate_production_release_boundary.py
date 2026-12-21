@@ -351,7 +351,7 @@ def _validate_no_production_imports() -> int:
                 continue
             count += 1
             try:
-                source = path.read_text(encoding="utf-8")
+                source = path.read_text(encoding="utf-8-sig")
             except (OSError, UnicodeDecodeError, SyntaxError) as exc:
                 raise ProductionBoundaryError(
                     f"cannot inspect production source {path.relative_to(ROOT)}: {exc}"
