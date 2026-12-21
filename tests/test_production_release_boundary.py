@@ -3965,13 +3965,15 @@ def test_controlled_database_guard_recovery_is_explicit_and_fail_closed() -> Non
     assert 'LoadState --value "$unit")" = not-found' in inventory_fence
     assert "failed)" in normalize_fence
     assert 'test "${main_pid:-0}" = 0' in normalize_fence
-    assert 'test "${exec_main_pid:-0}" = 0' in normalize_fence
+    assert 'if [ "${exec_main_pid:-0}" != 0 ]; then' in normalize_fence
+    assert 'TasksCurrent' in normalize_fence
+    assert 'test ! -d "/proc/$exec_main_pid"' in normalize_fence
     assert 'systemctl stop "$unit"' in normalize_fence
     assert 'systemctl reset-failed "$unit"' in normalize_fence
     assert 'test "$active_state" = inactive' in strict_fence
     assert 'test "${main_pid:-0}" = 0' in strict_fence
     assert 'if [ "${exec_main_pid:-0}" != 0 ]; then' in strict_fence
-    assert 'ExecMainExitTimestampMonotonic' in strict_fence
+    assert 'TasksCurrent' in strict_fence
     assert 'test ! -d "/proc/$exec_main_pid"' in strict_fence
     assert "scheduler_unit=*" in recovery
     assert "ai_service_unit=*" in recovery
