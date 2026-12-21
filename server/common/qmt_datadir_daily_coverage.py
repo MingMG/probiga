@@ -47,8 +47,27 @@ NATIVE_AMOUNT_WORD = 2 ** 32
 # A 256-entity INSERT exceeded the production 30s read deadline under daily load.
 ENTITY_INSERT_BATCH_SIZE = 64
 _MAX_NATIVE_PUBLIC_REPLACEMENTS = 32
+ISOLATED_CLASSIFICATION = "ISOLATED_UNVERIFIED"
+ISOLATED_EVIDENCE_KIND = "ISOLATED_UNVERIFIED_ABSENCE"
+ISOLATION_MIN_VERIFIED_CODES = 5000
+ISOLATION_MIN_COVERAGE_PCT = 99
+ISOLATION_MAX_UNRESOLVED_CODES = 20
 _SHA256 = re.compile(r"[a-f0-9]{64}")
 _NATIVE_BAR_FIELDS = ("open", "close", "high", "low", "volume", "amount", "pre_close")
+
+
+def can_isolate_unresolved(
+    *, expected_count: int, verified_count: int, traded_count: int,
+    unresolved_count: int, allow_partial: bool, historical: bool,
+) -> bool:
+    """Isolate a tiny tail of unproven stocks so valid market-wide daily bars still publish."""
+    return (
+        allow_partial and not historical and traded_count > 0
+        and 0 < unresolved_count <= ISOLATION_MAX_UNRESOLVED_CODES
+        and verified_count >= ISOLATION_MIN_VERIFIED_CODES
+        and verified_count + unresolved_count == expected_count
+        and verified_count * 100 >= expected_count * ISOLATION_MIN_COVERAGE_PCT
+    )
 
 
 def _scope(engine):
@@ -365,6 +384,27 @@ def build_manifest(*, catalog, calendar, day: str, rows: Sequence[Mapping[str, A
                 continue
         core = {"stock_code": code, "classification": kind, "evidence": evidence}
         entities.append({**core, "row_hash": canonical_digest(core)})
+    isolated = {}
+    if pending and can_isolate_unresolved(
+        expected_count=len(expected), verified_count=len(entities),
+        traded_count=len(by_code), unresolved_count=len(pending),
+        allow_partial=allow_partial, historical=historical,
+    ):
+        isolated = dict(sorted(pending.items()))
+        for code, reason in isolated.items():
+            entity_core = {
+                "stock_code": code,
+                "classification": ISOLATED_CLASSIFICATION,
+                "evidence": {
+                    "kind": ISOLATED_EVIDENCE_KIND,
+                    "stock_code": code,
+                    "target_date": day,
+                    "reason": reason,
+                },
+            }
+            entities.append({**entity_core, "row_hash": canonical_digest(entity_core)})
+        entities.sort(key=lambda item: item["stock_code"])
+        pending = {}
     core = {"schema": SCHEMA, "dataset": "stock_daily", "provider": PROVIDER,
             "trade_date": day, "status": "EXACT", "strategy_eligible": True,
             "run_id": run_id, "captured_at": captured.isoformat(" "),
@@ -372,6 +412,8 @@ def build_manifest(*, catalog, calendar, day: str, rows: Sequence[Mapping[str, A
             "catalog_member_set_hash": catalog.member_set_hash,
             "calendar_batch_id": calendar.batch_id, "calendar_manifest_hash": calendar.manifest_hash,
             "entities": entities}
+    if isolated:
+        core["isolated_unresolved_codes"] = isolated
     if pending:
         core.update(status="PARTIAL", strategy_eligible=False, dataset="stock_daily_attempt",
                     unresolved_codes=dict(sorted(pending.items())))
@@ -476,8 +518,34 @@ def validate_manifest(manifest: Mapping[str, Any], *, catalog, calendar) -> dict
             )
             if proof != entity["evidence"]:
                 raise ValueError("daily delisting evidence differs")
+        elif entity["classification"] == ISOLATED_CLASSIFICATION:
+            evidence = entity["evidence"]
+            reason = evidence.get("reason") if isinstance(evidence, Mapping) else None
+            if (historical or original.get("dataset") != "stock_daily"
+                    or not isinstance(reason, str) or not reason.strip() or len(reason) > 200
+                    or evidence != {"kind": ISOLATED_EVIDENCE_KIND, "stock_code": entity["stock_code"],
+                                    "target_date": original["trade_date"], "reason": reason}):
+                raise ValueError("isolated daily entity evidence differs")
         elif entity["classification"] != "NO_TRADE":
             raise ValueError("unresolved daily entity")
+    isolated_entities = {
+        entity["stock_code"]: entity["evidence"]["reason"]
+        for entity in entities if entity["classification"] == ISOLATED_CLASSIFICATION
+    }
+    declared_isolated = original.get("isolated_unresolved_codes")
+    if isolated_entities or declared_isolated is not None:
+        traded_count = sum(entity["classification"] == "TRADED" for entity in entities)
+        if (not isinstance(declared_isolated, dict) or not isolated_entities
+                or declared_isolated != isolated_entities
+                or not can_isolate_unresolved(
+                    expected_count=len(expected),
+                    verified_count=len(expected) - len(isolated_entities),
+                    traded_count=traded_count,
+                    unresolved_count=len(isolated_entities),
+                    allow_partial=True,
+                    historical=historical,
+                )):
+            raise ValueError("isolated daily anomaly inventory differs")
     if correction is not None:
         corrected = {item["stock_code"]: item["evidence"] for item in entities
                      if item["classification"] == "TRADED" and item["stock_code"] not in public}
@@ -834,7 +902,7 @@ def _published_display_bar(item, day, close_time, known_at):
     classification = item["classification"]
     if item["expected_state"] != classification:
         raise ValueError("entity state differs")
-    if classification in {"NO_TRADE", "NOT_LISTED", "DELISTED"}:
+    if classification in {"NO_TRADE", "NOT_LISTED", "DELISTED", ISOLATED_CLASSIFICATION}:
         if item["bar_count"] or item["trade_date"] is not None:
             raise ValueError("absence conflicts with stored bar")
         return None

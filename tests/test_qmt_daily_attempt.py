@@ -212,3 +212,200 @@ def test_multi_session_daily_import_continues_past_an_unproved_security(tmp_path
     first, second = json.loads(capsys.readouterr().out)["results"]
     assert first["status"] == "BLOCKED" and set(first["unresolved_codes"]) == {symbols[1]}
     assert second["status"] == "READY" and second["rows"] == 2
+
+
+def test_majority_verified_daily_isolates_single_unproved_stock_and_publishes_end_to_end(monkeypatch, tmp_path):
+    from server.common import daily_stock_universe, qmt_datadir_minute_coverage
+
+    engine = attempt_database()
+    columns = (
+        "manifest_hash schema_version dataset period provider trade_date status strategy_eligible "
+        "run_id catalog_batch_id catalog_manifest_hash calendar_batch_id calendar_manifest_hash "
+        "source_batch_id grid_profile expected_entity_count entity_count expected_traded_count "
+        "actual_traded_count no_trade_count bar_count expected_entity_set_hash expected_traded_set_hash "
+        "actual_traded_set_hash no_trade_set_hash entity_root_hash reason_count captured_at "
+        "manifest_json created_at"
+    ).split()
+    int_columns = {
+        "strategy_eligible", "expected_entity_count", "entity_count",
+        "expected_traded_count", "actual_traded_count", "no_trade_count",
+        "bar_count", "reason_count",
+    }
+    with engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE qmt_history_coverage_manifest ("
+            + ",".join(col + (" INTEGER" if col in int_columns else " TEXT") for col in columns)
+            + ",PRIMARY KEY(manifest_hash))"
+        ))
+        conn.execute(text(
+            "CREATE TABLE qmt_history_coverage_entity ("
+            "manifest_hash TEXT,stock_code TEXT,expected_state TEXT,classification TEXT,"
+            "bar_count INTEGER,time_set_hash TEXT,first_time TEXT,last_time TEXT,"
+            "source_row_hash TEXT,row_hash TEXT,created_at TEXT,PRIMARY KEY(manifest_hash,stock_code))"
+        ))
+        conn.execute(text(
+            "CREATE TABLE sm_stock_kline ("
+            "stock_code TEXT,trade_time TEXT,trade_date TEXT,k_type INTEGER,adjust_type INTEGER,"
+            "open REAL,close REAL,high REAL,low REAL,volume REAL,amount REAL,`change` REAL,"
+            "change_pct REAL,pre_close REAL,qmt_code TEXT,data_source TEXT,source_time TEXT,"
+            "received_at TEXT,batch_id TEXT,data_version TEXT,quality_status TEXT,permission_status TEXT)"
+        ))
+
+    isolated_code = "600491"
+    traded_codes = [f"{300000 + idx:06d}" for idx in range(5575)]
+    catalog, calendar = authorities()
+    all_codes = sorted((*traded_codes, *SUSPENDED, IPO, "600180", isolated_code))
+    assert len(all_codes) == 5584
+    catalog.eligible_codes = lambda day: all_codes
+    quotes = snapshot()
+    quotes["quotes"]["600180.SH"] = dict(quotes["quotes"][SUSPENDED[0] + ".SZ"])
+    quotes["quotes"]["600491.SH"] = {
+        **quotes["quotes"][SUSPENDED[0] + ".SZ"], "stockStatus": 5,
+    }
+
+    monkeypatch.setattr(daily, "_daily_transaction", lambda eng: eng.begin())
+    monkeypatch.setattr(daily, "load_stock_catalog", lambda *a, **kw: catalog)
+    monkeypatch.setattr(daily, "load_trade_calendar_receipt", lambda *a, **kw: calendar)
+    monkeypatch.setattr(coverage, "load_stock_catalog", lambda *a, **kw: catalog)
+    monkeypatch.setattr(coverage, "load_trade_calendar_receipt", lambda *a, **kw: calendar)
+    monkeypatch.setattr(daily, "retained_listing_evidence", lambda *a, **kw: {})
+    monkeypatch.setattr(daily, "load_daily_suspension_documents", lambda *a, **kw: {})
+    monkeypatch.setattr(daily, "load_daily_delisting_documents", lambda *a, **kw: {})
+    monkeypatch.setattr(spool, "read_snapshot", lambda *a, **kw: quotes)
+    monkeypatch.setattr(official_listing_evidence, "load_official_listing_evidence", lambda *a, **kw: listing())
+
+    session = datetime.fromisoformat(DAY).date()
+    values = ("10", "11", "11", "10", "100", "1100", "10", "1", "10")
+    harvested = {
+        "rows": [(code, DAY, session, *values) for code in traded_codes],
+        "codes": set(traded_codes),
+        "digest": "e" * 64,
+        "reused_codes": 0,
+        "native_records": {},
+    }
+    proof = daily._coverage_manifest(
+        engine, session=session, harvested=harvested, run_id="qdd_20261221204000_abcd1234",
+        attempt_root=tmp_path, save_partial=True,
+    )
+    assert proof["status"] == "EXACT"
+    assert proof["strategy_eligible"] is True
+    assert proof["dataset"] == "stock_daily"
+    assert list(proof["isolated_unresolved_codes"]) == [isolated_code]
+    assert "NO_VERIFIED_DAILY_STATUS" in proof["isolated_unresolved_codes"][isolated_code]
+    assert len(proof["entities"]) == 5584
+    isolated_entities = [e for e in proof["entities"] if e["stock_code"] == isolated_code]
+    assert len(isolated_entities) == 1
+    assert isolated_entities[0]["classification"] == coverage.ISOLATED_CLASSIFICATION
+    assert isolated_entities[0]["evidence"]["kind"] == coverage.ISOLATED_EVIDENCE_KIND
+    assert coverage.validate_manifest(proof, catalog=catalog, calendar=calendar) == proof
+
+    # Persist bars, manifest, and receipt without any fake bar for 600491.
+    known_at = proof["captured_at"]
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO sm_stock_kline VALUES "
+                "(:code,:ts,:day,1,0,10,11,11,10,100,1100,1,10,10,:qmt,'qmt_datadir',:ts,:rec,'b1','v1','VERIFIED','SUPPORTED')"
+            ),
+            [
+                {"code": code, "ts": f"{DAY} 15:00:00", "day": DAY, "qmt": f"{code}.SZ", "rec": known_at}
+                for code in traded_codes
+            ],
+        )
+        coverage.insert_manifest(conn, proof)
+        # SQLite CURRENT_TIMESTAMP is UTC while captured_at is CST; align for display cutoff check.
+        conn.execute(
+            text("UPDATE qmt_history_coverage_manifest SET created_at=:ts WHERE manifest_hash=:h"),
+            {"ts": known_at, "h": proof["manifest_hash"]},
+        )
+        detail = {
+            "readback_rows": len(traded_codes),
+            "readback_codes": len(traded_codes),
+            "row_hash": "a" * 64,
+            "eligible_code_count": len(all_codes),
+            "coverage": 1.0,
+            "full_market_manifest_hash": proof["manifest_hash"],
+            "isolated_unresolved_codes": proof["isolated_unresolved_codes"],
+            "isolated_unresolved_count": 1,
+        }
+        conn.execute(
+            text(
+                "INSERT INTO qmt_datadir_import_partition VALUES "
+                "('stock_daily',:day,:root,'COMPLETE',:n,:n,:sha,:run_id,:fin,:fin,:detail)"
+            ),
+            {
+                "day": DAY, "root": str(tmp_path), "n": len(traded_codes), "sha": "e" * 64,
+                "run_id": proof["run_id"], "fin": known_at,
+                "detail": json.dumps(detail, ensure_ascii=False),
+            },
+        )
+        assert conn.execute(
+            text("SELECT COUNT(*) FROM sm_stock_kline WHERE trade_date=:d AND stock_code=:c"),
+            {"d": DAY, "c": isolated_code},
+        ).scalar_one() == 0
+
+    loaded = coverage.load_daily_manifest(engine, DAY, decision_known_at=known_at)
+    assert loaded == proof
+    display = coverage.read_verified_daily_display_bars(
+        engine, DAY, [traded_codes[0], isolated_code], decision_known_at=known_at,
+    )
+    assert set(display) == {traded_codes[0]}
+    assert isolated_code not in display
+
+    scope = qmt_datadir_minute_coverage.trade_scope(engine, DAY, decision_known_at=known_at)
+    assert len(scope["codes"]) == len(traded_codes)
+    assert isolated_code not in scope["codes"]
+
+    monkeypatch.setattr(daily_stock_universe, "validate_stock_catalog_runtime_schema", lambda *a, **kw: None)
+    universe = daily_stock_universe.load_daily_stock_universe(engine, DAY, decision_known_at=known_at)
+    assert len(universe.expected_codes) == len(traded_codes)
+    assert isolated_code in universe.excluded_no_row_codes
+    engine.dispose()
+
+
+def test_large_missing_gap_still_blocks_and_tampered_isolation_is_rejected():
+    catalog, calendar = authorities()
+    traded_codes = [f"{300000 + idx:06d}" for idx in range(5563)]
+    unresolved_21 = [f"{600400 + idx:06d}" for idx in range(21)]
+    catalog.eligible_codes = lambda day: sorted((*traded_codes, *unresolved_21))
+    rows = [{**bar(), "stock_code": code} for code in traded_codes]
+
+    blocked = coverage.build_manifest(
+        catalog=catalog, calendar=calendar, day=DAY, rows=rows, run_id="qdd-gap",
+        captured_at=CUTOFF, snapshot={}, allow_partial=True,
+    )
+    assert blocked["status"] == "PARTIAL"
+    assert blocked["strategy_eligible"] is False
+    assert blocked["dataset"] == coverage.ATTEMPT_DATASET
+    assert len(blocked["unresolved_codes"]) == 21
+    with pytest.raises(ValueError):
+        coverage.validate_manifest(blocked, catalog=catalog, calendar=calendar)
+
+    # Also verify tampered isolation manifest exceeding threshold is rejected.
+    isolated_entities = [
+        {"stock_code": code, "classification": "TRADED", "evidence": coverage.canonical_bar(row),
+         "row_hash": coverage.canonical_digest({"stock_code": code, "classification": "TRADED", "evidence": coverage.canonical_bar(row)})}
+        for code, row in zip(traded_codes, rows)
+    ] + [
+        {"stock_code": code, "classification": coverage.ISOLATED_CLASSIFICATION,
+         "evidence": {"kind": coverage.ISOLATED_EVIDENCE_KIND, "stock_code": code, "target_date": DAY, "reason": "NO_VERIFIED_DAILY_STATUS"},
+         "row_hash": coverage.canonical_digest({
+             "stock_code": code, "classification": coverage.ISOLATED_CLASSIFICATION,
+             "evidence": {"kind": coverage.ISOLATED_EVIDENCE_KIND, "stock_code": code, "target_date": DAY, "reason": "NO_VERIFIED_DAILY_STATUS"},
+         })}
+        for code in unresolved_21
+    ]
+    isolated_entities.sort(key=lambda item: item["stock_code"])
+    tampered = {
+        "schema": coverage.SCHEMA, "dataset": "stock_daily", "provider": coverage.PROVIDER,
+        "trade_date": DAY, "status": "EXACT", "strategy_eligible": True,
+        "run_id": "qdd-tamper", "captured_at": CUTOFF.isoformat(" "),
+        "catalog_batch_id": catalog.batch_id, "catalog_manifest_hash": catalog.manifest_hash,
+        "catalog_member_set_hash": catalog.member_set_hash,
+        "calendar_batch_id": calendar.batch_id, "calendar_manifest_hash": calendar.manifest_hash,
+        "entities": isolated_entities,
+        "isolated_unresolved_codes": {code: "NO_VERIFIED_DAILY_STATUS" for code in unresolved_21},
+    }
+    tampered["manifest_hash"] = coverage.canonical_digest(tampered)
+    with pytest.raises(ValueError, match="isolated daily anomaly inventory differs"):
+        coverage.validate_manifest(tampered, catalog=catalog, calendar=calendar)

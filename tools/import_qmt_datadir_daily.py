@@ -65,6 +65,7 @@ from server.common.qmt_datadir_result import (  # noqa: E402
 )
 from server.common.qmt_datadir_daily_coverage import (  # noqa: E402
     ATTEMPT_DATASET,
+    ISOLATED_CLASSIFICATION,
     NATIVE_AMOUNT_WORD,
     NATIVE_EVIDENCE_DATASET,
     build_manifest,
@@ -528,7 +529,7 @@ def _coverage_manifest(engine, *, session, harvested, run_id, historical_documen
     if proof.get("status") == "PARTIAL" and save_partial:
         _save_daily_attempt(engine, proof=proof, source_root=attempt_root,
                             harvested=harvested, previous_run=prior_run)
-    elif retained and proof["status"] == "EXACT":
+    elif (retained or proof.get("isolated_unresolved_codes")) and proof["status"] == "EXACT":
         validate_manifest(proof, catalog=catalog, calendar=calendar)
     return proof
 
@@ -860,7 +861,7 @@ def _publish(
             entity["evidence"].get("kind") == DAILY_SUSPENSION_KIND
             or (
                 not historical and (
-                    entity["classification"] == "DELISTED"
+                    entity["classification"] in {"DELISTED", ISOLATED_CLASSIFICATION}
                     or (entity["classification"] == "NOT_LISTED" and "not_listed_through" in entity["evidence"])
                     or str((entity["evidence"].get("native_tick") or {}).get("_probiga_observed_at") or "")[:10]
                     > session.isoformat()
@@ -1066,6 +1067,9 @@ def _publish(
             "coverage": 1.0,
             "full_market_manifest_hash": coverage_manifest["manifest_hash"],
         }
+        if coverage_manifest.get("isolated_unresolved_codes"):
+            detail["isolated_unresolved_codes"] = dict(coverage_manifest["isolated_unresolved_codes"])
+            detail["isolated_unresolved_count"] = len(coverage_manifest["isolated_unresolved_codes"])
         if previous is not None:
             detail["prior_completion"] = previous
         connection.execute(
@@ -1111,6 +1115,9 @@ def _publish(
         "readback_rows": int(fingerprint["row_count"]),
         "readback_codes": int(fingerprint["code_count"]),
     }
+    if coverage_manifest.get("isolated_unresolved_codes"):
+        result["isolated_unresolved_codes"] = dict(coverage_manifest["isolated_unresolved_codes"])
+        result["isolated_unresolved_count"] = len(coverage_manifest["isolated_unresolved_codes"])
     if repair:
         receipt = load_receipt(engine, dataset=DATASET, trade_date=session.isoformat())
         if (not receipt or receipt.get("run_id") != run_id or receipt.get("status") != "COMPLETE"
@@ -1341,6 +1348,8 @@ def main(argv: list[str] | None = None) -> int:
                     append_detail["public_fallback_codes"] = sorted(public)
                     append_detail["bar_providers"] = {SOURCE: len(harvested["rows"]) - len(public),
                                                       SINA_PROVIDER: len(public)}
+            if coverage_manifest.get("isolated_unresolved_codes"):
+                append_detail["isolated_unresolved_codes"] = dict(coverage_manifest["isolated_unresolved_codes"])
             results.append({
                 "session": session.isoformat(),
                 "status": "READY",
