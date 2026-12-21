@@ -34,6 +34,7 @@ from server.engine.market_truth import (
     compute_market_mood_score,
     evaluate_active_styles,
     evaluate_recommend_action_policy,
+    is_post_close_trade_date_ready,
     load_market_truth,
     price_limit_threshold_pct,
 )
@@ -1591,6 +1592,17 @@ def build_four_lane_pool(
     td = str(truth.get("trade_date") or trade_date or "")
     if not td or truth.get("status") != "READY":
         return {"schema": POOL_SCHEMA, "status": "UNAVAILABLE", "trade_date": td, "lanes": {}, "flat_items": []}
+    if persist:
+        ready, block_reason = is_post_close_trade_date_ready(engine, td)
+        if not ready:
+            return {
+                "schema": POOL_SCHEMA,
+                "status": "UNAVAILABLE",
+                "trade_date": td,
+                "reason": block_reason,
+                "lanes": {},
+                "flat_items": [],
+            }
 
     target_n = max(1, int(top_n))
     hist_doc = _kv_read(engine, ACTION_POOL_KEY) or {"schema": POOL_SCHEMA, "by_date": {}}
@@ -2194,12 +2206,46 @@ def load_action_pool(
     *,
     edition: str = "auto",
 ) -> dict[str, Any]:
-    """Load persisted unified 4-lane pool (supports ``auto``, ``post_close``, ``premarket``)."""
+    """Load persisted unified 4-lane pool (supports ``auto``, ``post_close``, ``premarket``).
+
+    Guards against pre-15:00 bogus same-day ``post_close`` entries: before 15:00 on a trading day,
+    an unclosed same-day ``post_close`` bucket is ignored so the valid prior-close / premarket pool serves.
+    """
     doc = _kv_read(engine, ACTION_POOL_KEY) or {}
     by_date = doc.get("by_date") or {}
     if not by_date:
         return {"schema": POOL_SCHEMA, "status": "UNAVAILABLE", "trade_date": str(trade_date or ""), "lanes": {}, "flat_items": []}
-    key = str(trade_date)[:10] if trade_date else sorted(by_date)[-1]
+
+    now_sh = _now_shanghai()
+    today_str = now_sh.date().isoformat()
+    before_close = now_sh.hour < 15
+
+    def _bucket_valid(d_key: str, b: Any) -> bool:
+        if not isinstance(b, dict):
+            return False
+        if d_key > today_str:
+            return False
+        if d_key == today_str and before_close:
+            # Before 15:00 close, never serve a bogus today post_close snapshot
+            return False
+        return True
+
+    req_key = str(trade_date or "").strip()[:10]
+    if req_key and _bucket_valid(req_key, by_date.get(req_key)):
+        key = req_key
+    elif req_key and (req_key > today_str or (req_key == today_str and before_close)):
+        valid_keys = [d for d in sorted(by_date) if _bucket_valid(d, by_date.get(d))]
+        if not valid_keys:
+            return {"schema": POOL_SCHEMA, "status": "UNAVAILABLE", "trade_date": req_key, "lanes": {}, "flat_items": []}
+        key = valid_keys[-1]
+    elif req_key:
+        key = req_key
+    else:
+        valid_keys = [d for d in sorted(by_date) if _bucket_valid(d, by_date.get(d))]
+        if not valid_keys:
+            return {"schema": POOL_SCHEMA, "status": "UNAVAILABLE", "trade_date": "", "lanes": {}, "flat_items": []}
+        key = valid_keys[-1]
+
     bucket = by_date.get(key)
     if not isinstance(bucket, dict):
         return {"schema": POOL_SCHEMA, "status": "UNAVAILABLE", "trade_date": key, "lanes": {}, "flat_items": []}

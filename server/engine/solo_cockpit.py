@@ -316,6 +316,52 @@ def evaluate_auction_light(
     return {"code": "YELLOW", "label": f"🟡 弱势观察 ({gap:+.1f}%)", "tone": "warning"}
 
 
+def _with_live_quotes(engine, payload: dict[str, Any]) -> dict[str, Any]:
+    """Attach fresh <3ms sm_stock_current live quotes on a shallow-cloned solo_cockpit payload."""
+    if not isinstance(payload, dict) or payload.get("status") != "ok":
+        return payload
+    try:
+        from server.engine.market_truth import overlay_live_quotes_on_items
+        td = str(payload.get("trade_date") or "")[:10]
+        out = dict(payload)
+        pb = dict(payload.get("playbooks") or {})
+        dragons = [dict(x) for x in (pb.get("dragons") or []) if isinstance(x, dict)]
+        pullbacks = [dict(x) for x in (pb.get("pullbacks") or []) if isinstance(x, dict)]
+        pb["dragons"] = dragons
+        pb["pullbacks"] = pullbacks
+        out["playbooks"] = pb
+
+        aw = dict(payload.get("all_weather") or {})
+        aw_cands = [dict(x) for x in (aw.get("candidates") or []) if isinstance(x, dict)]
+        aw["candidates"] = aw_cands
+        out["all_weather"] = aw
+
+        all_items: list[dict[str, Any]] = dragons + pullbacks + aw_cands
+        ut = payload.get("unified_truth")
+        if isinstance(ut, dict) and isinstance(ut.get("action_pool"), dict):
+            ut_c = dict(ut)
+            ap_c = dict(ut["action_pool"])
+            flat_c = [dict(x) for x in (ap_c.get("flat_items") or []) if isinstance(x, dict)]
+            lanes_c = {
+                lk: [dict(x) for x in (lv or []) if isinstance(x, dict)]
+                for lk, lv in (ap_c.get("lanes") or {}).items()
+            }
+            ap_c["flat_items"] = flat_c
+            ap_c["lanes"] = lanes_c
+            ut_c["action_pool"] = ap_c
+            out["unified_truth"] = ut_c
+            all_items.extend(flat_c)
+            for lv in lanes_c.values():
+                all_items.extend(lv)
+
+        lm = overlay_live_quotes_on_items(engine, all_items, pool_trade_date=td)
+        out["quote_is_live"] = bool(lm.get("quote_is_live"))
+        out["live_snapshot_at"] = lm.get("live_snapshot_at")
+        return out
+    except Exception:
+        return payload
+
+
 def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: bool = False) -> dict[str, Any]:
     """Build single-screen solo-trader cockpit strictly from the unified 4-lane chain (<1s cold, <50ms cached)."""
     from server.engine.market_truth import read_unified_db_version
@@ -329,9 +375,9 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
             if hit:
                 hit_ts, hit_ver, hit_payload = hit
                 if live_ver and hit_ver == live_ver and (now - hit_ts) < _CACHE_TTL:
-                    return hit_payload
+                    return _with_live_quotes(engine, hit_payload)
                 if not live_ver and (now - hit_ts) < _CACHE_TTL:
-                    return hit_payload
+                    return _with_live_quotes(engine, hit_payload)
                 _CACHE.pop(cache_key, None)
         db_hit = _db_cache_read(engine, cache_key, expected_version=live_ver)
         if db_hit:
@@ -349,7 +395,7 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
                             with _CACHE_LOCK:
                                 _REFRESHING.discard(cache_key)
                     threading.Thread(target=_bg_db, daemon=True).start()
-            return db_payload
+            return _with_live_quotes(engine, db_payload)
 
     from server.common.battle_chain_delivery import load_unified_battle_bundle
     from server.engine.strategy_four_lanes import evaluate_holding_handoffs
@@ -793,7 +839,7 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
         if len(_CACHE) > 24:
             _CACHE.pop(next(iter(_CACHE)))
     _db_cache_write(engine, cache_key, payload, source_version=live_ver)
-    return payload
+    return _with_live_quotes(engine, payload)
 
 
 def diagnose_single_stock(engine, stock_code: str, requested_date: str | None = None) -> dict[str, Any]:

@@ -13989,6 +13989,22 @@ def recommended_stocks(
             with _cache_lock:
                 cached_ver = _recommended_cache_versions.get(cache_key)
             if not live_db_ver or cached_ver is None or cached_ver == live_db_ver:
+                if isinstance(cached, dict) and isinstance(cached.get("data"), list) and cached.get("data"):
+                    try:
+                        from server.engine.market_truth import overlay_live_quotes_on_items
+                        cloned = dict(cached)
+                        cloned_rows = [dict(r) if isinstance(r, dict) else r for r in cached["data"]]
+                        lm = overlay_live_quotes_on_items(get_engine(), cloned_rows, pool_trade_date=str(cloned.get("date") or ""))
+                        cloned["data"] = cloned_rows
+                        cloned["quote_is_live"] = lm["quote_is_live"]
+                        cloned["live_snapshot_at"] = lm["live_snapshot_at"]
+                        if isinstance(cloned.get("freshness"), dict):
+                            fr = dict(cloned["freshness"])
+                            fr["quote_mode"] = f"实时行情 {lm['live_snapshot_at']}" if lm["quote_is_live"] else f"选股日收盘 {cloned.get('date') or ''}"
+                            cloned["freshness"] = fr
+                        return cloned
+                    except Exception:
+                        pass
                 return cached
             with _cache_lock:
                 _cache_store.pop(cache_key, None)
@@ -14120,8 +14136,16 @@ def recommended_stocks(
                             "model_version": str(unified_pool.get("schema") or "probiga.daily-action-pool.v3"),
                         })
                     result["date"] = str(unified_pool.get("trade_date") or result.get("date") or "")
+                    live_quote_meta = {"quote_is_live": False, "live_snapshot_at": None, "live_count": 0}
+                    try:
+                        from server.engine.market_truth import overlay_live_quotes_on_items
+                        live_quote_meta = overlay_live_quotes_on_items(eng, unified_rows, pool_trade_date=result["date"])
+                    except Exception:
+                        pass
                     result["data"] = unified_rows
                     result["total"] = len(unified_rows)
+                    result["quote_is_live"] = bool(live_quote_meta.get("quote_is_live"))
+                    result["live_snapshot_at"] = live_quote_meta.get("live_snapshot_at")
                     result["edition"] = str(unified_pool.get("edition") or "post_close")
                     result["stage"] = str(unified_pool.get("stage") or "PRE_AUCTION_WATCH")
                     result["data_cutoff_at"] = str(unified_pool.get("data_cutoff_at") or "")
@@ -14152,6 +14176,11 @@ def recommended_stocks(
                         "pool_count": len(unified_rows),
                         "stage": result["stage"],
                         "data_cutoff_at": result["data_cutoff_at"],
+                        "quote_mode": (
+                            f"实时行情 {result['live_snapshot_at']}"
+                            if result.get("quote_is_live")
+                            else f"选股日收盘 {result['date']}"
+                        ),
                     })
                     result["freshness"] = freshness_obj
                     try:

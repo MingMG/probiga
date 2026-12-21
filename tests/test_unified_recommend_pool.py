@@ -908,3 +908,92 @@ def test_bug_b_multi_worker_cache_invalidation_on_db_version_bump(monkeypatch):
     monkeypatch.setattr(hd_router, "_recommended_cache_versions", hd_worker_b_vers)
     rb2 = hd_router.recommended_stocks("", "", "")
     assert ra2["seq"] == 3 and rb2["seq"] == 4
+
+
+def test_intraday_live_quote_overlay_and_preclose_post_close_hard_gate(monkeypatch):
+    """Bug 1 (sm_stock_current live quote overlay) + Bug 2 (block pre-15:00 bogus post_close writes)."""
+    from datetime import datetime as _dt
+    from server.api.routers import hot_data as hd_router
+    from server.engine import market_truth as mt_mod
+    from server.engine import strategy_four_lanes as fl_mod
+
+    engine = _sqlite_db()
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE sm_stock_current (stock_code VARCHAR(16), price REAL, change_pct REAL, snapshot_at DATETIME)"))
+        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600785', '2026-12-18', 1, 0, 11.1, 11.8, 11.0, 11.58, 10.96, 5.66, 2000000, 220000000)"))
+        conn.execute(text("INSERT INTO sm_stock_current VALUES ('600785', 11.51, -0.60, '2026-12-21 09:49:50')"))
+
+    # Freeze Shanghai time to 2026-12-21 09:45:00 (intraday, before 15:00 close!)
+    monkeypatch.setattr(mt_mod, "_now_shanghai", lambda: _dt(2026, 12, 21, 9, 45, 0))
+    monkeypatch.setattr(fl_mod, "_now_shanghai", lambda: _dt(2026, 12, 21, 9, 45, 0))
+
+    # Bug 2: Hard gate MUST reject 2026-12-21 post_close before 15:00 and fall back to 2026-12-18!
+    ready21, reason21 = mt_mod.is_post_close_trade_date_ready(engine, "2026-12-21")
+    assert ready21 is False and reason21 == "before_market_close_1500"
+    ready18, reason18 = mt_mod.is_post_close_trade_date_ready(engine, "2026-12-18")
+    assert ready18 is True and reason18 == "ok"
+    assert mt_mod.resolve_latest_trade_date(engine, "2026-12-21") == "2026-12-18"
+
+    # Attempting build_four_lane_pool for unclosed 2026-12-21 MUST NOT persist a bogus empty post_close pool!
+    unavail = fl_mod.build_four_lane_pool(
+        engine,
+        {"status": "READY", "trade_date": "2026-12-21", "action_policy": {}, "sentiment": {}},
+        trade_date="2026-12-21",
+        persist=True,
+    )
+    assert unavail["status"] == "UNAVAILABLE" and unavail["reason"] == "before_market_close_1500"
+
+    # Even if a bogus 2026-12-21 post_close bucket somehow exists in KV, load_action_pool ignores it before 15:00!
+    valid_18 = {
+        "schema": fl_mod.POOL_SCHEMA, "status": "READY", "edition": "post_close", "stage": "PRE_AUCTION_WATCH",
+        "trade_date": "2026-12-18", "data_cutoff_at": "2026-12-18 15:00:00",
+        "action_policy": {"action_level": "LIGHT_TRIAL", "action_label": "轻仓试错（防守）", "position_cap_pct": 15, "single_stock_cap_pct": 5},
+        "flat_items": [{"stock_code": "600785", "stock_name": "新华百货", "industry": "商贸零售", "lane": "swing", "lane_name": "波段", "close": 11.58, "change_pct": 5.66, "amount_yi": 2.2, "score": 88.0}],
+        "lanes": {"short_term": [], "swing": [], "main_wave": [], "mainline": []},
+    }
+    bogus_21 = {
+        "schema": fl_mod.POOL_SCHEMA, "status": "READY", "edition": "post_close",
+        "trade_date": "2026-12-21", "data_cutoff_at": "2026-12-21 15:00:00", "flat_items": [], "lanes": {},
+    }
+    mt_mod._kv_write(engine, fl_mod.ACTION_POOL_KEY, {"schema": fl_mod.POOL_SCHEMA, "by_date": {"2026-12-18": valid_18, "2026-12-21": bogus_21}})
+    loaded = fl_mod.load_action_pool(engine)
+    assert loaded["trade_date"] == "2026-12-18" and len(loaded["flat_items"]) == 1
+
+    # Bug 1: /api/hot-data/recommended-stocks overlays live sm_stock_current (-0.60%) while preserving signal (+5.66%)
+    monkeypatch.setattr(hd_router, "get_engine", lambda: engine)
+    monkeypatch.setattr(hd_router, "_cache_get", lambda *a, **kw: None)
+    monkeypatch.setattr(hd_router, "_cache_set", lambda *a, **kw: None)
+    monkeypatch.setattr(hd_router, "_recommended_stocks_v2", lambda *a, **kw: {"date": "2026-12-18", "data": [], "total": 0})
+    rec = hd_router.recommended_stocks("", "", "")
+    assert rec["total"] == 1 and rec["date"] == "2026-12-18"
+    assert rec["quote_is_live"] is True and rec["live_snapshot_at"] == "2026-12-21 09:49:50"
+    row0 = rec["data"][0]
+    assert row0["price"] == 11.51 and row0["live_price"] == 11.51
+    assert row0["change_pct"] == -0.60 and row0["live_change_pct"] == -0.60
+    assert row0["signal_close"] == 11.58 and row0["signal_change_pct"] == 5.66
+    assert row0["quote_is_live"] is True
+
+
+def test_bug3_morning_delivery_lane_catchup_and_analysis_fast_release():
+    """Bug 3 regression: 08:30/09:26 tasks use dedicated delivery lane + bounded catchup; release_catchup analysis_fast is bounded."""
+    from datetime import datetime as _dt
+    from server.api import scheduler_runtime as sr
+
+    for tt in ("recommend_premarket_refresh", "battle_chain_auction", "battle_chain_review", "battle_chain_weekly", "zhukuang_funnel_daily"):
+        assert tt in sr.USER_DELIVERY_LANE_TASK_TYPES
+        assert tt in sr.CRITICAL_CRON_CATCHUP_TASK_TYPES
+        assert sr._uses_delivery_lane({"task_type": tt}) is True
+
+    # 08:30 premarket refresh missed by 5 minutes (08:35) MUST catch up; at 09:30 (past 55m window) MUST NOT run!
+    row_150 = {"task_type": "recommend_premarket_refresh", "cron_time": "08:30", "last_triggered_at": None, "last_run_status": "pending"}
+    assert sr._overdue_cron_allowed(row_150, now=_dt(2026, 12, 21, 8, 35), cron_time="08:30", startup_time=_dt(2026, 12, 20, 23, 45)) is True
+    assert sr._overdue_cron_allowed(row_150, now=_dt(2026, 12, 21, 9, 30), cron_time="08:30", startup_time=_dt(2026, 12, 20, 23, 45)) is False
+
+    # 09:26 auction missed by 3 minutes (09:29) MUST catch up; at 10:00 (past 15m window) MUST NOT run!
+    row_146 = {"task_type": "battle_chain_auction", "cron_time": "09:26", "last_triggered_at": None, "last_run_status": "pending"}
+    assert sr._overdue_cron_allowed(row_146, now=_dt(2026, 12, 21, 9, 29), cron_time="09:26", startup_time=_dt(2026, 12, 20, 23, 45)) is True
+    assert sr._overdue_cron_allowed(row_146, now=_dt(2026, 12, 21, 10, 0), cron_time="09:26", startup_time=_dt(2026, 12, 20, 23, 45)) is False
+
+    # release_catchup analysis_fast is bounded (60m), while ordinary cron preserves existing contract
+    assert sr._task_timeout_minutes({"task_type": "analysis_fast", "_trigger_source": "release_catchup"}) == 60
+    assert sr._task_timeout_minutes({"task_type": "analysis_fast", "cron_time": "22:20"}) is None
