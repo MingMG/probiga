@@ -5750,6 +5750,57 @@ controlled_guard_assert_unit_fenced probiga-scheduler disabled \
     ]
 
 
+def test_guard_boundary_accepts_exited_historical_exec_main_pid(tmp_path: Path) -> None:
+    bash = _bash()
+    if bash is None:
+        pytest.skip("bash is required for the executable guard boundary test")
+    source = (ROOT / "deploy/production_deploy.sh").read_text(encoding="utf-8")
+    bodies = _shell_function_bodies(source)
+    shell_functions = "".join(
+        _function(name, bodies[name])
+        for name in ("controlled_guard_fail", "controlled_guard_assert_unit_fenced")
+    )
+    stderr_path = tmp_path / "stderr"
+    harness = f"""
+set -u
+EXIT_MONO=0
+systemctl() {{
+  case "$*" in
+    *'LoadState --value probiga-scheduler'*) printf 'loaded\n' ;;
+    *'ActiveState --value probiga-scheduler'*) printf 'inactive\n' ;;
+    *'UnitFileState --value probiga-scheduler'*) printf 'disabled\n' ;;
+    *'-p MainPID --value probiga-scheduler'*) printf '0\n' ;;
+    *'-p ExecMainPID --value probiga-scheduler'*) printf '4194300\n' ;;
+    *'-p ExecMainExitTimestampMonotonic --value probiga-scheduler'*) printf '%s\n' "$EXIT_MONO" ;;
+    *) printf '\n' ;;
+  esac
+}}
+{shell_functions}
+if controlled_guard_assert_unit_fenced probiga-scheduler disabled \
+    2> {stderr_path.as_posix()!r}; then exit 50; fi
+EXIT_MONO=681809967206
+controlled_guard_assert_unit_fenced probiga-scheduler disabled \
+    2>> {stderr_path.as_posix()!r} || exit 51
+"""
+    harness_path = tmp_path / "guard-exited-exec-main-pid-harness.sh"
+    harness_path.write_text(harness, encoding="utf-8", newline="\n")
+    completed = subprocess.run(
+        [bash, str(harness_path)],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    reported = stderr_path.read_text(encoding="utf-8").splitlines()
+    assert reported == [
+        "database_writer_guard_boundary_failed="
+        "unit_exec_main_pid_alive:probiga-scheduler:4194300"
+    ]
+
+
 def _rollback_guard_harness(
     tmp_path: Path,
     *,
