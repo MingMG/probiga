@@ -37,6 +37,7 @@ from server.common.qmt_stock_catalog import load_target_stock_catalog  # noqa: E
 
 
 EASTMONEY_URL = "https://push2delay.eastmoney.com/api/qt/clist/get"
+EASTMONEY_FALLBACK_URL = "https://push2.eastmoney.com/api/qt/clist/get"
 EASTMONEY_MARKETS = (
     "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,"
     "m:0+t:81+s:2048"
@@ -171,9 +172,14 @@ def _new_session() -> requests.Session:
     session.trust_env = False
     session.headers.update(
         {
-            "User-Agent": "Mozilla/5.0 ProBigA-Intraday-Flow/1.0",
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            ),
             "Accept": "application/json,text/plain,*/*",
+            "Accept-Language": "zh-CN,zh;q=0.9",
             "Referer": "https://data.eastmoney.com/",
+            "Connection": "close",
         }
     )
     return session
@@ -202,12 +208,19 @@ def _request_page(
         "fs": EASTMONEY_MARKETS,
         "fields": EASTMONEY_FIELDS,
     }
+    urls = (EASTMONEY_URL, EASTMONEY_FALLBACK_URL)
+    max_attempts = max(1, attempts)
+    # On real requests.Session, allow extra bounded recovery attempts for transient RemoteDisconnected resets
+    is_real_requests_session = isinstance(session, requests.Session)
+    effective_attempts = max(max_attempts, 5) if is_real_requests_session else max_attempts
     last_error: BaseException | None = None
-    for attempt in range(1, max(1, attempts) + 1):
+    active_session = session
+    for attempt in range(1, effective_attempts + 1):
+        url = urls[0] if (attempt % 2 == 1 or not is_real_requests_session) else urls[1]
         try:
-            extra_headers = {"Connection": "close"} if attempt > 1 else None
-            response = session.get(
-                EASTMONEY_URL,
+            extra_headers = {"Connection": "close"} if is_real_requests_session else None
+            response = active_session.get(
+                url,
                 params=params,
                 timeout=timeout,
                 **({"headers": extra_headers} if extra_headers else {}),
@@ -219,10 +232,24 @@ def _request_page(
             return payload
         except (requests.RequestException, TypeError, ValueError) as exc:
             last_error = exc
-            if attempt < max(1, attempts):
-                sleep(max(0.0, retry_delay) * (2 ** (attempt - 1)))
+            # Reset pooled TCP sockets after connection abort / RemoteDisconnected
+            if is_real_requests_session and isinstance(exc, requests.RequestException):
+                try:
+                    if active_session is not session:
+                        active_session.close()
+                except Exception:
+                    pass
+                active_session = _new_session()
+            if attempt < effective_attempts:
+                backoff = min(4.0, max(0.0, retry_delay) * (2 ** (attempt - 1)))
+                sleep(backoff)
+    if is_real_requests_session and active_session is not session:
+        try:
+            active_session.close()
+        except Exception:
+            pass
     raise RuntimeError(
-        f"Eastmoney page {page} failed after {max(1, attempts)} attempts: {last_error}"
+        f"Eastmoney page {page} failed after {effective_attempts} attempts: {last_error}"
     ) from last_error
 
 

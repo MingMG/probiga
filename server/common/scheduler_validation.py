@@ -1387,13 +1387,46 @@ def _collector_skip_status(
         str(task.get("task_type") or "").strip(),
         str(task.get("script_path") or "").replace("\\", "/").strip(),
     )
+    reason = payload.get("reason")
+    if identity == ("intraday_market_alert", "tools/run_intraday_market_alert.py"):
+        return (
+            "skipped"
+            if return_code == 0
+            and str(payload.get("status") or "").lower() == "skipped"
+            and isinstance(reason, str)
+            and reason in {"outside_intraday_window", "non_trading_day"}
+            and set(payload) <= {"status", "reason", "mode", "pattern_theme_close", "trade_date", "now"}
+            else "failed"
+        )
+    if (
+        identity[1] == "tools/run_battle_chain.py"
+        and identity[0] in {
+            "battle_chain_premarket",
+            "battle_chain_auction",
+            "battle_chain_intraday",
+            "battle_chain_review",
+            "battle_chain_weekly",
+        }
+    ):
+        valid_reason = isinstance(reason, str) and (
+            reason in {"not_weekly_close_day", "non_trading_day"}
+            or reason.startswith(("not_weekly_close_day:", "non_trading_day:"))
+        )
+        return (
+            "skipped"
+            if return_code == 0
+            and str(payload.get("status") or "").lower() == "skipped"
+            and valid_reason
+            and set(payload) <= {"status", "window", "reason"}
+            else "failed"
+        )
     reasons = _COLLECTOR_SKIP_CONTRACTS.get(identity, ())
     return (
         "skipped"
         if return_code == 0
         and payload.get("status") == "skipped"
-        and isinstance(payload.get("reason"), str)
-        and payload.get("reason") in reasons
+        and isinstance(reason, str)
+        and reason in reasons
         and set(payload) <= {"status", "reason", "now", "generated_at", "table"}
         else "failed"
     )

@@ -424,18 +424,24 @@
                 '</div></section>';
         }
 
-        // Row 0: Pre-market Health + External Market Gate + Account Drawdown Governor
+        // Row 0: Pre-market Health + External Market Gate + Account Drawdown Governor + System Ops Health
+        var opsH = data.system_ops_health || {};
+        var cog = data.cool_off_guard || {};
         html += '<section style="' + cardStyle + ';padding:12px 16px;background:linear-gradient(90deg,#f8fafc,#ffffff)">' +
-            '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:10px;font-size:12px">' +
+            '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:10px;font-size:12px">' +
             '<div><div style="color:#64748b;font-weight:600;margin-bottom:4px">🩺 09:10 战前体检（P0核心链路）</div>' +
             badge(hlth.label || '待检测', hlth.tone || 'neutral') +
             '<div style="color:#475569;margin-top:4px">' + (hlth.checks || []).map(function (c) { return (c.ok ? '✅' : '⚠️') + esc(c.name); }).join(' · ') + '</div></div>' +
             '<div><div style="color:#64748b;font-weight:600;margin-bottom:4px">🌍 09:15 外盘门禁（A50 / 纳指 / 汇率）</div>' +
             badge(ext.label || '待同步', ext.tone || 'neutral') +
             '<div style="color:#475569;margin-top:4px">' + (ext.items || []).slice(0, 4).map(function (x) { return esc(x.name.replace('美股', '').replace('富时中国', '').replace('港股', '')) + ' ' + fmtPct(x.change_pct); }).join(' · ') + '</div></div>' +
-            '<div><div style="color:#64748b;font-weight:600;margin-bottom:4px">🛡️ 账户回撤自动降档（&gt;5%减半 / &gt;8%锁10%）</div>' +
-            badge(gov.label || '正常', gov.tone || 'safe') +
-            '<div style="color:#475569;margin-top:4px">净值 ' + (gov.total_equity ? '¥' + fmtNum(gov.total_equity, 0) : '—') + ' · 峰值 ' + (gov.peak_equity ? '¥' + fmtNum(gov.peak_equity, 0) : '—') + ' · 系数 ' + fmtNum(gov.position_scale, 2) + 'x</div></div>' +
+            '<div><div style="color:#64748b;font-weight:600;margin-bottom:4px">🛡️ 合并持仓回撤与冷静期刹车</div>' +
+            badge(cog.triggered ? '❄️ 冷静期触发(≤10%)' : '🟢 冷静期未触发', cog.triggered ? 'danger' : 'safe') +
+            '<div style="color:#475569;margin-top:4px">' + esc(cog.reason || gov.label || '正常') + '</div></div>' +
+            '<div><div style="color:#64748b;font-weight:600;margin-bottom:4px">📋 每日系统运维日志（' + esc(opsH.date || currentTradeDate) + '）</div>' +
+            badge('关键链路 ' + esc(opsH.key_pipeline_passed || 0) + '/' + esc(opsH.key_pipeline_total || 9) + ' · 异常任务 ' + esc(opsH.failed_task_count || 0), opsH.tone || 'neutral') +
+            '<div style="color:#475569;margin-top:4px">' + ((opsH.top_anomalies || []).length ? 'Top异常: ' + esc(opsH.top_anomalies.slice(0, 2).map(function (a) { return a.task_name + '(' + a.count + '次)'; }).join(' / ')) : '今日零失败任务') +
+            ' · <a href="/api/system/daily-ops-log" target="_blank" style="color:#2563eb;text-decoration:none">完整JSON</a></div></div>' +
             '</div></section>';
 
         // Row 0.5: Guojin Securities QMT Live Broker Switch & Control Plane
@@ -507,12 +513,13 @@
                 '<th style="' + thStyle + '">股票 / 来源</th><th style="' + thStyle + '">现价 / 涨跌</th><th style="' + thStyle + '">成本 / 浮盈</th><th style="' + thStyle + '">5日量比 / MA5 / MA20</th><th style="' + thStyle + '">防套牢诊断</th><th style="' + thStyle + '">明确应对计划</th>' +
                 '</tr></thead><tbody>' +
                 holdings.map(function (h) {
-                    var srcLabel = h.source === 'GUOJIN_REAL' ? '🏦 国金实盘' : (h.source === 'REAL' ? '真实持仓' : '模拟盘V2');
-                    return '<tr><td style="' + tdStyle + '">' + stockLink(h.stock_code, h.stock_name) + '<br><span style="font-size:11px;color:#64748b">' + esc(srcLabel) + (h.qty ? ' · ' + h.qty + '股' : '') + '</span>' +
+                    var srcLabel = h.source === 'USER_MAIN_PORTFOLIO' ? '💼 主账户持仓' : (h.source === 'GUOJIN_REAL' ? '🏦 国金实盘' : (h.source === 'REAL' ? '真实持仓' : '模拟盘V2'));
+                    var mvTxt = h.market_value ? (' · ¥' + fmtNum(h.market_value, 0)) : '';
+                    return '<tr><td style="' + tdStyle + '">' + stockLink(h.stock_code, h.stock_name) + '<br><span style="font-size:11px;color:#64748b">' + esc(srcLabel) + (h.qty ? ' · ' + h.qty + '股' : '') + mvTxt + '</span>' +
                         ' <button type="button" data-sc-order-side="SELL" data-sc-order-code="' + esc(h.stock_code) + '" data-sc-order-name="' + esc(h.stock_name) + '" data-sc-order-px="' + fmtNum(h.close, 2) + '" data-sc-order-track="HOLDING_SELL" style="margin-left:4px;padding:1px 6px;border:1px solid #16a34a;border-radius:4px;background:#f0fdf4;color:#15803d;cursor:pointer;font-size:10.5px">实盘卖</button></td>' +
-                        '<td style="' + tdStyle + '"><b>' + fmtNum(h.close) + '</b><br>' + fmtPct(h.change_pct) + '</td>' +
-                        '<td style="' + tdStyle + '">' + (h.cost_price ? fmtNum(h.cost_price) + '<br>' + fmtPct(h.pnl_pct) : '—') + '</td>' +
-                        '<td style="' + tdStyle + '">' + (h.vol_ratio_5d == null ? '—' : fmtNum(h.vol_ratio_5d) + 'x') + '<br><span style="color:#64748b">' + fmtNum(h.ma5) + ' / ' + fmtNum(h.ma20) + '</span></td>' +
+                        '<td style="' + tdStyle + '"><b>' + fmtNum(h.close, h.close && h.close < 5 ? 3 : 2) + '</b><br>' + fmtPct(h.change_pct) + '</td>' +
+                        '<td style="' + tdStyle + '">' + (h.cost_price ? fmtNum(h.cost_price, h.cost_price < 5 ? 3 : 2) + '<br>' + fmtPct(h.pnl_pct) : '—') + '</td>' +
+                        '<td style="' + tdStyle + '">' + (h.vol_ratio_5d == null ? '—' : fmtNum(h.vol_ratio_5d) + 'x') + '<br><span style="color:#64748b">' + fmtNum(h.ma5, h.close && h.close < 5 ? 3 : 2) + ' / ' + fmtNum(h.ma10, h.close && h.close < 5 ? 3 : 2) + ' / ' + fmtNum(h.ma20, h.close && h.close < 5 ? 3 : 2) + '</span></td>' +
                         '<td style="' + tdStyle + '">' + badge(h.label, h.severity) + '</td>' +
                         '<td style="' + tdStyle + ';max-width:340px">' + esc(h.action) + '</td></tr>';
                 }).join('') + '</tbody></table></div>';
@@ -578,11 +585,31 @@
             }).join('') : '<tr><td colspan="6" style="' + tdStyle + ';background:#fffbeb;color:#92400e;font-weight:600">🛡️ 当前大盘处于弱势防守区（等权全A &lt; MA60 且非冰点反攻日），轨道 B 严格执行空仓防守（绝不抄底下跌中继）；原“裸缩量回踩MA5”经2年实证亏 -32.0% 已淘汰。</td></tr>') +
             '</tbody></table></div></section>';
 
-        // Row 5: STEP 6 Shadow Ledger Forward Tracker + Execution Deviation + 4-Window WeCom Dispatcher
+        // Row 5: STEP 6 Unified Paper Ledger (SIMULATION_ONLY) + Shadow Ledger + Execution Deviation + WeCom Dispatcher
         var dev = shd.execution_deviation || {};
         var shRec = shd.recent || [];
-        html += '<section style="' + cardStyle + '">' +
+        var upl = data.unified_paper_ledger || shd.unified_paper_ledger || {};
+        var uplOpen = upl.open_positions || [];
+        var uplClosed = upl.recent_closed_trades || [];
+        html += '<section style="' + cardStyle + ';border-left:4px solid #0f766e">' +
             '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">' +
+            '<div><div style="font-size:11px;color:#0f766e;font-weight:700">🧪 统一策略模拟实盘账本（SIMULATION_ONLY / 样本外模拟跟踪 · 实盘自动下单冻结中 · 独立于竹筐30天账本）</div>' +
+            '<h3 style="margin:2px 0 0;font-size:16px">模拟净值 <b>' + fmtNum(upl.nav || 1, 4) + '</b>（累计 ' + fmtPct(upl.cum_return_pct || 0) + '）· 最大回撤 ' + fmtNum(upl.max_drawdown_pct || 0, 2) + '% · 空仓避险 ' + esc(upl.cash_defense_days || 0) + ' 天</h3></div>' +
+            '<div>' + badge('SIMULATION_ONLY · ' + (upl.active ? ('盯市至 ' + esc(upl.last_trade_date)) : '待首次盯市'), upl.active ? 'safe' : 'neutral') + '</div></div>' +
+            '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px;background:#f0fdfa;border:1px solid #ccfbf1;border-radius:8px;padding:8px 12px;font-size:12px;margin-bottom:10px">' +
+            '<div><span style="color:#475569">模拟总资产</span><br><b>¥' + fmtNum(upl.total_equity || 100000, 0) + '</b></div>' +
+            '<div><span style="color:#475569">现金比例</span><br><b>' + fmtNum(upl.cash_pct != null ? upl.cash_pct : 100, 1) + '%</b></div>' +
+            '<div><span style="color:#475569">模拟持仓 / 已平仓</span><br><b>' + esc(upl.open_positions_count || 0) + ' / ' + esc(upl.closed_trades_count || 0) + '</b></div>' +
+            '<div><span style="color:#475569">已平仓胜率 / 均益</span><br><b>' + (upl.win_rate_pct != null ? esc(upl.win_rate_pct) + '% / ' + fmtPct(upl.avg_trade_ret_pct) : '样本累积中') + '</b></div>' +
+            '</div>' +
+            (uplOpen.length ? '<div style="overflow-x:auto;margin-bottom:10px"><table style="width:100%;border-collapse:collapse"><thead><tr>' +
+                '<th style="' + thStyle + '">建仓日</th><th style="' + thStyle + '">赛道</th><th style="' + thStyle + '">模拟标的</th><th style="' + thStyle + '">买入 / 现价</th><th style="' + thStyle + '">浮盈</th><th style="' + thStyle + '">止损 / 止盈</th><th style="' + thStyle + '">仓位</th>' +
+                '</tr></thead><tbody>' +
+                uplOpen.map(function (p) {
+                    return '<tr><td style="' + tdStyle + '">' + esc(p.entry_date) + '</td><td style="' + tdStyle + '">' + esc(p.lane_name || p.lane) + '</td><td style="' + tdStyle + '">' + stockLink(p.stock_code, p.stock_name) + '</td><td style="' + tdStyle + '">' + fmtNum(p.entry_price) + ' / ' + fmtNum(p.latest_price) + '</td><td style="' + tdStyle + '">' + fmtPct(p.unrealized_pnl_pct) + '</td><td style="' + tdStyle + '">' + fmtNum(p.hard_stop) + ' / ' + fmtNum(p.take_profit_1) + '</td><td style="' + tdStyle + '">' + fmtNum(p.weight_pct, 1) + '%</td></tr>';
+                }).join('') + '</tbody></table></div>' : '<div style="font-size:12px;color:#475569;margin-bottom:10px">当前模拟空仓防守（每日 09:26 竞价与 18:15 盘后自动按真实日线盯市、止损/止盈结算）。</div>') +
+            (uplClosed.length ? '<div style="font-size:11.5px;color:#475569;margin-bottom:8px">最近模拟平仓：' + uplClosed.slice(0, 4).map(function (c) { return esc(c.stock_code + ' ' + c.stock_name) + '(' + esc(c.exit_reason) + ' ' + fmtPct(c.net_ret_pct) + ')'; }).join(' · ') + '</div>' : '') +
+            '<div style="border-top:1px solid #e2e8f0;padding-top:10px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">' +
             '<div><div style="font-size:11px;color:#64748b;font-weight:600">STEP 6 · 09:26 不可篡改影子账本 &amp; 执行偏差账单（绝不碰实盘）</div>' +
             '<h3 style="margin:2px 0 0;font-size:16px">累计影子信号 ' + esc(shd.total_records || 0) + ' 条 · 已结算 ' + esc(shd.settled_count || 0) + ' 条' +
             (shd.win_rate_pct != null ? ' · 胜率 ' + esc(shd.win_rate_pct) + '% / 均益 ' + fmtPct(shd.avg_ret_pct) : '') + '</h3></div>' +

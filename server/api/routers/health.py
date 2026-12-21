@@ -1627,3 +1627,15 @@ def health_qmt_core_probe(force: bool = False, request: Request = None):
         }
     timeout = max(15, int(get_gj_qmt_config()["ping_timeout"] or 8) + 22)
     return core_probe(timeout=timeout, force=allow_force)
+
+
+@router.get("/system/daily-ops-log")
+def system_daily_ops_log(
+    date: str | None = None,
+    trade_date: str | None = None,
+):
+    """Daily execution ops summary, 9-milestone checklist, sanitized anomalies, and stuck-running monitor."""
+    from server.engine.daily_ops_log import build_daily_ops_log
+
+    target = (date or trade_date or "").strip() or None
+    return build_daily_ops_log(get_engine(), target_date=target)

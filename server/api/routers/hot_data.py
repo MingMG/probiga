@@ -9735,13 +9735,17 @@ _STATEMENT_CODE_COLS = ("证券代码", "股票代码", "标的代码", "代码"
 _STATEMENT_NAME_COLS = ("证券名称", "股票名称", "名称", "简称", "short_name", "name")
 _STATEMENT_HOLD_QTY_COLS = ("股票余额", "持仓数量", "当前持仓", "股份余额", "当前余额", "持仓股数", "持仓", "可用余额", "shares")
 _STATEMENT_COST_COLS = ("成本价", "参考成本价", "买入均价", "摊薄成本价", "保本价", "cost_price")
-_STATEMENT_DIR_COLS = ("买卖标志", "业务名称", "操作", "方向", "买卖", "交易类型", "trans_type")
+_STATEMENT_DIR_COLS = ("买卖标志", "交易类别", "业务名称", "操作", "方向", "买卖", "交易类型", "trans_type")
 _STATEMENT_TRADE_QTY_COLS = ("成交数量", "发生数量", "数量", "成交股数", "股数")
 _STATEMENT_TRADE_PRICE_COLS = ("成交均价", "成交价格", "成交价", "价格", "price")
-_STATEMENT_DATE_COLS = ("成交日期", "发生日期", "交割日期", "委托日期", "日期", "trans_date")
-_STATEMENT_TIME_COLS = ("成交时间", "委托时间", "时间", "trans_time")
+_STATEMENT_DATE_COLS = ("成交日期", "发生日期", "交收日期", "交割日期", "委托日期", "日期", "trans_date")
+_STATEMENT_TIME_COLS = ("成交时间", "发生时间", "委托时间", "时间", "trans_time")
 _STATEMENT_AMOUNT_COLS = ("成交金额", "发生金额", "金额", "amount")
 _STATEMENT_FEE_COLS = ("手续费", "佣金", "净佣金", "印花税", "过户费", "其他费", "交易规费", "费用", "fee")
+_STATEMENT_NON_TRADE_KEYWORDS = (
+    "利息归本", "银行转证券", "证券转银行", "红利入账", "股息入账",
+    "红利税", "结息", "转存", "托管", "指定交易", "银证转",
+)
 
 
 def _clean_statement_code(raw: Any) -> str:
@@ -9855,17 +9859,24 @@ def _parse_statement_records(records: list[dict[str, str]]) -> dict[str, Any]:
         time_col = _pick_col(headers, _STATEMENT_TIME_COLS)
         amount_col = _pick_col(headers, _STATEMENT_AMOUNT_COLS)
         fee_cols = [c for c in _STATEMENT_FEE_COLS if c in headers]
+        balance_col = hold_qty_col if (hold_qty_col and hold_qty_col != qty_col) else None
         trades: list[dict[str, Any]] = []
-        for r in records:
+        skipped_non_trade = 0
+        for row_idx, r in enumerate(records):
+            raw_dir = str(r.get(dir_col) or "").strip()
+            if any(k in raw_dir for k in _STATEMENT_NON_TRADE_KEYWORDS):
+                skipped_non_trade += 1
+                continue
             code = _clean_statement_code(r.get(code_col))
             if not code:
+                skipped_non_trade += 1
                 continue
-            raw_dir = str(r.get(dir_col) or "").strip()
             if any(k in raw_dir for k in ("买", "BUY", "buy")):
                 trans_type = "buy"
             elif any(k in raw_dir for k in ("卖", "SELL", "sell")):
                 trans_type = "sell"
             else:
+                skipped_non_trade += 1
                 continue
             price = _clean_statement_float(r.get(trade_price_col))
             qty_f = _clean_statement_float(r.get(qty_col))
@@ -9876,7 +9887,9 @@ def _parse_statement_records(records: list[dict[str, str]]) -> dict[str, Any]:
             amount = round(abs(amt), 2) if amt is not None and abs(amt) > 0 else round(price * shares, 2)
             fee_sum = sum(abs(_clean_statement_float(r.get(fc)) or 0.0) for fc in fee_cols)
             t_raw = str(r.get(time_col) or "").strip() if time_col else ""
-            tm = re.search(r"(\d{1,2}:\d{2})", t_raw)
+            tm = re.search(r"(\d{1,2}:\d{2}(?::\d{2})?)", t_raw)
+            bal_f = _clean_statement_float(r.get(balance_col)) if balance_col else None
+            post_balance = max(0, int(round(bal_f))) if bal_f is not None else None
             trades.append({
                 "stock_code": code,
                 "short_name": str(r.get(name_col) or "").strip() if name_col else "",
@@ -9886,9 +9899,12 @@ def _parse_statement_records(records: list[dict[str, str]]) -> dict[str, Any]:
                 "amount": amount,
                 "fee": round(fee_sum, 2) if fee_cols else None,
                 "trans_date": _clean_statement_date(r.get(date_col)) if date_col else date.today().isoformat(),
-                "trans_time": tm.group(1) if tm else "15:00",
+                "trans_time": tm.group(1)[:5] if tm else "15:00",
+                "trans_time_full": tm.group(1) if tm else "15:00:00",
+                "post_balance": post_balance,
+                "row_idx": row_idx,
             })
-        return {"mode": "trades", "rows": trades}
+        return {"mode": "trades", "rows": trades, "skipped_non_trade": skipped_non_trade, "has_balance_col": bool(balance_col)}
 
     if hold_qty_col:
         holdings: list[dict[str, Any]] = []
@@ -9981,7 +9997,21 @@ async def portfolio_import_statement(request: Request, filename: str = Query(def
         imported = 0
         skipped = 0
         touched_codes: set[str] = set()
-        rows_sorted = sorted(rows, key=lambda x: (x["trans_date"], x["trans_time"]))
+        rows_sorted = sorted(
+            rows,
+            key=lambda x: (x["trans_date"], x.get("trans_time_full") or x["trans_time"], int(x.get("row_idx") or 0)),
+        )
+        # Track latest valid 股份余额 (post_balance) per stock for base-position reconciliation
+        latest_balance_by_code: dict[str, dict[str, Any]] = {}
+        for item in rows_sorted:
+            if item.get("post_balance") is not None:
+                latest_balance_by_code[item["stock_code"]] = {
+                    "shares": int(item["post_balance"]),
+                    "short_name": item.get("short_name") or "",
+                    "price": float(item["price"]),
+                    "trans_date": item["trans_date"],
+                }
+
         for item in rows_sorted:
             code = item["stock_code"]
             dup = _read_sql("""
@@ -10051,14 +10081,61 @@ async def portfolio_import_statement(request: Request, filename: str = Query(def
             )
             imported += 1
             touched_codes.add(code)
+
+        # Reconcile shares against broker's latest 股份余额 (preserving older base cost estimate)
+        reconciled = 0
+        for code, bal_info in latest_balance_by_code.items():
+            bal_sh = int(bal_info["shares"])
+            cur = _read_sql("SELECT shares, cost_price, short_name, sort_order FROM st_user_portfolio WHERE stock_code = :c LIMIT 1", {"c": code})
+            old_sh = int(cur[0].get("shares") or 0) if cur else 0
+            old_cp = float(cur[0].get("cost_price") or 0.0) if cur else 0.0
+            if cur and old_sh == bal_sh and (bal_sh == 0 or old_cp > 0):
+                continue
+            name = (cur[0].get("short_name") if cur else "") or bal_info["short_name"]
+            if not name:
+                nr = _read_sql("SELECT short_name FROM si_all_code WHERE stock_code = :c LIMIT 1", {"c": code})
+                name = nr[0].get("short_name", code) if nr else code
+            if cur:
+                sort_order = int(cur[0].get("sort_order") or 0)
+            else:
+                mo = _read_sql("SELECT COALESCE(MAX(sort_order), -1) + 1 AS next_order FROM st_user_portfolio")
+                sort_order = int(mo[0]["next_order"]) if mo else 0
+            # Keep existing/older cost estimate when > 0; fallback to latest trade price if cost was 0
+            eff_cp = old_cp if (bal_sh > 0 and old_cp > 0) else (round(bal_info["price"], 4) if bal_sh > 0 else 0.0)
+            is_hold = 1 if bal_sh > 0 else 0
+            _exec_sql("""
+                INSERT INTO st_user_portfolio
+                    (stock_code, short_name, cost_price, shares, position_source, position_date, add_date, sort_order, notes, is_holding, etl_sync_at)
+                VALUES
+                    (:c, :n, :cp, :sh, 'broker_import', :pd, CURDATE(), :so, '交割单股份余额校准', :ih, NOW())
+                ON DUPLICATE KEY UPDATE
+                    short_name = CASE WHEN :n <> '' THEN :n ELSE short_name END,
+                    cost_price = :cp,
+                    shares = :sh,
+                    position_source = 'broker_import',
+                    is_holding = :ih,
+                    etl_sync_at = NOW()
+            """, {
+                "c": code, "n": name, "cp": eff_cp, "sh": bal_sh,
+                "pd": bal_info["trans_date"] if is_hold else None, "so": sort_order, "ih": is_hold,
+            })
+            _exec_sql(
+                "UPDATE sm_stock_snapshot SET sort_order = :so, is_holding = :ih WHERE stock_code = :c",
+                {"so": sort_order, "ih": is_hold, "c": code},
+            )
+            touched_codes.add(code)
+            reconciled += 1
+
         _invalidate_portfolio_snapshot_cache()
         return {
             "status": "ok",
             "mode": "trades",
             "imported": imported,
             "skipped": skipped,
+            "skipped_non_trade": int(parsed.get("skipped_non_trade") or 0),
+            "reconciled_from_balance": reconciled,
             "holdings_updated": len(touched_codes),
-            "message": f"已导入 {imported} 笔交割记录（跳过重复 {skipped} 笔），更新 {len(touched_codes)} 只持仓",
+            "message": f"已导入 {imported} 笔交割记录（跳过重复 {skipped} 笔 / 非买卖流水 {int(parsed.get('skipped_non_trade') or 0)} 笔），按股份余额校准 {reconciled} 只，更新 {len(touched_codes)} 只持仓",
         }
     except ValueError as ve:
         return {"status": "error", "error": str(ve)}

@@ -416,6 +416,336 @@ def evaluate_premarket_health(conn, td: str) -> dict[str, Any]:
 
 
 KEY_SHADOW_LEDGER = "_solo_shadow_ledger"
+KEY_UNIFIED_PAPER_LEDGER = "_unified_four_lane_paper_ledger"
+UNIFIED_PAPER_INITIAL_CASH = 100000.0
+UNIFIED_PAPER_FRICTION_PCT = 0.15
+
+
+def _default_unified_paper_state() -> dict[str, Any]:
+    return {
+        "schema": "probiga.unified-four-lane-paper-ledger.v1",
+        "mode": "SIMULATION_ONLY",
+        "label": "统一四赛道策略自动模拟账本（SIMULATION_ONLY / 样本外模拟跟踪）",
+        "automatic_real_order_submission": False,
+        "real_order_authority": False,
+        "initial_capital": UNIFIED_PAPER_INITIAL_CASH,
+        "cash": UNIFIED_PAPER_INITIAL_CASH,
+        "nav": 1.0,
+        "peak_nav": 1.0,
+        "max_drawdown_pct": 0.0,
+        "cum_return_pct": 0.0,
+        "cash_defense_days": 0,
+        "cash_defense_avoided_med_sum": 0.0,
+        "last_trade_date": "",
+        "updated_at": "",
+        "open_positions": [],
+        "closed_trades": [],
+        "equity_curve": [],
+    }
+
+
+def _summarize_unified_paper_state(state: dict[str, Any]) -> dict[str, Any]:
+    open_pos = list(state.get("open_positions") or [])
+    closed = list(state.get("closed_trades") or [])
+    wins = sum(1 for t in closed if float(t.get("net_ret_pct") or 0.0) > 0)
+    win_rate = round(wins / len(closed) * 100.0, 1) if closed else None
+    avg_ret = round(sum(float(t.get("net_ret_pct") or 0.0) for t in closed) / len(closed), 2) if closed else None
+    init_cap = float(state.get("initial_capital") or UNIFIED_PAPER_INITIAL_CASH)
+    cash = float(state.get("cash") if state.get("cash") is not None else init_cap)
+    pos_mv = sum(
+        float(p.get("shares") or 0) * float(p.get("latest_price") or p.get("entry_price") or 0.0)
+        for p in open_pos
+    )
+    total_equity = round(cash + pos_mv, 2)
+    nav = round(total_equity / init_cap, 4) if init_cap > 0 else 1.0
+    peak_nav = max(float(state.get("peak_nav") or 1.0), nav)
+    dd_pct = round(max(0.0, (1.0 - nav / peak_nav) * 100.0), 2) if peak_nav > 0 else 0.0
+    max_dd = round(max(float(state.get("max_drawdown_pct") or 0.0), dd_pct), 2)
+    cash_pct = round((cash / total_equity) * 100.0, 1) if total_equity > 0 else 100.0
+    defense_days = int(state.get("cash_defense_days") or 0)
+    return {
+        "schema": str(state.get("schema") or "probiga.unified-four-lane-paper-ledger.v1"),
+        "mode": "SIMULATION_ONLY",
+        "label": "统一四赛道策略自动模拟账本（SIMULATION_ONLY / 样本外模拟跟踪）",
+        "automatic_real_order_submission": False,
+        "real_order_authority": False,
+        "active": bool(state.get("last_trade_date")),
+        "last_trade_date": str(state.get("last_trade_date") or ""),
+        "updated_at": str(state.get("updated_at") or ""),
+        "initial_capital": round(init_cap, 2),
+        "cash": round(cash, 2),
+        "positions_market_value": round(pos_mv, 2),
+        "total_equity": total_equity,
+        "cash_pct": cash_pct,
+        "nav": nav,
+        "peak_nav": round(peak_nav, 4),
+        "cum_return_pct": round((nav - 1.0) * 100.0, 2),
+        "max_drawdown_pct": max_dd,
+        "open_positions_count": len(open_pos),
+        "closed_trades_count": len(closed),
+        "win_rate_pct": win_rate,
+        "avg_trade_ret_pct": avg_ret,
+        "cash_defense_days": defense_days,
+        "open_positions": open_pos[:12],
+        "recent_closed_trades": closed[:15],
+        "equity_curve": list(state.get("equity_curve") or [])[-30:],
+    }
+
+
+def get_unified_paper_ledger_summary(conn) -> dict[str, Any]:
+    """Read-only summary of the unified four-lane auto paper ledger (zero DDL)."""
+    from server.engine.gj_live_broker import _kv_get
+
+    try:
+        raw = _kv_get(conn, KEY_UNIFIED_PAPER_LEDGER, None)
+    except Exception:
+        raw = None
+    state = dict(raw) if isinstance(raw, dict) else _default_unified_paper_state()
+    return _summarize_unified_paper_state(state)
+
+
+def sync_unified_paper_ledger(
+    engine,
+    *,
+    market_truth: dict[str, Any],
+    action_pool: dict[str, Any],
+    effective_caps: dict[str, Any],
+    mode: str = "review",
+) -> dict[str, Any]:
+    """Automatically run unified 4-lane paper trading loop (SIMULATION_ONLY, zero real orders).
+
+    1. Marks open paper positions against real ``sm_stock_kline`` on ``trade_date``.
+    2. Settles hard-stop / take-profit / max-hold-day exits with 0.15% round-trip friction.
+    3. Opens new paper positions respecting ``effective_position_cap_pct`` & 09:26 green-light rules
+       (or logs an explicit empty-position defense day when cap == 0 / no eligible targets).
+    """
+    from server.engine.gj_live_broker import _kv_get, _kv_set
+
+    td = str(market_truth.get("trade_date") or action_pool.get("trade_date") or "")[:10]
+    if not td:
+        return _summarize_unified_paper_state(_default_unified_paper_state())
+
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    eff_pos_cap = max(0, min(100, int(effective_caps.get("effective_position_cap_pct") or 0)))
+    eff_single_cap = max(0, min(100, int(effective_caps.get("effective_single_cap_pct") or 0)))
+    no_trade = bool((market_truth.get("no_trade_gate") or {}).get("no_trade"))
+    med_pct = float((market_truth.get("metrics") or {}).get("return_median_pct") or 0.0)
+    candidates = list(action_pool.get("flat_items") or [])
+
+    with engine.begin() as conn:
+        raw = _kv_get(conn, KEY_UNIFIED_PAPER_LEDGER, None)
+        state = dict(raw) if isinstance(raw, dict) else _default_unified_paper_state()
+        init_cap = float(state.get("initial_capital") or UNIFIED_PAPER_INITIAL_CASH)
+        cash = float(state.get("cash") if state.get("cash") is not None else init_cap)
+        open_positions: list[dict[str, Any]] = [dict(p) for p in (state.get("open_positions") or [])]
+        closed_trades: list[dict[str, Any]] = [dict(t) for t in (state.get("closed_trades") or [])]
+        equity_curve: list[dict[str, Any]] = [dict(e) for e in (state.get("equity_curve") or [])]
+
+        # Step 1: Mark-to-market & exit settlement using real sm_stock_kline bars on td
+        held_codes = sorted({str(p.get("stock_code") or "").zfill(6) for p in open_positions if p.get("stock_code")})
+        bars_today: dict[str, dict[str, float]] = {}
+        if held_codes:
+            ph = ",".join(f":pc{i}" for i in range(len(held_codes)))
+            rows = conn.execute(
+                text(
+                    f"SELECT stock_code, open, high, low, close FROM sm_stock_kline "
+                    f"WHERE k_type = 1 AND adjust_type = 0 AND trade_date = :d AND stock_code IN ({ph})"
+                ),
+                {"d": td, **{f"pc{i}": c for i, c in enumerate(held_codes)}},
+            ).mappings().all()
+            for r in rows:
+                bars_today[str(r["stock_code"]).zfill(6)] = {
+                    "open": float(r["open"] or r["close"] or 0.0),
+                    "high": float(r["high"] or r["close"] or 0.0),
+                    "low": float(r["low"] or r["close"] or 0.0),
+                    "close": float(r["close"] or 0.0),
+                }
+
+        remaining_open: list[dict[str, Any]] = []
+        for pos in open_positions:
+            code = str(pos.get("stock_code") or "").zfill(6)
+            entry_date = str(pos.get("entry_date") or "")[:10]
+            last_mark = str(pos.get("last_mark_date") or entry_date)[:10]
+            bar = bars_today.get(code)
+            if not bar or bar["close"] <= 0 or entry_date >= td:
+                remaining_open.append(pos)
+                continue
+
+            entry_px = float(pos.get("entry_price") or 0.0)
+            shares = int(pos.get("shares") or 0)
+            stop_px = float(pos.get("hard_stop") or 0.0)
+            tp_px = float(pos.get("take_profit_1") or 0.0)
+            lane = str(pos.get("lane") or "swing")
+            max_days = 5 if lane in {"short_term", "mainline"} else 10
+            hold_days = int(pos.get("holding_days") or 0) + (1 if last_mark < td else 0)
+
+            exit_px: float | None = None
+            exit_reason = ""
+            if stop_px > 0 and bar["low"] <= stop_px:
+                exit_px = min(bar["open"], stop_px) if bar["open"] > 0 else stop_px
+                exit_reason = "STOP_LOSS"
+            elif tp_px > 0 and bar["high"] >= tp_px:
+                exit_px = max(bar["open"], tp_px) if bar["open"] > 0 else tp_px
+                exit_reason = "TAKE_PROFIT"
+            elif hold_days >= max_days:
+                exit_px = bar["close"]
+                exit_reason = "TIME_EXIT"
+
+            if exit_px is not None and exit_px > 0 and entry_px > 0 and shares > 0:
+                gross_ret_pct = (exit_px / entry_px - 1.0) * 100.0
+                net_ret_pct = round(gross_ret_pct - UNIFIED_PAPER_FRICTION_PCT, 2)
+                proceeds = round(shares * exit_px * (1.0 - UNIFIED_PAPER_FRICTION_PCT / 100.0), 2)
+                pnl_yuan = round(proceeds - float(pos.get("cost_amount") or shares * entry_px), 2)
+                cash = round(cash + proceeds, 2)
+                closed_trades.insert(
+                    0,
+                    {
+                        "stock_code": code,
+                        "stock_name": str(pos.get("stock_name") or code),
+                        "lane": lane,
+                        "lane_name": str(pos.get("lane_name") or lane),
+                        "entry_date": entry_date,
+                        "exit_date": td,
+                        "entry_price": round(entry_px, 4),
+                        "exit_price": round(exit_px, 4),
+                        "shares": shares,
+                        "holding_days": hold_days,
+                        "exit_reason": exit_reason,
+                        "net_ret_pct": net_ret_pct,
+                        "pnl_yuan": pnl_yuan,
+                    },
+                )
+            else:
+                pos["latest_price"] = round(bar["close"], 4)
+                pos["last_mark_date"] = td
+                pos["holding_days"] = hold_days
+                pos["unrealized_pnl_pct"] = round((bar["close"] / entry_px - 1.0) * 100.0, 2) if entry_px > 0 else 0.0
+                remaining_open.append(pos)
+
+        open_positions = remaining_open
+
+        # Step 2: Auto paper entry (idempotent by trade_date + stock_code)
+        total_eq_now = cash + sum(
+            float(p.get("shares") or 0) * float(p.get("latest_price") or p.get("entry_price") or 0.0)
+            for p in open_positions
+        )
+        max_invested_yuan = total_eq_now * (eff_pos_cap / 100.0)
+        cur_invested_yuan = sum(
+            float(p.get("shares") or 0) * float(p.get("latest_price") or p.get("entry_price") or 0.0)
+            for p in open_positions
+        )
+        held_set = {str(p.get("stock_code") or "").zfill(6) for p in open_positions}
+        opened_today = any(str(p.get("entry_date") or "")[:10] == td for p in open_positions)
+        opened_count = 0
+
+        if not no_trade and eff_pos_cap > 0 and eff_single_cap > 0 and candidates and not opened_today:
+            eligible: list[dict[str, Any]] = []
+            for it in candidates:
+                code = str(it.get("stock_code") or "").zfill(6)
+                if not code or code in held_set:
+                    continue
+                auct_st = str(it.get("auction_status") or "").upper()
+                if mode == "auction":
+                    if auct_st != "EXECUTABLE":
+                        continue
+                elif auct_st in {"UNFILLABLE_SKIP", "REJECT_WEAK"}:
+                    continue
+                px = float(it.get("live_price") or it.get("auction_open") or it.get("close") or 0.0)
+                if px <= 0:
+                    continue
+                eligible.append(it)
+
+            for it in eligible[:4]:
+                avail_budget = min(cash, max(0.0, max_invested_yuan - cur_invested_yuan))
+                if avail_budget < 1000.0:
+                    break
+                code = str(it.get("stock_code") or "").zfill(6)
+                px = float(it.get("live_price") or it.get("auction_open") or it.get("close") or 0.0)
+                target_alloc = min(avail_budget, total_eq_now * (eff_single_cap / 100.0))
+                lots = int(target_alloc // (px * 100.0))
+                if lots <= 0:
+                    continue
+                shares = lots * 100
+                cost_amt = round(shares * px, 2)
+                if cost_amt > cash:
+                    continue
+                hard_stop = float(it.get("hard_stop_price") or it.get("stop_loss_price") or round(px * 0.94, 2))
+                tp1 = float(it.get("take_profit_1") or round(px * 1.12, 2))
+                cash = round(cash - cost_amt, 2)
+                cur_invested_yuan += cost_amt
+                held_set.add(code)
+                open_positions.append({
+                    "stock_code": code,
+                    "stock_name": str(it.get("stock_name") or code),
+                    "lane": str(it.get("lane") or "swing"),
+                    "lane_name": str(it.get("lane_name") or it.get("lane") or "统一四赛道"),
+                    "entry_date": td,
+                    "last_mark_date": td,
+                    "entry_price": round(px, 4),
+                    "latest_price": round(px, 4),
+                    "shares": shares,
+                    "cost_amount": cost_amt,
+                    "weight_pct": round(cost_amt / total_eq_now * 100.0, 1) if total_eq_now > 0 else 0.0,
+                    "hard_stop": round(hard_stop, 4),
+                    "take_profit_1": round(tp1, 4),
+                    "holding_days": 0,
+                    "unrealized_pnl_pct": 0.0,
+                    "entry_mode": mode,
+                    "recorded_at": now_str,
+                })
+                opened_count += 1
+
+        # Step 3: Record equity curve & empty-position defense day (idempotent per trade_date)
+        pos_mv = sum(
+            float(p.get("shares") or 0) * float(p.get("latest_price") or p.get("entry_price") or 0.0)
+            for p in open_positions
+        )
+        total_eq_end = round(cash + pos_mv, 2)
+        nav = round(total_eq_end / init_cap, 4) if init_cap > 0 else 1.0
+        peak_nav = round(max(float(state.get("peak_nav") or 1.0), nav), 4)
+        dd_pct = round(max(0.0, (1.0 - nav / peak_nav) * 100.0), 2) if peak_nav > 0 else 0.0
+        max_dd = round(max(float(state.get("max_drawdown_pct") or 0.0), dd_pct), 2)
+
+        is_defense_day = bool(len(open_positions) == 0 and (eff_pos_cap == 0 or no_trade or not candidates))
+        prev_curve_by_d = {str(e.get("trade_date")): e for e in equity_curve if e.get("trade_date")}
+        prev_was_defense = bool((prev_curve_by_d.get(td) or {}).get("cash_defense"))
+        defense_days = int(state.get("cash_defense_days") or 0)
+        if is_defense_day and not prev_was_defense:
+            defense_days += 1
+
+        prev_curve_by_d[td] = {
+            "trade_date": td,
+            "nav": nav,
+            "total_equity": total_eq_end,
+            "cash_pct": round((cash / total_eq_end) * 100.0, 1) if total_eq_end > 0 else 100.0,
+            "open_positions": len(open_positions),
+            "eff_pos_cap_pct": eff_pos_cap,
+            "cash_defense": is_defense_day,
+            "market_median_pct": round(med_pct, 2),
+        }
+        new_curve = [prev_curve_by_d[k] for k in sorted(prev_curve_by_d)[-90:]]
+
+        new_state = {
+            "schema": "probiga.unified-four-lane-paper-ledger.v1",
+            "mode": "SIMULATION_ONLY",
+            "label": "统一四赛道策略自动模拟账本（SIMULATION_ONLY / 样本外模拟跟踪）",
+            "automatic_real_order_submission": False,
+            "real_order_authority": False,
+            "initial_capital": init_cap,
+            "cash": cash,
+            "nav": nav,
+            "peak_nav": peak_nav,
+            "max_drawdown_pct": max_dd,
+            "cum_return_pct": round((nav - 1.0) * 100.0, 2),
+            "cash_defense_days": defense_days,
+            "last_trade_date": td,
+            "updated_at": now_str,
+            "open_positions": open_positions,
+            "closed_trades": closed_trades[:120],
+            "equity_curve": new_curve,
+        }
+        _kv_set(conn, KEY_UNIFIED_PAPER_LEDGER, new_state, updated_by="unified_paper_ledger")
+    return _summarize_unified_paper_state(new_state)
 
 
 def record_shadow_snapshot(engine, cockpit_payload: dict[str, Any]) -> dict[str, Any]:

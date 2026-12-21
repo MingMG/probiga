@@ -33,9 +33,11 @@ from server.common.analysis_output_schema import (
 from server.common.analysis_snapshot_codec import (
     SCORE_RECONSTRUCTION_STORAGE_KEY,
     SNAPSHOT_DICTIONARY_ENCODING,
+    compact_preliminary_reconstruction,
     compact_score_reconstruction,
     decode_snapshot_payload,
     encode_snapshot_payload,
+    expand_preliminary_reconstruction,
     expand_score_reconstruction,
 )
 from server.common.verified_daily_market_truth import (
@@ -54,6 +56,7 @@ PRELIMINARY_ANALYSIS_SNAPSHOT_SCHEMA = (
 )
 _HISTORICAL_SNAPSHOT_ENCODING = "zlib-base64-canonical-json-v1"
 _SCORE_RECONSTRUCTION_ENCODING = "zlib-base64-dictionary-columnar-score-proof-v1"
+_PRELIMINARY_RECONSTRUCTION_ENCODING = "zlib-base64-dictionary-columnar-preliminary-proof-v1"
 PRELIMINARY_ANALYSIS_SNAPSHOT_ENCODING = SNAPSHOT_DICTIONARY_ENCODING
 PRELIMINARY_ANALYSIS_SNAPSHOT_MAX_BYTES = 12 * 1024 * 1024
 # Daily delivery caps the complete checkpoint at 15 MiB. Reserve 512 KiB
@@ -1135,6 +1138,14 @@ def build_preliminary_analysis_snapshot(
         flow_date=flow_date, hot_date=hot_date,
     )
     raw = _snapshot_json_bytes(payload)
+    compact = compact_preliminary_reconstruction(payload)
+    if compact is not None:
+        return _preliminary_snapshot_envelope(
+            payload,
+            raw,
+            _snapshot_compress(compact),
+            encoding=_PRELIMINARY_RECONSTRUCTION_ENCODING,
+        )
     return _preliminary_snapshot_envelope(payload, raw, _snapshot_compress(payload), encoding=PRELIMINARY_ANALYSIS_SNAPSHOT_ENCODING)
 
 
@@ -1157,7 +1168,11 @@ def decode_preliminary_analysis_snapshot(
     if (
         set(value) != expected_keys
         or value.get("schema") != PRELIMINARY_ANALYSIS_SNAPSHOT_SCHEMA
-        or value.get("encoding") not in {PRELIMINARY_ANALYSIS_SNAPSHOT_ENCODING, _HISTORICAL_SNAPSHOT_ENCODING}
+        or value.get("encoding") not in {
+            PRELIMINARY_ANALYSIS_SNAPSHOT_ENCODING,
+            _PRELIMINARY_RECONSTRUCTION_ENCODING,
+            _HISTORICAL_SNAPSHOT_ENCODING,
+        }
     ):
         raise ValueError("preliminary analysis snapshot contract differs")
     encoded = str(value.get("payload_base64") or "")
@@ -1167,7 +1182,15 @@ def decode_preliminary_analysis_snapshot(
         compressed = base64.b64decode(encoded, validate=True)
         if hashlib.sha256(compressed).hexdigest() != value.get("compressed_sha256"):
             raise ValueError("analysis snapshot compressed root differs")
-        payload, raw = _snapshot_expand(compressed, value["encoding"], historical_preliminary=True)
+        is_compact_proof = value["encoding"] == _PRELIMINARY_RECONSTRUCTION_ENCODING
+        payload, raw = _snapshot_expand(
+            compressed,
+            PRELIMINARY_ANALYSIS_SNAPSHOT_ENCODING if is_compact_proof else value["encoding"],
+            historical_preliminary=True,
+        )
+        if is_compact_proof:
+            payload = expand_preliminary_reconstruction(payload)
+            raw = _snapshot_json_bytes(payload)
     except (ValueError, TypeError, zlib.error, json.JSONDecodeError) as exc:
         raise ValueError("preliminary analysis snapshot payload differs") from exc
     if (

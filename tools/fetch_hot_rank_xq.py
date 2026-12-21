@@ -63,14 +63,19 @@ def _ensure_snapshot_date_column(engine) -> None:
     validate_hot_rank_runtime_schema(engine, tables={"st_hot_rank_xq"})
 
 
+def _reset_session() -> None:
+    _SESSION.cookies.clear()
+
+
 def _init_cookie() -> None:
     for attempt in range(3):
         try:
-            _SESSION.get("https://xueqiu.com/", timeout=30)
+            _SESSION.get("https://xueqiu.com/", timeout=20)
             return
         except Exception:
             if attempt == 2:
                 raise
+            time.sleep(1.5 * (attempt + 1))
 
 
 def _fetch_hot_rank_xq() -> pd.DataFrame | None:
@@ -85,16 +90,33 @@ def _fetch_hot_rank_xq() -> pd.DataFrame | None:
             "Referer": "https://xueqiu.com/",
             "Origin": "https://xueqiu.com",
             "X-Requested-With": "XMLHttpRequest",
+            "Connection": "close",
         },
-        timeout=30,
+        timeout=25,
     )
+    status_code = getattr(response, "status_code", 200)
+    if status_code in {403, 418, 429, 451, 503}:
+        raise HotRankDataBlocked(f"XUEQIU_HTTP_BLOCKED_{status_code}")
     response.raise_for_status()
-    payload = response.json()
+    raw_text = getattr(response, "text", None)
+    if isinstance(raw_text, str):
+        body = raw_text.strip()
+        if not body or not body.startswith("{"):
+            raise HotRankDataBlocked("XUEQIU_WAF_OR_EMPTY_RESPONSE")
+        try:
+            payload = json.loads(body)
+        except ValueError as exc:
+            raise HotRankDataBlocked("XUEQIU_NON_JSON_RESPONSE") from exc
+    else:
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise HotRankDataBlocked("XUEQIU_NON_JSON_RESPONSE") from exc
+    if not isinstance(payload, dict):
+        raise HotRankDataBlocked("XUEQIU_NON_OBJECT_PAYLOAD")
     if payload.get("error_code", 0) != 0:
-        raise RuntimeError(
-            "Xueqiu API error: "
-            f"code={payload.get('error_code')} "
-            f"message={payload.get('error_description', '')}"
+        raise HotRankDataBlocked(
+            f"XUEQIU_API_ERROR_{payload.get('error_code')}"
         )
     items = payload.get("data", {}).get("items", [])
     if not items:
@@ -142,15 +164,33 @@ def fetch_hot_rank_xq(
 
     _init_cookie()
     frame: pd.DataFrame | None = None
+    last_blocked: HotRankDataBlocked | None = None
     for attempt in range(3):
         try:
             frame = _fetch_hot_rank_xq()
+            last_blocked = None
             break
+        except HotRankDataBlocked as exc:
+            last_blocked = exc
+            if attempt == 2:
+                raise
+            time.sleep(2.5 * (attempt + 1))
+            _reset_session()
+            _init_cookie()
+        except http.RequestException as exc:
+            if attempt == 2:
+                raise HotRankDataBlocked(f"XUEQIU_NETWORK_UNAVAILABLE_{type(exc).__name__}") from exc
+            time.sleep(2.5 * (attempt + 1))
+            _reset_session()
+            _init_cookie()
         except Exception:
             if attempt == 2:
                 raise
-            time.sleep(3)
+            time.sleep(2.5 * (attempt + 1))
+            _reset_session()
             _init_cookie()
+    if last_blocked is not None:
+        raise last_blocked
     if frame is None or frame.empty:
         raise RuntimeError("no Xueqiu hot rank rows fetched")
 
