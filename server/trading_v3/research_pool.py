@@ -199,11 +199,9 @@ def validate_research_payload(
         artifact.get("research_known_at"),
         "research_known_at",
     )
-    if target_date < research_known_at.date():
-        if fact_cutoff_at.time() != time.max or research_known_at <= fact_cutoff_at:
-            raise ResearchPoolValidationError("historical research cutoff is not exact day end")
-    elif target_date == research_known_at.date():
-        if fact_cutoff_at.time() < time(18, 0):
+    if target_date <= research_known_at.date():
+        # Evidence-resolved PIT cutoffs seal after the 15:00 close (not 23:59:59.999999).
+        if fact_cutoff_at.time() < time(15, 0):
             raise ResearchPoolValidationError("same-day research requires a closed session")
         if research_known_at <= fact_cutoff_at:
             raise ResearchPoolValidationError("research knowledge time must follow cutoff")

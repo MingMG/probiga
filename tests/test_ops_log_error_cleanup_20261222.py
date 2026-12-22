@@ -288,3 +288,127 @@ def test_task11_alist_info_auto_refreshes_stale_daily_partition(monkeypatch):
     )
     assert res["status"] == "PASS"
     assert published_datasets == ["daily", "info"]
+
+
+def test_task134_research_pool_accepts_post_close_evidence_cutoff_next_day():
+    """Item 2 follow-up: validate_research_payload accepts post-15:00 PIT cutoffs next day."""
+    import hashlib
+    from server.trading_v3.research_pool import (
+        ResearchPoolValidationError,
+        validate_research_payload,
+    )
+
+    def make_payload(cutoff_at: str, known_at: str) -> dict:
+        artifact = {
+            "schema": "probiga.trading-v3-retrospective-research.v1",
+            "research_run_uid": "research-20261222",
+            "requested_as_of": "2026-12-22",
+            "trade_date": "2026-12-22",
+            "historical_fact_cutoff_at": cutoff_at,
+            "research_known_at": known_at,
+            "interpretation": "CURRENT_CODE_AND_MODEL_APPLIED_TO_HISTORICAL_FACTS",
+            "historical_production_decision": False,
+            "canonical_eligible": False,
+            "competition_eligible": False,
+            "order_authority": False,
+            "notification_eligible": False,
+            "persisted": False,
+            "model_evaluation": {
+                "strategy_version": "v3-test",
+                "historical_model_identity_proven": False,
+            },
+            "research_assumptions": {
+                "account_snapshot_consumed": False,
+                "position_state_consumed": False,
+                "open_order_state_consumed": False,
+                "paper_learning_consumed": False,
+                "portfolio_allocation_computed": False,
+            },
+            "data_snapshot_hash": "d" * 64,
+            "pit_evidence": {
+                "fact_cutoff_at": cutoff_at.replace(" ", "T"),
+                "decision_known_at": known_at.replace(" ", "T"),
+            },
+            "regime": {},
+            "strategy_weights": {},
+            "consensus": [],
+            "forecasts": [],
+        }
+        artifact["artifact_sha256"] = hashlib.sha256(
+            json.dumps(artifact, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        return {
+            "schema": "probiga.trading-v3-retrospective-research.v1",
+            "status": "ok",
+            "run_status": "COMPLETED",
+            "actionable_status": "REPLAY_ONLY",
+            "result_scope": "RETROSPECTIVE_RESEARCH",
+            "persisted": False,
+            "canonical_eligible": False,
+            "competition_eligible": False,
+            "order_authority": False,
+            "notification_eligible": False,
+            "execution_enabled": False,
+            "real_trading_enabled": False,
+            "real_order_count": 0,
+            "target_count": 0,
+            "portfolio_status": "RESEARCH_ONLY",
+            "paper_order_count": 0,
+            "position_state_updates": 0,
+            "paper_orders": [],
+            "superseded_paper_orders": [],
+            "superseded_partial_paper_orders": [],
+            "superseded_execution_plans": [],
+            "premarket_frozen_paper_orders": [],
+            "premarket_frozen_execution_plans": [],
+            "notification": {"status": "suppressed", "reason": "RETROSPECTIVE_RESEARCH"},
+            "trade_date": "2026-12-22",
+            "decision_at": cutoff_at,
+            "research_run_uid": "research-20261222",
+            "forecast_count": 0,
+            "validated_count": 0,
+            "research_artifact": artifact,
+        }
+
+    # Next-day evaluation of 2026-12-22 with real post-close PIT cutoff (15:15:00)
+    verified = validate_research_payload(
+        make_payload("2026-12-22 15:15:00", "2026-12-23 00:08:11"),
+        expected_date=date(2026, 12, 22),
+        now=datetime(2026, 12, 23, 0, 10, tzinfo=SHANGHAI),
+    )
+    assert verified["fact_cutoff_at"] == datetime(2026, 12, 22, 15, 15, 0)
+
+    # Pre-close cutoff (14:59:59) is still strictly rejected even next day
+    with pytest.raises(ResearchPoolValidationError, match="closed session"):
+        validate_research_payload(
+            make_payload("2026-12-22 14:59:59", "2026-12-23 00:08:11"),
+            expected_date=date(2026, 12, 22),
+            now=datetime(2026, 12, 23, 0, 10, tzinfo=SHANGHAI),
+        )
+
+
+def test_task101_live_preliminary_snapshot_above_12mib_fits_mediumblob_contract():
+    """Item 6 follow-up: live >12 MiB preliminary snapshot fits within 14.5 MiB / MEDIUMBLOB."""
+    import base64
+    from random import Random
+    from server.common.analysis_pool_receipt import (
+        PRELIMINARY_ANALYSIS_SNAPSHOT_MAX_BYTES,
+        build_preliminary_analysis_snapshot,
+        decode_preliminary_analysis_snapshot,
+    )
+
+    # ~10.0 MB incompressible blob -> ~13.3 MB base64 (matches real 2026-12-22 13.54 MB size)
+    blob = base64.b64encode(Random(20261222).randbytes(10_000_000)).decode("ascii")
+    row = {"stock_code": "000001", "event_risk_detail": blob}
+    snap = build_preliminary_analysis_snapshot(
+        analysis_rows=[row],
+        candidate_rows=[row],
+        scored_rows=[row],
+        market_mood_score=50.0,
+        flow_date="2026-12-22",
+        hot_date="2026-12-22",
+    )
+    encoded_len = len(snap["payload_base64"].encode("ascii"))
+    assert 12 * 1024 * 1024 < encoded_len <= PRELIMINARY_ANALYSIS_SNAPSHOT_MAX_BYTES < 16 * 1024 * 1024
+    decoded = decode_preliminary_analysis_snapshot(snap)
+    assert decoded["analysis_rows"][0]["stock_code"] == "000001"

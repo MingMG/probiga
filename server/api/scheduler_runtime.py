@@ -11194,6 +11194,9 @@ def _task_history_finish(
                 "Scheduler terminal database transaction pending for %s: step=%s error=%s db_code=%s",
                 run_uid, terminal_step, type(exc).__name__, db_code,
             )
+            _pending_terminal_last_error[run_uid] = (
+                f"step={terminal_step} error={type(exc).__name__} db_code={db_code}"
+            )
             return  # DB failure is not a new failed child outcome.
         # A known non-DB rejection is not automatically replayable. Preserve
         # it before allowing the caller's explicit failed-finalization result;
@@ -11243,6 +11246,7 @@ def _owns_pending_pool_publication(task_type: str, task_id: int, run_uid: str) -
 
 _PENDING_TERMINAL_RELEASE_SECONDS = 900.0
 _pending_terminal_first_seen: dict[str, float] = {}
+_pending_terminal_last_error: dict[str, str] = {}
 
 
 def _retry_pending_terminal_writes(engine) -> None:
@@ -11345,6 +11349,9 @@ def _retry_pending_terminal_writes(engine) -> None:
                 )
             if retained is None:
                 _pending_terminal_first_seen.pop(run_uid, None)
+                last_pending_err = _pending_terminal_last_error.pop(run_uid, "")
+            else:
+                last_pending_err = ""
             if run_uid in _terminal_worker_exited:
                 for task_id, uid in tuple(_running_history_uids.items()):
                     if uid != run_uid:
@@ -11372,7 +11379,10 @@ def _retry_pending_terminal_writes(engine) -> None:
                         ),
                         {
                             "finished_at": _now_shanghai_naive(),
-                            "suffix": "\nDAILY_DELIVERY_FINALIZATION_FAILED: pending terminal write expired",
+                            "suffix": (
+                                "\nDAILY_DELIVERY_FINALIZATION_FAILED: pending terminal write expired"
+                                + (f" ({last_pending_err})" if last_pending_err else "")
+                            ),
                             "run_uid": run_uid,
                         },
                     )
