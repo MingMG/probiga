@@ -1329,8 +1329,11 @@ def load_unified_battle_bundle(engine: Engine, trade_date: str | None = None) ->
     if events.get("trade_date") != td:
         events = build_and_persist_event_stream(engine, truth, hours=24, persist=True)
     pool = load_action_pool(engine, trade_date=td)
-    if pool.get("status") != "READY":
-        pool = build_four_lane_pool(engine, truth, persist=True)
+    if (
+        pool.get("status") != "READY"
+        or (truth.get("truth_hash") and pool.get("truth_hash") and pool.get("truth_hash") != truth.get("truth_hash"))
+    ):
+        pool = build_four_lane_pool(engine, truth, persist=True, force=True)
     scorecard = load_scorecard(engine)
     if not scorecard.get("lanes"):
         scorecard = compute_four_lane_scorecard(engine, as_of_date=td, persist=True)

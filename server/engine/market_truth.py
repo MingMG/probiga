@@ -28,7 +28,7 @@ from server.common.versioned_strategy_config import (
     market_state_config_hash,
 )
 
-SCHEMA = "probiga.market-truth.v1"
+SCHEMA = "probiga.market-truth.v2"
 TRUTH_DAILY_KEY = "_market_truth_daily"
 TRUTH_LATEST_KEY = "_market_truth_latest"
 MAX_HISTORY_DAYS = 90
@@ -2101,7 +2101,13 @@ def build_market_truth_snapshot(
 
     history_doc = _kv_read(engine, TRUTH_DAILY_KEY) or {"schema": SCHEMA, "by_date": {}}
     by_date: dict[str, dict[str, Any]] = dict(history_doc.get("by_date") or {})
-    if not force and auction_snapshot is None and intraday_snapshot is None and td in by_date:
+    if (
+        not force
+        and auction_snapshot is None
+        and intraday_snapshot is None
+        and td in by_date
+        and by_date[td].get("schema") == SCHEMA
+    ):
         return by_date[td]
 
     prior_dates = [d for d in sorted(by_date) if d < td]
@@ -2192,6 +2198,8 @@ def load_market_truth(engine: Engine, trade_date: str | None = None, *, auto_bui
 
     def _is_valid_closed_entry(doc: Any) -> bool:
         if not isinstance(doc, dict) or doc.get("status") != "READY":
+            return False
+        if doc.get("schema") and doc.get("schema") != SCHEMA:
             return False
         d = str(doc.get("trade_date") or "")[:10]
         if not d:

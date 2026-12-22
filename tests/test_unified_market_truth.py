@@ -398,6 +398,17 @@ def test_collect_market_metrics_excludes_st_and_historical_build_does_not_clobbe
     assert t_hist["close_trade_date"] == d_hist
     assert _kv_read(engine, TRUTH_LATEST_KEY)["trade_date"] == d_latest
 
+    # Stale v1 cached snapshot must auto-upgrade to v2 when loaded
+    from server.engine.market_truth import SCHEMA, TRUTH_DAILY_KEY, _kv_write, load_market_truth
+    stale_v1 = dict(t_latest)
+    stale_v1["schema"] = "probiga.market-truth.v1"
+    stale_v1["sentiment"] = {"cycle": "EBB", "label": "退潮防守期", "position_cap_pct": 10}
+    _kv_write(engine, TRUTH_DAILY_KEY, {"schema": "probiga.market-truth.v1", "by_date": {d_latest: stale_v1}})
+    _kv_write(engine, TRUTH_LATEST_KEY, stale_v1)
+    upgraded = load_market_truth(engine, trade_date=d_latest, auto_build=True)
+    assert upgraded["schema"] == SCHEMA
+    assert upgraded["metrics"]["non_st_limit_down_count"] == 0
+
 
 def test_structured_event_classification_and_digestion():
     ml = [{"concept_code": "BK_AI", "name": "算力芯片", "stage": "FERMENT", "change_pct": 4.2, "cum_3d_pct": 10.5, "leaders": [{"stock_code": "000001", "stock_name": "龙头科技", "change_pct": 10.0}]}]
