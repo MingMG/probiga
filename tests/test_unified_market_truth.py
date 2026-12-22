@@ -433,6 +433,153 @@ def test_collect_market_metrics_excludes_st_and_historical_build_does_not_clobbe
     assert "premarket" not in loaded_auto["available_editions"]
 
 
+def test_candidate_window_labels_upcoming_active_and_expired():
+    from datetime import datetime as _dt
+    from server.engine.market_truth import build_candidate_window_labels
+
+    # 1. Post-close selection (12-22 18:18) -> UPCOMING next morning (12-23)
+    w_fast = build_candidate_window_labels(
+        edition="post_close",
+        lane="short_term",
+        observed_at="2026-12-22 18:18:05",
+        close_trade_date="2026-12-22",
+        applicable_trade_date="2026-12-23",
+        now=_dt(2026, 12, 22, 20, 0, 0),
+    )
+    assert w_fast["selected_window_label"] == "12-22 18:18 盘后选出"
+    assert w_fast["watch_status"] == "UPCOMING"
+    assert "明早 12-23 09:26 竞价观察" in w_fast["watch_window_label"]
+
+    w_swing = build_candidate_window_labels(
+        edition="post_close",
+        lane="swing",
+        observed_at="2026-12-22 18:18:05",
+        close_trade_date="2026-12-22",
+        applicable_trade_date="2026-12-23",
+        now=_dt(2026, 12, 22, 20, 0, 0),
+    )
+    assert w_swing["watch_status"] == "UPCOMING"
+    assert "盘中回踩低吸观察" in w_swing["watch_window_label"]
+
+    # 2. Premarket refresh & added catalyst -> ACTIVE_TODAY before 15:00 on 12-23
+    w_pm = build_candidate_window_labels(
+        edition="premarket",
+        lane="mainline",
+        data_cutoff_at="2026-12-23 08:30:00",
+        close_trade_date="2026-12-22",
+        applicable_trade_date="2026-12-23",
+        premarket_adjustment="ADDED_CATALYST",
+        now=_dt(2026, 12, 23, 9, 20, 0),
+    )
+    assert w_pm["selected_window_label"] == "12-23 08:30 盘前增补"
+    assert w_pm["watch_status"] == "ACTIVE_TODAY"
+    assert "今日 12-23 盘中观察" in w_pm["watch_window_label"]
+
+    # 3. Auction confirmed & EXPIRED_REVIEW after 15:00 close on applicable_trade_date
+    w_exp = build_candidate_window_labels(
+        edition="post_close",
+        stage="AUCTION_CONFIRMED",
+        lane="short_term",
+        auction_confirmed_at="2026-12-23 09:26:10",
+        close_trade_date="2026-12-22",
+        applicable_trade_date="2026-12-23",
+        now=_dt(2026, 12, 23, 15, 5, 0),
+    )
+    assert w_exp["selected_window_label"] == "12-23 09:26 竞价确认"
+    assert w_exp["watch_status"] == "EXPIRED_REVIEW"
+    assert "已过观察期" in w_exp["watch_window_label"]
+
+
+def test_candidate_pool_black_swan_and_new_pick_badges_and_wecom_dedupe(monkeypatch):
+    from datetime import datetime as _dt
+    from biz.intraday_alert import core as alert_core
+    from server.engine.market_truth import _kv_write, enrich_candidates_live_news_and_badges
+    from server.engine.strategy_four_lanes import ACTION_POOL_KEY, POOL_SCHEMA
+
+    engine, days = _sqlite_market_db()
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "CREATE TABLE st_intraday_alert_state ("
+            "trade_date TEXT, event_key TEXT, cycle INT, event_type TEXT, "
+            "subject_code TEXT, subject_name TEXT, direction TEXT, state TEXT, "
+            "severity INT, hit_count INT, miss_count INT, first_seen_at TEXT, "
+            "last_seen_at TEXT, last_sent_state TEXT, last_sent_at TEXT, "
+            "cooldown_until TEXT, evidence_hash TEXT, evidence_json TEXT, updated_at TEXT, "
+            "PRIMARY KEY (trade_date, event_key))"
+        )
+
+    fake_news = {
+        "600101": [
+            {"direction": "RISK", "title": "某核心算力股突发收到证监会立案调查及业绩大幅预亏黑天鹅警示公告", "publish_time": "2026-12-23 10:15", "source": "快讯", "labels": ["立案"]},
+        ],
+        "600102": [
+            {"direction": "CATALYST", "title": "签下百亿人工智能算力集群重大合作订单", "publish_time": "2026-12-23 10:12", "source": "快讯", "labels": ["订单"]},
+        ],
+    }
+    monkeypatch.setattr("server.common.holding_t0_alert.load_holding_live_news", lambda eng, holders, trade_date="": fake_news)
+
+    # 1. API item enrichment: black swan badge + catalyst badge + premarket new-pick badge
+    items = [
+        {"stock_code": "600101", "stock_name": "风险示例", "lane": "short_term", "lane_name": "短线", "premarket_adjustment": "UNCHANGED"},
+        {"stock_code": "600102", "stock_name": "催化新票", "lane": "mainline", "lane_name": "主线", "premarket_adjustment": "ADDED_CATALYST", "premarket_reasons": ["隔夜百亿订单催化"]},
+    ]
+    enrich_candidates_live_news_and_badges(engine, items, trade_date="2026-12-23")
+    assert items[0]["news_alert_direction"] == "RISK"
+    assert "突发利空黑天鹅" in items[0]["news_alert_badge"]
+    assert items[0]["is_intraday_new"] is False
+    assert items[1]["news_alert_direction"] == "CATALYST"
+    assert "突发利好" in items[1]["news_alert_badge"]
+    assert items[1]["is_intraday_new"] is True and items[1]["new_badge_label"] == "🆕 盘前新增"
+
+    # 2. Intraday scan triggers WeCom once, strict varchar(24), repeat scan sends 0
+    pool_doc = {
+        "schema": POOL_SCHEMA, "status": "READY", "edition": "premarket",
+        "trade_date": "2026-12-22", "flat_items": items, "lanes": {},
+    }
+    _kv_write(engine, ACTION_POOL_KEY, {"schema": POOL_SCHEMA, "by_date": {"2026-12-22": {**pool_doc, "editions": {"premarket": pool_doc}}}})
+
+    def _strict_sqlite_upsert(conn, td, st):
+        import json as _json
+        assert len(str(st.get("state") or "")) <= 24
+        assert st.get("last_sent_state") is None or len(str(st.get("last_sent_state"))) <= 24
+        conn.execute(
+            text(
+                "INSERT INTO st_intraday_alert_state "
+                "(trade_date, event_key, cycle, event_type, subject_code, subject_name, direction, state, severity, hit_count, miss_count, first_seen_at, last_seen_at, last_sent_state, last_sent_at, cooldown_until, evidence_hash, evidence_json, updated_at) "
+                "VALUES (:td,:ek,:cy,:et,:sc,:sn,:dr,:st,:sv,:hc,:mc,:fs,:ls,:lss,:lsa,:cd,'h',:ev,:up) "
+                "ON CONFLICT(trade_date, event_key) DO UPDATE SET state=excluded.state, last_sent_state=excluded.last_sent_state, updated_at=excluded.updated_at"
+            ),
+            {
+                "td": str(td), "ek": st["event_key"], "cy": 1, "et": st["event_type"],
+                "sc": st["subject_code"], "sn": st["subject_name"], "dr": st["direction"],
+                "st": str(st["state"])[:24], "sv": int(st["severity"]), "hc": int(st["hit_count"]), "mc": 0,
+                "fs": str(st["first_seen_at"]), "ls": str(st["last_seen_at"]),
+                "lss": str(st["last_sent_state"])[:24] if st.get("last_sent_state") else None,
+                "lsa": str(st["last_sent_at"]) if st.get("last_sent_at") else None,
+                "cd": str(st["cooldown_until"]) if st.get("cooldown_until") else None,
+                "ev": _json.dumps(st.get("evidence") or {}, ensure_ascii=False), "up": str(st["updated_at"]),
+            },
+        )
+
+    monkeypatch.setattr(alert_core, "_upsert_state", _strict_sqlite_upsert)
+    pushed: list[str] = []
+    t_now = _dt(2026, 12, 23, 10, 16, 0)
+    r1 = alert_core.scan_candidate_pool_live_alerts(
+        engine, mode="live", now=t_now,
+        delivery_fn=lambda wh, body, **kw: pushed.append(body),
+        webhook_getter=lambda *_a, **_k: "https://example.invalid/hook",
+    )
+    r2 = alert_core.scan_candidate_pool_live_alerts(
+        engine, mode="live", now=t_now,
+        delivery_fn=lambda wh, body, **kw: pushed.append(body),
+        webhook_getter=lambda *_a, **_k: "https://example.invalid/hook",
+    )
+    assert r1["delivered"] == 3 and len(pushed) == 1
+    assert "突发利空黑天鹅" in pushed[0] and "突发利好" in pushed[0] and "盘前新增" in pushed[0]
+    assert "今日票池候选" in pushed[0]
+    assert r2["delivered"] == 0 and len(pushed) == 1
+
+
 def test_structured_event_classification_and_digestion():
     ml = [{"concept_code": "BK_AI", "name": "算力芯片", "stage": "FERMENT", "change_pct": 4.2, "cum_3d_pct": 10.5, "leaders": [{"stock_code": "000001", "stock_name": "龙头科技", "change_pct": 10.0}]}]
     ev = classify_event_item(

@@ -321,9 +321,18 @@ def _with_live_quotes(engine, payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, dict) or payload.get("status") != "ok":
         return payload
     try:
-        from server.engine.market_truth import overlay_live_quotes_on_items
+        from server.engine.market_truth import (
+            build_candidate_window_labels,
+            enrich_candidates_live_news_and_badges,
+            overlay_live_quotes_on_items,
+            resolve_next_trade_date,
+        )
         td = str(payload.get("trade_date") or "")[:10]
+        close_td = str(payload.get("close_trade_date") or td)[:10]
+        app_td = str(payload.get("applicable_trade_date") or "")[:10] or (resolve_next_trade_date(engine, close_td) if close_td else "")
         out = dict(payload)
+        out["close_trade_date"] = close_td
+        out["applicable_trade_date"] = app_td
         pb = dict(payload.get("playbooks") or {})
         dragons = [dict(x) for x in (pb.get("dragons") or []) if isinstance(x, dict)]
         pullbacks = [dict(x) for x in (pb.get("pullbacks") or []) if isinstance(x, dict)]
@@ -338,6 +347,7 @@ def _with_live_quotes(engine, payload: dict[str, Any]) -> dict[str, Any]:
 
         all_items: list[dict[str, Any]] = dragons + pullbacks + aw_cands
         ut = payload.get("unified_truth")
+        ap_meta = (ut.get("action_pool") if isinstance(ut, dict) else None) or {}
         if isinstance(ut, dict) and isinstance(ut.get("action_pool"), dict):
             ut_c = dict(ut)
             ap_c = dict(ut["action_pool"])
@@ -354,6 +364,27 @@ def _with_live_quotes(engine, payload: dict[str, Any]) -> dict[str, Any]:
             for lv in lanes_c.values():
                 all_items.extend(lv)
 
+        ed_v = payload.get("edition") or ap_meta.get("edition") or "post_close"
+        st_v = payload.get("stage") or ap_meta.get("stage") or "PRE_AUCTION_WATCH"
+        obs_v = payload.get("observed_at") or ap_meta.get("observed_at") or ""
+        cut_v = payload.get("data_cutoff_at") or ap_meta.get("data_cutoff_at") or ""
+        auc_v = payload.get("auction_confirmed_at") or ap_meta.get("auction_confirmed_at")
+        for it in all_items:
+            it.update(
+                build_candidate_window_labels(
+                    edition=ed_v,
+                    stage=it.get("stage") or st_v,
+                    lane=it.get("lane") or it.get("engine") or "swing",
+                    observed_at=obs_v,
+                    data_cutoff_at=cut_v,
+                    close_trade_date=close_td,
+                    applicable_trade_date=app_td,
+                    premarket_adjustment=it.get("premarket_adjustment"),
+                    auction_confirmed_at=auc_v,
+                )
+            )
+
+        enrich_candidates_live_news_and_badges(engine, all_items)
         lm = overlay_live_quotes_on_items(engine, all_items, pool_trade_date=td)
         out["quote_is_live"] = bool(lm.get("quote_is_live"))
         out["live_snapshot_at"] = lm.get("live_snapshot_at")
@@ -854,6 +885,8 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
         "applicable_trade_date": str(unified_bundle.get("applicable_trade_date") or mt.get("applicable_trade_date") or ""),
         "edition": str(pool.get("edition") or "post_close"),
         "stage": str(pool.get("stage") or "PRE_AUCTION_WATCH"),
+        "observed_at": str(pool.get("observed_at") or ""),
+        "auction_confirmed_at": pool.get("auction_confirmed_at"),
         "data_cutoff_at": str(pool.get("data_cutoff_at") or ""),
         "action_policy": mt_policy,
         "effective_position_cap_pct": pos_cap_pct,

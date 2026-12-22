@@ -96,6 +96,151 @@ def resolve_next_trade_date(engine: Engine, close_date: str) -> str:
     except ValueError:
         return ""
 
+
+def _fmt_mmdd_hm(ts_value: Any, fallback_date: Any, fallback_hm: str) -> str:
+    s = str(ts_value or "").strip()
+    if len(s) >= 16 and s[4] == "-" and s[7] == "-" and s[13] == ":":
+        return f"{s[5:10]} {s[11:16]}"
+    d_s = str(fallback_date or "").strip()[:10]
+    if len(d_s) == 10 and d_s[4] == "-":
+        return f"{d_s[5:10]} {fallback_hm}"
+    return fallback_hm
+
+
+def build_candidate_window_labels(
+    *,
+    edition: Any = "post_close",
+    stage: Any = "PRE_AUCTION_WATCH",
+    lane: Any = "swing",
+    observed_at: Any = None,
+    data_cutoff_at: Any = None,
+    close_trade_date: Any = None,
+    applicable_trade_date: Any = None,
+    premarket_adjustment: Any = None,
+    auction_confirmed_at: Any = None,
+    now: datetime | None = None,
+) -> dict[str, str]:
+    """Build explicit per-candidate selection-time and watch-window labels."""
+    ed = str(edition or "post_close").strip().lower()
+    st = str(stage or "").strip().upper()
+    pm_adj = str(premarket_adjustment or "").strip().upper()
+    close_td = str(close_trade_date or "").strip()[:10]
+    app_td = str(applicable_trade_date or "").strip()[:10]
+
+    if st == "AUCTION_CONFIRMED" or ed == "auction":
+        ts_lbl = _fmt_mmdd_hm(auction_confirmed_at or observed_at, app_td or close_td, "09:26")
+        selected_window_label = f"{ts_lbl} 竞价确认"
+    elif ed == "premarket" or pm_adj == "ADDED_CATALYST":
+        ts_lbl = _fmt_mmdd_hm(data_cutoff_at or observed_at, app_td or close_td, "08:30")
+        selected_window_label = f"{ts_lbl} {'盘前增补' if pm_adj == 'ADDED_CATALYST' else '盘前刷新'}"
+    else:
+        ts_lbl = _fmt_mmdd_hm(observed_at or data_cutoff_at, close_td, "15:00")
+        selected_window_label = f"{ts_lbl} 盘后选出"
+
+    cur = now or _now_shanghai()
+    if cur.tzinfo is not None:
+        cur = cur.astimezone(SHANGHAI).replace(tzinfo=None)
+    today_str = cur.date().isoformat()
+    app_mmdd = app_td[5:10] if len(app_td) == 10 else ""
+    lane_s = str(lane or "swing").strip().lower()
+    is_fast_lane = lane_s in {"short_term", "mainline"}
+
+    if not app_td:
+        watch_status = "UPCOMING"
+        watch_window_label = "下个交易日 09:26 竞价观察"
+    elif today_str < app_td:
+        watch_status = "UPCOMING"
+        try:
+            day_prefix = "明早 " if date.fromisoformat(app_td) == cur.date() + timedelta(days=1) else "下个交易日 "
+        except ValueError:
+            day_prefix = "明早 "
+        if is_fast_lane:
+            watch_window_label = f"{day_prefix}{app_mmdd} 09:26 竞价观察（09:30–10:00 承接）"
+        else:
+            watch_window_label = f"{day_prefix}{app_mmdd} 09:26 竞价 → 盘中回踩低吸观察"
+    elif today_str == app_td and cur.time() < datetime_time(15, 0):
+        watch_status = "ACTIVE_TODAY"
+        watch_window_label = f"今日 {app_mmdd} 盘中观察（09:26 竞价/分时承接）"
+    else:
+        watch_status = "EXPIRED_REVIEW"
+        watch_window_label = "已过观察期 · 仅复盘对照"
+
+    return {
+        "selected_window_label": selected_window_label,
+        "watch_window_label": watch_window_label,
+        "watch_status": watch_status,
+    }
+
+
+def enrich_candidates_live_news_and_badges(
+    engine: Engine,
+    items: Sequence[dict[str, Any]],
+    *,
+    trade_date: str = "",
+) -> None:
+    """Attach live 24h RISK/CATALYST news alerts and new-pick badges onto candidate dicts in-place."""
+    valid_items = [it for it in items if isinstance(it, dict) and str(it.get("stock_code") or "").strip()]
+    if not valid_items:
+        return
+    news_by_code: dict[str, list[dict[str, Any]]] = {}
+    try:
+        from server.common.holding_t0_alert import load_holding_live_news
+
+        holders = [
+            {
+                "stock_code": str(it.get("stock_code") or "").strip().zfill(6),
+                "short_name": str(it.get("short_name") or it.get("stock_name") or "").strip(),
+            }
+            for it in valid_items
+        ]
+        news_by_code = load_holding_live_news(
+            engine,
+            holders,
+            trade_date=str(trade_date or _now_shanghai().date().isoformat())[:10],
+        )
+    except Exception:
+        news_by_code = {}
+
+    for it in valid_items:
+        code = str(it.get("stock_code") or "").strip().zfill(6)
+        pm_adj = str(it.get("premarket_adjustment") or "").strip().upper()
+        if pm_adj == "ADDED_CATALYST":
+            it["is_intraday_new"] = True
+            it["new_badge_label"] = "🆕 盘前新增"
+        elif pm_adj == "ADDED_INTRADAY" or bool(it.get("is_intraday_new")):
+            it["is_intraday_new"] = True
+            it["new_badge_label"] = str(it.get("new_badge_label") or "🆕 盘中新增")
+        else:
+            it["is_intraday_new"] = False
+            it["new_badge_label"] = ""
+
+        raw_hits = news_by_code.get(code) or []
+        act_hits = [
+            {
+                "direction": str(h.get("direction") or ""),
+                "title": str(h.get("title") or "")[:90],
+                "publish_time": str(h.get("publish_time") or ""),
+                "source": str(h.get("source") or ""),
+                "labels": list(h.get("labels") or [])[:3],
+            }
+            for h in raw_hits
+            if str(h.get("direction") or "") in {"RISK", "CATALYST"}
+        ]
+        # Prioritize RISK (black swan) ahead of CATALYST so risk warnings are never masked
+        act_hits.sort(key=lambda x: 0 if x["direction"] == "RISK" else 1)
+        it["live_news_alerts"] = act_hits[:3]
+        if act_hits:
+            top = act_hits[0]
+            it["news_alert_direction"] = top["direction"]
+            short_t = top["title"][:28] + ("…" if len(top["title"]) > 28 else "")
+            if top["direction"] == "RISK":
+                it["news_alert_badge"] = f"⚠️ 突发利空黑天鹅：{short_t}"
+            else:
+                it["news_alert_badge"] = f"🔥 突发利好：{short_t}"
+        else:
+            it["news_alert_direction"] = ""
+            it["news_alert_badge"] = ""
+
 MAINLINE_STAGE_LABELS: dict[str, str] = {
     "START": "启动",
     "FERMENT": "发酵",

@@ -8119,7 +8119,7 @@
             loadScreenerWorkbench(d, c);
         },
         'strategy-today': function (d, c) {
-            var targetTd = tradingModuleDateMode(d) === 'DEFAULT' ? (recommendationDateValue() || d) : d;
+            var targetTd = tradingModuleDateMode(d) === 'DEFAULT' ? '' : d;
             return window.StrategyToday.load(c, {
                 tradeDate: targetTd,
                 request: fetchRawJsonWithTimeout,
