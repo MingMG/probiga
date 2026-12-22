@@ -982,7 +982,9 @@ def render_battle_chain_markdown(
     pool = action_pool or {}
 
     light_icon = {"RED": "🔴", "YELLOW": "🟡", "GREEN": "🟢"}.get(str(gate.get("light") or "YELLOW"), "🟡")
-    title = f"{WINDOW_TITLES[window]}｜{td}"
+    app_td = str(market_truth.get("applicable_trade_date") or "")
+    date_span = f"依据收盘 {td} → 适用 {app_td}" if app_td else td
+    title = f"{WINDOW_TITLES[window]}｜{date_span}"
     lines: list[str] = [title, ""]
 
     # Single authoritative effective cap for banner, pool header, and scenarios
@@ -1223,6 +1225,9 @@ def dispatch_battle_chain(
         has_candidates=bool(pool.get("flat_items")),
     )
     truth["action_policy"] = apply_effective_caps_to_policy(truth.get("action_policy"), eff_caps_live)
+    if isinstance(truth.get("no_trade_gate"), dict):
+        truth["no_trade_gate"]["position_cap_pct"] = int(eff_caps_live["effective_position_cap_pct"])
+        truth["no_trade_gate"]["single_stock_cap_pct"] = int(eff_caps_live["effective_single_cap_pct"])
     if isinstance(pool, dict):
         _sync_pool_effective_caps(pool, eff_caps_live)
     if window in {"auction", "review"}:
@@ -1345,6 +1350,9 @@ def load_unified_battle_bundle(engine: Engine, trade_date: str | None = None) ->
         has_candidates=bool(pool.get("flat_items")),
     )
     truth["action_policy"] = apply_effective_caps_to_policy(truth.get("action_policy"), effective_caps)
+    if isinstance(truth.get("no_trade_gate"), dict):
+        truth["no_trade_gate"]["position_cap_pct"] = int(effective_caps["effective_position_cap_pct"])
+        truth["no_trade_gate"]["single_stock_cap_pct"] = int(effective_caps["effective_single_cap_pct"])
     if isinstance(pool, dict):
         _sync_pool_effective_caps(pool, effective_caps)
     cash_strategy = build_cash_strategy(
@@ -1437,6 +1445,8 @@ def load_unified_battle_bundle(engine: Engine, trade_date: str | None = None) ->
     return {
         "status": "READY",
         "trade_date": td,
+        "close_trade_date": str(truth.get("close_trade_date") or td),
+        "applicable_trade_date": str(truth.get("applicable_trade_date") or ""),
         "truth_hash": truth.get("truth_hash"),
         "content_sha256": rendered.get("content_sha256"),
         "effective_position_cap_pct": effective_caps["effective_position_cap_pct"],

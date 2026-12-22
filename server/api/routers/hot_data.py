@@ -14119,12 +14119,14 @@ def recommended_stocks(
                 if isinstance(unified_pool, dict) and unified_pool.get("status") == "READY":
                     raw_pol = dict(unified_pool.get("action_policy") or {})
                     ext_gate = None
+                    mt_doc = None
                     try:
                         mt_doc = load_market_truth(eng, trade_date=str(unified_pool.get("trade_date") or "") or None, auto_build=False)
                         if isinstance(mt_doc, dict) and mt_doc.get("status") == "READY":
                             ext_gate = mt_doc.get("external_gate")
                     except Exception:
                         ext_gate = None
+                        mt_doc = None
                     try:
                         cool_off_guard = build_cool_off_guard(eng)
                     except Exception:
@@ -14213,6 +14215,14 @@ def recommended_stocks(
                             "model_version": str(unified_pool.get("schema") or "probiga.daily-action-pool.v3"),
                         })
                     result["date"] = str(unified_pool.get("trade_date") or result.get("date") or "")
+                    result["close_trade_date"] = str((mt_doc or {}).get("close_trade_date") or unified_pool.get("close_trade_date") or result["date"])
+                    result["applicable_trade_date"] = str((mt_doc or {}).get("applicable_trade_date") or unified_pool.get("applicable_trade_date") or "")
+                    if isinstance(mt_doc, dict):
+                        mt_gate_out = dict(mt_doc.get("no_trade_gate") or {})
+                        mt_gate_out["position_cap_pct"] = pos_cap
+                        mt_gate_out["single_stock_cap_pct"] = single_cap
+                        result["no_trade_gate"] = mt_gate_out
+                        result["sentiment"] = dict(mt_doc.get("sentiment") or {})
                     live_quote_meta = {"quote_is_live": False, "live_snapshot_at": None, "live_count": 0}
                     try:
                         from server.engine.market_truth import overlay_live_quotes_on_items

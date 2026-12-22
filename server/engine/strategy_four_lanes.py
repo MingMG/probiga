@@ -739,21 +739,44 @@ def score_four_lanes_frame(
     df["ai_score"] = (df["short_term_score"] * 0.50 + df["long_term_score"] * 0.50).clip(0.0, 100.0)
     df["amt_pct"] = amount.rank(pct=True) * 100.0
 
-    # Market-First Active Style Gating (1-3 active styles; invalid styles dormant = 0 picks)
+    # Unified Truth Table Active Style Gating (strictly respects frozen_lanes; RED/WATCH_ONLY = 0 open signals)
     ml_map = {str(k).strip().zfill(6): str(v) for k, v in (mainline_code_to_name or {}).items() if v}
     in_ml = codes.isin(ml_map)
     is_def = bool(action_policy.get("is_defensive"))
     action_level = str(action_policy.get("action_level") or "EXECUTABLE")
-    is_watch_only = action_level == "WATCH_ONLY"
+    is_watch_only = bool(
+        action_level == "WATCH_ONLY"
+        or action_policy.get("no_trade")
+        or str(action_policy.get("light") or "").upper() == "RED"
+    )
+    frozen_set = {str(s) for s in (action_policy.get("frozen_lanes") or []) if str(s) in LANE_ORDER}
     mkt_med = float(
         action_policy.get("market_median_pct")
         if action_policy.get("market_median_pct") is not None
         else (float(change_pct.median()) if len(change_pct) else 0.0)
     )
 
+    if is_watch_only:
+        active_styles = []
+        style_reasons = dict(action_policy.get("style_reasons") or {})
+        for lk in LANE_ORDER:
+            style_reasons.setdefault(lk, "冻结（RED 停手空仓：全部新开仓禁止）")
+        return {
+            "lanes": {k: [] for k in LANE_ORDER},
+            "flat_items": [],
+            "lane_notes": {k: style_reasons.get(k) or "停手空仓（RED）：全部新开仓已冻结（0 只）" for k in LANE_ORDER},
+            "active_styles": [],
+            "dormant_styles": list(LANE_ORDER),
+            "style_reasons": style_reasons,
+            "min_quality_score": float(min_quality_score if min_quality_score is not None else DEFAULT_MIN_QUALITY_SCORE),
+            "sector_concentration_cap_pct": SECTOR_CONCENTRATION_CAP_PCT,
+            "sector_cap_skipped": 0,
+            "scored_df": df,
+        }
+
     raw_active = action_policy.get("active_styles")
-    if isinstance(raw_active, (list, tuple)) and raw_active:
-        active_styles = [str(s) for s in raw_active if str(s) in LANE_ORDER][:3]
+    if isinstance(raw_active, (list, tuple)) and len(raw_active) > 0:
+        active_styles = [str(s) for s in raw_active if str(s) in LANE_ORDER and str(s) not in frozen_set][:4]
         style_reasons = dict(action_policy.get("style_reasons") or {})
     else:
         inferred = evaluate_active_styles(
@@ -767,7 +790,7 @@ def score_four_lanes_frame(
             mainlines=[{"name": "主线", "stage": "START"}] if ml_map else [],
             action_policy=action_policy,
         )
-        active_styles = list(inferred["active_styles"])
+        active_styles = [s for s in inferred["active_styles"] if s not in frozen_set]
         style_reasons = dict(inferred["reasons"])
     dormant_styles = [s for s in LANE_ORDER if s not in active_styles]
 
@@ -1010,17 +1033,17 @@ def score_four_lanes_frame(
         r_ta = float(row.get("_trend_align") or 0.0)
         r_nh = float(row.get("_near_high") or 0.0)
 
-        # Post-hoc tagging strictly by each winner's own price-volume-mainline structure
+        # Post-hoc tagging strictly within active_styles (NEVER emit candidates into frozen/dormant lanes!)
         if ml_name and "mainline" in active_styles and amt_yi >= 1.5:
             lane_key = "mainline"
-        elif (r_zt5 >= 1.0 or r_hr <= 50.0 or (r_ar5 >= 1.8 and chg >= 3.0)) and (
-            "short_term" in active_styles or (is_def and chg >= 2.0 and r_ar5 >= 1.3)
-        ):
+        elif (r_zt5 >= 1.0 or r_hr <= 50.0 or (r_ar5 >= 1.8 and chg >= 3.0)) and ("short_term" in active_styles):
             lane_key = "short_term"
         elif r_ta >= 80.0 and r_nh >= 75.0 and "main_wave" in active_styles:
             lane_key = "main_wave"
+        elif bs in active_styles:
+            lane_key = bs
         else:
-            lane_key = bs if bs in LANE_ORDER else "swing"
+            lane_key = active_styles[0] if active_styles else "swing"
 
         levels = compute_structural_trade_levels(
             close=cl,
@@ -1625,8 +1648,14 @@ def build_four_lane_pool(
         action_policy = evaluate_recommend_action_policy(
             truth.get("metrics") or {},
             sentiment=sentiment,
+            mainlines=truth.get("mainlines") or (),
             external_gate=truth.get("external_gate"),
+            style_switch_facts=truth.get("style_switch_facts"),
         )
+    if gate:
+        action_policy.setdefault("light", gate.get("light"))
+        action_policy.setdefault("no_trade", bool(gate.get("no_trade")))
+        action_policy.setdefault("frozen_lanes", list(gate.get("frozen_lanes") or []))
     mainlines = list(truth.get("mainlines") or [])
     active_mainlines = [m for m in mainlines if m.get("stage") in {"START", "FERMENT"}]
 
@@ -1660,6 +1689,8 @@ def build_four_lane_pool(
         "edition": "post_close",
         "stage": "PRE_AUCTION_WATCH",
         "trade_date": td,
+        "close_trade_date": str(truth.get("close_trade_date") or td),
+        "applicable_trade_date": str(truth.get("applicable_trade_date") or ""),
         "data_cutoff_at": f"{td} 15:00:00",
         "observed_at": observed_at,
         "truth_hash": truth.get("truth_hash"),
@@ -1669,11 +1700,12 @@ def build_four_lane_pool(
         "action_policy": action_policy,
         "active_styles": scored.get("active_styles") or [],
         "dormant_styles": scored.get("dormant_styles") or [],
+        "frozen_lanes": list(gate.get("frozen_lanes") or action_policy.get("frozen_lanes") or []),
         "style_reasons": scored.get("style_reasons") or {},
         "min_quality_score": scored.get("min_quality_score"),
         "style_switch_facts": truth.get("style_switch_facts") or {},
-        "no_trade": bool(action_policy.get("action_level") == "WATCH_ONLY"),
-        "light": gate.get("light", "YELLOW"),
+        "no_trade": bool(gate.get("no_trade") or action_policy.get("action_level") == "WATCH_ONLY"),
+        "light": gate.get("light", action_policy.get("light", "YELLOW")),
         "position_cap_pct": int(action_policy.get("position_cap_pct") or 0),
         "single_stock_cap_pct": int(action_policy.get("single_stock_cap_pct") or 0),
         "sector_concentration_cap_pct": SECTOR_CONCENTRATION_CAP_PCT,

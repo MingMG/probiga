@@ -924,7 +924,7 @@ def format_window_wecom_message(cockpit: dict[str, Any], window: str) -> str:
     lines = [
         f"### 📊 ProBigA 17:30 盘后一屏计划（{td}）",
         f"- 情绪周期：**{mk.get('cycle', '')}**｜风格路由：{mk.get('style_route', '')}｜仓位上限 ≤ {mk.get('position_cap_pct', 0)}%",
-        f"- 全天候轨道B：{len(pb.get('pullbacks') or [])} 只｜冠军龙头轨道A：{len(pb.get('dragons') or [])} 只｜排雷拦截：{len(cockpit.get('landmines_blocked') or [])} 只",
+        f"- 统一四赛道：短线/主线 {len(pb.get('dragons') or [])} 只｜波段/主升浪 {len(pb.get('pullbacks') or [])} 只｜排雷拦截：{len(cockpit.get('landmines_blocked') or [])} 只",
         f"- 持仓体检：监测 {hg.get('count', 0)} 只，危险预警 **{hg.get('alert_count', 0)}** 只",
     ]
     return "\n".join(lines)

@@ -806,13 +806,13 @@
     allWeatherLastDate=key;
     var url='/api/strategy-center/all-weather-alpha'+(td?'?trade_date='+encodeURIComponent(td):'');
     fetch(url,{cache:'no-store'}).then(function(r){return r.json()}).then(function(d){
-      if(!d||d.status!=='ok'){el('allWeatherAlphaBadge').textContent='暂不可用';el('allWeatherAlphaBadge').className='badge danger';el('allWeatherAlphaMeta').textContent=(d&&d.action_label)||'读取全天候双引擎失败';return;}
+      if(!d||d.status!=='ok'){el('allWeatherAlphaBadge').textContent='暂不可用';el('allWeatherAlphaBadge').className='badge danger';el('allWeatherAlphaMeta').textContent=(d&&d.action_label)||'读取统一四赛道信号失败';return;}
       var reg=d.regime||{},cands=Array.isArray(d.candidates)?d.candidates:[];
-      var isCash=d.action==='CASH_PROTECT';
-      el('allWeatherAlphaTitle').textContent='全天候双引擎（'+String(d.trade_date||'—')+'）· '+String(d.action_label||'');
-      el('allWeatherAlphaBadge').textContent=isCash?'100% 现金防守':('命中 '+cands.length+' 只 · 单票≤10%');
-      el('allWeatherAlphaBadge').className='badge '+(isCash?'warning':'safe');
-      el('allWeatherAlphaMeta').textContent='等权宽基指数 '+String(reg.eq_idx==null?'—':reg.eq_idx)+'（MA20='+String(reg.eq_ma20==null?'—':reg.eq_ma20)+' / MA60='+String(reg.eq_ma60==null?'—':reg.eq_ma60)+'）｜ 市场广度 '+String(reg.breadth_pct==null?'—':reg.breadth_pct+'%')+'（前日 '+String(reg.prev_breadth_pct==null?'—':reg.prev_breadth_pct+'%')+'）｜ A1 低波趋势：'+(reg.engine_a1_enabled?'启用':'空仓保护')+' ｜ A2 冰点反抽：'+(reg.engine_a2_enabled?'启用':'待命');
+      var isCash=d.action==='WATCH_ONLY'||Number(reg.position_cap_pct||0)===0;
+      el('allWeatherAlphaTitle').textContent='统一四赛道（'+String(d.trade_date||'—')+'）· '+String(d.action_label||'');
+      el('allWeatherAlphaBadge').textContent=isCash?'停手空仓 (0%)':('命中 '+cands.length+' 只 · 总仓≤'+String(reg.position_cap_pct==null?'—':reg.position_cap_pct)+'%');
+      el('allWeatherAlphaBadge').className='badge '+(isCash?'danger':'safe');
+      el('allWeatherAlphaMeta').textContent='周期 '+String(reg.cycle||'—')+' ｜ 生效总仓上限 ≤'+String(reg.position_cap_pct==null?'—':reg.position_cap_pct)+'% / 单票 ≤'+String(reg.single_stock_cap_pct==null?'—':reg.single_stock_cap_pct)+'%';
       var wrap=el('allWeatherAlphaTableWrap'),tbody=el('allWeatherAlphaRows');
       if(cands.length){
         wrap.hidden=false;
