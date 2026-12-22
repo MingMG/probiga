@@ -45,6 +45,17 @@ CN_TZ = ZoneInfo("Asia/Shanghai")
 LOCK_NAME = "probiga:intraday_market_alert"
 HOLDING_ALERT_LOCK_NAME = "probiga:holding_alert_dispatch"
 _HOLDING_ALERT_DISPATCH_LOCK = threading.Lock()
+_HOLDING_ALERT_MEM_SENT: dict[tuple[int, str, str], dict[str, Any]] = {}
+HOLDING_T0_COOLDOWN_MINUTES = 60
+HOLDING_T0_MAX_DAILY_HIGH_ALERTS = 2
+_ALERT_STATE_MAX_LEN = 24
+
+
+def _holding_news_state_sig(direction: Any, title: Any) -> str:
+    """Fixed-length (<=17 chars) unique state key for HOLDING_NEWS fitting varchar(24)."""
+    dir_prefix = (str(direction or "NEWS").strip().upper()[:4] or "NEWS")
+    title_hash = hashlib.sha1(str(title or "").strip().encode("utf-8")).hexdigest()[:12]
+    return f"{dir_prefix}:{title_hash}"
 CONFIG_VERSION = "intraday_alert_v1"
 CONFIG_HASH = hashlib.sha256(CONFIG_VERSION.encode("utf-8")).hexdigest()
 MIN_COVERAGE = 0.95
@@ -1099,13 +1110,17 @@ def _upsert_state(connection: Connection, trade_date: date, state: Mapping[str, 
             "subject_code": str(state.get("subject_code") or "MARKET")[:160],
             "subject_name": str(state.get("subject_name") or "全市场")[:192],
             "direction": str(state.get("direction") or "NEUTRAL")[:16],
-            "state": str(state.get("state") or "SUSPECTED")[:24],
+            "state": str(state.get("state") or "SUSPECTED")[:_ALERT_STATE_MAX_LEN],
             "severity": int(state.get("severity") or 0),
             "hit_count": int(state.get("hit_count") or 0),
             "miss_count": int(state.get("miss_count") or 0),
             "first_seen_at": state.get("first_seen_at") or state.get("last_seen_at"),
             "last_seen_at": state.get("last_seen_at"),
-            "last_sent_state": state.get("last_sent_state"),
+            "last_sent_state": (
+                str(state["last_sent_state"])[:_ALERT_STATE_MAX_LEN]
+                if state.get("last_sent_state") is not None
+                else None
+            ),
             "last_sent_at": state.get("last_sent_at"),
             "cooldown_until": state.get("cooldown_until"),
             "evidence_hash": state.get("evidence_hash") or _evidence_hash(state),
@@ -1646,7 +1661,7 @@ def dispatch_holding_alert_notifications(
     now: datetime | None = None,
     delivery_fn: Callable[..., Any] | None = None,
     webhook_getter: Callable[..., str] | None = None,
-    cooldown_minutes: int = 30,
+    cooldown_minutes: int = HOLDING_T0_COOLDOWN_MINUTES,
 ) -> int:
     """Deduplicate, send WeCom notifications for live alerts, and persist state atomically."""
     if not evaluated:
@@ -1694,7 +1709,7 @@ def dispatch_holding_alert_notifications(
         ]
         if act_news:
             top_news = act_news[0]
-            news_sig = f"{top_news.get('direction')}:{str(top_news.get('title') or '')[:32]}"
+            news_sig = _holding_news_state_sig(top_news.get("direction"), top_news.get("title"))
             channel_specs.append((
                 alert,
                 {
@@ -1723,19 +1738,44 @@ def dispatch_holding_alert_notifications(
                     {"td": trade_day},
                 ).mappings().all()
             prev_by_key = {str(r["event_key"]): dict(r) for r in prev_rows}
+            engine_tag = id(main_engine)
+            # Prune stale dates from process-local fallback cache
+            for mk in [k for k in _HOLDING_ALERT_MEM_SENT if k[1] != trade_date]:
+                _HOLDING_ALERT_MEM_SENT.pop(mk, None)
             to_notify: list[Mapping[str, Any]] = []
             notified_alert_ids: set[int] = set()
             to_notify_keys: set[str] = set()
+            high_count_by_key: dict[str, int] = {}
             for alert, spec in channel_specs:
                 key = spec["key"]
                 prev = prev_by_key.get(key) or {}
-                state_val = str(spec["state"])
-                prev_sent = str(prev.get("last_sent_state") or "")
-                cd_until = _as_naive_cn(prev.get("cooldown_until"))
+                prev_ev = _json_object(prev.get("evidence_json"))
+                mem_prev = _HOLDING_ALERT_MEM_SENT.get((engine_tag, trade_date, key)) or {}
+                state_val = str(spec["state"])[:_ALERT_STATE_MAX_LEN]
+                db_sent = str(prev.get("last_sent_state") or "")[:_ALERT_STATE_MAX_LEN]
+                mem_sent = str(mem_prev.get("last_sent_state") or "")[:_ALERT_STATE_MAX_LEN]
+                prev_sent = db_sent or mem_sent
+                if db_sent and mem_sent and rank.get(mem_sent, 0) > rank.get(db_sent, 0):
+                    prev_sent = mem_sent
+                cd_db = _as_naive_cn(prev.get("cooldown_until"))
+                cd_mem = _as_naive_cn(mem_prev.get("cooldown_until"))
+                cd_until = max((c for c in (cd_db, cd_mem) if c is not None), default=None)
+                db_high_cnt = int(prev_ev.get("high_sent_count") or (1 if db_sent == "HIGH" else 0))
+                mem_high_cnt = int(mem_prev.get("high_sent_count") or (1 if mem_sent == "HIGH" else 0))
+                high_sent_count = max(db_high_cnt, mem_high_cnt)
+                high_count_by_key[key] = high_sent_count
                 if spec["escalate_high"]:
                     escalated = rank.get(state_val, 0) > rank.get(prev_sent, 0)
                     cd_expired = cd_until is not None and observed_at >= cd_until
-                    should_send = (not prev_sent) or escalated or (state_val == "HIGH" and cd_expired)
+                    should_send = (
+                        (not prev_sent)
+                        or escalated
+                        or (
+                            state_val == "HIGH"
+                            and cd_expired
+                            and high_sent_count < HOLDING_T0_MAX_DAILY_HIGH_ALERTS
+                        )
+                    )
                 else:
                     should_send = (not prev_sent) or (prev_sent != state_val)
                 if should_send:
@@ -1766,53 +1806,73 @@ def dispatch_holding_alert_notifications(
                     )
                     delivered = len(to_notify)
                     delivered_ok = True
-            finally:
-                with main_engine.begin() as conn:
-                    for alert, spec in channel_specs:
+                    # Record process-local cooldown immediately so DB write failures can never cause a 10s spam loop
+                    for _alert, spec in channel_specs:
                         key = spec["key"]
-                        prev = prev_by_key.get(key) or {}
-                        prev_ev = _json_object(prev.get("evidence_json"))
-                        state_val = str(spec["state"])
-                        mark_sent = delivered_ok and key in to_notify_keys
-                        sent_state = state_val if mark_sent else prev.get("last_sent_state")
-                        sent_at = observed_at if mark_sent else prev.get("last_sent_at")
-                        next_cd = (observed_at + timedelta(minutes=cooldown_minutes)) if mark_sent else prev.get("cooldown_until")
-                        ev_payload = dict(alert)
-                        if spec["event_type"] == "HOLDING_T0_PULLBACK":
-                            init_px = (
-                                prev_ev.get("initial_sell_price")
-                                or alert.get("first_trigger_price")
-                                or alert.get("first_watch_price")
-                                or (alert.get("metrics") or {}).get("price")
+                        if key in to_notify_keys:
+                            st_v = str(spec["state"])[:_ALERT_STATE_MAX_LEN]
+                            new_high_cnt = high_count_by_key.get(key, 0) + (1 if st_v == "HIGH" else 0)
+                            _HOLDING_ALERT_MEM_SENT[(engine_tag, trade_date, key)] = {
+                                "last_sent_state": st_v,
+                                "cooldown_until": observed_at + timedelta(minutes=cooldown_minutes),
+                                "high_sent_count": new_high_cnt,
+                            }
+            finally:
+                try:
+                    with main_engine.begin() as conn:
+                        for alert, spec in channel_specs:
+                            key = spec["key"]
+                            prev = prev_by_key.get(key) or {}
+                            prev_ev = _json_object(prev.get("evidence_json"))
+                            state_val = str(spec["state"])[:_ALERT_STATE_MAX_LEN]
+                            mark_sent = delivered_ok and key in to_notify_keys
+                            sent_state = state_val if mark_sent else (
+                                str(prev["last_sent_state"])[:_ALERT_STATE_MAX_LEN]
+                                if prev.get("last_sent_state") is not None
+                                else None
                             )
-                            init_qty = prev_ev.get("initial_sell_shares") or alert.get("suggested_shares")
-                            if init_px is not None:
-                                ev_payload["initial_sell_price"] = init_px
-                            if init_qty:
-                                ev_payload["initial_sell_shares"] = int(init_qty)
-                        _upsert_state(
-                            conn,
-                            trade_day,
-                            {
-                                "event_key": key,
-                                "cycle": 1,
-                                "event_type": spec["event_type"],
-                                "subject_code": alert["stock_code"],
-                                "subject_name": alert["short_name"],
-                                "direction": spec["direction"],
-                                "state": state_val,
-                                "severity": spec["severity"],
-                                "hit_count": int(prev.get("hit_count") or 0) + 1,
-                                "miss_count": 0,
-                                "first_seen_at": prev.get("first_seen_at") or observed_at,
-                                "last_seen_at": observed_at,
-                                "last_sent_state": sent_state,
-                                "last_sent_at": sent_at,
-                                "cooldown_until": next_cd,
-                                "evidence": ev_payload,
-                                "updated_at": observed_at,
-                            },
-                        )
+                            sent_at = observed_at if mark_sent else prev.get("last_sent_at")
+                            next_cd = (observed_at + timedelta(minutes=cooldown_minutes)) if mark_sent else prev.get("cooldown_until")
+                            ev_payload = dict(alert)
+                            if spec["event_type"] == "HOLDING_T0_PULLBACK":
+                                init_px = (
+                                    prev_ev.get("initial_sell_price")
+                                    or alert.get("first_trigger_price")
+                                    or alert.get("first_watch_price")
+                                    or (alert.get("metrics") or {}).get("price")
+                                )
+                                init_qty = prev_ev.get("initial_sell_shares") or alert.get("suggested_shares")
+                                if init_px is not None:
+                                    ev_payload["initial_sell_price"] = init_px
+                                if init_qty:
+                                    ev_payload["initial_sell_shares"] = int(init_qty)
+                                prev_hc = high_count_by_key.get(key, 0)
+                                ev_payload["high_sent_count"] = prev_hc + (1 if (mark_sent and state_val == "HIGH") else 0)
+                            _upsert_state(
+                                conn,
+                                trade_day,
+                                {
+                                    "event_key": key,
+                                    "cycle": 1,
+                                    "event_type": spec["event_type"],
+                                    "subject_code": alert["stock_code"],
+                                    "subject_name": alert["short_name"],
+                                    "direction": spec["direction"],
+                                    "state": state_val,
+                                    "severity": spec["severity"],
+                                    "hit_count": int(prev.get("hit_count") or 0) + 1,
+                                    "miss_count": 0,
+                                    "first_seen_at": prev.get("first_seen_at") or observed_at,
+                                    "last_seen_at": observed_at,
+                                    "last_sent_state": sent_state,
+                                    "last_sent_at": sent_at,
+                                    "cooldown_until": next_cd,
+                                    "evidence": ev_payload,
+                                    "updated_at": observed_at,
+                                },
+                            )
+                except Exception:
+                    LOGGER.exception("holding alert state upsert failed (in-process cooldown active)")
             return delivered
 
 
@@ -2147,7 +2207,7 @@ def scan_holding_t0_pullback_alerts(
     now: datetime | None = None,
     delivery_fn: Callable[..., Any] | None = None,
     webhook_getter: Callable[..., str] | None = None,
-    cooldown_minutes: int = 30,
+    cooldown_minutes: int = HOLDING_T0_COOLDOWN_MINUTES,
 ) -> dict[str, Any]:
     """Scan held positions for gap-up/fade or surge-pullback T+0 warnings."""
     from server.common.holding_t0_alert import (

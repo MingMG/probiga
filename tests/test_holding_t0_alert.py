@@ -373,11 +373,23 @@ def test_scan_holding_t0_pullback_alerts_cooldown_escalation_and_failure_safety(
             eng,
             eng,
             mode="live",
-            now=base + timedelta(minutes=46),
+            now=base + timedelta(minutes=76),
             webhook_getter=lambda *_a, **_k: "https://example.invalid/hook",
             delivery_fn=fake_deliver,
         )
         assert r5["delivered"] == 1
+        assert len(sent_batches) == 3
+
+        # 5) Daily HIGH cap (max 2 HIGH alerts per stock per day): a 3rd HIGH after 60m is suppressed.
+        r6 = scan_holding_t0_pullback_alerts(
+            eng,
+            eng,
+            mode="live",
+            now=base + timedelta(minutes=140),
+            webhook_getter=lambda *_a, **_k: "https://example.invalid/hook",
+            delivery_fn=fake_deliver,
+        )
+        assert r6["delivered"] == 0
         assert len(sent_batches) == 3
     finally:
         eng.dispose()
@@ -1160,3 +1172,113 @@ def test_holding_t0_dedicated_wecom_channel_amount_first_premarket_and_eod(monke
     finally:
         main_eng.dispose()
         kline_eng.dispose()
+
+
+def test_dispatch_holding_news_long_title_varchar24_and_db_failure_fallback(monkeypatch):
+    """Regression: long Chinese HOLDING_NEWS title must fit varchar(24) and never spam every 10s."""
+    from biz.intraday_alert import core as alert_core
+
+    eng = _sqlite_engine()
+    try:
+        with eng.begin() as conn:
+            conn.exec_driver_sql(
+                "CREATE TABLE st_intraday_alert_state ("
+                "trade_date TEXT, event_key TEXT, cycle INT, event_type TEXT, "
+                "subject_code TEXT, subject_name TEXT, direction TEXT, state TEXT, "
+                "severity INT, hit_count INT, miss_count INT, first_seen_at TEXT, "
+                "last_seen_at TEXT, last_sent_state TEXT, last_sent_at TEXT, "
+                "cooldown_until TEXT, evidence_hash TEXT, evidence_json TEXT, updated_at TEXT, "
+                "PRIMARY KEY (trade_date, event_key))"
+            )
+
+        written_states: list[tuple[str, str | None]] = []
+
+        def _strict_varchar24_upsert(conn, td, st):
+            st_val = str(st.get("state") or "")
+            sent_val = st.get("last_sent_state")
+            assert len(st_val) <= 24, f"state exceeds varchar(24): {st_val!r} ({len(st_val)})"
+            assert sent_val is None or len(str(sent_val)) <= 24, (
+                f"last_sent_state exceeds varchar(24): {sent_val!r} ({len(str(sent_val))})"
+            )
+            written_states.append((st_val, sent_val))
+            _sqlite_upsert_state(conn, td, st)
+
+        monkeypatch.setattr(alert_core, "_upsert_state", _strict_varchar24_upsert)
+
+        sent: list[str] = []
+        long_title = "中际旭创公告：关于公司股东减持计划暨重要业务合作进展的特别风险提示公告"
+        assert len(f"RISK:{long_title[:32]}") > 24  # Reproduces the exact pre-fix overflow!
+
+        alert_item = {
+            "stock_code": "300308",
+            "short_name": "中际旭创",
+            "triggered": False,
+            "buyback_triggered": False,
+            "severity": "NONE",
+            "news_hits": [{"direction": "RISK", "title": long_title, "published_at": "2026-12-22 09:37:00"}],
+            "metrics": {"price": 150.0},
+        }
+        t0 = datetime(2026, 12, 22, 9, 37, 18)
+        d1 = alert_core.dispatch_holding_alert_notifications(
+            eng,
+            [alert_item],
+            mode="live",
+            now=t0,
+            delivery_fn=lambda wh, body, **kw: sent.append(body),
+            webhook_getter=lambda *_a, **_k: "https://example.invalid/hook",
+        )
+        d2 = alert_core.dispatch_holding_alert_notifications(
+            eng,
+            [alert_item],
+            mode="live",
+            now=t0 + timedelta(seconds=10),
+            delivery_fn=lambda wh, body, **kw: sent.append(body),
+            webhook_getter=lambda *_a, **_k: "https://example.invalid/hook",
+        )
+        assert d1 == 1
+        assert d2 == 0
+        assert len(sent) == 1
+        assert len(written_states) >= 1 and all(len(s) <= 17 for s, _ in written_states)
+
+        # Even if DB upsert fails completely, in-process cooldown fallback MUST block 10s spam loop!
+        eng2 = _sqlite_engine()
+        try:
+            with eng2.begin() as conn:
+                conn.exec_driver_sql(
+                    "CREATE TABLE st_intraday_alert_state ("
+                    "trade_date TEXT, event_key TEXT, cycle INT, event_type TEXT, "
+                    "subject_code TEXT, subject_name TEXT, direction TEXT, state TEXT, "
+                    "severity INT, hit_count INT, miss_count INT, first_seen_at TEXT, "
+                    "last_seen_at TEXT, last_sent_state TEXT, last_sent_at TEXT, "
+                    "cooldown_until TEXT, evidence_hash TEXT, evidence_json TEXT, updated_at TEXT, "
+                    "PRIMARY KEY (trade_date, event_key))"
+                )
+
+            def _failing_upsert(conn, td, st):
+                raise RuntimeError("simulated MySQL write error")
+
+            monkeypatch.setattr(alert_core, "_upsert_state", _failing_upsert)
+            sent2: list[str] = []
+            f1 = alert_core.dispatch_holding_alert_notifications(
+                eng2,
+                [alert_item],
+                mode="live",
+                now=t0,
+                delivery_fn=lambda wh, body, **kw: sent2.append(body),
+                webhook_getter=lambda *_a, **_k: "https://example.invalid/hook",
+            )
+            f2 = alert_core.dispatch_holding_alert_notifications(
+                eng2,
+                [alert_item],
+                mode="live",
+                now=t0 + timedelta(seconds=10),
+                delivery_fn=lambda wh, body, **kw: sent2.append(body),
+                webhook_getter=lambda *_a, **_k: "https://example.invalid/hook",
+            )
+            assert f1 == 1
+            assert f2 == 0
+            assert len(sent2) == 1
+        finally:
+            eng2.dispose()
+    finally:
+        eng.dispose()
