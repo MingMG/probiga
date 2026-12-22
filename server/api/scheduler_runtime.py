@@ -11195,7 +11195,8 @@ def _task_history_finish(
                 run_uid, terminal_step, type(exc).__name__, db_code,
             )
             _pending_terminal_last_error[run_uid] = (
-                f"step={terminal_step} error={type(exc).__name__} db_code={db_code}"
+                f"step={terminal_step} error={type(exc).__name__} db_code={db_code} "
+                f"msg={_redact_history_output(str(exc)).replace(chr(10), ' ')[:160]}"
             )
             return  # DB failure is not a new failed child outcome.
         # A known non-DB rejection is not automatically replayable. Preserve
