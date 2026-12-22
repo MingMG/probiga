@@ -14068,10 +14068,30 @@ def recommended_stocks(
             if not live_db_ver or cached_ver is None or cached_ver == live_db_ver:
                 if isinstance(cached, dict) and isinstance(cached.get("data"), list) and cached.get("data"):
                     try:
-                        from server.engine.market_truth import overlay_live_quotes_on_items
+                        from server.engine.market_truth import (
+                            build_candidate_window_labels,
+                            enrich_candidates_live_news_and_badges,
+                            overlay_live_quotes_on_items,
+                        )
                         cloned = dict(cached)
                         cloned_rows = [dict(r) if isinstance(r, dict) else r for r in cached["data"]]
                         lm = overlay_live_quotes_on_items(get_engine(), cloned_rows, pool_trade_date=str(cloned.get("date") or ""))
+                        for row_c in cloned_rows:
+                            if isinstance(row_c, dict):
+                                row_c.update(
+                                    build_candidate_window_labels(
+                                        edition=cloned.get("edition"),
+                                        stage=row_c.get("stage") or cloned.get("stage"),
+                                        lane=row_c.get("lane") or row_c.get("primary_strategy"),
+                                        observed_at=cloned.get("observed_at"),
+                                        data_cutoff_at=cloned.get("data_cutoff_at"),
+                                        close_trade_date=cloned.get("close_trade_date") or cloned.get("date"),
+                                        applicable_trade_date=cloned.get("applicable_trade_date"),
+                                        premarket_adjustment=row_c.get("premarket_adjustment"),
+                                        auction_confirmed_at=cloned.get("auction_confirmed_at"),
+                                    )
+                                )
+                        enrich_candidates_live_news_and_badges(get_engine(), cloned_rows)
                         cloned["data"] = cloned_rows
                         cloned["quote_is_live"] = lm["quote_is_live"]
                         cloned["live_snapshot_at"] = lm["live_snapshot_at"]
@@ -14108,8 +14128,10 @@ def recommended_stocks(
                 from server.engine.market_truth import (
                     apply_effective_caps_to_execution_plan,
                     apply_effective_caps_to_policy,
+                    build_candidate_window_labels,
                     load_market_truth,
                     resolve_effective_position_caps,
+                    resolve_next_trade_date,
                 )
                 from server.engine.strategy_four_lanes import build_four_lane_pool, load_action_pool
 
@@ -14160,6 +14182,13 @@ def recommended_stocks(
                     act_lvl = str(pol.get("action_level") or "LIGHT_TRIAL")
                     pos_cap = int(effective_caps["effective_position_cap_pct"])
                     single_cap = int(effective_caps["effective_single_cap_pct"])
+                    pool_close_td = str((mt_doc or {}).get("close_trade_date") or unified_pool.get("close_trade_date") or unified_pool.get("trade_date") or "")
+                    pool_app_td = str((mt_doc or {}).get("applicable_trade_date") or unified_pool.get("applicable_trade_date") or (resolve_next_trade_date(eng, pool_close_td) if pool_close_td else ""))
+                    pool_edition = str(unified_pool.get("edition") or "post_close")
+                    pool_stage = str(unified_pool.get("stage") or "PRE_AUCTION_WATCH")
+                    pool_observed_at = str(unified_pool.get("observed_at") or "")
+                    pool_cutoff_at = str(unified_pool.get("data_cutoff_at") or "")
+                    pool_auc_at = unified_pool.get("auction_confirmed_at")
                     unified_rows = []
                     for it in pool_flat:
                         lane_k = str(it.get("lane") or "short_term")
@@ -14175,12 +14204,26 @@ def recommended_stocks(
                         if signal_status and signal_status != "all" and sig_st != signal_status:
                             continue
                         synced_ep = apply_effective_caps_to_execution_plan(it.get("execution_plan"), effective_caps)
+                        win_labels = build_candidate_window_labels(
+                            edition=pool_edition,
+                            stage=it.get("stage") or pool_stage,
+                            lane=lane_k,
+                            observed_at=pool_observed_at,
+                            data_cutoff_at=pool_cutoff_at,
+                            close_trade_date=pool_close_td,
+                            applicable_trade_date=pool_app_td,
+                            premarket_adjustment=it.get("premarket_adjustment"),
+                            auction_confirmed_at=pool_auc_at,
+                        )
                         unified_rows.append({
                             "stock_code": str(it.get("stock_code") or "").zfill(6),
                             "short_name": str(it.get("stock_name") or ""),
                             "industry": str(it.get("industry") or ""),
                             "mainline_name": str(it.get("mainline_name") or ""),
                             "pick_date": str(unified_pool.get("trade_date") or ""),
+                            "selected_window_label": win_labels["selected_window_label"],
+                            "watch_window_label": win_labels["watch_window_label"],
+                            "watch_status": win_labels["watch_status"],
                             "primary_strategy": lane_k,
                             "lane": lane_k,
                             "lane_name": str(it.get("lane_name") or lane_k),
@@ -14233,8 +14276,10 @@ def recommended_stocks(
                             "model_version": str(unified_pool.get("schema") or "probiga.daily-action-pool.v3"),
                         })
                     result["date"] = str(unified_pool.get("trade_date") or result.get("date") or "")
-                    result["close_trade_date"] = str((mt_doc or {}).get("close_trade_date") or unified_pool.get("close_trade_date") or result["date"])
-                    result["applicable_trade_date"] = str((mt_doc or {}).get("applicable_trade_date") or unified_pool.get("applicable_trade_date") or "")
+                    result["close_trade_date"] = pool_close_td or result["date"]
+                    result["applicable_trade_date"] = pool_app_td
+                    result["observed_at"] = pool_observed_at
+                    result["auction_confirmed_at"] = pool_auc_at
                     if isinstance(mt_doc, dict):
                         mt_gate_out = dict(mt_doc.get("no_trade_gate") or {})
                         mt_gate_out["position_cap_pct"] = pos_cap
@@ -14243,8 +14288,12 @@ def recommended_stocks(
                         result["sentiment"] = dict(mt_doc.get("sentiment") or {})
                     live_quote_meta = {"quote_is_live": False, "live_snapshot_at": None, "live_count": 0}
                     try:
-                        from server.engine.market_truth import overlay_live_quotes_on_items
+                        from server.engine.market_truth import (
+                            enrich_candidates_live_news_and_badges,
+                            overlay_live_quotes_on_items,
+                        )
                         live_quote_meta = overlay_live_quotes_on_items(eng, unified_rows, pool_trade_date=result["date"])
+                        enrich_candidates_live_news_and_badges(eng, unified_rows)
                     except Exception:
                         pass
                     result["data"] = unified_rows

@@ -142,9 +142,21 @@
     function extractAi(res) {
         if (!res || res.error) return { error: (res && res.error) || 'AI 建议暂不可用', rows: [] };
         var rows = (res.data || []).map(function (r) {
-            return { code: r.stock_code, name: r.short_name, reason: r.recommend_reason || r.reason || '' };
+            return {
+                code: r.stock_code,
+                name: r.short_name,
+                reason: r.recommend_reason || r.reason || '',
+                selected_window_label: r.selected_window_label || '',
+                watch_window_label: r.watch_window_label || '',
+                watch_status: r.watch_status || '',
+                is_intraday_new: !!r.is_intraday_new,
+                new_badge_label: r.new_badge_label || '',
+                news_alert_badge: r.news_alert_badge || '',
+                news_alert_direction: r.news_alert_direction || '',
+                live_news_alerts: Array.isArray(r.live_news_alerts) ? r.live_news_alerts : []
+            };
         });
-        return { rows: rows, date: res.date || '' };
+        return { rows: rows, date: res.close_trade_date || res.date || '' };
     }
     function extractJq(results) {
         var rows = [], dates = [], errors = [];
@@ -172,7 +184,15 @@
                 code: x.stock_code,
                 name: x.stock_name,
                 sector: x.industry || '',
-                reason: [x.role || x.engine_label || '', x.trigger || '', thTxt].filter(Boolean).join(' ｜ ')
+                reason: [x.role || x.engine_label || '', x.trigger || '', thTxt].filter(Boolean).join(' ｜ '),
+                selected_window_label: x.selected_window_label || '',
+                watch_window_label: x.watch_window_label || '',
+                watch_status: x.watch_status || '',
+                is_intraday_new: !!x.is_intraday_new,
+                new_badge_label: x.new_badge_label || '',
+                news_alert_badge: x.news_alert_badge || '',
+                news_alert_direction: x.news_alert_direction || '',
+                live_news_alerts: Array.isArray(x.live_news_alerts) ? x.live_news_alerts : []
             };
         });
         return { rows: rows, date: cockpit.trade_date || '' };
@@ -186,13 +206,30 @@
                 if (!c || isStName(r.name)) return;
                 var m = byCode[c];
                 if (!m) {
-                    m = byCode[c] = { code: c, name: '', src: [], reasons: [], sector: '', held: false };
+                    m = byCode[c] = {
+                        code: c, name: '', src: [], reasons: [], sector: '', held: false,
+                        selected_window_label: '', watch_window_label: '', watch_status: '',
+                        is_intraday_new: false, new_badge_label: '',
+                        news_alert_badge: '', news_alert_direction: '', live_news_alerts: []
+                    };
                     order.push(m);
                 }
                 if (m.src.indexOf(s.key) < 0) m.src.push(s.key);
                 if (r.reason && m.reasons.length < 3 && m.reasons.indexOf(r.reason) < 0) m.reasons.push(r.reason);
                 if (!m.sector && r.sector) m.sector = r.sector;
                 if (!m.name && r.name) m.name = r.name;
+                if (!m.selected_window_label && r.selected_window_label) m.selected_window_label = r.selected_window_label;
+                if (!m.watch_window_label && r.watch_window_label) m.watch_window_label = r.watch_window_label;
+                if (!m.watch_status && r.watch_status) m.watch_status = r.watch_status;
+                if (r.is_intraday_new) m.is_intraday_new = true;
+                if (!m.new_badge_label && r.new_badge_label) m.new_badge_label = r.new_badge_label;
+                if (r.news_alert_badge && (!m.news_alert_badge || r.news_alert_direction === 'RISK')) {
+                    m.news_alert_badge = r.news_alert_badge;
+                    m.news_alert_direction = r.news_alert_direction || '';
+                }
+                if (Array.isArray(r.live_news_alerts) && r.live_news_alerts.length && !m.live_news_alerts.length) {
+                    m.live_news_alerts = r.live_news_alerts;
+                }
             });
         });
         var heldByCode = Object.create(null);
@@ -275,10 +312,10 @@
         var dateQs = encodeURIComponent(tradeDate);
         var poolParam = tradeDate ? ('trade_date=' + dateQs) : 'daily_pool_date=current';
         return Promise.all([
-            settle(request('/api/v3/overview?compact=true&trade_date=' + dateQs, 20000)),
+            settle(request('/api/v3/overview?compact=true' + (tradeDate ? '&trade_date=' + dateQs : ''), 20000)),
             settle(request('/api/screener/candidates?' + poolParam, 20000)),
-            settle(request('/api/v3/stock-pool?trade_date=' + dateQs, 20000)),
-            settle(request('/api/hot-data/recommended-stocks?trade_date=' + dateQs, 30000)),
+            Promise.resolve(null),
+            settle(request('/api/hot-data/recommended-stocks' + (tradeDate ? '?trade_date=' + dateQs : ''), 30000)),
             settle(request('/api/portfolio/list', 15000)),
             settle(request('/api/hot-data/daily-review/quant' + (tradeDate ? '?review_date=' + dateQs : ''), 15000)),
             Promise.resolve(null),
@@ -294,7 +331,7 @@
                 relay: extractOffensive(r[1]),
                 coil: extractValidated(r[1]),
                 pool: extractPool(r[1]),
-                strat: extractStrategy(r[2], tradeDate, opts.poolTruth),
+                strat: { rows: [], date: '', hidden: true },
                 ai: extractAi(r[3])
             };
             var tactical = extractTactical(r[5]);
@@ -327,8 +364,8 @@
                     if (v) m.vetting = v;
                 });
             }
-            var resolvedDate = (cockpitData && (cockpitData.close_trade_date || cockpitData.trade_date)) || tradeDate || (sources.pool && sources.pool.date) || (tactical && tactical.reviewDate) || '';
-            var applicableDate = (cockpitData && cockpitData.applicable_trade_date) || '';
+            var resolvedDate = (cockpitData && (cockpitData.close_trade_date || cockpitData.trade_date)) || (r[3] && !r[3].error && (r[3].close_trade_date || r[3].date)) || tradeDate || (sources.pool && sources.pool.date) || (tactical && tactical.reviewDate) || '';
+            var applicableDate = (cockpitData && cockpitData.applicable_trade_date) || (r[3] && !r[3].error && r[3].applicable_trade_date) || '';
             state.data = {
                 tradeDate: resolvedDate, applicableTradeDate: applicableDate, overview: r[0], sources: sources, rows: rows, quotes: {}, quoteDate: '',
                 tactical: tactical, paper: paperData, cockpit: cockpitData, liveBroker: liveBroker, evolution: null,
@@ -449,8 +486,11 @@
         return h;
     }
     function sourceStatusHtml(d) {
-        return '<div class="st-source-status">' + SOURCES.map(function (s) {
-            var src = d.sources[s.key];
+        return '<div class="st-source-status">' + SOURCES.filter(function (s) {
+            var src = d.sources[s.key] || {};
+            return !src.hidden && !(s.key === 'strat' && (!src.rows || !src.rows.length));
+        }).map(function (s) {
+            var src = d.sources[s.key] || { rows: [] };
             var text = src.error ? '<span class="st-warn">' + esc(src.error) + '</span>' : src.rows.length + ' 只' + (src.date ? '（' + esc(src.date) + '）' : '');
             return '<span><b>' + esc(s.label) + '</b> ' + text + '</span>';
         }).join('') + '</div>';
@@ -462,7 +502,10 @@
         sectors.sort();
         if (f.sec && sectors.indexOf(f.sec) < 0) f.sec = '';
         function opt(value, label, current) { return '<option value="' + esc(value) + '"' + (String(current) === String(value) ? ' selected' : '') + '>' + esc(label) + '</option>'; }
-        var chips = [{ key: 'all', label: '全部' }].concat(SOURCES).map(function (s) {
+        var chips = [{ key: 'all', label: '全部' }].concat(SOURCES.filter(function (s) {
+            var src = (d.sources && d.sources[s.key]) || {};
+            return !src.hidden && !(s.key === 'strat' && (!src.rows || !src.rows.length));
+        })).map(function (s) {
             return '<button type="button" class="st-chip' + (f.src === s.key ? ' active' : '') + '" data-st-src="' + s.key + '">' + esc(s.label) + '</button>';
         }).join('');
         return '<div class="st-chips">' + chips + '</div>'
@@ -610,8 +653,31 @@
                 evTag = '<span title="' + esc((ev.time || '') + ' ' + (ev.headline || '')) + '" style="display:inline-block;margin-left:4px;padding:1px 6px;border-radius:4px;font-size:11px;font-weight:600;background:' + eBg + ';color:' + eFg + '">' + eIcon + esc(ev.badge || '动态') + '</span>';
                 if (ev.headline) reason = '【' + (ev.badge || '晚间动态') + '】' + ev.headline + (reason ? '｜' + reason : '');
             }
+            var winBadges = '';
+            if (m.selected_window_label || m.watch_window_label || m.new_badge_label || m.news_alert_badge) {
+                var wStatus = String(m.watch_status || '').toUpperCase();
+                var wStyle = wStatus === 'EXPIRED_REVIEW'
+                    ? 'background:#f1f5f9;color:#64748b;border:1px solid #cbd5e1'
+                    : (wStatus === 'ACTIVE_TODAY'
+                        ? 'background:#dcfce7;color:#166534;border:1px solid #86efac'
+                        : 'background:#eff6ff;color:#1d4ed8;border:1px solid #bfdbfe');
+                var wIcon = wStatus === 'EXPIRED_REVIEW' ? '📼 ' : '👀 ';
+                var nDir = String(m.news_alert_direction || '').toUpperCase();
+                var nStyle = nDir === 'RISK'
+                    ? 'background:#fee2e2;color:#991b1b;border:1px solid #f87171;font-weight:700'
+                    : 'background:#dcfce7;color:#166534;border:1px solid #86efac;font-weight:700';
+                var nTitle = (m.live_news_alerts || []).map(function (h) {
+                    return '[' + (h.direction || '') + ' ' + (h.publish_time || '') + '] ' + (h.title || '');
+                }).join('\n');
+                winBadges = '<div style="margin-top:4px;display:flex;flex-wrap:wrap;gap:4px;">'
+                    + (m.new_badge_label ? '<span style="display:inline-block;padding:1px 6px;border-radius:4px;font-size:10.5px;font-weight:700;background:#ede9fe;color:#5b21b6;border:1px solid #c4b5fd">' + esc(m.new_badge_label) + '</span>' : '')
+                    + (m.news_alert_badge ? '<span title="' + esc(nTitle) + '" style="display:inline-block;padding:1px 6px;border-radius:4px;font-size:10.5px;' + nStyle + '">' + esc(m.news_alert_badge) + '</span>' : '')
+                    + (m.selected_window_label ? '<span style="display:inline-block;padding:1px 6px;border-radius:4px;font-size:10.5px;font-weight:600;background:#f8fafc;color:#475569;border:1px solid #cbd5e1">🕒 ' + esc(m.selected_window_label) + '</span>' : '')
+                    + (m.watch_window_label ? '<span style="display:inline-block;padding:1px 6px;border-radius:4px;font-size:10.5px;font-weight:600;' + wStyle + '">' + wIcon + esc(m.watch_window_label) + '</span>' : '')
+                    + '</div>';
+            }
             return '<tr>'
-                + '<td><button type="button" class="st-stock" data-st-stock="' + m.code + '">' + esc(m.name) + ' <small>' + m.code + '</small></button>' + (m.held ? '<span class="st-held">已持有</span>' : '') + vetTag + evTag + '</td>'
+                + '<td><button type="button" class="st-stock" data-st-stock="' + m.code + '">' + esc(m.name) + ' <small>' + m.code + '</small></button>' + (m.held ? '<span class="st-held">已持有</span>' : '') + vetTag + evTag + winBadges + '</td>'
                 + '<td class="st-muted">' + esc(m.sector || '—') + '</td>'
                 + '<td>' + m.src.map(function (k) { return '<span class="st-tag">' + esc(labels[k]) + '</span>'; }).join('') + '</td>'
                 + '<td class="st-reason" title="' + esc(reason) + '">' + esc(reason || '—') + '</td>'

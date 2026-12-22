@@ -1876,6 +1876,190 @@ def dispatch_holding_alert_notifications(
             return delivered
 
 
+def scan_candidate_pool_live_alerts(
+    main_engine: Engine,
+    *,
+    mode: str = "live",
+    now: datetime | None = None,
+    delivery_fn: Callable[..., Any] | None = None,
+    webhook_getter: Callable[..., str] | None = None,
+) -> dict[str, Any]:
+    """Scan active daily action-pool candidates for intraday RISK/CATALYST news & new additions; push WeCom once."""
+    from contextlib import nullcontext
+    from server.common.holding_t0_alert import load_holding_live_news
+    from server.engine.strategy_four_lanes import load_action_pool
+
+    observed_at = _as_naive_cn(now or china_now())
+    assert observed_at is not None
+    trade_day = observed_at.date()
+    trade_date = trade_day.isoformat()
+
+    pool = load_action_pool(main_engine, edition="auto")
+    flat_items = [it for it in (pool.get("flat_items") or []) if isinstance(it, Mapping) and str(it.get("stock_code") or "").strip()]
+    if not flat_items:
+        return {"checked": 0, "triggered": 0, "delivered": 0}
+
+    holders = [
+        {
+            "stock_code": str(it.get("stock_code") or "").strip().zfill(6),
+            "short_name": str(it.get("stock_name") or it.get("short_name") or "").strip(),
+        }
+        for it in flat_items
+    ]
+    news_by_code = load_holding_live_news(main_engine, holders, trade_date=trade_date)
+
+    specs: list[dict[str, Any]] = []
+    for it in flat_items:
+        code = str(it.get("stock_code") or "").strip().zfill(6)
+        name = str(it.get("stock_name") or it.get("short_name") or code)
+        lane_name = str(it.get("lane_name") or it.get("lane") or "票池")
+        pm_adj = str(it.get("premarket_adjustment") or "").strip().upper()
+        if pm_adj in {"ADDED_CATALYST", "ADDED_INTRADAY"}:
+            badge_lbl = "盘前新增" if pm_adj == "ADDED_CATALYST" else "盘中新增"
+            reason_txt = str((it.get("premarket_reasons") or [""])[0] or it.get("reason") or "")[:80]
+            specs.append({
+                "key": f"POOL_NEW:{code}",
+                "event_type": "POOL_NEW_PICK",
+                "direction": "NEW",
+                "state": pm_adj[:_ALERT_STATE_MAX_LEN],
+                "severity": 2,
+                "stock_code": code,
+                "short_name": name,
+                "lane_name": lane_name,
+                "badge": f"🆕 {badge_lbl}",
+                "summary": reason_txt or "触发催化新入候选池",
+                "advice": "结合 09:26 竞价/分时承接观察，勿盲目追高",
+            })
+        act_news = [
+            nh for nh in (news_by_code.get(code) or [])
+            if str(nh.get("direction") or "") in {"RISK", "CATALYST"}
+        ]
+        act_news.sort(key=lambda x: 0 if str(x.get("direction")) == "RISK" else 1)
+        if act_news:
+            top = act_news[0]
+            direction = str(top.get("direction") or "RISK")
+            title = str(top.get("title") or "")
+            sig = _holding_news_state_sig(direction, title)
+            is_risk = direction == "RISK"
+            specs.append({
+                "key": f"POOL_NEWS:{code}",
+                "event_type": "POOL_NEWS_ALERT",
+                "direction": direction[:16],
+                "state": sig,
+                "severity": 3 if is_risk else 2,
+                "stock_code": code,
+                "short_name": name,
+                "lane_name": lane_name,
+                "badge": "⚠️ 突发利空黑天鹅" if is_risk else "🔥 突发利好",
+                "summary": f"{title[:80]}（{top.get('publish_time') or ''} {top.get('source') or ''}）",
+                "advice": "立即剔除开仓计划、严防踩雷！" if is_risk else "结合竞价与分时承接观察，禁追高一字板",
+            })
+
+    if not specs:
+        return {"checked": len(flat_items), "triggered": 0, "delivered": 0}
+
+    is_mysql = getattr(getattr(main_engine, "dialect", None), "name", "") == "mysql"
+    lock_cm = mysql_named_lock(main_engine, HOLDING_ALERT_LOCK_NAME, timeout_seconds=1) if is_mysql else nullcontext()
+    engine_tag = id(main_engine)
+    with _HOLDING_ALERT_DISPATCH_LOCK:
+        with lock_cm:
+            with main_engine.connect() as conn:
+                prev_rows = conn.execute(
+                    text(
+                        f"SELECT * FROM {STATE_TABLE} WHERE trade_date = :td "
+                        "AND event_type IN ('POOL_NEWS_ALERT', 'POOL_NEW_PICK')"
+                    ),
+                    {"td": trade_day},
+                ).mappings().all()
+            prev_by_key = {str(r["event_key"]): dict(r) for r in prev_rows}
+            to_send: list[dict[str, Any]] = []
+            for sp in specs:
+                key = sp["key"]
+                st_val = str(sp["state"])[:_ALERT_STATE_MAX_LEN]
+                prev = prev_by_key.get(key) or {}
+                mem_prev = _HOLDING_ALERT_MEM_SENT.get((engine_tag, trade_date, key)) or {}
+                prev_sent = (str(prev.get("last_sent_state") or "") or str(mem_prev.get("last_sent_state") or ""))[:_ALERT_STATE_MAX_LEN]
+                if not prev_sent or prev_sent != st_val:
+                    to_send.append(sp)
+
+            if not to_send:
+                return {"checked": len(flat_items), "triggered": len(specs), "delivered": 0}
+
+            delivered = 0
+            delivered_ok = False
+            try:
+                if mode == "live":
+                    resolve_wh = webhook_getter or get_wecom_webhook
+                    send_fn = delivery_fn or deliver_markdown
+                    webhook = resolve_wh("holding_t0", required=False) or resolve_wh("intraday", required=False) or resolve_wh("briefing", required=True)
+                    lines = [
+                        f"### 🚨 今日票池候选·盘中突发预警（{trade_date} {observed_at.strftime('%H:%M:%S')}）",
+                        "> 以下为**今日票池候选股**（非持仓）实时利空黑天鹅/利好/新增播报：",
+                        "",
+                    ]
+                    for sp in to_send[:8]:
+                        lines.append(
+                            f"- **{sp['badge']}**｜`{sp['stock_code']} {sp['short_name']}`（{sp['lane_name']}）\n"
+                            f"  - 事件：{sp['summary']}\n"
+                            f"  - 应对：{sp['advice']}"
+                        )
+                    send_fn(
+                        webhook,
+                        "\n".join(lines),
+                        engine=main_engine,
+                        delivery_kind="intraday_pool_news_alert",
+                        title="今日票池候选突发利空/利好预警",
+                        webhook_kind="holding_t0",
+                    )
+                    delivered = len(to_send)
+                    delivered_ok = True
+                    for sp in to_send:
+                        _HOLDING_ALERT_MEM_SENT[(engine_tag, trade_date, sp["key"])] = {
+                            "last_sent_state": str(sp["state"])[:_ALERT_STATE_MAX_LEN],
+                            "cooldown_until": observed_at + timedelta(minutes=HOLDING_T0_COOLDOWN_MINUTES),
+                            "high_sent_count": 1,
+                        }
+            finally:
+                try:
+                    with main_engine.begin() as conn:
+                        for sp in specs:
+                            key = sp["key"]
+                            prev = prev_by_key.get(key) or {}
+                            st_val = str(sp["state"])[:_ALERT_STATE_MAX_LEN]
+                            mark_sent = delivered_ok and any(x["key"] == key for x in to_send)
+                            sent_state = st_val if mark_sent else (
+                                str(prev["last_sent_state"])[:_ALERT_STATE_MAX_LEN]
+                                if prev.get("last_sent_state") is not None
+                                else None
+                            )
+                            _upsert_state(
+                                conn,
+                                trade_day,
+                                {
+                                    "event_key": key,
+                                    "cycle": 1,
+                                    "event_type": sp["event_type"],
+                                    "subject_code": sp["stock_code"],
+                                    "subject_name": sp["short_name"],
+                                    "direction": sp["direction"],
+                                    "state": st_val,
+                                    "severity": sp["severity"],
+                                    "hit_count": int(prev.get("hit_count") or 0) + 1,
+                                    "miss_count": 0,
+                                    "first_seen_at": prev.get("first_seen_at") or observed_at,
+                                    "last_seen_at": observed_at,
+                                    "last_sent_state": sent_state,
+                                    "last_sent_at": observed_at if mark_sent else prev.get("last_sent_at"),
+                                    "cooldown_until": (observed_at + timedelta(minutes=HOLDING_T0_COOLDOWN_MINUTES)) if mark_sent else prev.get("cooldown_until"),
+                                    "evidence": sp,
+                                    "updated_at": observed_at,
+                                },
+                            )
+                except Exception:
+                    LOGGER.exception("pool news alert state upsert failed (in-process cooldown active)")
+            return {"checked": len(flat_items), "triggered": len(specs), "delivered": delivered}
+
+
 def scan_holding_t0_premarket_plan(
     main_engine: Engine,
     kline_engine: Engine | None = None,

@@ -560,6 +560,7 @@ def _monitor_loop() -> None:
     event_premarket_last_check: float | None = None
     mainline_open_sent_date = ""
     mainline_open_last_check: float | None = None
+    pool_news_last_check: float | None = None
     try:
         while not _STOP_EVENT.is_set():
             started = monotonic()
@@ -606,6 +607,14 @@ def _monitor_loop() -> None:
                         mainline_open_sent_date = today_iso
                 if is_fast_monitor_window(now) and _is_trade_day_cached(main_eng, now.date()):
                     run_holding_fast_cycle(main_eng, kline_eng, now=now, mode="live")
+                    if pool_news_last_check is None or (started - pool_news_last_check) >= 60.0:
+                        from biz.intraday_alert.core import scan_candidate_pool_live_alerts
+
+                        pool_news_last_check = started
+                        try:
+                            scan_candidate_pool_live_alerts(main_eng, mode="live", now=now)
+                        except Exception as pool_exc:
+                            LOGGER.warning("candidate pool live news scan failed: %s", type(pool_exc).__name__)
             except Exception as exc:
                 LOGGER.warning("holding fast monitor cycle failed: %s", type(exc).__name__)
             _STOP_EVENT.wait(max(1.0, FAST_CYCLE_SECONDS - (monotonic() - started)))
