@@ -116,7 +116,7 @@ def test_formal_score_above_preliminary_cap_fits_complete_checkpoint(historical)
     payload["scored_rows"][0]["source_evidence"] = evidence
     envelope = rebuild("score", payload)
     encoded = envelope["payload_base64"]
-    assert receipts.PRELIMINARY_ANALYSIS_SNAPSHOT_MAX_BYTES < len(encoded) <= receipts.SCORE_SNAPSHOT_MAX_BYTES
+    assert 12 * 1024 * 1024 < len(encoded) <= receipts.SCORE_SNAPSHOT_MAX_BYTES
     restored = decoder("score")(envelope)
     assert restored == payload
     assert receipts.canonical_sha256(restored) == envelope["payload_sha256"]

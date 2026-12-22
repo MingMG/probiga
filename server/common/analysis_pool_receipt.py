@@ -58,7 +58,10 @@ _HISTORICAL_SNAPSHOT_ENCODING = "zlib-base64-canonical-json-v1"
 _SCORE_RECONSTRUCTION_ENCODING = "zlib-base64-dictionary-columnar-score-proof-v1"
 _PRELIMINARY_RECONSTRUCTION_ENCODING = "zlib-base64-dictionary-columnar-preliminary-proof-v1"
 PRELIMINARY_ANALYSIS_SNAPSHOT_ENCODING = SNAPSHOT_DICTIONARY_ENCODING
-PRELIMINARY_ANALYSIS_SNAPSHOT_MAX_BYTES = 12 * 1024 * 1024
+# Stored inside st_market_field_capture_run.subject_payload (MEDIUMBLOB, 16 MiB).
+# Match SCORE_SNAPSHOT_MAX_BYTES (14.5 MiB) so full 5500+ stock live sessions fit
+# with >1.5 MiB headroom for the preliminary upper-limit receipt envelope.
+PRELIMINARY_ANALYSIS_SNAPSHOT_MAX_BYTES = 14 * 1024 * 1024 + 512 * 1024
 # Daily delivery caps the complete checkpoint at 15 MiB. Reserve 512 KiB
 # for the publication envelope and scheduler validation evidence.
 SCORE_SNAPSHOT_MAX_BYTES = 14 * 1024 * 1024 + 512 * 1024

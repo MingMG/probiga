@@ -317,7 +317,7 @@ def test_publish_accepts_same_day_observation_only_after_close(tmp_path: Path):
 
 def test_publish_rejects_same_day_observation_before_close(tmp_path: Path):
     payload = _same_day_payload(
-        cutoff_at="2026-09-07 17:59:59",
+        cutoff_at="2026-09-07 14:59:59",
         known_at="2026-09-07 22:10:00",
     )
     with pytest.raises(ResearchPoolValidationError, match="closed session"):
