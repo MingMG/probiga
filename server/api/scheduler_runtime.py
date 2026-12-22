@@ -2722,10 +2722,26 @@ def _release_build_catchup_allowed(row: dict, *, now: datetime) -> bool:
         )
     ):
         return False
+    current = now
+    if current.tzinfo is not None:
+        current = current.astimezone(PRODUCTION_TIMEZONE).replace(tzinfo=None)
+    if task_type in RELEASE_CATCHUP_RUN_DATE_SNAPSHOT_TASK_TYPES:
+        window_open = row.get("_release_current_snapshot_window_open")
+        if window_open is False:
+            return False
+        if window_open is None:
+            if task_type == "qmt_index_current" and _should_skip_outside_intraday_window(
+                row, current,
+            ):
+                return False
+            ready_time = RELEASE_CATCHUP_CURRENT_SNAPSHOT_READY_TIMES.get(task_type)
+            if ready_time is None or current.time() < ready_time:
+                return False
+    if task_type == "eastmoney_concept_current":
+        expected_target = str(row.get("_release_expected_target_date") or "")[:10]
+        if expected_target and expected_target < current.date().isoformat():
+            return False
     if task_type in (ANALYSIS_DAILY_EVIDENCE_TASK_TYPES | {"analysis_fast"}):
-        current = now
-        if current.tzinfo is not None:
-            current = current.astimezone(PRODUCTION_TIMEZONE).replace(tzinfo=None)
         expected_target = str(
             row.get("_release_expected_target_date") or ""
         )[:10]
@@ -6649,6 +6665,16 @@ def _attach_release_catchup_expected_targets(
         if target:
             row["_release_expected_target_available"] = True
             row["_release_expected_target_date"] = target
+        if task_type in RELEASE_CATCHUP_RUN_DATE_SNAPSHOT_TASK_TYPES:
+            try:
+                _release_catchup_current_snapshot_date(
+                    engine,
+                    task_type=task_type,
+                    now=current,
+                )
+                row["_release_current_snapshot_window_open"] = True
+            except ReleaseCatchupDataBlocked:
+                row["_release_current_snapshot_window_open"] = False
     membership_rows = [
         row for row in rows
         if str(row.get("task_type") or "").strip()
@@ -8475,6 +8501,23 @@ def _history_validation_replay_output(machine_output: object) -> str:
                     from server.common.daily_delivery_control import announcement_receipt_reference
 
                     return announcement_receipt_reference(value)
+            if value.get("schema") == "probiga.public-minute-collection.v1":
+                encoded_size = len(
+                    json.dumps(
+                        value,
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        default=str,
+                    ).encode("utf-8")
+                )
+                if encoded_size > _HISTORY_REPLAY_OUTPUT_LIMIT:
+                    compacted = {
+                        k: v for k, v in value.items()
+                        if k not in {"missing_codes_csv", "no_trade_codes_csv"}
+                    }
+                    compacted["compacted_csv"] = True
+                    return compacted
             return {key: compact_publications(item) for key, item in value.items()}
         if isinstance(value, list):
             return [compact_publications(item) for item in value]
@@ -11167,6 +11210,10 @@ def _task_history_finish(
             status == "success"
             and normalized_task_type in ANALYSIS_POOL_PUBLISHER_TASK_TYPES
         ):
+            logger.exception(
+                "Analysis pool finalization rejected for %s at step=%s: %s",
+                run_uid, terminal_step, exc,
+            )
             raise _TerminalPublicationRejected(
                 "validated analysis pool activation/terminal audit failed"
             ) from exc
@@ -11313,6 +11360,24 @@ def _retry_pending_terminal_writes(engine) -> None:
                     _release_task_registry(task_id, run_uid)
                     _terminal_worker_exited.discard(run_uid)
                     break
+        if pending_expired:
+            try:
+                with engine.begin() as conn:
+                    conn.execute(
+                        text(
+                            "UPDATE st_scheduled_task_history "
+                            "SET finished_at=:finished_at, status='failed', "
+                            "output=CONCAT(COALESCE(output, ''), :suffix) "
+                            "WHERE run_uid=:run_uid AND status='running' AND finished_at IS NULL"
+                        ),
+                        {
+                            "finished_at": _now_shanghai_naive(),
+                            "suffix": "\nDAILY_DELIVERY_FINALIZATION_FAILED: pending terminal write expired",
+                            "run_uid": run_uid,
+                        },
+                    )
+            except Exception as expire_exc:
+                logger.warning("Failed to mark expired pending run %s failed: %s", run_uid, expire_exc)
         if owner_to_stop is not None:
             owner_to_stop.stop()
 
@@ -12640,6 +12705,18 @@ def _check_and_run_tasks(mode: str = "embedded", stop_event: threading.Event | N
                     str(row.get("last_run_status") or "").strip().lower() == "queued"
                 )
                 if interval_minutes > 0:
+                    task_type_now = str(row.get("task_type") or "").strip()
+                    if task_type_now == "fetch_hot_rank_xq" and not release_catchup_due and not manual_queued:
+                        hhmm_now = now.hour * 100 + now.minute
+                        if not (830 <= hhmm_now <= 1930):
+                            continue
+                        last_status_low = str(row.get("last_run_status") or "").strip().lower()
+                        last_out_str = str(row.get("last_run_output") or "")
+                        if last_status_low == "blocked" and (
+                            "XUEQIU_WAF_OR_EMPTY_RESPONSE" in last_out_str
+                            or "XUEQIU_HTTP_BLOCKED_" in last_out_str
+                        ):
+                            interval_minutes = max(interval_minutes, 120)
                     ref_time = last_triggered or row.get("last_run_at")
                     if ref_time and isinstance(ref_time, str):
                         try:

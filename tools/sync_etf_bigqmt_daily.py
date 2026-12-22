@@ -33,6 +33,7 @@ if str(ROOT) not in sys.path:
 
 from integrations.bigqmt import bridge as bigqmt_bridge
 from integrations.bigqmt.release_identity import validate_strategy_release_payload
+from integrations.bigqmt.spool import BigQmtResourceBlocked
 from tools.env_config import create_tool_engine, load_project_env
 
 
@@ -728,15 +729,28 @@ def run_sync(
     )
     captures: dict[str, dict[str, Any]] = {}
     for dividend_type, _adjust_type in ADJUSTMENTS:
-        captures[dividend_type] = capture_runner(
-            ETF_QMT_SYMBOLS,
-            start_date=trade_date,
-            end_date=trade_date,
-            dividend_type=dividend_type,
-            download_history=True,
-            batch_size=len(ETF_CODES),
-            timeout=300,
-        )
+        try:
+            captures[dividend_type] = capture_runner(
+                ETF_QMT_SYMBOLS,
+                start_date=trade_date,
+                end_date=trade_date,
+                dividend_type=dividend_type,
+                download_history=True,
+                batch_size=len(ETF_CODES),
+                timeout=300,
+            )
+        except BigQmtResourceBlocked:
+            # Under temporary physical-RAM pressure, fall back to QMT's already-cached
+            # local DAT bars (still strictly validated against all 14 codes and exact date).
+            captures[dividend_type] = capture_runner(
+                ETF_QMT_SYMBOLS,
+                start_date=trade_date,
+                end_date=trade_date,
+                dividend_type=dividend_type,
+                download_history=False,
+                batch_size=len(ETF_CODES),
+                timeout=300,
+            )
     batch_id = (
         f"etf_{target.strftime('%Y%m%d')}_"
         + _digest(

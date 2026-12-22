@@ -23,6 +23,9 @@ from .research_policy import MAX_AGE_SECONDS, TOTAL_DEADLINE_SECONDS, LEASE_SECO
 from server.ai_bridge.research import get_research_engine
 
 SCHEMA = "probiga.intraday-research.v1"
+DETERMINISTIC_RESEARCH_SCHEMA = "probiga.intraday-deterministic.v1"
+DETERMINISTIC_WORKFLOW = "deterministic-rules.v1"
+DETERMINISTIC_STAGE = "deterministic_rules"
 TZ = ZoneInfo("Asia/Shanghai")
 MAX_RESEARCH_STAGES = 7
 
@@ -33,11 +36,19 @@ class IntradayResearchError(RuntimeError):
 
 def _verified_research_units(research: dict) -> int:
     """Measure only the verified actual path, never its maximum stage budget."""
-    from biz.review.market_decision import STAGES
     proof = research.get("verification") or {}
     stages = research.get("generation_attempts") or []
     count = proof.get("stage_count")
     names = [stage.get("stage") for stage in stages]
+    if research.get("schema_version") == DETERMINISTIC_RESEARCH_SCHEMA:
+        if (type(count) is not int or count != 1 or len(stages) != 1
+                or any(stage.get("status") != "COMPLETE" for stage in stages)
+                or names != [DETERMINISTIC_STAGE]
+                or proof.get("stage_budget") != 1
+                or proof.get("status") != "PASS"):
+            raise IntradayResearchError("INTRADAY_RESEARCH_BLOCKED stage=validation reason=stage_completion_proof_mismatch")
+        return 1
+    from biz.review.market_decision import STAGES
     if (type(count) is not int or count != MAX_RESEARCH_STAGES
             or len(stages) != count or any(stage.get("status") != "COMPLETE" for stage in stages)
             or names != list(STAGES)
@@ -45,6 +56,140 @@ def _verified_research_units(research: dict) -> int:
             or proof.get("status") != "PASS"):
         raise IntradayResearchError("INTRADAY_RESEARCH_BLOCKED stage=validation reason=stage_completion_proof_mismatch")
     return count
+
+
+def generate_deterministic_intraday_research(
+    digest: Mapping[str, Any],
+    *,
+    report_kind: str = "intraday",
+    next_trade_date: str = "",
+    context: Mapping[str, Any] | None = None,
+    previous_research: Any = None,
+    engine: Any = None,
+    now: datetime | None = None,
+    checkpoint: Mapping[str, Any] | None = None,
+    progress: Callable[[dict[str, Any]], None] | None = None,
+    timeout_seconds: float | None = None,
+) -> dict[str, Any]:
+    """Build an evidence-bound intraday alert deterministically without DeepSeek/LLM calls."""
+    del previous_research, engine, checkpoint, timeout_seconds
+    current = now if now is not None else _now().replace(tzinfo=TZ)
+    ctx = dict(context or {})
+    obs = dict(ctx.get("intraday_observation") or {})
+    market = dict(obs.get("market") or {})
+    events = list(ctx.get("intraday_events") or [])
+    sectors = list(obs.get("sectors") or [])
+    stocks = list(obs.get("key_stocks") or [])
+    indices = list(market.get("indices") or [])
+    review_date = str(digest.get("review_date") or next_trade_date or current.date().isoformat())[:10]
+    cutoff = str(ctx.get("cutoff_at") or digest.get("data_cutoff_at") or current.isoformat())
+
+    lines = [f"### 盘中关键节点快讯（{review_date}）", f"- 数据截点：{cutoff}"]
+    parts: list[str] = []
+    if market.get("up_coverage") is not None:
+        parts.append(f"红盘率 {float(market['up_coverage']) * 100:.1f}%")
+    if market.get("return_median_pct") is not None:
+        parts.append(f"中位涨跌幅 {float(market['return_median_pct']):+.2f}%")
+    if market.get("sample_count") is not None:
+        parts.append(f"样本 {int(market['sample_count'])} 只")
+    if parts:
+        lines.append(f"- 全市场：{' · '.join(parts)}")
+    if indices:
+        idx_bits = [
+            f"{item.get('name') or item.get('code')} {float(item['change_pct']):+.2f}%"
+            for item in indices[:4]
+            if isinstance(item, Mapping) and item.get("change_pct") is not None
+        ]
+        if idx_bits:
+            lines.append(f"- 主要指数：{' / '.join(idx_bits)}")
+    if events:
+        lines.append("\n**触发事件**")
+        for ev in events[:6]:
+            if not isinstance(ev, Mapping):
+                continue
+            key = str(ev.get("event_key") or ev.get("event_type") or "EVENT")
+            trans = str(ev.get("transition_name") or ev.get("state") or "")
+            direction = str(ev.get("direction") or "")
+            tag = " ".join(part for part in (key, direction, trans) if part)
+            lines.append(f"- {tag}")
+    if sectors:
+        sec_bits = [
+            f"{s.get('name')}({float(s['change_pct']):+.2f}%)"
+            for s in sectors[:5]
+            if isinstance(s, Mapping) and s.get("name") and s.get("change_pct") is not None
+        ]
+        if sec_bits:
+            lines.append(f"\n**板块异动**：{'、'.join(sec_bits)}")
+    if stocks:
+        stk_bits = [
+            f"{s.get('short_name') or s.get('stock_code')}({s.get('stock_code')}, {float(s['change_pct']):+.2f}%)"
+            for s in stocks[:6]
+            if isinstance(s, Mapping) and s.get("stock_code") and s.get("change_pct") is not None
+        ]
+        if stk_bits:
+            lines.append(f"\n**焦点个股**：{'、'.join(stk_bits)}")
+    lines.append("\n> 规则引擎确定性播报（仅基于盘中冻结观测，无外部模型调用，不构成下单指令）。")
+    content = "\n".join(lines)
+    content_sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    input_sha256 = _hash({"digest": dict(digest), "context": ctx})
+    stage_record = {
+        "stage": DETERMINISTIC_STAGE,
+        "status": "COMPLETE",
+        "completed_at": current.isoformat(),
+        "content_sha256": content_sha256,
+    }
+    if progress:
+        progress({
+            "stage": DETERMINISTIC_STAGE,
+            "status": "COMPLETE",
+            "completed": 1,
+            "total": 1,
+            "actual_total": 1,
+            "checkpoint": {"stages": {DETERMINISTIC_STAGE: stage_record}},
+        })
+    return {
+        "schema_version": DETERMINISTIC_RESEARCH_SCHEMA,
+        "status": "COMPLETE",
+        "report_kind": report_kind,
+        "review_date": review_date,
+        "next_trade_date": next_trade_date or review_date,
+        "generated_at": current.isoformat(),
+        "data_cutoff_at": cutoff,
+        "input_sha256": input_sha256,
+        "content": content,
+        "content_sha256": content_sha256,
+        "generation_attempts": [stage_record],
+        "verification": {
+            "status": "PASS",
+            "workflow": DETERMINISTIC_WORKFLOW,
+            "input_sha256": input_sha256,
+            "content_sha256": content_sha256,
+            "stage_count": 1,
+            "stage_budget": 1,
+            "decision_authority": "deterministic_rules",
+        },
+    }
+
+
+def verify_intraday_research(research: Mapping[str, Any]) -> None:
+    """Verify either deterministic rule-engine intraday output or a legacy research artifact."""
+    if not isinstance(research, Mapping) or research.get("status") != "COMPLETE":
+        raise IntradayResearchError("INTRADAY_RESEARCH_BLOCKED stage=validation reason=incomplete_research")
+    if research.get("schema_version") == DETERMINISTIC_RESEARCH_SCHEMA:
+        content = research.get("content")
+        proof = research.get("verification") or {}
+        stages = research.get("generation_attempts") or []
+        if (not isinstance(content, str) or not content.strip()
+                or hashlib.sha256(content.encode("utf-8")).hexdigest() != research.get("content_sha256")
+                or proof.get("content_sha256") != research.get("content_sha256")
+                or proof.get("workflow") != DETERMINISTIC_WORKFLOW
+                or proof.get("status") != "PASS"
+                or len(stages) != 1 or stages[0].get("stage") != DETERMINISTIC_STAGE
+                or stages[0].get("status") != "COMPLETE"):
+            raise IntradayResearchError("INTRADAY_RESEARCH_BLOCKED stage=validation reason=deterministic_provenance_mismatch")
+        return
+    from biz.review.market_decision import verify_automatic_research
+    verify_automatic_research(research)
 
 
 def _json(value):
@@ -424,17 +569,16 @@ def process_research_batch(engine, *, outbox_id: str, generator=None, now_fn: Ca
                     {"id": outbox_id, "evidence": _json(snapshot), "hash": snapshot["input_sha256"], "now": current})
                 state = snapshot
         if generator is None:
-            from biz.review.market_decision import generate_research
-            generator = generate_research
+            generator = generate_deterministic_intraday_research
         with _renewing_owner(engine, outbox_id=outbox_id, owner=owner, generation=generation,
                              deadline=deadline, now_fn=now_fn):
             research = generator(state["digest"], report_kind="intraday",
                 next_trade_date=state["digest"]["review_date"], context=state["context"], previous_research=None,
                 engine=engine, now=now.replace(tzinfo=TZ), checkpoint=state.get("checkpoint"), progress=progress,
                 timeout_seconds=max(0,(deadline-_time(now_fn())).total_seconds()))
-        from biz.review.market_decision import verify_automatic_research
-        verify_automatic_research(research)
+        verify_intraday_research(research)
         actual_units = _verified_research_units(research)
+        stage_budget = 1 if research.get("schema_version") == DETERMINISTIC_RESEARCH_SCHEMA else MAX_RESEARCH_STAGES
         finished = _time(now_fn())
         with engine.begin() as connection:
             _prepare(connection)
@@ -450,7 +594,7 @@ def process_research_batch(engine, *, outbox_id: str, generator=None, now_fn: Ca
                 raise IntradayResearchError("INTRADAY_RESEARCH_BLOCKED stage=publication reason=content_budget")
             snapshot["research"] = research
             snapshot["analysis"].update(completed_units=actual_units, total_units=actual_units,
-                                        stage_budget=MAX_RESEARCH_STAGES, completed_at=_stamp(finished))
+                                        stage_budget=stage_budget, completed_at=_stamp(finished))
             status = "SHADOW" if row["mode"] == "shadow" else "PENDING"
             connection.execute(text(f"UPDATE {OUTBOX_TABLE} SET status=:status,evidence_json=:evidence,content_markdown=:content,content_sha256=:hash,next_retry_at=:retry,claimed_at=NULL,updated_at=:now WHERE outbox_id=:id"),
                 {"id": outbox_id, "status": status, "evidence": _json(snapshot), "content": content,
@@ -523,17 +667,16 @@ def run_intraday_research_replay(engine, *, observation_id: str, generator=None,
     if progress:
         progress({"stage": "research_input_frozen", "status": "COMPLETE", "input_snapshot": frozen})
     if generator is None:
-        from biz.review.market_decision import generate_research
-        generator = generate_research
+        generator = generate_deterministic_intraday_research
     research = generator(frozen["digest"], report_kind="intraday", next_trade_date=frozen["digest"]["review_date"],
         context=frozen["context"], previous_research=None, engine=engine,
         now=(_time(checkpoint["generation_started_at"]).replace(tzinfo=TZ) if checkpoint else _now().replace(tzinfo=TZ)),
         checkpoint=checkpoint, progress=progress)
-    from biz.review.market_decision import verify_automatic_research
-    verify_automatic_research(research)
+    verify_intraday_research(research)
     actual_units = _verified_research_units(research)
+    stage_budget = 1 if research.get("schema_version") == DETERMINISTIC_RESEARCH_SCHEMA else MAX_RESEARCH_STAGES
     return {"status": research.get("status"), "mode": "replay", "asof_at": frozen["context"]["cutoff_at"],
             "observation_id": observation_id, "input_sha256": frozen["input_sha256"],
             "research": research, "input_snapshot": frozen, "completed_units": actual_units,
-            "total_units": actual_units, "stage_budget": MAX_RESEARCH_STAGES,
+            "total_units": actual_units, "stage_budget": stage_budget,
             "outbox_write_invoked": False, "delivery_invoked": False}

@@ -987,23 +987,34 @@ def check_intraday_foundation(engine: Engine, trade_date: str) -> CheckResult:
     """, {"day_start": snapshot_day_start, "day_end": snapshot_day_end}) or 0)
     snapshot_coverage = round(snapshot_count / max(expected_stocks, 1), 4)
 
+    in_intraday = is_intraday_session(engine)
+    # Canonical sm_stock_minute publishes after 15:55 close; during active
+    # trading hours the latest completed minute partition is legitimately D-1.
+    minute_date_ok = minute_date == intraday_date or (
+        in_intraday and minute_date == trade_date
+    )
+    now_hhmm = datetime.now().hour * 100 + datetime.now().minute
+    pre_first_intraday_sweep = in_intraday and now_hhmm < 950
+    flow_min_date_ok = flow_min_date == intraday_date or (
+        pre_first_intraday_sweep and flow_min_date == trade_date
+    )
     current_date_ok = current_date == intraday_date
     if not current_date_ok and current_non_trading_snapshot:
         current_date_ok = True
 
     snapshot_date_ok = snapshot_date == intraday_date
-    if not snapshot_date_ok and snapshot_non_trading_snapshot:
+    if not snapshot_date_ok and (snapshot_non_trading_snapshot or pre_first_intraday_sweep):
         snapshot_date_ok = True
 
     ready = (
         expected_stocks > 0
-        and minute_date == intraday_date
+        and minute_date_ok
         and minute_coverage >= 0.70
         and current_date_ok
         and current_coverage >= 0.70
         and snapshot_date_ok
-        and snapshot_coverage >= 0.70
-        and flow_min_date == intraday_date
+        and (snapshot_coverage >= 0.70 or pre_first_intraday_sweep)
+        and flow_min_date_ok
         and flow_min_coverage >= 0.50
     )
     partial = minute_rows > 0 or current_rows > 0 or flow_min_rows > 0 or bool(snapshot_latest)
@@ -1626,6 +1637,11 @@ INTRADAY_SCHEDULER_TASK_TYPES = {
     "intraday_minute_kline",
     "intraday_minute_flow",
     "intraday_quality_check",
+    "intraday_market_alert",
+    "intraday_capital_flow_fast",
+    "public_quote_failover",
+    "portfolio_quote_refresh",
+    "trading_v2_paper_tick",
     "sim_trade",
     "sim_trade_signal_prepare",
 }

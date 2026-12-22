@@ -290,7 +290,9 @@ def test_real_core_repairs_reversed_scenario_windows_in_seven_calls_before_outbo
     source["sectors"], source["key_stocks"] = [], []
     with db[0].begin() as connection:
         identity = research.queue_research_batch(connection, observation=source, history=[], emissions=events(), mode="shadow", now=NOW)
-    result = research.process_research_batch(db[0], outbox_id=identity, now_fn=lambda: NOW)
+    result = research.process_research_batch(
+        db[0], outbox_id=identity, generator=core.generate_research, now_fn=lambda: NOW
+    )
     accepted = result["research"]
     assert result["status"] == "SHADOW"
     core.verify_automatic_research(accepted)

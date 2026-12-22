@@ -19,6 +19,7 @@ if str(ROOT) not in sys.path:
 
 from tools.env_config import create_tool_engine, load_project_env
 from tools.run_etf_forward_simulation import run_forward
+from integrations.bigqmt.spool import BigQmtResourceBlocked
 from tools.sync_etf_bigqmt_daily import (
     PROVIDER_ID,
     resolve_expected_build_sha,
@@ -154,6 +155,7 @@ def _failure_receipt(*, trade_date: str, error: BaseException) -> dict[str, Any]
             "executor_owner": "qmt_windows_edge",
             "error_type": type(error).__name__,
             "error": str(error)[:1000],
+            "retryable": isinstance(error, BigQmtResourceBlocked),
             "automatic_order_submission": False,
         }
     )
@@ -230,7 +232,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         result = _failure_receipt(trade_date=trade_date, error=exc)
         print(_canonical_json(result), flush=True)
-        return 1
+        return 2 if isinstance(exc, BigQmtResourceBlocked) else 1
     print(_canonical_json(result), flush=True)
     return 0
 
