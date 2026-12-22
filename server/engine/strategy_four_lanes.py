@@ -1681,7 +1681,13 @@ def build_four_lane_pool(
     )
 
     observed_at = _now_shanghai().strftime("%Y-%m-%d %H:%M:%S")
-    existing_premarket = ((existing or {}).get("editions") or {}).get("premarket") if isinstance(existing, dict) else None
+    raw_existing_pm = ((existing or {}).get("editions") or {}).get("premarket") if isinstance(existing, dict) else None
+    existing_premarket = (
+        raw_existing_pm
+        if isinstance(raw_existing_pm, dict)
+        and (not truth.get("truth_hash") or raw_existing_pm.get("truth_hash") == truth.get("truth_hash"))
+        else None
+    )
 
     core_doc: dict[str, Any] = {
         "schema": POOL_SCHEMA,
@@ -2283,22 +2289,29 @@ def load_action_pool(
         return {"schema": POOL_SCHEMA, "status": "UNAVAILABLE", "trade_date": key, "lanes": {}, "flat_items": []}
 
     editions = bucket.get("editions") if isinstance(bucket.get("editions"), dict) else {}
+    pc_ed = editions.get("post_close") if isinstance(editions.get("post_close"), dict) else None
+    pm_ed = editions.get("premarket") if isinstance(editions.get("premarket"), dict) else None
+    if pm_ed and pc_ed and pc_ed.get("truth_hash") and pm_ed.get("truth_hash") != pc_ed.get("truth_hash"):
+        pm_ed = None
     req_ed = str(edition or "auto").strip().lower()
     chosen: dict[str, Any]
-    if req_ed == "premarket" and isinstance(editions.get("premarket"), dict):
-        chosen = dict(editions["premarket"])
-    elif req_ed == "post_close" and isinstance(editions.get("post_close"), dict):
-        chosen = dict(editions["post_close"])
-    elif req_ed == "auto" and isinstance(editions.get("premarket"), dict):
-        chosen = dict(editions["premarket"])
-    elif isinstance(editions.get("post_close"), dict):
-        chosen = dict(editions["post_close"])
+    if req_ed == "premarket" and isinstance(pm_ed, dict):
+        chosen = dict(pm_ed)
+    elif req_ed == "post_close" and isinstance(pc_ed, dict):
+        chosen = dict(pc_ed)
+    elif req_ed == "auto" and isinstance(pm_ed, dict):
+        chosen = dict(pm_ed)
+    elif isinstance(pc_ed, dict):
+        chosen = dict(pc_ed)
     else:
         chosen = dict(bucket)
 
-    chosen["available_editions"] = [e for e in ("post_close", "premarket") if isinstance(editions.get(e), dict)] or [str(chosen.get("edition") or "post_close")]
-    chosen["post_close_summary"] = _pool_edition_summary(editions.get("post_close") or bucket)
-    chosen["premarket_summary"] = _pool_edition_summary(editions.get("premarket"))
+    chosen["available_editions"] = (
+        (["post_close"] if isinstance(pc_ed, dict) else [])
+        + (["premarket"] if isinstance(pm_ed, dict) else [])
+    ) or [str(chosen.get("edition") or "post_close")]
+    chosen["post_close_summary"] = _pool_edition_summary(pc_ed or bucket)
+    chosen["premarket_summary"] = _pool_edition_summary(pm_ed)
     return chosen
 
 
