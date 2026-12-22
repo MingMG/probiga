@@ -52,7 +52,7 @@ def _chunks(values: list[str], size: int) -> Iterable[list[str]]:
 
 def _market_prefix(code: str) -> str:
     normalized = str(code).zfill(6)
-    if normalized.startswith("6"):
+    if normalized.startswith(("5", "6")):
         return "sh"
     if normalized.startswith(("4", "8", "9")):
         return "bj"
@@ -61,7 +61,7 @@ def _market_prefix(code: str) -> str:
 
 def _eastmoney_secid(code: str) -> str:
     normalized = str(code).zfill(6)
-    return f"{'1' if normalized.startswith('6') else '0'}.{normalized}"
+    return f"{'1' if normalized.startswith(('5', '6')) else '0'}.{normalized}"
 
 
 def _source_time(value: Any, fallback: datetime) -> datetime:

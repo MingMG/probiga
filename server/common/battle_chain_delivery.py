@@ -505,36 +505,9 @@ def _optional_deepseek_playbook_note(
     facts: Mapping[str, Any],
     scenarios: Sequence[Mapping[str, Any]],
 ) -> str:
-    """Bounded (8s) optional DeepSeek one-paragraph synthesis; falls back silently to deterministic facts."""
-    api_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
-    if not api_key:
-        return ""
-    base_url = (os.getenv("DEEPSEEK_BASE_URL") or "https://api.deepseek.com").rstrip("/")
-    model = os.getenv("DEEPSEEK_MODEL") or "deepseek-chat"
-    prompt = (
-        f"你是A股实战风控助手，仅基于给定事实用3句极简中文点评明日({trade_date}次日)最关键的应对纪律，不得虚构任何代码或涨跌幅：\n"
-        f"红盘率={metrics.get('up_coverage_pct')}%, 中位={metrics.get('return_median_pct')}%, "
-        f"电风扇轮动={facts.get('rotation_chaos')}, 抱团瓦解={facts.get('huddle_collapse')}, "
-        f"剧本={[(s['id'], s['title']) for s in scenarios]}"
-    )
-    body = json.dumps({
-        "model": model,
-        "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0.2,
-        "max_tokens": 180,
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        f"{base_url}/chat/completions",
-        data=body,
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=8.0) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        return str((((data.get("choices") or [{}])[0].get("message") or {}).get("content")) or "").strip()[:320]
-    except Exception:
-        return ""
+    """DeepSeek is disabled in automatic pipelines; always use deterministic facts."""
+    del trade_date, metrics, facts, scenarios
+    return ""
 
 
 def build_daily_playbook_and_postmortem(

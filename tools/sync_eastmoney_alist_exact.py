@@ -1059,10 +1059,32 @@ def run_sync(
                     dataset="daily",
                 )
             if not _proof_equal(current_daily, expected_daily):
-                raise AListDataBlocked(
-                    "DATA_BLOCKED: persisted daily alist partition differs from current "
-                    "complete provider report; rerun alist_daily first"
+                if not apply:
+                    raise AListDataBlocked(
+                        "DATA_BLOCKED: persisted daily alist partition differs from current "
+                        "complete provider report; rerun alist_daily first"
+                    )
+                # Provider revised today's LHB list after alist_daily ran; refresh daily atomically first.
+                publish_partition(
+                    engine,
+                    dataset="daily",
+                    trade_date=target,
+                    rows=daily_rows,
                 )
+                with engine.connect() as connection:
+                    current_daily = partition_proof(
+                        _read_partition(
+                            connection,
+                            dataset="daily",
+                            trade_date=target,
+                        ),
+                        dataset="daily",
+                    )
+                if not _proof_equal(current_daily, expected_daily):
+                    raise AListDataBlocked(
+                        "DATA_BLOCKED: persisted daily alist partition differs from current "
+                        "complete provider report; rerun alist_daily first"
+                    )
             detail_evidence = tuple(
                 source.fetch_report(report, target) for report in DETAIL_REPORTS
             )

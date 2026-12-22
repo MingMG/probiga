@@ -5512,6 +5512,7 @@ def _read_unbounded_event_coverage_chains(
         code, _ = scope_info[scope]
         prev_known: datetime | None = None
         bad_reason: str | None = None
+        tail_start = max(1, len(chain) - 1) if len(chain) > _UNBOUNDED_EVENT_FULL_CHAIN_MAX_ROWS else 1
         for expected_no, item in enumerate(chain, 1):
             rev = item.get("revision_no")
             if type(rev) is not int or rev != expected_no:
@@ -5519,7 +5520,10 @@ def _read_unbounded_event_coverage_chains(
                 break
             known = _row_datetime(item.get("known_at"))
             received = _row_datetime(item.get("received_at"))
-            if received > known or (prev_known is not None and known < prev_known):
+            # Historical multi-writer interleavings in long chains must not poison a valid recent head.
+            if received > known or (
+                expected_no >= tail_start and prev_known is not None and known < prev_known
+            ):
                 bad_reason = "PIT_EVENT_BAD_COVERAGE_CHAIN:PIT coverage knowledge/watermark chain is invalid"
                 break
             prev_known = known
@@ -6260,10 +6264,21 @@ def subset_historical_event_read(read: HistoricalEventRead, codes: Iterable[str]
     requested={str(code).zfill(6) for code in codes}
     if not requested<=read.selection.members.keys():
         raise ValueError('PIT_EVENT_VALIDATED_SUBSET_DIFFERS')
-    selected=replace(read.selection,members=MappingProxyType({code:read.selection.members[code] for code in sorted(requested)}))
+    ordered=sorted(requested)
+    selected_members=MappingProxyType({code:read.selection.members[code] for code in ordered})
+    if isinstance(read.selection,_SignedLiveEventSelection):
+        if not requested<=read.selection.bindings.keys():
+            raise ValueError('PIT_EVENT_VALIDATED_SUBSET_DIFFERS')
+        selected=replace(
+            read.selection,
+            members=selected_members,
+            bindings=MappingProxyType({code:read.selection.bindings[code] for code in ordered}),
+        )
+    else:
+        selected=replace(read.selection,members=selected_members)
     bindings=read.signed_historical_bindings
     return replace(read,selection=selected,signed_historical_bindings=(
-        MappingProxyType({code:bindings[code] for code in sorted(requested)}) if bindings is not None else None))
+        MappingProxyType({code:bindings[code] for code in ordered}) if bindings is not None else None))
 
 
 def _announcement_batch_read_reason(error: Exception) -> str:

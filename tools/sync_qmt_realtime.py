@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from datetime import datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
@@ -139,6 +140,17 @@ def _fresh_current_rows(df: pd.DataFrame, codes: list[str], *, now: datetime) ->
     return out.loc[valid].reset_index(drop=True)
 
 
+def _is_qmt_live_tick_window(engine, now: datetime | None = None) -> bool:
+    """Only active A-share tick hours (exclude 12:55-12:59 lunch & 15:02-15:05 post-close)."""
+    from tools.crawl_realtime_batch import _is_trade_day
+
+    current = now or datetime.now(CHINA_STANDARD_TIME).replace(tzinfo=None)
+    if not _is_trade_day(engine, current.date()):
+        return False
+    hhmm = current.hour * 100 + current.minute
+    return (925 <= hhmm <= 1131) or (1300 <= hhmm <= 1501)
+
+
 def sync_qmt_realtime(
     *,
     engine=None,
@@ -153,9 +165,8 @@ def sync_qmt_realtime(
     if not 0 < float(min_coverage) <= 1:
         raise ValueError("min_coverage must be greater than 0 and at most 1")
     engine = engine or create_batch_engine(future=True)
-    from tools.crawl_realtime_batch import is_trading_time
 
-    if skip_closed and not is_trading_time(engine):
+    if skip_closed and not _is_qmt_live_tick_window(engine):
         return {
             "status": "skipped",
             "reason": "market_closed",
@@ -172,18 +183,28 @@ def sync_qmt_realtime(
 
     short_name_map = _load_short_name_map(engine)
     backend = BigQmtBackend()
-    df = backend.fetch_current(
-        selected_codes, short_name_map=short_name_map,
-        max_age_seconds=MAX_CURRENT_AGE_SECONDS, require_native_source_time=True,
-    )
-    if df is None or df.empty:
+    df = pd.DataFrame()
+    raw_seen = False
+    distinct_count = 0
+    for attempt in range(2):
+        raw_df = backend.fetch_current(
+            selected_codes, short_name_map=short_name_map,
+            max_age_seconds=MAX_CURRENT_AGE_SECONDS, require_native_source_time=True,
+        )
+        if raw_df is not None and not raw_df.empty:
+            raw_seen = True
+            df = _fresh_current_rows(
+                raw_df, selected_codes,
+                now=datetime.now(CHINA_STANDARD_TIME).replace(tzinfo=None),
+            )
+            distinct_count = int(df["stock_code"].nunique())
+            if distinct_count > 0:
+                break
+        if attempt == 0:
+            time.sleep(3.0)
+    if not raw_seen:
         raise RuntimeError("Full QMT returned no realtime rows with native timestamps")
 
-    df = _fresh_current_rows(
-        df, selected_codes,
-        now=datetime.now(CHINA_STANDARD_TIME).replace(tzinfo=None),
-    )
-    distinct_count = int(df["stock_code"].nunique())
     coverage = distinct_count / max(len(selected_codes), 1)
     if distinct_count == 0 or coverage < min_coverage:
         raise RuntimeError(

@@ -900,8 +900,9 @@ def run_exposure_event_risk_watch(
         code for code in catalog.codes if readback.status_for(code) != PIT_AVAILABLE
     ]
     if unavailable:
+        details = [f"{code}:{readback.reason_for(code) or readback.status_for(code)}" for code in unavailable[:20]]
         raise ExposureRiskWatchError(
-            "coverage_readback", f"unavailable_codes={unavailable[:20]}"
+            "coverage_readback", f"unavailable_codes={unavailable[:20]} reasons={details}"
         )
     check_stage("checkpoint_completion")
     checkpoint.mark_complete(

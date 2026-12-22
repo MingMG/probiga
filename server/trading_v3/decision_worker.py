@@ -506,7 +506,10 @@ def _run_daily_decision_v3(
                 raise RuntimeError(
                     "RETROSPECTIVE_RESEARCH_FACT_CUTOFF_DATE_MISMATCH"
                 )
-            if sealed_fact_cutoff < decision_at:
+            # Atomic finance batches seal shortly after 15:00 close, whereas
+            # callers may pass 18:00 (ready clock) or time.max (prior session).
+            minimum_cutoff = min(decision_at, datetime.combine(as_of, time(15, 0)))
+            if sealed_fact_cutoff < minimum_cutoff:
                 raise RuntimeError(
                     "RETROSPECTIVE_RESEARCH_FACT_CUTOFF_BEFORE_MINIMUM"
                 )

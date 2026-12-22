@@ -1206,8 +1206,8 @@ def drain_outbox(
                 {"attempts": attempts, "now": now, "outbox_id": outbox_id},
             )
         try:
-            from biz.review.market_decision import verify_automatic_research
-            verify_automatic_research(audit["research"])
+            from .research import verify_intraday_research
+            verify_intraday_research(audit["research"])
             if content != audit["research"].get("content"):
                 raise ValueError("published body differs from verified research")
         except Exception:

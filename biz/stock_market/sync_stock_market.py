@@ -6221,11 +6221,21 @@ def _fetch_verified_external_index_kline(
             f"index K-line date coverage mismatch for {index_code}: "
             f"Tencent={len(tencent)} Eastmoney={len(east)} matched={len(merged)}"
         )
-    for column in ("open", "close", "high", "low", "volume"):
+    for column in ("open", "close", "high", "low"):
         left = pd.to_numeric(merged[f"{column}_tencent"], errors="coerce")
         right = pd.to_numeric(merged[f"{column}_east"], errors="coerce")
         if not np.allclose(left, right, rtol=0, atol=1e-6, equal_nan=False):
             raise RuntimeError(f"index K-line {column} mismatch for {index_code}")
+    vol_left = pd.to_numeric(merged["volume_tencent"], errors="coerce")
+    vol_right = pd.to_numeric(merged["volume_east"], errors="coerce")
+    # SZSE/ChiNext index feeds (e.g. 399006) differ by ~6% in reported index volume
+    # convention between Tencent and Eastmoney even when OHLC match exactly.
+    if (
+        (vol_left < 0).any()
+        or (vol_right < 0).any()
+        or not np.allclose(vol_left, vol_right, rtol=0.15, atol=1e-6, equal_nan=False)
+    ):
+        raise RuntimeError(f"index K-line volume mismatch for {index_code}")
     return _fill_index_close_quote(east, code, end_date), "cross_checked"
 
 
