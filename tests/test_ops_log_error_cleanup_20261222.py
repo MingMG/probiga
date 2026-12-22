@@ -412,3 +412,102 @@ def test_task101_live_preliminary_snapshot_above_12mib_fits_mediumblob_contract(
     assert 12 * 1024 * 1024 < encoded_len <= PRELIMINARY_ANALYSIS_SNAPSHOT_MAX_BYTES < 16 * 1024 * 1024
     decoded = decode_preliminary_analysis_snapshot(snap)
     assert decoded["analysis_rows"][0]["stock_code"] == "000001"
+
+
+def test_task101_load_latest_captured_upper_limit_supports_fewer_than_80_candidates():
+    """Item 6 follow-up: 8-stock (DEFAULT_RECOMMEND_TOP_N) upper-limit run validates cleanly on readback."""
+    import hashlib
+    from decimal import Decimal
+    from integrations.myquant.bridge import (
+        UPPER_LIMIT_HISTORY_ACTION,
+        UPPER_LIMIT_HISTORY_COLUMNS,
+        UPPER_LIMIT_HISTORY_FIELDS,
+    )
+    from tests.test_upper_limit_snapshot import (
+        BUILD_SHA,
+        CAPTURED_AT,
+        DECISION_AT,
+        INPUT_CUTOFF,
+        RUN_ID,
+        TARGET_DATE,
+        _dates,
+        _engine,
+    )
+    from server.common.upper_limit_snapshot import (
+        build_upper_limit_capture_run,
+        build_upper_limit_subject,
+        load_latest_captured_upper_limit_evidence,
+        publish_upper_limit_snapshot,
+    )
+
+    engine = _engine()
+    weak_codes = [f"{i:06d}" for i in range(1, 9)]
+    subject = build_upper_limit_subject(
+        target_date=TARGET_DATE,
+        stock_codes=weak_codes,
+        trade_dates=_dates(),
+        expected_stock_count=len(weak_codes),
+        calendar_batch_id="cal-batch-weak",
+        calendar_manifest_sha256="a" * 64,
+        calendar_session_set_sha256="b" * 64,
+    )
+    symbols = [("SHSE." if c.startswith("6") else "SZSE.") + c for c in subject.stock_codes]
+    rows = []
+    for ci, symbol in enumerate(symbols):
+        for di, sess in enumerate(subject.trade_dates):
+            pre = Decimal("10.00") + Decimal(ci) + Decimal(di) / 100
+            rows.append({
+                "symbol": symbol,
+                "trade_date": sess.isoformat() + "T00:00:00+08:00",
+                "pre_close": float(pre),
+                "upper_limit": float((pre * Decimal("1.10")).quantize(Decimal("0.01"))),
+                "lower_limit": float((pre * Decimal("0.90")).quantize(Decimal("0.01"))),
+                "is_suspended": 0,
+            })
+    worker_result = {
+        "ok": True,
+        "action": UPPER_LIMIT_HISTORY_ACTION,
+        "fields": UPPER_LIMIT_HISTORY_FIELDS,
+        "columns": list(UPPER_LIMIT_HISTORY_COLUMNS),
+        "requested_symbols": symbols,
+        "start_date": subject.trade_dates[0].isoformat(),
+        "end_date": subject.target_date.isoformat(),
+        "request_started_at": "2026-08-27T13:06:30+08:00",
+        "captured_at": CAPTURED_AT,
+        "timezone": "Asia/Shanghai",
+        "sdk_version": "3.0.114",
+        "python_version": "3.6.8",
+        "entitlement_status": "SUPPORTED",
+        "rows": rows,
+        "errors": {},
+    }
+    raw = json.dumps(worker_result, ensure_ascii=True, sort_keys=True, separators=(",", ":")) + "\n"
+    request = json.dumps({
+        "action": UPPER_LIMIT_HISTORY_ACTION,
+        "symbols": symbols,
+        "start_date": subject.trade_dates[0].isoformat(),
+        "end_date": subject.target_date.isoformat(),
+    }, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    bridge_result = {
+        **worker_result,
+        "raw_stdout": raw,
+        "raw_stdout_sha256": hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+        "canonical_request_json": request,
+        "canonical_request_sha256": hashlib.sha256(request.encode("utf-8")).hexdigest(),
+        "worker_sha256": "b" * 64,
+    }
+    run = build_upper_limit_capture_run(
+        subject=subject,
+        bridge_result=bridge_result,
+        decision_at=INPUT_CUTOFF,
+        collector_build_sha=BUILD_SHA,
+        run_id=RUN_ID,
+    )
+    publish_upper_limit_snapshot(engine, run, published_at=datetime(2026, 8, 27, 13, 7))
+    evidence = load_latest_captured_upper_limit_evidence(
+        engine,
+        target_date=TARGET_DATE,
+        decision_at=DECISION_AT,
+        stock_codes=weak_codes,
+    )
+    assert sorted(evidence) == weak_codes

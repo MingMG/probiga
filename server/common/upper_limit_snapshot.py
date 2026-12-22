@@ -1496,10 +1496,20 @@ def load_verified_upper_limit_evidence(
                 or authoritative_dates != normalized_dates
             ):
                 raise _blocked("upper-limit calendar session authority differs")
+        normalized_codes = tuple(sorted(_stock_code(code) for code in stock_codes))
+        if (
+            not normalized_codes
+            or len(normalized_codes) > UPPER_LIMIT_EXPECTED_STOCK_COUNT
+            or len(set(normalized_codes)) != len(normalized_codes)
+        ):
+            raise _blocked(
+                f"upper-limit subject requires 1..{UPPER_LIMIT_EXPECTED_STOCK_COUNT} unique stocks"
+            )
         subject = build_upper_limit_subject(
             target_date=target,
-            stock_codes=stock_codes,
+            stock_codes=normalized_codes,
             trade_dates=normalized_dates,
+            expected_stock_count=len(normalized_codes),
             calendar_batch_id=calendar_batch_id,
             calendar_manifest_sha256=calendar_manifest_sha256,
             calendar_session_set_sha256=calendar_session_set_sha256,
