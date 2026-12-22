@@ -14111,22 +14111,40 @@ def recommended_stocks(
                     load_market_truth,
                     resolve_effective_position_caps,
                 )
-                from server.engine.strategy_four_lanes import load_action_pool
+                from server.engine.strategy_four_lanes import build_four_lane_pool, load_action_pool
 
                 eng = get_engine()
                 req_td = str(trade_date or "").strip()[:10] or None
+                mt_doc = None
+                ext_gate = None
+                try:
+                    mt_doc = load_market_truth(eng, trade_date=req_td, auto_build=False)
+                    if isinstance(mt_doc, dict) and mt_doc.get("status") == "READY":
+                        ext_gate = mt_doc.get("external_gate")
+                except Exception:
+                    mt_doc = None
+                    ext_gate = None
                 unified_pool = load_action_pool(eng, trade_date=req_td, edition=edition)
+                if (
+                    isinstance(mt_doc, dict)
+                    and mt_doc.get("status") == "READY"
+                    and isinstance(unified_pool, dict)
+                    and unified_pool.get("status") == "READY"
+                    and mt_doc.get("truth_hash")
+                    and unified_pool.get("truth_hash")
+                    and unified_pool.get("truth_hash") != mt_doc.get("truth_hash")
+                ):
+                    unified_pool = build_four_lane_pool(eng, mt_doc, trade_date=mt_doc.get("trade_date"), persist=True, force=True)
                 if isinstance(unified_pool, dict) and unified_pool.get("status") == "READY":
                     raw_pol = dict(unified_pool.get("action_policy") or {})
-                    ext_gate = None
-                    mt_doc = None
-                    try:
-                        mt_doc = load_market_truth(eng, trade_date=str(unified_pool.get("trade_date") or "") or None, auto_build=False)
-                        if isinstance(mt_doc, dict) and mt_doc.get("status") == "READY":
-                            ext_gate = mt_doc.get("external_gate")
-                    except Exception:
-                        ext_gate = None
-                        mt_doc = None
+                    if not isinstance(mt_doc, dict) or mt_doc.get("status") != "READY":
+                        try:
+                            mt_doc = load_market_truth(eng, trade_date=str(unified_pool.get("trade_date") or "") or None, auto_build=False)
+                            if isinstance(mt_doc, dict) and mt_doc.get("status") == "READY":
+                                ext_gate = mt_doc.get("external_gate")
+                        except Exception:
+                            ext_gate = None
+                            mt_doc = None
                     try:
                         cool_off_guard = build_cool_off_guard(eng)
                     except Exception:

@@ -409,6 +409,29 @@ def test_collect_market_metrics_excludes_st_and_historical_build_does_not_clobbe
     assert upgraded["schema"] == SCHEMA
     assert upgraded["metrics"]["non_st_limit_down_count"] == 0
 
+    # Stale premarket edition with mismatched truth_hash MUST be dropped on rebuild and ignored by load_action_pool
+    from server.engine.strategy_four_lanes import ACTION_POOL_KEY, POOL_SCHEMA, load_action_pool
+    stale_pm = {
+        "schema": POOL_SCHEMA, "status": "READY", "edition": "premarket",
+        "trade_date": d_latest, "truth_hash": "old_ebb_v1_hash",
+        "sentiment_cycle": "EBB", "action_policy": {"action_level": "LIGHT_TRIAL", "position_cap_pct": 15},
+        "lanes": {}, "flat_items": [],
+    }
+    fresh_pc = {
+        "schema": POOL_SCHEMA, "status": "READY", "edition": "post_close",
+        "trade_date": d_latest, "truth_hash": upgraded["truth_hash"],
+        "sentiment_cycle": upgraded["sentiment"]["cycle"], "action_policy": upgraded["action_policy"],
+        "lanes": {}, "flat_items": [],
+    }
+    _kv_write(
+        engine, ACTION_POOL_KEY,
+        {"schema": POOL_SCHEMA, "by_date": {d_latest: {**fresh_pc, "editions": {"post_close": fresh_pc, "premarket": stale_pm}}}},
+    )
+    loaded_auto = load_action_pool(engine, trade_date=d_latest, edition="auto")
+    assert loaded_auto["edition"] == "post_close"
+    assert loaded_auto["truth_hash"] == upgraded["truth_hash"]
+    assert "premarket" not in loaded_auto["available_editions"]
+
 
 def test_structured_event_classification_and_digestion():
     ml = [{"concept_code": "BK_AI", "name": "算力芯片", "stage": "FERMENT", "change_pct": 4.2, "cum_3d_pct": 10.5, "leaders": [{"stock_code": "000001", "stock_name": "龙头科技", "change_pct": 10.0}]}]
