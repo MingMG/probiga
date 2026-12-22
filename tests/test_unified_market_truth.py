@@ -16,9 +16,14 @@ from server.common.battle_chain_delivery import (
 )
 from server.engine.market_events import classify_event_item
 from server.engine.market_truth import (
+    ALL_LANES,
+    TRUTH_LATEST_KEY,
+    _kv_read,
     build_market_truth_snapshot,
     classify_market_state,
     classify_sentiment_cycle,
+    collect_market_metrics,
+    derive_unified_market_decision,
     evaluate_no_trade_gate,
     transition_market_state,
 )
@@ -27,6 +32,7 @@ from server.engine.strategy_four_lanes import (
     compute_four_lane_scorecard,
     confirm_auction_pool,
     evaluate_holding_handoffs,
+    score_four_lanes_frame,
 )
 
 
@@ -150,21 +156,247 @@ def test_sentiment_hysteresis_and_no_trade_gate():
     s2 = classify_sentiment_cycle(mild_day, previous_truth={"sentiment": s1}, mainline_count=1)
     assert s2["cycle"] == "START"
 
-    # RED No-Trade gate triggers on EBB / extreme selloff / 3d negative without mainline
-    gate_red = evaluate_no_trade_gate(
-        sentiment={"cycle": "EBB", "label": "退潮防守期", "position_cap_pct": 10},
+    # EBB defensive cycle -> YELLOW (<=15%, swing-only), NOT RED
+    gate_ebb = evaluate_no_trade_gate(
+        sentiment={"cycle": "EBB", "label": "退潮防守期", "position_cap_pct": 15},
         metrics={"up_coverage_pct": 25.0, "return_median_pct": -2.1, "negative_median_streak": 3},
+        mainlines=[],
+    )
+    assert gate_ebb["light"] == "YELLOW"
+    assert gate_ebb["no_trade"] is False
+    assert gate_ebb["position_cap_pct"] == 15
+    assert gate_ebb["allowed_lanes"] == ["swing"]
+    assert set(gate_ebb["frozen_lanes"]) == {"short_term", "main_wave", "mainline"}
+
+    # Extreme crash / black swan -> RED (0% cap, all lanes frozen)
+    gate_red = evaluate_no_trade_gate(
+        sentiment={"cycle": "EBB", "label": "退潮防守期", "position_cap_pct": 15},
+        metrics={"up_coverage_pct": 10.0, "return_median_pct": -3.8, "limit_down_count": 80, "non_st_limit_down_count": 65},
         mainlines=[],
     )
     assert gate_red["light"] == "RED"
     assert gate_red["no_trade"] is True
-    assert "short_term" in gate_red["frozen_lanes"]
-    assert "main_wave" in gate_red["frozen_lanes"]
+    assert gate_red["position_cap_pct"] == 0
+    assert set(gate_red["frozen_lanes"]) == set(ALL_LANES)
 
     # Absorbed V2 transition helper remains functional after deleting market_state_v2.py
     v2 = transition_market_state({"risk_score": 85, "market_change_pct": -3.5, "breadth_pct": 15, "trend_score": 20, "switch_score": 60})
     assert v2["final_state"] == "extreme_event"
     assert classify_market_state({})["candidate_state"] == "unknown"
+
+
+def _sample_scoring_frame():
+    import pandas as pd
+
+    rows = []
+    for i in range(1, 13):
+        rows.append({
+            "stock_code": f"6001{i:02d}",
+            "short_name": f"测试标的{i}",
+            "industry": "算力芯片" if i <= 4 else f"行业{i}",
+            "open": 10.0, "high": 10.6, "low": 9.9, "close": 10.5,
+            "change_pct": 3.5 if i <= 4 else 1.2,
+            "amount": float(300_000_000 + i * 25_000_000),
+            "turnover_ratio": 5.0,
+            "ma5": 10.1, "ma10": 9.9, "ma20": 9.5, "ma60": 9.0,
+            "amount_ma5": 200_000_000.0, "amount_ma20": 180_000_000.0,
+            "pct_5": 4.0, "volatility_20": 2.2,
+            "high_20": 10.6, "high_60": 10.8, "low_20": 9.2,
+            "main_net_inflow": float(35_000_000 + i * 3_000_000),
+            "flow_5d": float(70_000_000 + i * 4_000_000),
+            "flow_20d": float(120_000_000 + i * 5_000_000),
+            "zt_5d": 1.0 if i <= 4 else 0.0,
+        })
+    return pd.DataFrame(rows)
+
+
+def test_unified_truth_table_six_scenarios_and_20261221_regression():
+    """Full 6-regime state machine regression: light, cap, open/frozen lanes, and pool 100% consistent."""
+    df = _sample_scoring_frame()
+    ml_map = {"600101": "算力芯片", "600102": "算力芯片", "600103": "人形机器人"}
+    active_mls = [
+        {"concept_code": "BK1", "name": "算力芯片", "stage": "START"},
+        {"concept_code": "BK2", "name": "人形机器人", "stage": "FERMENT"},
+        {"concept_code": "BK3", "name": "商业航天", "stage": "START"},
+    ]
+
+    def _assert_invariants(dec: dict, pool_res: dict):
+        gate = dec["no_trade_gate"]
+        pol = dec["action_policy"]
+        assert gate["light"] == pol["light"]
+        assert gate["no_trade"] == pol["no_trade"] == (gate["light"] == "RED")
+        assert gate["position_cap_pct"] == pol["position_cap_pct"]
+        assert set(pol["active_styles"]) & set(gate["frozen_lanes"]) == set()
+        assert set(pool_res["active_styles"]) <= set(pol["active_styles"])
+        # Zero candidates may EVER appear in any frozen lane!
+        for fl in gate["frozen_lanes"]:
+            assert len(pool_res["lanes"][fl]) == 0, f"frozen lane {fl} leaked picks!"
+
+    # 1. Extreme crash / black swan / intraday avalanche -> RED (0% cap, all frozen, 0 picks)
+    dec_crash = derive_unified_market_decision(
+        {"up_coverage_pct": 8.0, "return_median_pct": -3.8, "limit_up_count": 6, "limit_down_count": 90, "non_st_limit_down_count": 72},
+        mainlines=active_mls,
+    )
+    pool_crash = score_four_lanes_frame(df, action_policy=dec_crash["action_policy"], mainline_code_to_name=ml_map, trade_date="2026-12-21", min_quality_score=40.0)
+    _assert_invariants(dec_crash, pool_crash)
+    assert dec_crash["no_trade_gate"]["light"] == "RED"
+    assert dec_crash["no_trade_gate"]["position_cap_pct"] == 0
+    assert set(dec_crash["no_trade_gate"]["frozen_lanes"]) == set(ALL_LANES)
+    assert pool_crash["flat_items"] == []
+
+    dec_swan = derive_unified_market_decision(
+        {"up_coverage_pct": 62.0, "return_median_pct": 0.9, "limit_up_count": 70, "limit_down_count": 5, "non_st_limit_down_count": 2},
+        mainlines=active_mls,
+        external_gate={"worst_name": "纳指", "worst_change_pct": -3.2, "major_bearish_event": False},
+    )
+    pool_swan = score_four_lanes_frame(df, action_policy=dec_swan["action_policy"], mainline_code_to_name=ml_map, trade_date="2026-12-21", min_quality_score=40.0)
+    _assert_invariants(dec_swan, pool_swan)
+    assert dec_swan["no_trade_gate"]["light"] == "RED" and pool_swan["flat_items"] == []
+
+    dec_avalanche = derive_unified_market_decision(
+        {"up_coverage_pct": 55.0, "return_median_pct": 0.4, "limit_up_count": 50, "limit_down_count": 5, "non_st_limit_down_count": 2},
+        mainlines=active_mls,
+        intraday_snapshot={"up_pct_drop_from_open": 30.0, "down_count": 4300},
+    )
+    assert dec_avalanche["no_trade_gate"]["light"] == "RED" and dec_avalanche["no_trade_gate"]["position_cap_pct"] == 0
+
+    # 2. EBB退潮防守期 -> YELLOW, cap<=15% (single<=5%), swing ONLY, never RED / 今日不宜出手
+    dec_ebb = derive_unified_market_decision(
+        {"up_coverage_pct": 29.2, "return_median_pct": -0.82, "limit_up_count": 42, "limit_down_count": 18, "non_st_limit_down_count": 10, "max_boards": 4, "prev_zt_avg_chg_pct": 1.5},
+        sentiment={"cycle": "EBB", "label": "退潮防守期", "position_cap_pct": 15},
+        mainlines=active_mls,
+    )
+    pool_ebb = score_four_lanes_frame(df, action_policy=dec_ebb["action_policy"], mainline_code_to_name=ml_map, trade_date="2026-12-18", min_quality_score=40.0)
+    _assert_invariants(dec_ebb, pool_ebb)
+    assert dec_ebb["no_trade_gate"]["light"] == "YELLOW"
+    assert dec_ebb["no_trade_gate"]["position_cap_pct"] == 15
+    assert dec_ebb["action_policy"]["single_stock_cap_pct"] == 5
+    assert dec_ebb["action_policy"]["active_styles"] == ["swing"]
+    assert "今日不宜出手" not in dec_ebb["no_trade_gate"]["headline"]
+    assert "逆势抗跌低吸" in dec_ebb["no_trade_gate"]["headline"]
+    assert len(pool_ebb["lanes"]["short_term"]) == 0  # Strictly zero short_term leaks!
+
+    # 3. ICE 极端冰点期 -> YELLOW, cap<=20%, swing icepoint low-buy only
+    dec_ice = derive_unified_market_decision(
+        {"up_coverage_pct": 16.5, "return_median_pct": -2.1, "limit_up_count": 22, "limit_down_count": 32, "non_st_limit_down_count": 22, "max_boards": 2},
+        mainlines=[],
+    )
+    pool_ice = score_four_lanes_frame(df, action_policy=dec_ice["action_policy"], mainline_code_to_name=ml_map, trade_date="2026-12-17", min_quality_score=40.0)
+    _assert_invariants(dec_ice, pool_ice)
+    assert dec_ice["sentiment"]["cycle"] == "ICE"
+    assert dec_ice["no_trade_gate"]["light"] == "YELLOW"
+    assert dec_ice["no_trade_gate"]["position_cap_pct"] == 20
+    assert dec_ice["action_policy"]["active_styles"] == ["swing"]
+
+    # 4. Real 2026-12-21 data: 84.2% up + 117 ZT + 23 DT (many ST) + flat vol -> exits EBB into START (cap 30%, NOT RED!)
+    prev_ebb = {"sentiment": {"cycle": "EBB", "repair_streak": 0}}
+    metrics_1221 = {
+        "up_coverage_pct": 84.2,
+        "return_median_pct": 1.45,
+        "limit_up_count": 117,
+        "limit_down_count": 23,
+        "non_st_limit_up_count": 98,
+        "non_st_limit_down_count": 6,
+        "max_boards": 5,
+        "broken_rate_pct": 22.0,
+        "amount_change_pct": 2.1,  # flat volume < 8%
+        "prev_up_coverage_pct": 29.2,
+    }
+    sent_1221 = classify_sentiment_cycle(metrics_1221, previous_truth=prev_ebb, mainline_count=3)
+    assert sent_1221["cycle"] == "START"
+    assert sent_1221["flat_vol_rebound_day1"] is True
+    assert "平量普反首日·待次日补量承接确认" in sent_1221["label"]
+    # Even if non_st_limit_down_count wasn't passed, ZT >= 3 * DT (117 >= 69) STILL exits EBB!
+    sent_1221_ratio = classify_sentiment_cycle(
+        {k: v for k, v in metrics_1221.items() if not k.startswith("non_st_")},
+        previous_truth=prev_ebb,
+        mainline_count=3,
+    )
+    assert sent_1221_ratio["cycle"] == "START"
+
+    dec_1221 = derive_unified_market_decision(metrics_1221, sentiment=sent_1221, mainlines=active_mls)
+    pool_1221 = score_four_lanes_frame(df, action_policy=dec_1221["action_policy"], mainline_code_to_name=ml_map, trade_date="2026-12-21", min_quality_score=40.0)
+    _assert_invariants(dec_1221, pool_1221)
+    assert dec_1221["no_trade_gate"]["light"] == "GREEN"
+    assert dec_1221["no_trade_gate"]["no_trade"] is False
+    assert dec_1221["no_trade_gate"]["position_cap_pct"] == 30
+    assert "平量普反首日·待次日补量承接确认" in dec_1221["no_trade_gate"]["headline"]
+    assert "今日不宜出手" not in dec_1221["no_trade_gate"]["headline"]
+    assert set(dec_1221["action_policy"]["active_styles"]) == {"short_term", "mainline", "swing"}
+    assert dec_1221["no_trade_gate"]["frozen_lanes"] == ["main_wave"]
+
+    # START with volume expansion (>=8%) -> cap 40%
+    metrics_start_vol = {**metrics_1221, "amount_change_pct": 14.5}
+    sent_start_vol = classify_sentiment_cycle(metrics_start_vol, previous_truth=prev_ebb, mainline_count=3)
+    assert sent_start_vol["cycle"] == "START" and sent_start_vol["flat_vol_rebound_day1"] is False
+    dec_start_vol = derive_unified_market_decision(metrics_start_vol, sentiment=sent_start_vol, mainlines=active_mls)
+    assert dec_start_vol["no_trade_gate"]["light"] == "GREEN"
+    assert dec_start_vol["no_trade_gate"]["position_cap_pct"] == 40
+
+    # 5. FERMENT 主升发酵期 -> GREEN, cap 50%-70%, ALL 4 lanes open!
+    metrics_ferment = {
+        "up_coverage_pct": 72.0, "return_median_pct": 1.2, "limit_up_count": 95,
+        "limit_down_count": 4, "non_st_limit_down_count": 1, "max_boards": 6,
+        "broken_rate_pct": 24.0, "amount_change_pct": 12.0, "prev_up_coverage_pct": 68.0,
+    }
+    sent_ferm = classify_sentiment_cycle(metrics_ferment, previous_truth={"sentiment": {"cycle": "START", "repair_streak": 1}}, mainline_count=3)
+    assert sent_ferm["cycle"] == "FERMENT"
+    dec_ferm = derive_unified_market_decision(metrics_ferment, sentiment=sent_ferm, mainlines=active_mls)
+    pool_ferm = score_four_lanes_frame(df, action_policy=dec_ferm["action_policy"], mainline_code_to_name=ml_map, trade_date="2026-12-22", min_quality_score=40.0)
+    _assert_invariants(dec_ferm, pool_ferm)
+    assert dec_ferm["no_trade_gate"]["light"] == "GREEN"
+    assert 50 <= dec_ferm["no_trade_gate"]["position_cap_pct"] <= 70
+    assert set(dec_ferm["action_policy"]["active_styles"]) == set(ALL_LANES)
+    assert dec_ferm["no_trade_gate"]["frozen_lanes"] == []
+
+    # 6. CLIMAX 高潮分化期 -> YELLOW, cap<=30%, short_term & main_wave frozen
+    metrics_climax = {
+        "up_coverage_pct": 52.0, "return_median_pct": 0.1, "limit_up_count": 98,
+        "limit_down_count": 12, "non_st_limit_down_count": 8, "max_boards": 7,
+        "broken_rate_pct": 43.5, "amount_change_pct": 15.0, "prev_up_coverage_pct": 76.0,
+    }
+    sent_clx = classify_sentiment_cycle(metrics_climax, previous_truth={"sentiment": {"cycle": "FERMENT", "repair_streak": 3}}, mainline_count=2)
+    assert sent_clx["cycle"] == "CLIMAX"
+    dec_clx = derive_unified_market_decision(metrics_climax, sentiment=sent_clx, mainlines=active_mls)
+    pool_clx = score_four_lanes_frame(df, action_policy=dec_clx["action_policy"], mainline_code_to_name=ml_map, trade_date="2026-12-23", min_quality_score=40.0)
+    _assert_invariants(dec_clx, pool_clx)
+    assert dec_clx["no_trade_gate"]["light"] == "YELLOW"
+    assert dec_clx["no_trade_gate"]["position_cap_pct"] == 30
+    assert set(dec_clx["action_policy"]["active_styles"]) == {"swing", "mainline"}
+    assert set(dec_clx["no_trade_gate"]["frozen_lanes"]) == {"short_term", "main_wave"}
+
+
+def test_collect_market_metrics_excludes_st_and_historical_build_does_not_clobber_latest():
+    engine, days = _sqlite_market_db()
+    d_latest = days[26].isoformat()
+    d_hist = days[24].isoformat()
+    with engine.begin() as conn:
+        # Insert 1 ST limit-down (-5.0%) and 1 ST limit-up (+5.0%) on d_latest
+        conn.execute(
+            text("INSERT INTO sm_stock_snapshot VALUES ('000998','*ST风险','综合',4.75,4.75,5.0,-5.0,0,1.0,-5.0,1e9,0)")
+        )
+        conn.execute(
+            text("INSERT INTO sm_stock_snapshot VALUES ('000999','ST涨停','综合',5.25,5.25,5.0,5.0,0,1.0,5.0,1e9,0)")
+        )
+        conn.execute(
+            text("INSERT INTO sm_stock_kline VALUES ('000998',:d,1,0,4.75,4.75,4.75,4.75,5.0,-5.0,1000,500000)"),
+            {"d": d_latest},
+        )
+        conn.execute(
+            text("INSERT INTO sm_stock_kline VALUES ('000999',:d,1,0,5.25,5.25,5.25,5.25,5.0,5.0,1000,500000)"),
+            {"d": d_latest},
+        )
+    m = collect_market_metrics(engine, d_latest)
+    assert m["limit_down_count"] == 1 and m["non_st_limit_down_count"] == 0
+    assert m["limit_up_count"] == 1 and m["non_st_limit_up_count"] == 0
+
+    t_latest = build_market_truth_snapshot(engine, trade_date=d_latest, persist=True, force=True)
+    assert t_latest["close_trade_date"] == d_latest
+    assert t_latest["applicable_trade_date"] == days[27].isoformat()
+    # Building an older historical date must NOT overwrite _market_truth_latest!
+    t_hist = build_market_truth_snapshot(engine, trade_date=d_hist, persist=True, force=True)
+    assert t_hist["close_trade_date"] == d_hist
+    assert _kv_read(engine, TRUTH_LATEST_KEY)["trade_date"] == d_latest
 
 
 def test_structured_event_classification_and_digestion():

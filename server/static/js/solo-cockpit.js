@@ -352,7 +352,7 @@
 
         var html = '<div style="max-width:1360px;margin:0 auto;padding:4px 0 24px">';
 
-        // Row -1: Unified Single Source of Truth Banner ("今日不宜出手" + 唯一主线 + P0/P1 事件 + 四类策略池)
+        // Row -1: Unified Single Source of Truth Banner (唯一真值表红绿灯 + 唯一主线 + P0/P1 事件 + 四类策略池)
         var ut = data.unified_truth || {};
         var mt = ut.market_truth || {};
         var mtGate = mt.no_trade_gate || {};
@@ -364,6 +364,10 @@
         var mtNotes = mtPool.lane_notes || {};
         var mtSc = (ut.scorecard || {}).lanes || {};
         var handoffs = data.holding_handoffs || [];
+        var closeTd = String(data.close_trade_date || mt.close_trade_date || currentTradeDate || '');
+        var appTd = String(data.applicable_trade_date || mt.applicable_trade_date || '');
+        var dateSpanText = '依据收盘数据：' + (closeTd || '—') + (appTd ? (' → 适用交易日：' + appTd) : '');
+        var effCapPct = data.effective_position_cap_pct != null ? data.effective_position_cap_pct : mtGate.position_cap_pct;
         if (mt.status === 'READY') {
             var isRed = !!mtGate.no_trade || mtGate.light === 'RED';
             var isYellow = mtGate.light === 'YELLOW';
@@ -372,7 +376,7 @@
             html += '<section style="border-radius:12px;padding:14px 18px;margin-bottom:14px;' + bannerBg + '">' +
                 '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">' +
                 '<div style="font-size:17px;font-weight:800">' + lightIcon + ' ' + esc(mtGate.headline || '市场真相已同步') + '</div>' +
-                '<div style="font-size:11.5px;opacity:.85">统一真相层 · 情绪 <b>' + esc((mtSent.cycle || '') + ' ' + (mtSent.label || '')) + '</b> · 仓位上限 <b>≤' + esc(mtGate.position_cap_pct) + '%</b> · 哈希 <code>' + esc(ut.truth_hash || '') + '</code></div>' +
+                '<div style="font-size:11.5px;opacity:.9">' + esc(dateSpanText) + ' · 情绪 <b>' + esc((mtSent.cycle || '') + ' ' + (mtSent.label || '')) + '</b> · 生效总仓上限 <b>≤' + esc(effCapPct) + '%</b> · 哈希 <code>' + esc(ut.truth_hash || '') + '</code></div>' +
                 '</div>' +
                 ((mtGate.reasons || []).length ? '<div style="font-size:12.5px;margin-top:6px">依据：' + esc((mtGate.reasons || []).join('；')) + '</div>' : '') +
                 '</section>';
@@ -451,9 +455,11 @@
         html += '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:14px;margin-bottom:14px">';
         // Left: Market & Style Router
         var posTone = mk.position_cap_pct <= 20 ? 'danger' : (mk.position_cap_pct <= 40 ? 'warning' : 'safe');
+        var laneNamesMap = { short_term: '短线', swing: '波段', main_wave: '主升浪', mainline: '主线' };
+        var activeStyleNames = (data.active_styles || []).map(function (k) { return laneNamesMap[k] || k; });
         html += '<section style="' + cardStyle + ';margin-bottom:0">' +
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px">' +
-            '<div><div style="font-size:11px;color:#64748b;font-weight:600">STEP 1 · 今日能不能干（' + esc(currentTradeDate) + '）</div>' +
+            '<div><div style="font-size:11px;color:#64748b;font-weight:600">STEP 1 · 今日能不能干（' + esc(dateSpanText) + '）</div>' +
             '<h3 style="margin:2px 0 0;font-size:17px">' + esc(mk.cycle || '—') + ' · ' + esc(mk.style_route || '') + '</h3></div>' +
             badge('总仓位上限 ≤ ' + esc(mk.position_cap_pct) + '%', posTone) +
             '</div>' +
@@ -462,9 +468,9 @@
             '<div><span style="color:#64748b">成交额</span><br><b>' + fmtNum(mk.total_amount_yi, 0) + '亿</b></div>' +
             '<div><span style="color:#64748b">红盘率</span><br><b>' + fmtNum(mk.breadth_pct, 1) + '%</b> (' + esc(mk.up_count) + '/' + esc(mk.down_count) + ')</div>' +
             '<div><span style="color:#64748b">涨停 / 跌停</span><br><b style="color:#ef4444">' + esc(mk.limit_up) + '</b> / <b style="color:#16a34a">' + esc(mk.limit_down) + '</b></div>' +
-            '<div><span style="color:#64748b">等权指数/MA60</span><br><b>' + fmtNum(awReg.eq_idx, 1) + ' / ' + fmtNum(awReg.eq_ma60, 1) + '</b></div>' +
+            '<div><span style="color:#64748b">开放赛道</span><br><b>' + esc(activeStyleNames.length ? activeStyleNames.join('/') : '全部冻结') + '</b></div>' +
             '</div>' +
-            '<div style="font-size:12px;color:#475569;margin-bottom:10px">全天候双引擎（2年+30.5%）：' + badge(aw.action_label || '—', aw.action === 'CASH_PROTECT' ? 'warning' : 'safe') + '</div>' +
+            '<div style="font-size:12px;color:#475569;margin-bottom:10px">统一四赛道行动策略：' + badge(aw.action_label || '—', (aw.action === 'WATCH_ONLY' || mk.no_trade) ? 'danger' : (aw.action === 'EXECUTABLE' ? 'safe' : 'warning')) + '</div>' +
             (nuc.length ? '<div style="font-size:12px;color:#991b1b;margin-bottom:10px">⚠️ 核按钮大面警示：' + nuc.slice(0, 4).map(function (x) { return esc(x.short_name) + '(' + fmtNum(x.pct, 1) + '%, ' + fmtNum(x.amt_yi, 1) + '亿)'; }).join(' · ') + '</div>' : '') +
             '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
             '<button type="button" onclick="switchTab(\'early-briefing\')" style="padding:5px 10px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;cursor:pointer;font-size:12px">🌅 盘前早报</button>' +
@@ -528,10 +534,10 @@
         }
         html += '</section>';
 
-        // Row 4: 2Y-Verified Dual-Track Individual Stock Pool + Landmine Veto + ATR Sizing + 09:26 Auction Light
+        // Row 4: Unified Four-Lane Individual Stock Pool + Landmine Veto + ATR Sizing + 09:26 Auction Light
         html += '<section style="' + cardStyle + '">' +
             '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">' +
-            '<div style="font-size:11px;color:#64748b;font-weight:600">STEP 5 · 实证双轨 A 股精选池（已过 7 日公告/资金流硬排雷 · 单票 ATR 控风险 ≤1.2%本金）</div>' +
+            '<div style="font-size:11px;color:#64748b;font-weight:600">STEP 5 · 统一四赛道 A 股精选池（已过 7 日公告/资金流硬排雷 · 单票 ATR 控风险 ≤1.2%本金）</div>' +
             '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
             '<button type="button" onclick="switchTab(\'strategy-center\')" style="padding:3px 10px;border:1px solid #cbd5e1;border-radius:999px;background:#f8fafc;color:#1d4ed8;font-size:11.5px;font-weight:600;cursor:pointer">📊 查看2年实证回测对比 →</button>' +
             (lmBlocked.length
@@ -540,7 +546,7 @@
             '</div></div>' +
             (lmBlocked.length ? '<div style="background:#fef2f2;border:1px solid #fecaca;border-radius:8px;padding:8px 10px;font-size:12px;color:#991b1b;margin-bottom:12px"><b>💣 一票排雷已自动剔除：</b>' +
                 lmBlocked.map(function (b) { return esc(b.stock_code + ' ' + b.stock_name) + '（' + esc((b.reasons || []).join('；')) + '）'; }).join(' ｜ ') + '</div>' : '') +
-            '<h3 style="margin:0 0 10px;font-size:16px">轨道 A：实盘冠军主线身位龙（2年实证：胜率 52.1% / 笔均 +0.57% · 严守隔日不板即兑现，禁拿3天）</h3>' +
+            '<h3 style="margin:0 0 10px;font-size:16px">进攻赛道：短线 / 主线（严守隔日不板即兑现，禁拿3天）</h3>' +
             '<div style="overflow-x:auto;margin-bottom:16px"><table style="width:100%;border-collapse:collapse"><thead><tr>' +
             '<th style="' + thStyle + '">股票 / 行业</th><th style="' + thStyle + '">身位角色</th><th style="' + thStyle + '">现价 / 涨跌 / 成交</th><th style="' + thStyle + '">ATR建议仓</th><th style="' + thStyle + '">09:26 竞价灯</th><th style="' + thStyle + '">触发与卖点铁律</th>' +
             '</tr></thead><tbody>' +
@@ -562,7 +568,7 @@
                     ' <button type="button" data-sc-order-side="BUY" data-sc-order-code="' + esc(x.stock_code) + '" data-sc-order-name="' + esc(x.stock_name) + '" data-sc-order-px="' + fmtNum(x.close, 2) + '" data-sc-order-track="TRACK_A" style="margin-top:3px;padding:1px 6px;border:1px solid #dc2626;border-radius:4px;background:#fef2f2;color:#b91c1c;cursor:pointer;font-size:10.5px">实盘买</button></td></tr>';
             }).join('') : '<tr><td colspan="6" style="' + tdStyle + ';color:#64748b">当日无通过排雷且符合 5亿+ 连板条件的非 ST 标的</td></tr>') +
             '</tbody></table></div>' +
-            '<h3 style="margin:0 0 10px;font-size:16px">轨道 B：2年实证正收益 · 全天候双引擎（A1 低波强趋势 / A2 冰点反攻 · +30.5% / 回撤 -9.2%）</h3>' +
+            '<h3 style="margin:0 0 10px;font-size:16px">趋势与防守赛道：波段 / 主升浪（逆势抗跌低吸 / 多头趋势主升）</h3>' +
             '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse"><thead><tr>' +
             '<th style="' + thStyle + '">股票 / 行业 / 引擎</th><th style="' + thStyle + '">现价 / 涨跌</th><th style="' + thStyle + '">成交额 / 量比 / 20日涨</th><th style="' + thStyle + '">ATR建议仓</th><th style="' + thStyle + '">09:26 竞价灯</th><th style="' + thStyle + '">入场与止盈止损</th>' +
             '</tr></thead><tbody>' +
@@ -582,7 +588,7 @@
                     '<td style="' + tdStyle + '">' + badge(lt.label || '待竞价', lt.tone || 'neutral') + '</td>' +
                     '<td style="' + tdStyle + '">' + esc(x.trigger) + '<br><span style="color:#b91c1c;font-size:11.5px">' + esc(x.stop_rule) + '</span>' +
                     ' <button type="button" data-sc-order-side="BUY" data-sc-order-code="' + esc(x.stock_code) + '" data-sc-order-name="' + esc(x.stock_name) + '" data-sc-order-px="' + fmtNum(x.close, 2) + '" data-sc-order-track="TRACK_B" style="margin-top:3px;padding:1px 6px;border:1px solid #dc2626;border-radius:4px;background:#fef2f2;color:#b91c1c;cursor:pointer;font-size:10.5px">实盘买</button></td></tr>';
-            }).join('') : '<tr><td colspan="6" style="' + tdStyle + ';background:#fffbeb;color:#92400e;font-weight:600">🛡️ 当前大盘处于弱势防守区（等权全A &lt; MA60 且非冰点反攻日），轨道 B 严格执行空仓防守（绝不抄底下跌中继）；原“裸缩量回踩MA5”经2年实证亏 -32.0% 已淘汰。</td></tr>') +
+            }).join('') : '<tr><td colspan="6" style="' + tdStyle + ';background:#fffbeb;color:#92400e;font-weight:600">🛡️ 当前无通过硬及格线或处于冻结/休眠状态的波段/主升浪标的，严格执行控仓/空仓防守。</td></tr>') +
             '</tbody></table></div></section>';
 
         // Row 5: STEP 6 Unified Paper Ledger (SIMULATION_ONLY) + Shadow Ledger + Execution Deviation + WeCom Dispatcher
@@ -622,11 +628,11 @@
             '</div></div>' +
             '<div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-size:12.5px;color:#334155;margin-bottom:8px"><b>执行偏差对照：</b>' + esc(dev.summary || '—') + '</div>' +
             (shRec.length ? '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse"><thead><tr>' +
-                '<th style="' + thStyle + '">信号日</th><th style="' + thStyle + '">轨道</th><th style="' + thStyle + '">股票</th><th style="' + thStyle + '">入场基准 / 现价</th><th style="' + thStyle + '">前瞻净收益</th><th style="' + thStyle + '">ATR建议仓</th><th style="' + thStyle + '">是否跟单</th>' +
+                '<th style="' + thStyle + '">信号日</th><th style="' + thStyle + '">赛道</th><th style="' + thStyle + '">股票</th><th style="' + thStyle + '">入场基准 / 现价</th><th style="' + thStyle + '">前瞻净收益</th><th style="' + thStyle + '">ATR建议仓</th><th style="' + thStyle + '">是否跟单</th>' +
                 '</tr></thead><tbody>' +
                 shRec.map(function (r) {
                     return '<tr><td style="' + tdStyle + '">' + esc(r.trade_date) + '</td>' +
-                        '<td style="' + tdStyle + '">' + esc(r.track === 'TRACK_A_DRAGON' ? '轨道A龙头' : '轨道B双引擎') + '</td>' +
+                        '<td style="' + tdStyle + '">' + esc(r.track === 'TRACK_A_DRAGON' ? '短线/主线' : '波段/主升浪') + '</td>' +
                         '<td style="' + tdStyle + '">' + stockLink(r.stock_code, r.stock_name) + '</td>' +
                         '<td style="' + tdStyle + '">' + fmtNum(r.entry_px) + ' / ' + (r.latest_px ? fmtNum(r.latest_px) : '待收盘') + '</td>' +
                         '<td style="' + tdStyle + '">' + (r.ret_pct == null ? '<span style="color:#64748b">待结算</span>' : fmtPct(r.ret_pct)) + '</td>' +

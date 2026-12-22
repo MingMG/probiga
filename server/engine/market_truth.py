@@ -38,29 +38,63 @@ CYCLE_META: dict[str, dict[str, Any]] = {
     "ICE": {
         "label": "冰点试错期",
         "position_cap_pct": 20,
-        "advice": "极端冰点仅可轻仓观察冰点反核/波段低吸，严禁追高",
+        "advice": "极端冰点仅开放冰点首启低吸，严禁追高（总仓≤20%）",
     },
     "START": {
         "label": "启动修复期",
-        "position_cap_pct": 60,
-        "advice": "情绪转暖启动，四类策略开启，优先主线与短线试错",
+        "position_cap_pct": 40,
+        "advice": "情绪转暖启动，开放短线/主线/波段（平量首日总仓≤30%，放量确认≤40%）",
     },
     "FERMENT": {
         "label": "发酵主升期",
-        "position_cap_pct": 80,
-        "advice": "主线明确、赚钱效应持续，四类策略全开正常仓位",
+        "position_cap_pct": 60,
+        "advice": "主线明确、赚钱效应持续，四赛道全开主升进攻（总仓 50%–70%）",
     },
     "CLIMAX": {
         "label": "高潮分化期",
-        "position_cap_pct": 40,
-        "advice": "高潮后严禁追高新开仓，仅做核心主线分歧低吸与持仓兑现",
+        "position_cap_pct": 30,
+        "advice": "高潮防分化：禁追高后排跟风，只做核心分歧低吸与兑现（总仓≤30%）",
     },
     "EBB": {
         "label": "退潮防守期",
-        "position_cap_pct": 10,
-        "advice": "退潮亏损效应扩散，触发今日不宜出手，短线/主升浪新开仓冻结",
+        "position_cap_pct": 15,
+        "advice": "退潮防守：仅看逆势抗跌低吸，不追高短线（总仓≤15%、单票≤5%）",
     },
 }
+
+ALL_LANES: tuple[str, ...] = ("short_term", "swing", "main_wave", "mainline")
+
+
+def _is_st_or_delist(short_name: Any) -> bool:
+    name = str(short_name or "").upper()
+    return ("ST" in name) or ("退" in name)
+
+
+def resolve_next_trade_date(engine: Engine, close_date: str) -> str:
+    """Resolve the next trading day applicable for decisions derived from ``close_date``."""
+    cd = str(close_date or "").strip()[:10]
+    if not cd:
+        return ""
+    try:
+        with engine.connect() as conn:
+            nxt = conn.execute(
+                text(
+                    "SELECT MIN(trade_date) FROM si_trade_calendar "
+                    "WHERE trade_status = 1 AND trade_date > :d"
+                ),
+                {"d": cd},
+            ).scalar()
+            if nxt:
+                return str(nxt)[:10]
+    except Exception:
+        pass
+    try:
+        d = date.fromisoformat(cd) + timedelta(days=1)
+        while d.weekday() >= 5:
+            d += timedelta(days=1)
+        return d.isoformat()
+    except ValueError:
+        return ""
 
 MAINLINE_STAGE_LABELS: dict[str, str] = {
     "START": "启动",
@@ -155,27 +189,45 @@ def compute_market_mood_score(
     return 50.0
 
 
-def evaluate_recommend_action_policy(
+def derive_unified_market_decision(
     metrics: Mapping[str, Any],
     *,
     sentiment: Mapping[str, Any] | None = None,
+    mainlines: Sequence[Mapping[str, Any]] = (),
     previous_truth: Mapping[str, Any] | None = None,
     recent_metrics: Sequence[Mapping[str, Any]] = (),
     external_gate: Mapping[str, Any] | None = None,
+    auction_snapshot: Mapping[str, Any] | None = None,
+    intraday_snapshot: Mapping[str, Any] | None = None,
+    style_switch_facts: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Single-place market action level & position cap for main recommended pool.
+    """Single authoritative truth table: Cycle -> Traffic Light -> Cap -> Allowed/Frozen Lanes -> Action Policy.
 
-    Defensive/weak days keep emitting Top-N picks as LIGHT_TRIAL (15% total / 5% single).
-    Only multi-day extreme selloff triggers WATCH_ONLY (0% cap, still emits Top-N).
-    Icepoint first-repair days get boosted TRIAL_REPAIR priority (30% total / 10% single).
+    Eliminates all contradictions between ``no_trade_gate``, ``action_policy``, and ``active_styles``:
+      1. Extreme crash / overseas black swan / intraday avalanche -> RED (0% cap, all lanes frozen)
+      2. EBB -> YELLOW (<=15% total / <=5% single, swing only)
+      3. ICE -> YELLOW (<=20% total / <=5% single, swing icepoint low-buy only)
+      4. START -> GREEN (30% flat-vol day1 / 40% vol-confirmed, short_term + mainline + swing)
+      5. FERMENT -> GREEN (50%-70% total, all 4 lanes open)
+      6. CLIMAX -> YELLOW (<=30% total, swing + mainline core divergence only; short_term/main_wave frozen)
     """
-    sent = dict(sentiment) if sentiment else classify_sentiment_cycle(metrics, previous_truth=previous_truth)
+    sent = dict(sentiment) if sentiment else classify_sentiment_cycle(
+        metrics, previous_truth=previous_truth, mainline_count=len(mainlines),
+    )
     cycle = str(sent.get("cycle") or "EBB").upper()
+    facts = dict(style_switch_facts or {})
+    rotation_chaos = bool(facts.get("rotation_chaos"))
     up_pct = _num(metrics.get("up_coverage_pct"), 50.0) or 0.0
     med_pct = _num(metrics.get("return_median_pct"), 0.0) or 0.0
     zt_cnt = int(metrics.get("limit_up_count") or 0)
     dt_cnt = int(metrics.get("limit_down_count") or 0)
+    non_st_dt = (
+        int(metrics["non_st_limit_down_count"])
+        if metrics.get("non_st_limit_down_count") is not None
+        else dt_cnt
+    )
     amt_yi = _num(metrics.get("total_amount_yi"), 0.0) or 0.0
+    amt_chg = _num(metrics.get("amount_change_pct"), 0.0) or 0.0
     mood_score = compute_market_mood_score(metrics)
 
     hist = [dict(m) for m in recent_metrics if isinstance(m, Mapping)]
@@ -183,81 +235,226 @@ def evaluate_recommend_action_policy(
         hist = [dict(previous_truth["metrics"])]
 
     prev_m = hist[-1] if hist else {}
-    prev_dt = int(prev_m.get("limit_down_count") or 0)
+    prev_dt = (
+        int(prev_m["non_st_limit_down_count"])
+        if prev_m.get("non_st_limit_down_count") is not None
+        else int(prev_m.get("limit_down_count") or 0)
+    )
     prev_zt = int(prev_m.get("limit_up_count") or 0)
     prev_up = _num(prev_m.get("up_coverage_pct"))
     prev_med = _num(prev_m.get("return_median_pct"))
-    amt_list = [float(_num(m.get("total_amount_yi"), 0.0) or 0.0) for m in hist[-20:] if (_num(m.get("total_amount_yi"), 0.0) or 0.0) > 0]
+    amt_list = [
+        float(_num(m.get("total_amount_yi"), 0.0) or 0.0)
+        for m in hist[-20:]
+        if (_num(m.get("total_amount_yi"), 0.0) or 0.0) > 0
+    ]
     amt_avg = (sum(amt_list) / len(amt_list)) if len(amt_list) >= 5 else amt_yi
     amt_ratio = (amt_yi / amt_avg) if amt_avg > 0 else 1.0
 
-    # Multi-day extreme halt ONLY on >=2 consecutive severe crash sessions (never single-day breadth < 30%)
-    extreme_stop = bool(
+    # 1. RED halt checks: multi-day extreme crash, single-day extreme crash, overseas black swan, intraday avalanche
+    red_reasons: list[str] = []
+    extreme_multi = bool(
         hist and (
-            (dt_cnt >= 60 and prev_dt >= 40)
-            or (dt_cnt >= 40 and prev_dt >= 40 and amt_ratio < 0.85)
+            (non_st_dt >= 60 and prev_dt >= 40)
+            or (non_st_dt >= 40 and prev_dt >= 40 and amt_ratio < 0.85)
             or (med_pct <= -3.0 and prev_med is not None and prev_med <= -2.5)
         )
     )
-    # Icepoint first repair: weak/icepoint in prior 1-3 sessions followed by breadth rebound + ZT up + DT down
+    if extreme_multi:
+        red_reasons.append(f"连续极端崩盘（非ST跌停{prev_dt}→{non_st_dt}家、中位{med_pct:+.2f}%）")
+    elif med_pct <= -3.5 or (med_pct <= -3.0 and non_st_dt >= 40) or (up_pct <= 12.0 and med_pct <= -3.0):
+        red_reasons.append(f"单日极端崩盘（中位 {med_pct:+.2f}%、红盘 {up_pct:.1f}%、非ST跌停 {non_st_dt} 家）")
+
+    if external_gate:
+        worst_ext = _num(external_gate.get("worst_change_pct"))
+        if worst_ext is not None and worst_ext <= -2.5:
+            red_reasons.append(f"外盘黑天鹅冲击（{external_gate.get('worst_name') or 'A50/纳指'} {worst_ext:+.2f}%）")
+        if bool(external_gate.get("major_bearish_event")):
+            red_reasons.append("触发重大外盘/宏观黑天鹅利空门禁")
+
+    if intraday_snapshot:
+        drop_from_open = _num(intraday_snapshot.get("up_pct_drop_from_open"), 0.0) or 0.0
+        down_cnt = int(intraday_snapshot.get("down_count") or 0)
+        if drop_from_open > 25.0 and down_cnt > 4000:
+            red_reasons.append(f"盘中情绪雪崩（红盘率回落 {drop_from_open:.1f}pct、下跌 {down_cnt} 家）")
+
+    extreme_stop = bool(red_reasons)
+
+    # Icepoint first-day repair signal (only applies when cycle has stepped out of crash/ice into START)
     recent_3 = hist[-3:]
     prior_ice = bool(
         recent_3 and (
             min((_num(m.get("up_coverage_pct"), 50.0) or 50.0) for m in recent_3) <= 28.0
-            or max(int(m.get("limit_down_count") or 0) for m in recent_3) >= 30
+            or max(
+                int(m["non_st_limit_down_count"]) if m.get("non_st_limit_down_count") is not None else int(m.get("limit_down_count") or 0)
+                for m in recent_3
+            ) >= 30
         )
     )
     icepoint_repair = bool(
-        prior_ice and prev_up is not None
+        not extreme_stop
+        and prior_ice
+        and prev_up is not None
         and (up_pct >= prev_up + 10.0 or up_pct >= 45.0)
         and zt_cnt >= prev_zt
-        and dt_cnt <= prev_dt
+        and non_st_dt <= prev_dt
     )
 
+    active_mls = [m for m in mainlines if str(m.get("stage") or "") in {"START", "FERMENT"}]
+    has_active_ml = bool(active_mls) and not rotation_chaos
+    ml_names = "、".join(str(m.get("name") or "") for m in active_mls[:3])
+    flat_vol_day1 = bool(sent.get("flat_vol_rebound_day1"))
+
     reasons: list[str] = list(sent.get("reasons") or [])
+    style_reasons: dict[str, str] = {}
+
     if extreme_stop:
+        light = "RED"
+        no_trade = True
         action_level = "WATCH_ONLY"
-        action_label = "只观察（连续极端弱市）"
+        action_label = "停手空仓"
         pos_cap, single_cap = 0, 0
         is_defensive = True
-        reasons.append(f"连续多日极端跌停/普跌（跌停{prev_dt}→{dt_cnt}家），暂缓新开仓仅观察")
-    elif icepoint_repair:
-        action_level = "TRIAL_REPAIR"
-        action_label = "冰点修复试错"
-        pos_cap, single_cap = 30, 10
-        is_defensive = False
-        reasons.append(f"冰点后首日修复（红盘{prev_up:.1f}%→{up_pct:.1f}%、涨停{prev_zt}→{zt_cnt}、跌停{prev_dt}→{dt_cnt}），提高试错优先级")
-    elif cycle in {"EBB", "ICE"}:
+        allowed_lanes: list[str] = []
+        headline = f"【停手空仓】{'；'.join(red_reasons[:2])}｜全部新开仓已冻结（总仓 0%）"
+        gate_reasons = list(red_reasons)
+        reasons.extend(red_reasons)
+        for lk in ALL_LANES:
+            style_reasons[lk] = "冻结（RED 停手空仓：全部新开仓禁止）"
+    elif cycle == "EBB":
+        light = "YELLOW"
+        no_trade = False
         action_level = "LIGHT_TRIAL"
-        action_label = "轻仓试错（防守）"
+        action_label = "退潮防守（仅逆势抗跌低吸）"
         pos_cap, single_cap = 15, 5
         is_defensive = True
-        reasons.append("防守弱市照常出票，收紧追高阈值，总仓位≤15%、单票≤5%")
+        allowed_lanes = ["swing"]
+        auc_note = ""
+        if auction_snapshot is not None:
+            auc_up = _num(auction_snapshot.get("auction_up_pct"))
+            auc_dt = int(auction_snapshot.get("auction_limit_down_count") or 0)
+            if (auc_up is not None and auc_up < 35.0) or auc_dt >= 15:
+                auc_note = f"（竞价红盘 {auc_up if auc_up is not None else '-'}%、跌停开盘 {auc_dt} 家）"
+        headline = f"【退潮防守】仅看逆势抗跌低吸，不追高短线{auc_note}｜总仓上限 ≤15%（单票 ≤5%）"
+        gate_reasons = [f"情绪处于退潮防守期（EBB）：仅看逆势抗跌低吸，不追高短线{auc_note}"]
+        reasons.append("退潮防守：仅开放波段逆势抗跌低吸，总仓≤15%、单票≤5%，短线/主升/主线冻结")
+        style_reasons = {
+            "swing": "退潮防守期唯一开放：逆势抗跌+资金承接低吸（总仓≤15%/单票≤5%）",
+            "short_term": "冻结（EBB 退潮防守期禁追高短线）",
+            "main_wave": "冻结（EBB 退潮防守期暂停主升追涨）",
+            "mainline": "冻结（EBB 退潮防守期暂停主线接力）",
+        }
+    elif cycle == "ICE":
+        light = "YELLOW"
+        no_trade = False
+        action_level = "LIGHT_TRIAL"
+        action_label = "冰点试错（仅首启低吸）"
+        pos_cap, single_cap = 20, 5
+        is_defensive = True
+        allowed_lanes = ["swing"]
+        headline = "【冰点试错】极端冰点仅开放冰点首启低吸，严禁追高｜总仓上限 ≤20%（单票 ≤5%）"
+        gate_reasons = ["极端冰点期（ICE）：仅开放冰点首启低吸，总仓≤20%"]
+        reasons.append("冰点试错：仅开放冰点首启低吸（swing），总仓≤20%，严禁追高")
+        style_reasons = {
+            "swing": "极端冰点期开放：冰点首启低吸试错（总仓≤20%/单票≤5%）",
+            "short_term": "冻结（ICE 极端冰点期禁追高连板）",
+            "main_wave": "冻结（ICE 极端冰点期暂停主升追涨）",
+            "mainline": "冻结（ICE 极端冰点期等待主线承接确认）",
+        }
     elif cycle == "CLIMAX":
+        light = "YELLOW"
+        no_trade = False
         action_level = "TRIAL"
-        action_label = "谨慎试错（高潮分化）"
-        pos_cap, single_cap = 35, 10
+        action_label = "高潮防分化（核心分歧低吸与兑现）"
+        pos_cap, single_cap = 30, 10
         is_defensive = False
-    else:
+        allowed_lanes = ["swing", "mainline"] if has_active_ml else ["swing"]
+        headline = "【高潮防分化】禁追高后排跟风，只做核心分歧低吸与兑现｜总仓上限 ≤30%（单票 ≤10%）"
+        gate_reasons = ["高潮分化期（CLIMAX）：禁追高后排跟风，只做核心分歧低吸与兑现"]
+        reasons.append("高潮防分化：冻结短线/主升浪追高，仅做核心分歧低吸与持仓兑现，总仓≤30%")
+        style_reasons = {
+            "swing": "高潮分化期开放：缩量回踩与核心分歧低吸",
+            "mainline": f"高潮分化期开放核心主线分歧低吸（{ml_names}）" if has_active_ml else "冻结（当前无持续活跃主线）",
+            "short_term": "冻结（CLIMAX 高潮防分化，禁追高后排跟风）",
+            "main_wave": "冻结（CLIMAX 高潮防分化，禁高位追涨）",
+        }
+    elif cycle == "FERMENT":
+        light = "GREEN"
+        no_trade = False
         action_level = "EXECUTABLE"
-        action_label = "可执行"
-        pos_cap = int(sent.get("position_cap_pct") or 60)
-        single_cap = 15 if pos_cap >= 60 else 10
+        action_label = "主升进攻"
+        pos_cap = 70 if (amt_chg >= 5.0 and len(active_mls) >= 2) else 60
+        single_cap = 15
         is_defensive = False
+        allowed_lanes = list(ALL_LANES)
+        ml_desc = f"主线 {len(active_mls)} 条清晰（{ml_names}）" if active_mls else "赚钱效应延续"
+        headline = f"【主升进攻】{sent.get('label', '发酵主升期')} · {ml_desc} · 四赛道全开｜总仓上限 ≤{pos_cap}%"
+        gate_reasons = [f"主升发酵期（FERMENT）：{ml_desc}，全四赛道开放"]
+        style_reasons = {
+            "short_term": "主升发酵期开放：情绪龙头与强势接力",
+            "swing": "主升发酵期开放：趋势回踩低吸",
+            "main_wave": "主升发酵期开放：多头主升趋势",
+            "mainline": f"主升发酵期开放：Top-3 主线核心（{ml_names}）" if ml_names else "主升发酵期开放：主线核心跟踪",
+        }
+    else:  # START
+        allowed_lanes = ["short_term", "mainline", "swing"] if has_active_ml else ["short_term", "swing"]
+        if flat_vol_day1:
+            light = "GREEN"
+            no_trade = False
+            action_level = "TRIAL_REPAIR"
+            action_label = "启动修复（平量普反首日·待次日补量承接确认）"
+            pos_cap, single_cap = 30, 10
+            is_defensive = False
+            headline = f"【启动修复·平量首日】平量普反首日·待次日补量承接确认｜总仓上限 ≤30%（单票 ≤10%）"
+            gate_reasons = ["启动修复期（START）：平量普反首日·待次日补量承接确认，总仓收紧至≤30%"]
+            if not any("平量普反首日" in r for r in reasons):
+                reasons.append("平量普反首日·待次日补量承接确认（建议总仓收紧至≤30%）")
+        elif icepoint_repair:
+            light = "GREEN" if has_active_ml else "YELLOW"
+            no_trade = False
+            action_level = "TRIAL_REPAIR"
+            action_label = "冰点修复试错"
+            pos_cap, single_cap = 30, 10
+            is_defensive = False
+            headline = f"【启动修复·冰点首启】冰点后首日修复试错｜总仓上限 ≤30%（单票 ≤10%）"
+            gate_reasons = [f"冰点后首日修复（红盘{prev_up:.1f}%→{up_pct:.1f}%、涨停{prev_zt}→{zt_cnt}）"]
+            reasons.append(f"冰点后首日修复（红盘{prev_up:.1f}%→{up_pct:.1f}%、涨停{prev_zt}→{zt_cnt}、非ST跌停{prev_dt}→{non_st_dt}），提高试错优先级")
+        else:
+            light = "GREEN"
+            no_trade = False
+            action_level = "EXECUTABLE"
+            action_label = "启动修复（放量确认）"
+            pos_cap, single_cap = 40, 10
+            is_defensive = False
+            ml_txt = f"主线 {len(active_mls)} 条" if active_mls else "波段+短线修复"
+            headline = f"【启动修复】情绪转暖放量确认 · {ml_txt} · 开放短线/主线/波段｜总仓上限 ≤40%"
+            gate_reasons = [f"启动修复期（START）放量确认：{ml_txt}，总仓上限 ≤40%"]
+        style_reasons = {
+            "short_term": "启动修复期开放：先锋情绪与量价首启试错",
+            "mainline": f"启动修复期开放：Top-3 主线核心（{ml_names}）" if has_active_ml else "冻结（当前无确立 Top-3 主线）",
+            "swing": "启动修复期开放：回踩承接低吸",
+            "main_wave": "冻结（START 启动首阶段待主升发酵确认后再开放主升浪）",
+        }
 
-    if external_gate:
-        worst_ext = _num(external_gate.get("worst_change_pct"))
-        if (worst_ext is not None and worst_ext <= -2.5) or bool(external_gate.get("major_bearish_event")):
-            pos_cap = min(pos_cap, 15)
-            single_cap = min(single_cap, 5)
-            if action_level == "EXECUTABLE":
-                action_level = "TRIAL"
-                action_label = "谨慎试错（外盘冲击降级）"
-            reasons.append(f"外盘冲击（{external_gate.get('worst_name') or '外盘'} {worst_ext}%），下调仓位上限至≤{pos_cap}%")
+    frozen_lanes = [lk for lk in ALL_LANES if lk not in allowed_lanes]
+    active_styles = list(allowed_lanes)
+    dormant_styles = list(frozen_lanes)
 
-    return {
+    no_trade_gate = {
+        "light": light,
+        "no_trade": no_trade,
+        "headline": headline,
+        "reasons": gate_reasons,
+        "position_cap_pct": pos_cap,
+        "single_stock_cap_pct": single_cap,
+        "allowed_lanes": list(allowed_lanes),
+        "frozen_lanes": list(frozen_lanes),
+    }
+    action_policy = {
         "action_level": action_level,
         "action_label": action_label,
+        "light": light,
+        "no_trade": no_trade,
         "position_cap_pct": pos_cap,
         "single_stock_cap_pct": single_cap,
         "cycle": cycle,
@@ -266,8 +463,52 @@ def evaluate_recommend_action_policy(
         "is_defensive": is_defensive,
         "icepoint_repair": icepoint_repair,
         "extreme_stop": extreme_stop,
+        "flat_vol_rebound_day1": flat_vol_day1,
+        "allowed_lanes": list(allowed_lanes),
+        "frozen_lanes": list(frozen_lanes),
+        "active_styles": active_styles,
+        "dormant_styles": dormant_styles,
+        "style_reasons": style_reasons,
         "reasons": reasons,
     }
+    active_styles_info = {
+        "active_styles": active_styles,
+        "dormant_styles": dormant_styles,
+        "frozen_lanes": list(frozen_lanes),
+        "reasons": style_reasons,
+    }
+    return {
+        "sentiment": sent,
+        "no_trade_gate": no_trade_gate,
+        "action_policy": action_policy,
+        "active_styles": active_styles_info,
+    }
+
+
+def evaluate_recommend_action_policy(
+    metrics: Mapping[str, Any],
+    *,
+    sentiment: Mapping[str, Any] | None = None,
+    previous_truth: Mapping[str, Any] | None = None,
+    recent_metrics: Sequence[Mapping[str, Any]] = (),
+    external_gate: Mapping[str, Any] | None = None,
+    mainlines: Sequence[Mapping[str, Any]] = (),
+    auction_snapshot: Mapping[str, Any] | None = None,
+    intraday_snapshot: Mapping[str, Any] | None = None,
+    style_switch_facts: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Single-place market action level & position cap derived from the unified truth table."""
+    return derive_unified_market_decision(
+        metrics,
+        sentiment=sentiment,
+        mainlines=mainlines,
+        previous_truth=previous_truth,
+        recent_metrics=recent_metrics,
+        external_gate=external_gate,
+        auction_snapshot=auction_snapshot,
+        intraday_snapshot=intraday_snapshot,
+        style_switch_facts=style_switch_facts,
+    )["action_policy"]
 
 
 def evaluate_active_styles(
@@ -278,129 +519,29 @@ def evaluate_active_styles(
     action_policy: Mapping[str, Any] | None = None,
     style_switch_facts: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Market-first style activation (1-3 active styles; invalid styles dormant = 0 picks).
-
-    Decides strictly from recent 3-5 session money-making reality rather than rigid quotas:
-      - short_term: 3d max_boards >= 3 & positive ZT next-day premium, OR icepoint first repair
-      - mainline: >=1 active/confirmed Top-3 mainline (not rotation chaos)
-      - main_wave: non-defensive START/FERMENT/CLIMAX with expanding bull trend or active mainline
-      - swing: defensive (ICE/EBB), CLIMAX divergence, shrink/differentiation, or safe fallback
-    """
-    pol = dict(action_policy or evaluate_recommend_action_policy(metrics, recent_metrics=recent_metrics))
-    facts = dict(style_switch_facts or {})
-    cycle = str(pol.get("cycle") or "EBB").upper()
-    is_def = bool(pol.get("is_defensive"))
-    ice_rep = bool(pol.get("icepoint_repair"))
-    ext_stop = bool(pol.get("extreme_stop"))
-    rotation_chaos = bool(facts.get("rotation_chaos"))
-    huddle_collapse = bool(facts.get("huddle_collapse"))
-
-    hist = [dict(m) for m in recent_metrics if isinstance(m, Mapping)]
-    win3 = (hist[-2:] + [dict(metrics)]) if hist else [dict(metrics)]
-    recent_boards = max(int(m.get("max_boards") or 0) for m in win3)
-    zt_prems = [float(m["prev_zt_avg_chg_pct"]) for m in win3 if m.get("prev_zt_avg_chg_pct") is not None]
-    avg_zt_prem = (sum(zt_prems) / len(zt_prems)) if zt_prems else None
-    today_zt_prem = _num(metrics.get("prev_zt_avg_chg_pct"))
-    up_pct = _num(metrics.get("up_coverage_pct"), 50.0) or 0.0
-    amt_chg = _num(metrics.get("amount_change_pct"), 0.0) or 0.0
-    zt_cnt = int(metrics.get("limit_up_count") or 0)
-    bull_ratio = _num(metrics.get("bull_trend_ratio_pct"), 0.0) or 0.0
-    prev_bull = [float(_num(m.get("bull_trend_ratio_pct"), 0.0) or 0.0) for m in hist[-3:] if m.get("bull_trend_ratio_pct") is not None]
-    bull_expanding = bool(bull_ratio >= 38.0 or (prev_bull and bull_ratio > (sum(prev_bull) / len(prev_bull)) + 1.5))
-
-    active_mls = [m for m in mainlines if str(m.get("stage") or "") in {"START", "FERMENT"}]
-    has_active_ml = bool(active_mls) and not rotation_chaos
-
-    if ext_stop:
+    """Return active/dormant styles strictly governed by the unified truth table and frozen_lanes."""
+    if isinstance(action_policy, Mapping) and "frozen_lanes" in action_policy and "active_styles" in action_policy:
+        frozen = set(str(s) for s in (action_policy.get("frozen_lanes") or []))
+        active = [str(s) for s in (action_policy.get("active_styles") or []) if str(s) in ALL_LANES and str(s) not in frozen]
+        if bool(action_policy.get("no_trade")) or str(action_policy.get("action_level") or "") == "WATCH_ONLY":
+            active = []
+        dormant = [s for s in ALL_LANES if s not in active]
         return {
-            "active_styles": ["swing"],
-            "dormant_styles": ["short_term", "main_wave", "mainline"],
-            "reasons": {
-                "swing": "连续极端弱市，仅保留防守抗跌观察名单（仓位 0%）",
-                "short_term": "休眠（连续极端弱市）",
-                "main_wave": "休眠（连续极端弱市）",
-                "mainline": "休眠（连续极端弱市）",
-            },
+            "active_styles": active,
+            "dormant_styles": dormant,
+            "frozen_lanes": sorted(frozen),
+            "reasons": dict(action_policy.get("style_reasons") or {}),
         }
-
-    active: list[str] = []
-    reasons: dict[str, str] = {}
-
-    # 1. Short-term sentiment style
-    st_ok = bool(
-        ice_rep
-        or (
-            recent_boards >= 3
-            and (
-                (today_zt_prem is not None and today_zt_prem > 0.0)
-                or (avg_zt_prem is not None and avg_zt_prem > 0.5)
-            )
-            and (not is_def or (today_zt_prem is not None and today_zt_prem >= 1.0))
-        )
-        or (
-            cycle in {"START", "FERMENT"}
-            and zt_cnt >= 50
-            and (today_zt_prem is None or today_zt_prem >= 0.0)
-        )
-    )
-    if st_ok:
-        active.append("short_term")
-        reasons["short_term"] = (
-            "冰点首日修复激活短线情绪试错" if ice_rep
-            else f"近3日连板高度{recent_boards}板且昨涨停溢价为正({today_zt_prem if today_zt_prem is not None else 0.0:+.2f}%)"
-        )
-    else:
-        reasons["short_term"] = f"休眠（连板{recent_boards}板 / 昨涨停溢价{today_zt_prem if today_zt_prem is not None else 0.0:+.2f}% / {cycle}）"
-
-    # 2. Mainline style (strictly requires real non-chaos Top-3 mainline)
-    if has_active_ml and not (cycle == "ICE" and not ice_rep):
-        active.append("mainline")
-        ml_names = "、".join(str(m.get("name") or "") for m in active_mls[:3])
-        reasons["mainline"] = f"Top-3 主线延续走强（{ml_names}）"
-    else:
-        reasons["mainline"] = "休眠（电风扇轮动/当前无持续确立主线）" if rotation_chaos else "休眠（当前无持续 Top-3 主线）"
-
-    # 3. Main-wave trend style
-    mw_ok = bool(
-        not is_def
-        and cycle in {"START", "FERMENT", "CLIMAX"}
-        and (bull_expanding or has_active_ml)
-    )
-    if mw_ok:
-        active.append("main_wave")
-        reasons["main_wave"] = f"多头趋势扩张（占比 {bull_ratio:.1f}%），主升趋势风格有效"
-    else:
-        reasons["main_wave"] = f"休眠（{cycle} 防守或趋势股未扩张）"
-
-    # 4. Defensive / low-buy swing style
-    sw_ok = bool(
-        is_def
-        or cycle == "CLIMAX"
-        or rotation_chaos
-        or huddle_collapse
-        or up_pct < 55.0
-        or amt_chg < -3.0
-        or not active
-    )
-    if sw_ok and len(active) < 3:
-        active.append("swing")
-        reasons["swing"] = (
-            "防守弱市激活逆势抗跌+资金承接低吸风格" if is_def
-            else ("抱团瓦解/分化市激活低位回踩低吸风格" if huddle_collapse else "缩量/分化市激活波段回踩低吸风格")
-        )
-    elif sw_ok and is_def:
-        active = ["swing"] + [s for s in active if s != "swing"][:2]
-        reasons["swing"] = "防守弱市优先激活逆势抗跌+资金承接低吸风格"
-    else:
-        reasons["swing"] = "休眠（强势主升/情绪市优先进攻风格）"
-
-    active = active[:3]
-    dormant = [s for s in ("short_term", "swing", "main_wave", "mainline") if s not in active]
-    return {
-        "active_styles": active,
-        "dormant_styles": dormant,
-        "reasons": reasons,
-    }
+    sent = {"cycle": str((action_policy or {}).get("cycle") or "")} if (action_policy and action_policy.get("cycle")) else None
+    if sent and (action_policy or {}).get("flat_vol_rebound_day1"):
+        sent["flat_vol_rebound_day1"] = True
+    return derive_unified_market_decision(
+        metrics,
+        sentiment=sent,
+        mainlines=mainlines,
+        recent_metrics=recent_metrics,
+        style_switch_facts=style_switch_facts,
+    )["active_styles"]
 
 
 def _now_shanghai() -> datetime:
@@ -883,11 +1024,16 @@ def classify_sentiment_cycle(
     previous_truth: Mapping[str, Any] | None = None,
     mainline_count: int = 0,
 ) -> dict[str, Any]:
-    """Classify the unified 5-state sentiment cycle with anti-whipsaw hysteresis."""
+    """Classify the unified 5-state sentiment cycle with non-ST limit-down & anti-whipsaw hysteresis."""
     up_pct = _num(metrics.get("up_coverage_pct"), 50.0) or 0.0
     med_pct = _num(metrics.get("return_median_pct"), 0.0) or 0.0
     zt_cnt = int(metrics.get("limit_up_count") or 0)
     dt_cnt = int(metrics.get("limit_down_count") or 0)
+    non_st_dt = (
+        int(metrics["non_st_limit_down_count"])
+        if metrics.get("non_st_limit_down_count") is not None
+        else dt_cnt
+    )
     max_boards = int(metrics.get("max_boards") or 0)
     broken_rate = _num(metrics.get("broken_rate_pct"), 25.0) or 0.0
     prev_zt_chg = _num(metrics.get("prev_zt_avg_chg_pct"))
@@ -898,10 +1044,10 @@ def classify_sentiment_cycle(
     prev_repair_days = int((previous_truth or {}).get("sentiment", {}).get("repair_streak") or 0)
     reasons: list[str] = []
 
-    # 1. Raw candidate cycle
-    if up_pct < 20.0 or (max_boards <= 2 and dt_cnt >= 20):
+    # 1. Raw candidate cycle (uses non-ST limit-down count so ST/delisting tails don't distort sentiment)
+    if up_pct < 20.0 or (max_boards <= 2 and non_st_dt >= 20):
         candidate = "ICE"
-        reasons.append(f"上涨占比 {up_pct:.1f}% / 跌停 {dt_cnt} 家 / 连板高度 {max_boards}，处于冰点")
+        reasons.append(f"上涨占比 {up_pct:.1f}% / 非ST跌停 {non_st_dt} 家（含ST共 {dt_cnt} 家）/ 连板高度 {max_boards}，处于冰点")
     elif (
         med_pct <= -3.5
         or (up_pct < 35.0 and prev_up_pct is not None and prev_up_pct < 35.0)
@@ -939,18 +1085,23 @@ def classify_sentiment_cycle(
         candidate = "START"
         reasons.append(f"温和修复（上涨 {up_pct:.1f}%、中位 {med_pct:+.2f}%）")
 
-    # 2. Anti-whipsaw hysteresis: leaving EBB requires 1 strong repair (>=60% & low limit-down)
-    # or 2 consecutive mild repair days.
+    # 2. Anti-whipsaw hysteresis: leaving EBB requires 1 strong repair (non-ST DT < 15 OR ZT >= 3x DT)
+    # or 2 consecutive mild repair days (non-ST DT < 20).
     cycle = candidate
     repair_streak = 0
     hysteresis_note = ""
     if prev_cycle == "EBB" and candidate in {"START", "FERMENT"}:
-        strong_repair = up_pct >= 60.0 and dt_cnt < 15 and med_pct > 0.5
-        mild_repair = up_pct >= 48.0 and med_pct >= 0.0 and dt_cnt < 20
+        strong_repair = (
+            up_pct >= 60.0
+            and med_pct > 0.5
+            and (non_st_dt < 15 or zt_cnt >= 3 * max(dt_cnt, 1))
+        )
+        mild_repair = up_pct >= 48.0 and med_pct >= 0.0 and non_st_dt < 20
         if strong_repair:
             cycle = "START"
             repair_streak = prev_repair_days + 1
-            hysteresis_note = "强修复确认脱离退潮"
+            hysteresis_note = f"强修复确认脱离退潮（上涨{up_pct:.1f}%、涨停{zt_cnt}/非ST跌停{non_st_dt}）"
+            reasons.append(hysteresis_note)
         elif mild_repair:
             repair_streak = prev_repair_days + 1
             if repair_streak >= 2:
@@ -967,13 +1118,26 @@ def classify_sentiment_cycle(
     elif candidate in {"START", "FERMENT"}:
         repair_streak = prev_repair_days + 1
 
-    meta = CYCLE_META[cycle]
+    meta = dict(CYCLE_META[cycle])
+    flat_vol_rebound_day1 = bool(
+        cycle == "START"
+        and up_pct >= 65.0
+        and amt_chg < 8.0
+        and (prev_cycle != "START" or repair_streak <= 1)
+    )
+    if flat_vol_rebound_day1:
+        meta["label"] = "启动修复期（平量普反首日·待次日补量承接确认）"
+        meta["position_cap_pct"] = 30
+        meta["advice"] = "平量普反首日·待次日补量承接确认，建议总仓收紧至≤30%（开放短线/主线/波段）"
+        reasons.append("平量普反首日·待次日补量承接确认（成交额变动 %.1f%% < 8%%，建议总仓收紧至 30%%）" % amt_chg)
+
     return {
         "cycle": cycle,
         "candidate_cycle": candidate,
         "label": meta["label"],
         "position_cap_pct": meta["position_cap_pct"],
         "advice": meta["advice"],
+        "flat_vol_rebound_day1": flat_vol_rebound_day1,
         "repair_streak": repair_streak,
         "hysteresis_note": hysteresis_note,
         "reasons": reasons,
@@ -981,7 +1145,7 @@ def classify_sentiment_cycle(
 
 
 # ---------------------------------------------------------------------------
-# Unified "今日不宜出手" No-Trade Gate
+# Unified Traffic Light Gate (derived strictly from derive_unified_market_decision)
 # ---------------------------------------------------------------------------
 
 def evaluate_no_trade_gate(
@@ -992,84 +1156,20 @@ def evaluate_no_trade_gate(
     external_gate: Mapping[str, Any] | None = None,
     auction_snapshot: Mapping[str, Any] | None = None,
     intraday_snapshot: Mapping[str, Any] | None = None,
+    recent_metrics: Sequence[Mapping[str, Any]] = (),
+    style_switch_facts: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Evaluate the single authoritative RED/YELLOW/GREEN action light."""
-    cycle = str(sentiment.get("cycle") or "EBB")
-    up_pct = _num(metrics.get("up_coverage_pct"), 50.0) or 0.0
-    med_pct = _num(metrics.get("return_median_pct"), 0.0) or 0.0
-    neg_streak = int(metrics.get("negative_median_streak") or 0)
-    down_pct = 100.0 - up_pct
-
-    reasons: list[str] = []
-
-    # Rule 1: EBB cycle without strong 09:26 auction repair
-    if cycle == "EBB":
-        auc_up = _num((auction_snapshot or {}).get("auction_up_pct"))
-        auc_dt = int((auction_snapshot or {}).get("auction_limit_down_count") or 0)
-        if auction_snapshot is None:
-            reasons.append("情绪处于退潮防守期（EBB）")
-        elif (auc_up is not None and auc_up < 35.0) or auc_dt >= 15:
-            reasons.append(f"退潮期且竞价未修复（竞价红盘 {auc_up if auc_up is not None else '-'}%、跌停开盘 {auc_dt} 家）")
-        elif auc_up is None or auc_up < 55.0:
-            reasons.append("退潮期且竞价无强修复")
-
-    # Rule 2: Extreme single-day selloff or overseas black swan
-    if med_pct <= -3.0 or down_pct >= 80.0:
-        reasons.append(f"单日极端普跌（中位 {med_pct:+.2f}%、下跌家数占比 {down_pct:.1f}%）")
-    if external_gate:
-        worst_ext = _num(external_gate.get("worst_change_pct"))
-        if worst_ext is not None and worst_ext <= -2.5:
-            reasons.append(f"外盘重大冲击（{external_gate.get('worst_name') or 'A50/纳指'} {worst_ext:+.2f}%）")
-        if bool(external_gate.get("major_bearish_event")):
-            reasons.append("触发重大利空事件门禁")
-
-    # Rule 3: Intraday avalanche
-    if intraday_snapshot:
-        drop_from_open = _num(intraday_snapshot.get("up_pct_drop_from_open"), 0.0) or 0.0
-        down_cnt = int(intraday_snapshot.get("down_count") or 0)
-        if drop_from_open > 25.0 and down_cnt > 4000:
-            reasons.append(f"盘中情绪雪崩（红盘率回落 {drop_from_open:.1f}pct、下跌 {down_cnt} 家）")
-
-    # Rule 4: No valid mainline + 3 consecutive negative median days
-    active_mainlines = [m for m in mainlines if m.get("stage") in {"START", "FERMENT"}]
-    if not active_mainlines and neg_streak >= 3:
-        reasons.append(f"无明确主线且连续 {neg_streak} 日全市场中位收益为负（电风扇阴跌市）")
-
-    if reasons:
-        return {
-            "light": "RED",
-            "no_trade": True,
-            "headline": f"【今日不宜出手】{'；'.join(reasons[:2])}｜短线与主升浪新开仓已冻结",
-            "reasons": reasons,
-            "position_cap_pct": 10,
-            "frozen_lanes": ["short_term", "main_wave", "mainline"],
-        }
-
-    if cycle in {"ICE", "CLIMAX"} or not active_mainlines:
-        warn_reasons: list[str] = []
-        if cycle == "ICE":
-            warn_reasons.append("冰点期仅限轻仓试错，禁止追高")
-        elif cycle == "CLIMAX":
-            warn_reasons.append("高潮分化期禁止追高，只做核心分歧低吸与兑现")
-        if not active_mainlines:
-            warn_reasons.append("当前无持续主线，以波段低吸为主")
-        return {
-            "light": "YELLOW",
-            "no_trade": False,
-            "headline": f"【谨慎控仓】{'；'.join(warn_reasons)}",
-            "reasons": warn_reasons,
-            "position_cap_pct": min(40, int(sentiment.get("position_cap_pct") or 40)),
-            "frozen_lanes": ["short_term"] if cycle == "CLIMAX" else [],
-        }
-
-    return {
-        "light": "GREEN",
-        "no_trade": False,
-        "headline": f"【可按纪律出手】{sentiment.get('label')} · 主线 {len(active_mainlines)} 条清晰 · 总仓位上限 ≤{sentiment.get('position_cap_pct')}%",
-        "reasons": [f"情绪{sentiment.get('label')}且存在 {len(active_mainlines)} 条活跃主线"],
-        "position_cap_pct": int(sentiment.get("position_cap_pct") or 60),
-        "frozen_lanes": [],
-    }
+    """Evaluate the single authoritative RED/YELLOW/GREEN action light from the unified truth table."""
+    return derive_unified_market_decision(
+        metrics,
+        sentiment=sentiment,
+        mainlines=mainlines,
+        recent_metrics=recent_metrics,
+        external_gate=external_gate,
+        auction_snapshot=auction_snapshot,
+        intraday_snapshot=intraday_snapshot,
+        style_switch_facts=style_switch_facts,
+    )["no_trade_gate"]
 
 
 # ---------------------------------------------------------------------------
@@ -1281,8 +1381,10 @@ def collect_market_metrics(engine: Engine, trade_date: str) -> dict[str, Any]:
         for tbl in ("si_all_code", "sm_stock_snapshot"):
             try:
                 for sc_n, nm_n in conn.execute(text(f"SELECT stock_code, short_name FROM {tbl}")).fetchall():
-                    if sc_n and nm_n and str(sc_n) not in name_map:
-                        name_map[str(sc_n)] = str(nm_n)
+                    if sc_n and nm_n:
+                        cs_n = str(sc_n).strip().zfill(6)
+                        if cs_n not in name_map:
+                            name_map[cs_n] = str(nm_n)
             except Exception:
                 continue
 
@@ -1301,13 +1403,15 @@ def collect_market_metrics(engine: Engine, trade_date: str) -> dict[str, Any]:
 
         chgs: list[float] = []
         up_cnt = down_cnt = flat_cnt = zt_cnt = dt_cnt = touch_zt = 0
+        non_st_zt_cnt = non_st_dt_cnt = 0
         total_amt = 0.0
         zt_codes_today: list[str] = []
         for code, op, hi, lo, cl, pre, pct, amt in day_rows:
-            code_s = str(code)
+            code_s = str(code).strip().zfill(6)
             if not code_s.startswith(("00", "30", "60", "68")):
                 continue
             short_name = name_map.get(code_s, "")
+            is_st = _is_st_or_delist(short_name)
             p = _num(pct, 0.0) or 0.0
             chgs.append(p)
             total_amt += float(amt or 0.0)
@@ -1322,11 +1426,15 @@ def collect_market_metrics(engine: Engine, trade_date: str) -> dict[str, Any]:
             hi_f = float(hi or 0.0)
             if p >= lim_thr:
                 zt_cnt += 1
+                if not is_st:
+                    non_st_zt_cnt += 1
                 zt_codes_today.append(code_s)
             elif pre_f > 0 and ((hi_f / pre_f - 1.0) * 100.0) >= lim_thr:
                 touch_zt += 1
             if p <= -lim_thr:
                 dt_cnt += 1
+                if not is_st:
+                    non_st_dt_cnt += 1
 
         total_cnt = len(chgs)
         up_pct = (up_cnt * 100.0 / total_cnt) if total_cnt else 0.0
@@ -1464,6 +1572,8 @@ def collect_market_metrics(engine: Engine, trade_date: str) -> dict[str, Any]:
         "return_median_pct": _round2(med_pct),
         "limit_up_count": zt_cnt,
         "limit_down_count": dt_cnt,
+        "non_st_limit_up_count": non_st_zt_cnt,
+        "non_st_limit_down_count": non_st_dt_cnt,
         "broken_board_count": broken_cnt,
         "broken_rate_pct": _round2(broken_rate),
         "max_boards": max_boards,
@@ -2012,40 +2122,32 @@ def build_market_truth_snapshot(
     )
     sentiment = classify_sentiment_cycle(metrics, previous_truth=previous_truth, mainline_count=len(mainlines))
     ext_gate = _load_external_gate_summary(engine)
-    no_trade_gate = evaluate_no_trade_gate(
-        sentiment=sentiment,
-        metrics=metrics,
-        mainlines=mainlines,
-        external_gate=ext_gate,
-        auction_snapshot=auction_snapshot,
-        intraday_snapshot=intraday_snapshot,
-    )
-    action_policy = evaluate_recommend_action_policy(
+    decision = derive_unified_market_decision(
         metrics,
         sentiment=sentiment,
+        mainlines=mainlines,
         previous_truth=previous_truth,
         recent_metrics=recent_metrics,
         external_gate=ext_gate,
-    )
-    active_styles_info = evaluate_active_styles(
-        metrics,
-        recent_metrics=recent_metrics,
-        mainlines=mainlines,
-        action_policy=action_policy,
+        auction_snapshot=auction_snapshot,
+        intraday_snapshot=intraday_snapshot,
         style_switch_facts=style_switch_facts,
     )
-    action_policy["active_styles"] = active_styles_info["active_styles"]
-    action_policy["dormant_styles"] = active_styles_info["dormant_styles"]
-    action_policy["style_reasons"] = active_styles_info["reasons"]
+    no_trade_gate = decision["no_trade_gate"]
+    action_policy = decision["action_policy"]
+    active_styles_info = decision["active_styles"]
     action_policy["rotation_chaos"] = bool(style_switch_facts.get("rotation_chaos"))
     action_policy["huddle_collapse"] = bool(style_switch_facts.get("huddle_collapse"))
     action_policy["market_median_pct"] = _num(metrics.get("return_median_pct"), 0.0) or 0.0
 
     observed_at = _now_shanghai().strftime("%Y-%m-%d %H:%M:%S")
+    applicable_td = resolve_next_trade_date(engine, td)
     core_payload = {
         "schema": SCHEMA,
         "status": "READY",
         "trade_date": td,
+        "close_trade_date": td,
+        "applicable_trade_date": applicable_td,
         "observed_at": observed_at,
         "metrics": metrics,
         "market_mood_score": action_policy["market_mood_score"],
@@ -2063,7 +2165,9 @@ def build_market_truth_snapshot(
             "trade_date": td,
             "sentiment": sentiment["cycle"],
             "light": no_trade_gate["light"],
+            "position_cap_pct": no_trade_gate["position_cap_pct"],
             "active_styles": active_styles_info["active_styles"],
+            "frozen_lanes": no_trade_gate["frozen_lanes"],
             "rotation_chaos": bool(style_switch_facts.get("rotation_chaos")),
             "huddle_collapse": bool(style_switch_facts.get("huddle_collapse")),
             "mainlines": [(m["concept_code"], m["stage"]) for m in mainlines],
@@ -2074,7 +2178,8 @@ def build_market_truth_snapshot(
         by_date[td] = core_payload
         trimmed = {k: by_date[k] for k in sorted(by_date)[-MAX_HISTORY_DAYS:]}
         _kv_write(engine, TRUTH_DAILY_KEY, {"schema": SCHEMA, "updated_at": observed_at, "by_date": trimmed})
-        _kv_write(engine, TRUTH_LATEST_KEY, core_payload)
+        if not trimmed or td >= max(trimmed):
+            _kv_write(engine, TRUTH_LATEST_KEY, core_payload)
 
     return core_payload
 
@@ -2099,20 +2204,29 @@ def load_market_truth(engine: Engine, trade_date: str | None = None, *, auto_bui
     if req_d and (req_d > today_str or (req_d == today_str and before_close)):
         req_d = ""  # Fall back to latest valid closed session instead of unclosed today
 
+    def _hydrate_dates(doc: dict[str, Any]) -> dict[str, Any]:
+        td_v = str(doc.get("trade_date") or "")[:10]
+        if td_v:
+            if not doc.get("close_trade_date"):
+                doc["close_trade_date"] = td_v
+            if not doc.get("applicable_trade_date"):
+                doc["applicable_trade_date"] = resolve_next_trade_date(engine, td_v)
+        return doc
+
     if not req_d:
         latest = _kv_read(engine, TRUTH_LATEST_KEY)
         if _is_valid_closed_entry(latest):
-            return latest
+            return _hydrate_dates(latest)
         hist = _kv_read(engine, TRUTH_DAILY_KEY) or {}
         by_date = hist.get("by_date") or {}
         for d in sorted(by_date, reverse=True):
             if _is_valid_closed_entry(by_date.get(d)):
-                return by_date[d]
+                return _hydrate_dates(by_date[d])
     else:
         hist = _kv_read(engine, TRUTH_DAILY_KEY) or {}
         hit = (hist.get("by_date") or {}).get(req_d)
         if _is_valid_closed_entry(hit):
-            return hit
+            return _hydrate_dates(hit)
     if auto_build:
         return build_market_truth_snapshot(engine, trade_date=req_d or None, persist=True)
     return {"schema": SCHEMA, "status": "UNAVAILABLE", "trade_date": req_d}

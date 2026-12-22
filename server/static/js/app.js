@@ -8119,8 +8119,9 @@
             loadScreenerWorkbench(d, c);
         },
         'strategy-today': function (d, c) {
+            var targetTd = tradingModuleDateMode(d) === 'DEFAULT' ? (recommendationDateValue() || d) : d;
             return window.StrategyToday.load(c, {
-                tradeDate: recommendationDateValue() || d,
+                tradeDate: targetTd,
                 request: fetchRawJsonWithTimeout,
                 navigate: function (tab) { window.switchTab(tab); },
                 openStock: function (code) { window.openStockDetail(code); },
@@ -13779,20 +13780,30 @@
         var url = '/api/strategy-center/solo-cockpit' + (dateStr ? ('?trade_date=' + encodeURIComponent(dateStr)) : '');
         fetchRawJsonWithTimeout(url, 15000).then(function (cp) {
             if (!cp || cp.status !== 'ok') return;
-            var aw = cp.all_weather || {}, mk = cp.market || {}, pb = cp.playbooks || {};
+            var mk = cp.market || {}, pb = cp.playbooks || {}, ut = cp.unified_truth || {};
+            var mtGate = (ut.market_truth || {}).no_trade_gate || {};
             var dragons = pb.dragons || [], pullbacks = pb.pullbacks || [];
-            var allCands = dragons.map(function (x) { return Object.assign({ _track: '轨道A龙头' }, x); })
-                .concat(pullbacks.map(function (x) { return Object.assign({ _track: '轨道B双引擎' }, x); }));
+            var allCands = dragons.map(function (x) { return Object.assign({ _track: x.lane_name || '短线/主线' }, x); })
+                .concat(pullbacks.map(function (x) { return Object.assign({ _track: x.lane_name || '波段/主升浪' }, x); }));
             var chips = allCands.slice(0, 6).map(function (x) {
                 return '<button type="button" onclick="openStockDetail(\'' + escAttr(x.stock_code) + '\')" style="padding:3px 8px;border-radius:6px;border:1px solid #bfdbfe;background:#eff6ff;color:#1d4ed8;font-size:11.5px;font-weight:700;cursor:pointer;margin-right:6px;margin-top:4px">'
                     + safeText(x.stock_code + ' ' + x.stock_name) + ' · ' + safeText(x._track) + '</button>';
             }).join('');
+            var light = String(mtGate.light || mk.light || 'YELLOW').toUpperCase();
+            var lightIcon = light === 'RED' ? '🔴' : (light === 'GREEN' ? '🟢' : '🟡');
+            var effCap = cp.effective_position_cap_pct != null ? cp.effective_position_cap_pct : mk.position_cap_pct;
+            var laneNames = { short_term: '短线', swing: '波段', main_wave: '主升浪', mainline: '主线' };
+            var openLanes = (cp.active_styles || []).map(function (k) { return laneNames[k] || k; });
+            var closeTd = cp.close_trade_date || cp.trade_date || '';
+            var appTd = cp.applicable_trade_date || '';
+            var dateSpan = closeTd ? ('依据收盘数据：' + closeTd + (appTd ? ' → 适用交易日：' + appTd : '')) : '';
             box.innerHTML = '<section style="background:linear-gradient(135deg,#eff6ff,#f8fafc);border:1px solid #bfdbfe;border-radius:12px;padding:12px 14px">'
                 + '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">'
-                + '<div><div style="font-size:11px;color:#1d4ed8;font-weight:800">🎯 与「我的实战交易台」联动结论（' + safeText(cp.trade_date || '') + '）</div>'
-                + '<div style="font-size:14px;font-weight:900;color:#0f172a;margin-top:2px">' + safeText(mk.cycle || '') + ' · 轨道 B 全天候双引擎：' + safeText(aw.action_label || '防守观望') + ' · 轨道 A 冠军身位龙 ' + dragons.length + ' 只</div></div>'
+                + '<div><div style="font-size:11px;color:#1d4ed8;font-weight:800">🎯 与「我的实战交易台」联动结论（' + safeText(dateSpan) + '）</div>'
+                + '<div style="font-size:14px;font-weight:900;color:#0f172a;margin-top:2px">' + lightIcon + ' ' + safeText(mtGate.headline || mk.headline || mk.cycle || '') + '</div>'
+                + '<div style="font-size:12px;color:#475569;margin-top:2px">情绪 ' + safeText(mk.cycle || '—') + ' · 生效总仓上限 ≤' + safeText(effCap != null ? effCap + '%' : '—') + ' · 统一四赛道开放：' + safeText(openLanes.length ? openLanes.join(' / ') : '全部冻结（停手空仓）') + ' · 精选 ' + allCands.length + ' 只</div></div>'
                 + '<button type="button" onclick="switchTab(\'my-cockpit\')" style="padding:6px 12px;border:none;border-radius:8px;background:#1d4ed8;color:#fff;font-size:12px;font-weight:700;cursor:pointer">🎯 打开实战交易台体检/下单 →</button></div>'
-                + (chips ? '<div style="margin-top:6px;font-size:11.5px;color:#334155"><strong>今日实证精选标的：</strong>' + chips + '</div>' : '')
+                + (chips ? '<div style="margin-top:6px;font-size:11.5px;color:#334155"><strong>统一四赛道精选标的：</strong>' + chips + '</div>' : '')
                 + '</section>';
             container.querySelectorAll('article[data-ai-theme-name]').forEach(function (art) {
                 var tname = String(art.getAttribute('data-ai-theme-name') || '');
@@ -14017,7 +14028,7 @@
         }
 
         if (count === 0) {
-            h += '<details style="margin-bottom:14px;"><summary style="cursor:pointer;padding:8px 12px;border-radius:8px;background:#f8fafc;border:1px solid #cbd5e1;font-size:12px;color:#475569;">📊 旧版 AI 推荐汇总（当前 0 只 · 实盘选股请以上方「实证双轨精选池」为准）</summary><div style="margin-top:10px;">';
+            h += '<details style="margin-bottom:14px;"><summary style="cursor:pointer;padding:8px 12px;border-radius:8px;background:#f8fafc;border:1px solid #cbd5e1;font-size:12px;color:#475569;">📊 旧版 AI 推荐汇总（当前 0 只 · 实盘选股请以上方「统一四赛道精选池」为准）</summary><div style="margin-top:10px;">';
         }
         h += '<div style="display:flex;gap:12px;margin-bottom:16px;flex-wrap:wrap;">';
         h += '<div style="flex:1;min-width:120px;background:linear-gradient(135deg,#1a1a2e,#16213e);border-radius:10px;padding:16px;text-align:center;color:#fff;">';
@@ -14172,7 +14183,7 @@
             h += '<span id="recProgressText" style="position:absolute;top:0;left:0;right:0;text-align:center;line-height:20px;font-size:11px;color:#fff;font-weight:600;text-shadow:0 1px 2px rgba(0,0,0,0.5);">启动中...</span>';
             h += '</div></div></div>';
             container.innerHTML = h;
-            _hydrateAiThemeCockpitLink(container, dateStr);
+            _hydrateAiThemeCockpitLink(container, data.date || dateStr);
             _resumeRecommendedProgress();
             return;
         }

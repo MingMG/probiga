@@ -5,8 +5,8 @@
     'use strict';
 
     var SOURCES = [
-        { key: 'cockpit_a', label: '轨道A·冠军身位龙' },
-        { key: 'cockpit_b', label: '轨道B·全天候双引擎' },
+        { key: 'cockpit_a', label: '统一四赛道·短线/主线' },
+        { key: 'cockpit_b', label: '统一四赛道·波段/主升浪' },
         { key: 'relay', label: '短线观察·首板' },
         { key: 'coil', label: '低位吸筹策略' },
         { key: 'pool', label: '研究票池' },
@@ -281,7 +281,7 @@
             settle(request('/api/hot-data/recommended-stocks?trade_date=' + dateQs, 30000)),
             settle(request('/api/portfolio/list', 15000)),
             settle(request('/api/hot-data/daily-review/quant' + (tradeDate ? '?review_date=' + dateQs : ''), 15000)),
-            settle(request('/api/v3/paper-ledger', 15000)),
+            Promise.resolve(null),
             settle(request('/api/strategy-center/solo-cockpit' + (tradeDate ? '?trade_date=' + dateQs : ''), 15000)),
             settle(request('/api/live-broker/status', 10000))
         ]).then(function (r) {
@@ -327,9 +327,10 @@
                     if (v) m.vetting = v;
                 });
             }
-            var resolvedDate = tradeDate || (cockpitData && cockpitData.trade_date) || (sources.pool && sources.pool.date) || (tactical && tactical.reviewDate) || '';
+            var resolvedDate = (cockpitData && (cockpitData.close_trade_date || cockpitData.trade_date)) || tradeDate || (sources.pool && sources.pool.date) || (tactical && tactical.reviewDate) || '';
+            var applicableDate = (cockpitData && cockpitData.applicable_trade_date) || '';
             state.data = {
-                tradeDate: resolvedDate, overview: r[0], sources: sources, rows: rows, quotes: {}, quoteDate: '',
+                tradeDate: resolvedDate, applicableTradeDate: applicableDate, overview: r[0], sources: sources, rows: rows, quotes: {}, quoteDate: '',
                 tactical: tactical, paper: paperData, cockpit: cockpitData, liveBroker: liveBroker, evolution: null,
                 portfolio: { ok: portfolioOk, error: portfolio.error || '', holdings: holdings, risks: risks }
             };
@@ -368,12 +369,27 @@
             + '<button type="button" class="st-link" data-st-nav="my-cockpit" style="font-weight:700">🎯 去我的实战交易台体检/下单 →</button></div>';
         if (cockpit) {
             var mk = cockpit.market || {};
-            var aw = cockpit.all_weather || {};
-            var pb = cockpit.playbooks || {};
-            var aCnt = (pb.dragons || []).length;
-            var bCnt = (pb.pullbacks || []).length;
-            h += '<div class="st-headline">' + esc(mk.cycle || '市场研判') + '（总仓上限 ' + esc(mk.position_cap_pct != null ? mk.position_cap_pct + '%' : '—') + '）｜轨道 B 全天候双引擎：' + esc(aw.action_label || '防守观望') + '</div>';
-            h += '<div class="st-muted">轨道 A 冠军身位龙 <b>' + aCnt + '</b> 只（仅限隔日轻仓）｜轨道 B 全天候双引擎 <b>' + bCnt + '</b> 只｜' + esc(mk.headline || '') + '</div>';
+            var ut = cockpit.unified_truth || {};
+            var mt = ut.market_truth || {};
+            var mtGate = mt.no_trade_gate || {};
+            var mtLanes = (ut.action_pool || {}).lanes || {};
+            var effCap = cockpit.effective_position_cap_pct != null ? cockpit.effective_position_cap_pct : mk.position_cap_pct;
+            var singleCap = cockpit.effective_single_cap_pct != null ? cockpit.effective_single_cap_pct : mk.single_stock_cap_pct;
+            var light = String(mtGate.light || mk.light || 'YELLOW').toUpperCase();
+            var lightIcon = light === 'RED' ? '🔴' : (light === 'GREEN' ? '🟢' : '🟡');
+            var closeTd = cockpit.close_trade_date || cockpit.trade_date || d.tradeDate || '-';
+            var appTd = cockpit.applicable_trade_date || d.applicableTradeDate || '';
+            var laneNames = { short_term: '短线', swing: '波段', main_wave: '主升浪', mainline: '主线' };
+            var activeList = (cockpit.active_styles || []).map(function (k) { return laneNames[k] || k; });
+            var laneSummary = ['short_term', 'swing', 'main_wave', 'mainline'].map(function (k) {
+                return laneNames[k] + ' ' + ((mtLanes[k] || []).length) + ' 只';
+            }).join('｜');
+            h += '<div class="st-headline">' + lightIcon + ' ' + esc(mtGate.headline || mk.headline || (mk.cycle || '市场研判')) + '</div>';
+            h += '<div class="st-muted">情绪周期：<b>' + esc(mk.cycle || '—') + '</b>｜生效总仓上限 <b>≤' + esc(effCap != null ? effCap + '%' : '—') + '</b>'
+                + (singleCap != null ? '（单票 ≤' + esc(singleCap) + '%）' : '')
+                + '｜开放赛道：<b>' + esc(activeList.length ? activeList.join(' / ') : '全部冻结（停手空仓）') + '</b></div>';
+            h += '<div class="st-muted">统一四赛道：' + esc(laneSummary)
+                + '｜依据收盘数据：<b>' + esc(closeTd) + '</b>' + (appTd ? ' → 适用交易日：<b>' + esc(appTd) + '</b>' : '') + '</div>';
         } else {
             h += '<div class="st-headline">正在同步实战交易台统一结论…</div>';
         }
@@ -385,23 +401,23 @@
                 + '｜持仓 <b>' + Number(acc.position_count || 0) + '</b> 只'
                 + '｜总开关：<b>' + (lb.live_switch_enabled ? '🔥 已开启' : '🔒 已关闭（模拟/只读）') + '</b></div>';
         }
-        if (paper) {
-            var pSum = paper.summary || {};
-            var pCash = num(pSum.canonical_cash_balance != null ? pSum.canonical_cash_balance : (pSum.cash_balance != null ? pSum.cash_balance : (paper.account && paper.account.cash_balance)));
-            var pPos = pSum.v2_position_count != null ? Number(pSum.v2_position_count) : (paper.positions || []).length;
-            var activeOrders = (paper.orders || []).filter(function (o) {
-                var st = String((o && o.status) || '').toUpperCase();
-                var srcOk = !o.ledger_source || o.ledger_source === 'V2_CANONICAL';
-                return srcOk && (st === 'RISK_APPROVED' || st === 'QUEUED' || st === 'PARTIALLY_FILLED');
-            });
-            h += '<div style="margin-top:6px;padding:6px 10px;border-radius:6px;background:#f8fafc;border:1px solid #cbd5e1;font-size:12px;color:#334155">'
-                + '<b>🤖 20万模拟盘（paper-main-v2）</b>：可用 <b>' + (pCash != null ? (pCash / 10000).toFixed(2) + '万' : '—') + '</b>'
-                + '｜持仓 <b>' + pPos + '</b> 只｜有效挂单 <b>' + activeOrders.length + '</b> 笔</div>';
+        var upl = cockpit && (cockpit.unified_paper_ledger || (cockpit.shadow_ledger && cockpit.shadow_ledger.unified_paper_ledger));
+        if (upl) {
+            var navVal = Number(upl.nav != null ? upl.nav : 1).toFixed(4);
+            var retVal = Number(upl.cum_return_pct || 0);
+            var retStr = (retVal >= 0 ? '+' : '') + retVal.toFixed(2) + '%';
+            var eqVal = Number(upl.total_equity != null ? upl.total_equity : 100000).toFixed(0);
+            var cashPct = Number(upl.cash_pct != null ? upl.cash_pct : 100).toFixed(1);
+            h += '<div style="margin-top:6px;padding:6px 10px;border-radius:6px;background:#f0fdfa;border:1px solid #99f6e4;font-size:12px;color:#115e59">'
+                + '<b>🧪 统一四赛道模拟账本（SIMULATION_ONLY）</b>：净值 <b>' + esc(navVal) + '</b>（累计 <b>' + esc(retStr) + '</b>）'
+                + '｜总资产 <b>¥' + esc(eqVal) + '</b>｜现金 <b>' + esc(cashPct) + '%</b>'
+                + '｜模拟持仓 <b>' + Number(upl.open_positions_count || 0) + '</b> 只 / 已平仓 <b>' + Number(upl.closed_trades_count || 0) + '</b> 笔'
+                + '｜空仓避险 <b>' + Number(upl.cash_defense_days || 0) + '</b> 天</div>';
         }
         h += '<div class="st-stats">'
             + '<span>共选出 <b>' + d.rows.length + '</b> 只（已剔除 ST）</span>'
             + '<span>2 个以上来源同时选中 <b>' + multi + '</b> 只</span>'
-            + '<span>数据日 <b>' + esc(d.tradeDate || '-') + '</b></span>'
+            + '<span>依据收盘数据 <b>' + esc(d.tradeDate || '-') + '</b>' + (d.applicableTradeDate ? ' → 适用交易日 <b>' + esc(d.applicableTradeDate) + '</b>' : '') + '</span>'
             + '</div></section>';
         return h;
     }
