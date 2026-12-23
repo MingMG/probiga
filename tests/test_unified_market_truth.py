@@ -156,7 +156,7 @@ def test_sentiment_hysteresis_and_no_trade_gate():
     s2 = classify_sentiment_cycle(mild_day, previous_truth={"sentiment": s1}, mainline_count=1)
     assert s2["cycle"] == "START"
 
-    # EBB defensive cycle -> YELLOW (<=15%, swing-only), NOT RED
+    # EBB defensive cycle -> YELLOW (<=15%, elastic 30% + steady 70% coexistence), NOT RED
     gate_ebb = evaluate_no_trade_gate(
         sentiment={"cycle": "EBB", "label": "退潮防守期", "position_cap_pct": 15},
         metrics={"up_coverage_pct": 25.0, "return_median_pct": -2.1, "negative_median_streak": 3},
@@ -165,8 +165,9 @@ def test_sentiment_hysteresis_and_no_trade_gate():
     assert gate_ebb["light"] == "YELLOW"
     assert gate_ebb["no_trade"] is False
     assert gate_ebb["position_cap_pct"] == 15
-    assert gate_ebb["allowed_lanes"] == ["swing"]
-    assert set(gate_ebb["frozen_lanes"]) == {"short_term", "main_wave", "mainline"}
+    assert gate_ebb["elastic_ratio_pct"] == 30 and gate_ebb["steady_ratio_pct"] == 70
+    assert set(gate_ebb["allowed_lanes"]) == {"swing", "short_term"}
+    assert set(gate_ebb["frozen_lanes"]) == {"main_wave", "mainline"}
 
     # Extreme crash / black swan -> RED (0% cap, all lanes frozen)
     gate_red = evaluate_no_trade_gate(
@@ -260,7 +261,7 @@ def test_unified_truth_table_six_scenarios_and_20261221_regression():
     )
     assert dec_avalanche["no_trade_gate"]["light"] == "RED" and dec_avalanche["no_trade_gate"]["position_cap_pct"] == 0
 
-    # 2. EBB退潮防守期 -> YELLOW, cap<=15% (single<=5%), swing ONLY, never RED / 今日不宜出手
+    # 2. EBB退潮防守期 -> YELLOW, cap<=15% (single<=5%), elastic 30% + steady 70%, never RED / 今日不宜出手
     dec_ebb = derive_unified_market_decision(
         {"up_coverage_pct": 29.2, "return_median_pct": -0.82, "limit_up_count": 42, "limit_down_count": 18, "non_st_limit_down_count": 10, "max_boards": 4, "prev_zt_avg_chg_pct": 1.5},
         sentiment={"cycle": "EBB", "label": "退潮防守期", "position_cap_pct": 15},
@@ -271,12 +272,14 @@ def test_unified_truth_table_six_scenarios_and_20261221_regression():
     assert dec_ebb["no_trade_gate"]["light"] == "YELLOW"
     assert dec_ebb["no_trade_gate"]["position_cap_pct"] == 15
     assert dec_ebb["action_policy"]["single_stock_cap_pct"] == 5
-    assert dec_ebb["action_policy"]["active_styles"] == ["swing"]
+    assert set(dec_ebb["action_policy"]["active_styles"]) == {"swing", "short_term"}
+    assert dec_ebb["action_policy"]["elastic_ratio_pct"] == 30 and dec_ebb["action_policy"]["steady_ratio_pct"] == 70
     assert "今日不宜出手" not in dec_ebb["no_trade_gate"]["headline"]
     assert "逆势抗跌低吸" in dec_ebb["no_trade_gate"]["headline"]
-    assert len(pool_ebb["lanes"]["short_term"]) == 0  # Strictly zero short_term leaks!
+    assert len(pool_ebb["lanes"]["main_wave"]) == 0  # Strictly zero frozen-lane leaks!
+    assert {it["style_bucket"] for it in pool_ebb["flat_items"]} == {"ELASTIC", "STEADY"}
 
-    # 3. ICE 极端冰点期 -> YELLOW, cap<=20%, swing icepoint low-buy only
+    # 3. ICE 极端冰点期 -> YELLOW, cap<=20%, elastic 40% + steady 60%
     dec_ice = derive_unified_market_decision(
         {"up_coverage_pct": 16.5, "return_median_pct": -2.1, "limit_up_count": 22, "limit_down_count": 32, "non_st_limit_down_count": 22, "max_boards": 2},
         mainlines=[],
@@ -286,7 +289,8 @@ def test_unified_truth_table_six_scenarios_and_20261221_regression():
     assert dec_ice["sentiment"]["cycle"] == "ICE"
     assert dec_ice["no_trade_gate"]["light"] == "YELLOW"
     assert dec_ice["no_trade_gate"]["position_cap_pct"] == 20
-    assert dec_ice["action_policy"]["active_styles"] == ["swing"]
+    assert set(dec_ice["action_policy"]["active_styles"]) == {"swing", "short_term"}
+    assert dec_ice["action_policy"]["elastic_ratio_pct"] == 40 and dec_ice["action_policy"]["steady_ratio_pct"] == 60
 
     # 4. Real 2026-12-21 data: 84.2% up + 117 ZT + 23 DT (many ST) + flat vol -> exits EBB into START (cap 30%, NOT RED!)
     prev_ebb = {"sentiment": {"cycle": "EBB", "repair_streak": 0}}
@@ -349,7 +353,7 @@ def test_unified_truth_table_six_scenarios_and_20261221_regression():
     assert set(dec_ferm["action_policy"]["active_styles"]) == set(ALL_LANES)
     assert dec_ferm["no_trade_gate"]["frozen_lanes"] == []
 
-    # 6. CLIMAX 高潮分化期 -> YELLOW, cap<=30%, short_term & main_wave frozen
+    # 6. CLIMAX 高潮分化期 -> YELLOW, cap<=30%, elastic 35% + steady 65%, main_wave frozen
     metrics_climax = {
         "up_coverage_pct": 52.0, "return_median_pct": 0.1, "limit_up_count": 98,
         "limit_down_count": 12, "non_st_limit_down_count": 8, "max_boards": 7,
@@ -362,8 +366,9 @@ def test_unified_truth_table_six_scenarios_and_20261221_regression():
     _assert_invariants(dec_clx, pool_clx)
     assert dec_clx["no_trade_gate"]["light"] == "YELLOW"
     assert dec_clx["no_trade_gate"]["position_cap_pct"] == 30
-    assert set(dec_clx["action_policy"]["active_styles"]) == {"swing", "mainline"}
-    assert set(dec_clx["no_trade_gate"]["frozen_lanes"]) == {"short_term", "main_wave"}
+    assert set(dec_clx["action_policy"]["active_styles"]) == {"swing", "short_term", "mainline"}
+    assert set(dec_clx["no_trade_gate"]["frozen_lanes"]) == {"main_wave"}
+    assert dec_clx["action_policy"]["elastic_ratio_pct"] == 35 and dec_clx["action_policy"]["steady_ratio_pct"] == 65
 
 
 def test_collect_market_metrics_excludes_st_and_historical_build_does_not_clobber_latest():

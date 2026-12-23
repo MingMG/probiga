@@ -28,6 +28,7 @@ from sqlalchemy.engine import Engine
 
 from server.common.analysis_pool_receipt import DEFAULT_RECOMMEND_TOP_N
 from server.engine.market_truth import (
+    STYLE_BUCKET_LABELS,
     _kv_read,
     _kv_write,
     _recent_trade_dates,
@@ -37,6 +38,7 @@ from server.engine.market_truth import (
     is_post_close_trade_date_ready,
     load_market_truth,
     price_limit_threshold_pct,
+    resolve_style_bucket,
 )
 
 POOL_SCHEMA = "probiga.daily-action-pool.v3"
@@ -339,8 +341,13 @@ def _make_candidate(
     lifting_risk: Mapping[str, Any] | None = None,
     regulatory_anomaly_risk: Mapping[str, Any] | None = None,
     history_flaw_risk: Mapping[str, Any] | None = None,
+    style_bucket: str = "",
 ) -> dict[str, Any]:
     meta = LANE_META[lane]
+    sb = str(style_bucket or "").strip().upper()
+    if sb not in STYLE_BUCKET_LABELS:
+        sb = "ELASTIC" if lane == "short_term" else "STEADY"
+    sb_label = STYLE_BUCKET_LABELS[sb]
     cap_pct = _no_chase_cap_pct(stock_code)
     pol = dict(action_policy or {})
     action_level = str(pol.get("action_level") or ("WATCH_ONLY" if watch_only else "EXECUTABLE"))
@@ -374,6 +381,8 @@ def _make_candidate(
     return {
         "lane": lane,
         "lane_name": meta["name"],
+        "style_bucket": sb,
+        "style_bucket_label": sb_label,
         "sub_strategy": sub_strategy,
         "sub_strategy_name": str(sub_meta.get("name") or role),
         "stock_code": stock_code,
@@ -828,7 +837,26 @@ def score_four_lanes_frame(
 
     vp_div_pen = np.where(vp_top_divergence, 6.0, 0.0)
     vp_st_bonus = np.where(vp_good_wrap_back, 1.5, np.where(vp_good_lock_accel, 1.0, np.where(vp_good_platform_break, 0.5, 0.0)))
-    df["score_short_term"] = (
+    # Blend validated V2 midcap first-board relay factor into ELASTIC (short_term) scoring
+    prior_lu_10d = _num_col(df, "prior_lu_10d", 0.0).fillna(0.0)
+    ret_10d_prev = _num_col(df, "ret_10d_prev", 0.0).fillna(0.0)
+    ind_lu_map = is_zt.groupby(industries).sum().to_dict() if len(df) else {}
+    theme_lu = industries.map(lambda ind_v: float(ind_lu_map.get(ind_v, 0.0)) if ind_v else 0.0).astype(float)
+    is_midcap_first_board = (
+        is_zt
+        & ~is_one_word_up
+        & (prior_lu_10d <= 0.0)
+        & (close >= 3.0)
+        & (amount >= 150_000_000.0)
+        & (amount <= 700_000_000.0)
+        & (ret_10d_prev <= 25.0)
+    )
+    relay_raw = -(amount / 1e8) * 2.0 - ret_10d_prev.clip(lower=0.0) * 0.5 + theme_lu.clip(upper=4.0) * 3.0
+    relay_elastic_score = (86.0 + relay_raw * 0.65).clip(82.0, 96.0)
+    df["_is_midcap_first_board"] = is_midcap_first_board
+    df["_theme_lu_count"] = theme_lu
+
+    base_score_st = (
         df["capital_score"] * 0.34
         + vol_launch * 0.18
         + df["technical_score"] * 0.18
@@ -837,6 +865,7 @@ def score_four_lanes_frame(
         + vp_st_bonus
         - vp_div_pen
     ).clip(0.0, 100.0)
+    df["score_short_term"] = np.where(is_midcap_first_board, np.maximum(base_score_st, relay_elastic_score), base_score_st).clip(0.0, 100.0)
 
     # Fix 2 (Mainline): Hard-bound strictly to Top-3 mainline constituents; reward capital + pullback/core strength (no peak chasing)
     df["score_mainline"] = (
@@ -936,7 +965,7 @@ def score_four_lanes_frame(
 
     ml_liq = 150_000_000 if int((hard & in_ml & (amount >= 150_000_000)).sum()) >= 1 else 80_000_000
     elig_map: dict[str, pd.Series] = {
-        "short_term": hard & (change_pct < (6.5 if is_def else lim_pct + 0.5)) & (change_pct > -2.5),
+        "short_term": hard & (is_midcap_first_board | ((change_pct < (6.5 if is_def else lim_pct + 0.5)) & (change_pct > -2.5))),
         "mainline": hard & in_ml & (amount >= ml_liq) & (change_pct < (5.0 if is_def else 6.0)) & (dist_ma20.fillna(0.0) < 15.0),
         "main_wave": hard & (ma20.isna() | (ma20 <= 0) | (close >= ma20 * 0.99)) & (change_pct < 8.5) & (dist_ma20.fillna(0.0) < 22.0),
         "swing": hard & (change_pct < (6.0 if is_def else 7.0)) & (dist_ma20.fillna(0.0) < (12.0 if is_def else 14.0)),
@@ -948,10 +977,13 @@ def score_four_lanes_frame(
         "mainline": "score_mainline",
     }
 
-    # Unified Market-First ranking across ONLY active_styles (NO round-robin 2+2+2+2, NO backfill!)
+    # Unified Market-First ranking across ONLY active_styles with dynamic Elastic/Steady coexistence
     best_sc = pd.Series(-1.0, index=df.index, dtype=float)
     best_style = pd.Series("", index=df.index, dtype=object)
     hit_count = pd.Series(0, index=df.index, dtype=int)
+    steady_styles = [s for s in active_styles if s != "short_term"]
+    steady_best_sc = pd.Series(-1.0, index=df.index, dtype=float)
+    steady_best_style = pd.Series("", index=df.index, dtype=object)
     for st_key in active_styles:
         mask = elig_map[st_key]
         sc = df[score_col_map[st_key]].fillna(0.0)
@@ -959,14 +991,22 @@ def score_four_lanes_frame(
         better = mask & (sc > best_sc)
         best_sc = best_sc.where(~better, sc)
         best_style = best_style.where(~better, st_key)
+        if st_key != "short_term":
+            s_better = mask & (sc > steady_best_sc)
+            steady_best_sc = steady_best_sc.where(~s_better, sc)
+            steady_best_style = steady_best_style.where(~s_better, st_key)
 
     flaw_map = {str(k).strip().zfill(6): dict(v) for k, v in (flaw_risk_map or {}).items() if isinstance(v, Mapping)}
     lift_pen = codes.map(lambda c: 5.0 if c in warn_lift_codes else 0.0).astype(float)
     anom_pen = np.where(reg_anom_mask, 4.0, 0.0)
     flaw_pen = codes.map(lambda c: 2.0 if c in flaw_map else 0.0).astype(float)
-    unified_score = (best_sc + np.where(hit_count >= 2, 2.0, 0.0) - lift_pen - anom_pen - flaw_pen).clip(0.0, 100.0)
+    penalty_total = lift_pen + anom_pen + flaw_pen
+    unified_score = (best_sc + np.where(hit_count >= 2, 2.0, 0.0) - penalty_total).clip(0.0, 100.0)
     df["unified_score"] = unified_score
     df["best_style"] = best_style
+    df["_elastic_score"] = (df["score_short_term"].fillna(0.0) + np.where(hit_count >= 2, 2.0, 0.0) - penalty_total).clip(0.0, 100.0)
+    df["_steady_score"] = (steady_best_sc + np.where(hit_count >= 2, 2.0, 0.0) - penalty_total).clip(0.0, 100.0)
+    df["_steady_style"] = steady_best_style
     df["_trend_align"] = trend_align
     df["_near_high"] = near_high_score
 
@@ -986,13 +1026,37 @@ def score_four_lanes_frame(
         kind="mergesort",
     )
 
+    # Compute dynamic Elastic vs Steady slot budget from action_policy
+    elastic_open = "short_term" in active_styles
+    steady_open = bool(steady_styles)
+    pol_e_ratio = action_policy.get("elastic_ratio_pct")
+    pol_s_ratio = action_policy.get("steady_ratio_pct")
+    if elastic_open and steady_open:
+        e_ratio = int(pol_e_ratio) if pol_e_ratio is not None else 40
+        s_ratio = int(pol_s_ratio) if pol_s_ratio is not None else (100 - e_ratio)
+        elastic_quota = max(1, min(target_n - 1, round(target_n * e_ratio / 100.0))) if target_n >= 2 else target_n
+        steady_quota = max(0, target_n - elastic_quota)
+    elif elastic_open:
+        e_ratio, s_ratio = 100, 0
+        elastic_quota, steady_quota = target_n, 0
+    elif steady_open:
+        e_ratio, s_ratio = 0, 100
+        elastic_quota, steady_quota = 0, target_n
+    else:
+        e_ratio, s_ratio = 0, 0
+        elastic_quota, steady_quota = 0, 0
+    style_mix_label = str(
+        action_policy.get("style_mix_label")
+        or (f"⚡ 弹性{e_ratio}% + 🛡️ 稳健{s_ratio}%" if (e_ratio or s_ratio) else "停手空仓 0%")
+    )
+
     role_entry_map = {
         "short_term": (
-            "量价启动/情绪辨识度",
-            "09:26 竞价承接确认（高开 -1%~+5% 承接/弱转强，禁追一字板）",
+            "中盘首板弹性试错/情绪先锋",
+            "09:26 竞价承接确认（高开 +0.5%~+5.5% 温和承接/弱转强，禁追一字板）",
         ),
         "swing": (
-            "防守逆势承接/缩量回踩低吸" if is_def else "缩量回踩+基本面承接",
+            "防守逆势承接/缩量回踩低吸" if is_def else "低追资金流+缩量回踩承接",
             "回踩 MA5/MA10/MA20 缩量企稳低吸（禁追高）",
         ),
         "main_wave": (
@@ -1009,10 +1073,13 @@ def score_four_lanes_frame(
     sector_counts: dict[str, int] = defaultdict(int)
     sector_cap_skipped = 0
     eff_max_sector = max(1, int(max_per_sector)) if max_per_sector else 0
-    for _, row in passed_df.iterrows():
-        if len(flat_items) >= target_n:
-            break
+    selected_codes: set[str] = set()
+
+    def _try_materialize(row: pd.Series, forced_bucket: str | None = None) -> dict[str, Any] | None:
+        nonlocal sector_cap_skipped
         code = str(row["stock_code"])
+        if code in selected_codes:
+            return None
         name = str(row["short_name"] or code)
         ind = str(row["industry"] or "")
         ml_name = ml_map.get(code, "")
@@ -1020,12 +1087,12 @@ def score_four_lanes_frame(
         if eff_max_sector > 0 and sector_bucket and len(passed_df) > eff_max_sector:
             if sector_counts[sector_bucket] >= eff_max_sector:
                 sector_cap_skipped += 1
-                continue
+                return None
         cl = float(row.get("close") if pd.notna(row.get("close")) else (row.get("entry_price_high") or 10.0))
         chg = float(row.get("change_pct") if pd.notna(row.get("change_pct")) else 0.0)
         amt_yi = float(row.get("amount") if pd.notna(row.get("amount")) else 0.0) / 1e8
         net_yi = float(row["main_net_inflow"] or 0.0) / 1e8 if pd.notna(row.get("main_net_inflow")) else 0.0
-        sc_val = float(row["unified_score"])
+        is_mfb = bool(row.get("_is_midcap_first_board"))
         bs = str(row["best_style"] or "swing")
         r_zt5 = float(row.get("zt_5d") or 0.0) if pd.notna(row.get("zt_5d")) else 0.0
         r_ar5 = float(row.get("amount_ratio_5") or 1.0) if pd.notna(row.get("amount_ratio_5")) else 1.0
@@ -1033,17 +1100,37 @@ def score_four_lanes_frame(
         r_ta = float(row.get("_trend_align") or 0.0)
         r_nh = float(row.get("_near_high") or 0.0)
 
-        # Post-hoc tagging strictly within active_styles (NEVER emit candidates into frozen/dormant lanes!)
-        if ml_name and "mainline" in active_styles and amt_yi >= 1.5:
-            lane_key = "mainline"
-        elif (r_zt5 >= 1.0 or r_hr <= 50.0 or (r_ar5 >= 1.8 and chg >= 3.0)) and ("short_term" in active_styles):
+        if forced_bucket == "ELASTIC" and "short_term" in active_styles:
             lane_key = "short_term"
-        elif r_ta >= 80.0 and r_nh >= 75.0 and "main_wave" in active_styles:
-            lane_key = "main_wave"
-        elif bs in active_styles:
-            lane_key = bs
+            sc_val = float(row.get("_elastic_score") or row["unified_score"])
+            bucket_k = "ELASTIC"
+        elif forced_bucket == "STEADY" and steady_styles:
+            sb_st = str(row.get("_steady_style") or "")
+            if ml_name and "mainline" in steady_styles and amt_yi >= 1.5:
+                lane_key = "mainline"
+            elif r_ta >= 80.0 and r_nh >= 75.0 and "main_wave" in steady_styles:
+                lane_key = "main_wave"
+            elif sb_st in steady_styles:
+                lane_key = sb_st
+            else:
+                lane_key = steady_styles[0]
+            sc_val = float(row.get("_steady_score") or row["unified_score"])
+            bucket_k = "STEADY"
         else:
-            lane_key = active_styles[0] if active_styles else "swing"
+            sc_val = float(row["unified_score"])
+            if is_mfb and "short_term" in active_styles:
+                lane_key = "short_term"
+            elif ml_name and "mainline" in active_styles and amt_yi >= 1.5:
+                lane_key = "mainline"
+            elif (r_zt5 >= 1.0 or r_hr <= 50.0 or (r_ar5 >= 1.8 and chg >= 3.0)) and ("short_term" in active_styles):
+                lane_key = "short_term"
+            elif r_ta >= 80.0 and r_nh >= 75.0 and "main_wave" in active_styles:
+                lane_key = "main_wave"
+            elif bs in active_styles:
+                lane_key = bs
+            else:
+                lane_key = active_styles[0] if active_styles else "swing"
+            bucket_k = "ELASTIC" if (lane_key == "short_term" or is_mfb) else "STEADY"
 
         levels = compute_structural_trade_levels(
             close=cl,
@@ -1058,17 +1145,21 @@ def score_four_lanes_frame(
             volatility_20=row.get("volatility_20") if pd.notna(row.get("volatility_20")) else None,
         )
         if float(levels.get("risk_reward_ratio") or 0.0) < 1.1:
-            continue
+            return None
 
         base_role, base_entry = role_entry_map[lane_key]
-        role = f"{ml_name}·{base_role}" if (lane_key == "mainline" and ml_name) else base_role
-        sub_strat_key = (
-            ("st_defensive_resilient" if is_def else "st_vol_launch_relay") if lane_key == "short_term"
-            else ("sw_shrink_pullback_ma" if lane_key == "swing"
-                  else ("mw_trend_near_high" if lane_key == "main_wave" else "ml_core_leader_midcap"))
-        )
+        if is_mfb and lane_key == "short_term":
+            r_tlu = int(row.get("_theme_lu_count") or 0)
+            role = f"中盘首板接力{f'·板块{r_tlu}板' if r_tlu >= 2 else ''}"
+            sub_strat_key = "st_vol_launch_relay"
+        else:
+            role = f"{ml_name}·{base_role}" if (lane_key == "mainline" and ml_name) else base_role
+            sub_strat_key = (
+                ("st_defensive_resilient" if is_def else "st_vol_launch_relay") if lane_key == "short_term"
+                else ("sw_shrink_pullback_ma" if lane_key == "swing"
+                      else ("mw_trend_near_high" if lane_key == "main_wave" else "ml_core_leader_midcap"))
+            )
         hot_note = f" | 热股#{int(r_hr)}" if r_hr <= 100 else ""
-        # Item 2.5 explicit volume-price tag & candle/volume features
         r_us = float(row.get("_vp_upper_shadow") or 0.0)
         r_ls = float(row.get("_vp_lower_shadow") or 0.0)
         r_cp = float(row.get("_vp_close_pos") or 0.5)
@@ -1144,6 +1235,7 @@ def score_four_lanes_frame(
             if flaw_info
             else {"has_risk": False}
         )
+        sb_lbl = STYLE_BUCKET_LABELS[bucket_k]
         cand = _make_candidate(
             lane=lane_key,
             stock_code=code,
@@ -1173,8 +1265,9 @@ def score_four_lanes_frame(
             lifting_risk=lifting_risk_obj,
             regulatory_anomaly_risk=reg_anom_obj,
             history_flaw_risk=flaw_risk_obj,
+            style_bucket=bucket_k,
             reason=(
-                f"市场统一分 {sc_val:.1f}（{LANE_META[lane_key]['name']}·{vp_tag}·量比{r_ar5:.2f}）| "
+                f"{sb_lbl} · 市场统一分 {sc_val:.1f}（{LANE_META[lane_key]['name']}·{vp_tag}·量比{r_ar5:.2f}）| "
                 f"资金 {float(row['capital_score']):.1f}/技术 {float(row['technical_score']):.1f}{hot_note} | "
                 f"盈亏比 {levels['risk_reward_ratio']}:1 | "
                 f"{action_policy.get('action_label', '可执行')}(总仓≤{action_policy.get('position_cap_pct', 60)}%)"
@@ -1183,10 +1276,55 @@ def score_four_lanes_frame(
                 + (f" | ⚠️{flaw_risk_obj['label']}" if flaw_risk_obj["has_risk"] else "")
             ),
         )
+        selected_codes.add(code)
         if sector_bucket:
             sector_counts[sector_bucket] += 1
         lanes[lane_key].append(cand)
         flat_items.append(cand)
+        return cand
+
+    if elastic_open and steady_open and elastic_quota > 0 and steady_quota > 0:
+        # Pass 1: Allocate ELASTIC quota (prioritize verified midcap first-board & short_term leaders)
+        elastic_df = df.loc[elig_map["short_term"] & (df["_elastic_score"] >= eff_floor)].sort_values(
+            ["_is_midcap_first_board", "_elastic_score", "capital_score", "stock_code"],
+            ascending=[False, False, False, True],
+            kind="mergesort",
+        )
+        e_picked = 0
+        for _, row in elastic_df.iterrows():
+            if e_picked >= elastic_quota or len(flat_items) >= target_n:
+                break
+            if _try_materialize(row, forced_bucket="ELASTIC") is not None:
+                e_picked += 1
+
+        # Pass 2: Allocate STEADY quota (low-chase capital flow / pullback / mainline / main_wave)
+        steady_mask = pd.Series(False, index=df.index)
+        for sk in steady_styles:
+            steady_mask = steady_mask | elig_map[sk]
+        steady_df = df.loc[steady_mask & (df["_steady_score"] >= eff_floor)].sort_values(
+            ["_steady_score", "capital_score", "stock_code"],
+            ascending=[False, False, True],
+            kind="mergesort",
+        )
+        s_picked = 0
+        for _, row in steady_df.iterrows():
+            if s_picked >= steady_quota or len(flat_items) >= target_n:
+                break
+            if _try_materialize(row, forced_bucket="STEADY") is not None:
+                s_picked += 1
+
+        # Pass 3: Overflow fill up to target_n if one bucket had fewer quality-passing stocks
+        for _, row in passed_df.iterrows():
+            if len(flat_items) >= target_n:
+                break
+            _try_materialize(row, forced_bucket=None)
+    else:
+        for _, row in passed_df.iterrows():
+            if len(flat_items) >= target_n:
+                break
+            _try_materialize(row, forced_bucket=None)
+
+    flat_items.sort(key=lambda x: (-float(x.get("score") or 0.0), str(x.get("stock_code") or "")))
 
     act_lbl = str(action_policy.get("action_label") or "可执行")
     pos_cap = int(action_policy.get("position_cap_pct") or 0)
@@ -1210,6 +1348,9 @@ def score_four_lanes_frame(
         "active_styles": active_styles,
         "dormant_styles": dormant_styles,
         "style_reasons": style_reasons,
+        "elastic_ratio_pct": e_ratio,
+        "steady_ratio_pct": s_ratio,
+        "style_mix_label": style_mix_label,
         "min_quality_score": eff_floor,
         "sector_concentration_cap_pct": SECTOR_CONCENTRATION_CAP_PCT,
         "sector_cap_skipped": sector_cap_skipped,
@@ -1333,6 +1474,8 @@ def _fetch_universe_frame(
                 hdf["high_60"] = g["high"].transform(lambda s: s.rolling(60, min_periods=10).max()).fillna(hdf["high_20"])
                 hdf["low_20"] = g["low"].transform(lambda s: s.rolling(20, min_periods=5).min())
                 hdf["zt_5d"] = g["is_zt"].transform(lambda s: s.rolling(5, min_periods=1).sum())
+                hdf["prior_lu_10d"] = g["is_zt"].shift(1).fillna(0.0).groupby(hdf["stock_code"]).transform(lambda s: s.rolling(10, min_periods=1).sum())
+                hdf["ret_10d_prev"] = (g["close"].shift(1) / g["close"].shift(11).replace(0, np.nan) - 1.0) * 100.0
                 hdf["prev_one_word_2d"] = g["is_one_word"].shift(1).fillna(0.0).groupby(hdf["stock_code"]).transform(lambda s: s.rolling(2, min_periods=1).sum())
                 hdf["dist_ma5"] = (hdf["close"] / hdf["ma5"].replace(0, np.nan) - 1.0) * 100.0
                 hdf["dist_ma20"] = (hdf["close"] / hdf["ma20"].replace(0, np.nan) - 1.0) * 100.0
@@ -1347,7 +1490,8 @@ def _fetch_universe_frame(
                     "stock_code", "ma5", "ma10", "ma20", "ma60",
                     "amount_ma5", "amount_ma20", "amount_min_20", "pct_5", "pct_10", "volatility_20",
                     "high_20", "prev_high_20", "high_60", "low_20", "dist_ma5", "dist_ma20",
-                    "amount_ratio_5", "prev_amount_ratio_5", "zt_5d", "prev_one_word_2d", "prev_divergence",
+                    "amount_ratio_5", "prev_amount_ratio_5", "zt_5d", "prior_lu_10d", "ret_10d_prev",
+                    "prev_one_word_2d", "prev_divergence",
                 ]]
                 active_df = active_df.merge(last_feat, on="stock_code", how="left")
 
@@ -1708,6 +1852,9 @@ def build_four_lane_pool(
         "dormant_styles": scored.get("dormant_styles") or [],
         "frozen_lanes": list(gate.get("frozen_lanes") or action_policy.get("frozen_lanes") or []),
         "style_reasons": scored.get("style_reasons") or {},
+        "elastic_ratio_pct": scored.get("elastic_ratio_pct"),
+        "steady_ratio_pct": scored.get("steady_ratio_pct"),
+        "style_mix_label": scored.get("style_mix_label") or action_policy.get("style_mix_label") or "",
         "min_quality_score": scored.get("min_quality_score"),
         "style_switch_facts": truth.get("style_switch_facts") or {},
         "no_trade": bool(gate.get("no_trade") or action_policy.get("action_level") == "WATCH_ONLY"),

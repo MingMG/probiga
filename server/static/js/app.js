@@ -7646,6 +7646,7 @@
         else conclusion = '本轮选出 ' + targets.length + ' 只，已模拟成交 ' + visibleFills.length + ' 笔，当前持有 ' + currentPositionCount + ' 只';
 
         var h = '<div class="trade-desk">';
+        h += '<div style="padding:8px 12px;margin-bottom:10px;border-radius:8px;background:#fef3c7;border:1px solid #fcd34d;color:#92400e;font-size:12.5px">📦 <b>旧 V2 20万模拟盘（paper-main-v2 · 后台归档对照）</b>：当前与主票池 100% 对应的主模拟盘（09:26竞价确认建仓）请前往「🎯 我的实战交易台」查看。</div>';
         if (criticalFailures.length) truthCode = 'UNAVAILABLE';
         h += '<section class="trade-context-light" data-state="' + truthCode + '"><div><b>' + truthCode + '</b><span>统一决策上下文与权限边界</span></div><dl><div><dt>页面请求日</dt><dd>' + escHtml(context.requested_date || '-') + '</dd></div><div><dt>决策会话日</dt><dd>' + escHtml(context.decision_session_date || context.requested_date || '-') + '</dd></div><div><dt>特征数据日</dt><dd>' + escHtml(context.data_date || tradeDate || '-') + '</dd></div><div><dt>预期数据日</dt><dd>' + escHtml(context.expected_data_date || context.data_date || tradeDate || '-') + '</dd></div><div><dt>run_uid</dt><dd>' + escHtml(context.run_uid || run.run_uid || '-') + '</dd></div><div><dt>decision_at</dt><dd>' + escHtml(context.decision_at || run.decision_at || '-') + '</dd></div><div><dt>evidence_as_of</dt><dd>' + escHtml(context.evidence_as_of || '-') + '</dd></div><div><dt>valid_until</dt><dd>' + escHtml(context.valid_until || '-') + '</dd></div></dl><div class="trade-authority-light"><span class="research">研究：' + (contextLoading ? '等待决策完成' : contextUnavailable ? '不可用' : contextStale ? '历史复核' : contextBlocked ? '门禁阻断' : '可读') + '</span><span class="paper">模拟：' + (paperExecutable ? '可入队，成交前复验' : contextLoading ? '等待批次完成' : contextUnavailable || contextStale || contextBlocked || truthCode === 'EMPTY' ? '不可入队' : decisionScope === 'RESEARCH_ONLY' ? 'RESEARCH_ONLY' : '执行门禁阻断') + '</span><span class="real">真实：固定关闭</span></div></section>';
         h += '<section class="trade-hero ' + (targets.length ? 'has-target' : 'cash') + '">';
@@ -8586,6 +8587,17 @@
                 function flowCls(level) {
                     return (level === 'strong_in' || level === 'in') ? 'c-red' : ((level === 'strong_out' || level === 'out') ? 'c-green' : 'c-gray');
                 }
+                function breakdownHtml(row) {
+                    var cf = row && row.capital_flow_breakdown;
+                    if (!cf || !cf.available) return '';
+                    var m = pfNumberOrNull(cf.main_net);
+                    var mCls = m == null ? 'c-gray' : (m >= 0 ? 'c-red' : 'c-green');
+                    return '<div style="margin-top:2px;font-size:10px;color:#64748b;line-height:1.35" title="' + escAttr((cf.detail_label || '') + ' · ' + (cf.disclaimer || '仅供参考，结合量价防拆单')) + '">' +
+                        '<span class="' + mCls + '" style="font-weight:700">' + escHtml(cf.main_label || '') + '</span>' +
+                        (cf.detail_label ? '<br><span>' + escHtml(cf.detail_label) + '</span>' : '') +
+                        '<br><span style="color:#94a3b8;font-size:9.5px">' + escHtml(cf.flow_time || '') + ' · 仅供参考，结合量价防拆单</span>' +
+                        '</div>';
+                }
                 if (r.flow_status === 'fresh' && r.main_net_inflow != null) {
                     if (r.flow_5m != null || r.flow_attitude_label) {
                         var label = r.flow_attitude_label || '分钟';
@@ -8593,17 +8605,20 @@
                         var cls = flowCls(level);
                         var ratio = r.flow_attitude_ratio != null ? ' / ' + Number(r.flow_attitude_ratio).toFixed(1) + '%' : '';
                         return '<div class="' + cls + '" title="近5分钟资金增量；1m ' + fmtMoney(Number(r.flow_1m || 0)) + ' / 15m ' + fmtMoney(Number(r.flow_15m || 0)) + '">' + label + ratio + '</div>' +
-                            '<div style="font-size:10px;color:#888">今流 ' + pfFmtFlow(r.main_net_inflow) + ' · 5m ' + pfFmtFlow(r.flow_5m) + '</div>';
+                            '<div style="font-size:10px;color:#888">今流 ' + pfFmtFlow(r.main_net_inflow) + ' · 5m ' + pfFmtFlow(r.flow_5m) + '</div>' + breakdownHtml(r);
                     }
                     return '<div class="c-gray" title="今日资金快照已到达；正在积累5分钟变化基线">基线建立中</div>' +
-                        '<div style="font-size:10px;color:#888">今流 ' + pfFmtFlow(r.main_net_inflow) + ' · 5m -</div>';
+                        '<div style="font-size:10px;color:#888">今流 ' + pfFmtFlow(r.main_net_inflow) + ' · 5m -</div>' + breakdownHtml(r);
                 }
                 if (r.flow_status === 'closed' && r.main_net_inflow != null) {
                     var closeLabel = r.flow_attitude_label || '中性';
                     var closeRatio = r.flow_attitude_ratio != null ? ' / ' + Number(r.flow_attitude_ratio).toFixed(1) + '%' : '';
                     var closeTime = r.flow_latest_time || r.flow_trade_date || '-';
                     return '<div class="' + flowCls(r.flow_attitude || 'neutral') + '" title="目标交易日收盘资金">' + escHtml(closeLabel) + closeRatio + '</div>' +
-                        '<div style="font-size:10px;color:#888">净流 ' + pfFmtFlow(r.main_net_inflow) + ' · ' + escHtml(shortDateTimeText(closeTime)) + '</div>';
+                        '<div style="font-size:10px;color:#888">净流 ' + pfFmtFlow(r.main_net_inflow) + ' · ' + escHtml(shortDateTimeText(closeTime)) + '</div>' + breakdownHtml(r);
+                }
+                if (r.capital_flow_breakdown && r.capital_flow_breakdown.available) {
+                    return breakdownHtml(r);
                 }
                 if (r.flow_status === 'stale') {
                     var staleTime = r.flow_latest_time || r.flow_trade_date || '-';
@@ -9523,13 +9538,13 @@
                 aliasViews:{'trading-v3-hypotheses':{tradingView:'hypotheses', label:'之前的判断对没对'}}}
         ]},
         {id:'accounts', group:'持仓与模拟执行', items:[
-            {id:'trading-v3-positions', icon:'02', label:'我的持仓', tradingView:'positions', modulePage:'v3'},
-            {id:'sim-trade', icon:'🤖', label:'旧模拟盘（可操作）'},
+            {id:'trading-v3-positions', icon:'02', label:'旧V2 20万模拟盘持仓（归档）', tradingView:'positions', modulePage:'v3'},
+            {id:'sim-trade', icon:'🤖', label:'旧模拟盘（归档）'},
             {id:'qmt-strategy-results', icon:'◫', label:'QMT每日模拟'}
         ]},
         {id:'reports', group:'复盘、早报与日志', items:[
             {id:'review-deduction', icon:'🎬', label:'复盘演绎与视频'},
-            {id:'zhukuang-funnel', icon:'🧺', label:'竹筐盲选复盘'},
+            {id:'zhukuang-funnel', icon:'🧺', label:'竹筐30天跟踪（实验归档）'},
             {id:'weekly-strategy', icon:'◫', label:'周度策略'}
         ]},
         {id:'ai', group:'AI 问答', items:[

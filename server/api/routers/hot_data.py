@@ -9316,6 +9316,32 @@ def _build_portfolio_snapshot(*, force_live: bool = False) -> dict:
     if portfolio_mode == "post_close":
         _attach_verified_display_bars(rows, close_trade_date)
 
+    # Attach standardized 5-tier capital flow breakdown (主力/超大/大/中/小) without altering alert semantics
+    try:
+        from server.engine.market_truth import attach_capital_flow_breakdown, build_capital_flow_breakdown
+
+        missing_cf_rows: list[dict] = []
+        for r in rows:
+            if r.get("flow_status") in {"fresh", "closed"} and r.get("main_net_inflow") is not None:
+                f_time = str(r.get("flow_latest_time") or "")
+                if not f_time and r.get("flow_trade_date"):
+                    f_time = f"{r['flow_trade_date']} 收盘"
+                r["capital_flow_breakdown"] = build_capital_flow_breakdown(
+                    main_net=r.get("main_net_inflow"),
+                    super_large_net=r.get("max_net_inflow"),
+                    large_net=r.get("lg_net_inflow"),
+                    medium_net=r.get("mid_net_inflow"),
+                    small_net=r.get("sm_net_inflow"),
+                    flow_time=f_time,
+                    flow_source=str(r.get("flow_source") or ("sm_stock_capital_flow_min" if r.get("flow_status") == "fresh" else "sm_stock_capital_flow_daily")),
+                )
+            else:
+                missing_cf_rows.append(r)
+        if missing_cf_rows:
+            attach_capital_flow_breakdown(get_engine(), missing_cf_rows, trade_date=flow_target_date)
+    except Exception:
+        pass
+
     from server.common.account_cash import read_account_cash
 
     cash_info = read_account_cash()
@@ -14069,15 +14095,20 @@ def recommended_stocks(
                 if isinstance(cached, dict) and isinstance(cached.get("data"), list) and cached.get("data"):
                     try:
                         from server.engine.market_truth import (
+                            attach_capital_flow_breakdown,
                             build_candidate_window_labels,
                             enrich_candidates_live_news_and_badges,
                             overlay_live_quotes_on_items,
+                            resolve_style_bucket,
                         )
                         cloned = dict(cached)
                         cloned_rows = [dict(r) if isinstance(r, dict) else r for r in cached["data"]]
                         lm = overlay_live_quotes_on_items(get_engine(), cloned_rows, pool_trade_date=str(cloned.get("date") or ""))
                         for row_c in cloned_rows:
                             if isinstance(row_c, dict):
+                                sb, sb_lbl = resolve_style_bucket(row_c)
+                                row_c["style_bucket"] = sb
+                                row_c["style_bucket_label"] = sb_lbl
                                 row_c.update(
                                     build_candidate_window_labels(
                                         edition=cloned.get("edition"),
@@ -14092,6 +14123,7 @@ def recommended_stocks(
                                     )
                                 )
                         enrich_candidates_live_news_and_badges(get_engine(), cloned_rows)
+                        attach_capital_flow_breakdown(get_engine(), cloned_rows, trade_date=str(cloned.get("close_trade_date") or cloned.get("date") or ""))
                         cloned["data"] = cloned_rows
                         cloned["quote_is_live"] = lm["quote_is_live"]
                         cloned["live_snapshot_at"] = lm["live_snapshot_at"]
@@ -14128,10 +14160,12 @@ def recommended_stocks(
                 from server.engine.market_truth import (
                     apply_effective_caps_to_execution_plan,
                     apply_effective_caps_to_policy,
+                    attach_capital_flow_breakdown,
                     build_candidate_window_labels,
                     load_market_truth,
                     resolve_effective_position_caps,
                     resolve_next_trade_date,
+                    resolve_style_bucket,
                 )
                 from server.engine.strategy_four_lanes import build_four_lane_pool, load_action_pool
 
@@ -14215,6 +14249,7 @@ def recommended_stocks(
                             premarket_adjustment=it.get("premarket_adjustment"),
                             auction_confirmed_at=pool_auc_at,
                         )
+                        sb_k, sb_lbl = resolve_style_bucket(it)
                         unified_rows.append({
                             "stock_code": str(it.get("stock_code") or "").zfill(6),
                             "short_name": str(it.get("stock_name") or ""),
@@ -14227,6 +14262,8 @@ def recommended_stocks(
                             "primary_strategy": lane_k,
                             "lane": lane_k,
                             "lane_name": str(it.get("lane_name") or lane_k),
+                            "style_bucket": sb_k,
+                            "style_bucket_label": sb_lbl,
                             "strategy_profile": str(it.get("sub_strategy") or lane_k),
                             "sub_strategy_name": str(it.get("sub_strategy_name") or it.get("role") or ""),
                             "ranking_score": round(sc_val, 1),
@@ -14294,10 +14331,14 @@ def recommended_stocks(
                         )
                         live_quote_meta = overlay_live_quotes_on_items(eng, unified_rows, pool_trade_date=result["date"])
                         enrich_candidates_live_news_and_badges(eng, unified_rows)
+                        attach_capital_flow_breakdown(eng, unified_rows, trade_date=result["close_trade_date"] or result["date"])
                     except Exception:
                         pass
                     result["data"] = unified_rows
                     result["total"] = len(unified_rows)
+                    result["elastic_ratio_pct"] = pol.get("elastic_ratio_pct")
+                    result["steady_ratio_pct"] = pol.get("steady_ratio_pct")
+                    result["style_mix_label"] = pol.get("style_mix_label") or unified_pool.get("style_mix_label") or ""
                     result["quote_is_live"] = bool(live_quote_meta.get("quote_is_live"))
                     result["live_snapshot_at"] = live_quote_meta.get("live_snapshot_at")
                     result["edition"] = str(unified_pool.get("edition") or "post_close")

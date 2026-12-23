@@ -146,6 +146,9 @@
                 code: r.stock_code,
                 name: r.short_name,
                 reason: r.recommend_reason || r.reason || '',
+                style_bucket: r.style_bucket || '',
+                style_bucket_label: r.style_bucket_label || '',
+                capital_flow_breakdown: r.capital_flow_breakdown || null,
                 selected_window_label: r.selected_window_label || '',
                 watch_window_label: r.watch_window_label || '',
                 watch_status: r.watch_status || '',
@@ -185,6 +188,9 @@
                 name: x.stock_name,
                 sector: x.industry || '',
                 reason: [x.role || x.engine_label || '', x.trigger || '', thTxt].filter(Boolean).join(' ｜ '),
+                style_bucket: x.style_bucket || (key === 'a' ? 'ELASTIC' : 'STEADY'),
+                style_bucket_label: x.style_bucket_label || (key === 'a' ? '⚡ 弹性试错' : '🛡️ 稳健趋势'),
+                capital_flow_breakdown: x.capital_flow_breakdown || null,
                 selected_window_label: x.selected_window_label || '',
                 watch_window_label: x.watch_window_label || '',
                 watch_status: x.watch_status || '',
@@ -208,6 +214,7 @@
                 if (!m) {
                     m = byCode[c] = {
                         code: c, name: '', src: [], reasons: [], sector: '', held: false,
+                        style_bucket: '', style_bucket_label: '', capital_flow_breakdown: null,
                         selected_window_label: '', watch_window_label: '', watch_status: '',
                         is_intraday_new: false, new_badge_label: '',
                         news_alert_badge: '', news_alert_direction: '', live_news_alerts: []
@@ -218,6 +225,11 @@
                 if (r.reason && m.reasons.length < 3 && m.reasons.indexOf(r.reason) < 0) m.reasons.push(r.reason);
                 if (!m.sector && r.sector) m.sector = r.sector;
                 if (!m.name && r.name) m.name = r.name;
+                if (!m.style_bucket && r.style_bucket) m.style_bucket = r.style_bucket;
+                if (!m.style_bucket_label && r.style_bucket_label) m.style_bucket_label = r.style_bucket_label;
+                if ((!m.capital_flow_breakdown || !m.capital_flow_breakdown.available) && r.capital_flow_breakdown && r.capital_flow_breakdown.available) {
+                    m.capital_flow_breakdown = r.capital_flow_breakdown;
+                }
                 if (!m.selected_window_label && r.selected_window_label) m.selected_window_label = r.selected_window_label;
                 if (!m.watch_window_label && r.watch_window_label) m.watch_window_label = r.watch_window_label;
                 if (!m.watch_status && r.watch_status) m.watch_status = r.watch_status;
@@ -421,9 +433,11 @@
             var laneSummary = ['short_term', 'swing', 'main_wave', 'mainline'].map(function (k) {
                 return laneNames[k] + ' ' + ((mtLanes[k] || []).length) + ' 只';
             }).join('｜');
+            var polMix = (cockpit.action_policy && cockpit.action_policy.style_mix_label) || (mtGate && mtGate.style_mix_label) || '';
             h += '<div class="st-headline">' + lightIcon + ' ' + esc(mtGate.headline || mk.headline || (mk.cycle || '市场研判')) + '</div>';
             h += '<div class="st-muted">情绪周期：<b>' + esc(mk.cycle || '—') + '</b>｜生效总仓上限 <b>≤' + esc(effCap != null ? effCap + '%' : '—') + '</b>'
                 + (singleCap != null ? '（单票 ≤' + esc(singleCap) + '%）' : '')
+                + (polMix ? '｜风格配比：<b>' + esc(polMix) + '</b>' : '')
                 + '｜开放赛道：<b>' + esc(activeList.length ? activeList.join(' / ') : '全部冻结（停手空仓）') + '</b></div>';
             h += '<div class="st-muted">统一四赛道：' + esc(laneSummary)
                 + '｜依据收盘数据：<b>' + esc(closeTd) + '</b>' + (appTd ? ' → 适用交易日：<b>' + esc(appTd) + '</b>' : '') + '</div>';
@@ -446,7 +460,7 @@
             var eqVal = Number(upl.total_equity != null ? upl.total_equity : 100000).toFixed(0);
             var cashPct = Number(upl.cash_pct != null ? upl.cash_pct : 100).toFixed(1);
             h += '<div style="margin-top:6px;padding:6px 10px;border-radius:6px;background:#f0fdfa;border:1px solid #99f6e4;font-size:12px;color:#115e59">'
-                + '<b>🧪 统一四赛道模拟账本（SIMULATION_ONLY）</b>：净值 <b>' + esc(navVal) + '</b>（累计 <b>' + esc(retStr) + '</b>）'
+                + '<b>🧪 主模拟盘（100%对应本主票池 · 09:26竞价确认建仓）</b>：净值 <b>' + esc(navVal) + '</b>（累计 <b>' + esc(retStr) + '</b>）'
                 + '｜总资产 <b>¥' + esc(eqVal) + '</b>｜现金 <b>' + esc(cashPct) + '%</b>'
                 + '｜模拟持仓 <b>' + Number(upl.open_positions_count || 0) + '</b> 只 / 已平仓 <b>' + Number(upl.closed_trades_count || 0) + '</b> 笔'
                 + '｜空仓避险 <b>' + Number(upl.cash_defense_days || 0) + '</b> 天</div>';
@@ -482,7 +496,7 @@
                 h += '<span class="st-muted">持仓已接入交易台防套牢监测</span>';
             }
         }
-        h += '<button type="button" class="st-link" data-st-nav="trading-v3-positions">去持仓页看明细 →</button></section>';
+        h += '<button type="button" class="st-link" data-st-nav="portfolio">去实盘持仓明细 →</button></section>';
         return h;
     }
     function sourceStatusHtml(d) {
@@ -613,12 +627,26 @@
         h += '</section>';
         return h;
     }
+    function capitalFlowCellHtml(cf) {
+        if (!cf || !cf.available) {
+            return '<span class="st-muted" style="font-size:11px">—</span>';
+        }
+        var m = num(cf.main_net);
+        var cls = m == null ? '' : (m > 0 ? 'red' : (m < 0 ? 'green' : 'gray'));
+        var mColor = m == null ? '#64748b' : (m > 0 ? '#dc2626' : (m < 0 ? '#16a34a' : '#475569'));
+        var tip = (cf.detail_label || '') + (cf.flow_time ? ' · ' + cf.flow_time : '') + ' · ' + (cf.disclaimer || '仅供参考，结合量价防拆单');
+        return '<div title="' + esc(tip) + '" style="line-height:1.35">'
+            + '<div style="font-weight:700;font-size:12px;color:' + mColor + '" class="' + cls + '">' + esc(cf.main_label || '主力 —') + '</div>'
+            + '<div style="font-size:10.5px;color:#64748b;white-space:nowrap">' + esc(cf.detail_label || '') + '</div>'
+            + '<div style="font-size:9.5px;color:#94a3b8">' + esc(cf.flow_time || '') + ' · 仅供参考，结合量价防拆单</div>'
+            + '</div>';
+    }
     function render() {
         var d = state.data, c = state.container;
         if (!d || !c) return;
         c.innerHTML = '<div class="st-page">' + dateAndEvolutionHtml(d) + conclusionHtml(d) + holdingsHtml(d) + sourceStatusHtml(d) + filtersHtml(d)
-            + '<div class="st-table-wrap"><table class="st-table"><thead><tr><th>股票</th><th>板块/题材</th><th>来源</th><th>为什么选它</th><th class="st-num" data-st-chg-head>涨跌</th><th class="st-num">操作</th></tr></thead><tbody data-st-body></tbody></table></div>'
-            + '<div class="st-muted st-foot">同一只股票被多个来源选中时只显示一行。仅供研究参考，不会自动下单。各来源的完整内容在上方「票池视图」里。</div></div>';
+            + '<div class="st-table-wrap"><table class="st-table"><thead><tr><th>股票 / 风格</th><th>板块/题材</th><th>来源</th><th>主力资金（5档）</th><th>为什么选它</th><th class="st-num" data-st-chg-head>涨跌</th><th class="st-num">操作</th></tr></thead><tbody data-st-body></tbody></table></div>'
+            + '<div class="st-muted st-foot">主视图聚焦 1 套统一主票池 + 1 个主模拟盘 + 实盘持仓。资金流向仅供参考，谨防拆单失真，结合量价看。不会自动下单。</div></div>';
         renderTable();
     }
     function renderTable() {
@@ -676,17 +704,26 @@
                     + (m.watch_window_label ? '<span style="display:inline-block;padding:1px 6px;border-radius:4px;font-size:10.5px;font-weight:600;' + wStyle + '">' + wIcon + esc(m.watch_window_label) + '</span>' : '')
                     + '</div>';
             }
+            var sbTag = '';
+            if (m.style_bucket_label) {
+                var isEl = m.style_bucket === 'ELASTIC';
+                var sbStyle = isEl
+                    ? 'background:#fef3c7;color:#92400e;border:1px solid #fcd34d'
+                    : 'background:#eff6ff;color:#1d4ed8;border:1px solid #bfdbfe';
+                sbTag = '<span style="display:inline-block;margin-left:4px;padding:1px 6px;border-radius:999px;font-size:10.5px;font-weight:700;' + sbStyle + '">' + esc(m.style_bucket_label) + '</span>';
+            }
             return '<tr>'
-                + '<td><button type="button" class="st-stock" data-st-stock="' + m.code + '">' + esc(m.name) + ' <small>' + m.code + '</small></button>' + (m.held ? '<span class="st-held">已持有</span>' : '') + vetTag + evTag + winBadges + '</td>'
+                + '<td><button type="button" class="st-stock" data-st-stock="' + m.code + '">' + esc(m.name) + ' <small>' + m.code + '</small></button>' + sbTag + (m.held ? '<span class="st-held">已持有</span>' : '') + vetTag + evTag + winBadges + '</td>'
                 + '<td class="st-muted">' + esc(m.sector || '—') + '</td>'
                 + '<td>' + m.src.map(function (k) { return '<span class="st-tag">' + esc(labels[k]) + '</span>'; }).join('') + '</td>'
+                + '<td>' + capitalFlowCellHtml(m.capital_flow_breakdown) + '</td>'
                 + '<td class="st-reason" title="' + esc(reason) + '">' + esc(reason || '—') + '</td>'
                 + '<td class="st-num ' + chgCls + '">' + (chg == null ? '—' : (chg > 0 ? '+' : '') + chg.toFixed(2) + '%') + '</td>'
                 + '<td class="st-num">' + (m.held
                     ? '<button type="button" class="st-link" data-st-nav="portfolio">看持仓</button>'
                     : '<button type="button" class="st-link" data-st-watch="' + m.code + '">加自选</button>') + '</td>'
                 + '</tr>';
-        }).join('') : '<tr><td colspan="6" class="st-empty">' + (d.rows.length ? '没有符合条件的股票' : '今天各来源都还没有选出股票') + '</td></tr>';
+        }).join('') : '<tr><td colspan="7" class="st-empty">' + (d.rows.length ? '没有符合条件的股票' : '今天各来源都还没有选出股票') + '</td></tr>';
         var count = c.querySelector('[data-st-count]');
         if (count) count.textContent = '共 ' + list.length + ' 只';
         var head = c.querySelector('[data-st-chg-head]');

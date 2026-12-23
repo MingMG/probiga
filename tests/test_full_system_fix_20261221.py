@@ -226,28 +226,38 @@ def test_item2_unified_paper_ledger_entry_mtm_stop_and_safety():
     assert UNIFIED_SIGNAL_AUTO_ORDER_FROZEN is True
     eng = _make_sqlite_engine()
 
-    # Day 1: Open paper position on 300115 at 28.00 (hard_stop=26.50, tp=31.00)
-    truth_d1 = {"trade_date": "2026-12-18", "no_trade_gate": {"no_trade": False}, "metrics": {"return_median_pct": 0.6}}
+    # Day 1 18:15 review MUST NOT open new positions prematurely
+    truth_d1 = {"trade_date": "2026-12-18", "applicable_trade_date": "2026-12-18", "no_trade_gate": {"no_trade": False}, "metrics": {"return_median_pct": 0.6}}
     pool_d1 = {
         "trade_date": "2026-12-18",
+        "execution_date": "2026-12-18",
         "flat_items": [{
             "stock_code": "300115",
             "stock_name": "长盈精密",
             "lane": "swing",
             "lane_name": "波段低吸",
-            "close": 28.00,
+            "style_bucket": "STEADY",
+            "style_bucket_label": "🛡️ 稳健趋势",
+            "close": 27.50,
+            "auction_open": 28.00,
             "hard_stop_price": 26.50,
             "take_profit_1": 31.00,
             "auction_status": "EXECUTABLE",
         }],
     }
     caps_d1 = {"effective_position_cap_pct": 40, "effective_single_cap_pct": 20}
-    s1 = sync_unified_paper_ledger(eng, market_truth=truth_d1, action_pool=pool_d1, effective_caps=caps_d1, mode="review")
+    s_rev0 = sync_unified_paper_ledger(eng, market_truth=truth_d1, action_pool=pool_d1, effective_caps=caps_d1, mode="review")
+    assert s_rev0["open_positions_count"] == 0
+
+    # Day 1 09:26 auction opens paper position on 300115 at auction_open=28.00 (hard_stop=26.50, tp=31.00)
+    s1 = sync_unified_paper_ledger(eng, market_truth=truth_d1, action_pool=pool_d1, effective_caps=caps_d1, mode="auction")
     assert s1["mode"] == "SIMULATION_ONLY"
     assert s1["automatic_real_order_submission"] is False
     assert s1["real_order_authority"] is False
     assert s1["open_positions_count"] == 1
     assert s1["open_positions"][0]["stock_code"] == "300115"
+    assert s1["open_positions"][0]["entry_price"] == 28.00
+    assert s1["open_positions"][0]["entry_mode"] == "auction_0926"
     assert s1["open_positions"][0]["shares"] == 700  # floor(20000 / 2800) * 100
 
     # Day 2: Mark-to-market upward (close=29.40, low=27.50 > stop, high=29.60 < tp)
