@@ -7876,6 +7876,129 @@
         if (container) loadDailyPoolPage(null, container);
     };
 
+    function loadUnifiedPaperTab(container, requestedDate) {
+        container.innerHTML = '<div class="loading">正在加载统一模拟盘（与主票池 100% 对应）…</div>';
+        var td = String(requestedDate || '').slice(0, 10);
+        var url = '/api/strategy-center/solo-cockpit' + (/^\d{4}-\d{2}-\d{2}$/.test(td) ? ('?trade_date=' + encodeURIComponent(td)) : '');
+        return fetchRawJsonWithTimeout(url, 15000, { cache: 'no-store' }).then(function (data) {
+            if (!data || data.status !== 'ok') {
+                throw new Error((data && (data.reason || data.error)) || '统一模拟盘暂不可用');
+            }
+            var upl = data.unified_paper_ledger || ((data.shadow_ledger || {}).unified_paper_ledger) || {};
+            var openPos = Array.isArray(upl.open_positions) ? upl.open_positions : [];
+            var closedTrades = Array.isArray(upl.recent_closed_trades) ? upl.recent_closed_trades : [];
+            var curve = Array.isArray(upl.equity_curve) ? upl.equity_curve : [];
+            var mk = data.market || {};
+            var pol = data.action_policy || {};
+            var nav = Number(upl.nav != null ? upl.nav : 1);
+            var cumRet = Number(upl.cum_return_pct || 0);
+            var cumColor = cumRet > 0 ? '#dc2626' : (cumRet < 0 ? '#16a34a' : '#475569');
+            var eq = Number(upl.total_equity != null ? upl.total_equity : (upl.initial_capital || 100000));
+            var cash = Number(upl.cash != null ? upl.cash : eq);
+            var cashPct = Number(upl.cash_pct != null ? upl.cash_pct : 100);
+            var posPct = Math.max(0, 100 - cashPct);
+            var maxDd = Number(upl.max_drawdown_pct || 0);
+            var card = 'background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:16px;margin-bottom:14px;box-shadow:0 1px 2px rgba(15,23,42,.04)';
+            var th = 'text-align:left;padding:8px 8px;border-bottom:1px solid #e2e8f0;font-size:12px;color:#475569;white-space:nowrap';
+            var tdS = 'padding:8px 8px;border-bottom:1px solid #f1f5f9;font-size:12.5px;vertical-align:middle';
+            function fmtN(v, d) { return (v == null || isNaN(Number(v))) ? '—' : Number(v).toFixed(d == null ? 2 : d); }
+            function fmtP(v) {
+                if (v == null || isNaN(Number(v))) return '—';
+                var n = Number(v);
+                var col = n > 0 ? '#dc2626' : (n < 0 ? '#16a34a' : '#64748b');
+                return '<span style="color:' + col + ';font-weight:700">' + (n > 0 ? '+' : '') + n.toFixed(2) + '%</span>';
+            }
+            var h = '<div style="max-width:1280px;margin:0 auto;padding:4px 0 24px">';
+            h += '<section style="' + card + ';border-left:4px solid #0f766e">' +
+                '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px">' +
+                '<div><div style="font-size:11.5px;color:#0f766e;font-weight:700">🧪 统一模拟盘（SIMULATION_ONLY · 与当前主票池 100% 对应 · 仅模拟不触碰实盘）</div>' +
+                '<h2 style="margin:4px 0 2px;font-size:20px;color:#0f172a">模拟净值 <b>' + nav.toFixed(4) + '</b> <span style="color:' + cumColor + ';font-size:16px">(' + (cumRet >= 0 ? '+' : '') + cumRet.toFixed(2) + '%)</span></h2>' +
+                '<div style="font-size:12px;color:#64748b">' + escHtml(upl.entry_timing_rule || '09:26 竞价确认后按实时价统一建仓 · 18:15 仅收盘盯市与止损/止盈平仓') + '</div></div>' +
+                '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
+                '<span style="padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600;background:#f0fdfa;color:#0f766e;border:1px solid #99f6e4">' + (upl.active ? ('盯市至 ' + escHtml(upl.last_trade_date)) : '待次日 09:26 建仓') + '</span>' +
+                '<button type="button" onclick="switchTab(\'strategy-today\')" style="padding:6px 12px;border:1px solid #cbd5e1;border-radius:8px;background:#fff;color:#0f172a;cursor:pointer;font-size:12px;font-weight:600">📋 看主票池</button>' +
+                '<button type="button" onclick="switchTab(\'my-cockpit\')" style="padding:6px 12px;border:none;border-radius:8px;background:#0f766e;color:#fff;cursor:pointer;font-size:12px;font-weight:600">🎯 回实战交易台</button>' +
+                '</div></div>' +
+                '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px">' +
+                '<div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:10px 12px"><div style="font-size:11.5px;color:#64748b">模拟总资产 / 初始本金</div><div style="font-size:17px;font-weight:800;color:#0f172a;margin-top:3px">¥' + fmtN(eq, 0) + ' <small style="font-weight:500;color:#94a3b8">/ ¥' + fmtN(upl.initial_capital || 100000, 0) + '</small></div></div>' +
+                '<div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:10px 12px"><div style="font-size:11.5px;color:#64748b">现金 / 当前仓位</div><div style="font-size:17px;font-weight:800;color:#0f172a;margin-top:3px">' + cashPct.toFixed(1) + '% 现金 <small style="font-weight:600;color:#2563eb">/ ' + posPct.toFixed(1) + '% 仓位</small></div><div style="font-size:11px;color:#64748b">可用现金 ¥' + fmtN(cash, 0) + '</div></div>' +
+                '<div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:10px 12px"><div style="font-size:11.5px;color:#64748b">持仓 / 已平仓 / 胜率</div><div style="font-size:17px;font-weight:800;color:#0f172a;margin-top:3px">' + (upl.open_positions_count || 0) + ' 只 / ' + (upl.closed_trades_count || 0) + ' 笔</div><div style="font-size:11px;color:#64748b">胜率 ' + (upl.win_rate_pct != null ? (upl.win_rate_pct + '% · 均益 ' + fmtP(upl.avg_trade_ret_pct)) : '样本累积中') + '</div></div>' +
+                '<div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:10px 12px"><div style="font-size:11.5px;color:#64748b">最大回撤 / 空仓避险</div><div style="font-size:17px;font-weight:800;color:#b91c1c;margin-top:3px">' + maxDd.toFixed(2) + '% <small style="font-weight:600;color:#0f766e">· 避险 ' + (upl.cash_defense_days || 0) + ' 天</small></div><div style="font-size:11px;color:#64748b">当前市场：' + escHtml(mk.cycle || '—') + (pol.style_mix_label ? (' · ' + escHtml(pol.style_mix_label)) : '') + '</div></div>' +
+                '</div></section>';
+
+            h += '<section style="' + card + '">' +
+                '<h3 style="margin:0 0 10px;font-size:15.5px;color:#0f172a">📌 当前模拟持仓（' + openPos.length + ' 只）</h3>';
+            if (openPos.length) {
+                h += '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse"><thead><tr>' +
+                    '<th style="' + th + '">建仓日</th><th style="' + th + '">风格 / 赛道</th><th style="' + th + '">标的</th><th style="' + th + '">持股 / 仓位</th><th style="' + th + '">买入价 / 现价</th><th style="' + th + '">浮盈</th><th style="' + th + '">硬止损 / 止盈目标</th><th style="' + th + '">持有天数</th>' +
+                    '</tr></thead><tbody>' +
+                    openPos.map(function (p) {
+                        var sbLbl = p.style_bucket_label || (p.style_bucket === 'ELASTIC' ? '⚡ 弹性试错' : '🛡️ 稳健趋势');
+                        var sbStyle = p.style_bucket === 'ELASTIC' ? 'background:#fef3c7;color:#92400e;border:1px solid #fcd34d' : 'background:#eff6ff;color:#1d4ed8;border:1px solid #bfdbfe';
+                        return '<tr><td style="' + tdS + '">' + escHtml(p.entry_date || '—') + '</td>' +
+                            '<td style="' + tdS + '"><span style="padding:1px 6px;border-radius:999px;font-size:10.5px;font-weight:700;' + sbStyle + '">' + escHtml(sbLbl) + '</span> <span style="font-size:11.5px;color:#64748b">' + escHtml(p.lane_name || p.lane || '') + '</span></td>' +
+                            '<td style="' + tdS + '"><a href="javascript:void(0)" onclick="window.openStockDetail(\'' + escAttr(p.stock_code) + '\')" style="color:#2563eb;font-weight:700;text-decoration:none">' + escHtml(p.stock_code + ' ' + (p.stock_name || '')) + '</a></td>' +
+                            '<td style="' + tdS + '">' + escHtml(p.shares || 0) + ' 股 · <b>' + fmtN(p.weight_pct, 1) + '%</b></td>' +
+                            '<td style="' + tdS + '">' + fmtN(p.entry_price) + ' / <b>' + fmtN(p.latest_price) + '</b></td>' +
+                            '<td style="' + tdS + '">' + fmtP(p.unrealized_pnl_pct) + '</td>' +
+                            '<td style="' + tdS + '"><span style="color:#b91c1c">' + fmtN(p.hard_stop) + '</span> / <span style="color:#15803d">' + fmtN(p.take_profit_1) + '</span></td>' +
+                            '<td style="' + tdS + '">' + escHtml(p.holding_days || 0) + ' 天</td></tr>';
+                    }).join('') + '</tbody></table></div>';
+            } else {
+                h += '<div style="padding:14px;border-radius:8px;background:#f8fafc;color:#475569;font-size:13px">当前模拟空仓等待中：18:15 盘后窗口只做收盘盯市与止损/止盈平仓，次日 09:26 竞价确认后按实时价统一建仓。</div>';
+            }
+            h += '</section>';
+
+            h += '<section style="' + card + '">' +
+                '<h3 style="margin:0 0 10px;font-size:15.5px;color:#0f172a">📜 已平仓模拟交易记录（最近 ' + closedTrades.length + ' 笔）</h3>';
+            if (closedTrades.length) {
+                h += '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse"><thead><tr>' +
+                    '<th style="' + th + '">标的</th><th style="' + th + '">赛道</th><th style="' + th + '">建仓 → 平仓</th><th style="' + th + '">买价 → 卖价</th><th style="' + th + '">持有</th><th style="' + th + '">退出原因</th><th style="' + th + '">扣费净收益</th><th style="' + th + '">模拟盈亏</th>' +
+                    '</tr></thead><tbody>' +
+                    closedTrades.map(function (t) {
+                        var pnl = Number(t.pnl_yuan || 0);
+                        var pnlCol = pnl > 0 ? '#dc2626' : (pnl < 0 ? '#16a34a' : '#64748b');
+                        return '<tr><td style="' + tdS + '"><a href="javascript:void(0)" onclick="window.openStockDetail(\'' + escAttr(t.stock_code) + '\')" style="color:#2563eb;font-weight:600;text-decoration:none">' + escHtml(t.stock_code + ' ' + (t.stock_name || '')) + '</a></td>' +
+                            '<td style="' + tdS + '">' + escHtml(t.lane_name || t.lane || '—') + '</td>' +
+                            '<td style="' + tdS + '">' + escHtml((t.entry_date || '—') + ' → ' + (t.exit_date || '—')) + '</td>' +
+                            '<td style="' + tdS + '">' + fmtN(t.entry_price) + ' → ' + fmtN(t.exit_price) + '</td>' +
+                            '<td style="' + tdS + '">' + escHtml(t.holding_days || 0) + ' 天</td>' +
+                            '<td style="' + tdS + '">' + escHtml(t.exit_reason || '—') + '</td>' +
+                            '<td style="' + tdS + '">' + fmtP(t.net_ret_pct) + '</td>' +
+                            '<td style="' + tdS + ';color:' + pnlCol + ';font-weight:700">' + (pnl >= 0 ? '+' : '') + '¥' + fmtN(pnl, 0) + '</td></tr>';
+                    }).join('') + '</tbody></table></div>';
+            } else {
+                h += '<div style="font-size:12.5px;color:#64748b">尚无已平仓记录（首次 09:26 竞价建仓并触发止损/止盈/到期退出后自动记录）。</div>';
+            }
+            if (curve.length) {
+                h += '<div style="margin-top:10px;padding-top:8px;border-top:1px dashed #e2e8f0;font-size:11.5px;color:#64748b">近期盯市净值：' +
+                    curve.slice(-6).map(function (pt) {
+                        return escHtml(pt.trade_date) + ' <b>' + fmtN(pt.nav, 4) + '</b>(' + (pt.cash_defense ? '空仓避险' : ('持' + (pt.open_positions || 0) + '只')) + ')';
+                    }).join(' ｜ ') + '</div>';
+            }
+            h += '</section>';
+
+            h += '<details style="margin-top:14px;padding:8px 12px;border-radius:8px;background:#f8fafc;border:1px dashed #e2e8f0;font-size:11.5px;color:#94a3b8">' +
+                '<summary style="cursor:pointer;color:#64748b;user-select:none">历史归档模拟盘入口（仅后台留档对照，不参与主票池）</summary>' +
+                '<div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:8px;padding-top:6px;border-top:1px solid #e2e8f0">' +
+                '<a href="javascript:void(0)" onclick="switchTab(\'trading-v3-positions\')" style="color:#64748b;text-decoration:underline">旧V2 20万模拟盘持仓 (paper-main-v2)</a>' +
+                '<a href="javascript:void(0)" onclick="window._openLegacyPaperV2Desk()" style="color:#64748b;text-decoration:underline">旧V2 20万模拟盘总览</a>' +
+                '<a href="javascript:void(0)" onclick="switchTab(\'qmt-strategy-results\')" style="color:#64748b;text-decoration:underline">QMT每日模拟</a>' +
+                '<a href="javascript:void(0)" onclick="switchTab(\'sim-trade\')" style="color:#64748b;text-decoration:underline">旧模拟盘（归档）</a>' +
+                '<a href="javascript:void(0)" onclick="switchTab(\'zhukuang-funnel\')" style="color:#64748b;text-decoration:underline">竹筐30天盲选跟踪</a>' +
+                '</div></details></div>';
+            container.innerHTML = h;
+            setStatus('统一模拟盘已更新');
+        }).catch(function (err) {
+            container.innerHTML = '<div class="loading" style="color:#b91c1c">统一模拟盘加载失败：' + escHtml((err && err.message) || err) + '</div>';
+            setStatus('统一模拟盘加载失败', true);
+        });
+    }
+    window._openLegacyPaperV2Desk = function () {
+        var c = el('tab-trading');
+        if (c) loadTradingDesk(c, currentDateValue());
+    };
+
     /* ===== Tabs ===== */
     var LOADERS = {
         'my-cockpit': function (d, c) {
@@ -7927,7 +8050,10 @@
             });
         },
         trading: function (d, c) {
-            loadTradingDesk(c, d);
+            return loadUnifiedPaperTab(c, d);
+        },
+        'trading-v3-positions': function (d, c) {
+            return loadTradingModulePage(c, { id: 'trading-v3-positions', label: '旧V2 20万模拟盘持仓（归档）', tradingView: 'positions', modulePage: 'v3' }, d);
         },
         /* ── 市场概览 ── */
         command: function (d, c) {
@@ -9482,8 +9608,7 @@
             {id:'intraday-flow', icon:'🌊', label:'盘中资金轮动'},
             {id:'workbench', icon:'◉', label:'A股大看板'},
             {id:'trading-day', icon:'◷', label:'今日看盘'},
-            {id:'command', icon:'🧭', label:'智能决策'},
-            {id:'trading', icon:'◎', label:'交易与复盘总览'}
+            {id:'command', icon:'🧭', label:'智能决策'}
         ]},
         {id:'market', group:'大盘与外围', items:[
             {id:'market-overview', icon:'📊', label:'行情概览'},
@@ -9518,7 +9643,6 @@
         ]},
         {id:'stocks', group:'个股与自选', items:[
             {id:'stock-list', icon:'📋', label:'全市场股票'},
-            {id:'portfolio', icon:'📈', label:'自选股'},
             {id:'strong', icon:'🔥', label:'强势股', aliases:['multi3','multi5']},
             {id:'fused', icon:'📊', label:'个股热榜', aliases:['ths','east','xq','sina']}
         ]},
@@ -9537,10 +9661,9 @@
                 aliases:['strategy-backtest','trading-v3-hypotheses'],
                 aliasViews:{'trading-v3-hypotheses':{tradingView:'hypotheses', label:'之前的判断对没对'}}}
         ]},
-        {id:'accounts', group:'持仓与模拟执行', items:[
-            {id:'trading-v3-positions', icon:'02', label:'旧V2 20万模拟盘持仓（归档）', tradingView:'positions', modulePage:'v3'},
-            {id:'sim-trade', icon:'🤖', label:'旧模拟盘（归档）'},
-            {id:'qmt-strategy-results', icon:'◫', label:'QMT每日模拟'}
+        {id:'accounts', group:'持仓与模拟盘', items:[
+            {id:'portfolio', icon:'📈', label:'我的实盘持仓'},
+            {id:'trading', icon:'🧪', label:'统一模拟盘'}
         ]},
         {id:'reports', group:'复盘、早报与日志', items:[
             {id:'review-deduction', icon:'🎬', label:'复盘演绎与视频'},
