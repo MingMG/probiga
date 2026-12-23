@@ -466,7 +466,8 @@ def _summarize_unified_paper_state(state: dict[str, Any]) -> dict[str, Any]:
     return {
         "schema": str(state.get("schema") or "probiga.unified-four-lane-paper-ledger.v1"),
         "mode": "SIMULATION_ONLY",
-        "label": "统一四赛道策略自动模拟账本（SIMULATION_ONLY / 样本外模拟跟踪）",
+        "label": "统一四赛道主模拟盘（SIMULATION_ONLY · 09:26竞价确认按实时价建仓）",
+        "entry_timing_rule": "09:26 竞价确认后按实时价统一建仓 · 18:15 仅收盘盯市与止损/止盈平仓",
         "automatic_real_order_submission": False,
         "real_order_authority": False,
         "active": bool(state.get("last_trade_date")),
@@ -514,16 +515,24 @@ def sync_unified_paper_ledger(
 ) -> dict[str, Any]:
     """Automatically run unified 4-lane paper trading loop (SIMULATION_ONLY, zero real orders).
 
-    1. Marks open paper positions against real ``sm_stock_kline`` on ``trade_date``.
-    2. Settles hard-stop / take-profit / max-hold-day exits with 0.15% round-trip friction.
-    3. Opens new paper positions respecting ``effective_position_cap_pct`` & 09:26 green-light rules
-       (or logs an explicit empty-position defense day when cap == 0 / no eligible targets).
+    1. ``mode == "review"`` (18:15 post-close): marks open paper positions against real
+       ``sm_stock_kline`` on ``trade_date`` and settles hard-stop / take-profit / max-hold-day exits
+       with 0.15% round-trip friction. NEVER opens next-day positions prematurely.
+    2. ``mode == "auction"`` (09:26 next-morning auction): opens new paper positions from the
+       final pool (including 08:30 premarket additions) ONLY for ``EXECUTABLE`` green-light targets
+       at live/auction prices, respecting ``effective_position_cap_pct`` and elastic/steady mix.
     """
     from server.engine.gj_live_broker import _kv_get, _kv_set
+    from server.engine.market_truth import resolve_style_bucket
 
     td = str(market_truth.get("trade_date") or action_pool.get("trade_date") or "")[:10]
     if not td:
         return _summarize_unified_paper_state(_default_unified_paper_state())
+    exec_td = (
+        str(action_pool.get("execution_date") or market_truth.get("applicable_trade_date") or td)[:10]
+        if mode == "auction"
+        else td
+    )
 
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     eff_pos_cap = max(0, min(100, int(effective_caps.get("effective_position_cap_pct") or 0)))
@@ -624,7 +633,7 @@ def sync_unified_paper_ledger(
 
         open_positions = remaining_open
 
-        # Step 2: Auto paper entry (idempotent by trade_date + stock_code)
+        # Step 2: Auto paper entry — STRICTLY 09:26 auction window only (18:15 review only does MTM/exits)
         total_eq_now = cash + sum(
             float(p.get("shares") or 0) * float(p.get("latest_price") or p.get("entry_price") or 0.0)
             for p in open_positions
@@ -635,32 +644,42 @@ def sync_unified_paper_ledger(
             for p in open_positions
         )
         held_set = {str(p.get("stock_code") or "").zfill(6) for p in open_positions}
-        opened_today = any(str(p.get("entry_date") or "")[:10] == td for p in open_positions)
+        opened_today = any(str(p.get("entry_date") or "")[:10] == exec_td for p in open_positions)
         opened_count = 0
 
-        if not no_trade and eff_pos_cap > 0 and eff_single_cap > 0 and candidates and not opened_today:
-            eligible: list[dict[str, Any]] = []
+        if mode == "auction" and not no_trade and eff_pos_cap > 0 and eff_single_cap > 0 and candidates and not opened_today:
+            eligible_elastic: list[dict[str, Any]] = []
+            eligible_steady: list[dict[str, Any]] = []
             for it in candidates:
                 code = str(it.get("stock_code") or "").zfill(6)
                 if not code or code in held_set:
                     continue
                 auct_st = str(it.get("auction_status") or "").upper()
-                if mode == "auction":
-                    if auct_st != "EXECUTABLE":
-                        continue
-                elif auct_st in {"UNFILLABLE_SKIP", "REJECT_WEAK"}:
+                if auct_st != "EXECUTABLE":
                     continue
-                px = float(it.get("live_price") or it.get("auction_open") or it.get("close") or 0.0)
+                px = float(it.get("auction_open") or it.get("live_price") or 0.0)
                 if px <= 0:
                     continue
-                eligible.append(it)
+                bucket, _ = resolve_style_bucket(it)
+                if bucket == "ELASTIC":
+                    eligible_elastic.append(it)
+                else:
+                    eligible_steady.append(it)
+
+            # Interleave elastic & steady candidates so both buckets get fair allocation at 09:26
+            eligible: list[dict[str, Any]] = []
+            for idx in range(max(len(eligible_elastic), len(eligible_steady))):
+                if idx < len(eligible_steady):
+                    eligible.append(eligible_steady[idx])
+                if idx < len(eligible_elastic):
+                    eligible.append(eligible_elastic[idx])
 
             for it in eligible[:4]:
                 avail_budget = min(cash, max(0.0, max_invested_yuan - cur_invested_yuan))
                 if avail_budget < 1000.0:
                     break
                 code = str(it.get("stock_code") or "").zfill(6)
-                px = float(it.get("live_price") or it.get("auction_open") or it.get("close") or 0.0)
+                px = float(it.get("auction_open") or it.get("live_price") or 0.0)
                 target_alloc = min(avail_budget, total_eq_now * (eff_single_cap / 100.0))
                 lots = int(target_alloc // (px * 100.0))
                 if lots <= 0:
@@ -671,6 +690,7 @@ def sync_unified_paper_ledger(
                     continue
                 hard_stop = float(it.get("hard_stop_price") or it.get("stop_loss_price") or round(px * 0.94, 2))
                 tp1 = float(it.get("take_profit_1") or round(px * 1.12, 2))
+                sb, sb_lbl = resolve_style_bucket(it)
                 cash = round(cash - cost_amt, 2)
                 cur_invested_yuan += cost_amt
                 held_set.add(code)
@@ -679,8 +699,10 @@ def sync_unified_paper_ledger(
                     "stock_name": str(it.get("stock_name") or code),
                     "lane": str(it.get("lane") or "swing"),
                     "lane_name": str(it.get("lane_name") or it.get("lane") or "统一四赛道"),
-                    "entry_date": td,
-                    "last_mark_date": td,
+                    "style_bucket": sb,
+                    "style_bucket_label": sb_lbl,
+                    "entry_date": exec_td,
+                    "last_mark_date": exec_td,
                     "entry_price": round(px, 4),
                     "latest_price": round(px, 4),
                     "shares": shares,
@@ -690,7 +712,7 @@ def sync_unified_paper_ledger(
                     "take_profit_1": round(tp1, 4),
                     "holding_days": 0,
                     "unrealized_pnl_pct": 0.0,
-                    "entry_mode": mode,
+                    "entry_mode": "auction_0926",
                     "recorded_at": now_str,
                 })
                 opened_count += 1

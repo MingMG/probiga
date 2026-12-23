@@ -116,7 +116,7 @@ def test_strategy_today_page_is_wired_into_index_and_loader():
     app = (ROOT / "server/static/js/app.js").read_text(encoding="utf-8")
     assert 'id="tab-strategy-today"' in index
     assert 'id="shellViewTabs"' in index
-    assert '/static/js/strategy-today.js?v=dd2735fbb8299355' in index
+    assert '/static/js/strategy-today.js?v=20261223a' in index
     assert index.index("/static/js/strategy-today.js") < index.index("/static/js/app.js")
     loader = app.split("'strategy-today': function (d, c) {", 1)[1].split("'daily-pool': function", 1)[0]
     assert "window.StrategyToday.load" in loader

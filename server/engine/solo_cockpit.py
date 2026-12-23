@@ -322,10 +322,12 @@ def _with_live_quotes(engine, payload: dict[str, Any]) -> dict[str, Any]:
         return payload
     try:
         from server.engine.market_truth import (
+            attach_capital_flow_breakdown,
             build_candidate_window_labels,
             enrich_candidates_live_news_and_badges,
             overlay_live_quotes_on_items,
             resolve_next_trade_date,
+            resolve_style_bucket,
         )
         td = str(payload.get("trade_date") or "")[:10]
         close_td = str(payload.get("close_trade_date") or td)[:10]
@@ -346,23 +348,57 @@ def _with_live_quotes(engine, payload: dict[str, Any]) -> dict[str, Any]:
         out["all_weather"] = aw
 
         all_items: list[dict[str, Any]] = dragons + pullbacks + aw_cands
+        flow_targets: list[dict[str, Any]] = list(all_items)
+
+        hg = dict(payload.get("holdings_guard") or {})
+        raw_hg_items = [dict(x) for x in (hg.get("items") or []) if isinstance(x, dict)]
+        hg_items = [x for x in raw_hg_items if x.get("source") != "PAPER_V2"]
+        hg_legacy = [dict(x) for x in (hg.get("legacy_paper_v2_items") or []) if isinstance(x, dict)]
+        if not hg_legacy:
+            hg_legacy = [x for x in raw_hg_items if x.get("source") == "PAPER_V2"]
+        hg["items"] = hg_items
+        hg["count"] = len(hg_items)
+        hg["alert_count"] = sum(1 for h in hg_items if h.get("severity") == "danger")
+        hg["legacy_paper_v2_count"] = len(hg_legacy)
+        hg["legacy_paper_v2_items"] = hg_legacy
+        out["holdings_guard"] = hg
+        flow_targets.extend(hg_items)
+        flow_targets.extend(hg_legacy)
+
+        dp = payload.get("daily_playbook")
+        if isinstance(dp, dict):
+            dp_c = dict(dp)
+            rhd = [dict(x) for x in (dp_c.get("real_holdings_diagnosis") or []) if isinstance(x, dict)]
+            dp_c["real_holdings_diagnosis"] = rhd
+            out["daily_playbook"] = dp_c
+            flow_targets.extend(rhd)
+
         ut = payload.get("unified_truth")
         ap_meta = (ut.get("action_pool") if isinstance(ut, dict) else None) or {}
-        if isinstance(ut, dict) and isinstance(ut.get("action_pool"), dict):
+        if isinstance(ut, dict):
             ut_c = dict(ut)
-            ap_c = dict(ut["action_pool"])
-            flat_c = [dict(x) for x in (ap_c.get("flat_items") or []) if isinstance(x, dict)]
-            lanes_c = {
-                lk: [dict(x) for x in (lv or []) if isinstance(x, dict)]
-                for lk, lv in (ap_c.get("lanes") or {}).items()
-            }
-            ap_c["flat_items"] = flat_c
-            ap_c["lanes"] = lanes_c
-            ut_c["action_pool"] = ap_c
+            if isinstance(ut.get("action_pool"), dict):
+                ap_c = dict(ut["action_pool"])
+                flat_c = [dict(x) for x in (ap_c.get("flat_items") or []) if isinstance(x, dict)]
+                lanes_c = {
+                    lk: [dict(x) for x in (lv or []) if isinstance(x, dict)]
+                    for lk, lv in (ap_c.get("lanes") or {}).items()
+                }
+                ap_c["flat_items"] = flat_c
+                ap_c["lanes"] = lanes_c
+                ut_c["action_pool"] = ap_c
+                all_items.extend(flat_c)
+                flow_targets.extend(flat_c)
+                for lv in lanes_c.values():
+                    all_items.extend(lv)
+                    flow_targets.extend(lv)
+            if isinstance(ut.get("daily_playbook"), dict):
+                ut_dp = dict(ut["daily_playbook"])
+                ut_rhd = [dict(x) for x in (ut_dp.get("real_holdings_diagnosis") or []) if isinstance(x, dict)]
+                ut_dp["real_holdings_diagnosis"] = ut_rhd
+                ut_c["daily_playbook"] = ut_dp
+                flow_targets.extend(ut_rhd)
             out["unified_truth"] = ut_c
-            all_items.extend(flat_c)
-            for lv in lanes_c.values():
-                all_items.extend(lv)
 
         ed_v = payload.get("edition") or ap_meta.get("edition") or "post_close"
         st_v = payload.get("stage") or ap_meta.get("stage") or "PRE_AUCTION_WATCH"
@@ -370,6 +406,9 @@ def _with_live_quotes(engine, payload: dict[str, Any]) -> dict[str, Any]:
         cut_v = payload.get("data_cutoff_at") or ap_meta.get("data_cutoff_at") or ""
         auc_v = payload.get("auction_confirmed_at") or ap_meta.get("auction_confirmed_at")
         for it in all_items:
+            sb, sb_lbl = resolve_style_bucket(it)
+            it["style_bucket"] = sb
+            it["style_bucket_label"] = sb_lbl
             it.update(
                 build_candidate_window_labels(
                     edition=ed_v,
@@ -385,6 +424,7 @@ def _with_live_quotes(engine, payload: dict[str, Any]) -> dict[str, Any]:
             )
 
         enrich_candidates_live_news_and_badges(engine, all_items)
+        attach_capital_flow_breakdown(engine, flow_targets, trade_date=close_td)
         lm = overlay_live_quotes_on_items(engine, all_items, pool_trade_date=td)
         out["quote_is_live"] = bool(lm.get("quote_is_live"))
         out["live_snapshot_at"] = lm.get("live_snapshot_at")
@@ -796,6 +836,8 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
         dragons.append({
             "lane": item.get("lane"),
             "lane_name": item.get("lane_name"),
+            "style_bucket": item.get("style_bucket") or ("ELASTIC" if item.get("lane") == "short_term" else "STEADY"),
+            "style_bucket_label": item.get("style_bucket_label") or ("⚡ 弹性试错" if item.get("lane") == "short_term" else "🛡️ 稳健趋势"),
             "sub_strategy": item.get("sub_strategy"),
             "stock_code": code,
             "stock_name": str(item.get("stock_name") or code),
@@ -841,6 +883,8 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
         pullbacks.append({
             "lane": item.get("lane"),
             "lane_name": item.get("lane_name"),
+            "style_bucket": item.get("style_bucket") or "STEADY",
+            "style_bucket_label": item.get("style_bucket_label") or "🛡️ 稳健趋势",
             "sub_strategy": item.get("sub_strategy"),
             "engine": str(item.get("lane") or "swing"),
             "engine_label": f"统一主链 · {item.get('lane_name') or '波段'}",
@@ -876,7 +920,9 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
         }
         for t in ai_themes_index[:8]
     ]
-    holding_handoffs = evaluate_holding_handoffs(holdings_diag, mt)
+    real_holdings_items = [h for h in holdings_diag if h.get("source") != "PAPER_V2"]
+    legacy_v2_items = [h for h in holdings_diag if h.get("source") == "PAPER_V2"]
+    holding_handoffs = evaluate_holding_handoffs(real_holdings_items, mt)
 
     payload = {
         "status": "ok",
@@ -953,9 +999,11 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
         },
         "ai_themes_top": ai_themes_top,
         "holdings_guard": {
-            "count": len(holdings_diag),
-            "alert_count": sum(1 for h in holdings_diag if h["severity"] == "danger"),
-            "items": holdings_diag,
+            "count": len(real_holdings_items),
+            "alert_count": sum(1 for h in real_holdings_items if h["severity"] == "danger"),
+            "items": real_holdings_items,
+            "legacy_paper_v2_count": len(legacy_v2_items),
+            "legacy_paper_v2_items": legacy_v2_items,
         },
         "automatic_real_order_submission": False,
         "real_order_authority": False,

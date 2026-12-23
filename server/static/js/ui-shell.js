@@ -16,13 +16,13 @@
         { id: 'workbench', label: 'A股大看板', badge: '大盘' },
         { id: 'intraday-flow', label: '盘中资金轮动', badge: '资金' },
         { id: 'strategy-today', label: '票池', badge: '选股' },
-        { id: 'trading-v3-positions', label: '我的持仓', badge: '实盘' },
+        { id: 'portfolio', label: '我的实盘持仓', badge: '实盘' },
         { id: 'strategy-center', label: '策略灵不灵', badge: '回测' }
     ];
     var MORE_WS_STORAGE_KEY = 'probiga_ui_more_ws_open_v1';
     var PINNED_IDS = {
         'my-cockpit': true, workbench: true, 'intraday-flow': true,
-        'strategy-today': true, 'trading-v3-positions': true, 'strategy-center': true
+        'strategy-today': true, portfolio: true, 'strategy-center': true
     };
 
     var WORKSPACES = [
@@ -40,7 +40,7 @@
                 { id: 'command', label: '智能决策', keywords: '决策 指挥' },
                 { id: 'review', label: '每日复盘', keywords: '复盘 盘后' },
                 { id: 'review-deduction', label: '复盘演绎与视频', keywords: '复盘 演绎 视频 复盘视频 每日演绎 看板 客观复盘' },
-                { id: 'zhukuang-funnel', label: '🧺 竹筐盲选复盘', keywords: '竹筐 盲选 复盘 缩量 回踩 低吸 反向排序 板块共振 模拟成绩单' },
+                { id: 'zhukuang-funnel', label: '🧺 竹筐30天跟踪（实验归档）', keywords: '竹筐 盲选 复盘 缩量 回踩 低吸 反向排序 板块共振 模拟成绩单 归档' },
                 { id: 'market-outlook', label: '明日推演', keywords: '推演 次日 预判' },
                 { id: 'weekly-strategy', label: '周度策略', keywords: '周报 周策略' }
             ]
@@ -134,9 +134,9 @@
             label: '持仓与模拟盘',
             icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="6" width="18" height="14" rx="2"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M15 13h3"/></svg>',
             items: [
-                { id: 'portfolio', label: '自选股', keywords: '自选 真实持仓 盈亏 加减仓' },
-                { id: 'trading-v3-positions', label: '我的持仓', tradingView: 'positions', keywords: '持仓 模拟持仓 订单 v3' },
-                { id: 'trading', label: '模拟盘总览', keywords: '模拟交易账本 账本 复盘总览' },
+                { id: 'portfolio', label: '自选股与实盘持仓', keywords: '自选 真实持仓 盈亏 加减仓 实盘' },
+                { id: 'trading-v3-positions', label: '旧V2 20万模拟盘持仓（paper-main-v2·归档）', tradingView: 'positions', keywords: '旧V2 20万 模拟持仓 paper-main-v2 归档 v3' },
+                { id: 'trading', label: '旧V2 20万模拟盘总览（归档）', keywords: '旧V2 模拟交易账本 paper-main-v2 归档' },
                 { id: 'qmt-strategy-results', label: 'QMT每日模拟', keywords: 'QMT 每日模拟 执行' },
                 { id: 'sim-trade', label: '旧模拟盘（归档）', keywords: '旧模拟 归档 可操作' }
             ]

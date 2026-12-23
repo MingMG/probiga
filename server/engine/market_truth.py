@@ -17,6 +17,7 @@ import hashlib
 import json
 import math
 import statistics
+import time as _time
 from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
@@ -38,31 +39,342 @@ CYCLE_META: dict[str, dict[str, Any]] = {
     "ICE": {
         "label": "冰点试错期",
         "position_cap_pct": 20,
-        "advice": "极端冰点仅开放冰点首启低吸，严禁追高（总仓≤20%）",
+        "advice": "冰点轻仓配比试错（⚡弹性40% + 🛡️稳健60%），总仓≤20%、严守止损",
     },
     "START": {
         "label": "启动修复期",
         "position_cap_pct": 40,
-        "advice": "情绪转暖启动，开放短线/主线/波段（平量首日总仓≤30%，放量确认≤40%）",
+        "advice": "情绪转暖启动（⚡弹性55% + 🛡️稳健45%），平量首日总仓≤30%、放量确认≤40%",
     },
     "FERMENT": {
         "label": "发酵主升期",
         "position_cap_pct": 60,
-        "advice": "主线明确、赚钱效应持续，四赛道全开主升进攻（总仓 50%–70%）",
+        "advice": "主线明确、赚钱效应持续（⚡弹性60% + 🛡️稳健40%），四赛道全开主升进攻（总仓 50%–70%）",
     },
     "CLIMAX": {
         "label": "高潮分化期",
         "position_cap_pct": 30,
-        "advice": "高潮防分化：禁追高后排跟风，只做核心分歧低吸与兑现（总仓≤30%）",
+        "advice": "高潮防分化（⚡弹性35% + 🛡️稳健65%）：核心分歧低吸+精选弹性试错，禁追后排跟风（总仓≤30%）",
     },
     "EBB": {
         "label": "退潮防守期",
         "position_cap_pct": 15,
-        "advice": "退潮防守：仅看逆势抗跌低吸，不追高短线（总仓≤15%、单票≤5%）",
+        "advice": "退潮轻仓配比试错（⚡弹性30% + 🛡️稳健70%）：逆势低吸为主+小仓弹性试错，总仓≤15%、单票≤5%",
     },
 }
 
 ALL_LANES: tuple[str, ...] = ("short_term", "swing", "main_wave", "mainline")
+
+STYLE_BUCKET_LABELS: dict[str, str] = {
+    "ELASTIC": "⚡ 弹性试错",
+    "STEADY": "🛡️ 稳健趋势",
+}
+CAPITAL_FLOW_DISCLAIMER = "仅供参考，谨防拆单失真，结合量价看"
+
+
+def resolve_style_bucket(item: Mapping[str, Any] | None) -> tuple[str, str]:
+    """Return canonical (style_bucket, style_bucket_label) for a candidate item."""
+    if isinstance(item, Mapping):
+        raw = str(item.get("style_bucket") or "").strip().upper()
+        if raw in STYLE_BUCKET_LABELS:
+            return raw, str(item.get("style_bucket_label") or STYLE_BUCKET_LABELS[raw])
+        lane = str(item.get("lane") or item.get("primary_strategy") or item.get("engine") or "").strip().lower()
+        sub = str(item.get("sub_strategy") or item.get("strategy_profile") or "").strip().lower()
+        if lane == "short_term" or sub.startswith("st_"):
+            return "ELASTIC", STYLE_BUCKET_LABELS["ELASTIC"]
+    return "STEADY", STYLE_BUCKET_LABELS["STEADY"]
+
+
+def format_capital_flow_yuan(val: Any) -> str:
+    """Format RMB yuan flow value into concise Chinese label (+1.99亿 / -2460万 / +52.3万)."""
+    if val is None or val == "":
+        return "—"
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return "—"
+    if math.isnan(v) or math.isinf(v):
+        return "—"
+    if abs(v) < 0.5:
+        return "0"
+    sign = "+" if v > 0 else "-"
+    av = abs(v)
+    if av >= 1e8:
+        return f"{sign}{av / 1e8:.2f}亿"
+    if av >= 1e4:
+        wan = av / 1e4
+        return f"{sign}{wan:.0f}万" if wan >= 100.0 else f"{sign}{wan:.1f}万"
+    return f"{sign}{av:.0f}元"
+
+
+def build_capital_flow_breakdown(
+    *,
+    main_net: Any = None,
+    super_large_net: Any = None,
+    large_net: Any = None,
+    medium_net: Any = None,
+    small_net: Any = None,
+    flow_time: str = "",
+    flow_source: str = "unavailable",
+) -> dict[str, Any]:
+    """Build standardized 5-tier capital flow payload (主力 / 超大单 / 大单 / 中单 / 小单)."""
+    def _clean(x: Any) -> float | None:
+        if x is None or x == "":
+            return None
+        try:
+            f = float(x)
+            return None if (math.isnan(f) or math.isinf(f)) else round(f, 2)
+        except (TypeError, ValueError):
+            return None
+
+    m_v = _clean(main_net)
+    sl_v = _clean(super_large_net)
+    lg_v = _clean(large_net)
+    md_v = _clean(medium_net)
+    sm_v = _clean(small_net)
+    avail = m_v is not None
+    main_fmt = format_capital_flow_yuan(m_v)
+    sl_fmt = format_capital_flow_yuan(sl_v)
+    lg_fmt = format_capital_flow_yuan(lg_v)
+    md_fmt = format_capital_flow_yuan(md_v)
+    sm_fmt = format_capital_flow_yuan(sm_v)
+    return {
+        "main_net": m_v,
+        "super_large_net": sl_v,
+        "large_net": lg_v,
+        "medium_net": md_v,
+        "small_net": sm_v,
+        "main_label": f"主力 {main_fmt}" if avail else "主力 —",
+        "super_large_label": sl_fmt,
+        "large_label": lg_fmt,
+        "medium_label": md_fmt,
+        "small_label": sm_fmt,
+        "detail_label": f"超大 {sl_fmt} / 大 {lg_fmt} / 中 {md_fmt} / 小 {sm_fmt}",
+        "flow_time": str(flow_time or "").strip(),
+        "flow_source": str(flow_source or "unavailable"),
+        "available": avail,
+        "disclaimer": CAPITAL_FLOW_DISCLAIMER,
+    }
+
+
+def attach_capital_flow_breakdown(
+    engine: Engine,
+    items: Sequence[dict[str, Any]],
+    *,
+    trade_date: str | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Attach 5-tier capital flow breakdown onto candidate/holding dicts via strict indexed batch queries (<200ms).
+
+    Query strategy (zero full-table scan, zero N+1):
+      1. Batch lookup on ``sm_stock_capital_flow_daily`` over a 14-day window using ``idx_scfd_code_date(stock_code, trade_date)``.
+      2. During intraday (09:15-15:05) OR for codes missing a complete 5-tier daily row on ``target_date``,
+         run a single batched ``UNION ALL`` of per-code ``LIMIT 1`` backward index seeks on
+         ``sm_stock_capital_flow_min`` (``idx_scfm_code_time(stock_code, trade_time)``) — 1 row read per stock.
+    """
+    t0 = _time.perf_counter()
+    target_items = [it for it in items if isinstance(it, dict) and str(it.get("stock_code") or "").strip()]
+    codes = sorted({
+        str(it.get("stock_code") or "").strip().split(".")[0].zfill(6)
+        for it in target_items
+        if len(str(it.get("stock_code") or "").strip().split(".")[0]) == 6
+        and str(it.get("stock_code") or "").strip().split(".")[0].isdigit()
+    })
+    if not codes:
+        return {"matched": 0, "source_counts": {}, "elapsed_ms": 0.0}
+
+    current = now or _now_shanghai()
+    if current.tzinfo is not None:
+        current = current.astimezone(SHANGHAI).replace(tzinfo=None)
+    today_str = current.date().isoformat()
+    req_td = str(trade_date or "").strip()[:10]
+    end_td = req_td if req_td else today_str
+    try:
+        start_td = (date.fromisoformat(end_td) - timedelta(days=14)).isoformat()
+    except ValueError:
+        end_td = today_str
+        start_td = (current.date() - timedelta(days=14)).isoformat()
+    is_intraday = (
+        datetime_time(9, 15) <= current.time() < datetime_time(15, 5)
+        and (not req_td or req_td <= today_str)
+    )
+
+    flow_engine = engine
+    is_mysql = getattr(getattr(engine, "dialect", None), "name", "") == "mysql"
+    if is_mysql:
+        try:
+            from server.common.config import get_settings
+            from server.common.minute_data import get_minute_engine
+            if (get_settings().minute_mysql_url or "").strip():
+                flow_engine = get_minute_engine()
+        except Exception:
+            flow_engine = engine
+    is_flow_mysql = getattr(getattr(flow_engine, "dialect", None), "name", "") == "mysql"
+
+    daily_map: dict[str, dict[str, Any]] = {}
+    min_map: dict[str, dict[str, Any]] = {}
+    ph = ",".join(f":cf{i}" for i in range(len(codes)))
+    c_params: dict[str, Any] = {f"cf{i}": c for i, c in enumerate(codes)}
+
+    try:
+        with flow_engine.connect() as conn:
+            # Step 1: Indexed batch read on sm_stock_capital_flow_daily (idx_scfd_code_date)
+            hint_d = "/*+ MAX_EXECUTION_TIME(1500) */ " if is_flow_mysql else ""
+            try:
+                d_rows = conn.execute(
+                    text(
+                        f"SELECT {hint_d}stock_code, trade_date, main_net_inflow, max_net_inflow, "
+                        f"lg_net_inflow, mid_net_inflow, sm_net_inflow "
+                        f"FROM sm_stock_capital_flow_daily "
+                        f"WHERE stock_code IN ({ph}) AND trade_date BETWEEN :d0 AND :d1 "
+                        f"ORDER BY stock_code, trade_date DESC"
+                    ),
+                    {**c_params, "d0": start_td, "d1": end_td},
+                ).fetchall()
+                for sc, td_v, main_v, max_v, lg_v, mid_v, sm_v in d_rows:
+                    cs = str(sc or "").strip().zfill(6)
+                    if cs in daily_map or main_v is None:
+                        continue
+                    td_s = str(td_v or "")[:10]
+                    daily_map[cs] = {
+                        "trade_date": td_s,
+                        "main_net": main_v,
+                        "super_large_net": max_v,
+                        "large_net": lg_v,
+                        "medium_net": mid_v,
+                        "small_net": sm_v,
+                        "flow_time": f"{td_s} 收盘" if td_s else "收盘",
+                        "flow_source": "sm_stock_capital_flow_daily",
+                    }
+            except Exception:
+                # Minimal SQLite test schemas may only define (stock_code, trade_date, main_net_inflow)
+                try:
+                    d_rows_min = conn.execute(
+                        text(
+                            f"SELECT stock_code, trade_date, main_net_inflow "
+                            f"FROM sm_stock_capital_flow_daily "
+                            f"WHERE stock_code IN ({ph}) AND trade_date BETWEEN :d0 AND :d1 "
+                            f"ORDER BY stock_code, trade_date DESC"
+                        ),
+                        {**c_params, "d0": start_td, "d1": end_td},
+                    ).fetchall()
+                    for sc, td_v, main_v in d_rows_min:
+                        cs = str(sc or "").strip().zfill(6)
+                        if cs in daily_map or main_v is None:
+                            continue
+                        td_s = str(td_v or "")[:10]
+                        daily_map[cs] = {
+                            "trade_date": td_s,
+                            "main_net": main_v,
+                            "super_large_net": None,
+                            "large_net": None,
+                            "medium_net": None,
+                            "small_net": None,
+                            "flow_time": f"{td_s} 收盘" if td_s else "收盘",
+                            "flow_source": "sm_stock_capital_flow_daily",
+                        }
+                except Exception:
+                    pass
+
+            # Step 2: Indexed single-query UNION ALL LIMIT-1 seek on sm_stock_capital_flow_min
+            # Only triggered intraday OR for codes missing complete 5-tier daily rows for end_td.
+            if is_intraday:
+                min_codes = list(codes)
+                min_date = today_str
+            else:
+                min_codes = [
+                    c for c in codes
+                    if c not in daily_map
+                    or daily_map[c]["trade_date"] < end_td
+                    or daily_map[c]["super_large_net"] is None
+                ]
+                min_date = end_td
+
+            if min_codes:
+                t_start = f"{min_date} 09:15:00"
+                t_end = f"{min_date} 15:15:00"
+                idx_hint = " FORCE INDEX (idx_scfm_code_time)" if is_flow_mysql else ""
+                hint_m = "/*+ MAX_EXECUTION_TIME(1500) */ " if is_flow_mysql else ""
+                # Batch in chunks of 25 codes per UNION ALL so SQL stays tiny & fast (<30ms)
+                for chunk_start in range(0, len(min_codes), 25):
+                    chunk = min_codes[chunk_start:chunk_start + 25]
+                    branches = []
+                    m_params: dict[str, Any] = {"t0": t_start, "t1": t_end}
+                    for i, code in enumerate(chunk):
+                        m_params[f"mc{i}"] = code
+                        branches.append(
+                            f"SELECT * FROM ("
+                            f"SELECT stock_code, trade_time, main_net_inflow, max_net_inflow, "
+                            f"lg_net_inflow, mid_net_inflow, sm_net_inflow "
+                            f"FROM sm_stock_capital_flow_min{idx_hint} "
+                            f"WHERE stock_code = :mc{i} AND trade_time >= :t0 AND trade_time <= :t1 "
+                            f"ORDER BY trade_time DESC LIMIT 1"
+                            f") AS _m{i}"
+                        )
+                    sql_min = f"SELECT {hint_m}* FROM (" + " UNION ALL ".join(branches) + ") AS _cf_batch"
+                    try:
+                        m_rows = conn.execute(text(sql_min), m_params).fetchall()
+                        for sc, tt_v, main_v, max_v, lg_v, mid_v, sm_v in m_rows:
+                            cs = str(sc or "").strip().zfill(6)
+                            if main_v is None:
+                                continue
+                            tt_s = str(tt_v or "").strip()[:16]
+                            min_map[cs] = {
+                                "trade_date": tt_s[:10],
+                                "main_net": main_v,
+                                "super_large_net": max_v,
+                                "large_net": lg_v,
+                                "medium_net": mid_v,
+                                "small_net": sm_v,
+                                "flow_time": tt_s,
+                                "flow_source": "sm_stock_capital_flow_min",
+                            }
+                    except Exception:
+                        break
+    except Exception:
+        pass
+
+    matched = 0
+    source_counts: dict[str, int] = {}
+    for it in target_items:
+        cs = str(it.get("stock_code") or "").strip().split(".")[0].zfill(6)
+        m_row = min_map.get(cs)
+        d_row = daily_map.get(cs)
+        chosen: dict[str, Any] | None = None
+        if m_row and (
+            is_intraday
+            or not d_row
+            or m_row["trade_date"] > d_row["trade_date"]
+            or (m_row["trade_date"] == d_row["trade_date"] and d_row["super_large_net"] is None and m_row["super_large_net"] is not None)
+        ):
+            chosen = m_row
+        elif d_row:
+            chosen = d_row
+        elif m_row:
+            chosen = m_row
+
+        if chosen:
+            bd = build_capital_flow_breakdown(
+                main_net=chosen["main_net"],
+                super_large_net=chosen["super_large_net"],
+                large_net=chosen["large_net"],
+                medium_net=chosen["medium_net"],
+                small_net=chosen["small_net"],
+                flow_time=chosen["flow_time"],
+                flow_source=chosen["flow_source"],
+            )
+            matched += 1
+            src = bd["flow_source"]
+            source_counts[src] = source_counts.get(src, 0) + 1
+        else:
+            bd = build_capital_flow_breakdown(flow_source="unavailable")
+        it["capital_flow_breakdown"] = bd
+
+    return {
+        "matched": matched,
+        "source_counts": source_counts,
+        "elapsed_ms": round((_time.perf_counter() - t0) * 1000.0, 1),
+    }
 
 
 def _is_st_or_delist(short_name: Any) -> bool:
@@ -459,6 +771,7 @@ def derive_unified_market_decision(
         action_level = "WATCH_ONLY"
         action_label = "停手空仓"
         pos_cap, single_cap = 0, 0
+        elastic_ratio, steady_ratio = 0, 0
         is_defensive = True
         allowed_lanes: list[str] = []
         headline = f"【停手空仓】{'；'.join(red_reasons[:2])}｜全部新开仓已冻结（总仓 0%）"
@@ -470,22 +783,23 @@ def derive_unified_market_decision(
         light = "YELLOW"
         no_trade = False
         action_level = "LIGHT_TRIAL"
-        action_label = "退潮防守（仅逆势抗跌低吸）"
+        action_label = "退潮防守（⚡弹性30% + 🛡️稳健70% 轻仓试错）"
         pos_cap, single_cap = 15, 5
+        elastic_ratio, steady_ratio = 30, 70
         is_defensive = True
-        allowed_lanes = ["swing"]
+        allowed_lanes = ["swing", "short_term"]
         auc_note = ""
         if auction_snapshot is not None:
             auc_up = _num(auction_snapshot.get("auction_up_pct"))
             auc_dt = int(auction_snapshot.get("auction_limit_down_count") or 0)
             if (auc_up is not None and auc_up < 35.0) or auc_dt >= 15:
                 auc_note = f"（竞价红盘 {auc_up if auc_up is not None else '-'}%、跌停开盘 {auc_dt} 家）"
-        headline = f"【退潮防守】仅看逆势抗跌低吸，不追高短线{auc_note}｜总仓上限 ≤15%（单票 ≤5%）"
-        gate_reasons = [f"情绪处于退潮防守期（EBB）：仅看逆势抗跌低吸，不追高短线{auc_note}"]
-        reasons.append("退潮防守：仅开放波段逆势抗跌低吸，总仓≤15%、单票≤5%，短线/主升/主线冻结")
+        headline = f"【退潮防守】⚡弹性30% + 🛡️稳健70% 轻仓配比试错（逆势抗跌低吸为主 + 中盘首板弹性试错）{auc_note}｜总仓上限 ≤15%（单票 ≤5%）"
+        gate_reasons = [f"情绪处于退潮防守期（EBB）：开放逆势抗跌低吸 + 轻仓中盘首板弹性试错（配比 30/70）{auc_note}"]
+        reasons.append("退潮防守：⚡弹性30%+🛡️稳健70%轻仓试错，总仓≤15%、单票≤5%、严格止损，主升/主线冻结")
         style_reasons = {
-            "swing": "退潮防守期唯一开放：逆势抗跌+资金承接低吸（总仓≤15%/单票≤5%）",
-            "short_term": "冻结（EBB 退潮防守期禁追高短线）",
+            "swing": "退潮防守主仓（🛡️稳健70%）：逆势抗跌+资金承接低吸（总仓≤15%/单票≤5%）",
+            "short_term": "退潮轻仓试错（⚡弹性30%）：仅限非一字中盘首板/高辨识度先锋，严守止损",
             "main_wave": "冻结（EBB 退潮防守期暂停主升追涨）",
             "mainline": "冻结（EBB 退潮防守期暂停主线接力）",
         }
@@ -493,16 +807,17 @@ def derive_unified_market_decision(
         light = "YELLOW"
         no_trade = False
         action_level = "LIGHT_TRIAL"
-        action_label = "冰点试错（仅首启低吸）"
+        action_label = "冰点试错（⚡弹性40% + 🛡️稳健60%）"
         pos_cap, single_cap = 20, 5
+        elastic_ratio, steady_ratio = 40, 60
         is_defensive = True
-        allowed_lanes = ["swing"]
-        headline = "【冰点试错】极端冰点仅开放冰点首启低吸，严禁追高｜总仓上限 ≤20%（单票 ≤5%）"
-        gate_reasons = ["极端冰点期（ICE）：仅开放冰点首启低吸，总仓≤20%"]
-        reasons.append("冰点试错：仅开放冰点首启低吸（swing），总仓≤20%，严禁追高")
+        allowed_lanes = ["swing", "short_term"]
+        headline = "【冰点试错】⚡弹性40% + 🛡️稳健60%：冰点首启低吸与中盘首板弹性试错并存，严控止损｜总仓上限 ≤20%（单票 ≤5%）"
+        gate_reasons = ["极端冰点期（ICE）：开放冰点首启低吸 + 中盘首板弹性试错（配比 40/60），总仓≤20%"]
+        reasons.append("冰点试错：⚡弹性40%+🛡️稳健60%并存试错，总仓≤20%、单票≤5%，严守止损")
         style_reasons = {
-            "swing": "极端冰点期开放：冰点首启低吸试错（总仓≤20%/单票≤5%）",
-            "short_term": "冻结（ICE 极端冰点期禁追高连板）",
+            "swing": "冰点期稳健仓（🛡️稳健60%）：冰点首启缩量低吸（总仓≤20%/单票≤5%）",
+            "short_term": "冰点期弹性仓（⚡弹性40%）：冰点破局中盘首板试错，次日不板即兑现",
             "main_wave": "冻结（ICE 极端冰点期暂停主升追涨）",
             "mainline": "冻结（ICE 极端冰点期等待主线承接确认）",
         }
@@ -510,77 +825,85 @@ def derive_unified_market_decision(
         light = "YELLOW"
         no_trade = False
         action_level = "TRIAL"
-        action_label = "高潮防分化（核心分歧低吸与兑现）"
+        action_label = "高潮防分化（⚡弹性35% + 🛡️稳健65%）"
         pos_cap, single_cap = 30, 10
+        elastic_ratio, steady_ratio = 35, 65
         is_defensive = False
-        allowed_lanes = ["swing", "mainline"] if has_active_ml else ["swing"]
-        headline = "【高潮防分化】禁追高后排跟风，只做核心分歧低吸与兑现｜总仓上限 ≤30%（单票 ≤10%）"
-        gate_reasons = ["高潮分化期（CLIMAX）：禁追高后排跟风，只做核心分歧低吸与兑现"]
-        reasons.append("高潮防分化：冻结短线/主升浪追高，仅做核心分歧低吸与持仓兑现，总仓≤30%")
+        allowed_lanes = ["swing", "short_term", "mainline"] if has_active_ml else ["swing", "short_term"]
+        headline = "【高潮防分化】⚡弹性35% + 🛡️稳健65%：核心分歧低吸 + 精选弹性试错，禁追后排跟风｜总仓上限 ≤30%（单票 ≤10%）"
+        gate_reasons = ["高潮分化期（CLIMAX）：禁追后排跟风，核心分歧低吸与精选弹性试错并存（配比 35/65）"]
+        reasons.append("高潮防分化：⚡弹性35%+🛡️稳健65%配比控仓，总仓≤30%，主升浪追高冻结")
         style_reasons = {
-            "swing": "高潮分化期开放：缩量回踩与核心分歧低吸",
+            "swing": "高潮分化稳健仓（🛡️稳健65%）：缩量回踩与核心分歧低吸",
+            "short_term": "高潮分化弹性仓（⚡弹性35%）：精选非一字中盘首板/分歧转一致，禁追后排",
             "mainline": f"高潮分化期开放核心主线分歧低吸（{ml_names}）" if has_active_ml else "冻结（当前无持续活跃主线）",
-            "short_term": "冻结（CLIMAX 高潮防分化，禁追高后排跟风）",
             "main_wave": "冻结（CLIMAX 高潮防分化，禁高位追涨）",
         }
     elif cycle == "FERMENT":
         light = "GREEN"
         no_trade = False
         action_level = "EXECUTABLE"
-        action_label = "主升进攻"
+        action_label = "主升进攻（⚡弹性60% + 🛡️稳健40%）"
         pos_cap = 70 if (amt_chg >= 5.0 and len(active_mls) >= 2) else 60
         single_cap = 15
+        elastic_ratio, steady_ratio = 60, 40
         is_defensive = False
         allowed_lanes = list(ALL_LANES)
         ml_desc = f"主线 {len(active_mls)} 条清晰（{ml_names}）" if active_mls else "赚钱效应延续"
-        headline = f"【主升进攻】{sent.get('label', '发酵主升期')} · {ml_desc} · 四赛道全开｜总仓上限 ≤{pos_cap}%"
-        gate_reasons = [f"主升发酵期（FERMENT）：{ml_desc}，全四赛道开放"]
+        headline = f"【主升进攻】{sent.get('label', '发酵主升期')} · {ml_desc} · ⚡弹性60%+🛡️稳健40%四赛道全开｜总仓上限 ≤{pos_cap}%"
+        gate_reasons = [f"主升发酵期（FERMENT）：{ml_desc}，⚡弹性60%+🛡️稳健40%全四赛道开放"]
         style_reasons = {
-            "short_term": "主升发酵期开放：情绪龙头与强势接力",
-            "swing": "主升发酵期开放：趋势回踩低吸",
-            "main_wave": "主升发酵期开放：多头主升趋势",
+            "short_term": "主升发酵弹性主攻（⚡弹性60%）：情绪龙头与中盘首板接力",
+            "swing": "主升发酵稳健配比（🛡️稳健40%）：趋势回踩低吸",
+            "main_wave": "主升发酵稳健趋势（🛡️稳健40%）：多头主升趋势",
             "mainline": f"主升发酵期开放：Top-3 主线核心（{ml_names}）" if ml_names else "主升发酵期开放：主线核心跟踪",
         }
     else:  # START
         allowed_lanes = ["short_term", "mainline", "swing"] if has_active_ml else ["short_term", "swing"]
+        elastic_ratio, steady_ratio = 55, 45
         if flat_vol_day1:
             light = "GREEN"
             no_trade = False
             action_level = "TRIAL_REPAIR"
-            action_label = "启动修复（平量普反首日·待次日补量承接确认）"
+            action_label = "启动修复（平量普反首日·⚡弹性55%+🛡️稳健45%）"
             pos_cap, single_cap = 30, 10
             is_defensive = False
-            headline = f"【启动修复·平量首日】平量普反首日·待次日补量承接确认｜总仓上限 ≤30%（单票 ≤10%）"
-            gate_reasons = ["启动修复期（START）：平量普反首日·待次日补量承接确认，总仓收紧至≤30%"]
+            headline = f"【启动修复·平量首日】平量普反首日·待次日补量承接确认 · ⚡弹性55%+🛡️稳健45%｜总仓上限 ≤30%（单票 ≤10%）"
+            gate_reasons = ["启动修复期（START）：平量普反首日·待次日补量承接确认，⚡弹性55%+🛡️稳健45%总仓收紧至≤30%"]
             if not any("平量普反首日" in r for r in reasons):
                 reasons.append("平量普反首日·待次日补量承接确认（建议总仓收紧至≤30%）")
         elif icepoint_repair:
             light = "GREEN" if has_active_ml else "YELLOW"
             no_trade = False
             action_level = "TRIAL_REPAIR"
-            action_label = "冰点修复试错"
+            action_label = "冰点修复试错（⚡弹性55% + 🛡️稳健45%）"
             pos_cap, single_cap = 30, 10
             is_defensive = False
-            headline = f"【启动修复·冰点首启】冰点后首日修复试错｜总仓上限 ≤30%（单票 ≤10%）"
+            headline = f"【启动修复·冰点首启】冰点后首日修复试错 · ⚡弹性55%+🛡️稳健45%｜总仓上限 ≤30%（单票 ≤10%）"
             gate_reasons = [f"冰点后首日修复（红盘{prev_up:.1f}%→{up_pct:.1f}%、涨停{prev_zt}→{zt_cnt}）"]
             reasons.append(f"冰点后首日修复（红盘{prev_up:.1f}%→{up_pct:.1f}%、涨停{prev_zt}→{zt_cnt}、非ST跌停{prev_dt}→{non_st_dt}），提高试错优先级")
         else:
             light = "GREEN"
             no_trade = False
             action_level = "EXECUTABLE"
-            action_label = "启动修复（放量确认）"
+            action_label = "启动修复（放量确认·⚡弹性55%+🛡️稳健45%）"
             pos_cap, single_cap = 40, 10
             is_defensive = False
             ml_txt = f"主线 {len(active_mls)} 条" if active_mls else "波段+短线修复"
-            headline = f"【启动修复】情绪转暖放量确认 · {ml_txt} · 开放短线/主线/波段｜总仓上限 ≤40%"
-            gate_reasons = [f"启动修复期（START）放量确认：{ml_txt}，总仓上限 ≤40%"]
+            headline = f"【启动修复】情绪转暖放量确认 · {ml_txt} · ⚡弹性55%+🛡️稳健45%｜总仓上限 ≤40%"
+            gate_reasons = [f"启动修复期（START）放量确认：{ml_txt}，⚡弹性55%+🛡️稳健45%，总仓上限 ≤40%"]
         style_reasons = {
-            "short_term": "启动修复期开放：先锋情绪与量价首启试错",
+            "short_term": "启动修复弹性仓（⚡弹性55%）：先锋情绪与中盘首板量价试错",
             "mainline": f"启动修复期开放：Top-3 主线核心（{ml_names}）" if has_active_ml else "冻结（当前无确立 Top-3 主线）",
-            "swing": "启动修复期开放：回踩承接低吸",
+            "swing": "启动修复稳健仓（🛡️稳健45%）：回踩承接低吸",
             "main_wave": "冻结（START 启动首阶段待主升发酵确认后再开放主升浪）",
         }
 
+    style_mix_label = (
+        "停手空仓 0%"
+        if (elastic_ratio == 0 and steady_ratio == 0)
+        else f"⚡ 弹性{elastic_ratio}% + 🛡️ 稳健{steady_ratio}%"
+    )
     frozen_lanes = [lk for lk in ALL_LANES if lk not in allowed_lanes]
     active_styles = list(allowed_lanes)
     dormant_styles = list(frozen_lanes)
@@ -592,6 +915,9 @@ def derive_unified_market_decision(
         "reasons": gate_reasons,
         "position_cap_pct": pos_cap,
         "single_stock_cap_pct": single_cap,
+        "elastic_ratio_pct": elastic_ratio,
+        "steady_ratio_pct": steady_ratio,
+        "style_mix_label": style_mix_label,
         "allowed_lanes": list(allowed_lanes),
         "frozen_lanes": list(frozen_lanes),
     }
@@ -602,6 +928,9 @@ def derive_unified_market_decision(
         "no_trade": no_trade,
         "position_cap_pct": pos_cap,
         "single_stock_cap_pct": single_cap,
+        "elastic_ratio_pct": elastic_ratio,
+        "steady_ratio_pct": steady_ratio,
+        "style_mix_label": style_mix_label,
         "cycle": cycle,
         "cycle_label": str(sent.get("label") or CYCLE_META.get(cycle, {}).get("label", cycle)),
         "market_mood_score": mood_score,
