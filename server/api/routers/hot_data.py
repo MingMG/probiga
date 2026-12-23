@@ -14174,7 +14174,7 @@ def recommended_stocks(
                 mt_doc = None
                 ext_gate = None
                 try:
-                    mt_doc = load_market_truth(eng, trade_date=req_td, auto_build=False)
+                    mt_doc = load_market_truth(eng, trade_date=req_td, auto_build=True)
                     if isinstance(mt_doc, dict) and mt_doc.get("status") == "READY":
                         ext_gate = mt_doc.get("external_gate")
                 except Exception:

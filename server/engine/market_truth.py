@@ -29,7 +29,7 @@ from server.common.versioned_strategy_config import (
     market_state_config_hash,
 )
 
-SCHEMA = "probiga.market-truth.v2"
+SCHEMA = "probiga.market-truth.v3"
 TRUTH_DAILY_KEY = "_market_truth_daily"
 TRUTH_LATEST_KEY = "_market_truth_latest"
 MAX_HISTORY_DAYS = 90
