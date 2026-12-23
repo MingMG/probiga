@@ -435,7 +435,13 @@ def _with_live_quotes(engine, payload: dict[str, Any]) -> dict[str, Any]:
 
 def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: bool = False) -> dict[str, Any]:
     """Build single-screen solo-trader cockpit strictly from the unified 4-lane chain (<1s cold, <50ms cached)."""
-    from server.engine.market_truth import read_unified_db_version
+    from server.engine.market_truth import SCHEMA as MT_SCHEMA, read_unified_db_version
+
+    def _cockpit_schema_ok(doc: Any) -> bool:
+        if not isinstance(doc, dict):
+            return False
+        mt_s = ((doc.get("unified_truth") or {}).get("market_truth") or {}).get("schema")
+        return not mt_s or mt_s == MT_SCHEMA
 
     cache_key = str(requested_date or "").strip()[:10] or "__LATEST__"
     now = time.monotonic()
@@ -445,13 +451,11 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
             hit = _CACHE.get(cache_key)
             if hit:
                 hit_ts, hit_ver, hit_payload = hit
-                if live_ver and hit_ver == live_ver and (now - hit_ts) < _CACHE_TTL:
-                    return _with_live_quotes(engine, hit_payload)
-                if not live_ver and (now - hit_ts) < _CACHE_TTL:
+                if _cockpit_schema_ok(hit_payload) and ((live_ver and hit_ver == live_ver and (now - hit_ts) < _CACHE_TTL) or (not live_ver and (now - hit_ts) < _CACHE_TTL)):
                     return _with_live_quotes(engine, hit_payload)
                 _CACHE.pop(cache_key, None)
         db_hit = _db_cache_read(engine, cache_key, expected_version=live_ver)
-        if db_hit:
+        if db_hit and _cockpit_schema_ok(db_hit[1]):
             db_ts, db_payload = db_hit
             with _CACHE_LOCK:
                 _CACHE[cache_key] = (now, live_ver, db_payload)
