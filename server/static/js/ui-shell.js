@@ -134,11 +134,8 @@
             label: '持仓与模拟盘',
             icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="6" width="18" height="14" rx="2"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M15 13h3"/></svg>',
             items: [
-                { id: 'portfolio', label: '自选股与实盘持仓', keywords: '自选 真实持仓 盈亏 加减仓 实盘' },
-                { id: 'trading-v3-positions', label: '旧V2 20万模拟盘持仓（paper-main-v2·归档）', tradingView: 'positions', keywords: '旧V2 20万 模拟持仓 paper-main-v2 归档 v3' },
-                { id: 'trading', label: '旧V2 20万模拟盘总览（归档）', keywords: '旧V2 模拟交易账本 paper-main-v2 归档' },
-                { id: 'qmt-strategy-results', label: 'QMT每日模拟', keywords: 'QMT 每日模拟 执行' },
-                { id: 'sim-trade', label: '旧模拟盘（归档）', keywords: '旧模拟 归档 可操作' }
+                { id: 'portfolio', label: '我的实盘持仓', keywords: '实盘 自选 真实持仓 盈亏 加减仓 5档资金流' },
+                { id: 'trading', label: '统一模拟盘', keywords: '统一模拟盘 模拟交易账本 净值 09:26 竞价建仓 模拟持仓' }
             ]
         },
         {
@@ -190,6 +187,14 @@
             });
         });
     });
+    // Keep archived simulation tab IDs routable under the portfolio workspace without cluttering the top nav bar.
+    var portfolioWsRef = WORKSPACES.find(function (w) { return w.id === 'portfolio'; });
+    if (portfolioWsRef) {
+        ['trading-v3-positions', 'qmt-strategy-results', 'sim-trade'].forEach(function (legacyId) {
+            workspaceByTab[legacyId] = portfolioWsRef;
+            canonicalByTab[legacyId] = 'trading';
+        });
+    }
 
     var currentMode = 'modern';
     var activeTabId = 'workbench';
