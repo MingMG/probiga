@@ -78,7 +78,7 @@
         s.id = 'lp-style-tag';
         s.textContent = [
             'body.lp-modal-open{overflow:hidden!important}',
-            '.lp-wrap{max-width:1280px;margin:0 auto;display:flex;flex-direction:column;gap:14px}',
+            '.lp-wrap{width:100%;max-width:none;margin:0;display:flex;flex-direction:column;gap:14px}',
             '.lp-card{background:#fff;border:1px solid #e5e7eb;border-radius:12px;overflow:hidden;box-shadow:0 1px 2px rgba(15,23,42,.04)}',
             '.lp-market-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:12px 18px;background:linear-gradient(90deg,#f8fafc 0%,#eff6ff 100%);border-bottom:1px solid #e5e7eb}',
             '.lp-market-main{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:14px;font-weight:700;color:#111827}',
@@ -120,8 +120,8 @@
             '.lp-table tr:hover{background:#f8fafc}',
             '.lp-table tr.lp-dragging{opacity:.45;background:#eff6ff!important}',
             '.lp-table tr.lp-drag-over td{border-top:2.5px solid #2563eb}',
-            '.lp-drag{display:inline-flex;align-items:center;justify-content:center;width:18px;color:#9ca3af;cursor:grab;font-size:14px;user-select:none;margin-right:4px}',
-            '.lp-drag:hover{color:#374151}',
+            '.lp-drag{display:inline-flex;align-items:center;justify-content:center;width:22px;height:28px;color:#9ca3af;cursor:grab;font-size:15px;user-select:none;margin-right:4px;border-radius:4px;flex-shrink:0}',
+            '.lp-drag:hover{color:#111827;background:#f3f4f6}',
             '.lp-stock-btn{border:none;background:none;padding:0;cursor:pointer;display:inline-flex;align-items:baseline;gap:5px;color:#111827;font-weight:700;font-size:14px}',
             '.lp-stock-btn:hover{color:#2563eb;text-decoration:underline}',
             '.lp-code{font-size:12px;color:#6b7280;font-family:ui-monospace,monospace;font-weight:500}',
@@ -137,7 +137,7 @@
             '.lp-up{color:#dc2626}.lp-down{color:#16a34a}',
             '.lp-pnl{display:inline-block;font-size:11px;font-weight:700;padding:1px 6px;border-radius:4px;margin-top:3px}',
             '.lp-pnl.up{background:#fef2f2;color:#dc2626}.lp-pnl.down{background:#f0fdf4;color:#16a34a}',
-            '.lp-act-box{display:flex;flex-direction:column;gap:5px;max-width:440px;padding:6px 8px;margin:-6px -8px;border-radius:8px;cursor:pointer;transition:background .14s,box-shadow .14s}',
+            '.lp-act-box{display:flex;flex-direction:column;gap:5px;width:100%;padding:6px 8px;margin:-6px -8px;border-radius:8px;cursor:pointer;transition:background .14s,box-shadow .14s}',
             '.lp-act-box:hover{background:#f1f5f9;box-shadow:inset 0 0 0 1px #cbd5e1}',
             '.lp-reason{font-size:12px;color:#1f2937;background:#f8fafc;border-left:3px solid #94a3b8;padding:3px 8px;border-radius:0 5px 5px 0}',
             '.lp-act-badge{display:inline-flex;align-items:center;font-size:12px;font-weight:700;padding:2px 8px;border-radius:6px}',
@@ -383,7 +383,10 @@
             var cf = s.capital_flow_breakdown || {};
             var cfHtml = cf.available
                 ? '<div style="font-weight:700;font-family:ui-monospace,monospace" class="' + pctCls(cf.main_net) + '">' + esc(cf.main_label || fmtYiOrWan(cf.main_net)) + '</div>'
-                  + '<div style="font-size:11px;color:#6b7280;margin-top:2px">' + esc(cf.detail_label || '') + '</div>'
+                  + '<div style="font-size:11px;color:#6b7280;margin-top:3px;line-height:1.45;white-space:nowrap">'
+                  + '<div>超大 <span class="' + pctCls(cf.super_large_net) + '">' + fmtYiOrWan(cf.super_large_net) + '</span> / 大 <span class="' + pctCls(cf.large_net) + '">' + fmtYiOrWan(cf.large_net) + '</span></div>'
+                  + '<div>中 <span class="' + pctCls(cf.medium_net) + '">' + fmtYiOrWan(cf.medium_net) + '</span> / 小 <span class="' + pctCls(cf.small_net) + '">' + fmtYiOrWan(cf.small_net) + '</span></div>'
+                  + '</div>'
                 : '<span style="color:#9ca3af">—</span>';
 
             var actCls = { hold: 'lp-act-hold', trim: 'lp-act-trim', buy: 'lp-act-buy', warn: 'lp-act-warn' }[s.action_type] || 'lp-act-buy';
@@ -392,7 +395,7 @@
                 : '<button type="button" class="lp-btn lp-btn-buy" data-lp-trade="buy" data-lp-code="' + esc(s.stock_code) + '">已买</button>'
                   + '<button type="button" class="lp-btn" data-lp-kick="' + esc(s.stock_code) + '">踢出</button>';
 
-            return '<tr class="' + rowCls + '" draggable="true" data-lp-row="' + esc(s.stock_code) + '">'
+            return '<tr class="' + rowCls + '" draggable="false" data-lp-row="' + esc(s.stock_code) + '">'
                 + '<td><div style="display:flex;align-items:flex-start;gap:4px">'
                 + '<span class="lp-drag" title="按住上下拖动排序">⋮⋮</span>'
                 + '<div><div><button type="button" class="lp-stock-btn" data-lp-stock="' + esc(s.stock_code) + '">' + esc(s.stock_name) + ' <span class="lp-code">' + esc(s.stock_code) + '</span> 📈</button><span style="font-size:11.5px;color:#6b7280"> · ' + esc(s.sector || '—') + '</span></div>'
@@ -414,7 +417,7 @@
                 + '</tr>';
         }).join('') : '<tr><td colspan="5" style="text-align:center;padding:34px;color:#6b7280">当前筛选条件下没有标的</td></tr>';
 
-        return '<table class="lp-table"><thead><tr><th style="width:27%">股票 / 何时给的 / 状态</th><th style="width:13%">现价 / 今日</th><th style="width:13%">主力资金</th><th style="width:36%">为什么选它 &amp; 今天怎么干</th><th style="width:11%;text-align:right">操作</th></tr></thead><tbody>' + bodyHtml + '</tbody></table>';
+        return '<table class="lp-table"><thead><tr><th style="width:24%">股票 / 何时给的 / 状态</th><th style="width:12%">现价 / 今日</th><th style="width:15%">主力资金</th><th style="width:39%">为什么选它 &amp; 今天怎么干</th><th style="width:10%;text-align:right">操作</th></tr></thead><tbody>' + bodyHtml + '</tbody></table>';
     }
 
     function renderModalHtml() {
@@ -599,10 +602,29 @@
             }
         });
 
-        // Drag-and-drop row sorting
+        // Drag-and-drop row sorting: ONLY enabled when grabbing the left ⋮⋮ handle
+        container.addEventListener('mousedown', function (e) {
+            var handle = e.target.closest ? e.target.closest('.lp-drag') : null;
+            var tr = handle && handle.closest ? handle.closest('tr[data-lp-row]') : null;
+            if (tr) {
+                state._allowDragCode = tr.getAttribute('data-lp-row');
+                tr.setAttribute('draggable', 'true');
+            } else {
+                state._allowDragCode = null;
+            }
+        });
+        container.addEventListener('mouseup', function () {
+            state._allowDragCode = null;
+            container.querySelectorAll('tr[data-lp-row][draggable="true"]').forEach(function (r) {
+                r.setAttribute('draggable', 'false');
+            });
+        });
         container.addEventListener('dragstart', function (e) {
             var tr = e.target.closest ? e.target.closest('tr[data-lp-row]') : null;
-            if (!tr) return;
+            if (!tr || state._allowDragCode !== tr.getAttribute('data-lp-row')) {
+                e.preventDefault();
+                return;
+            }
             state.dragSrcCode = tr.getAttribute('data-lp-row');
             tr.classList.add('lp-dragging');
             if (e.dataTransfer) { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', state.dragSrcCode); }
@@ -635,10 +657,12 @@
             showToast('已记住你的自定义排序');
         });
         container.addEventListener('dragend', function () {
-            container.querySelectorAll('tr.lp-dragging,tr.lp-drag-over').forEach(function (r) {
+            container.querySelectorAll('tr[data-lp-row]').forEach(function (r) {
                 r.classList.remove('lp-dragging'); r.classList.remove('lp-drag-over');
+                r.setAttribute('draggable', 'false');
             });
             state.dragSrcCode = null;
+            state._allowDragCode = null;
         });
     }
 
