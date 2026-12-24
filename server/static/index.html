@@ -74,6 +74,7 @@
     <div id="tab-screen" class="tab-content"><div class="loading">加载中...</div></div>
     <div id="tab-jq-picks" class="tab-content"><div class="loading">加载中...</div></div>
     <div id="tab-strategy-center" class="tab-content"><div class="loading">加载中...</div></div>
+    <div id="tab-evolution-log" class="tab-content"><div class="loading">正在读取系统进化日志与每日自检复盘…</div></div>
     <div id="tab-qmt-strategy-results" class="tab-content"><div class="loading">正在读取QMT每日模拟结果…</div></div>
     <div id="tab-recommended" class="tab-content"><div class="loading">加载中...</div></div>
     <div id="tab-hunter" class="tab-content"><div class="loading">加载中...</div></div>
@@ -197,13 +198,14 @@
   </div>
 </div>
 
-<div class="modal-overlay" id="stockDetailModal" onclick="if(event.target===this)closeStockDetailModal()">
-  <div class="modal-box" style="max-width:720px">
+<div class="modal-overlay" id="stockDetailModal" style="overscroll-behavior:contain" onclick="if(event.target===this)closeStockDetailModal()">
+  <div class="modal-box" id="stockDetailModalBox" style="max-width:720px;overscroll-behavior:contain">
     <div class="modal-header">
       <span class="modal-title" id="stockDetailTitle">股票详情</span>
+      <div id="stockDetailHeaderActions" style="display:flex;align-items:center;gap:8px;margin-left:auto;margin-right:8px"></div>
       <button class="modal-close" onclick="closeStockDetailModal()">×</button>
     </div>
-    <div class="modal-body" id="stockDetailBody" style="padding:20px;max-height:72vh;overflow-y:auto"></div>
+    <div class="modal-body" id="stockDetailBody" style="padding:20px;max-height:72vh;overflow-y:auto;overscroll-behavior:contain"></div>
   </div>
 </div>
 
@@ -290,11 +292,11 @@ var PAGE_TITLES = {
     <script src="/static/js/weekly-strategy.js?v=1"></script>
     <script src="/static/js/research-tools.js?v=f70e7796203e2241"></script>
     <script src="/static/js/quant-strategy-workspace.js?v=4a35578884b1d48d"></script>
-    <script src="/static/js/strategy-today.js?v=20261223b"></script>
-    <script src="/static/js/solo-cockpit.js?v=20261223b"></script>
+    <script src="/static/js/strategy-today.js?v=20261224a"></script>
+    <script src="/static/js/solo-cockpit.js?v=20261224a"></script>
     <script src="/static/js/zhukuang-funnel.js?v=20261223b"></script>
-    <script src="/static/js/ui-shell.js?v=20261223b"></script>
-    <script src="/static/js/app.js?v=20261223b"></script>
+    <script src="/static/js/ui-shell.js?v=20261224a"></script>
+    <script src="/static/js/app.js?v=20261224a"></script>
     <script src="/static/js/ai-float.js?v=20261223b"></script>
 </body>
 </html>

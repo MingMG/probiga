@@ -648,25 +648,36 @@ def build_daily_playbook_and_postmortem(
     ][:3]
     ml_names = [str(m.get("name") or "") for m in mainlines[:3]]
 
+    from server.engine.market_events import build_global_macro_panorama
+    from server.engine.strategy_evolution import compute_scenario_probabilities, evaluate_and_evolve_daily
+
+    ev_doc = dict(event_stream or {})
+    all_evs = list(ev_doc.get("events") or [])
+    dom_evs = list(ev_doc.get("domestic_events") or [e for e in all_evs if e.get("region") != "GLOBAL"])[:4]
+    glob_evs = list(ev_doc.get("global_events") or [e for e in all_evs if e.get("region") == "GLOBAL"])[:4]
+    glob_pan = dict(ev_doc.get("global_macro_panorama") or build_global_macro_panorama(engine))
+
+    scenario_probabilities = compute_scenario_probabilities(
+        cycle=str(sent.get("cycle") or ""),
+        metrics=metrics,
+        facts=facts,
+        mainlines_count=len(mainlines),
+        history_by_date=by_date,
+        global_macro_tilt=str(glob_pan.get("tilt") or "NEUTRAL"),
+    )
     scenarios = _build_playbook_scenarios(
         effective_caps=effective_caps,
         ml_names=ml_names,
         top_watch=top_watch,
         cat_watch=cat_watch,
         p0_p1_titles=p0_p1_titles,
+        scenario_probs=scenario_probabilities,
     )
-
-    from server.engine.market_events import build_global_macro_panorama
 
     llm_note = _optional_deepseek_playbook_note(trade_date=td, metrics=metrics, facts=facts, scenarios=scenarios) if allow_llm else ""
     cash_strategy = build_cash_strategy(
         engine, market_truth, action_pool, effective_caps=effective_caps, cool_off_guard=cool_off_guard
     )
-    ev_doc = dict(event_stream or {})
-    all_evs = list(ev_doc.get("events") or [])
-    dom_evs = list(ev_doc.get("domestic_events") or [e for e in all_evs if e.get("region") != "GLOBAL"])[:4]
-    glob_evs = list(ev_doc.get("global_events") or [e for e in all_evs if e.get("region") == "GLOBAL"])[:4]
-    glob_pan = dict(ev_doc.get("global_macro_panorama") or build_global_macro_panorama(engine))
     news_panorama = {
         "domestic_catalysts": [
             {"title": str(e.get("title") or "")[:90], "direction": e.get("direction_label"), "reaction": e.get("market_reaction")}
@@ -694,6 +705,7 @@ def build_daily_playbook_and_postmortem(
         "postmortem": postmortem,
         "real_holdings_diagnosis": holdings_diagnosis,
         "scenarios": scenarios,
+        "scenario_probabilities": scenario_probabilities,
         "news_panorama": news_panorama,
         "cash_strategy": cash_strategy,
         "cool_off_guard": cool_off_guard,
@@ -704,6 +716,10 @@ def build_daily_playbook_and_postmortem(
         by_date[td] = playbook_doc
         trimmed = {k: by_date[k] for k in sorted(by_date)[-MAX_PLAYBOOK_DAYS:]}
         _kv_write(engine, PLAYBOOK_HISTORY_KEY, {"schema": PLAYBOOK_SCHEMA, "updated_at": playbook_doc["updated_at"], "by_date": trimmed}, updated_by="daily_playbook")
+        try:
+            evaluate_and_evolve_daily(engine, td, persist=True)
+        except Exception:
+            pass
     return playbook_doc
 
 
@@ -714,12 +730,25 @@ def _build_playbook_scenarios(
     top_watch: Sequence[str],
     cat_watch: Sequence[str],
     p0_p1_titles: Sequence[str],
+    scenario_probs: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     pos_cap = int(effective_caps.get("effective_position_cap_pct") or 0)
     single_cap = int(effective_caps.get("effective_single_cap_pct") or 0)
     bind_lbl = str(effective_caps.get("binding_label") or "")
     bind_note = f" · {bind_lbl}生效" if bind_lbl else ""
     def_cap = min(pos_cap, 10)
+    probs = (scenario_probs or {}).get("probs") or {}
+    roles = (scenario_probs or {}).get("roles") or {}
+    cal_lbl = str((scenario_probs or {}).get("calibration_label") or "")
+    sample_cnt = int((scenario_probs or {}).get("sample_count") or 0)
+
+    def _sc_title(sc_id: str, base: str) -> str:
+        p = probs.get(sc_id)
+        role = roles.get(sc_id)
+        if p is not None and role:
+            return f"剧本 {sc_id}（{role} · {p}%）｜{base}"
+        return f"剧本 {sc_id}｜{base}"
+
     a_action = (
         f"当前生效总仓上限 0%（{bind_lbl or '只观察/空仓'}），不开新仓，仅跟踪观察 09:26 竞价强弱"
         if pos_cap <= 0
@@ -738,21 +767,33 @@ def _build_playbook_scenarios(
     return [
         {
             "id": "A",
-            "title": "剧本 A｜顺势发酵 / 强承接",
+            "title": _sc_title("A", "顺势发酵 / 强承接"),
+            "probability_pct": probs.get("A"),
+            "role_tag": roles.get("A") or "",
+            "calibration_label": cal_lbl,
+            "sample_count": sample_cnt,
             "match_0926": f"09:26 竞价红盘 ≥50%、涨停溢价为正，且{'/'.join(ml_names) if ml_names else '备选核心'}高开 +0.8%~+3.5% 承接放量",
             "action": a_action,
             "watch_targets": list(top_watch[:3]) or ["当前活水池无达标标的，等待09:26新信号"],
         },
         {
             "id": "B",
-            "title": "剧本 B｜风格切换 / 抱团瓦解切新方向",
+            "title": _sc_title("B", "风格切换 / 抱团瓦解切新方向"),
+            "probability_pct": probs.get("B"),
+            "role_tag": roles.get("B") or "",
+            "calibration_label": cal_lbl,
+            "sample_count": sample_cnt,
             "match_0926": "09:26 大盘普反 ≥55% 同时旧高位抱团集体低开破位，或隔夜新催化方向竞价放量领涨",
             "action": b_action,
             "watch_targets": list(cat_watch) or list(top_watch[-2:]) or (list(p0_p1_titles) or ["关注08:30盘前催化增补"]),
         },
         {
             "id": "C",
-            "title": "剧本 C｜电风扇缩量 / 不及预期管住手",
+            "title": _sc_title("C", "电风扇缩量 / 不及预期管住手"),
+            "probability_pct": probs.get("C"),
+            "role_tag": roles.get("C") or "",
+            "calibration_label": cal_lbl,
+            "sample_count": sample_cnt,
             "match_0926": "09:26 竞价红盘 <35% 或昨强板块批量低开无承接、量能明显萎缩",
             "action": c_action,
             "watch_targets": ["空仓防守 / 仅处理现有持仓"],
@@ -1023,7 +1064,8 @@ def render_battle_chain_markdown(
                 lines.append(f"- ❄️ **{cog.get('label', '触发冷静期刹车')}**：{cog.get('reason', '')}")
 
             lines.append("")
-            lines.append("### ③ 明日 A/B/C 推演剧本与 09:26 对号入座")
+            sc_prob_summary = (daily_playbook.get("scenario_probabilities") or {}).get("summary") or ""
+            lines.append("### ③ 明日 A/B/C 推演剧本与 09:26 对号入座" + (f"（{sc_prob_summary}）" if sc_prob_summary else ""))
             for sc_item in (daily_playbook.get("scenarios") or [])[:3]:
                 targets = "、".join(sc_item.get("watch_targets") or [])
                 lines.append(f"- **{sc_item['title']}**：`09:26条件` {sc_item['match_0926']} → `应对` {sc_item['action']}（观察：{targets}）")
@@ -1401,6 +1443,7 @@ def load_unified_battle_bundle(engine: Engine, trade_date: str | None = None) ->
                 top_watch=top_watch,
                 cat_watch=cat_watch,
                 p0_p1_titles=p0_p1_titles,
+                scenario_probs=daily_playbook.get("scenario_probabilities"),
             )
         daily_playbook["effective_position_cap_pct"] = effective_caps["effective_position_cap_pct"]
         daily_playbook["effective_single_cap_pct"] = effective_caps["effective_single_cap_pct"]

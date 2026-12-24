@@ -10198,7 +10198,25 @@ def portfolio_transact(stock_code: str, body: PortfolioTransact):
         _ensure_portfolio_trans_log_table()
         pf = _read_sql("SELECT * FROM st_user_portfolio WHERE stock_code = :c", {"c": code})
         if not pf:
-            return {"status": "error", "error": "持仓不存在，请先添加自选股"}
+            if str(body.trans_type or "").strip().lower() == "buy":
+                name_rows = _read_sql(
+                    "SELECT short_name FROM sm_stock_current WHERE stock_code = :c LIMIT 1",
+                    {"c": code},
+                ) or _read_sql(
+                    "SELECT short_name FROM si_stock_code WHERE stock_code = :c LIMIT 1",
+                    {"c": code},
+                )
+                sname = str((name_rows[0].get("short_name") if name_rows else "") or code)
+                _exec_sql(
+                    """
+                    INSERT INTO st_user_portfolio (stock_code, short_name, cost_price, shares, is_holding, position_source, position_date, etl_sync_at)
+                    VALUES (:c, :n, 0, 0, 0, 'today_buy', CURDATE(), NOW())
+                    """,
+                    {"c": code, "n": sname},
+                )
+                pf = _read_sql("SELECT * FROM st_user_portfolio WHERE stock_code = :c", {"c": code})
+            if not pf:
+                return {"status": "error", "error": "持仓不存在，请先添加自选股"}
         old = pf[0]
         old_shares = int(old.get("shares") or 0)
         price = float(body.price or 0)

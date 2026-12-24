@@ -2523,6 +2523,71 @@ def strategy_center_solo_cockpit_wecom_dispatch(
         return _safe_read_degraded(exc, operation="solo_wecom_dispatch", sent=False)
 
 
+@router.get("/strategy-center/living-pool")
+def strategy_center_living_pool(trade_date: str | None = Query(default=None)):
+    """Unified single-table Living Pool (real/paper in-car + multi-day tracking + new + exited)."""
+    try:
+        from server.engine.strategy_evolution import build_living_pool
+
+        return build_living_pool(get_engine(), requested_date=trade_date)
+    except Exception as exc:
+        return _safe_read_degraded(exc, operation="living_pool", trade_date=trade_date or "")
+
+
+@router.post("/strategy-center/living-pool/kick")
+def strategy_center_living_pool_kick(payload: dict = Body(...)):
+    try:
+        from server.engine.strategy_evolution import kick_living_pool_stock
+
+        code = str(payload.get("stock_code") or "").strip()
+        if not code:
+            return {"status": "error", "error": "missing stock_code"}
+        return kick_living_pool_stock(
+            get_engine(),
+            code,
+            stock_name=str(payload.get("stock_name") or ""),
+            reason=str(payload.get("reason") or "手动踢出观察池"),
+        )
+    except Exception as exc:
+        return _safe_read_degraded(exc, operation="living_pool_kick")
+
+
+@router.post("/strategy-center/living-pool/restore")
+def strategy_center_living_pool_restore(payload: dict = Body(...)):
+    try:
+        from server.engine.strategy_evolution import restore_living_pool_stock
+
+        code = str(payload.get("stock_code") or "").strip()
+        if not code:
+            return {"status": "error", "error": "missing stock_code"}
+        return restore_living_pool_stock(get_engine(), code)
+    except Exception as exc:
+        return _safe_read_degraded(exc, operation="living_pool_restore")
+
+
+@router.get("/strategy-center/evolution-log")
+def strategy_center_evolution_log(trade_date: str | None = Query(default=None)):
+    """Daily self-review scorecard, fast+slow adaptive lane weights, shadow baseline control, and human-vs-pool log."""
+    try:
+        from server.engine.strategy_evolution import evaluate_and_evolve_daily
+
+        return {"status": "ok", **evaluate_and_evolve_daily(get_engine(), trade_date or "", persist=True)}
+    except Exception as exc:
+        return _safe_read_degraded(exc, operation="evolution_log", trade_date=trade_date or "")
+
+
+@router.post("/strategy-center/evolution/rollback")
+def strategy_center_evolution_rollback(payload: dict | None = Body(default=None)):
+    """One-click rollback of adaptive lane weights to 1.00x baseline."""
+    try:
+        from server.engine.strategy_evolution import rollback_evolution_weights
+
+        reason = str((payload or {}).get("reason") or "用户手动一键回滚至基准权重")
+        return rollback_evolution_weights(get_engine(), reason=reason)
+    except Exception as exc:
+        return _safe_read_degraded(exc, operation="evolution_rollback")
+
+
 @router.post("/strategy-center/run")
 def strategy_center_run(
     payload: StrategyRunRequest | None = Body(default=None),
