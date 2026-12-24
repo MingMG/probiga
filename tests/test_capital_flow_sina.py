@@ -124,3 +124,19 @@ def test_access_challenge_is_not_retried_or_parsed_as_data(monkeypatch):
     with pytest.raises(requests.HTTPError):
         sina._history_page.__wrapped__("920066", 1, "2026-09-13")
     assert session.get.call_count == 1
+
+
+def test_empty_throttled_body_json_decode_error_retries_and_recovers(monkeypatch):
+    session = MagicMock()
+    session.__enter__.return_value = session
+    empty_resp = MagicMock(status_code=200, url=response_url())
+    empty_resp.json.side_effect = requests.exceptions.JSONDecodeError("Expecting value", "", 0)
+    ok_resp = MagicMock(status_code=200, url=response_url())
+    ok_resp.json.return_value = [source_row()]
+    session.get.side_effect = [empty_resp, ok_resp]
+    monkeypatch.setattr(sina.requests, "Session", lambda: session)
+    monkeypatch.setattr(sina, "_request_slot", lambda: None)
+    monkeypatch.setattr(sina, "_backoff_slot", lambda *_a: None)
+    monkeypatch.setattr(sina.time, "sleep", lambda *_a: None)
+    rows = sina._history_page.__wrapped__("920066", 1, "2026-09-13")
+    assert len(rows) == 1 and session.get.call_count == 2

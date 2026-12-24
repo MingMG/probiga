@@ -12,6 +12,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from functools import lru_cache
+import json
 import re
 import threading
 import time
@@ -100,6 +101,12 @@ claim of a source-side symbol is made. Any echoed symbol must also match.
     return rows
 
 
+def _backoff_slot(seconds: float) -> None:
+    global _NEXT_REQUEST
+    with _RATE_LOCK:
+        _NEXT_REQUEST = max(_NEXT_REQUEST, time.monotonic() + seconds)
+
+
 @lru_cache(maxsize=2048)
 def _history_page(stock_code: str, page: int, observation_day: str) -> tuple[dict, ...]:
     # A repair of several dates reuses one source history request per stock.
@@ -107,21 +114,26 @@ def _history_page(stock_code: str, page: int, observation_day: str) -> tuple[dic
     with requests.Session() as session:
         session.trust_env = False
         session.headers.update({"User-Agent": "Mozilla/5.0", "Referer": "https://money.finance.sina.com.cn/moneyflow/"})
-        for attempt in range(3):
+        for attempt in range(4):
             try:
                 _request_slot()
                 response = session.get(ENDPOINT, params={"daima": sina_symbol(stock_code), "page": page,
                     "num": PAGE_SIZE, "sort": "opendate", "asc": 0}, timeout=15, allow_redirects=False)
                 response.raise_for_status()
+                if response.status_code != 200:
+                    raise ValueError("Sina flow request redirected instead of returning history")
+                payload = response.json()
                 break
-            except requests.RequestException as exc:
-                status = getattr(exc.response, "status_code", None)
-                if attempt == 2 or status not in {None, 408, 429, 500, 502, 503, 504}:
+            except (requests.RequestException, json.JSONDecodeError) as exc:
+                is_json_err = isinstance(exc, json.JSONDecodeError)
+                status = None if is_json_err else getattr(exc.response, "status_code", None)
+                if attempt == 3 or (not is_json_err and status not in {None, 408, 429, 500, 502, 503, 504}):
                     raise
+                if is_json_err:
+                    # Pace all worker threads when Sina returns an empty throttled body.
+                    _backoff_slot(1.0)
                 time.sleep(attempt + 1)
-        if response.status_code != 200:
-            raise ValueError("Sina flow request redirected instead of returning history")
-        return tuple(parse_history(response.json(), stock_code=stock_code, response_url=response.url, page=page))
+        return tuple(parse_history(payload, stock_code=stock_code, response_url=response.url, page=page))
 
 
 def fetch_sina_flow_row(stock_code: str, trade_date: str) -> dict | None:

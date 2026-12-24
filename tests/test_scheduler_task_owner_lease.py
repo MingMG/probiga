@@ -345,3 +345,14 @@ def test_renewal_failure_has_bounded_stop_of_its_own_live_child(case, monkeypatc
         if process.poll() is None:
             process.kill()
         process.wait(timeout=3)
+
+
+def test_mysql_renew_uses_db_clock_when_host_clock_lags(case, monkeypatch):
+    engine, clock, original, marker = case
+    db_now = clock[0]
+    host_now = db_now - timedelta(seconds=2)
+    owner = lease.TaskOwnerLease(engine, original, marker, clock=lambda: host_now, on_lost=lambda: None)
+    monkeypatch.setattr(engine.dialect, "name", "mysql")
+    assert owner.renew()
+    assert owner.authorized()
+    assert owner._clock_offset == timedelta(seconds=2)
