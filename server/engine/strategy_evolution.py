@@ -1,0 +1,1223 @@
+"""Living Pool Lifecycle, Calibrated A/B/C Scenario Probabilities, and Bounded Self-Evolution Engine.
+
+Single source of truth for:
+1. Calibrated A/B/C daily scenario probabilities (Bayesian blend of cycle prior + historical transitions).
+2. Daily self-review scorecard + Fast/Slow dual-layer adaptive lane weights (strictly bounded [0.70, 1.30])
+   + Pitfall memory + Shadow Baseline Control Group with automatic 10-day underperformance rollback
+   + Human-Machine co-evolution (user's real buys vs skipped pool picks).
+3. Unified Living Pool API payload (real/paper in-car + multi-day continuous tracking + today's new entries
+   + exited/eliminated items with manual kick/restore persistence).
+
+NOTE: Strictly read/research/weight-calibration only. Never touches real broker execution or auto-order gates.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Mapping, Sequence
+
+from sqlalchemy import text
+from sqlalchemy.engine import Engine
+
+EVOLUTION_STATE_KEY = "_strategy_evolution_state"
+LIVING_POOL_KICKS_KEY = "_living_pool_kicks"
+ACTION_POOL_KEY = "_daily_action_pool"
+PLAYBOOK_HISTORY_KEY = "_daily_playbook_history"
+EVOLUTION_SCHEMA = "probiga.strategy-evolution.v1"
+
+LANES: tuple[str, ...] = ("short_term", "mainline", "swing", "main_wave")
+LANE_META: dict[str, dict[str, str]] = {
+    "short_term": {"label": "⚡ 短线", "group": "弹性试错", "bucket": "ELASTIC"},
+    "mainline": {"label": "⚡ 主线", "group": "弹性试错", "bucket": "ELASTIC"},
+    "swing": {"label": "🛡️ 波段", "group": "稳健趋势", "bucket": "STEADY"},
+    "main_wave": {"label": "🛡️ 主升浪", "group": "稳健趋势", "bucket": "STEADY"},
+}
+WEIGHT_MIN = 0.70
+WEIGHT_MAX = 1.30
+AUTO_ROLLBACK_STREAK = 10
+MAX_EVOLUTION_DAYS = 90
+MAX_VERSIONS = 40
+
+
+def _now_shanghai() -> datetime:
+    return datetime.now(timezone(timedelta(hours=8)))
+
+
+def _safe_float(v: Any, default: float | None = None) -> float | None:
+    try:
+        if v is None or v == "":
+            return default
+        f = float(v)
+        return f if math.isfinite(f) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _kv_read(engine: Engine, key: str) -> dict[str, Any] | None:
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(
+                text("SELECT config_json FROM st_strategy_center_config WHERE strategy_key = :k LIMIT 1"),
+                {"k": key},
+            ).fetchone()
+        if not row or not row[0]:
+            return None
+        data = json.loads(row[0]) if isinstance(row[0], str) else row[0]
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _kv_write(engine: Engine, key: str, payload: dict[str, Any], *, updated_by: str = "strategy_evolution") -> None:
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                INSERT INTO st_strategy_center_config (strategy_key, config_json, version, updated_by, updated_at)
+                VALUES (:k, :j, 1, :u, NOW())
+                ON DUPLICATE KEY UPDATE
+                    config_json = VALUES(config_json),
+                    version = COALESCE(version, 0) + 1,
+                    updated_by = VALUES(updated_by),
+                    updated_at = NOW()
+                """
+            ),
+            {"k": key, "j": raw, "u": updated_by},
+        )
+
+
+def _normalize_lane(raw_lane: Any, style_bucket: Any = "") -> str:
+    s = str(raw_lane or "").strip().lower()
+    if s in LANES:
+        return s
+    if "主线" in s or "mainline" in s:
+        return "mainline"
+    if "主升" in s or "main_wave" in s or "uptrend" in s:
+        return "main_wave"
+    if "波段" in s or "swing" in s or "pullback" in s:
+        return "swing"
+    if "短线" in s or "short" in s or "dragon" in s:
+        return "short_term"
+    return "short_term" if str(style_bucket or "").upper() == "ELASTIC" else "swing"
+
+
+# ---------------------------------------------------------------------------
+# 1. Calibrated A/B/C Scenario Probabilities
+# ---------------------------------------------------------------------------
+
+def compute_scenario_probabilities(
+    *,
+    cycle: str,
+    metrics: Mapping[str, Any],
+    facts: Mapping[str, Any],
+    mainlines_count: int,
+    history_by_date: Mapping[str, Mapping[str, Any]] | None = None,
+    global_macro_tilt: str = "NEUTRAL",
+) -> dict[str, Any]:
+    """Compute calibrated A/B/C probabilities summing to 100% with honest sample-size labeling."""
+    cyc = str(cycle or "").upper()
+    up_pct = _safe_float(metrics.get("up_coverage_pct"), 50.0) or 50.0
+    rot_chaos = bool(facts.get("rotation_chaos"))
+    hud_col = bool(facts.get("huddle_collapse"))
+
+    # Cycle-based transparent prior (A=顺势发酵, B=风格切换, C=缩量不及预期)
+    prior_map: dict[str, tuple[float, float, float]] = {
+        "START": (0.48, 0.27, 0.25),
+        "FERMENT": (0.52, 0.28, 0.20),
+        "CLIMAX": (0.28, 0.42, 0.30),
+        "DIVERGENCE": (0.32, 0.38, 0.30),
+        "EBB": (0.22, 0.28, 0.50),
+        "ICE": (0.35, 0.25, 0.40),
+    }
+    p_a, p_b, p_c = prior_map.get(cyc, (0.36, 0.30, 0.34))
+
+    # Observable state adjustments (bounded, no look-ahead)
+    if mainlines_count >= 1 and not rot_chaos:
+        p_a += 0.06
+        p_c -= 0.06
+    elif rot_chaos:
+        p_c += 0.08
+        p_a -= 0.08
+    if hud_col:
+        p_b += 0.12
+        p_a -= 0.08
+        p_c -= 0.04
+    if up_pct >= 60.0:
+        p_a += 0.05
+        p_c -= 0.05
+    elif up_pct < 30.0:
+        p_c += 0.05
+        p_a -= 0.05
+    tilt = str(global_macro_tilt or "").upper()
+    if tilt == "BEARISH":
+        p_c += 0.07
+        p_a -= 0.07
+    elif tilt == "BULLISH":
+        p_a += 0.05
+        p_c -= 0.05
+
+    p_a, p_b, p_c = max(0.08, p_a), max(0.08, p_b), max(0.08, p_c)
+    s0 = p_a + p_b + p_c
+    p_a, p_b, p_c = p_a / s0, p_b / s0, p_c / s0
+
+    # Historical transition counts for the same cycle from playbook history
+    counts = {"A": 0, "B": 0, "C": 0}
+    if history_by_date:
+        dates = sorted(history_by_date.keys())
+        for i in range(1, len(dates)):
+            prev_doc = history_by_date.get(dates[i - 1]) or {}
+            cur_doc = history_by_date.get(dates[i]) or {}
+            prev_cyc = str(prev_doc.get("cycle") or "").upper()
+            matched = str((cur_doc.get("postmortem") or {}).get("matched_scenario") or "").upper()
+            if prev_cyc == cyc and matched in counts:
+                counts[matched] += 1
+
+    n_samples = counts["A"] + counts["B"] + counts["C"]
+    prior_strength = 10.0
+    post_a = (p_a * prior_strength + counts["A"]) / (prior_strength + n_samples)
+    post_b = (p_b * prior_strength + counts["B"]) / (prior_strength + n_samples)
+    post_c = (p_c * prior_strength + counts["C"]) / (prior_strength + n_samples)
+
+    # Convert to integer percentages guaranteed to sum to 100
+    raw_pcts = {"A": post_a * 100.0, "B": post_b * 100.0, "C": post_c * 100.0}
+    int_pcts = {k: int(round(v)) for k, v in raw_pcts.items()}
+    diff = 100 - sum(int_pcts.values())
+    if diff != 0:
+        top_k = max(raw_pcts, key=lambda k: raw_pcts[k])
+        int_pcts[top_k] += diff
+
+    ranked = sorted(["A", "B", "C"], key=lambda k: (-int_pcts[k], k))
+    role_map = {ranked[0]: "主推", ranked[1]: "次选", ranked[2]: "防守"}
+    if n_samples >= 20:
+        cal_label = f"历史校准概率（同周期样本 {n_samples} 天）"
+        cal_status = "CALIBRATED"
+    elif n_samples > 0:
+        cal_label = f"模型参考概率（同周期样本 {n_samples} 天积累中）"
+        cal_status = "ACCUMULATING"
+    else:
+        cal_label = "模型先验参考（历史样本积累中）"
+        cal_status = "PRIOR_ONLY"
+
+    return {
+        "probs": int_pcts,
+        "roles": role_map,
+        "sample_count": n_samples,
+        "historical_counts": counts,
+        "calibration_status": cal_status,
+        "calibration_label": cal_label,
+        "summary": f"剧本A {int_pcts['A']}% · 剧本B {int_pcts['B']}% · 剧本C {int_pcts['C']}%（{cal_label}）",
+    }
+
+
+# ---------------------------------------------------------------------------
+# 2. Bounded Fast+Slow Self-Evolution Engine & Shadow Baseline Control Group
+# ---------------------------------------------------------------------------
+
+def get_active_lane_weights(engine: Engine) -> dict[str, float]:
+    """Read current bounded lane weights [0.70, 1.30]; defaults to 1.0x if not yet evolved."""
+    state = _kv_read(engine, EVOLUTION_STATE_KEY) or {}
+    w = state.get("lane_weights") or {}
+    return {
+        lane: round(max(WEIGHT_MIN, min(WEIGHT_MAX, float(_safe_float(w.get(lane), 1.0) or 1.0))), 3)
+        for lane in LANES
+    }
+
+
+def _fetch_kline_bars_for_date(engine: Engine, codes: Sequence[str], trade_date: str) -> dict[str, dict[str, float]]:
+    clean = sorted({str(c).zfill(6) for c in codes if c})
+    if not clean or not trade_date:
+        return {}
+    out: dict[str, dict[str, float]] = {}
+    placeholders = ", ".join(f":c{i}" for i in range(len(clean)))
+    params: dict[str, Any] = {"td": trade_date}
+    for i, c in enumerate(clean):
+        params[f"c{i}"] = c
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text(
+                f"""
+                SELECT stock_code, open, high, low, close, change_pct
+                FROM sm_stock_kline
+                WHERE k_type = 1 AND adjust_type = 0
+                  AND trade_date = :td
+                  AND stock_code IN ({placeholders})
+                """
+            ),
+            params,
+        ).mappings().all()
+    for r in rows:
+        code = str(r["stock_code"]).zfill(6)
+        out[code] = {
+            "open": float(r["open"] or 0.0),
+            "high": float(r["high"] or 0.0),
+            "low": float(r["low"] or 0.0),
+            "close": float(r["close"] or 0.0),
+            "change_pct": float(r["change_pct"] or 0.0),
+        }
+    return out
+
+
+def _evaluate_human_vs_pool(
+    engine: Engine,
+    pool_by_date: Mapping[str, Mapping[str, Any]],
+    *,
+    as_of_date: str,
+) -> dict[str, Any]:
+    """Compare user's real buys in st_trade_flow vs skipped pool candidates over recent 30 days."""
+    try:
+        start_d = (date.fromisoformat(as_of_date) - timedelta(days=45)).isoformat()
+    except Exception:
+        return {"status": "NO_DATA", "by_lane": {}, "summary": "暂无近期交割对照样本"}
+
+    try:
+        with engine.connect() as conn:
+            buys = conn.execute(
+                text(
+                    """
+                    SELECT stock_code, short_name, trade_price, trade_shares, DATE(trade_time) AS td
+                    FROM st_trade_flow
+                    WHERE trade_type = 'buy' AND DATE(trade_time) BETWEEN :s AND :e
+                    ORDER BY trade_time DESC
+                    LIMIT 120
+                    """
+                ),
+                {"s": start_d, "e": as_of_date},
+            ).mappings().all()
+    except Exception:
+        buys = []
+
+    if not buys:
+        return {"status": "NO_TRADES", "by_lane": {}, "summary": "近30日暂无实盘买入记录，积累后自动开启人机共进化对比"}
+
+    # Map stock_code -> latest lane seen in recent pools
+    code_lane: dict[str, str] = {}
+    for d in sorted(pool_by_date.keys())[-30:]:
+        pdoc = pool_by_date.get(d) or {}
+        pc = pdoc.get("post_close") or pdoc
+        for it in (pc.get("flat_items") or []):
+            c = str(it.get("stock_code") or "").zfill(6)
+            if c:
+                code_lane[c] = _normalize_lane(it.get("lane"), it.get("style_bucket"))
+
+    codes = list({str(b["stock_code"]).zfill(6) for b in buys if b.get("stock_code")})
+    latest_bars = _fetch_kline_bars_for_date(engine, codes, as_of_date)
+
+    by_lane: dict[str, dict[str, Any]] = {}
+    pool_matched_rets: list[float] = []
+    self_pick_rets: list[float] = []
+    for b in buys:
+        c = str(b.get("stock_code") or "").zfill(6)
+        px = _safe_float(b.get("trade_price"))
+        cur = latest_bars.get(c, {}).get("close")
+        if not px or px <= 0 or not cur or cur <= 0:
+            continue
+        ret = (cur / px - 1.0) * 100.0
+        lane = code_lane.get(c)
+        if lane:
+            pool_matched_rets.append(ret)
+            bucket = by_lane.setdefault(lane, {"label": LANE_META[lane]["label"], "count": 0, "wins": 0, "rets": []})
+            bucket["count"] += 1
+            if ret > 0:
+                bucket["wins"] += 1
+            bucket["rets"].append(ret)
+        else:
+            self_pick_rets.append(ret)
+
+    clean_lanes: dict[str, Any] = {}
+    best_lane = None
+    best_avg = -999.0
+    for lane, b in by_lane.items():
+        avg_r = round(sum(b["rets"]) / len(b["rets"]), 2)
+        wr = round(b["wins"] * 100.0 / b["count"], 1)
+        clean_lanes[lane] = {"label": b["label"], "count": b["count"], "win_rate_pct": wr, "avg_ret_pct": avg_r}
+        if avg_r > best_avg:
+            best_avg = avg_r
+            best_lane = b["label"]
+
+    summary = (
+        f"近30日实盘命中票池 {len(pool_matched_rets)} 笔（均收益 {sum(pool_matched_rets)/len(pool_matched_rets):+.2f}%），"
+        f"自选买票 {len(self_pick_rets)} 笔"
+        + (f"（均收益 {sum(self_pick_rets)/len(self_pick_rets):+.2f}%）" if self_pick_rets else "")
+        + (f"；你最顺手的赛道：{best_lane}（均 {best_avg:+.2f}%）" if best_lane else "")
+    ) if pool_matched_rets else f"近30日实盘买入 {len(self_pick_rets)} 笔（暂未与票池重合，积累后自动对比）"
+
+    return {
+        "status": "READY",
+        "pool_matched_count": len(pool_matched_rets),
+        "self_pick_count": len(self_pick_rets),
+        "by_lane": clean_lanes,
+        "summary": summary,
+    }
+
+
+def evaluate_and_evolve_daily(
+    engine: Engine,
+    trade_date: str,
+    *,
+    persist: bool = True,
+) -> dict[str, Any]:
+    """Run idempotent daily self-review + bounded fast/slow weight evolution + shadow baseline control."""
+    td = str(trade_date or "").strip()[:10]
+    state = _kv_read(engine, EVOLUTION_STATE_KEY) or {
+        "schema": EVOLUTION_SCHEMA,
+        "lane_weights": {k: 1.0 for k in LANES},
+        "pitfall_tags": {},
+        "shadow_baseline": {
+            "evolved_nav": 1.0,
+            "baseline_nav": 1.0,
+            "underperform_streak": 0,
+            "auto_rollbacks": 0,
+            "curve": [],
+        },
+        "by_date": {},
+        "versions": [],
+    }
+
+    by_date: dict[str, dict[str, Any]] = dict(state.get("by_date") or {})
+    pool_doc = _kv_read(engine, ACTION_POOL_KEY) or {}
+    pool_by_date: dict[str, Any] = dict(pool_doc.get("by_date") or {})
+    pb_doc = _kv_read(engine, PLAYBOOK_HISTORY_KEY) or {}
+    pb_by_date: dict[str, Any] = dict(pb_doc.get("by_date") or {})
+
+    if not td:
+        all_dates = sorted(set(pool_by_date.keys()) | set(pb_by_date.keys()))
+        td = all_dates[-1] if all_dates else _now_shanghai().strftime("%Y-%m-%d")
+
+    # Already evaluated for this exact trade_date -> return refreshed human view without double-compounding NAV
+    if td in by_date and by_date[td].get("evaluated"):
+        state["human_vs_pool"] = _evaluate_human_vs_pool(engine, pool_by_date, as_of_date=td)
+        return state
+
+    prior_pool_dates = [d for d in sorted(pool_by_date.keys()) if d < td]
+    prev_td = prior_pool_dates[-1] if prior_pool_dates else ""
+
+    prev_weights = {
+        lane: round(max(WEIGHT_MIN, min(WEIGHT_MAX, float(_safe_float((state.get("lane_weights") or {}).get(lane), 1.0) or 1.0))), 3)
+        for lane in LANES
+    }
+
+    # --- A. Yesterday Pool Real T+1 Autopsy ---
+    stock_results: list[dict[str, Any]] = []
+    lane_today: dict[str, list[float]] = {k: [] for k in LANES}
+    tag_today: list[tuple[str, float]] = []
+
+    if prev_td:
+        prev_pool_entry = pool_by_date.get(prev_td) or {}
+        prev_pc = prev_pool_entry.get("post_close") or prev_pool_entry
+        prev_items = list(prev_pc.get("flat_items") or [])
+        codes = [str(x.get("stock_code") or "").zfill(6) for x in prev_items if x.get("stock_code")]
+        today_bars = _fetch_kline_bars_for_date(engine, codes, td)
+
+        for it in prev_items:
+            c = str(it.get("stock_code") or "").zfill(6)
+            bar = today_bars.get(c)
+            prev_close = _safe_float(it.get("close"))
+            if not bar or not prev_close or prev_close <= 0:
+                continue
+            opn, cls = bar["open"], bar["close"]
+            # Exclude unbuyable one-word limit-up opens (open >= prev_close * 1.095)
+            tradable = opn > 0 and (opn < prev_close * 1.095)
+            ret_pct = round(((cls / opn) - 1.0) * 100.0, 2) if (tradable and opn > 0) else round(bar["change_pct"], 2)
+            lane = _normalize_lane(it.get("lane"), it.get("style_bucket"))
+            vp_tag = str(it.get("volume_price_tag") or "").strip()
+            stock_results.append({
+                "stock_code": c,
+                "stock_name": str(it.get("stock_name") or c),
+                "lane": lane,
+                "tradable": tradable,
+                "prev_close": round(prev_close, 2),
+                "open": round(opn, 2),
+                "close": round(cls, 2),
+                "t1_ret_pct": ret_pct,
+                "close_chg_pct": round(bar["change_pct"], 2),
+                "volume_price_tag": vp_tag,
+            })
+            if tradable:
+                lane_today[lane].append(ret_pct)
+                if vp_tag:
+                    tag_today.append((f"{lane}:{vp_tag}", ret_pct))
+
+    tradable_rows = [r for r in stock_results if r["tradable"]]
+    wins = sum(1 for r in tradable_rows if r["t1_ret_pct"] > 0)
+    win_rate = round(wins * 100.0 / len(tradable_rows), 1) if tradable_rows else None
+    avg_ret = round(sum(r["t1_ret_pct"] for r in tradable_rows) / len(tradable_rows), 2) if tradable_rows else None
+
+    # --- B. Scenario Probability Accuracy ---
+    today_pb = pb_by_date.get(td) or {}
+    matched_sc = str((today_pb.get("postmortem") or {}).get("matched_scenario") or "NONE").upper()
+    prev_pb = pb_by_date.get(prev_td) or {} if prev_td else {}
+    prev_probs = ((prev_pb.get("scenario_probabilities") or {}).get("probs") or {})
+    scenario_hit = None
+    brier = None
+    if matched_sc in ("A", "B", "C") and prev_probs:
+        top_pred = max(["A", "B", "C"], key=lambda k: float(prev_probs.get(k, 0)))
+        scenario_hit = (top_pred == matched_sc)
+        brier = round(
+            sum(((float(prev_probs.get(k, 33.3)) / 100.0) - (1.0 if k == matched_sc else 0.0)) ** 2 for k in ("A", "B", "C")),
+            4,
+        )
+
+    day_rec = {
+        "trade_date": td,
+        "prev_pool_date": prev_td,
+        "evaluated": bool(tradable_rows or matched_sc in ("A", "B", "C")),
+        "pool_total": len(stock_results),
+        "tradable_count": len(tradable_rows),
+        "win_count": wins,
+        "win_rate_pct": win_rate,
+        "avg_t1_ret_pct": avg_ret,
+        "lane_returns": {k: [round(x, 2) for x in v] for k, v in lane_today.items() if v},
+        "tag_returns": [[t, round(r, 2)] for t, r in tag_today],
+        "matched_scenario": matched_sc,
+        "scenario_hit": scenario_hit,
+        "brier_score": brier,
+        "stock_results": stock_results[:12],
+    }
+    by_date[td] = day_rec
+
+    # --- C. Fast + Slow Dual-Layer Adaptive Lane Weights ---
+    recent_20 = [by_date[d] for d in sorted(by_date.keys())[-20:]]
+    recent_3 = recent_20[-3:]
+    new_weights = dict(prev_weights)
+    changes_log: list[str] = []
+    fast_alerts: list[str] = []
+
+    for lane in LANES:
+        rets_20: list[float] = []
+        for rec in recent_20:
+            rets_20.extend(rec.get("lane_returns", {}).get(lane) or [])
+        rets_3: list[float] = []
+        for rec in recent_3:
+            rets_3.extend(rec.get("lane_returns", {}).get(lane) or [])
+        rets_1 = lane_today.get(lane) or []
+
+        target_w = prev_weights[lane]
+        # Slow layer (20d structural edge)
+        if len(rets_20) >= 5:
+            wr_20 = sum(1 for x in rets_20 if x > 0) * 100.0 / len(rets_20)
+            avg_20 = sum(rets_20) / len(rets_20)
+            slow_delta = max(-0.20, min(0.25, ((wr_20 - 50.0) / 100.0) * 0.40 + max(-3.0, min(3.0, avg_20)) * 0.05))
+            target_w = round(1.0 + slow_delta, 3)
+
+        # Fast layer (style switch / sudden negative premium brake)
+        if len(rets_1) >= 2:
+            wr_1 = sum(1 for x in rets_1 if x > 0) * 100.0 / len(rets_1)
+            avg_1 = sum(rets_1) / len(rets_1)
+            if avg_1 <= -1.5 and wr_1 < 35.0:
+                target_w = min(target_w, prev_weights[lane]) - 0.15
+                fast_alerts.append(f"{LANE_META[lane]['label']} 昨日负溢价（均 {avg_1:+.2f}% / 胜率 {wr_1:.0f}%），快层触发即时降权刹车")
+        elif len(rets_3) >= 4:
+            avg_3 = sum(rets_3) / len(rets_3)
+            if avg_3 <= -1.2:
+                target_w = min(target_w, prev_weights[lane] - 0.08)
+                fast_alerts.append(f"{LANE_META[lane]['label']} 近3日连续走弱（均 {avg_3:+.2f}%），快层收紧权重")
+
+        bounded_w = round(max(WEIGHT_MIN, min(WEIGHT_MAX, target_w)), 3)
+        if abs(bounded_w - prev_weights[lane]) >= 0.01:
+            changes_log.append(f"{LANE_META[lane]['label']}: {prev_weights[lane]:.2f}x → {bounded_w:.2f}x")
+        new_weights[lane] = bounded_w
+
+    # --- D. Pitfall Memory (吃面陷阱记仇) ---
+    tag_stats: dict[str, list[float]] = {}
+    for rec in recent_20:
+        for pair in (rec.get("tag_returns") or []):
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                tag_stats.setdefault(str(pair[0]), []).append(float(pair[1]))
+    pitfall_tags: dict[str, dict[str, Any]] = {}
+    for tag_key, rets in tag_stats.items():
+        if len(rets) >= 5:
+            wr_t = sum(1 for x in rets if x > 0) * 100.0 / len(rets)
+            avg_t = sum(rets) / len(rets)
+            if wr_t < 30.0 and avg_t < -0.5:
+                pitfall_tags[tag_key] = {
+                    "samples": len(rets),
+                    "win_rate_pct": round(wr_t, 1),
+                    "avg_ret_pct": round(avg_t, 2),
+                    "score_penalty": -4.0,
+                    "label": f"⚠️ 近期吃面陷阱（近20日 {len(rets)}次 胜率{wr_t:.0f}%）",
+                }
+
+    # --- E. Shadow Baseline Control Group & Auto-Rollback ---
+    sb = dict(state.get("shadow_baseline") or {})
+    evolved_nav = float(_safe_float(sb.get("evolved_nav"), 1.0) or 1.0)
+    baseline_nav = float(_safe_float(sb.get("baseline_nav"), 1.0) or 1.0)
+    streak = int(sb.get("underperform_streak") or 0)
+    auto_rollbacks = int(sb.get("auto_rollbacks") or 0)
+    curve = list(sb.get("curve") or [])
+    auto_rollback_now = False
+
+    if tradable_rows:
+        base_ret = sum(r["t1_ret_pct"] for r in tradable_rows) / len(tradable_rows)
+        w_sum = sum(prev_weights.get(r["lane"], 1.0) for r in tradable_rows)
+        evo_ret = (
+            sum(r["t1_ret_pct"] * prev_weights.get(r["lane"], 1.0) for r in tradable_rows) / w_sum
+            if w_sum > 0 else base_ret
+        )
+        # Assume conservative 30% portfolio deployment for NAV curve readability
+        baseline_nav = round(baseline_nav * (1.0 + (base_ret / 100.0) * 0.30), 4)
+        evolved_nav = round(evolved_nav * (1.0 + (evo_ret / 100.0) * 0.30), 4)
+        if evolved_nav < baseline_nav - 0.0001:
+            streak += 1
+        else:
+            streak = 0
+        curve = [c for c in curve if c.get("date") != td]
+        curve.append({
+            "date": td,
+            "evolved_nav": evolved_nav,
+            "baseline_nav": baseline_nav,
+            "evolved_day_pct": round(evo_ret, 2),
+            "baseline_day_pct": round(base_ret, 2),
+        })
+        curve = curve[-60:]
+
+        if streak >= AUTO_ROLLBACK_STREAK:
+            new_weights = {k: 1.0 for k in LANES}
+            streak = 0
+            auto_rollbacks += 1
+            auto_rollback_now = True
+            changes_log.append(f"🛡️ 触发影子对照自动回退（连续 {AUTO_ROLLBACK_STREAK} 日跑输基准，全部权重重置为 1.00x）")
+
+    versions = list(state.get("versions") or [])
+    if changes_log or fast_alerts or auto_rollback_now or not versions:
+        ver_id = f"v{len(versions) + 1}"
+        versions.append({
+            "version": ver_id,
+            "trade_date": td,
+            "updated_at": _now_shanghai().strftime("%Y-%m-%d %H:%M:%S"),
+            "weights_before": prev_weights,
+            "weights_after": new_weights,
+            "changes": changes_log or ["初始化/维持当前权重（无显著偏移）"],
+            "fast_alerts": fast_alerts,
+            "auto_rollback": auto_rollback_now,
+            "day_win_rate_pct": win_rate,
+            "day_avg_ret_pct": avg_ret,
+        })
+        versions = versions[-MAX_VERSIONS:]
+
+    # Rolling 20-day lane summary & scenario accuracy summary
+    lane_summary: dict[str, Any] = {}
+    for lane in LANES:
+        r20: list[float] = []
+        r5: list[float] = []
+        for idx, rec in enumerate(recent_20):
+            vals = rec.get("lane_returns", {}).get(lane) or []
+            r20.extend(vals)
+            if idx >= len(recent_20) - 5:
+                r5.extend(vals)
+        lane_summary[lane] = {
+            "label": LANE_META[lane]["label"],
+            "group": LANE_META[lane]["group"],
+            "weight": new_weights[lane],
+            "samples_20d": len(r20),
+            "win_rate_20d_pct": round(sum(1 for x in r20 if x > 0) * 100.0 / len(r20), 1) if r20 else None,
+            "avg_ret_20d_pct": round(sum(r20) / len(r20), 2) if r20 else None,
+            "samples_5d": len(r5),
+            "win_rate_5d_pct": round(sum(1 for x in r5 if x > 0) * 100.0 / len(r5), 1) if r5 else None,
+            "avg_ret_5d_pct": round(sum(r5) / len(r5), 2) if r5 else None,
+        }
+
+    sc_hits = [rec["scenario_hit"] for rec in recent_20 if rec.get("scenario_hit") is not None]
+    sc_briers = [rec["brier_score"] for rec in recent_20 if rec.get("brier_score") is not None]
+    scenario_summary = {
+        "samples_20d": len(sc_hits),
+        "hit_rate_20d_pct": round(sum(1 for x in sc_hits if x) * 100.0 / len(sc_hits), 1) if sc_hits else None,
+        "avg_brier_20d": round(sum(sc_briers) / len(sc_briers), 4) if sc_briers else None,
+    }
+
+    trimmed_by_date = {k: by_date[k] for k in sorted(by_date.keys())[-MAX_EVOLUTION_DAYS:]}
+    next_state = {
+        "schema": EVOLUTION_SCHEMA,
+        "trade_date": td,
+        "updated_at": _now_shanghai().strftime("%Y-%m-%d %H:%M:%S"),
+        "lane_weights": new_weights,
+        "lane_summary": lane_summary,
+        "pitfall_tags": pitfall_tags,
+        "fast_alerts": fast_alerts,
+        "scenario_accuracy": scenario_summary,
+        "shadow_baseline": {
+            "evolved_nav": evolved_nav,
+            "baseline_nav": baseline_nav,
+            "alpha_pct": round((evolved_nav - baseline_nav) * 100.0, 2),
+            "underperform_streak": streak,
+            "auto_rollback_threshold": AUTO_ROLLBACK_STREAK,
+            "auto_rollbacks": auto_rollbacks,
+            "curve": curve,
+        },
+        "human_vs_pool": _evaluate_human_vs_pool(engine, pool_by_date, as_of_date=td),
+        "latest_day": day_rec,
+        "by_date": trimmed_by_date,
+        "versions": versions,
+    }
+    if persist:
+        _kv_write(engine, EVOLUTION_STATE_KEY, next_state, updated_by="strategy_evolution")
+    return next_state
+
+
+def rollback_evolution_weights(engine: Engine, *, reason: str = "用户手动一键回滚至基准权重") -> dict[str, Any]:
+    """One-click rollback of all adaptive lane weights to 1.00x baseline."""
+    state = _kv_read(engine, EVOLUTION_STATE_KEY) or {
+        "schema": EVOLUTION_SCHEMA,
+        "lane_weights": {k: 1.0 for k in LANES},
+        "versions": [],
+    }
+    prev_w = dict(state.get("lane_weights") or {k: 1.0 for k in LANES})
+    reset_w = {k: 1.0 for k in LANES}
+    versions = list(state.get("versions") or [])
+    versions.append({
+        "version": f"v{len(versions) + 1}",
+        "trade_date": str(state.get("trade_date") or _now_shanghai().strftime("%Y-%m-%d")),
+        "updated_at": _now_shanghai().strftime("%Y-%m-%d %H:%M:%S"),
+        "weights_before": prev_w,
+        "weights_after": reset_w,
+        "changes": [f"↩️ {reason}（全部赛道重置为 1.00x）"],
+        "fast_alerts": [],
+        "auto_rollback": False,
+    })
+    state["lane_weights"] = reset_w
+    if isinstance(state.get("lane_summary"), dict):
+        for k in LANES:
+            if k in state["lane_summary"]:
+                state["lane_summary"][k]["weight"] = 1.0
+    if isinstance(state.get("shadow_baseline"), dict):
+        state["shadow_baseline"]["underperform_streak"] = 0
+    state["versions"] = versions[-MAX_VERSIONS:]
+    state["updated_at"] = _now_shanghai().strftime("%Y-%m-%d %H:%M:%S")
+    _kv_write(engine, EVOLUTION_STATE_KEY, state, updated_by="strategy_evolution_rollback")
+    return {"status": "ok", "lane_weights": reset_w, "version": versions[-1]["version"]}
+
+
+# ---------------------------------------------------------------------------
+# 3. Unified Living Pool Builder + Manual Kick / Restore
+# ---------------------------------------------------------------------------
+
+def kick_living_pool_stock(engine: Engine, stock_code: str, *, stock_name: str = "", reason: str = "手动踢出观察池") -> dict[str, Any]:
+    code = str(stock_code or "").split(".")[0].strip().zfill(6)
+    doc = _kv_read(engine, LIVING_POOL_KICKS_KEY) or {"kicks": {}}
+    kicks = dict(doc.get("kicks") or {})
+    kicks[code] = {
+        "stock_code": code,
+        "stock_name": stock_name or code,
+        "reason": reason,
+        "kicked_at": _now_shanghai().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    _kv_write(engine, LIVING_POOL_KICKS_KEY, {"kicks": kicks}, updated_by="living_pool")
+    return {"status": "ok", "stock_code": code, "kicked": True}
+
+
+def restore_living_pool_stock(engine: Engine, stock_code: str) -> dict[str, Any]:
+    code = str(stock_code or "").split(".")[0].strip().zfill(6)
+    doc = _kv_read(engine, LIVING_POOL_KICKS_KEY) or {"kicks": {}}
+    kicks = dict(doc.get("kicks") or {})
+    removed = kicks.pop(code, None)
+    _kv_write(engine, LIVING_POOL_KICKS_KEY, {"kicks": kicks}, updated_by="living_pool")
+    return {"status": "ok", "stock_code": code, "restored": bool(removed)}
+
+
+def _load_live_quotes_and_ma(engine: Engine, codes: Sequence[str], trade_date: str) -> dict[str, dict[str, Any]]:
+    clean = sorted({str(c).zfill(6) for c in codes if c})
+    if not clean:
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    placeholders = ", ".join(f":c{i}" for i in range(len(clean)))
+    params: dict[str, Any] = {f"c{i}": c for i, c in enumerate(clean)}
+    with engine.connect() as conn:
+        # 1. Latest snapshot / live current price
+        cur_rows = conn.execute(
+            text(
+                f"""
+                SELECT stock_code, short_name, price, change_pct, industry
+                FROM sm_stock_current
+                WHERE stock_code IN ({placeholders})
+                """
+            ),
+            params,
+        ).mappings().all()
+        for r in cur_rows:
+            c = str(r["stock_code"]).zfill(6)
+            out[c] = {
+                "stock_name": str(r.get("short_name") or c),
+                "price": _safe_float(r.get("price")),
+                "change_pct": _safe_float(r.get("change_pct")),
+                "sector": str(r.get("industry") or ""),
+            }
+        # 2. Recent 12 daily klines for MA5 / MA10 & fallback close
+        start_d = (date.fromisoformat(trade_date) - timedelta(days=25)).isoformat() if trade_date else "2026-01-01"
+        k_params = dict(params, s=start_d, e=trade_date or "2099-12-31")
+        k_rows = conn.execute(
+            text(
+                f"""
+                SELECT stock_code, trade_date, close, change_pct
+                FROM sm_stock_kline
+                WHERE k_type = 1 AND adjust_type = 0
+                  AND stock_code IN ({placeholders})
+                  AND trade_date BETWEEN :s AND :e
+                ORDER BY stock_code, trade_date DESC
+                """
+            ),
+            k_params,
+        ).mappings().all()
+        by_c: dict[str, list[dict[str, Any]]] = {}
+        for r in k_rows:
+            c = str(r["stock_code"]).zfill(6)
+            lst = by_c.setdefault(c, [])
+            if len(lst) < 12:
+                lst.append({"close": float(r["close"] or 0.0), "change_pct": float(r["change_pct"] or 0.0)})
+        for c, bars in by_c.items():
+            entry = out.setdefault(c, {})
+            closes = [b["close"] for b in bars if b["close"] > 0]
+            if closes:
+                if not entry.get("price"):
+                    entry["price"] = closes[0]
+                if entry.get("change_pct") is None:
+                    entry["change_pct"] = bars[0]["change_pct"]
+                if len(closes) >= 5:
+                    entry["ma5"] = round(sum(closes[:5]) / 5.0, 2)
+                if len(closes) >= 10:
+                    entry["ma10"] = round(sum(closes[:10]) / 10.0, 2)
+    return out
+
+
+def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> dict[str, Any]:
+    """Build the unified single-table Living Pool payload (real/paper + continuous tracking + new + exited)."""
+    from server.engine.capital_flow_breakdown import load_capital_flow_breakdowns
+    from server.engine.solo_cockpit import build_solo_cockpit
+
+    cockpit = build_solo_cockpit(engine, requested_date=requested_date)
+    td = str(cockpit.get("close_trade_date") or cockpit.get("trade_date") or _now_shanghai().strftime("%Y-%m-%d"))[:10]
+    applicable_td = str(cockpit.get("applicable_trade_date") or "")
+
+    # Ensure daily evolution is up-to-date (idempotent)
+    evo_state = evaluate_and_evolve_daily(engine, td, persist=True)
+    pitfall_tags = evo_state.get("pitfall_tags") or {}
+
+    pool_doc = _kv_read(engine, ACTION_POOL_KEY) or {}
+    pool_by_date: dict[str, Any] = dict(pool_doc.get("by_date") or {})
+    kicks_doc = _kv_read(engine, LIVING_POOL_KICKS_KEY) or {}
+    kicks: dict[str, Any] = dict(kicks_doc.get("kicks") or {})
+
+    # Locate previous pool date (for 连续跟踪 & broken-stop auto-exits)
+    prior_dates = [d for d in sorted(pool_by_date.keys()) if d < td]
+    prev_td = prior_dates[-1] if prior_dates else ""
+    prev_pool_items: dict[str, dict[str, Any]] = {}
+    if prev_td:
+        p_entry = pool_by_date.get(prev_td) or {}
+        p_pc = p_entry.get("post_close") or p_entry
+        for it in (p_pc.get("flat_items") or []):
+            c = str(it.get("stock_code") or "").zfill(6)
+            if c:
+                prev_pool_items[c] = dict(it)
+
+    # Track earliest entry date & price over recent 5 pool days
+    first_seen: dict[str, dict[str, Any]] = {}
+    recent_pool_dates = [d for d in sorted(pool_by_date.keys()) if d <= td][-5:]
+    for idx_d, d in enumerate(recent_pool_dates):
+        p_entry = pool_by_date.get(d) or {}
+        p_pc = p_entry.get("post_close") or p_entry
+        for it in (p_pc.get("flat_items") or []):
+            c = str(it.get("stock_code") or "").zfill(6)
+            if c and c not in first_seen:
+                first_seen[c] = {
+                    "date": d,
+                    "given_at": str(it.get("selected_window_label") or f"{d[5:]} 18:15 盘后"),
+                    "given_price": _safe_float(it.get("close")),
+                    "days": len(recent_pool_dates) - idx_d,
+                    "lane": _normalize_lane(it.get("lane"), it.get("style_bucket")),
+                    "reason": str(it.get("entry_reason") or it.get("role") or it.get("trigger") or ""),
+                    "sector": str(it.get("industry") or ""),
+                    "stop_price": _safe_float(it.get("stop_price")),
+                }
+
+    # Today's active pool items from cockpit
+    today_pool_by_code: dict[str, dict[str, Any]] = {}
+    pb = cockpit.get("playbooks") or {}
+    for bucket_list in (pb.get("dragons") or [], pb.get("pullbacks") or []):
+        for it in bucket_list:
+            c = str(it.get("stock_code") or "").zfill(6)
+            if c and c not in today_pool_by_code:
+                today_pool_by_code[c] = dict(it)
+
+    # User's real main-account holdings (st_user_portfolio, shares > 0)
+    real_holdings: dict[str, dict[str, Any]] = {}
+    try:
+        with engine.connect() as conn:
+            h_rows = conn.execute(
+                text(
+                    """
+                    SELECT stock_code, short_name, shares, cost_price, position_date
+                    FROM st_user_portfolio
+                    WHERE shares > 0
+                    """
+                )
+            ).mappings().all()
+        for r in h_rows:
+            c = str(r["stock_code"]).zfill(6)
+            real_holdings[c] = {
+                "stock_code": c,
+                "stock_name": str(r.get("short_name") or c),
+                "qty": int(r.get("shares") or 0),
+                "cost_price": _safe_float(r.get("cost_price")),
+                "position_date": str(r.get("position_date") or "")[:10],
+            }
+    except Exception:
+        pass
+
+    # Real holdings diagnosis from daily_playbook
+    diag_by_code: dict[str, dict[str, Any]] = {}
+    for hd in ((cockpit.get("daily_playbook") or {}).get("real_holdings_diagnosis") or []):
+        c = str(hd.get("stock_code") or "").zfill(6)
+        if c:
+            diag_by_code[c] = dict(hd)
+
+    # Unified paper ledger open positions
+    upl = cockpit.get("unified_paper_ledger") or {}
+    paper_positions: dict[str, dict[str, Any]] = {}
+    for pos in (upl.get("open_positions") or []):
+        c = str(pos.get("stock_code") or "").zfill(6)
+        if c:
+            paper_positions[c] = dict(pos)
+
+    # Collect all codes to batch-load live quotes, MA5/MA10, and 5-tier capital flow
+    all_codes = sorted(set(real_holdings) | set(paper_positions) | set(today_pool_by_code) | set(prev_pool_items))
+    quotes_map = _load_live_quotes_and_ma(engine, all_codes, td)
+    try:
+        cf_map = load_capital_flow_breakdowns(engine, all_codes, trade_date=td)
+    except Exception:
+        cf_map = {}
+
+    items: list[dict[str, Any]] = []
+    exited_items: list[dict[str, Any]] = []
+    seen_codes: set[str] = set()
+
+    def _mk_item(
+        code: str,
+        *,
+        stage: str,
+        name: str,
+        sector: str,
+        lane: str,
+        given_at: str,
+        given_price: float | None,
+        days: int,
+        cost_price: float | None,
+        qty: int | None,
+        reason: str,
+        act_type: str,
+        act_label: str,
+        act_text: str,
+        stop_label: str,
+        vp_tag: str = "",
+        news_badge: str = "",
+        risk_clearance: str = "无 ST / 无立案处罚黑历史 / 量能承接正常",
+    ) -> dict[str, Any]:
+        q = quotes_map.get(code) or {}
+        px = _safe_float(q.get("price"))
+        chg = _safe_float(q.get("change_pct"))
+        since_pct = round(((px / given_price) - 1.0) * 100.0, 2) if (px and given_price and given_price > 0) else None
+        pnl_pct = round(((px / cost_price) - 1.0) * 100.0, 2) if (px and cost_price and cost_price > 0) else None
+        lm = LANE_META.get(lane, LANE_META["swing"])
+        pit = pitfall_tags.get(f"{lane}:{vp_tag}") if vp_tag else None
+        return {
+            "stock_code": code,
+            "stock_name": name or q.get("stock_name") or code,
+            "sector": sector or q.get("sector") or "—",
+            "stage": stage,
+            "days_in_pool": max(1, int(days or 1)),
+            "lane": lane,
+            "lane_label": lm["label"],
+            "style_group": lm["group"],
+            "style_bucket": lm["bucket"],
+            "given_at": given_at,
+            "given_price": round(given_price, 2) if given_price else None,
+            "since_given_pct": since_pct,
+            "price": round(px, 2) if px else None,
+            "change_pct": round(chg, 2) if chg is not None else None,
+            "cost_price": round(cost_price, 2) if cost_price else None,
+            "qty": qty,
+            "pnl_pct": pnl_pct,
+            "capital_flow_breakdown": cf_map.get(code),
+            "reason": reason or "统一四赛道综合打分达标",
+            "risk_clearance": risk_clearance,
+            "pitfall_warning": pit.get("label") if pit else "",
+            "news_alert_badge": news_badge,
+            "action_type": act_type,
+            "action_label": act_label,
+            "action_text": act_text,
+            "stop_price_label": stop_label,
+        }
+
+    # 1. ⭐ Real Holdings (always pinned, never dropped until sold!)
+    for code, rh in real_holdings.items():
+        seen_codes.add(code)
+        q = quotes_map.get(code) or {}
+        fs = first_seen.get(code)
+        hd = diag_by_code.get(code) or {}
+        px = _safe_float(q.get("price")) or _safe_float(hd.get("close")) or 0.0
+        cost = _safe_float(rh.get("cost_price")) or 0.0
+        ma5 = _safe_float(q.get("ma5")) or _safe_float(hd.get("ma5"))
+        ma10 = _safe_float(q.get("ma10")) or _safe_float(hd.get("ma10"))
+        pnl = ((px / cost) - 1.0) * 100.0 if (px > 0 and cost > 0) else 0.0
+
+        # Dynamic trailing stop: auto-raise to cost/MA5 when in profit
+        if pnl >= 5.0 and cost > 0:
+            dyn_stop = max(cost, ma5 or cost)
+            stop_lbl = f"{dyn_stop:.2f}（利润保护/5日线）"
+            act_type, act_lbl = "hold", "继续拿 · 止损已抬至成本上方"
+        elif pnl >= 0 and ma5 and px >= ma5:
+            stop_lbl = f"{ma5:.2f}（5日线防守）"
+            act_type, act_lbl = "hold", "继续拿 · 守5日线"
+        elif pnl <= -5.0:
+            stop_lbl = f"{(ma10 or cost * 0.94):.2f}（反死扛止损红线）"
+            act_type, act_lbl = "warn", "触及风控 · 反抽减仓/止损"
+        else:
+            stop_lbl = f"{(ma5 or ma10 or cost * 0.95):.2f}（承接防守位）"
+            act_type, act_lbl = "trim" if pnl < 0 else "hold", "弱势观察 · 破位即走" if pnl < 0 else "持有观察"
+
+        if "集中" in str(hd.get("advice") or "") or "减仓" in str(hd.get("rule") or ""):
+            act_type = "trim"
+
+        given_at = fs["given_at"] if fs else (f"实盘自买（{rh['position_date'][5:]}）" if rh.get("position_date") else "实盘自买持仓")
+        reason = fs["reason"] if (fs and fs.get("reason")) else f"实盘持仓跟踪（{hd.get('rule') or '实时盯盘防套牢'}）"
+        items.append(_mk_item(
+            code,
+            stage="real",
+            name=rh["stock_name"],
+            sector=(fs or {}).get("sector") or q.get("sector") or "—",
+            lane=(fs or {}).get("lane") or "swing",
+            given_at=given_at,
+            given_price=(fs or {}).get("given_price"),
+            days=(fs or {}).get("days") or 1,
+            cost_price=cost,
+            qty=rh["qty"],
+            reason=reason,
+            act_type=act_type,
+            act_label=act_lbl,
+            act_text=str(hd.get("advice") or f"现价 {px:.2f}，按动态防守位 {stop_lbl} 严格执行。"),
+            stop_label=stop_lbl,
+        ))
+
+    # 2. 🤖 Paper Positions (if not already in real)
+    for code, pp in paper_positions.items():
+        if code in seen_codes:
+            continue
+        seen_codes.add(code)
+        q = quotes_map.get(code) or {}
+        fs = first_seen.get(code)
+        cost = _safe_float(pp.get("entry_price")) or _safe_float(pp.get("cost_price"))
+        stop_p = _safe_float(pp.get("stop_price")) or _safe_float(q.get("ma10"))
+        lane = _normalize_lane(pp.get("lane"), pp.get("style_bucket"))
+        items.append(_mk_item(
+            code,
+            stage="paper",
+            name=str(pp.get("stock_name") or code),
+            sector=str(pp.get("industry") or (fs or {}).get("sector") or q.get("sector") or "—"),
+            lane=lane,
+            given_at=(fs or {}).get("given_at") or f"{str(pp.get('entry_date') or td)[5:]} 09:26 竞价模拟",
+            given_price=(fs or {}).get("given_price") or cost,
+            days=(fs or {}).get("days") or 1,
+            cost_price=cost,
+            qty=int(pp.get("shares") or 0),
+            reason=(fs or {}).get("reason") or f"统一模拟盘 09:26 竞价确认建仓（{LANE_META[lane]['label']}）",
+            act_type="hold",
+            act_label="模拟仓持有 · 跟踪延续",
+            act_text="模拟盘按竞价价持有跟踪，破止损位将在收盘自动平仓结案。",
+            stop_label=f"{stop_p:.2f}（模拟止损位）" if stop_p else "按MA10防守",
+        ))
+
+    # 3. 🆕 Today's New Pool Picks + 🔁 Continuous Tracking
+    for code, it in today_pool_by_code.items():
+        if code in seen_codes:
+            continue
+        if code in kicks:
+            continue
+        seen_codes.add(code)
+        fs = first_seen.get(code)
+        is_prev = code in prev_pool_items
+        stage = "track" if is_prev else "new"
+        lane = _normalize_lane(it.get("lane"), it.get("style_bucket"))
+        stop_p = _safe_float(it.get("stop_price"))
+        chg = _safe_float((quotes_map.get(code) or {}).get("change_pct"))
+        vp_tag = str(it.get("volume_price_tag") or "")
+        reason_parts = [
+            str(it.get("role") or it.get("engine_label") or ""),
+            vp_tag,
+            f"综合分 {it['score']}" if it.get("score") else "",
+            f"盈亏比 {it['rr_ratio']}:1" if it.get("rr_ratio") else "",
+        ]
+        reason = " · ".join(p for p in reason_parts if p) or str(it.get("trigger") or "量价与资金达标")
+        if chg is not None and chg >= 9.5:
+            act_type, act_lbl = "warn", "已涨停加速 · 勿盲目追高"
+            act_text = "已拉板加速，没上车者次日严禁盲目追高，只看分歧换手承接。"
+        elif stage == "track":
+            act_type, act_lbl = "buy", "连续跟踪 · 回踩承接低吸"
+            act_text = str(it.get("trigger") or "昨日进池延续走强，分时回踩均线不破可轻仓试错。")
+        else:
+            act_type, act_lbl = "buy", f"今日新进 · {it.get('watch_window_label') or '09:26看承接'}"
+            act_text = str(it.get("trigger") or "观察次日 09:26 竞价承接，符合条件轻仓试错，禁追一字板。")
+        items.append(_mk_item(
+            code,
+            stage=stage,
+            name=str(it.get("stock_name") or code),
+            sector=str(it.get("industry") or "—"),
+            lane=lane,
+            given_at=(fs or {}).get("given_at") or str(it.get("selected_window_label") or f"{td[5:]} 18:15 盘后新给"),
+            given_price=(fs or {}).get("given_price") or _safe_float(it.get("close")),
+            days=(fs or {}).get("days") or (2 if is_prev else 1),
+            cost_price=None,
+            qty=None,
+            reason=reason,
+            act_type=act_type,
+            act_label=act_lbl,
+            act_text=act_text,
+            stop_label=f"{stop_p:.2f}（跌破移出）" if stop_p else "跌破MA5/MA10移出",
+            vp_tag=vp_tag,
+            news_badge=str(it.get("news_alert_badge") or ""),
+        ))
+
+    # 4. Yesterday's pool items NOT in today's pool: keep strong ones in 🔁 连续跟踪, move broken-stop ones to 📦 已移出!
+    for code, pit in prev_pool_items.items():
+        if code in seen_codes:
+            continue
+        q = quotes_map.get(code) or {}
+        px = _safe_float(q.get("price"))
+        chg = _safe_float(q.get("change_pct"))
+        ma10 = _safe_float(q.get("ma10"))
+        stop_p = _safe_float(pit.get("stop_price"))
+        lane = _normalize_lane(pit.get("lane"), pit.get("style_bucket"))
+        given_at = (first_seen.get(code) or {}).get("given_at") or f"{prev_td[5:]} 18:15 盘后"
+
+        if code in kicks:
+            continue
+
+        broken = bool(
+            px and (
+                (stop_p and px < stop_p)
+                or (ma10 and px < ma10 * 0.985)
+                or (chg is not None and chg <= -5.5)
+            )
+        )
+        if broken:
+            exited_items.append({
+                "stock_code": code,
+                "stock_name": str(pit.get("stock_name") or q.get("stock_name") or code),
+                "sector": str(pit.get("industry") or q.get("sector") or "—"),
+                "given_at": given_at,
+                "reason": f"📉 跌破止损/承接线（现价 {px:.2f}），系统自动淘汰移出",
+                "time": f"{td[5:]} 收盘",
+                "can_restore": False,
+            })
+        else:
+            seen_codes.add(code)
+            act_type = "warn" if (chg is not None and chg >= 9.5) else "buy"
+            act_lbl = "昨日进池涨停加速 · 勿追高" if act_type == "warn" else "昨日延续跟踪 · 未破止损"
+            act_text = (
+                "昨日票池标杆今日拉板，未上车者勿追高，等分歧换手。"
+                if act_type == "warn"
+                else "昨日选出今日未跌破防守线，继续留在池内观察回踩承接。"
+            )
+            items.append(_mk_item(
+                code,
+                stage="track",
+                name=str(pit.get("stock_name") or q.get("stock_name") or code),
+                sector=str(pit.get("industry") or q.get("sector") or "—"),
+                lane=lane,
+                given_at=given_at,
+                given_price=_safe_float(pit.get("close")),
+                days=(first_seen.get(code) or {}).get("days") or 2,
+                cost_price=None,
+                qty=None,
+                reason=str(pit.get("role") or pit.get("volume_price_tag") or "昨日票池入选且今日趋势完好"),
+                act_type=act_type,
+                act_label=act_lbl,
+                act_text=act_text,
+                stop_label=f"{(stop_p or ma10):.2f}（跌破移出）" if (stop_p or ma10) else "破5/10日线移出",
+            ))
+
+    # 5. Add manually kicked stocks & recent closed real sells into exited_items
+    for code, krec in kicks.items():
+        if code not in real_holdings:
+            exited_items.insert(0, {
+                "stock_code": code,
+                "stock_name": str(krec.get("stock_name") or code),
+                "sector": (quotes_map.get(code) or {}).get("sector") or "—",
+                "given_at": (first_seen.get(code) or {}).get("given_at") or "—",
+                "reason": f"👋 {krec.get('reason') or '手动踢出观察池'}",
+                "time": str(krec.get("kicked_at") or "")[5:16] or "最近",
+                "can_restore": True,
+            })
+
+    try:
+        recent_start = (date.fromisoformat(td) - timedelta(days=5)).isoformat()
+        with engine.connect() as conn:
+            sells = conn.execute(
+                text(
+                    """
+                    SELECT stock_code, short_name, trade_price, trade_shares, trade_time
+                    FROM st_trade_flow
+                    WHERE trade_type = 'sell' AND DATE(trade_time) BETWEEN :s AND :e
+                    ORDER BY trade_time DESC
+                    LIMIT 10
+                    """
+                ),
+                {"s": recent_start, "e": td},
+            ).mappings().all()
+        for sr in sells:
+            sc = str(sr["stock_code"]).zfill(6)
+            if sc in real_holdings:
+                continue  # still holding remaining shares
+            exited_items.append({
+                "stock_code": sc,
+                "stock_name": str(sr.get("short_name") or sc),
+                "sector": "实盘结案",
+                "given_at": (first_seen.get(sc) or {}).get("given_at") or "实盘持仓",
+                "reason": f"⭐ 实盘已平仓结案（{float(sr.get('trade_price') or 0):.2f} 卖出 {int(sr.get('trade_shares') or 0)} 股）",
+                "time": str(sr.get("trade_time") or "")[5:16],
+                "can_restore": False,
+            })
+    except Exception:
+        pass
+
+    mk = cockpit.get("market") or {}
+    dp = cockpit.get("daily_playbook") or {}
+    pol = cockpit.get("action_policy") or {}
+    stage_order = {"real": 1, "paper": 2, "track": 3, "new": 4}
+    items.sort(key=lambda x: (stage_order.get(x["stage"], 9), -(x.get("pnl_pct") or -999)))
+
+    real_cnt = sum(1 for x in items if x["stage"] == "real")
+    paper_cnt = sum(1 for x in items if x["stage"] == "paper")
+    track_cnt = sum(1 for x in items if x["stage"] == "track")
+    new_cnt = sum(1 for x in items if x["stage"] == "new")
+
+    return {
+        "status": "ok",
+        "close_trade_date": td,
+        "applicable_trade_date": applicable_td,
+        "market_summary": {
+            "cycle": mk.get("cycle") or "—",
+            "light": mk.get("light") or "YELLOW",
+            "headline": mk.get("headline") or "",
+            "effective_position_cap_pct": cockpit.get("effective_position_cap_pct"),
+            "effective_single_cap_pct": cockpit.get("effective_single_cap_pct"),
+            "style_mix_label": pol.get("style_mix_label") or "",
+            "scenarios": dp.get("scenarios") or [],
+            "scenario_probabilities": dp.get("scenario_probabilities") or {},
+        },
+        "counts": {
+            "all": len(items),
+            "hold": real_cnt + paper_cnt,
+            "real": real_cnt,
+            "paper": paper_cnt,
+            "track": track_cnt,
+            "new": new_cnt,
+            "exit": len(exited_items),
+        },
+        "items": items,
+        "exited_items": exited_items[:20],
+        "evolution_snapshot": {
+            "lane_weights": evo_state.get("lane_weights") or {},
+            "fast_alerts": evo_state.get("fast_alerts") or [],
+            "shadow_baseline": evo_state.get("shadow_baseline") or {},
+        },
+    }

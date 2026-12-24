@@ -1824,6 +1824,25 @@ def build_four_lane_pool(
         flaw_risk_map=flaw_risk_map,
     )
 
+    try:
+        from server.engine.strategy_evolution import EVOLUTION_STATE_KEY, get_active_lane_weights, _kv_read as _evo_kv_read
+        evo_weights = get_active_lane_weights(engine)
+        evo_pitfalls = (_evo_kv_read(engine, EVOLUTION_STATE_KEY) or {}).get("pitfall_tags") or {}
+        for item in (scored.get("flat_items") or []):
+            lane_k = str(item.get("lane") or "swing")
+            w = float(evo_weights.get(lane_k, 1.0))
+            raw_sc = float(item.get("score") or 0.0)
+            pit = evo_pitfalls.get(f"{lane_k}:{item.get('volume_price_tag') or ''}")
+            pen = float(pit.get("score_penalty") or 0.0) if isinstance(pit, dict) else 0.0
+            item["raw_score"] = round(raw_sc, 1)
+            item["evolution_weight"] = w
+            item["pitfall_penalty"] = pen
+            item["score"] = round(max(0.0, raw_sc * w + pen), 1)
+        if isinstance(scored.get("flat_items"), list):
+            scored["flat_items"].sort(key=lambda x: float(x.get("score") or 0.0), reverse=True)
+    except Exception:
+        pass
+
     observed_at = _now_shanghai().strftime("%Y-%m-%d %H:%M:%S")
     raw_existing_pm = ((existing or {}).get("editions") or {}).get("premarket") if isinstance(existing, dict) else None
     existing_premarket = (

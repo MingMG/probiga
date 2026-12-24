@@ -109,22 +109,17 @@
             items: [
                 {
                     id: 'strategy-today', label: '票池',
-                    keywords: '票池 今日策略 策略选股结果 候选 AI推荐 建议 持仓 v3 动态变化 外盘',
-                    viewsLabel: '票池视图',
-                    views: [
-                        { id: 'strategy-today', label: '汇总结论与动态变化' },
-                        { id: 'trading-v3-candidates', label: 'V3 策略与观察池', keywords: '选股结果 策略池 候选 v3 研究票池' },
-                        { id: 'recommended', label: 'AI 主题与推荐', keywords: 'AI推荐 建议 买入 催化 主题' }
-                    ]
+                    keywords: '票池 活水池 今日策略 策略选股结果 候选 AI推荐 建议 持仓 动态变化'
                 },
                 { id: 'screen', label: '自己选股', keywords: '条件 筛选 选股器' },
                 {
                     id: 'strategy-center', label: '策略灵不灵',
-                    keywords: '竞技 策略中心 排名 回测 验证 跟踪',
+                    keywords: '竞技 策略中心 排名 回测 验证 跟踪 自进化 进化日志',
                     views: [
                         { id: 'strategy-center', label: '哪个策略准', keywords: '竞技 策略中心 排名' },
                         { id: 'strategy-backtest', label: '历史回测', keywords: '回测 验证 validation' },
-                        { id: 'trading-v3-hypotheses', label: '之前的判断对没对', keywords: '假设 连续跟踪 复盘 v3' }
+                        { id: 'trading-v3-hypotheses', label: '之前的判断对没对', keywords: '假设 连续跟踪 复盘 v3' },
+                        { id: 'evolution-log', label: '系统进化日志', keywords: '自进化 权重 影子对照 复盘 概率校准' }
                     ]
                 }
             ]

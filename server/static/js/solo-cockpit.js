@@ -408,6 +408,33 @@
                 ((mtGate.reasons || []).length ? '<div style="font-size:12.5px;margin-top:6px">依据：' + esc((mtGate.reasons || []).join('；')) + '</div>' : '') +
                 '</section>';
 
+            var dpb = data.daily_playbook || {};
+            var dpbScs = Array.isArray(dpb.scenarios) ? dpb.scenarios : [];
+            var dpbProb = dpb.scenario_probabilities || {};
+            var dpbPm = dpb.postmortem || {};
+            if (dpbScs.length) {
+                html += '<section style="' + cardStyle + '">' +
+                    '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px">' +
+                    '<div style="font-size:15px;font-weight:800;color:#0f172a">🎯 明日 A/B/C 推演剧本与概率分布</div>' +
+                    '<div style="font-size:12px;color:#64748b">' + esc(dpbProb.calibration_label || '按历史同周期与当前因子推演') + '</div>' +
+                    '</div>' +
+                    (dpbPm.summary ? '<div style="font-size:12px;color:#334155;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:7px 10px;margin-bottom:10px"><b>昨日剧本验尸：</b>' + esc(dpbPm.summary) + ((dpbPm.slaps || []).length ? ' ｜ <b>打脸：</b>' + esc(dpbPm.slaps.join('；')) : '') + '</div>' : '') +
+                    '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px">' +
+                    dpbScs.map(function (sc) {
+                        var isTop = sc.role_tag === '主推';
+                        var bd = isTop ? 'border:1.5px solid #2563eb;background:#f8fbff' : 'border:1px solid #e2e8f0;background:#fff';
+                        var badge = sc.probability_pct != null
+                            ? '<span style="padding:2px 8px;border-radius:999px;font-size:11.5px;font-weight:700;' + (isTop ? 'background:#2563eb;color:#fff' : 'background:#f1f5f9;color:#334155') + '">' + esc((sc.role_tag ? sc.role_tag + ' · ' : '') + sc.probability_pct + '%') + '</span>'
+                            : '';
+                        return '<div style="border-radius:10px;padding:10px 12px;' + bd + '">' +
+                            '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px"><b style="font-size:13px;color:#0f172a">' + esc(sc.title || ('剧本 ' + sc.id)) + '</b>' + badge + '</div>' +
+                            '<div style="font-size:12px;color:#475569;margin-bottom:4px"><b>09:26条件：</b>' + esc(sc.match_0926 || '—') + '</div>' +
+                            '<div style="font-size:12px;color:#1e293b"><b>应对：</b>' + esc(sc.action || '—') + '</div>' +
+                            '</div>';
+                    }).join('') +
+                    '</div></section>';
+            }
+
             // Unified Mainlines + P0/P1 Event Stream
             html += '<section style="' + cardStyle + ';border-left:4px solid #2563eb">' +
                 '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:14px">' +

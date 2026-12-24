@@ -8266,6 +8266,12 @@
         'strategy-center': function (d, c) {
             loadStrategyCenterPage(d, c);
         },
+        'evolution-log': function (d, c) {
+            if (window.EvolutionLogView && typeof window.EvolutionLogView.load === 'function') {
+                return window.EvolutionLogView.load(c, { request: fetchRawJsonWithTimeout });
+            }
+            c.innerHTML = '<div class="loading">进化日志模块未加载</div>';
+        },
         'qmt-strategy-results': function (d, c) {
             return window.QmtStrategyResults.load(d, c, {
                 request:function(url) { return fetchRawJsonWithTimeout(url, 30000); },
@@ -9658,7 +9664,7 @@
                 aliasViews:{'trading-v3-overview':{tradingView:'overview', label:'今日策略'}, 'trading-v3-candidates':{tradingView:'candidates', label:'策略选股结果'}}},
             {id:'screen', icon:'🎯', label:'自己选股'},
             {id:'strategy-center', icon:'🏆', label:'策略灵不灵',
-                aliases:['strategy-backtest','trading-v3-hypotheses'],
+                aliases:['strategy-backtest','trading-v3-hypotheses','evolution-log'],
                 aliasViews:{'trading-v3-hypotheses':{tradingView:'hypotheses', label:'之前的判断对没对'}}}
         ]},
         {id:'accounts', group:'持仓与模拟盘', items:[
@@ -10361,16 +10367,47 @@
             });
     }
 
+    function buildEastmoneyFullChartUrl(code) {
+        var c = String(code || '').replace(/\D/g, '').slice(-6);
+        var mkt = /^(6|5|900)/.test(c) ? 'sh' : (/^(8|4|92)/.test(c) ? 'bj' : 'sz');
+        return 'https://quote.eastmoney.com/' + mkt + c + '.html#fullScreenChart';
+    }
+    window.buildEastmoneyFullChartUrl = buildEastmoneyFullChartUrl;
+
     var stockDetailRequestId = 0;
-    window.openStockDetail = function (code) {
-        code=String(code||'').split('.')[0];
+    window.openStockDetail = function (code, mode) {
+        code=String(code||'').split('.')[0].trim();
         if (!/^\d{6}$/.test(code) || code === '000000') return;
         var requestId=++stockDetailRequestId;
+        var modal = document.getElementById('stockDetailModal');
+        var box = document.getElementById('stockDetailModalBox') || (modal && modal.querySelector('.modal-box'));
         var body = document.getElementById('stockDetailBody');
         var title = document.getElementById('stockDetailTitle');
-        title.textContent = '个股详情 · 当前快照 — ' + code;
+        var actions = document.getElementById('stockDetailHeaderActions');
+        var emUrl = buildEastmoneyFullChartUrl(code);
+        document.body.style.overflow = 'hidden';
+
+        if (mode !== 'internal') {
+            if (box) { box.style.maxWidth = '1360px'; box.style.width = '92vw'; box.style.height = '86vh'; box.style.display = 'flex'; box.style.flexDirection = 'column'; }
+            if (body) { body.style.padding = '0'; body.style.maxHeight = 'none'; body.style.flex = '1'; body.style.overflow = 'hidden'; }
+            title.textContent = '📈 东方财富全屏行情 — ' + code;
+            if (actions) {
+                actions.innerHTML = '<button type="button" onclick="window.openStockDetail(\'' + code + '\',\'internal\')" style="padding:4px 10px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;color:#334155;font-size:12px;font-weight:600;cursor:pointer">📊 站内详情</button>'
+                    + '<a href="' + emUrl + '" target="_blank" rel="noopener noreferrer" style="padding:4px 10px;border:1px solid #93c5fd;border-radius:6px;background:#eff6ff;color:#1d4ed8;font-size:12px;font-weight:600;text-decoration:none">↗ 新标签打开</a>';
+            }
+            body.innerHTML = '<iframe src="' + emUrl + '" referrerpolicy="no-referrer" style="width:100%;height:100%;border:none;display:block;background:#fff"></iframe>';
+            modal.classList.add('show');
+            return;
+        }
+
+        if (box) { box.style.maxWidth = '720px'; box.style.width = ''; box.style.height = ''; box.style.display = ''; box.style.flexDirection = ''; }
+        if (body) { body.style.padding = '20px'; body.style.maxHeight = '72vh'; body.style.flex = ''; body.style.overflow = 'auto'; }
+        title.textContent = '个股详情 · 站内快照 — ' + code;
+        if (actions) {
+            actions.innerHTML = '<button type="button" onclick="window.openStockDetail(\'' + code + '\')" style="padding:4px 10px;border:1px solid #93c5fd;border-radius:6px;background:#eff6ff;color:#1d4ed8;font-size:12px;font-weight:600;cursor:pointer">📈 东方财富行情</button>';
+        }
         body.innerHTML = '<div class="loading">加载中...</div>';
-        document.getElementById('stockDetailModal').classList.add('show');
+        modal.classList.add('show');
         apiGet('/stock-detail?stock_code=' + code).then(function (res) {
             if(requestId!==stockDetailRequestId)return;
             if (res.error) { body.innerHTML = '<div class="loading" style="color:#e74c3c">❌ ' + res.error + '</div>'; return; }
@@ -10879,7 +10916,11 @@
 
     window.closeStockDetailModal = function () {
         stockDetailRequestId++;
-        document.getElementById('stockDetailModal').classList.remove('show');
+        var modal = document.getElementById('stockDetailModal');
+        var body = document.getElementById('stockDetailBody');
+        if (modal) modal.classList.remove('show');
+        if (body && body.querySelector('iframe')) body.innerHTML = '';
+        document.body.style.overflow = '';
     };
 
     function renderConceptData(container, rows, isLive, label) {
