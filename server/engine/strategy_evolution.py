@@ -728,7 +728,7 @@ def _load_live_quotes_and_ma(engine: Engine, codes: Sequence[str], trade_date: s
         cur_rows = conn.execute(
             text(
                 f"""
-                SELECT stock_code, short_name, price, change_pct, industry
+                SELECT stock_code, short_name, price, change_pct
                 FROM sm_stock_current
                 WHERE stock_code IN ({placeholders})
                 """
@@ -741,8 +741,25 @@ def _load_live_quotes_and_ma(engine: Engine, codes: Sequence[str], trade_date: s
                 "stock_name": str(r.get("short_name") or c),
                 "price": _safe_float(r.get("price")),
                 "change_pct": _safe_float(r.get("change_pct")),
-                "sector": str(r.get("industry") or ""),
+                "sector": "",
             }
+        try:
+            ind_rows = conn.execute(
+                text(
+                    f"""
+                    SELECT stock_code, industry
+                    FROM sm_stock_snapshot
+                    WHERE stock_code IN ({placeholders})
+                    """
+                ),
+                params,
+            ).mappings().all()
+            for r in ind_rows:
+                c = str(r["stock_code"]).zfill(6)
+                if r.get("industry"):
+                    out.setdefault(c, {})["sector"] = str(r["industry"])
+        except Exception:
+            pass
         # 2. Recent 12 daily klines for MA5 / MA10 & fallback close
         start_d = (date.fromisoformat(trade_date) - timedelta(days=25)).isoformat() if trade_date else "2026-01-01"
         k_params = dict(params, s=start_d, e=trade_date or "2099-12-31")
@@ -782,7 +799,7 @@ def _load_live_quotes_and_ma(engine: Engine, codes: Sequence[str], trade_date: s
 
 def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> dict[str, Any]:
     """Build the unified single-table Living Pool payload (real/paper + continuous tracking + new + exited)."""
-    from server.engine.capital_flow_breakdown import load_capital_flow_breakdowns
+    from server.engine.market_truth import attach_capital_flow_breakdown
     from server.engine.solo_cockpit import build_solo_cockpit
 
     cockpit = build_solo_cockpit(engine, requested_date=requested_date)
@@ -879,13 +896,9 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
         if c:
             paper_positions[c] = dict(pos)
 
-    # Collect all codes to batch-load live quotes, MA5/MA10, and 5-tier capital flow
+    # Collect all codes to batch-load live quotes and MA5/MA10
     all_codes = sorted(set(real_holdings) | set(paper_positions) | set(today_pool_by_code) | set(prev_pool_items))
     quotes_map = _load_live_quotes_and_ma(engine, all_codes, td)
-    try:
-        cf_map = load_capital_flow_breakdowns(engine, all_codes, trade_date=td)
-    except Exception:
-        cf_map = {}
 
     items: list[dict[str, Any]] = []
     exited_items: list[dict[str, Any]] = []
@@ -937,7 +950,7 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
             "cost_price": round(cost_price, 2) if cost_price else None,
             "qty": qty,
             "pnl_pct": pnl_pct,
-            "capital_flow_breakdown": cf_map.get(code),
+            "capital_flow_breakdown": None,
             "reason": reason or "统一四赛道综合打分达标",
             "risk_clearance": risk_clearance,
             "pitfall_warning": pit.get("label") if pit else "",
@@ -1180,10 +1193,33 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
         pass
 
     mk = cockpit.get("market") or {}
-    dp = cockpit.get("daily_playbook") or {}
+    dp = dict(cockpit.get("daily_playbook") or {})
     pol = cockpit.get("action_policy") or {}
+    scenarios = [dict(s) for s in (dp.get("scenarios") or [])]
+    sc_probs = dict(dp.get("scenario_probabilities") or {})
+    if not sc_probs.get("probs"):
+        ut_mt = (cockpit.get("unified_truth") or {}).get("market_truth") or {}
+        pb_hist = (_kv_read(engine, PLAYBOOK_HISTORY_KEY) or {}).get("by_date") or {}
+        sc_probs = compute_scenario_probabilities(
+            cycle=str(mk.get("cycle") or dp.get("cycle") or ""),
+            metrics=dict(ut_mt.get("metrics") or {"up_coverage_pct": mk.get("breadth_pct")}),
+            facts=dict(ut_mt.get("style_switch_facts") or {}),
+            mainlines_count=len(ut_mt.get("mainlines") or []),
+            history_by_date=pb_hist,
+        )
+        for s in scenarios:
+            sid = str(s.get("id") or "")
+            if sid in (sc_probs.get("probs") or {}):
+                s["probability_pct"] = sc_probs["probs"][sid]
+                s["role_tag"] = sc_probs["roles"].get(sid, "")
+                s["calibration_label"] = sc_probs.get("calibration_label", "")
+                s["sample_count"] = sc_probs.get("sample_count", 0)
     stage_order = {"real": 1, "paper": 2, "track": 3, "new": 4}
     items.sort(key=lambda x: (stage_order.get(x["stage"], 9), -(x.get("pnl_pct") or -999)))
+    try:
+        attach_capital_flow_breakdown(engine, items, trade_date=td)
+    except Exception:
+        pass
 
     real_cnt = sum(1 for x in items if x["stage"] == "real")
     paper_cnt = sum(1 for x in items if x["stage"] == "paper")
@@ -1201,8 +1237,8 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
             "effective_position_cap_pct": cockpit.get("effective_position_cap_pct"),
             "effective_single_cap_pct": cockpit.get("effective_single_cap_pct"),
             "style_mix_label": pol.get("style_mix_label") or "",
-            "scenarios": dp.get("scenarios") or [],
-            "scenario_probabilities": dp.get("scenario_probabilities") or {},
+            "scenarios": scenarios,
+            "scenario_probabilities": sc_probs,
         },
         "counts": {
             "all": len(items),
