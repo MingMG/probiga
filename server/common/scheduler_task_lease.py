@@ -100,6 +100,7 @@ class TaskOwnerLease:
             if self._owns_engine else engine)
         self.identity, self.output = identity(run_identity), initial_output
         self.clock, self.on_lost = clock, on_lost
+        self._clock_offset = timedelta(0)
         self.stop_event, self.lost = threading.Event(), threading.Event()
         self.lock = threading.Lock()
         self.thread: threading.Thread | None = None
@@ -107,18 +108,23 @@ class TaskOwnerLease:
     def authorized(self) -> bool:
         with self.lock:
             lease = read({**self.identity, "output": self.output})
+            offset = self._clock_offset
+        now = self.clock().replace(microsecond=0) + offset
         return (not self.lost.is_set() and lease is not None
-                and lease["renewed_at"] <= self.clock() <= lease["lease_until"])
+                and lease["renewed_at"] <= now <= lease["lease_until"])
 
     def renew(self) -> bool:
         """Return false for a terminal audit; never rewrite terminal output."""
         started = time.monotonic()
         with self.engine.begin() as connection:
-            suffix = "" if connection.dialect.name == "sqlite" else " FOR UPDATE"
+            is_sqlite = connection.dialect.name == "sqlite"
+            now_expr = "" if is_sqlite else ", NOW() AS db_now"
+            suffix = "" if is_sqlite else " FOR UPDATE"
             row = connection.execute(text(
                 "SELECT run_uid,task_id,task_name,task_type,run_at,host_name,"
-                "scheduler_instance_id,build_sha,trigger_source,status,finished_at,output "
-                "FROM st_scheduled_task_history WHERE run_uid=:run_uid" + suffix
+                "scheduler_instance_id,build_sha,trigger_source,status,finished_at,output"
+                + now_expr
+                + " FROM st_scheduled_task_history WHERE run_uid=:run_uid" + suffix
             ), {"run_uid": self.identity["run_uid"]}).mappings().one_or_none()
             if row is None:
                 raise RuntimeError("scheduler owner lease audit disappeared")
@@ -130,7 +136,9 @@ class TaskOwnerLease:
             with self.lock:
                 previous = self.output
             lease = read(row)
-            now = self.clock().replace(microsecond=0)
+            local_now = self.clock().replace(microsecond=0)
+            # Align renewal with the same database wall clock that stamped run_at.
+            now = local_now if is_sqlite else _datetime(row["db_now"])
             if time.monotonic() - started >= MAX_RENEW_SECONDS:
                 raise RuntimeError("scheduler owner lease renewal read deadline exceeded")
             if (lease is None or row["output"] != previous
@@ -151,6 +159,8 @@ class TaskOwnerLease:
             raise RuntimeError("scheduler owner lease renewal commit deadline exceeded")
         with self.lock:
             self.output = renewed
+            if not is_sqlite:
+                self._clock_offset = now - local_now
         return True
 
     def _lose(self) -> None:
