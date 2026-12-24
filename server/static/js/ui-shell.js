@@ -534,6 +534,122 @@
         return setMode(currentMode === 'modern' ? 'classic' : 'modern');
     }
 
+    var RECENT_TABS_KEY = 'probiga_recent_tabs_v1';
+    var MAX_RECENT_TABS = 12;
+    var recentTabs = loadRecentTabs();
+
+    function loadRecentTabs() {
+        try {
+            var raw = typeof localStorage !== 'undefined' && localStorage ? localStorage.getItem(RECENT_TABS_KEY) : '';
+            if (!raw) return [];
+            var arr = JSON.parse(raw);
+            return Array.isArray(arr) ? arr.filter(function (x) { return x && x.id && x.label; }).slice(-MAX_RECENT_TABS) : [];
+        } catch (e) { return []; }
+    }
+    function saveRecentTabs() {
+        try {
+            if (typeof localStorage !== 'undefined' && localStorage) {
+                localStorage.setItem(RECENT_TABS_KEY, JSON.stringify(recentTabs));
+            }
+        } catch (e) {}
+    }
+    function ensureRecentTabsStyle() {
+        if (typeof document === 'undefined' || document.getElementById('recentTabsStyle')) return;
+        var st = document.createElement('style');
+        st.id = 'recentTabsStyle';
+        st.textContent = [
+            '.recent-tabs-bar{display:flex;align-items:center;gap:6px;padding:6px 16px;background:#f1f5f9;border-bottom:1px solid #e2e8f0;overflow-x:auto;scrollbar-width:none;min-height:36px}',
+            '.recent-tabs-bar::-webkit-scrollbar{display:none}',
+            '.recent-tabs-label{font-size:11.5px;color:#64748b;font-weight:600;white-space:nowrap;margin-right:2px}',
+            '.recent-tab{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:7px;font-size:12px;font-weight:600;color:#475569;background:#e2e8f0;border:1px solid transparent;cursor:pointer;white-space:nowrap;transition:all .12s}',
+            '.recent-tab:hover{background:#fff;color:#0f172a;border-color:#cbd5e1}',
+            '.recent-tab.active{background:#fff;color:#1d4ed8;border-color:#93c5fd;box-shadow:0 1px 2px rgba(37,99,235,.08)}',
+            '.recent-tab-dot{width:6px;height:6px;border-radius:50%;background:#2563eb;display:inline-block}',
+            '.recent-tab-x{border:none;background:none;color:#94a3b8;font-size:13px;line-height:1;padding:0 2px;cursor:pointer;border-radius:4px}',
+            '.recent-tab-x:hover{color:#dc2626;background:#fee2e2}',
+            '.recent-tabs-clear{margin-left:auto;border:1px solid #cbd5e1;background:#fff;color:#64748b;font-size:11.5px;padding:3px 9px;border-radius:6px;cursor:pointer;white-space:nowrap}',
+            '.recent-tabs-clear:hover{color:#0f172a;border-color:#94a3b8}'
+        ].join('\n');
+        document.head.appendChild(st);
+    }
+    function resolveRecentLabel(tabId) {
+        var id = String(tabId || '');
+        var p = PINNED_ITEMS.find(function (x) { return x.id === id; });
+        if (p && p.label) return cleanDisplayTitle(id, p.label);
+        for (var i = 0; i < WORKSPACES.length; i++) {
+            var items = WORKSPACES[i].items || [];
+            for (var j = 0; j < items.length; j++) {
+                if (items[j].id === id && items[j].label) return cleanDisplayTitle(id, items[j].label);
+                var views = items[j].views || [];
+                for (var k = 0; k < views.length; k++) {
+                    if (views[k].id === id && views[k].label) return cleanDisplayTitle(id, views[k].label);
+                }
+            }
+        }
+        var raw = (typeof root !== 'undefined' && root.PAGE_TITLES && root.PAGE_TITLES[id]) || id;
+        return cleanDisplayTitle(id, raw);
+    }
+    function recordRecentTab(tabId) {
+        if (!tabId) return;
+        var label = resolveRecentLabel(tabId);
+        var idx = -1;
+        for (var i = 0; i < recentTabs.length; i++) {
+            if (recentTabs[i].id === tabId) { idx = i; break; }
+        }
+        if (idx >= 0) {
+            recentTabs[idx].label = label;
+        } else {
+            recentTabs.push({ id: tabId, label: label });
+            while (recentTabs.length > MAX_RECENT_TABS) recentTabs.shift();
+        }
+        saveRecentTabs();
+    }
+    function renderRecentTabs() {
+        if (typeof document === 'undefined') return;
+        var bar = document.getElementById('recentTabsBar');
+        if (!bar) return;
+        ensureRecentTabsStyle();
+        if (!recentTabs.length) {
+            bar.style.display = 'none';
+            return;
+        }
+        bar.style.display = 'flex';
+        var html = '<span class="recent-tabs-label">最近打开</span>' + recentTabs.map(function (t) {
+            var isAct = t.id === activeTabId;
+            var safeId = esc(t.id);
+            var closeHtml = recentTabs.length > 1
+                ? '<button type="button" class="recent-tab-x" title="关闭此标签" onclick="event.stopPropagation();ProBigAUiShell.closeRecentTab(\'' + safeId + '\')">×</button>'
+                : '';
+            return '<div class="recent-tab' + (isAct ? ' active' : '') + '" role="tab" aria-selected="' + (isAct ? 'true' : 'false') + '" onclick="ProBigAUiShell.navigate(\'' + safeId + '\')">'
+                + (isAct ? '<span class="recent-tab-dot"></span>' : '')
+                + '<span>' + esc(t.label) + '</span>' + closeHtml + '</div>';
+        }).join('');
+        if (recentTabs.length > 1) {
+            html += '<button type="button" class="recent-tabs-clear" onclick="ProBigAUiShell.closeOtherRecentTabs()">关闭其他</button>';
+        }
+        bar.innerHTML = html;
+    }
+    function closeRecentTab(tabId) {
+        var idx = -1;
+        for (var i = 0; i < recentTabs.length; i++) {
+            if (recentTabs[i].id === tabId) { idx = i; break; }
+        }
+        if (idx < 0) return;
+        recentTabs.splice(idx, 1);
+        saveRecentTabs();
+        if (tabId === activeTabId && recentTabs.length) {
+            var next = recentTabs[Math.min(idx, recentTabs.length - 1)];
+            activateTab(next.id);
+        } else {
+            renderRecentTabs();
+        }
+    }
+    function closeOtherRecentTabs() {
+        recentTabs = recentTabs.filter(function (t) { return t.id === activeTabId; });
+        saveRecentTabs();
+        renderRecentTabs();
+    }
+
     function syncActiveTab(tabId, canonicalId) {
         activeTabId = String(tabId || activeTabId || 'workbench');
         activeCanonicalId = String(canonicalByTab[activeTabId] || canonicalId || tabId || activeCanonicalId || 'workbench');
@@ -543,6 +659,8 @@
         }
         renderViewTabs();
         refreshTitle(activeTabId);
+        recordRecentTab(activeTabId);
+        renderRecentTabs();
     }
 
     function toggleMoreWorkspaces() {
@@ -604,6 +722,8 @@
         setMode: setMode,
         toggleMode: toggleMode,
         syncActiveTab: syncActiveTab,
+        closeRecentTab: closeRecentTab,
+        closeOtherRecentTabs: closeOtherRecentTabs,
         refreshTitle: refreshTitle,
         navigate: activateTab,
         openWorkspace: openWorkspace,
