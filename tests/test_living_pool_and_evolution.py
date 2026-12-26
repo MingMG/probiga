@@ -141,3 +141,28 @@ def test_evolution_fast_decay_bounded_and_shadow_auto_rollback():
         rb = rollback_evolution_weights(None, reason="manual test")
         assert rb["status"] == "ok"
         assert all(v == 1.0 for v in rb["lane_weights"].values())
+
+
+def test_zero_mainline_start_brake_caps_elastic_ratio():
+    from server.engine.market_truth import evaluate_no_trade_gate
+
+    gate_no_ml = evaluate_no_trade_gate(
+        sentiment={"cycle": "START", "label": "启动修复期", "reasons": []},
+        metrics={"up_coverage_pct": 58.0, "limit_up_count": 70, "non_st_limit_down_count": 4, "total_amount_yi": 12000.0},
+        mainlines=[],
+        style_switch_facts={"rotation_chaos": True},
+    )
+    assert gate_no_ml["elastic_ratio_pct"] == 25
+    assert gate_no_ml["steady_ratio_pct"] == 75
+    assert gate_no_ml["position_cap_pct"] <= 25
+    assert "无主线" in gate_no_ml["headline"]
+
+    gate_with_ml = evaluate_no_trade_gate(
+        sentiment={"cycle": "START", "label": "启动修复期", "reasons": []},
+        metrics={"up_coverage_pct": 62.0, "limit_up_count": 85, "non_st_limit_down_count": 2, "total_amount_yi": 15000.0},
+        mainlines=[{"name": "AI算力", "stage": "START"}],
+        style_switch_facts={"rotation_chaos": False},
+    )
+    assert gate_with_ml["elastic_ratio_pct"] == 55
+    assert gate_with_ml["steady_ratio_pct"] == 45
+

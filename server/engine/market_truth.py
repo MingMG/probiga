@@ -860,42 +860,52 @@ def derive_unified_market_decision(
         }
     else:  # START
         allowed_lanes = ["short_term", "mainline", "swing"] if has_active_ml else ["short_term", "swing"]
-        elastic_ratio, steady_ratio = 55, 45
+        if has_active_ml:
+            elastic_ratio, steady_ratio = 55, 45
+            mix_tag = "⚡弹性55%+🛡️稳健45%"
+        else:
+            # 0-mainline fan-rotation brake: prevent chasing short-term relays without mainline resonance
+            elastic_ratio, steady_ratio = 25, 75
+            mix_tag = "电风扇无主线·短线限速（⚡弹性25%+🛡️稳健75%）"
         if flat_vol_day1:
-            light = "GREEN"
+            light = "GREEN" if has_active_ml else "YELLOW"
             no_trade = False
             action_level = "TRIAL_REPAIR"
-            action_label = "启动修复（平量普反首日·⚡弹性55%+🛡️稳健45%）"
-            pos_cap, single_cap = 30, 10
-            is_defensive = False
-            headline = f"【启动修复·平量首日】平量普反首日·待次日补量承接确认 · ⚡弹性55%+🛡️稳健45%｜总仓上限 ≤30%（单票 ≤10%）"
-            gate_reasons = ["启动修复期（START）：平量普反首日·待次日补量承接确认，⚡弹性55%+🛡️稳健45%总仓收紧至≤30%"]
+            action_label = f"启动修复（平量普反首日·{mix_tag}）"
+            pos_cap, single_cap = (30, 10) if has_active_ml else (25, 8)
+            is_defensive = not has_active_ml
+            headline = f"【启动修复·平量首日】平量普反首日·待次日补量承接确认 · {mix_tag}｜总仓上限 ≤{pos_cap}%（单票 ≤{single_cap}%）"
+            gate_reasons = [f"启动修复期（START）：平量普反首日·待次日补量承接确认，{mix_tag}，总仓收紧至≤{pos_cap}%"]
             if not any("平量普反首日" in r for r in reasons):
-                reasons.append("平量普反首日·待次日补量承接确认（建议总仓收紧至≤30%）")
+                reasons.append(f"平量普反首日·待次日补量承接确认（建议总仓收紧至≤{pos_cap}%）")
         elif icepoint_repair:
             light = "GREEN" if has_active_ml else "YELLOW"
             no_trade = False
             action_level = "TRIAL_REPAIR"
-            action_label = "冰点修复试错（⚡弹性55% + 🛡️稳健45%）"
-            pos_cap, single_cap = 30, 10
-            is_defensive = False
-            headline = f"【启动修复·冰点首启】冰点后首日修复试错 · ⚡弹性55%+🛡️稳健45%｜总仓上限 ≤30%（单票 ≤10%）"
+            action_label = f"冰点修复试错（{mix_tag}）"
+            pos_cap, single_cap = (30, 10) if has_active_ml else (25, 8)
+            is_defensive = not has_active_ml
+            headline = f"【启动修复·冰点首启】冰点后首日修复试错 · {mix_tag}｜总仓上限 ≤{pos_cap}%（单票 ≤{single_cap}%）"
             gate_reasons = [f"冰点后首日修复（红盘{prev_up:.1f}%→{up_pct:.1f}%、涨停{prev_zt}→{zt_cnt}）"]
-            reasons.append(f"冰点后首日修复（红盘{prev_up:.1f}%→{up_pct:.1f}%、涨停{prev_zt}→{zt_cnt}、非ST跌停{prev_dt}→{non_st_dt}），提高试错优先级")
+            reasons.append(f"冰点后首日修复（红盘{prev_up:.1f}%→{up_pct:.1f}%、涨停{prev_zt}→{zt_cnt}、非ST跌停{prev_dt}→{non_st_dt}），{'提高试错优先级' if has_active_ml else '但主线未确立，短线限速优先波段低吸'}")
         else:
-            light = "GREEN"
+            light = "GREEN" if has_active_ml else "YELLOW"
             no_trade = False
-            action_level = "EXECUTABLE"
-            action_label = "启动修复（放量确认·⚡弹性55%+🛡️稳健45%）"
-            pos_cap, single_cap = 40, 10
-            is_defensive = False
-            ml_txt = f"主线 {len(active_mls)} 条" if active_mls else "波段+短线修复"
-            headline = f"【启动修复】情绪转暖放量确认 · {ml_txt} · ⚡弹性55%+🛡️稳健45%｜总仓上限 ≤40%"
-            gate_reasons = [f"启动修复期（START）放量确认：{ml_txt}，⚡弹性55%+🛡️稳健45%，总仓上限 ≤40%"]
+            action_level = "EXECUTABLE" if has_active_ml else "TRIAL_REPAIR"
+            action_label = f"启动修复（{'放量确认' if has_active_ml else '无主线轮动'}·{mix_tag}）"
+            pos_cap, single_cap = (40, 10) if has_active_ml else (25, 8)
+            is_defensive = not has_active_ml
+            ml_txt = f"主线 {len(active_mls)} 条" if active_mls else "0主线电风扇轮动"
+            headline = f"【启动修复】{ml_txt} · {mix_tag}｜总仓上限 ≤{pos_cap}%"
+            gate_reasons = [f"启动修复期（START）：{ml_txt}，{mix_tag}，总仓上限 ≤{pos_cap}%"]
         style_reasons = {
-            "short_term": "启动修复弹性仓（⚡弹性55%）：先锋情绪与中盘首板量价试错",
+            "short_term": (
+                "启动修复弹性仓（⚡弹性55%）：先锋情绪与中盘首板量价试错"
+                if has_active_ml
+                else "无主线短线限速（⚡弹性25%）：严控追高接力，仅极轻仓首启低吸"
+            ),
             "mainline": f"启动修复期开放：Top-3 主线核心（{ml_names}）" if has_active_ml else "冻结（当前无确立 Top-3 主线）",
-            "swing": "启动修复稳健仓（🛡️稳健45%）：回踩承接低吸",
+            "swing": f"启动修复稳健仓（🛡️稳健{steady_ratio}%）：回踩承接低吸主攻",
             "main_wave": "冻结（START 启动首阶段待主升发酵确认后再开放主升浪）",
         }
 
@@ -2696,14 +2706,21 @@ def load_market_truth(engine: Engine, trade_date: str | None = None, *, auto_bui
         return doc
 
     if not req_d:
+        expected_td = resolve_latest_trade_date(engine, now=current)
         latest = _kv_read(engine, TRUTH_LATEST_KEY)
-        if _is_valid_closed_entry(latest):
+        if _is_valid_closed_entry(latest) and (not expected_td or str(latest.get("trade_date") or "")[:10] >= expected_td):
             return _hydrate_dates(latest)
         hist = _kv_read(engine, TRUTH_DAILY_KEY) or {}
         by_date = hist.get("by_date") or {}
         for d in sorted(by_date, reverse=True):
-            if _is_valid_closed_entry(by_date.get(d)):
-                return _hydrate_dates(by_date[d])
+            cand = by_date.get(d)
+            if _is_valid_closed_entry(cand) and (not expected_td or d >= expected_td):
+                hydrated = _hydrate_dates(cand)
+                try:
+                    _kv_write(engine, TRUTH_LATEST_KEY, hydrated, updated_by="market_truth_sync")
+                except Exception:
+                    pass
+                return hydrated
     else:
         hist = _kv_read(engine, TRUTH_DAILY_KEY) or {}
         hit = (hist.get("by_date") or {}).get(req_d)

@@ -19,6 +19,7 @@
         opts: null,
         data: null,
         activeView: 'all', // all | hold | track | new | exit
+        groupMode: 'batch', // batch | flat
         selectedStyles: Object.create(null),
         styleMenuOpen: false,
         customOrder: loadSavedOrder(),
@@ -156,6 +157,24 @@
             '.lp-field{margin-bottom:12px}.lp-field label{display:block;font-size:12px;color:#374151;margin-bottom:4px;font-weight:600}',
             '.lp-field input{width:100%;padding:8px 10px;border:1px solid #d1d5db;border-radius:8px;font-size:14px}',
             '.lp-toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:#111827;color:#fff;padding:9px 16px;border-radius:8px;font-size:13px;z-index:1300}',
+            '.lp-seg{display:inline-flex;background:#f1f5f9;border-radius:8px;padding:2px;border:1px solid #e2e8f0}',
+            '.lp-seg-btn{border:none;background:transparent;color:#475569;padding:4px 10px;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer}',
+            '.lp-seg-btn.active{background:#fff;color:#1d4ed8;box-shadow:0 1px 2px rgba(0,0,0,.08)}',
+            '.lp-table tr.lp-batch-row td{padding:8px 16px;background:#f1f5f9;border-top:1px solid #cbd5e1;border-bottom:1px solid #cbd5e1;font-size:12.5px;font-weight:700;color:#0f172a}',
+            '.lp-table tr.lp-batch-row.today td{background:#eff6ff;border-color:#bfdbfe;color:#1e3a8a}',
+            '.lp-table tr.lp-batch-row.self td{background:#fefce8;border-color:#fde68a;color:#854d0e}',
+            '.lp-batch-inner{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}',
+            '.lp-batch-stat{font-size:12px;font-weight:600;padding:2px 9px;border-radius:999px;background:#fff;border:1px solid rgba(0,0,0,.08);color:#334155}',
+            '.lp-entry-col{display:flex;flex-direction:column;gap:3px}',
+            '.lp-entry-date{font-weight:700;font-size:12.5px;color:#111827;font-family:ui-monospace,monospace}',
+            '.lp-entry-day{display:inline-block;width:fit-content;font-size:11px;font-weight:600;padding:1px 6px;border-radius:4px;background:#f3f4f6;color:#374151}',
+            '.lp-tl{display:flex;align-items:flex-start;gap:0;margin:10px 0 12px;padding:11px 12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;overflow-x:auto}',
+            '.lp-tl-step{flex:1;min-width:130px;padding-right:10px}',
+            '.lp-tl-head{display:flex;align-items:center;gap:6px;margin-bottom:4px}',
+            '.lp-tl-dot{width:9px;height:9px;border-radius:50%;background:#2563eb;flex-shrink:0}',
+            '.lp-tl-dot.gold{background:#d97706}.lp-tl-dot.green{background:#16a34a}.lp-tl-dot.red{background:#dc2626}',
+            '.lp-tl-line{flex:1;height:2px;background:#cbd5e1}',
+            '.lp-tl-step:last-child .lp-tl-line{display:none}',
             '@media (max-width:860px){.lp-stage-bar{grid-template-columns:repeat(2,1fr)}}'
         ].join('\n');
         document.head.appendChild(s);
@@ -277,10 +296,16 @@
             ? '风格筛选：全部'
             : '风格：' + selKeys.map(function (k) { return (STYLE_META[k] ? STYLE_META[k].label.replace(/^[^ ]+ /, '') : k); }).join(' + ');
 
+        var segHtml = state.activeView === 'exit' ? '' : (
+            '<div class="lp-seg">'
+            + '<button type="button" class="lp-seg-btn' + (state.groupMode === 'batch' ? ' active' : '') + '" data-lp-gmode="batch">📅 按入池日期分组</button>'
+            + '<button type="button" class="lp-seg-btn' + (state.groupMode === 'flat' ? ' active' : '') + '" data-lp-gmode="flat">📌 按状态平铺</button>'
+            + '</div>'
+        );
         var toolbarHtml = '<div class="lp-toolbar">'
-            + '<div class="lp-view-status"><span>' + esc(viewLabels[state.activeView] || viewLabels.all) + '</span>'
+            + '<div class="lp-view-status">' + segHtml + '<span>' + esc(viewLabels[state.activeView] || viewLabels.all) + '</span>'
             + (state.activeView !== 'all' ? '<button type="button" class="lp-chip-btn" data-lp-view="all">返回全部在池</button>' : '')
-            + (state.customOrder && state.activeView !== 'exit' ? '<button type="button" class="lp-chip-btn" data-lp-reset-sort="1">恢复默认排序</button>' : '')
+            + (state.customOrder && state.groupMode === 'flat' && state.activeView !== 'exit' ? '<button type="button" class="lp-chip-btn" data-lp-reset-sort="1">恢复默认排序</button>' : '')
             + '</div>'
             + (state.activeView === 'exit' ? '' : (
                 '<div class="lp-ms">'
@@ -356,23 +381,24 @@
             return (stageOrder[a.stage] || 9) - (stageOrder[b.stage] || 9);
         });
 
-        var bodyHtml = list.length ? list.map(function (s) {
+        function buildRowHtml(s) {
             var rowCls = s.stage === 'real' ? 'row-real' : (s.stage === 'paper' ? 'row-paper' : '');
             var stageTag = s.stage === 'real'
-                ? '<span class="lp-tag lp-tag-real">⭐ 实盘在车上 · 成本 ' + (s.cost_price != null ? Number(s.cost_price).toFixed(2) : '—') + '</span>'
+                ? '<span class="lp-tag lp-tag-real">⭐ 实盘 · 成本 ' + (s.cost_price != null ? Number(s.cost_price).toFixed(2) : '—') + '</span>'
                 : (s.stage === 'paper'
-                    ? '<span class="lp-tag lp-tag-paper">🤖 模拟在车上 · 第' + s.days_in_pool + '天</span>'
+                    ? '<span class="lp-tag lp-tag-paper">🤖 模拟 · 第' + s.days_in_pool + '天</span>'
                     : (s.stage === 'track'
                         ? '<span class="lp-tag lp-tag-track">🔁 连续跟踪 · 第' + s.days_in_pool + '天</span>'
                         : '<span class="lp-tag lp-tag-new">🆕 今日新进</span>'));
 
-            var givenHtml = '<div class="lp-given"><span class="lp-given-time">🕒 ' + esc(s.given_at || '—') + '</span>';
+            var entrySub = '';
             if (s.given_price != null) {
                 var sc = num(s.since_given_pct);
-                givenHtml += '<span>入池成本 ' + Number(s.given_price).toFixed(2)
-                    + (sc != null ? '（<span class="' + pctCls(sc) + '" style="font-weight:700">' + (sc >= 0 ? '+' : '') + sc.toFixed(1) + '%</span>）' : '') + '</span>';
+                entrySub = '入池成本 ' + Number(s.given_price).toFixed(2)
+                    + (sc != null ? '（<span class="' + pctCls(sc) + '" style="font-weight:700">' + (sc >= 0 ? '+' : '') + sc.toFixed(1) + '%</span>）' : '');
+            } else {
+                entrySub = '非系统推荐 · 仅盯盘管卖';
             }
-            givenHtml += '</div>';
 
             var pnlHtml = '';
             if (s.pnl_pct != null && (s.stage === 'real' || s.stage === 'paper')) {
@@ -395,29 +421,75 @@
                 : '<button type="button" class="lp-btn lp-btn-buy" data-lp-trade="buy" data-lp-code="' + esc(s.stock_code) + '">已买</button>'
                   + '<button type="button" class="lp-btn" data-lp-kick="' + esc(s.stock_code) + '">踢出</button>';
 
+            var dragHtml = state.groupMode === 'flat' ? '<span class="lp-drag" title="按住上下拖动排序">⋮⋮</span>' : '';
             return '<tr class="' + rowCls + '" draggable="false" data-lp-row="' + esc(s.stock_code) + '">'
-                + '<td><div style="display:flex;align-items:flex-start;gap:4px">'
-                + '<span class="lp-drag" title="按住上下拖动排序">⋮⋮</span>'
-                + '<div><div><button type="button" class="lp-stock-btn" data-lp-stock="' + esc(s.stock_code) + '">' + esc(s.stock_name) + ' <span class="lp-code">' + esc(s.stock_code) + '</span> 📈</button><span style="font-size:11.5px;color:#6b7280"> · ' + esc(s.sector || '—') + '</span></div>'
-                + givenHtml
+                + '<td><div style="display:flex;align-items:flex-start;gap:4px">' + dragHtml
+                + '<div class="lp-entry-col">'
+                + '<div class="lp-entry-date">🕒 ' + esc(s.given_at || '—') + '</div>'
+                + '<div style="font-size:11.5px;color:#4b5563">' + entrySub + '</div>'
+                + '<span class="lp-entry-day">在池第 ' + (s.days_in_pool || 1) + ' 天</span>'
+                + '</div></div></td>'
+                + '<td><div><button type="button" class="lp-stock-btn" data-lp-stock="' + esc(s.stock_code) + '">' + esc(s.stock_name) + ' <span class="lp-code">' + esc(s.stock_code) + '</span> 📈</button><span style="font-size:11.5px;color:#6b7280"> · ' + esc(s.sector || '—') + '</span></div>'
                 + '<div class="lp-tags">' + stageTag + '<span class="lp-tag lp-tag-style">' + esc(s.lane_label || '') + '</span>'
                 + (s.news_alert_badge ? '<span class="lp-tag lp-act-warn">' + esc(s.news_alert_badge) + '</span>' : '')
                 + (s.pitfall_warning ? '<span class="lp-tag lp-act-trim">' + esc(s.pitfall_warning) + '</span>' : '')
-                + '</div></div></div></td>'
+                + '</div></td>'
                 + '<td><div style="font-weight:700;font-size:14px;font-family:ui-monospace,monospace" class="' + pctCls(s.change_pct) + '">'
                 + (s.price != null ? Number(s.price).toFixed(2) : '—') + ' <span style="font-size:12px">(' + fmtPct(s.change_pct) + ')</span></div>' + pnlHtml + '</td>'
                 + '<td>' + cfHtml + '</td>'
-                + '<td><div class="lp-act-box" data-lp-detail="' + esc(s.stock_code) + '" title="点击查看完整选股理由、五档资金与买卖计划">'
+                + '<td><div class="lp-act-box" data-lp-detail="' + esc(s.stock_code) + '" title="点击查看生命时间轴、完整理由与五档资金">'
                 + '<div class="lp-reason"><b>理由</b> ' + esc(s.reason || '—') + '</div>'
-                + '<div style="display:flex;align-items:center;gap:8px"><span class="lp-act-badge ' + actCls + '">' + esc(s.action_label || '') + '</span><span style="font-size:11px;color:#2563eb;font-weight:600;margin-left:auto">看详情 ›</span></div>'
+                + '<div style="display:flex;align-items:center;gap:8px"><span class="lp-act-badge ' + actCls + '">' + esc(s.action_label || '') + '</span><span style="font-size:11px;color:#2563eb;font-weight:600;margin-left:auto">看时间轴/详情 ›</span></div>'
                 + '<div style="font-size:12px;color:#374151">' + esc(s.action_text || '') + '</div>'
                 + '<div style="font-size:11.5px;color:#6b7280">防守/止损位：<b style="color:#111827">' + esc(s.stop_price_label || '—') + '</b></div>'
                 + '</div></td>'
                 + '<td style="text-align:right"><div style="display:flex;gap:6px;justify-content:flex-end">' + opsHtml + '</div></td>'
                 + '</tr>';
-        }).join('') : '<tr><td colspan="5" style="text-align:center;padding:34px;color:#6b7280">当前筛选条件下没有标的</td></tr>';
+        }
 
-        return '<table class="lp-table"><thead><tr><th style="width:24%">股票 / 何时给的 / 状态</th><th style="width:12%">现价 / 今日</th><th style="width:15%">主力资金</th><th style="width:39%">为什么选它 &amp; 今天怎么干</th><th style="width:10%;text-align:right">操作</th></tr></thead><tbody>' + bodyHtml + '</tbody></table>';
+        var bodyHtml = '';
+        if (!list.length) {
+            bodyHtml = '<tr><td colspan="6" style="text-align:center;padding:34px;color:#6b7280">当前筛选条件下没有标的</td></tr>';
+        } else if (state.groupMode === 'flat') {
+            bodyHtml = list.map(buildRowHtml).join('');
+        } else {
+            var groups = Object.create(null);
+            var closeTd = (state.data && state.data.close_trade_date) || '';
+            list.forEach(function (s) {
+                var k = s.batch_date || 'SELF';
+                if (!groups[k]) groups[k] = [];
+                groups[k].push(s);
+            });
+            var gKeys = Object.keys(groups).sort(function (a, b) {
+                if (a === 'SELF') return 1;
+                if (b === 'SELF') return -1;
+                return b.localeCompare(a);
+            });
+            bodyHtml = gKeys.map(function (k) {
+                var arr = groups[k];
+                var bCls = '', bTitle = '', bStat = '';
+                if (k === 'SELF') {
+                    bCls = ' self';
+                    bTitle = '⭐ 实盘自买持仓（非系统推荐 · ' + arr.length + ' 只）';
+                    bStat = '仅纳入防套牢盯盘与动态止损';
+                } else if (closeTd && k === closeTd) {
+                    bCls = ' today';
+                    bTitle = '📅 ' + k + ' 批次（最新推荐 · ' + arr.length + ' 只）';
+                    bStat = '盘后新出 · 待次日 09:26 竞价确认';
+                } else {
+                    var rets = arr.map(function (x) { return num(x.since_given_pct); }).filter(function (v) { return v != null; });
+                    var wins = rets.filter(function (v) { return v > 0; }).length;
+                    var avg = rets.length ? (rets.reduce(function (a, b) { return a + b; }, 0) / rets.length) : null;
+                    var bought = arr.filter(function (x) { return x.stage === 'real'; }).length;
+                    bTitle = '📅 ' + k + ' 批次（共 ' + arr.length + ' 只' + (bought ? (' · 其中你实盘买了 ' + bought + ' 只') : '') + '）';
+                    bStat = rets.length ? ('本批至今：' + wins + '涨/' + (rets.length - wins) + '跌 · 均 ' + (avg >= 0 ? '+' : '') + avg.toFixed(1) + '%') : ('共 ' + arr.length + ' 只');
+                }
+                return '<tr class="lp-batch-row' + bCls + '"><td colspan="6"><div class="lp-batch-inner"><span>' + esc(bTitle) + '</span><span class="lp-batch-stat">' + esc(bStat) + '</span></div></td></tr>'
+                    + arr.map(buildRowHtml).join('');
+            }).join('');
+        }
+
+        return '<table class="lp-table"><thead><tr><th style="width:16%">首次入池 / 天数</th><th style="width:20%">股票 / 当前状态</th><th style="width:11%">现价 / 今日</th><th style="width:15%">主力资金</th><th style="width:29%">为什么选它 &amp; 今天怎么干</th><th style="width:9%;text-align:right">操作</th></tr></thead><tbody>' + bodyHtml + '</tbody></table>';
     }
 
     function renderModalHtml() {
@@ -445,11 +517,24 @@
                 ? '<button type="button" class="lp-btn lp-btn-sell" data-lp-trade="sell" data-lp-code="' + esc(s.stock_code) + '">记卖出 / 减仓</button>'
                 : '<button type="button" class="lp-btn lp-btn-buy" data-lp-trade="buy" data-lp-code="' + esc(s.stock_code) + '">标记已买（同步自选持仓）</button>';
 
-            return '<div class="lp-mask" data-lp-close-modal="1"><div class="lp-modal" onclick="event.stopPropagation()">'
-                + '<div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:10px">'
+            var tlHtml = '';
+            if (Array.isArray(s.timeline) && s.timeline.length) {
+                tlHtml = '<div class="lp-tl">' + s.timeline.map(function (st) {
+                    return '<div class="lp-tl-step">'
+                        + '<div class="lp-tl-head"><span class="lp-tl-dot ' + esc(st.dot || '') + '"></span><span class="lp-tl-line"></span></div>'
+                        + '<div style="font-size:11px;color:#64748b;font-family:ui-monospace,monospace">' + esc(st.time || '') + '</div>'
+                        + '<div style="font-size:12.5px;font-weight:700;color:#0f172a">' + esc(st.title || '') + '</div>'
+                        + '<div style="font-size:11.5px;color:#475569">' + esc(st.note || '') + '</div>'
+                        + '</div>';
+                }).join('') + '</div>';
+            }
+
+            return '<div class="lp-mask" data-lp-close-modal="1"><div class="lp-modal" style="width:580px" onclick="event.stopPropagation()">'
+                + '<div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:6px">'
                 + '<div><button type="button" class="lp-stock-btn" data-lp-stock="' + esc(s.stock_code) + '" style="font-size:16px">' + esc(s.stock_name) + '（' + esc(s.stock_code) + '）📈</button>'
                 + '<div style="font-size:12px;color:#6b7280;margin-top:2px">' + esc(subTxt) + '</div></div>'
                 + '<button type="button" class="lp-btn" data-lp-close-modal="1">✕</button></div>'
+                + tlHtml
                 + '<div class="lp-sec"><h4>📌 选股与入池逻辑（' + esc(s.lane_label || '') + ' · ' + esc(s.style_group || '') + '）</h4>'
                 + '<div><b>核心理由：</b>' + esc(s.reason || '—') + '</div>'
                 + '<div style="margin-top:4px"><b>风险排雷：</b>' + esc(s.risk_clearance || '—') + '</div></div>'
@@ -499,8 +584,13 @@
         container.addEventListener('click', function (e) {
             var target = e.target;
             if (target.closest && target.closest('[data-lp-ms-menu]')) { e.stopPropagation(); }
-            var btn = target.closest ? target.closest('[data-lp-view],[data-lp-ms-toggle],[data-lp-ms-all],[data-lp-ms-clear],[data-lp-reset-sort],[data-lp-stock],[data-lp-detail],[data-lp-trade],[data-lp-kick],[data-lp-restore],[data-lp-close-modal],[data-lp-submit-trade],[data-lp-nav]') : null;
+            var btn = target.closest ? target.closest('[data-lp-view],[data-lp-gmode],[data-lp-ms-toggle],[data-lp-ms-all],[data-lp-ms-clear],[data-lp-reset-sort],[data-lp-stock],[data-lp-detail],[data-lp-trade],[data-lp-kick],[data-lp-restore],[data-lp-close-modal],[data-lp-submit-trade],[data-lp-nav]') : null;
             if (!btn || !container.contains(btn)) return;
+
+            if (btn.hasAttribute('data-lp-gmode')) {
+                state.groupMode = btn.getAttribute('data-lp-gmode') === 'flat' ? 'flat' : 'batch';
+                render(); return;
+            }
 
             if (btn.hasAttribute('data-lp-close-modal')) {
                 if (btn.classList.contains('lp-mask') && e.target !== btn) return;

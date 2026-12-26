@@ -277,10 +277,11 @@ def _evaluate_human_vs_pool(
             buys = conn.execute(
                 text(
                     """
-                    SELECT stock_code, short_name, trade_price, trade_shares, DATE(trade_time) AS td
+                    SELECT stock_code, short_name, price AS trade_price, shares AS trade_shares, trans_date AS td
                     FROM st_trade_flow
-                    WHERE trade_type = 'buy' AND DATE(trade_time) BETWEEN :s AND :e
-                    ORDER BY trade_time DESC
+                    WHERE LOWER(COALESCE(trans_type, '')) = 'buy'
+                      AND trans_date BETWEEN :s AND :e
+                    ORDER BY trans_date DESC, id DESC
                     LIMIT 120
                     """
                 ),
@@ -827,10 +828,60 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
             if c:
                 prev_pool_items[c] = dict(it)
 
-    # Track earliest entry date & price over recent 5 pool days
+    # Accurate trading-day counter helper
+    def _calc_days_in_pool(start_dt: str | None) -> int:
+        s = str(start_dt or "").strip()[:10]
+        if not s or not td:
+            return 1
+        try:
+            d0 = date.fromisoformat(s)
+            d1 = date.fromisoformat(td)
+            if d1 <= d0:
+                return 1
+            # Count weekdays inclusive as fast trading-day approximation
+            cnt = 0
+            cur = d0
+            while cur <= d1 and cnt < 60:
+                if cur.weekday() < 5:
+                    cnt += 1
+                cur += timedelta(days=1)
+            return max(1, cnt)
+        except Exception:
+            return 1
+
+    # Recent real buy timestamps from st_trade_flow for timeline accuracy
+    real_buy_log: dict[str, dict[str, Any]] = {}
+    try:
+        start_b = (date.fromisoformat(td) - timedelta(days=30)).isoformat()
+        with engine.connect() as conn:
+            b_rows = conn.execute(
+                text(
+                    """
+                    SELECT stock_code, price, shares, trans_date, trans_time
+                    FROM st_trade_flow
+                    WHERE LOWER(COALESCE(trans_type, '')) = 'buy' AND trans_date BETWEEN :s AND :e
+                    ORDER BY trans_date DESC, id DESC
+                    LIMIT 80
+                    """
+                ),
+                {"s": start_b, "e": td},
+            ).mappings().all()
+        for br in b_rows:
+            bc = str(br["stock_code"]).zfill(6)
+            if bc not in real_buy_log:
+                real_buy_log[bc] = {
+                    "date": str(br["trans_date"])[:10],
+                    "time": str(br.get("trans_time") or "")[:5],
+                    "price": _safe_float(br.get("price")),
+                    "shares": int(br.get("shares") or 0),
+                }
+    except Exception:
+        pass
+
+    # Track earliest entry date & price over recent 10 pool days
     first_seen: dict[str, dict[str, Any]] = {}
-    recent_pool_dates = [d for d in sorted(pool_by_date.keys()) if d <= td][-5:]
-    for idx_d, d in enumerate(recent_pool_dates):
+    recent_pool_dates = [d for d in sorted(pool_by_date.keys()) if d <= td][-10:]
+    for d in recent_pool_dates:
         p_entry = pool_by_date.get(d) or {}
         p_pc = p_entry.get("post_close") or p_entry
         for it in (p_pc.get("flat_items") or []):
@@ -840,7 +891,7 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
                     "date": d,
                     "given_at": str(it.get("selected_window_label") or f"{d[5:]} 18:15 盘后"),
                     "given_price": _safe_float(it.get("close")),
-                    "days": len(recent_pool_dates) - idx_d,
+                    "days": _calc_days_in_pool(d),
                     "lane": _normalize_lane(it.get("lane"), it.get("style_bucket")),
                     "reason": str(it.get("entry_reason") or it.get("role") or it.get("trigger") or ""),
                     "sector": str(it.get("industry") or ""),
@@ -911,6 +962,7 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
         name: str,
         sector: str,
         lane: str,
+        batch_date: str,
         given_at: str,
         given_price: float | None,
         days: int,
@@ -921,6 +973,7 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
         act_label: str,
         act_text: str,
         stop_label: str,
+        timeline: list[dict[str, str]] | None = None,
         vp_tag: str = "",
         news_badge: str = "",
         risk_clearance: str = "无 ST / 无立案处罚黑历史 / 量能承接正常",
@@ -937,6 +990,7 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
             "stock_name": name or q.get("stock_name") or code,
             "sector": sector or q.get("sector") or "—",
             "stage": stage,
+            "batch_date": batch_date,
             "days_in_pool": max(1, int(days or 1)),
             "lane": lane,
             "lane_label": lm["label"],
@@ -959,6 +1013,7 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
             "action_label": act_label,
             "action_text": act_text,
             "stop_price_label": stop_label,
+            "timeline": timeline or [],
         }
 
     # 1. ⭐ Real Holdings (always pinned, never dropped until sold!)
@@ -992,6 +1047,15 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
             act_type = "trim"
 
         given_at = fs["given_at"] if fs else (f"实盘自买（{rh['position_date'][5:]}）" if rh.get("position_date") else "实盘自买持仓")
+        batch_dt = fs["date"] if fs else "SELF"
+        days_cnt = fs["days"] if fs else _calc_days_in_pool(rh.get("position_date"))
+        rb = real_buy_log.get(code)
+        tl: list[dict[str, str]] = []
+        if fs:
+            tl.append({"dot": "", "time": fs["given_at"], "title": "首次入池", "note": f"入池成本 {fs['given_price']:.2f}" if fs.get("given_price") else "系统选出"})
+        buy_tm = f"{rb['date'][5:]} {rb['time']}".strip() if rb else (rh.get("position_date", "")[5:] or "近期")
+        tl.append({"dot": "gold", "time": buy_tm, "title": "⭐ 你实盘买入", "note": f"成本 {cost:.2f} × {rh['qty']} 股"})
+        tl.append({"dot": "green" if pnl >= 0 else "red", "time": f"{td[5:]} 最新", "title": f"持仓 {pnl:+.2f}%", "note": f"现价 {px:.2f} · {act_lbl}"})
         reason = fs["reason"] if (fs and fs.get("reason")) else f"实盘持仓跟踪（{hd.get('rule') or '实时盯盘防套牢'}）"
         items.append(_mk_item(
             code,
@@ -999,9 +1063,10 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
             name=rh["stock_name"],
             sector=(fs or {}).get("sector") or q.get("sector") or "—",
             lane=(fs or {}).get("lane") or "swing",
+            batch_date=batch_dt,
             given_at=given_at,
             given_price=(fs or {}).get("given_price"),
-            days=(fs or {}).get("days") or 1,
+            days=days_cnt,
             cost_price=cost,
             qty=rh["qty"],
             reason=reason,
@@ -1009,6 +1074,7 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
             act_label=act_lbl,
             act_text=str(hd.get("advice") or f"现价 {px:.2f}，按动态防守位 {stop_lbl} 严格执行。"),
             stop_label=stop_lbl,
+            timeline=tl,
         ))
 
     # 2. 🤖 Paper Positions (if not already in real)
@@ -1021,22 +1087,33 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
         cost = _safe_float(pp.get("entry_price")) or _safe_float(pp.get("cost_price"))
         stop_p = _safe_float(pp.get("stop_price")) or _safe_float(q.get("ma10"))
         lane = _normalize_lane(pp.get("lane"), pp.get("style_bucket"))
+        entry_dt = str(pp.get("entry_date") or "").strip()[:10]
+        batch_dt = (fs or {}).get("date") or entry_dt or td
+        days_cnt = _calc_days_in_pool(batch_dt)
+        px_p = _safe_float(q.get("price")) or 0.0
+        pnl_p = ((px_p / cost) - 1.0) * 100.0 if (px_p > 0 and cost and cost > 0) else 0.0
+        tl_p = [
+            {"dot": "", "time": (fs or {}).get("given_at") or f"{batch_dt[5:]} 09:26 竞价", "title": "入池并模拟建仓", "note": f"模拟成本 {cost:.2f}" if cost else "09:26 竞价建仓"},
+            {"dot": "green" if pnl_p >= 0 else "red", "time": f"{td[5:]} 最新", "title": f"模拟持有第 {days_cnt} 天", "note": f"现价 {px_p:.2f}（{pnl_p:+.2f}%）"},
+        ]
         items.append(_mk_item(
             code,
             stage="paper",
             name=str(pp.get("stock_name") or code),
             sector=str(pp.get("industry") or (fs or {}).get("sector") or q.get("sector") or "—"),
             lane=lane,
-            given_at=(fs or {}).get("given_at") or f"{str(pp.get('entry_date') or td)[5:]} 09:26 竞价模拟",
+            batch_date=batch_dt,
+            given_at=(fs or {}).get("given_at") or f"{batch_dt[5:]} 09:26 竞价模拟",
             given_price=(fs or {}).get("given_price") or cost,
-            days=(fs or {}).get("days") or 1,
+            days=days_cnt,
             cost_price=cost,
             qty=int(pp.get("shares") or 0),
             reason=(fs or {}).get("reason") or f"统一模拟盘 09:26 竞价确认建仓（{LANE_META[lane]['label']}）",
             act_type="hold",
-            act_label="模拟仓持有 · 跟踪延续",
+            act_label=f"模拟仓持有 · 第{days_cnt}天",
             act_text="模拟盘按竞价价持有跟踪，破止损位将在收盘自动平仓结案。",
             stop_label=f"{stop_p:.2f}（模拟止损位）" if stop_p else "按MA10防守",
+            timeline=tl_p,
         ))
 
     # 3. 🆕 Today's New Pool Picks + 🔁 Continuous Tracking
@@ -1069,15 +1146,24 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
         else:
             act_type, act_lbl = "buy", f"今日新进 · {it.get('watch_window_label') or '09:26看承接'}"
             act_text = str(it.get("trigger") or "观察次日 09:26 竞价承接，符合条件轻仓试错，禁追一字板。")
+        batch_dt = (fs or {}).get("date") or td
+        days_cnt = _calc_days_in_pool(batch_dt)
+        given_px = (fs or {}).get("given_price") or _safe_float(it.get("close"))
+        tl_n = [{"dot": "", "time": (fs or {}).get("given_at") or f"{td[5:]} 18:15 盘后", "title": "首次入池", "note": f"入池成本 {given_px:.2f}" if given_px else "盘后入选"}]
+        if stage == "track":
+            tl_n.append({"dot": "green", "time": f"{td[5:]} 收盘", "title": f"连续跟踪第 {days_cnt} 天", "note": act_lbl})
+        else:
+            tl_n.append({"dot": "green", "time": f"{applicable_td[5:] if applicable_td else '次日'} 09:26", "title": "待竞价确认", "note": "观察竞价承接决定是否试错"})
         items.append(_mk_item(
             code,
             stage=stage,
             name=str(it.get("stock_name") or code),
             sector=str(it.get("industry") or "—"),
             lane=lane,
+            batch_date=batch_dt,
             given_at=(fs or {}).get("given_at") or str(it.get("selected_window_label") or f"{td[5:]} 18:15 盘后新给"),
-            given_price=(fs or {}).get("given_price") or _safe_float(it.get("close")),
-            days=(fs or {}).get("days") or (2 if is_prev else 1),
+            given_price=given_px,
+            days=days_cnt,
             cost_price=None,
             qty=None,
             reason=reason,
@@ -1085,6 +1171,7 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
             act_label=act_lbl,
             act_text=act_text,
             stop_label=f"{stop_p:.2f}（跌破移出）" if stop_p else "跌破MA5/MA10移出",
+            timeline=tl_n,
             vp_tag=vp_tag,
             news_badge=str(it.get("news_alert_badge") or ""),
         ))
@@ -1130,15 +1217,22 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
                 if act_type == "warn"
                 else "昨日选出今日未跌破防守线，继续留在池内观察回踩承接。"
             )
+            batch_dt = (first_seen.get(code) or {}).get("date") or prev_td or td
+            days_cnt = _calc_days_in_pool(batch_dt)
+            tl_t = [
+                {"dot": "", "time": given_at, "title": "首次入池", "note": f"入池成本 {float(pit.get('close') or 0):.2f}" if pit.get("close") else "昨日入选"},
+                {"dot": "green", "time": f"{td[5:]} 收盘", "title": f"连续跟踪第 {days_cnt} 天", "note": act_lbl},
+            ]
             items.append(_mk_item(
                 code,
                 stage="track",
                 name=str(pit.get("stock_name") or q.get("stock_name") or code),
                 sector=str(pit.get("industry") or q.get("sector") or "—"),
                 lane=lane,
+                batch_date=batch_dt,
                 given_at=given_at,
                 given_price=_safe_float(pit.get("close")),
-                days=(first_seen.get(code) or {}).get("days") or 2,
+                days=days_cnt,
                 cost_price=None,
                 qty=None,
                 reason=str(pit.get("role") or pit.get("volume_price_tag") or "昨日票池入选且今日趋势完好"),
@@ -1146,6 +1240,7 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
                 act_label=act_lbl,
                 act_text=act_text,
                 stop_label=f"{(stop_p or ma10):.2f}（跌破移出）" if (stop_p or ma10) else "破5/10日线移出",
+                timeline=tl_t,
             ))
 
     # 5. Add manually kicked stocks & recent closed real sells into exited_items
@@ -1162,16 +1257,16 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
             })
 
     try:
-        recent_start = (date.fromisoformat(td) - timedelta(days=5)).isoformat()
+        recent_start = (date.fromisoformat(td) - timedelta(days=7)).isoformat()
         with engine.connect() as conn:
             sells = conn.execute(
                 text(
                     """
-                    SELECT stock_code, short_name, trade_price, trade_shares, trade_time
+                    SELECT stock_code, short_name, price AS trade_price, shares AS trade_shares, trans_date, trans_time
                     FROM st_trade_flow
-                    WHERE trade_type = 'sell' AND DATE(trade_time) BETWEEN :s AND :e
-                    ORDER BY trade_time DESC
-                    LIMIT 10
+                    WHERE LOWER(COALESCE(trans_type, '')) = 'sell' AND trans_date BETWEEN :s AND :e
+                    ORDER BY trans_date DESC, id DESC
+                    LIMIT 12
                     """
                 ),
                 {"s": recent_start, "e": td},
@@ -1186,7 +1281,7 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
                 "sector": "实盘结案",
                 "given_at": (first_seen.get(sc) or {}).get("given_at") or "实盘持仓",
                 "reason": f"⭐ 实盘已平仓结案（{float(sr.get('trade_price') or 0):.2f} 卖出 {int(sr.get('trade_shares') or 0)} 股）",
-                "time": str(sr.get("trade_time") or "")[5:16],
+                "time": f"{str(sr.get('trans_date') or '')[5:10]} {str(sr.get('trans_time') or '')[:5]}".strip(),
                 "can_restore": False,
             })
     except Exception:

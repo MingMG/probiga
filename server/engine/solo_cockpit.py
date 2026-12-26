@@ -435,13 +435,21 @@ def _with_live_quotes(engine, payload: dict[str, Any]) -> dict[str, Any]:
 
 def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: bool = False) -> dict[str, Any]:
     """Build single-screen solo-trader cockpit strictly from the unified 4-lane chain (<1s cold, <50ms cached)."""
-    from server.engine.market_truth import SCHEMA as MT_SCHEMA, read_unified_db_version
+    from server.engine.market_truth import SCHEMA as MT_SCHEMA, read_unified_db_version, resolve_latest_trade_date
+
+    expected_latest_td = "" if requested_date else resolve_latest_trade_date(engine)
 
     def _cockpit_schema_ok(doc: Any) -> bool:
         if not isinstance(doc, dict):
             return False
         mt_s = ((doc.get("unified_truth") or {}).get("market_truth") or {}).get("schema")
-        return not mt_s or mt_s == MT_SCHEMA
+        if mt_s and mt_s != MT_SCHEMA:
+            return False
+        if expected_latest_td:
+            doc_td = str(doc.get("close_trade_date") or doc.get("trade_date") or "")[:10]
+            if doc_td and doc_td < expected_latest_td:
+                return False
+        return True
 
     cache_key = str(requested_date or "").strip()[:10] or "__LATEST__"
     now = time.monotonic()
