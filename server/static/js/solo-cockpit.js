@@ -514,13 +514,32 @@
         var posTone = mk.position_cap_pct <= 20 ? 'danger' : (mk.position_cap_pct <= 40 ? 'warning' : 'safe');
         var laneNamesMap = { short_term: '短线', swing: '波段', main_wave: '主升浪', mainline: '主线' };
         var activeStyleNames = (data.active_styles || []).map(function (k) { return laneNamesMap[k] || k; });
+        var mt20 = mk.market_trend_20d || {};
+        var defEtf = mk.defensive_etf_allocation || {};
+        var defItems = Array.isArray(defEtf.items) ? defEtf.items : [];
+        var defEtfBox = defItems.length
+            ? '<div style="margin:0 0 10px;padding:8px 10px;border-radius:8px;font-size:12px;background:' + (mt20.bear_gate_active ? '#fffbeb;border:1px solid #fde68a' : '#f8fafc;border:1px solid #e2e8f0') + '">' +
+              '<div style="font-weight:700;color:' + (mt20.bear_gate_active ? '#92400e' : '#334155') + ';margin-bottom:4px">' +
+              (mt20.bear_gate_active ? '🛡️ 20日线熊市防守 · 全天候ETF配置参考（普通A股账户可买·不自动下单）' : '🛡️ 全天候底仓防御ETF参考（不自动下单）') + '</div>' +
+              '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">' +
+              defItems.map(function (it) {
+                  var r20 = it.ret20_pct != null ? ' 20日' + (it.ret20_pct >= 0 ? '+' : '') + it.ret20_pct + '%' : '';
+                  var wt = it.suggested_weight_pct != null ? '（参考' + it.suggested_weight_pct + '%）' : '';
+                  return '<span style="background:#fff;border:1px solid #cbd5e1;border-radius:6px;padding:3px 8px">' + stockLink(it.code, it.name) + ' <span style="color:#475569">' + esc(it.role || '') + esc(r20) + esc(wt) + '</span></span>';
+              }).join('') +
+              '</div></div>'
+            : '';
         html += '<section style="' + cardStyle + ';margin-bottom:0">' +
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px">' +
             '<div><div style="font-size:11px;color:#64748b;font-weight:600">STEP 1 · 今日能不能干（' + esc(dateSpanText) + '）</div>' +
             '<h3 style="margin:2px 0 0;font-size:17px">' + esc(mk.cycle || '—') + ' · ' + esc(mk.style_route || '') + '</h3></div>' +
+            '<div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px">' +
             badge('总仓位上限 ≤ ' + esc(mk.position_cap_pct) + '%', posTone) +
+            (mt20.status === 'READY' && mt20.label ? badge((mt20.bear_gate_active ? '📉 ' : '📈 ') + mt20.label, mt20.bear_gate_active ? 'danger' : 'safe') : '') +
+            '</div>' +
             '</div>' +
             '<p style="margin:0 0 10px;font-size:13px;color:#0f172a;line-height:1.55;background:#f8fafc;padding:8px 10px;border-radius:8px;border-left:3px solid #2563eb">' + esc(mk.headline || '') + '</p>' +
+            defEtfBox +
             '<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;font-size:12px;margin-bottom:10px">' +
             '<div><span style="color:#64748b">成交额</span><br><b>' + fmtNum(mk.total_amount_yi, 0) + '亿</b></div>' +
             '<div><span style="color:#64748b">红盘率</span><br><b>' + fmtNum(mk.breadth_pct, 1) + '%</b> (' + esc(mk.up_count) + '/' + esc(mk.down_count) + ')</div>' +

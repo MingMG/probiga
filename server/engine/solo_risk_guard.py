@@ -550,24 +550,53 @@ def sync_unified_paper_ledger(
         closed_trades: list[dict[str, Any]] = [dict(t) for t in (state.get("closed_trades") or [])]
         equity_curve: list[dict[str, Any]] = [dict(e) for e in (state.get("equity_curve") or [])]
 
-        # Step 1: Mark-to-market & exit settlement using real sm_stock_kline bars on td
+        # Step 1: Mark-to-market & exit settlement using real sm_stock_kline bars (with MA5/MA20 & vol_ratio for washout vs dump)
         held_codes = sorted({str(p.get("stock_code") or "").zfill(6) for p in open_positions if p.get("stock_code")})
         bars_today: dict[str, dict[str, float]] = {}
+        mt20_state = market_truth.get("market_trend_20d") or {}
+        mkt_bear_break = bool(
+            mt20_state.get("status") == "READY"
+            and mt20_state.get("above_ma20") is False
+            and float(mt20_state.get("dist_ma20_pct") or 0.0) <= -0.8
+        )
         if held_codes:
             ph = ",".join(f":pc{i}" for i in range(len(held_codes)))
+            s_hist = (datetime.strptime(td, "%Y-%m-%d").date() - timedelta(days=40)).isoformat()
             rows = conn.execute(
                 text(
-                    f"SELECT stock_code, open, high, low, close FROM sm_stock_kline "
-                    f"WHERE k_type = 1 AND adjust_type = 0 AND trade_date = :d AND stock_code IN ({ph})"
+                    f"SELECT stock_code, trade_date, open, high, low, close, volume, change_pct "
+                    f"FROM sm_stock_kline "
+                    f"WHERE k_type = 1 AND adjust_type = 0 AND trade_date BETWEEN :s AND :d AND stock_code IN ({ph}) "
+                    f"ORDER BY stock_code, trade_date ASC"
                 ),
-                {"d": td, **{f"pc{i}": c for i, c in enumerate(held_codes)}},
+                {"s": s_hist, "d": td, **{f"pc{i}": c for i, c in enumerate(held_codes)}},
             ).mappings().all()
+            hist_by_code: dict[str, list[dict[str, Any]]] = {}
             for r in rows:
-                bars_today[str(r["stock_code"]).zfill(6)] = {
-                    "open": float(r["open"] or r["close"] or 0.0),
-                    "high": float(r["high"] or r["close"] or 0.0),
-                    "low": float(r["low"] or r["close"] or 0.0),
-                    "close": float(r["close"] or 0.0),
+                c_key = str(r["stock_code"]).zfill(6)
+                hist_by_code.setdefault(c_key, []).append(dict(r))
+            for c_key, seq in hist_by_code.items():
+                td_bars = [x for x in seq if str(x.get("trade_date") or "")[:10] == td]
+                if not td_bars:
+                    continue
+                cur_b = td_bars[-1]
+                closes = [float(x["close"] or 0.0) for x in seq if float(x["close"] or 0.0) > 0]
+                vols = [float(x["volume"] or 0.0) for x in seq]
+                ma5_v = sum(closes[-5:]) / 5.0 if len(closes) >= 5 else 0.0
+                ma20_v = sum(closes[-20:]) / 20.0 if len(closes) >= 20 else 0.0
+                prev_vols = [v for v in vols[:-1][-5:] if v > 0]
+                cur_vol = float(cur_b.get("volume") or 0.0)
+                vol_ratio = (cur_vol / (sum(prev_vols) / len(prev_vols))) if (cur_vol > 0 and prev_vols) else 1.0
+                chg_v = float(cur_b.get("change_pct") or 0.0)
+                bars_today[c_key] = {
+                    "open": float(cur_b["open"] or cur_b["close"] or 0.0),
+                    "high": float(cur_b["high"] or cur_b["close"] or 0.0),
+                    "low": float(cur_b["low"] or cur_b["close"] or 0.0),
+                    "close": float(cur_b["close"] or 0.0),
+                    "change_pct": chg_v,
+                    "ma5": ma5_v,
+                    "ma20": ma20_v,
+                    "vol_ratio": vol_ratio,
                 }
 
         remaining_open: list[dict[str, Any]] = []
@@ -575,27 +604,64 @@ def sync_unified_paper_ledger(
             code = str(pos.get("stock_code") or "").zfill(6)
             entry_date = str(pos.get("entry_date") or "")[:10]
             last_mark = str(pos.get("last_mark_date") or entry_date)[:10]
+            entry_px = float(pos.get("entry_price") or 0.0)
+            # Backfill missing hard_stop / stop_price so both UI and exit engine stay consistent
+            stop_px = float(pos.get("hard_stop") or pos.get("stop_price") or (round(entry_px * 0.94, 4) if entry_px > 0 else 0.0))
+            if stop_px > 0:
+                pos["hard_stop"] = round(stop_px, 4)
+                pos["stop_price"] = round(stop_px, 4)
             bar = bars_today.get(code)
             if not bar or bar["close"] <= 0 or entry_date >= td:
                 remaining_open.append(pos)
                 continue
 
-            entry_px = float(pos.get("entry_price") or 0.0)
             shares = int(pos.get("shares") or 0)
-            stop_px = float(pos.get("hard_stop") or 0.0)
             tp_px = float(pos.get("take_profit_1") or 0.0)
             lane = str(pos.get("lane") or "swing")
-            max_days = 5 if lane in {"short_term", "mainline"} else 10
+            max_days = 5 if lane in {"short_term", "mainline"} else 15
             hold_days = int(pos.get("holding_days") or 0) + (1 if last_mark < td else 0)
+            ma5_v = float(bar.get("ma5") or 0.0)
+            ma20_v = float(bar.get("ma20") or 0.0)
+            vol_ratio = float(bar.get("vol_ratio") or 1.0)
+            chg_v = float(bar.get("change_pct") or 0.0)
+            hi_pnl = ((bar["high"] / entry_px) - 1.0) * 100.0 if entry_px > 0 else 0.0
+            cls_pnl = ((bar["close"] / entry_px) - 1.0) * 100.0 if entry_px > 0 else 0.0
+            peak_pnl = max(float(pos.get("peak_pnl_pct") or 0.0), hi_pnl)
+            pos["peak_pnl_pct"] = round(peak_pnl, 2)
+
+            # Delayed trailing profit lock (verified OOS: avoid choking winners early)
+            if entry_px > 0:
+                if peak_pnl >= 14.0:
+                    trail_px = max(ma5_v, entry_px * 1.07) if ma5_v > 0 else entry_px * 1.07
+                    stop_px = max(stop_px, round(trail_px, 4))
+                elif peak_pnl >= 8.0:
+                    stop_px = max(stop_px, round(entry_px * 1.01, 4))
+                pos["hard_stop"] = round(stop_px, 4)
+                pos["stop_price"] = round(stop_px, 4)
 
             exit_px: float | None = None
             exit_reason = ""
             if stop_px > 0 and bar["low"] <= stop_px:
                 exit_px = min(bar["open"], stop_px) if bar["open"] > 0 else stop_px
-                exit_reason = "STOP_LOSS"
+                exit_reason = "TRAILING_PROFIT" if (entry_px > 0 and stop_px > entry_px) else "STOP_LOSS"
             elif tp_px > 0 and bar["high"] >= tp_px:
                 exit_px = max(bar["open"], tp_px) if bar["open"] > 0 else tp_px
                 exit_reason = "TAKE_PROFIT"
+            elif vol_ratio >= 1.60 and chg_v <= -3.5 and cls_pnl < 0:
+                exit_px = bar["close"]
+                exit_reason = "HEAVY_VOL_DUMP"
+            elif ma20_v > 0 and bar["close"] < ma20_v * 0.99:
+                exit_px = bar["close"]
+                exit_reason = "BREAK_MA20"
+            elif mkt_bear_break and cls_pnl < 2.0:
+                exit_px = bar["close"]
+                exit_reason = "MKT_BEAR_DEFENSE"
+            elif lane in {"short_term", "mainline"} and hold_days >= 2 and cls_pnl < 0:
+                exit_px = bar["close"]
+                exit_reason = "SHORT_WEAK_EXIT"
+            elif lane in {"swing", "main_wave"} and hold_days >= 8 and cls_pnl <= 0.5:
+                exit_px = bar["close"]
+                exit_reason = "STAGNANT_ROTATE"
             elif hold_days >= max_days:
                 exit_px = bar["close"]
                 exit_reason = "TIME_EXIT"
@@ -628,7 +694,11 @@ def sync_unified_paper_ledger(
                 pos["latest_price"] = round(bar["close"], 4)
                 pos["last_mark_date"] = td
                 pos["holding_days"] = hold_days
-                pos["unrealized_pnl_pct"] = round((bar["close"] / entry_px - 1.0) * 100.0, 2) if entry_px > 0 else 0.0
+                pos["unrealized_pnl_pct"] = round(cls_pnl, 2)
+                if chg_v < 0 and vol_ratio < 1.10 and (ma20_v == 0 or bar["close"] >= ma20_v * 0.99):
+                    pos["last_diagnosis"] = f"缩量洗盘未破位(量比{vol_ratio:.2f}x)·继续持有"
+                else:
+                    pos["last_diagnosis"] = "趋势完好·按动态止损跟踪"
                 remaining_open.append(pos)
 
         open_positions = remaining_open
@@ -688,7 +758,7 @@ def sync_unified_paper_ledger(
                 cost_amt = round(shares * px, 2)
                 if cost_amt > cash:
                     continue
-                hard_stop = float(it.get("hard_stop_price") or it.get("stop_loss_price") or round(px * 0.94, 2))
+                hard_stop = float(it.get("hard_stop_price") or it.get("stop_loss_price") or it.get("stop_price") or round(px * 0.94, 2))
                 tp1 = float(it.get("take_profit_1") or round(px * 1.12, 2))
                 sb, sb_lbl = resolve_style_bucket(it)
                 cash = round(cash - cost_amt, 2)
@@ -709,7 +779,9 @@ def sync_unified_paper_ledger(
                     "cost_amount": cost_amt,
                     "weight_pct": round(cost_amt / total_eq_now * 100.0, 1) if total_eq_now > 0 else 0.0,
                     "hard_stop": round(hard_stop, 4),
+                    "stop_price": round(hard_stop, 4),
                     "take_profit_1": round(tp1, 4),
+                    "peak_pnl_pct": 0.0,
                     "holding_days": 0,
                     "unrealized_pnl_pct": 0.0,
                     "entry_mode": "auction_0926",

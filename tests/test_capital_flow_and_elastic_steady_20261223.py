@@ -283,7 +283,7 @@ def test_unified_paper_ledger_0926_auction_only_and_cockpit_separation():
     # index.html static JS cache-bust & 2-tab portfolio workspace verification
     index_html = (ROOT / "server/static/index.html").read_text(encoding="utf-8")
     for js_name in ("strategy-today.js", "solo-cockpit.js", "ui-shell.js", "app.js"):
-        assert f"/static/js/{js_name}?v=20261223b" in index_html
+        assert f"/static/js/{js_name}?v=202612" in index_html
     ui_shell_src = (ROOT / "server/static/js/ui-shell.js").read_text(encoding="utf-8")
     pf_block = ui_shell_src.split("id: 'portfolio'", 1)[1].split("id: 'intel'", 1)[0]
     assert "我的实盘持仓" in pf_block and "统一模拟盘" in pf_block

@@ -842,6 +842,9 @@ def score_four_lanes_frame(
     ret_10d_prev = _num_col(df, "ret_10d_prev", 0.0).fillna(0.0)
     ind_lu_map = is_zt.groupby(industries).sum().to_dict() if len(df) else {}
     theme_lu = industries.map(lambda ind_v: float(ind_lu_map.get(ind_v, 0.0)) if ind_v else 0.0).astype(float)
+    has_mainline_ctx = bool(ml_map)
+    # In 0-mainline defensive regimes, require sector resonance (>=2 limit-ups in same industry)
+    # so isolated lone-wolf limit-up chasers are filtered out.
     is_midcap_first_board = (
         is_zt
         & ~is_one_word_up
@@ -850,6 +853,7 @@ def score_four_lanes_frame(
         & (amount >= 150_000_000.0)
         & (amount <= 700_000_000.0)
         & (ret_10d_prev <= 25.0)
+        & (has_mainline_ctx | ~pd.Series(is_def, index=df.index) | (theme_lu >= 2.0))
     )
     relay_raw = -(amount / 1e8) * 2.0 - ret_10d_prev.clip(lower=0.0) * 0.5 + theme_lu.clip(upper=4.0) * 3.0
     relay_elastic_score = (86.0 + relay_raw * 0.65).clip(82.0, 96.0)
@@ -889,6 +893,16 @@ def score_four_lanes_frame(
         - vp_div_pen
     ).clip(0.0, 100.0)
 
+    cf_lv_bonus = np.where(
+        (flow_5d.fillna(0.0) > 0.0)
+        & (volatility_20.fillna(4.0) <= 3.6)
+        & ma20.notna()
+        & ma60.notna()
+        & (ma20 > ma60),
+        3.0,
+        0.0,
+    )
+    hi_vol_pen = np.where(is_def & (volatility_20.fillna(0.0) > 5.0), 3.0, 0.0)
     if is_def:
         excess_chg = change_pct - mkt_med
         resil_alpha = (
@@ -912,7 +926,7 @@ def score_four_lanes_frame(
         ).clip(0.0, 100.0)
         df["score_swing"] = np.maximum(def_resil_leader, def_pullback)
         vp_sw_bonus = np.where(vp_good_ground_vol, 1.5, np.where(vp_good_pullback, 1.0, np.where(vp_good_wrap_back | vp_good_breakout, 1.0, 0.0)))
-        df["score_swing"] = (df["score_swing"] + vp_sw_bonus - vp_div_pen).clip(0.0, 100.0)
+        df["score_swing"] = (df["score_swing"] + vp_sw_bonus + cf_lv_bonus - hi_vol_pen - vp_div_pen).clip(0.0, 100.0)
     else:
         vp_sw_bonus = np.where(vp_good_ground_vol, 1.5, np.where(vp_good_pullback, 1.0, 0.0))
         df["score_swing"] = (
@@ -923,6 +937,7 @@ def score_four_lanes_frame(
             + df["capital_score"] * 0.16
             + np.where(in_ml, 4.0, 0.0)
             + vp_sw_bonus
+            + cf_lv_bonus
             - vp_div_pen
         ).clip(0.0, 100.0)
 
@@ -963,9 +978,12 @@ def score_four_lanes_frame(
     if int(hard.sum()) == 0:
         hard = hard_base
 
+    no_lone_chase = pd.Series(True, index=df.index)
+    if not has_mainline_ctx and is_def:
+        no_lone_chase = ~(((change_pct >= 8.5) & (theme_lu < 2.0)) | (pct_5 >= 14.0))
     ml_liq = 150_000_000 if int((hard & in_ml & (amount >= 150_000_000)).sum()) >= 1 else 80_000_000
     elig_map: dict[str, pd.Series] = {
-        "short_term": hard & (is_midcap_first_board | ((change_pct < (6.5 if is_def else lim_pct + 0.5)) & (change_pct > -2.5))),
+        "short_term": hard & no_lone_chase & (is_midcap_first_board | ((change_pct < (6.5 if is_def else lim_pct + 0.5)) & (change_pct > -2.5))),
         "mainline": hard & in_ml & (amount >= ml_liq) & (change_pct < (5.0 if is_def else 6.0)) & (dist_ma20.fillna(0.0) < 15.0),
         "main_wave": hard & (ma20.isna() | (ma20 <= 0) | (close >= ma20 * 0.99)) & (change_pct < 8.5) & (dist_ma20.fillna(0.0) < 22.0),
         "swing": hard & (change_pct < (6.0 if is_def else 7.0)) & (dist_ma20.fillna(0.0) < (12.0 if is_def else 14.0)),

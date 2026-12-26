@@ -71,6 +71,18 @@ STYLE_BUCKET_LABELS: dict[str, str] = {
 }
 CAPITAL_FLOW_DISCLAIMER = "仅供参考，谨防拆单失真，结合量价看"
 
+# All-weather A-share-account tradable defensive ETF universe (verified 2025 IS & 2026 OOS)
+DEFENSIVE_ETF_UNIVERSE: tuple[tuple[str, str, str], ...] = (
+    ("518880", "黄金ETF", "避险贵金属"),
+    ("511010", "国债ETF", "利率防御"),
+    ("512890", "红利低波ETF", "低波高息"),
+    ("510880", "红利ETF", "高息防御"),
+    ("513100", "纳指ETF", "海外科技"),
+    ("513500", "标普500ETF", "海外宽基"),
+    ("511380", "可转债ETF", "股债双性"),
+)
+CASH_DEFENSE_ETF: tuple[str, str, str] = ("511880", "银华日利ETF", "场内现金理财")
+
 
 def resolve_style_bucket(item: Mapping[str, Any] | None) -> tuple[str, str]:
     """Return canonical (style_bucket, style_bucket_label) for a candidate item."""
@@ -657,6 +669,7 @@ def derive_unified_market_decision(
     auction_snapshot: Mapping[str, Any] | None = None,
     intraday_snapshot: Mapping[str, Any] | None = None,
     style_switch_facts: Mapping[str, Any] | None = None,
+    market_trend_20d: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Single authoritative truth table: Cycle -> Traffic Light -> Cap -> Allowed/Frozen Lanes -> Action Policy.
 
@@ -909,6 +922,45 @@ def derive_unified_market_decision(
             "main_wave": "冻结（START 启动首阶段待主升发酵确认后再开放主升浪）",
         }
 
+    # 20-day Equal-Weight Market Trend Master Gate (verified on 2025 IS + 2026 OOS)
+    trend_gate_active = False
+    trend_gate_note = ""
+    mt20 = dict(market_trend_20d or {})
+    if mt20.get("status") == "READY" and not extreme_stop:
+        above_ma20 = bool(mt20.get("above_ma20"))
+        bull_streak = int(mt20.get("bull_streak") or 0)
+        dist_ma20 = _num(mt20.get("dist_ma20_pct"), 0.0) or 0.0
+        if not above_ma20:
+            trend_gate_active = True
+            deep_bear = dist_ma20 <= -3.0 and cycle in {"EBB", "ICE"}
+            bear_cap = 10 if deep_bear else 15
+            pos_cap = min(pos_cap, bear_cap)
+            single_cap = min(single_cap, 5) if pos_cap > 0 else 0
+            if light == "GREEN":
+                light = "YELLOW"
+            is_defensive = True
+            if pos_cap > 0:
+                elastic_ratio = min(elastic_ratio, 20)
+                steady_ratio = 100 - elastic_ratio
+            allowed_lanes = [lk for lk in allowed_lanes if lk in {"swing", "short_term"}] or ["swing"]
+            for lk in ("main_wave", "mainline"):
+                style_reasons[lk] = f"冻结（大盘处于20日线下方 {dist_ma20:+.2f}%，暂停追涨/接力）"
+            trend_gate_note = (
+                f"大盘处于20日线下方（偏离 {dist_ma20:+.2f}%），触发熊市防守总闸：个股仓位压至 ≤{pos_cap}%，主仓建议切防御ETF/现金"
+            )
+            reasons.insert(0, trend_gate_note)
+            gate_reasons.insert(0, trend_gate_note)
+            headline = f"【20日线熊市防守】大盘偏离20日线 {dist_ma20:+.2f}% · 个股总仓压至 ≤{pos_cap}%（单票 ≤{single_cap}%）｜主仓建议关注全天候防御ETF/现金"
+        elif bull_streak < 3:
+            if pos_cap > 30:
+                pos_cap = 30
+                single_cap = min(single_cap, 10)
+            trend_gate_note = f"大盘刚站上20日线第 {bull_streak}/3 天，待满3日趋势确认后再放开重仓（当前总仓 ≤{pos_cap}%）"
+            reasons.append(trend_gate_note)
+        else:
+            trend_gate_note = f"大盘已连续 {bull_streak} 日站稳20日线上方（+{abs(dist_ma20):.2f}%），趋势门禁放行"
+            reasons.append(trend_gate_note)
+
     style_mix_label = (
         "停手空仓 0%"
         if (elastic_ratio == 0 and steady_ratio == 0)
@@ -945,6 +997,8 @@ def derive_unified_market_decision(
         "cycle_label": str(sent.get("label") or CYCLE_META.get(cycle, {}).get("label", cycle)),
         "market_mood_score": mood_score,
         "is_defensive": is_defensive,
+        "bear_gate_active": trend_gate_active,
+        "trend_gate_note": trend_gate_note,
         "icepoint_repair": icepoint_repair,
         "extreme_stop": extreme_stop,
         "flat_vol_rebound_day1": flat_vol_day1,
@@ -1534,6 +1588,7 @@ def classify_sentiment_cycle(
         reasons.append(f"上涨占比 {up_pct:.1f}% / 非ST跌停 {non_st_dt} 家（含ST共 {dt_cnt} 家）/ 连板高度 {max_boards}，处于冰点")
     elif (
         med_pct <= -3.5
+        or (up_pct < 25.0 and med_pct <= -1.2)
         or (up_pct < 35.0 and prev_up_pct is not None and prev_up_pct < 35.0)
         or med_pct < -1.5
         or (prev_zt_chg is not None and prev_zt_chg < -2.0)
@@ -2555,6 +2610,198 @@ def _load_external_gate_summary(engine: Engine) -> dict[str, Any]:
         return {"label": "外盘暂缺", "tone": "neutral", "worst_name": "", "worst_change_pct": None, "major_bearish_event": False, "items": []}
 
 
+def compute_market_trend_and_defensive_etfs(
+    engine: Engine,
+    trade_date: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Compute backward-looking 20d equal-weight market trend gate and all-weather defensive ETF picks.
+
+    Strictly point-in-time (<= trade_date, zero look-ahead). Gracefully returns neutral / empty
+    when history is short (e.g. minimal SQLite unit-test fixtures).
+    """
+    tds = _recent_trade_dates(engine, trade_date, limit=30)
+    if not tds or trade_date not in tds:
+        tds = sorted({*tds, trade_date})
+
+    trend: dict[str, Any] = {
+        "status": "INSUFFICIENT_HISTORY",
+        "trade_date": trade_date,
+        "above_ma20": None,
+        "dist_ma20_pct": None,
+        "bull_streak": 0,
+        "bear_gate_active": False,
+        "label": "趋势样本不足",
+    }
+    etf_alloc: dict[str, Any] = {
+        "status": "UNAVAILABLE",
+        "trade_date": trade_date,
+        "mode": "CASH_DEFENSE",
+        "disclaimer": "全天候防御配置参考（普通A股证券账户可直接买卖，仅供参考不自动下单）",
+        "items": [],
+        "summary": "",
+    }
+
+    with engine.connect() as conn:
+        # 1. Equal-weight market median index vs MA20 (strictly <= trade_date)
+        if len(tds) >= 20:
+            try:
+                rows = conn.execute(
+                    text(
+                        """
+                        SELECT trade_date, change_pct
+                          FROM sm_stock_kline
+                         WHERE k_type = 1 AND adjust_type = 0
+                           AND trade_date BETWEEN :s AND :e
+                           AND close > 0
+                        """
+                    ),
+                    {"s": tds[0], "e": trade_date},
+                ).fetchall()
+                by_d: dict[str, list[float]] = defaultdict(list)
+                for d_v, pct_v in rows:
+                    ds = str(d_v)[:10]
+                    if pct_v is not None:
+                        by_d[ds].append(float(pct_v))
+                valid_days = [d for d in tds if len(by_d.get(d) or ()) >= 3]
+                if len(valid_days) >= 20:
+                    idx_series: list[float] = []
+                    cur_idx = 100.0
+                    for d in valid_days:
+                        med = statistics.median(by_d[d])
+                        cur_idx *= (1.0 + med / 100.0)
+                        idx_series.append(cur_idx)
+                    streak = 0
+                    ma20_last = 100.0
+                    for i in range(19, len(idx_series)):
+                        ma20_i = sum(idx_series[i - 19 : i + 1]) / 20.0
+                        if idx_series[i] >= ma20_i:
+                            streak += 1
+                        else:
+                            streak = 0
+                        ma20_last = ma20_i
+                    idx_last = idx_series[-1]
+                    dist_pct = (idx_last / ma20_last - 1.0) * 100.0 if ma20_last > 0 else 0.0
+                    above = idx_last >= ma20_last
+                    trend = {
+                        "status": "READY",
+                        "trade_date": trade_date,
+                        "index_level": round(idx_last, 2),
+                        "ma20_level": round(ma20_last, 2),
+                        "above_ma20": above,
+                        "dist_ma20_pct": round(dist_pct, 2),
+                        "bull_streak": streak,
+                        "bear_gate_active": not above,
+                        "label": (
+                            f"站稳20日线第 {streak} 天（{dist_pct:+.2f}%）"
+                            if above
+                            else f"处于20日线下方（{dist_pct:+.2f}% · 熊市防守）"
+                        ),
+                    }
+            except Exception:
+                pass
+
+        # 2. All-Weather Defensive ETF Rotation (strictly <= trade_date, close > MA20 & ret20 > 0.5%)
+        try:
+            all_codes = [c for c, _, _ in DEFENSIVE_ETF_UNIVERSE] + [CASH_DEFENSE_ETF[0]]
+            ph = ",".join(f":ec{i}" for i in range(len(all_codes)))
+            s_etf = tds[0] if len(tds) >= 22 else (date.fromisoformat(trade_date) - timedelta(days=45)).isoformat()
+            erows = conn.execute(
+                text(
+                    f"""
+                    SELECT etf_code, short_name, trade_date, close, change_pct
+                      FROM sm_etf_kline
+                     WHERE k_type = 1 AND adjust_type = 0
+                       AND etf_code IN ({ph})
+                       AND trade_date BETWEEN :s AND :e
+                       AND close > 0
+                     ORDER BY etf_code, trade_date ASC
+                    """
+                ),
+                {"s": s_etf, "e": trade_date, **{f"ec{i}": c for i, c in enumerate(all_codes)}},
+            ).fetchall()
+            meta_map = {c: (nm, role) for c, nm, role in (*DEFENSIVE_ETF_UNIVERSE, CASH_DEFENSE_ETF)}
+            by_etf: dict[str, list[tuple[str, float, float]]] = defaultdict(list)
+            db_names: dict[str, str] = {}
+            for ec, sn, dt_v, cl_v, chg_v in erows:
+                c = str(ec).strip().zfill(6)
+                if sn:
+                    db_names[c] = str(sn)
+                by_etf[c].append((str(dt_v)[:10], float(cl_v), float(chg_v or 0.0)))
+
+            scored: list[dict[str, Any]] = []
+            for ec, fallback_nm, role in DEFENSIVE_ETF_UNIVERSE:
+                bars = by_etf.get(ec) or []
+                if len(bars) < 20:
+                    continue
+                closes = [b[1] for b in bars]
+                chgs = [b[2] for b in bars[-20:]]
+                cls_now = closes[-1]
+                ma20_e = sum(closes[-20:]) / 20.0
+                base_20 = closes[-21] if len(closes) >= 21 else closes[0]
+                ret20 = ((cls_now / base_20) - 1.0) * 100.0 if base_20 > 0 else 0.0
+                vol20 = statistics.pstdev(chgs) if len(chgs) >= 5 else 1.0
+                if cls_now > ma20_e and ret20 > 0.5:
+                    score_val = ret20 / max(0.35, vol20)
+                    scored.append(
+                        {
+                            "code": ec,
+                            "name": db_names.get(ec) or fallback_nm,
+                            "role": role,
+                            "close": round(cls_now, 3),
+                            "change_pct": round(bars[-1][2], 2),
+                            "ma20": round(ma20_e, 3),
+                            "ret20_pct": round(ret20, 2),
+                            "vol20_pct": round(vol20, 2),
+                            "momentum_score": round(score_val, 2),
+                            "above_ma20": True,
+                        }
+                    )
+            scored.sort(key=lambda x: -x["momentum_score"])
+            picks = scored[:2]
+            if picks:
+                w = round(100.0 / len(picks), 0)
+                for p in picks:
+                    p["suggested_weight_pct"] = int(w)
+                summary = " / ".join(f"{p['code']} {p['name']}(20日{p['ret20_pct']:+.1f}%)" for p in picks)
+                etf_alloc = {
+                    "status": "READY",
+                    "trade_date": trade_date,
+                    "mode": "DEFENSIVE_ETF_ROTATION",
+                    "disclaimer": "全天候防御配置参考（普通A股证券账户可直接买卖，仅供参考不自动下单）",
+                    "items": picks,
+                    "summary": f"站上20日线最强防御ETF：{summary}",
+                }
+            elif CASH_DEFENSE_ETF[0] in by_etf:
+                c_bars = by_etf[CASH_DEFENSE_ETF[0]]
+                c_cls = c_bars[-1][1]
+                etf_alloc = {
+                    "status": "READY",
+                    "trade_date": trade_date,
+                    "mode": "CASH_ETF",
+                    "disclaimer": "全天候防御配置参考（普通A股证券账户可直接买卖，仅供参考不自动下单）",
+                    "items": [
+                        {
+                            "code": CASH_DEFENSE_ETF[0],
+                            "name": db_names.get(CASH_DEFENSE_ETF[0]) or CASH_DEFENSE_ETF[1],
+                            "role": CASH_DEFENSE_ETF[2],
+                            "close": round(c_cls, 3),
+                            "change_pct": round(c_bars[-1][2], 2),
+                            "ma20": round(c_cls, 3),
+                            "ret20_pct": 0.1,
+                            "vol20_pct": 0.05,
+                            "momentum_score": 0.0,
+                            "above_ma20": True,
+                            "suggested_weight_pct": 100,
+                        }
+                    ],
+                    "summary": "所有风险与防御ETF均弱于20日线，建议现金/511880 银华日利ETF防守",
+                }
+        except Exception:
+            pass
+
+    return trend, etf_alloc
+
+
 def build_market_truth_snapshot(
     engine: Engine,
     trade_date: str | None = None,
@@ -2603,6 +2850,7 @@ def build_market_truth_snapshot(
     ]
 
     metrics = collect_market_metrics(engine, td)
+    market_trend_20d, defensive_etf_allocation = compute_market_trend_and_defensive_etfs(engine, td)
     style_switch_facts = compute_style_switch_facts(engine, td, metrics=metrics)
     mainlines, mainline_summary = compute_eastmoney_mainlines(
         engine,
@@ -2622,6 +2870,7 @@ def build_market_truth_snapshot(
         auction_snapshot=auction_snapshot,
         intraday_snapshot=intraday_snapshot,
         style_switch_facts=style_switch_facts,
+        market_trend_20d=market_trend_20d,
     )
     no_trade_gate = decision["no_trade_gate"]
     action_policy = decision["action_policy"]
@@ -2649,6 +2898,8 @@ def build_market_truth_snapshot(
         "mainline_summary": mainline_summary,
         "external_gate": ext_gate,
         "no_trade_gate": no_trade_gate,
+        "market_trend_20d": market_trend_20d,
+        "defensive_etf_allocation": defensive_etf_allocation,
     }
     core_payload["truth_hash"] = canonical_truth_hash(
         {
@@ -2703,6 +2954,13 @@ def load_market_truth(engine: Engine, trade_date: str | None = None, *, auto_bui
                 doc["close_trade_date"] = td_v
             if not doc.get("applicable_trade_date"):
                 doc["applicable_trade_date"] = resolve_next_trade_date(engine, td_v)
+            if not isinstance(doc.get("market_trend_20d"), dict) or not isinstance(doc.get("defensive_etf_allocation"), dict):
+                try:
+                    t20, detf = compute_market_trend_and_defensive_etfs(engine, td_v)
+                    doc.setdefault("market_trend_20d", t20)
+                    doc.setdefault("defensive_etf_allocation", detf)
+                except Exception:
+                    pass
         return doc
 
     if not req_d:

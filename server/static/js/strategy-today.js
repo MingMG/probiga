@@ -329,6 +329,29 @@
 
         var tableHtml = state.activeView === 'exit' ? renderExitTable(d.exited_items || []) : renderActiveTable(d.items || []);
 
+        var mt20 = mk.market_trend_20d || {};
+        var defEtf = mk.defensive_etf_allocation || {};
+        var defItems = Array.isArray(defEtf.items) ? defEtf.items : [];
+        var trendBadgeHtml = (mt20 && mt20.status === 'READY' && mt20.label)
+            ? '<span class="lp-pill-soft" style="' + (mt20.bear_gate_active ? 'background:#fef2f2;color:#b91c1c;border:1px solid #fecaca' : 'background:#f0fdf4;color:#15803d;border:1px solid #bbf7d0') + '">'
+                + (mt20.bear_gate_active ? '📉 ' : '📈 ') + esc(mt20.label) + '</span>'
+            : '';
+        var defEtfHtml = '';
+        if (defItems.length) {
+            var isBearDef = !!(mt20 && mt20.bear_gate_active) || (mk.effective_position_cap_pct != null && Number(mk.effective_position_cap_pct) <= 20);
+            defEtfHtml = '<div class="lp-prob-strip" style="' + (isBearDef ? 'background:#fffbeb;border-bottom:1px solid #fde68a' : 'background:#f8fafc') + '">'
+                + '<span style="font-weight:700;color:' + (isBearDef ? '#92400e' : '#334155') + '">'
+                + (isBearDef ? '🛡️ 熊市防守 · 全天候ETF参考：' : '🛡️ 底仓防御ETF参考：') + '</span>'
+                + defItems.map(function (it) {
+                    var r20 = it.ret20_pct != null ? ' 20日' + (it.ret20_pct >= 0 ? '+' : '') + it.ret20_pct + '%' : '';
+                    var wt = it.suggested_weight_pct != null ? ' · 建议' + it.suggested_weight_pct + '%' : '';
+                    return '<button type="button" class="lp-chip-btn" style="background:#fff;border-color:' + (isBearDef ? '#f59e0b' : '#cbd5e1') + '" data-lp-stock="' + esc(it.code) + '">'
+                        + '<b>' + esc(it.name) + '</b> ' + esc(it.code) + esc(r20) + esc(wt) + ' 📈</button>';
+                }).join('')
+                + '<span style="color:#64748b;font-size:11.5px;margin-left:auto">普通A股账户可买卖 · 仅供参考不自动下单</span>'
+                + '</div>';
+        }
+
         c.innerHTML = '<div class="lp-wrap"><div class="lp-card">'
             + '<div class="lp-market-bar">'
             + '<div class="lp-market-main">'
@@ -336,10 +359,11 @@
             + '<span>' + esc(mk.cycle || '市场研判') + '</span>'
             + '<span class="lp-pill">总仓上限 ≤' + esc(effCap) + esc(singleCap) + '</span>'
             + (mk.style_mix_label ? '<span class="lp-pill-soft">' + esc(mk.style_mix_label) + '</span>' : '')
+            + trendBadgeHtml
             + '</div>'
             + '<div style="font-size:12px;color:#6b7280">依据收盘 <b>' + esc(d.close_trade_date || '—') + '</b>' + (d.applicable_trade_date ? ' → 适用 <b>' + esc(d.applicable_trade_date) + '</b>' : '') + '</div>'
             + '</div>'
-            + probHtml + stageHtml + toolbarHtml
+            + defEtfHtml + probHtml + stageHtml + toolbarHtml
             + '<div class="lp-table-wrap">' + tableHtml + '</div>'
             + '</div></div>'
             + renderModalHtml();

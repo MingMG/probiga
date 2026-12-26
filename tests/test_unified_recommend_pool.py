@@ -111,13 +111,20 @@ def test_defensive_day_emits_top8_light_trial_and_extreme_watch_only():
     assert pol_ext["action_level"] == "WATCH_ONLY"
     assert pol_ext["position_cap_pct"] == 0
 
-    # Icepoint first repair -> TRIAL_REPAIR (30%/10%)
+    # Icepoint first repair -> TRIAL_REPAIR (25% without mainline / 30% with mainline)
     pol_rep = evaluate_recommend_action_policy(
         {"total_count": 5578, "up_coverage_pct": 52.0, "return_median_pct": 0.4, "limit_up_count": 55, "limit_down_count": 6, "total_amount_yi": 16000.0},
         recent_metrics=[{"up_coverage_pct": 22.0, "return_median_pct": -1.5, "limit_up_count": 30, "limit_down_count": 35, "total_amount_yi": 14000.0}],
     )
     assert pol_rep["action_level"] == "TRIAL_REPAIR"
-    assert pol_rep["position_cap_pct"] == 30
+    assert pol_rep["position_cap_pct"] == 25
+    pol_rep_ml = evaluate_recommend_action_policy(
+        {"total_count": 5578, "up_coverage_pct": 52.0, "return_median_pct": 0.4, "limit_up_count": 55, "limit_down_count": 6, "total_amount_yi": 16000.0},
+        recent_metrics=[{"up_coverage_pct": 22.0, "return_median_pct": -1.5, "limit_up_count": 30, "limit_down_count": 35, "total_amount_yi": 14000.0}],
+        mainlines=[{"name": "算力", "stage": "START"}],
+    )
+    assert pol_rep_ml["action_level"] == "TRIAL_REPAIR"
+    assert pol_rep_ml["position_cap_pct"] == 30
 
     # 12 liquid stocks across normal/defensive -> 8 deduplicated picks across all 4 lanes with structural RR
     rows = []
