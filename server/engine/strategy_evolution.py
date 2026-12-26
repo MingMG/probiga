@@ -1085,7 +1085,7 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
         q = quotes_map.get(code) or {}
         fs = first_seen.get(code)
         cost = _safe_float(pp.get("entry_price")) or _safe_float(pp.get("cost_price"))
-        stop_p = _safe_float(pp.get("stop_price")) or _safe_float(q.get("ma10"))
+        stop_p = _safe_float(pp.get("hard_stop")) or _safe_float(pp.get("stop_price")) or _safe_float(q.get("ma10"))
         lane = _normalize_lane(pp.get("lane"), pp.get("style_bucket"))
         entry_dt = str(pp.get("entry_date") or "").strip()[:10]
         batch_dt = (fs or {}).get("date") or entry_dt or td
@@ -1334,6 +1334,8 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
             "style_mix_label": pol.get("style_mix_label") or "",
             "scenarios": scenarios,
             "scenario_probabilities": sc_probs,
+            "market_trend_20d": mk.get("market_trend_20d") or mt.get("market_trend_20d") or {},
+            "defensive_etf_allocation": mk.get("defensive_etf_allocation") or mt.get("defensive_etf_allocation") or {},
         },
         "counts": {
             "all": len(items),

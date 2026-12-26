@@ -987,6 +987,8 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
             "single_stock_cap_pct": single_cap_pct,
             "headline": headline,
             "nuclear_feedback": [dict(r) for r in nuc_rows],
+            "market_trend_20d": mt.get("market_trend_20d") or {},
+            "defensive_etf_allocation": mt.get("defensive_etf_allocation") or {},
         },
         "all_weather": {
             "action": str(mt_policy.get("action_level") or "LIGHT_TRIAL"),
