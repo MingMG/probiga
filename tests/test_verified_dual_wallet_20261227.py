@@ -1,0 +1,496 @@
+# -*- coding: utf-8 -*-
+"""Regression suite for the Verified Dual-Wallet Pure A-Share System (dual-wallet-v1-20261227)."""
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta
+from typing import Any
+
+import pandas as pd
+from sqlalchemy import create_engine, text
+
+from biz.analysis.premarket_recommend_refresh import refresh_premarket_recommend_pool
+from server.engine.gj_live_broker import UNIFIED_SIGNAL_AUTO_ORDER_FROZEN
+from server.engine.market_truth import _kv_read, _kv_write
+from server.engine.solo_risk_guard import sync_unified_paper_ledger
+from server.engine.strategy_evolution import (
+    AUTO_WEIGHT_EVOLUTION_FROZEN,
+    evaluate_and_evolve_daily,
+    get_active_lane_weights,
+)
+from server.engine.strategy_four_lanes import (
+    ACTION_POOL_KEY,
+    LANE_ORDER,
+    POOL_SCHEMA,
+    build_four_lane_pool,
+    confirm_auction_pool,
+)
+from server.engine.verified_strategy import (
+    FLOW_AUDIT_KEY,
+    MAX_PER_INDUSTRY,
+    MIN_FLOW_COVERAGE,
+    VERIFIED_STRATEGY_VERSION,
+    build_operation_plan,
+    build_post_close_plan,
+    compute_mainline_radar,
+    flow_coverage_sufficient,
+    record_flow_audit_snapshot,
+)
+
+
+def _make_db():
+    eng = create_engine("sqlite:///:memory:")
+    with eng.begin() as conn:
+        conn.execute(text("CREATE TABLE si_trade_calendar (trade_date VARCHAR(10) PRIMARY KEY, trade_status INT)"))
+        conn.execute(text("""
+            CREATE TABLE sm_stock_kline (
+                stock_code VARCHAR(16), trade_date VARCHAR(10), k_type INT, adjust_type INT,
+                open REAL, high REAL, low REAL, close REAL, pre_close REAL,
+                change_pct REAL, volume REAL, amount REAL
+            )
+        """))
+        conn.execute(text("""
+            CREATE TABLE sm_stock_capital_flow_daily (
+                stock_code VARCHAR(16), trade_date VARCHAR(10), main_net_inflow REAL,
+                super_large_net_inflow REAL, large_net_inflow REAL,
+                medium_net_inflow REAL, small_net_inflow REAL
+            )
+        """))
+        conn.execute(text("""
+            CREATE TABLE sm_stock_snapshot (
+                stock_code VARCHAR(16) PRIMARY KEY, short_name VARCHAR(64), industry VARCHAR(64),
+                open REAL, price REAL, pre_close REAL, change_pct REAL,
+                amount REAL, turnover_ratio REAL, pe_ttm REAL, total_mv REAL, is_st INT DEFAULT 0
+            )
+        """))
+        conn.execute(text("""
+            CREATE TABLE si_notice_eastmoney (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                stock_code VARCHAR(16), title TEXT, notice_date VARCHAR(10),
+                source_time VARCHAR(32), received_at VARCHAR(32), etl_sync_at VARCHAR(32)
+            )
+        """))
+        conn.execute(text("""
+            CREATE TABLE st_external_market_context (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                snapshot_id VARCHAR(64), context_date VARCHAR(10), captured_at VARCHAR(32),
+                source VARCHAR(64), symbol VARCHAR(64), display_name VARCHAR(64),
+                price REAL, change_pct REAL, previous_close REAL,
+                market_time VARCHAR(32), availability VARCHAR(32), payload_json TEXT
+            )
+        """))
+        conn.execute(text("""
+            CREATE TABLE st_news_flash (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT, content TEXT, publish_time VARCHAR(32), level VARCHAR(8), stocks TEXT
+            )
+        """))
+        conn.execute(text("""
+            CREATE TABLE st_strategy_center_config (
+                strategy_key VARCHAR(128) PRIMARY KEY, enabled INT DEFAULT 0, base_weight REAL DEFAULT 0,
+                config_json TEXT, version INT DEFAULT 1, updated_by VARCHAR(64), updated_at VARCHAR(32)
+            )
+        """))
+    return eng
+
+
+def _trading_days(n: int = 30, start: date = date(2026, 11, 2)) -> list[str]:
+    out: list[str] = []
+    cur = start
+    while len(out) < n:
+        if cur.weekday() < 5:
+            out.append(cur.isoformat())
+        cur += timedelta(days=1)
+    return out
+
+
+def _seed_market(
+    eng,
+    *,
+    mode: str,  # "icepoint" | "routine" | "crash_lock"
+    include_flow_last_day: bool = True,
+) -> tuple[str, str]:
+    """Seed 26 trading days of clean synthetic mainboard stocks for a target regime."""
+    days = _trading_days(28)
+    td = days[24]
+    next_td = days[25]
+    with eng.begin() as conn:
+        for d in days:
+            conn.execute(text("INSERT INTO si_trade_calendar VALUES (:d, 1)"), {"d": d})
+        # 20 background market stocks + 4 qualified candidates (3 in 电子 to test MAX_PER_INDUSTRY=2, 1 in 医药生物)
+        stocks: list[tuple[str, str, str, bool]] = [
+            ("600101", "强势电子A", "电子", True),
+            ("600102", "强势电子B", "电子", True),
+            ("600103", "强势电子C", "电子", True),
+            ("002201", "稳健医药A", "医药生物", True),
+        ]
+        for i in range(20):
+            stocks.append((f"6005{i:02d}", f"普通股{i}", "机械设备" if i % 2 == 0 else "基础化工", False))
+
+        for sc, nm, ind, _ in stocks:
+            conn.execute(
+                text("INSERT INTO sm_stock_snapshot VALUES (:c,:n,:ind,10,10,10,0,3e8,3.0,20,1e10,0)"),
+                {"c": sc, "n": nm, "ind": ind},
+            )
+
+        for idx, d in enumerate(days[:25]):
+            for rank_i, (sc, nm, ind, is_cand) in enumerate(stocks):
+                if mode == "icepoint":
+                    if idx < 23:
+                        pct = 0.4 if not is_cand else 0.3
+                    elif idx == 23:
+                        pct = -1.5 if not is_cand else 0.2
+                    else:  # target icepoint day: 20/24 down (up=16.7% < 22%), 4 candidates resilient!
+                        pct = 2.5 if is_cand else -2.8
+                elif mode == "routine":
+                    pct = 0.35 if idx < 24 else (2.2 if is_cand else 0.4)
+                else:  # crash_lock: steep 10-day drop <= -8%
+                    pct = 0.2 if idx < 14 else -1.2
+
+                # Geometric price path
+                if idx == 0:
+                    pre = 10.0
+                else:
+                    pre = conn.execute(
+                        text("SELECT close FROM sm_stock_kline WHERE stock_code=:c AND trade_date=:d"),
+                        {"c": sc, "d": days[idx - 1]},
+                    ).scalar()
+                cl = round(float(pre) * (1.0 + pct / 100.0), 4)
+                amt = (3.5e8 if is_cand else 2.2e8) * (0.85 if (mode == "icepoint" and idx == 24 and not is_cand) else 1.0)
+                conn.execute(
+                    text("INSERT INTO sm_stock_kline VALUES (:c,:d,1,0,:op,:hi,:lo,:cl,:pre,:pct,1000000,:amt)"),
+                    {"c": sc, "d": d, "op": pre, "hi": max(pre, cl), "lo": min(pre, cl), "cl": cl, "pre": pre, "pct": pct, "amt": amt},
+                )
+                if idx < 24 or include_flow_last_day:
+                    # Candidates have positive 5-day & daily inflow; distinct magnitudes for deterministic ranking
+                    flow = (3.0e7 - rank_i * 2.0e6) if is_cand else -1.0e7
+                    conn.execute(
+                        text("INSERT INTO sm_stock_capital_flow_daily VALUES (:c,:d,:f,0,0,0,0)"),
+                        {"c": sc, "d": d, "f": flow},
+                    )
+    return td, next_td
+
+
+def test_flow_coverage_gate_and_immutable_audit_log():
+    # Full-market scale strictly requires >= 5000 rows & >= 90% coverage
+    ok_low, req_low = flow_coverage_sufficient(4999, 5100, min_flow=MIN_FLOW_COVERAGE)
+    assert ok_low is False and req_low == MIN_FLOW_COVERAGE
+    ok_hi, _ = flow_coverage_sufficient(5020, 5100, min_flow=MIN_FLOW_COVERAGE)
+    assert ok_hi is True
+
+    # Missing flow on target day returns WAITING_DATA and blocks selection
+    eng = _make_db()
+    td, _ = _seed_market(eng, mode="routine", include_flow_last_day=False)
+    plan = build_post_close_plan(eng, td)
+    assert plan["status"] == "WAITING_DATA"
+    assert "资金流" in plan["reason"]
+
+    # Immutable first-capture audit log detects late backfill revision
+    sample = [{"stock_code": "600101", "main_net_inflow": 3.0e7, "cf5": 1.2e8}]
+    a1 = record_flow_audit_snapshot(
+        eng, trade_date=td, flow_coverage_count=5050, flow_fingerprint="sha_initial_1",
+        sample_flows=sample, captured_at=f"{td} 18:15:00",
+    )
+    assert a1["revised_after_first_capture"] is False
+    assert a1["first_capture"]["flow_fingerprint"] == "sha_initial_1"
+
+    a2 = record_flow_audit_snapshot(
+        eng, trade_date=td, flow_coverage_count=5050, flow_fingerprint="sha_initial_1",
+        sample_flows=sample, captured_at=f"{td} 20:00:00",
+    )
+    assert a2["revised_after_first_capture"] is False
+
+    a3 = record_flow_audit_snapshot(
+        eng, trade_date=td, flow_coverage_count=5080, flow_fingerprint="sha_backfilled_2",
+        sample_flows=sample, captured_at=f"{td} 23:10:00",
+    )
+    assert a3["revised_after_first_capture"] is True
+    assert a3["first_capture"]["flow_fingerprint"] == "sha_initial_1"
+    assert a3["latest_capture"]["flow_fingerprint"] == "sha_backfilled_2"
+    persisted = _kv_read(eng, FLOW_AUDIT_KEY)
+    assert persisted["by_date"][td]["revised_after_first_capture"] is True
+
+
+def test_verified_icepoint_routine_crash_lock_industry_cap_and_radar():
+    # 1. Icepoint day: main wallet (50% / 4 slots), MAX_PER_INDUSTRY=2 caps 电子 at 2 + keeps 医药生物
+    eng_ice = _make_db()
+    td_ice, _ = _seed_market(eng_ice, mode="icepoint", include_flow_last_day=True)
+    plan_ice = build_post_close_plan(eng_ice, td_ice)
+    assert plan_ice["status"] == "READY"
+    assert plan_ice["market"]["icepoint_on"] is True
+    ice_picks = plan_ice["candidates"]["icepoint"]
+    assert len(ice_picks) == 3  # 2 from 电子 (capped from 3) + 1 from 医药生物
+    assert sum(1 for x in ice_picks if x["industry"] == "电子") == MAX_PER_INDUSTRY
+
+    # 100k operation card math
+    vp = build_operation_plan(ice_picks[0], signal_date=td_ice, buy_date="2026-12-07", sell_date="2026-12-08", rank=1)
+    assert vp["wallet"] == "main"
+    assert vp["shares"] % 100 == 0 and vp["shares"] > 0
+    assert vp["limit_price"] == round(ice_picks[0]["close"] * 1.04 - 0.005, 2)
+    assert vp["stop_price"] == round(ice_picks[0]["close"] * 0.93, 2)
+    assert vp["max_loss_yuan"] > 0
+
+    # 2. Routine day (idx >= MA20): routine wallet (20% / 2 slots, stop 0.935), MAX_PER_INDUSTRY=2
+    eng_rt = _make_db()
+    td_rt, _ = _seed_market(eng_rt, mode="routine", include_flow_last_day=True)
+    plan_rt = build_post_close_plan(eng_rt, td_rt)
+    assert plan_rt["status"] == "READY"
+    rt_picks = plan_rt["candidates"]["routine"]
+    assert len(rt_picks) == 3  # 2 from 电子 + 1 from 医药生物
+    assert sum(1 for x in rt_picks if x["industry"] == "电子") == MAX_PER_INDUSTRY
+    vp_rt = build_operation_plan(rt_picks[0], signal_date=td_rt, buy_date="2026-12-07", sell_date="2026-12-08", rank=1)
+    assert vp_rt["wallet"] == "routine"
+    assert vp_rt["weight_pct"] == 10.0
+    assert vp_rt["stop_price"] == round(rt_picks[0]["close"] * 0.935, 2)
+
+    # 3. Crash lock (ret10 <= -8%): zero picks across all strategies
+    eng_cr = _make_db()
+    td_cr, _ = _seed_market(eng_cr, mode="crash_lock", include_flow_last_day=True)
+    plan_cr = build_post_close_plan(eng_cr, td_cr)
+    assert plan_cr["status"] == "READY"
+    assert plan_cr["market"]["crash_lock"] is True
+    assert plan_cr["candidates"]["icepoint"] == []
+    assert plan_cr["candidates"]["routine"] == []
+
+    # 4. Observation-only mainline radar: displays sector clusters with ZERO buy/sell price fields
+    df_radar = pd.DataFrame([
+        {"name": f"算力大票{i}", "industry": "通信", "amt5": 3.0e9, "close": 50.0, "ma5": 48.0, "ma20": 45.0, "ma60": 40.0, "ret20": 24.0, "dist_hi20": -2.0}
+        for i in range(4)
+    ])
+    radar = compute_mainline_radar(df_radar, mkt_ret20=2.0)
+    assert radar["active"] is True
+    assert radar["sectors"][0]["industry"] == "通信"
+    assert radar["sectors"][0]["core_count"] == 4
+    for sec in radar["sectors"]:
+        for forbidden in ("entry_price", "limit_price", "stop_price", "buy_instruction"):
+            assert forbidden not in sec
+
+
+def test_premarket_waiting_rebuild_overseas_missing_and_bearish_filter(monkeypatch):
+    eng = _make_db()
+    td, exec_d = _seed_market(eng, mode="routine", include_flow_last_day=False)
+    truth = {"status": "READY", "trade_date": td, "truth_hash": "th_wait", "sentiment": {"cycle": "START", "label": "修复"}}
+
+    # 18:15 build returns WAITING_DATA because flow was missing
+    w_pool = build_four_lane_pool(eng, truth, trade_date=td, persist=True, force=True)
+    assert w_pool["status"] == "WAITING_DATA"
+
+    # Later that night, capital flow finishes writing
+    with eng.begin() as conn:
+        for i, sc in enumerate(("600101", "600102", "600103", "002201")):
+            conn.execute(
+                text("INSERT INTO sm_stock_capital_flow_daily VALUES (:c,:d,:f,0,0,0,0)"),
+                {"c": sc, "d": td, "f": 3.0e7 - i * 2.0e6},
+            )
+        for i in range(20):
+            conn.execute(
+                text("INSERT INTO sm_stock_capital_flow_daily VALUES (:c,:d,-10000000,0,0,0,0)"),
+                {"c": f"6005{i:02d}", "d": td},
+            )
+
+    monkeypatch.setattr(
+        "biz.analysis.premarket_recommend_refresh.load_market_truth",
+        lambda _e, trade_date=None, auto_build=True: dict(truth),
+    )
+    monkeypatch.setattr(
+        "biz.analysis.premarket_recommend_refresh._now_shanghai",
+        lambda: datetime.fromisoformat(f"{exec_d} 08:30:00"),
+    )
+    monkeypatch.setattr(
+        "server.engine.solo_risk_guard.evaluate_external_market_gate",
+        lambda conn: {"label": "外盘缺失", "anti_nuclear": False, "items": []},
+    )
+
+    # Case A: Overseas missing -> rebuilds post_close AND explicitly reports overseas_status=MISSING
+    res_miss = refresh_premarket_recommend_pool(eng, execution_date=exec_d, cutoff_time="08:30:00", persist=True)
+    assert res_miss["status"] == "OK"
+    assert res_miss["overseas_status"] == "MISSING"
+    assert "外盘" in res_miss["overseas_note"] and "不可用" in res_miss["overseas_note"]
+    assert len(res_miss["items"]) == 3  # Rebuilt from completed capital flow!
+
+    # Case B: Overseas semiconductor plunge (-3.2%) -> excludes 电子 picks with 外盘大跌避雷
+    with eng.begin() as conn:
+        conn.execute(
+            text("""
+                INSERT INTO st_external_market_context
+                (context_date, captured_at, source, symbol, display_name, price, change_pct, availability)
+                VALUES (:d, :cap, 'yahoo', 'us_semiconductor', '美股半导体ETF', 240.0, -3.2, 'available')
+            """),
+            {"d": exec_d, "cap": f"{exec_d} 08:15:00"},
+        )
+    res_bear = refresh_premarket_recommend_pool(eng, execution_date=exec_d, cutoff_time="08:30:00", persist=True)
+    assert res_bear["status"] == "OK"
+    assert res_bear["overseas_status"] == "READY"
+    kept_inds = {x["industry"] for x in res_bear["items"]}
+    assert "电子" not in kept_inds
+    assert "医药生物" in kept_inds
+    assert any("外盘大跌避雷" in " ".join(r.get("premarket_reasons") or []) for r in res_bear["removed_items"])
+
+
+def test_auction_gate_resizes_100k_plan_and_blocks_extreme_gaps():
+    eng = _make_db()
+    vp_base = build_operation_plan(
+        {"strategy_key": "icepoint", "close": 10.0},
+        signal_date="2026-12-23", buy_date="2026-12-24", sell_date="2026-12-25", rank=1,
+    )
+    pool_doc = {
+        "schema": POOL_SCHEMA,
+        "status": "READY",
+        "trade_date": "2026-12-23",
+        "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
+        "flat_items": [
+            {"stock_code": "600101", "stock_name": "正常高开", "lane": "short_term", "close": 10.0, "verified_plan": dict(vp_base)},
+            {"stock_code": "600102", "stock_name": "高开追高作废", "lane": "short_term", "close": 10.0, "verified_plan": dict(vp_base)},
+            {"stock_code": "600103", "stock_name": "低开破位作废", "lane": "short_term", "close": 10.0, "verified_plan": dict(vp_base)},
+        ],
+    }
+    confirmed = confirm_auction_pool(
+        eng,
+        pool_doc,
+        quotes_by_code={
+            "600101": {"open": 10.15, "pre_close": 10.0},  # +1.5% -> PASS
+            "600102": {"open": 10.42, "pre_close": 10.0},  # +4.2% -> INVALIDATED
+            "600103": {"open": 9.60, "pre_close": 10.0},   # -4.0% -> INVALIDATED
+        },
+        persist=False,
+    )
+    by_code = {x["stock_code"]: x for x in confirmed["flat_items"]}
+    assert by_code["600101"]["auction_status"] == "EXECUTABLE"
+    assert by_code["600101"]["verified_plan"]["stop_price"] == round(10.15 * 0.93, 2)
+    assert by_code["600102"]["auction_status"] == "INVALIDATED"
+    assert by_code["600103"]["auction_status"] == "INVALIDATED"
+
+
+def test_isolated_dual_wallet_paper_ledger_2day_exit_and_validation_gate():
+    assert UNIFIED_SIGNAL_AUTO_ORDER_FROZEN is True
+    eng = _make_db()
+    with eng.begin() as conn:
+        for d, c1, c2, c3 in [
+            ("2026-12-24", 10.10, 10.20, 10.05),  # Day 1 close (T+1 hold, MUST NOT exit)
+            ("2026-12-25", 9.10, 10.80, 10.50),   # Day 2 close: 600101 hits stop (-9.9%), 600102 & 002201 exit TIME_EXIT_2D
+        ]:
+            for sc, cl in (("600101", c1), ("600102", c2), ("600103", c2), ("002201", c3)):
+                conn.execute(
+                    text("INSERT INTO sm_stock_kline VALUES (:c,:d,1,0,:cl,:cl,:cl,:cl,:cl,0,100000,1e8)"),
+                    {"c": sc, "d": d, "cl": cl},
+                )
+
+    pool_auc = {
+        "trade_date": "2026-12-23",
+        "execution_date": "2026-12-24",
+        "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
+        "flat_items": [
+            # 3 main-wallet picks in 电子 -> MAX_PER_INDUSTRY=2 must skip 600103
+            {"stock_code": "600101", "stock_name": "主战A", "industry": "电子", "lane": "short_term", "wallet": "main", "strategy_key": "icepoint", "close": 10.0, "auction_open": 10.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "main", "strategy_key": "icepoint", "stop_price": 9.30}},
+            {"stock_code": "600102", "stock_name": "主战B", "industry": "电子", "lane": "short_term", "wallet": "main", "strategy_key": "icepoint", "close": 10.0, "auction_open": 10.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "main", "strategy_key": "icepoint", "stop_price": 9.30}},
+            {"stock_code": "600103", "stock_name": "主战C同业拦截", "industry": "电子", "lane": "short_term", "wallet": "main", "strategy_key": "icepoint", "close": 10.0, "auction_open": 10.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "main", "strategy_key": "icepoint", "stop_price": 9.30}},
+            # 1 routine-wallet pick in 医药生物 -> uses isolated 10% (1万) slot
+            {"stock_code": "002201", "stock_name": "手感A", "industry": "医药生物", "lane": "short_term", "wallet": "routine", "strategy_key": "routine", "close": 10.0, "auction_open": 10.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "routine", "strategy_key": "routine", "stop_price": 9.35}},
+        ],
+    }
+    caps_ver = {"effective_position_cap_pct": 70, "effective_single_cap_pct": 12.5}
+    s_auc = sync_unified_paper_ledger(
+        eng,
+        market_truth={"trade_date": "2026-12-23", "applicable_trade_date": "2026-12-24"},
+        action_pool=pool_auc,
+        effective_caps=caps_ver,
+        mode="auction",
+    )
+    open_codes = {p["stock_code"] for p in s_auc["open_positions"]}
+    assert open_codes == {"600101", "600102", "002201"}
+    assert "600103" not in open_codes  # Industry cap <= 2 enforced!
+    assert sum(1 for p in s_auc["open_positions"] if p.get("wallet") == "main") == 2
+    assert sum(1 for p in s_auc["open_positions"] if p.get("wallet") == "routine") == 1
+    assert 20.0 <= s_auc["wallet_usage"]["main_pct"] <= 30.0
+    assert 8.0 <= s_auc["wallet_usage"]["routine_pct"] <= 12.0
+    assert s_auc["verified_validation_target_days"] == 20
+
+    # Day 1 18:15 review: T+1 hold, MUST NOT close any position
+    s_d1 = sync_unified_paper_ledger(
+        eng,
+        market_truth={"trade_date": "2026-12-24", "applicable_trade_date": "2026-12-25"},
+        action_pool={"trade_date": "2026-12-24", "verified_strategy_version": VERIFIED_STRATEGY_VERSION, "flat_items": []},
+        effective_caps=caps_ver,
+        mode="review",
+    )
+    assert s_d1["open_positions_count"] == 3
+    assert s_d1["closed_trades_count"] == 0
+    assert s_d1["verified_validation_days"] == 1
+
+    # Day 2 18:15 review: exits 600101 on STOP_LOSS_CLOSE and 600102/002201 on TIME_EXIT_2D
+    s_d2 = sync_unified_paper_ledger(
+        eng,
+        market_truth={"trade_date": "2026-12-25", "applicable_trade_date": "2026-12-28"},
+        action_pool={"trade_date": "2026-12-25", "verified_strategy_version": VERIFIED_STRATEGY_VERSION, "flat_items": []},
+        effective_caps=caps_ver,
+        mode="review",
+    )
+    assert s_d2["open_positions_count"] == 0
+    assert s_d2["closed_trades_count"] == 3
+    reasons = {t["stock_code"]: t["exit_reason"] for t in s_d2["recent_closed_trades"]}
+    assert reasons["600101"] == "STOP_LOSS_CLOSE"
+    assert reasons["600102"] == "TIME_EXIT_2D"
+    assert reasons["002201"] == "TIME_EXIT_2D"
+    assert s_d2["verified_validation_days"] == 2
+
+
+def test_auto_weight_evolution_frozen_and_premarket_external_retry(monkeypatch):
+    # 1. Auto weight evolution is strictly frozen at 1.0x
+    assert AUTO_WEIGHT_EVOLUTION_FROZEN is True
+    eng = _make_db()
+    assert all(v == 1.0 for v in get_active_lane_weights(eng).values())
+    evo = evaluate_and_evolve_daily(eng, trade_date="2026-12-25", persist=False)
+    assert evo["auto_weight_evolution_frozen"] is True
+    assert all(v == 1.0 for v in evo["lane_weights"].values())
+
+    # 2. Premarket external capture retries transient source drop up to 3 attempts
+    from tools import refresh_external_market_context as ext_mod
+    from biz.market_context import external_market as ext_pkg
+    from biz.market_context.external_market import EXTERNAL_MARKET_SYMBOLS
+
+    with eng.begin() as conn:
+        conn.execute(text("INSERT INTO si_trade_calendar VALUES ('2026-12-28', 1)"))
+    monkeypatch.setattr(ext_mod, "time", type("T", (), {"sleep": staticmethod(lambda _s: None)}))
+    monkeypatch.setattr(ext_pkg, "ensure_external_market_table", lambda _e: None)
+    ts = iter([
+        datetime(2026, 12, 28, 8, 15, 0),   # started
+        datetime(2026, 12, 28, 8, 15, 3),   # sleep guard after try 0
+        datetime(2026, 12, 28, 8, 15, 7),   # try 1 now_try
+        datetime(2026, 12, 28, 8, 15, 9),   # observed_at
+        datetime(2026, 12, 28, 8, 15, 10),  # stored_at
+    ])
+    monkeypatch.setattr(ext_mod, "_now_shanghai", lambda: next(ts))
+    missing = [sym for sym, _ in EXTERNAL_MARKET_SYMBOLS if sym != "us_semiconductor"]
+
+    calls = {"n": 0}
+    def flaky_fetch(*, as_of):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise TimeoutError("transient network drop")
+        return {
+            "snapshot_id": "retry-snap-1",
+            "context_date": as_of.date().isoformat(),
+            "captured_at": as_of,
+            "items": [
+                {
+                    "symbol": "us_semiconductor", "display_name": "美股半导体ETF",
+                    "source": "yahoo", "price": 260.0, "change_pct": 2.4,
+                    "previous_close": 253.9, "market_time": "2026-12-28T05:00:00",
+                    "availability": "available",
+                },
+                *[{"symbol": s, "source": "external.unavailable", "availability": "missing"} for s in missing],
+            ],
+            "external_market_data_quality": "WATCH",
+            "external_market_status": "SUPPORT",
+            "external_market_score": 60.0,
+            "available_count": 1,
+            "expected_count": len(EXTERNAL_MARKET_SYMBOLS),
+            "missing_symbols": missing,
+            "source_warnings": [],
+            "acquisition_status": "PARTIAL",
+        }
+
+    monkeypatch.setattr(ext_mod, "fetch_external_market_snapshot", flaky_fetch)
+    receipt = ext_mod._capture_premarket_external_snapshot(eng)
+    assert calls["n"] == 2
+    assert receipt["status"] == "COMPLETE"
+    assert receipt["automatic_real_order_submission"] is False

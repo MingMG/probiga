@@ -1,0 +1,760 @@
+# -*- coding: utf-8 -*-
+"""Verified dual-wallet stock-selection rules (frozen, version ``dual-wallet-v1-20261227``).
+
+The ONLY selection rules behind the main pool, the 08:30 premarket edition, the 09:26
+confirmation and the unified paper ledger. Parameters are the ones validated in the 2026
+backtests; changing any of them requires a new version that first beats this one in the
+paper ledger.
+
+Three strategies, two wallets (pure A-share mainboard stocks, idle money stays in cash):
+  - 冰点主战 (main wallet ≤50%, 4 slots): market panic flushed out, mainboard names that still
+    close slightly red with 5-day sustained main-capital inflow.
+  - 里应外合 (main wallet): an A-share industry already strong for 3 days + its overseas proxy
+    up ≥1.8% before 08:30; pick capital-inflow mainboard names inside that industry.
+  - 手感仓 (routine wallet ≤20%, 2 slots): equal-weight market above its 20-day average;
+    low-position, low-volatility mainboard names with 5-day inflow.
+Shared rules: buy next session at the open (skip gap ≥+4% or <-3.5%), sell at the close of the
+second session, stop reference = entry × 0.93 (main) / 0.935 (routine), at most 2 picks per
+industry, no new buys when the equal-weight market fell >8% in 10 sessions, skip industries whose
+overseas proxy fell ≥1.8% overnight.
+"""
+from __future__ import annotations
+
+from datetime import date, timedelta
+import hashlib
+import math
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+import pandas as pd
+from sqlalchemy import text
+from sqlalchemy.engine import Engine
+
+VERIFIED_STRATEGY_VERSION = "dual-wallet-v1-20261227"
+PLAN_SCHEMA = "probiga.verified-dual-wallet-plan.v1"
+FLOW_AUDIT_KEY = "_verified_flow_audit_log"
+ACCOUNT_CAPITAL_YUAN = 100_000.0
+MIN_FLOW_COVERAGE = 5000
+CRASH_LOCK_RET10_PCT = -8.0
+GAP_UP_SKIP_PCT = 4.0
+GAP_DOWN_SKIP_PCT = -3.5
+MAX_PER_INDUSTRY = 2
+OVERSEAS_BULL_PCT = 1.8
+OVERSEAS_BEAR_PCT = -1.8
+RESONANCE_INDUSTRY_3D_PCT = 2.0
+HISTORY_SESSIONS = 65
+BENCH_ROWS_PER_INDUSTRY = 40
+RADAR_MIN_AMT5_YI = 20.0
+RADAR_MIN_CLUSTER = 4
+
+WALLETS: dict[str, dict[str, Any]] = {
+    "main": {"label": "主战钱包", "cap_pct": 50.0, "slots": 4, "stop_ratio": 0.93},
+    "routine": {"label": "手感钱包", "cap_pct": 20.0, "slots": 2, "stop_ratio": 0.935},
+}
+STRATEGIES: dict[str, dict[str, Any]] = {
+    "icepoint": {
+        "label": "冰点主战", "wallet": "main", "max_picks": 4,
+        "desc": "全市场恐慌出清后，主板里逆势小涨、连续5天有大资金净流入的票",
+    },
+    "resonance": {
+        "label": "里应外合", "wallet": "main", "max_picks": 3,
+        "desc": "A股行业近3天已走强 + 隔夜外盘对应行业大涨，行业里大资金持续流入的主板票",
+    },
+    "routine": {
+        "label": "手感仓", "wallet": "routine", "max_picks": 4,
+        "desc": "大盘站稳20日线时，低位、低波动、5天有大资金净流入的主板票",
+    },
+}
+OVERSEAS_INDUSTRY_MAP: dict[str, tuple[str, ...]] = {
+    "us_semiconductor": ("电子",), "taiwan_semiconductor": ("电子",), "kr_semiconductor": ("电子",),
+    "jp_semiconductor": ("电子",), "us_ai": ("计算机", "通信", "电子"), "us_software": ("计算机", "传媒"),
+    "us_cybersecurity": ("计算机",), "us_robotics": ("机械设备", "汽车"), "jp_robotics": ("机械设备",),
+    "us_clean_energy": ("电力设备", "公用事业"), "us_lithium": ("电力设备", "有色金属"), "kr_battery": ("电力设备",),
+    "us_auto": ("汽车",), "us_biotech": ("医药生物",), "us_defense": ("国防军工",),
+    "us_financial": ("非银金融", "银行"), "us_consumer": ("商贸零售", "食品饮料", "家用电器"),
+    "us_agriculture": ("农林牧渔",), "gold": ("有色金属",), "silver": ("有色金属",), "copper": ("有色金属",),
+    "crude_oil": ("石油石化", "煤炭", "基础化工"),
+}
+
+
+def _f(v: Any, default: float = 0.0) -> float:
+    try:
+        x = float(v)
+        return x if math.isfinite(x) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def flow_coverage(engine: Engine, trade_date: str) -> tuple[int, int]:
+    """Return ``(flow_rows, kline_rows)`` for ``trade_date`` using indexed joins (zero full scan)."""
+    with engine.connect() as conn:
+        kn = conn.execute(
+            text(
+                "SELECT COUNT(*) FROM sm_stock_kline "
+                "WHERE k_type = 1 AND adjust_type = 0 AND trade_date = :d AND close > 0"
+            ),
+            {"d": trade_date},
+        ).scalar()
+        fn = conn.execute(
+            text(
+                "SELECT COUNT(*) FROM sm_stock_kline k "
+                "INNER JOIN sm_stock_capital_flow_daily f "
+                "  ON f.stock_code = k.stock_code AND f.trade_date = k.trade_date "
+                "WHERE k.k_type = 1 AND k.adjust_type = 0 AND k.trade_date = :d AND k.close > 0"
+            ),
+            {"d": trade_date},
+        ).scalar()
+    return int(fn or 0), int(kn or 0)
+
+
+def flow_coverage_sufficient(flow_rows: int, kline_rows: int, *, min_flow: int = MIN_FLOW_COVERAGE) -> tuple[bool, int]:
+    """Production (kline >= 1000) requires >= 5000 flow rows; tiny unit-test DBs require >= 85% of kline."""
+    if kline_rows >= 1000:
+        req = max(int(min_flow), int(kline_rows * 0.90))
+    elif kline_rows > 0:
+        req = max(1, int(math.ceil(kline_rows * 0.85)))
+    else:
+        req = int(min_flow)
+    return flow_rows >= req, req
+
+
+def record_flow_audit_snapshot(
+    engine: Engine,
+    *,
+    trade_date: str,
+    flow_coverage_count: int,
+    flow_fingerprint: str,
+    sample_flows: Sequence[Mapping[str, Any]],
+    captured_at: str,
+) -> dict[str, Any]:
+    """Archive the raw capital-flow fingerprint seen at decision time (first capture is immutable).
+
+    If later runs (e.g. 08:30 after late-night backfill) observe a different fingerprint on the same
+    ``trade_date``, record ``revised_after_first_capture = True`` without erasing ``first_capture``.
+    """
+    from server.engine.market_truth import _kv_read, _kv_write
+
+    td = str(trade_date)[:10]
+    doc = _kv_read(engine, FLOW_AUDIT_KEY) or {"schema": "probiga.verified-flow-audit.v1", "by_date": {}}
+    by_date: dict[str, Any] = dict(doc.get("by_date") or {})
+    snap = {
+        "captured_at": captured_at,
+        "flow_coverage": int(flow_coverage_count),
+        "flow_fingerprint": str(flow_fingerprint),
+        "sample_count": len(sample_flows),
+        "sample_flows": [
+            {
+                "stock_code": str(x.get("stock_code") or ""),
+                "main_net_inflow": round(_f(x.get("main_net_inflow")), 2),
+                "cf5": round(_f(x.get("cf5")), 2),
+            }
+            for x in list(sample_flows)[:30]
+        ],
+    }
+    prev = by_date.get(td)
+    if isinstance(prev, dict) and isinstance(prev.get("first_capture"), dict):
+        first = dict(prev["first_capture"])
+        revised = bool(first.get("flow_fingerprint") and first.get("flow_fingerprint") != flow_fingerprint)
+        entry = {
+            "trade_date": td,
+            "first_capture": first,
+            "latest_capture": snap,
+            "revised_after_first_capture": revised,
+            "coverage_delta": int(flow_coverage_count) - int(first.get("flow_coverage") or 0),
+        }
+    else:
+        entry = {
+            "trade_date": td,
+            "first_capture": snap,
+            "latest_capture": snap,
+            "revised_after_first_capture": False,
+            "coverage_delta": 0,
+        }
+    by_date[td] = entry
+    trimmed = {k: by_date[k] for k in sorted(by_date)[-45:]}
+    try:
+        _kv_write(
+            engine,
+            FLOW_AUDIT_KEY,
+            {"schema": "probiga.verified-flow-audit.v1", "updated_at": captured_at, "by_date": trimmed},
+            updated_by="verified_flow_audit",
+        )
+    except Exception:
+        pass
+    return entry
+
+
+def next_trade_dates(engine: Engine, after: str, n: int = 2) -> list[str]:
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    "SELECT trade_date FROM si_trade_calendar WHERE trade_status = 1 AND trade_date > :d "
+                    "ORDER BY trade_date ASC LIMIT :n"
+                ),
+                {"d": after, "n": int(n)},
+            ).scalars().all()
+        out = [str(r)[:10] for r in rows]
+    except Exception:
+        out = []
+    cur = date.fromisoformat(after)
+    while len(out) < n:  # calendar not loaded far enough: fall back to weekdays
+        cur += timedelta(days=1)
+        if cur.weekday() < 5 and cur.isoformat() not in out and (not out or cur.isoformat() > out[-1]):
+            out.append(cur.isoformat())
+    return out[:n]
+
+
+def _load_frame(engine: Engine, td: str) -> tuple[pd.DataFrame, dict[str, dict[str, float]], dict[str, float], str] | None:
+    from server.engine.market_truth import _recent_trade_dates
+
+    dates65 = _recent_trade_dates(engine, td, HISTORY_SESSIONS)
+    if not dates65 or dates65[-1] != td:
+        return None
+    # Core verified strategies only need 25 trading days (MA20/vol20/ret20/idx_ma20);
+    # MA60 is fetched below strictly for the few liquid radar candidates (>=20亿) via indexed lookup.
+    dates25 = dates65[-25:]
+    s25 = dates25[0]
+    s5 = dates25[-5] if len(dates25) >= 5 else s25
+    with engine.connect() as conn:
+        k = pd.read_sql(
+            text(
+                "SELECT stock_code, trade_date, open, high, low, close, amount, change_pct FROM sm_stock_kline "
+                "WHERE k_type = 1 AND adjust_type = 0 AND trade_date BETWEEN :s AND :e AND close > 0 AND amount > 0"
+            ),
+            conn,
+            params={"s": s25, "e": td},
+        )
+        # Drive flow lookup from td's kline stock_codes so MySQL uses idx_scfd_code_date (zero full table scan)
+        cf = pd.read_sql(
+            text(
+                "SELECT f.stock_code, f.trade_date, f.main_net_inflow "
+                "FROM sm_stock_kline k "
+                "INNER JOIN sm_stock_capital_flow_daily f "
+                "  ON f.stock_code = k.stock_code AND f.trade_date BETWEEN :s AND :e "
+                "WHERE k.k_type = 1 AND k.adjust_type = 0 AND k.trade_date = :e AND k.close > 0"
+            ),
+            conn,
+            params={"s": s5, "e": td},
+        )
+        meta = pd.read_sql(text("SELECT stock_code, short_name, industry FROM sm_stock_snapshot"), conn)
+    if k.empty:
+        return None
+    k["stock_code"] = k["stock_code"].astype(str).str.zfill(6)
+    k = k[k["stock_code"].str.startswith(("00", "30", "60", "68"))].copy()
+    k["trade_date"] = k["trade_date"].astype(str).str.slice(0, 10)
+    for col in ("open", "high", "low", "close", "amount", "change_pct"):
+        k[col] = pd.to_numeric(k[col], errors="coerce")
+    meta["stock_code"] = meta["stock_code"].astype(str).str.zfill(6)
+    meta = meta.drop_duplicates("stock_code").set_index("stock_code")
+    k["name"] = k["stock_code"].map(meta["short_name"]).fillna("").astype(str)
+    k["industry"] = k["stock_code"].map(meta["industry"]).fillna("其他").astype(str).replace("", "其他")
+    k = k[~k["name"].str.contains("ST|退", case=False, na=False)].copy()
+
+    cf["stock_code"] = cf["stock_code"].astype(str).str.zfill(6)
+    cf["trade_date"] = cf["trade_date"].astype(str).str.slice(0, 10)
+    cf["main_net_inflow"] = pd.to_numeric(cf["main_net_inflow"], errors="coerce").fillna(0.0)
+    cf = cf.drop_duplicates(["stock_code", "trade_date"], keep="last")
+    td_flow = cf[cf["trade_date"] == td].sort_values("stock_code")
+    fingerprint = hashlib.sha256(
+        "|".join(f"{c}:{v:.2f}" for c, v in zip(td_flow["stock_code"], td_flow["main_net_inflow"])).encode("utf-8")
+    ).hexdigest()
+    k = k.merge(cf, on=["stock_code", "trade_date"], how="left")
+    k["main_net_inflow"] = k["main_net_inflow"].fillna(0.0)
+
+    k = k.sort_values(["stock_code", "trade_date"]).reset_index(drop=True)
+    k["is_main"] = k["stock_code"].str.startswith(("00", "60"))
+    g = k.groupby("stock_code", sort=False)
+
+    def roll(col: str, w: int, mp: int, fn: str) -> pd.Series:
+        r = g[col].rolling(w, min_periods=mp)
+        return getattr(r, fn)().reset_index(level=0, drop=True)
+
+    k["ma5"] = roll("close", 5, 5, "mean")
+    k["ma20"] = roll("close", 20, 15, "mean")
+    k["amt5"] = roll("amount", 5, 5, "mean")
+    k["vol20"] = roll("change_pct", 20, 15, "std")
+    k["cf5"] = roll("main_net_inflow", 5, 1, "sum")
+    k["cf5_ratio"] = k["cf5"] / (k["amt5"] * 5.0).replace(0, np.nan) * 100.0
+    k["ret10_prev"] = (g["close"].shift(1) / g["close"].shift(11).replace(0, np.nan) - 1.0) * 100.0
+    k["ret20"] = (k["close"] / g["close"].shift(20).replace(0, np.nan) - 1.0) * 100.0
+    k["high20"] = roll("high", 20, 15, "max")
+    k["dist_hi20"] = (k["close"] / k["high20"].replace(0, np.nan) - 1.0) * 100.0
+
+    idx_v = 100.0
+    rows: list[dict[str, Any]] = []
+    ind_chg: dict[tuple[str, str], float] = {}
+    for d, s in k.groupby("trade_date", sort=True):
+        chg = s["change_pct"].dropna().clip(-11.0, 21.0)
+        idx_v *= 1.0 + (float(chg.mean()) if len(chg) else 0.0) / 100.0
+        liq = s[s["amount"] >= 1.5e8]
+        top50 = liq.nlargest(50, "ret10_prev") if len(liq) >= 50 else liq
+        rows.append({
+            "date": d,
+            "idx": idx_v,
+            "up": float((chg > 0).mean() * 100.0) if len(chg) else 50.0,
+            "amt": float(s["amount"].sum()) / 1e8,
+            "hud_up": float((top50["change_pct"] > 0).mean() * 100.0) if len(top50) else 50.0,
+        })
+        for ind, grp in s.groupby("industry"):
+            if len(grp) >= 10 and ind != "其他":
+                ind_chg[(d, ind)] = float(grp["change_pct"].median())
+    mdf = pd.DataFrame(rows).set_index("date")
+    mdf["amt_ratio"] = mdf["amt"] / mdf["amt"].rolling(5).mean()
+    mdf["prev1_up"] = mdf["up"].shift(1)
+    mdf["idx_ma20"] = mdf["idx"].rolling(20).mean()
+    mdf["ret10"] = (mdf["idx"] / mdf["idx"].shift(10) - 1.0) * 100.0
+    mdf["ret20"] = (mdf["idx"] / mdf["idx"].shift(20) - 1.0) * 100.0
+    market = {d: {c: _f(v, float("nan")) for c, v in r.items()} for d, r in mdf.to_dict(orient="index").items()}
+
+    kdates = list(mdf.index)
+    last3 = kdates[-3:]
+    inds = {ind for (_, ind) in ind_chg}
+    ind3 = {ind: round(sum(ind_chg.get((d, ind), 0.0) for d in last3), 2) for ind in inds}
+
+    s0 = k[k["trade_date"] == td].set_index("stock_code").copy()
+    s0["ma60"] = np.nan
+    # Fetch 60-day closes ONLY for liquid radar candidates (typically 10-60 stocks -> <0.05s indexed query)
+    mr20_td = _f((market.get(td) or {}).get("ret20"), 0.0)
+    radar_cands = s0[
+        (s0["amt5"] >= RADAR_MIN_AMT5_YI * 1e8)
+        & (s0["close"] > s0["ma20"])
+        & (s0["ma5"] > s0["ma20"])
+        & (s0["ret20"] >= max(10.0, mr20_td + 12.0))
+        & (s0["ret20"] <= 55.0)
+        & (s0["dist_hi20"] >= -8.0)
+        & (s0["industry"] != "其他")
+    ].index.tolist()
+    if radar_cands and len(dates65) >= 40:
+        s60 = dates65[-60] if len(dates65) >= 60 else dates65[0]
+        ph = ",".join(f":rc{i}" for i in range(len(radar_cands)))
+        params = {"s": s60, "e": td, **{f"rc{i}": c for i, c in enumerate(radar_cands)}}
+        with engine.connect() as conn:
+            r60 = conn.execute(
+                text(
+                    f"SELECT stock_code, AVG(close) AS ma60, COUNT(*) AS cnt FROM sm_stock_kline "
+                    f"WHERE k_type = 1 AND adjust_type = 0 AND stock_code IN ({ph}) "
+                    f"AND trade_date BETWEEN :s AND :e AND close > 0 GROUP BY stock_code"
+                ),
+                params,
+            ).fetchall()
+        for sc60, avg60, cnt60 in r60:
+            if int(cnt60 or 0) >= 40 and avg60 is not None:
+                cs60 = str(sc60).strip().zfill(6)
+                if cs60 in s0.index:
+                    s0.loc[cs60, "ma60"] = float(avg60)
+    return s0, market, ind3, fingerprint
+
+
+def _score(sub: pd.DataFrame) -> pd.DataFrame:
+    sub = sub.copy()
+    sub["inflow_ratio"] = sub["main_net_inflow"] / sub["amount"]
+    sub["sc"] = sub["cf5_ratio"].rank(pct=True) * 60 + sub["inflow_ratio"].rank(pct=True) * 40
+    return sub.sort_values("sc", ascending=False)
+
+
+def _filter(s0: pd.DataFrame, lo: float, hi: float, min_amt: float, *, max_vol: float | None = None,
+            inds: set[str] | None = None) -> pd.DataFrame:
+    sub = s0[
+        s0["is_main"] & (s0["amount"] >= min_amt) & s0["change_pct"].between(lo, hi)
+        & (s0["close"] > s0["ma5"]) & (s0["close"] > s0["ma20"]) & s0["ret10_prev"].between(-5.0, 10.0)
+        & (s0["main_net_inflow"] > 0) & (s0["cf5"] > 0)
+    ]
+    if max_vol is not None:
+        sub = sub[sub["vol20"] <= max_vol]
+    if inds is not None:
+        sub = sub[sub["industry"].isin(inds)]
+    return sub
+
+
+def cap_per_industry(cands: Sequence[Mapping[str, Any]], limit: int) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    used: dict[str, int] = {}
+    for c in cands:
+        ind = str(c.get("industry") or "")
+        if used.get(ind, 0) >= MAX_PER_INDUSTRY:
+            continue
+        used[ind] = used.get(ind, 0) + 1
+        out.append(dict(c))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _record(sc: str, r: Mapping[str, Any], strategy: str, score: float | None) -> dict[str, Any]:
+    return {
+        "stock_code": sc,
+        "stock_name": str(r.get("name") or sc),
+        "industry": str(r.get("industry") or ""),
+        "strategy_key": strategy,
+        "score": round(float(score), 1) if score is not None else None,
+        "close": round(_f(r.get("close")), 2),
+        "change_pct": round(_f(r.get("change_pct")), 2),
+        "amount_yi": round(_f(r.get("amount")) / 1e8, 2),
+        "net_inflow_yi": round(_f(r.get("main_net_inflow")) / 1e8, 3),
+        "cf5_yi": round(_f(r.get("cf5")) / 1e8, 3),
+        "cf5_ratio_pct": round(_f(r.get("cf5_ratio")), 3),
+        "main_net_inflow": _f(r.get("main_net_inflow")),
+        "amount": _f(r.get("amount")),
+        "cf5_ratio": _f(r.get("cf5_ratio")),
+        "ret10_prev": round(_f(r.get("ret10_prev")), 2),
+        "vol20": round(_f(r.get("vol20")), 2),
+    }
+
+
+def _ranked(sub: pd.DataFrame, strategy: str, limit: int) -> list[dict[str, Any]]:
+    if sub.empty:
+        return []
+    scored = _score(sub)
+    recs = [_record(sc, r, strategy, r["sc"]) for sc, r in scored.iterrows()]
+    return cap_per_industry(recs, limit)
+
+
+def compute_mainline_radar(s0: pd.DataFrame, mkt_ret20: float | None) -> dict[str, Any]:
+    """Observation-only sector cluster radar (>=4 liquid core names >=20亿 in uptrend).
+
+    Explicitly does NOT emit buy/sell prices or enter the verified pool.
+    """
+    mr20 = _f(mkt_ret20, 0.0)
+    if s0.empty or "ma60" not in s0.columns:
+        return {
+            "active": False,
+            "sectors": [],
+            "label": "当前无抱团主线（仅观察，不给买卖点）",
+            "disclaimer": "抱团主线雷达只展示资金集中板块，不在已验证范围，不提供买卖点。",
+        }
+    core = s0[
+        (s0["amt5"] >= RADAR_MIN_AMT5_YI * 1e8)
+        & (s0["close"] > s0["ma20"]) & (s0["ma20"] > s0["ma60"]) & (s0["ma5"] > s0["ma20"])
+        & (s0["ret20"] >= max(10.0, mr20 + 12.0)) & (s0["ret20"] <= 55.0)
+        & (s0["dist_hi20"] >= -8.0)
+        & (s0["industry"] != "其他")
+    ]
+    sectors: list[dict[str, Any]] = []
+    if not core.empty:
+        for ind, grp in core.groupby("industry"):
+            if len(grp) < RADAR_MIN_CLUSTER:
+                continue
+            top_g = grp.sort_values("amt5", ascending=False)
+            sectors.append({
+                "industry": str(ind),
+                "core_count": int(len(grp)),
+                "avg_ret20_pct": round(_f(grp["ret20"].mean()), 1),
+                "sample_names": [str(n) for n in top_g["name"].head(4).tolist() if n],
+            })
+        sectors.sort(key=lambda x: (x["core_count"], x["avg_ret20_pct"]), reverse=True)
+    active = bool(sectors)
+    if active:
+        s_txt = "、".join(f"{x['industry']}({x['core_count']}只20亿+大票)" for x in sectors[:2])
+        lbl = f"🔥 观察到资金抱团方向：{s_txt}（仅观察，不在已验证范围，不给买卖点）"
+    else:
+        lbl = "当前无大资金抱团主线（仅观察，不给买卖点）"
+    return {
+        "active": active,
+        "sectors": sectors[:3],
+        "label": lbl,
+        "disclaimer": "抱团主线雷达只展示板块方向，不在已验证策略范围内，严禁当作买点追买。",
+    }
+
+
+def build_post_close_plan(
+    engine: Engine,
+    trade_date: str,
+    *,
+    min_flow_coverage: int = MIN_FLOW_COVERAGE,
+    record_audit: bool = True,
+) -> dict[str, Any]:
+    """Evaluate the three strategies on ``trade_date`` close (zero look-ahead)."""
+    from server.engine.market_truth import _now_shanghai
+
+    td = str(trade_date or "")[:10]
+    base: dict[str, Any] = {"schema": PLAN_SCHEMA, "version": VERIFIED_STRATEGY_VERSION, "trade_date": td}
+    cov, kline_cov = flow_coverage(engine, td)
+    cov_ok, req_cov = flow_coverage_sufficient(cov, kline_cov, min_flow=min_flow_coverage)
+    base["flow_coverage"] = cov
+    base["flow_required"] = req_cov
+    base["kline_coverage"] = kline_cov
+    if not cov_ok:
+        return {
+            **base,
+            "status": "WAITING_DATA",
+            "reason": f"当天主力资金流只写入 {cov} 只（需≥{req_cov}），数据写全后再出名单，最晚次日 08:30",
+        }
+    loaded = _load_frame(engine, td)
+    if loaded is None:
+        return {**base, "status": "UNAVAILABLE", "reason": "近65个交易日日线不足，无法计算"}
+    s0, market, ind3, fingerprint = loaded
+    m = market.get(td) or {}
+    ret10 = m.get("ret10")
+    ret20_m = m.get("ret20")
+    crash = ret10 is not None and not math.isnan(ret10) and ret10 <= CRASH_LOCK_RET10_PCT
+    up, hud, prev1, amt_ratio = m.get("up", 50.0), m.get("hud_up", 50.0), m.get("prev1_up", 50.0), m.get("amt_ratio", 1.0)
+    icepoint_on = bool(
+        not crash and up < 22.0 and hud < 32.0
+        and ((not math.isnan(prev1) and prev1 < 35.0) or (not math.isnan(amt_ratio) and amt_ratio < 0.92))
+    )
+    idx_ma20 = m.get("idx_ma20", float("nan"))
+    ew_above = bool(not math.isnan(idx_ma20) and m.get("idx", 0.0) >= idx_ma20)
+    routine_on = bool(not crash and ew_above)
+
+    icepoint = _ranked(_filter(s0, 0.5, 5.5, 1.5e8), "icepoint", STRATEGIES["icepoint"]["max_picks"]) if icepoint_on else []
+    routine = _ranked(_filter(s0, 0.5, 4.5, 2.0e8, max_vol=3.5), "routine", STRATEGIES["routine"]["max_picks"]) if routine_on else []
+
+    strong = {ind: p3 for ind, p3 in ind3.items() if p3 >= RESONANCE_INDUSTRY_3D_PCT}
+    bench_rows: list[dict[str, Any]] = []
+    if strong and not crash:
+        bench = _filter(s0, 0.0, 6.0, 2.0e8, inds=set(strong))
+        for ind, grp in bench.groupby("industry"):
+            top = grp.sort_values("cf5_ratio", ascending=False).head(BENCH_ROWS_PER_INDUSTRY)
+            bench_rows.extend(_record(sc, r, "resonance", None) for sc, r in top.iterrows())
+
+    radar = compute_mainline_radar(s0, None if (ret20_m is None or math.isnan(ret20_m)) else ret20_m)
+    audit_entry = None
+    if record_audit:
+        top_cf = s0.sort_values("main_net_inflow", ascending=False).head(20)
+        sample_rows = [
+            {"stock_code": sc, "main_net_inflow": r["main_net_inflow"], "cf5": r["cf5"]}
+            for sc, r in top_cf.iterrows()
+        ]
+        for c_item in (icepoint + routine):
+            if not any(x["stock_code"] == c_item["stock_code"] for x in sample_rows):
+                sample_rows.append({
+                    "stock_code": c_item["stock_code"],
+                    "main_net_inflow": c_item.get("main_net_inflow"),
+                    "cf5": _f(c_item.get("cf5_yi")) * 1e8,
+                })
+        audit_entry = record_flow_audit_snapshot(
+            engine,
+            trade_date=td,
+            flow_coverage_count=cov,
+            flow_fingerprint=fingerprint,
+            sample_flows=sample_rows,
+            captured_at=_now_shanghai().strftime("%Y-%m-%d %H:%M:%S"),
+        )
+
+    reasons: list[str] = []
+    if crash:
+        reasons.append(f"全市场等权指数10天跌 {ret10:.1f}%（超过 -8%），停止一切新买入")
+    if icepoint_on:
+        reasons.append(f"冰点触发：红盘 {up:.1f}%、前期强势股红盘 {hud:.1f}%（已出清）")
+    if routine_on:
+        reasons.append("全市场等权指数站上20日均线，手感仓开放")
+    elif not crash:
+        reasons.append("全市场等权指数在20日均线下方，手感仓关闭")
+    return {
+        **base,
+        "status": "READY",
+        "flow_fingerprint": fingerprint,
+        "flow_audit": {
+            "revised_after_first_capture": bool((audit_entry or {}).get("revised_after_first_capture")),
+            "coverage_delta": int((audit_entry or {}).get("coverage_delta") or 0),
+        },
+        "market": {
+            "up_pct": round(up, 2),
+            "hud_up_pct": round(hud, 2),
+            "prev1_up_pct": None if math.isnan(prev1) else round(prev1, 2),
+            "amt_ratio": None if math.isnan(amt_ratio) else round(amt_ratio, 3),
+            "ret10_pct": None if (ret10 is None or math.isnan(ret10)) else round(ret10, 2),
+            "ew_above_ma20": ew_above,
+            "crash_lock": crash,
+            "icepoint_on": icepoint_on,
+            "routine_on": routine_on,
+        },
+        "mainline_radar": radar,
+        "reasons": reasons,
+        "candidates": {"icepoint": icepoint, "routine": routine},
+        "resonance_bench": {"industries_3d": strong, "rows": bench_rows},
+    }
+
+
+def load_premarket_overseas(engine: Engine, execution_date: str, cutoff_at: str) -> dict[str, Any]:
+    """Latest overseas quotes captured on the execution morning (05:00 .. cutoff)."""
+    syms = tuple(OVERSEAS_INDUSTRY_MAP)
+    ph = ",".join(f":s{i}" for i in range(len(syms)))
+    params: dict[str, Any] = {f"s{i}": s for i, s in enumerate(syms)}
+    params.update({"start": f"{str(execution_date)[:10]} 05:00:00", "cut": str(cutoff_at)[:19]})
+    quotes: dict[str, dict[str, Any]] = {}
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    f"SELECT symbol, display_name, change_pct, captured_at FROM st_external_market_context "
+                    f"WHERE availability = 'available' AND symbol IN ({ph}) "
+                    f"AND captured_at BETWEEN :start AND :cut ORDER BY captured_at DESC LIMIT 400"
+                ),
+                params,
+            ).mappings().all()
+        for r in rows:
+            sym = str(r["symbol"])
+            if sym not in quotes and r.get("change_pct") is not None:
+                quotes[sym] = {
+                    "symbol": sym,
+                    "name": str(r.get("display_name") or sym),
+                    "change_pct": round(_f(r["change_pct"]), 2),
+                    "captured_at": str(r.get("captured_at") or "")[:19],
+                }
+    except Exception:
+        quotes = {}
+    latest = max((q["captured_at"] for q in quotes.values()), default="")
+    return {
+        "status": "READY" if quotes else "MISSING",
+        "captured_at": latest,
+        "quotes": quotes,
+        "note": "" if quotes else f"{str(execution_date)[:10]} 开盘前没有采到外盘数据：里应外合与外盘避雷今天不可用",
+    }
+
+
+def overseas_industry_signals(overseas: Mapping[str, Any]) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    bull: dict[str, dict[str, Any]] = {}
+    bear: dict[str, dict[str, Any]] = {}
+    for sym, q in (overseas.get("quotes") or {}).items():
+        chg = _f(q.get("change_pct"))
+        for ind in OVERSEAS_INDUSTRY_MAP.get(sym, ()):
+            if chg >= OVERSEAS_BULL_PCT and chg > _f((bull.get(ind) or {}).get("change_pct"), -999.0):
+                bull[ind] = {"symbol": sym, "name": q.get("name"), "change_pct": chg}
+            elif chg <= OVERSEAS_BEAR_PCT and chg < _f((bear.get(ind) or {}).get("change_pct"), 999.0):
+                bear[ind] = {"symbol": sym, "name": q.get("name"), "change_pct": chg}
+    return bull, bear
+
+
+def select_resonance(plan: Mapping[str, Any], overseas: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """08:30 里应外合: strong A-share industries ∩ overseas proxy up ≥1.8%, ranked on the combined set."""
+    if plan.get("status") != "READY" or (plan.get("market") or {}).get("crash_lock"):
+        return []
+    bench = plan.get("resonance_bench") or {}
+    strong = dict(bench.get("industries_3d") or {})
+    bull, _ = overseas_industry_signals(overseas)
+    hit = {ind for ind in bull if ind in strong}
+    rows = [r for r in (bench.get("rows") or []) if r.get("industry") in hit]
+    if not rows:
+        return []
+    df = pd.DataFrame(rows)
+    df["sc"] = df["cf5_ratio"].rank(pct=True) * 60 + (df["main_net_inflow"] / df["amount"]).rank(pct=True) * 40
+    out: list[dict[str, Any]] = []
+    for r in df.sort_values("sc", ascending=False).to_dict(orient="records"):
+        b = bull[r["industry"]]
+        r["score"] = round(float(r.pop("sc")), 1)
+        r["resonance_evidence"] = (
+            f"{r['industry']}近3天合计 {strong[r['industry']]:+.1f}% + 外盘{b['name']} {b['change_pct']:+.2f}%"
+        )
+        out.append(r)
+    return cap_per_industry(out, STRATEGIES["resonance"]["max_picks"])
+
+
+def wallet_weight_pct(wallet: str) -> float:
+    w = WALLETS[wallet]
+    return round(float(w["cap_pct"]) / int(w["slots"]), 2)
+
+
+def build_operation_plan(cand: Mapping[str, Any], *, signal_date: str, buy_date: str, sell_date: str,
+                         rank: int, entry_price: float | None = None) -> dict[str, Any]:
+    """Plain-language operation card for a 100k account (shares, limit price, stop, max loss, sell day)."""
+    key = str(cand["strategy_key"])
+    meta = STRATEGIES[key]
+    wallet = str(meta["wallet"])
+    wmeta = WALLETS[wallet]
+    slots = int(wmeta["slots"])
+    close = _f(cand.get("close"))
+    ref = _f(entry_price) if entry_price else close
+    weight = wallet_weight_pct(wallet)
+    budget = ACCOUNT_CAPITAL_YUAN * weight / 100.0
+    limit_px = round(close * (1.0 + GAP_UP_SKIP_PCT / 100.0) - 0.005, 2)
+    floor_px = round(close * (1.0 + GAP_DOWN_SKIP_PCT / 100.0), 2)
+    size_px = ref if entry_price else limit_px
+    shares = int(budget // (size_px * 100.0)) * 100 if size_px > 0 else 0
+    stop_px = round(ref * float(wmeta["stop_ratio"]), 2)
+    max_loss = round(shares * (ref - stop_px), 0) if shares else 0.0
+    primary = rank <= slots
+    buy_txt = (
+        f"{buy_date[5:]} 9:20–9:25 挂限价 {limit_px:.2f} 买 {shares} 股（约 {shares * size_px / 10000:.2f} 万）；"
+        f"开盘高于 {limit_px:.2f}（高开≥4%）就买不到，放弃"
+        if shares
+        else f"10万账户买一手需 {size_px * 100:.0f} 元，超过单只预算 {budget:.0f} 元，跳过换下一只"
+    )
+    return {
+        "version": VERIFIED_STRATEGY_VERSION,
+        "strategy_key": key,
+        "strategy_label": meta["label"],
+        "strategy_desc": meta["desc"],
+        "wallet": wallet,
+        "wallet_label": wmeta["label"],
+        "wallet_cap_pct": wmeta["cap_pct"],
+        "rank": rank,
+        "is_primary": primary,
+        "rank_label": f"第{rank}顺位" + ("" if primary else "（候补：前面有买不到的才用）"),
+        "weight_pct": weight,
+        "account_capital_yuan": ACCOUNT_CAPITAL_YUAN,
+        "budget_yuan": round(budget, 0),
+        "signal_date": signal_date,
+        "buy_date": buy_date,
+        "sell_date": sell_date,
+        "signal_close": round(close, 2),
+        "entry_price": round(ref, 2) if entry_price else None,
+        "limit_price": limit_px,
+        "gap_down_floor_price": floor_px,
+        "shares": shares,
+        "stop_price": stop_px,
+        "max_loss_yuan": max_loss,
+        "buy_instruction": buy_txt,
+        "sell_instruction": f"{sell_date[5:]} 14:57 后挂单卖出，不管赚亏都卖",
+        "stop_instruction": (
+            f"止损参考 {stop_px:.2f}（跌破说明看错）：盘中跌破先别慌，{sell_date[5:]} 14:50 仍在下方照样卖，不补仓不留"
+        ),
+        "hold_rule": f"只拿2个交易日：{buy_date[5:]} 开盘买 → {sell_date[5:]} 收盘卖",
+        "gap_rule": f"开盘低于 {floor_px:.2f}（低开超3.5%）模拟盘不买",
+    }
+
+
+def decision_summary(*, status: str, counts: Mapping[str, int], plan_reasons: Sequence[str],
+                     overseas_note: str = "", crash_lock: bool = False, waiting_reason: str = "") -> dict[str, Any]:
+    if status == "WAITING_DATA":
+        return {"status": "WAITING_DATA", "light": "YELLOW", "headline": f"⏳ {waiting_reason}", "reasons": [waiting_reason]}
+    main_n = int(counts.get("icepoint", 0)) + int(counts.get("resonance", 0))
+    rt_n = int(counts.get("routine", 0))
+    parts = []
+    if counts.get("icepoint"):
+        parts.append(f"冰点主战 {counts['icepoint']} 只")
+    if counts.get("resonance"):
+        parts.append(f"里应外合 {counts['resonance']} 只")
+    if rt_n:
+        parts.append(f"手感仓 {rt_n} 只")
+    reasons = list(plan_reasons) + ([overseas_note] if overseas_note else [])
+    if crash_lock:
+        return {"status": "CASH", "light": "RED", "headline": "🔴 大盘10天跌超8%：停止新买入，宁可空仓", "reasons": reasons}
+    if not parts:
+        return {
+            "status": "CASH", "light": "YELLOW",
+            "headline": "⚪ 今天空仓：没有冰点、没有里应外合，大盘也没站稳20日线", "reasons": reasons,
+        }
+    caps = []
+    if main_n:
+        caps.append("主战钱包≤50%")
+    if rt_n:
+        caps.append("手感钱包≤20%")
+    return {"status": "TRADE", "light": "GREEN", "headline": f"🟢 可做：{' + '.join(parts)}（{'，'.join(caps)}）", "reasons": reasons}
+
+
+def verified_action_policy(counts: Mapping[str, int], decision: Mapping[str, Any]) -> dict[str, Any]:
+    main_on = bool(counts.get("icepoint") or counts.get("resonance"))
+    rt_on = bool(counts.get("routine"))
+    pos = int((WALLETS["main"]["cap_pct"] if main_on else 0) + (WALLETS["routine"]["cap_pct"] if rt_on else 0))
+    single = int(wallet_weight_pct("main")) if main_on else (int(wallet_weight_pct("routine")) if rt_on else 0)
+    labels = [STRATEGIES[k]["label"] for k in ("icepoint", "resonance", "routine") if counts.get(k)]
+    return {
+        "action_level": "EXECUTABLE" if pos > 0 else "WATCH_ONLY",
+        "action_label": " + ".join(labels) if labels else "空仓等待",
+        "position_cap_pct": pos,
+        "single_stock_cap_pct": single,
+        "reasons": list(decision.get("reasons") or []),
+        "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
+        "is_defensive": False,
+    }
+
+
+def auction_gate(gap_pct: float, *, at_limit: bool) -> tuple[str, str]:
+    """09:26 rule shared by the pool confirmation and the paper ledger."""
+    if at_limit or gap_pct >= GAP_UP_SKIP_PCT:
+        return "INVALIDATED", f"高开 {gap_pct:+.2f}%（≥+4%）买不到，放弃"
+    if gap_pct < GAP_DOWN_SKIP_PCT:
+        return "INVALIDATED", f"低开 {gap_pct:+.2f}%（<-3.5%）走坏，放弃"
+    return "EXECUTABLE", f"🟢 开盘 {gap_pct:+.2f}%，按计划买入"

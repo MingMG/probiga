@@ -510,6 +510,17 @@ def _optional_deepseek_playbook_note(
     return ""
 
 
+def _authoritative_policy_and_ext(
+    market_truth: Mapping[str, Any] | None,
+    action_pool: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any], Mapping[str, Any] | None]:
+    mt = market_truth or {}
+    ap = action_pool or {}
+    if ap.get("verified_strategy_version") and isinstance(ap.get("action_policy"), Mapping):
+        return dict(ap["action_policy"]), None
+    return dict(mt.get("action_policy") or ap.get("action_policy") or {}), mt.get("external_gate")
+
+
 def build_daily_playbook_and_postmortem(
     engine: Engine,
     market_truth: Mapping[str, Any],
@@ -525,7 +536,7 @@ def build_daily_playbook_and_postmortem(
     metrics = dict(market_truth.get("metrics") or {})
     facts = dict(market_truth.get("style_switch_facts") or {})
     sent = dict(market_truth.get("sentiment") or {})
-    pol = dict(market_truth.get("action_policy") or action_pool.get("action_policy") or {})
+    pol, ext_gate_eff = _authoritative_policy_and_ext(market_truth, action_pool)
     mainlines = list(market_truth.get("mainlines") or [])
     pool_items = list(action_pool.get("flat_items") or [])
 
@@ -626,7 +637,7 @@ def build_daily_playbook_and_postmortem(
     cool_off_guard = build_cool_off_guard(engine, holdings=real_holdings, trade_date=td)
     effective_caps = resolve_effective_position_caps(
         pol,
-        external_gate=market_truth.get("external_gate"),
+        external_gate=ext_gate_eff,
         cool_off_guard=cool_off_guard,
         has_candidates=bool(pool_items),
     )
@@ -929,10 +940,68 @@ def _fmt_four_lanes(
     include_auction: bool = False,
     effective_caps: Mapping[str, Any] | None = None,
 ) -> list[str]:
+    ed_lbl = "08:30 盘前版" if str(pool.get("edition") or "") == "premarket" else "18:15 盘后版"
+    cutoff = str(pool.get("data_cutoff_at") or "")
+    ver = str(pool.get("verified_strategy_version") or "")
+    decision = pool.get("decision") or {}
+    pm_ctx = pool.get("premarket_context") or {}
+    radar = pool.get("mainline_radar") or {}
+    flow_cov = pool.get("flow_coverage")
+
+    if ver:
+        lines = [f"### 已验证双钱包操作名单（{ed_lbl} · 版本 `{ver}` · 规则已固定）"]
+        if decision.get("headline"):
+            lines.append(f"- **今日结论**：{decision['headline']}")
+        lines.append("- **10万账户钱包分配**：主战钱包 `5万`（最多4只·每只1.25万）｜手感钱包 `2万`（最多2只·每只1万）｜备用现金 `3万`（不动）")
+        data_parts: list[str] = []
+        if flow_cov is not None:
+            data_parts.append(f"资金流覆盖 `{flow_cov}` 只")
+        if pm_ctx.get("overseas_status") == "MISSING":
+            data_parts.append("⚠️ **今日外盘数据缺失**（里应外合与外盘避雷今天不可用）")
+        elif pm_ctx.get("overseas_status") == "READY":
+            bear_s = list(pm_ctx.get("global_bearish_sectors") or [])
+            bull_s = list(pm_ctx.get("global_bullish_sectors") or [])
+            data_parts.append(
+                f"外盘已采（{pm_ctx.get('overseas_captured_at', '')[11:16]}）"
+                + (f"｜共振候选板块：{'/'.join(bull_s[:3])}" if bull_s else "")
+                + (f"｜外盘大跌避雷：{'/'.join(bear_s[:3])}" if bear_s else "")
+            )
+        if data_parts:
+            lines.append(f"- **数据状态**：{'｜'.join(data_parts)}")
+        if pool.get("status") == "WAITING_DATA":
+            lines.append(f"- ⏳ {pool.get('reason') or '资金流尚未写全，等待写全后再出名单'}")
+            return lines
+        items = list(pool.get("flat_items") or [])
+        if not items:
+            lines.append("- 今日无达标股票，拿稳现金空仓休息。")
+        else:
+            for it in items:
+                vp = it.get("verified_plan") or {}
+                auc = ""
+                if include_auction and it.get("auction_status"):
+                    auc = f"｜09:26：`{it['auction_status']}` {it.get('auction_note', '')}"
+                lines.append(
+                    f"  - `{it['stock_code']} {it['stock_name']}`（{it.get('industry') or '—'}）"
+                    f"**【{vp.get('strategy_label') or it.get('strategy_label') or '主战'} · {vp.get('wallet_label') or ''} · {vp.get('rank_label') or ''}】**"
+                    f" 收 `{it.get('close')}` ({float(it.get('change_pct') or 0):+.1f}%)"
+                    f"｜{vp.get('buy_instruction') or it.get('entry_rule') or ''}"
+                    f"｜止损参考 `{vp.get('stop_price') or it.get('stop_price')}`（最多亏约 `{int(round(float(vp.get('max_loss_yuan') or 0)))}` 元）"
+                    f"｜{vp.get('sell_instruction') or ''}{auc}"
+                )
+        removed_items = list(pool.get("removed_items") or [])
+        if removed_items:
+            rm_txt = "、".join(f"{x['stock_code']}{x['stock_name']}" for x in removed_items[:5])
+            lines.append(f"- **08:30 盘前剔除**（公告/外盘大跌避雷）：{rm_txt}")
+        if radar.get("label"):
+            s_names = "；".join(
+                f"{s['industry']}({s['core_count']}只：{'/'.join(s.get('sample_names') or [])})"
+                for s in (radar.get("sectors") or [])[:2]
+            )
+            lines.append(f"- **抱团主线雷达（仅观察·不给买卖点）**：{radar['label']}" + (f" → {s_names}" if s_names else ""))
+        return lines
+
     lanes = pool.get("lanes") or {}
     notes = pool.get("lane_notes") or {}
-    ed_lbl = "盘前版" if str(pool.get("edition") or "") == "premarket" else "盘后版"
-    cutoff = str(pool.get("data_cutoff_at") or "")
     pol = pool.get("action_policy") or {}
     caps = dict(effective_caps or pool.get("effective_caps") or resolve_effective_position_caps(pol, has_candidates=bool(pool.get("flat_items"))))
     eff_pos = int(caps.get("effective_position_cap_pct") or 0)
@@ -1002,12 +1071,13 @@ def render_battle_chain_markdown(
     lines: list[str] = [title, ""]
 
     # Single authoritative effective cap for banner, pool header, and scenarios
+    base_pol_r, ext_gate_r = _authoritative_policy_and_ext(market_truth, pool)
     eff_caps = (
         dict((daily_playbook or {}).get("effective_caps") or {})
         or dict(pool.get("effective_caps") or {})
         or resolve_effective_position_caps(
-            market_truth.get("action_policy") or pool.get("action_policy"),
-            external_gate=market_truth.get("external_gate"),
+            base_pol_r,
+            external_gate=ext_gate_r,
             cool_off_guard=(daily_playbook or {}).get("cool_off_guard"),
             has_candidates=bool(pool.get("flat_items")) if pool else None,
         )
@@ -1233,9 +1303,10 @@ def dispatch_battle_chain(
     )
     live_ledger = build_live_vs_pool_ledger(engine, scorecard) if window == "weekly" else None
     cool_off_live = build_cool_off_guard(engine, live_ledger, trade_date=truth["trade_date"])
+    base_policy_live, ext_gate_live = _authoritative_policy_and_ext(truth, pool)
     eff_caps_live = resolve_effective_position_caps(
-        truth.get("action_policy") or pool.get("action_policy"),
-        external_gate=truth.get("external_gate"),
+        base_policy_live,
+        external_gate=ext_gate_live,
         cool_off_guard=cool_off_live,
         has_candidates=bool(pool.get("flat_items")),
     )
@@ -1345,8 +1416,9 @@ def load_unified_battle_bundle(engine: Engine, trade_date: str | None = None) ->
         events = build_and_persist_event_stream(engine, truth, hours=24, persist=True)
     pool = load_action_pool(engine, trade_date=td)
     if (
-        pool.get("status") != "READY"
+        pool.get("status") not in {"READY", "WAITING_DATA"}
         or (truth.get("truth_hash") and pool.get("truth_hash") and pool.get("truth_hash") != truth.get("truth_hash"))
+        or (pool.get("status") == "WAITING_DATA")
     ):
         pool = build_four_lane_pool(engine, truth, persist=True, force=True)
     scorecard = load_scorecard(engine)
@@ -1361,9 +1433,10 @@ def load_unified_battle_bundle(engine: Engine, trade_date: str | None = None) ->
     live_ledger = build_live_vs_pool_ledger(engine, scorecard)
     merged_holdings_live = _load_real_holdings_enriched(engine, td)
     cool_off_guard = build_cool_off_guard(engine, live_ledger, holdings=merged_holdings_live, trade_date=td)
+    base_policy_bundle, ext_gate_bundle = _authoritative_policy_and_ext(truth, pool)
     effective_caps = resolve_effective_position_caps(
-        truth.get("action_policy") or pool.get("action_policy"),
-        external_gate=truth.get("external_gate"),
+        base_policy_bundle,
+        external_gate=ext_gate_bundle,
         cool_off_guard=cool_off_guard,
         has_candidates=bool(pool.get("flat_items")),
     )

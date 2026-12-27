@@ -330,25 +330,43 @@
         var tableHtml = state.activeView === 'exit' ? renderExitTable(d.exited_items || []) : renderActiveTable(d.items || []);
 
         var mt20 = mk.market_trend_20d || {};
-        var defEtf = mk.defensive_etf_allocation || {};
-        var defItems = Array.isArray(defEtf.items) ? defEtf.items : [];
         var trendBadgeHtml = (mt20 && mt20.status === 'READY' && mt20.label)
             ? '<span class="lp-pill-soft" style="' + (mt20.bear_gate_active ? 'background:#fef2f2;color:#b91c1c;border:1px solid #fecaca' : 'background:#f0fdf4;color:#15803d;border:1px solid #bbf7d0') + '">'
                 + (mt20.bear_gate_active ? '📉 ' : '📈 ') + esc(mt20.label) + '</span>'
             : '';
-        var defEtfHtml = '';
-        if (defItems.length) {
-            var isBearDef = !!(mt20 && mt20.bear_gate_active) || (mk.effective_position_cap_pct != null && Number(mk.effective_position_cap_pct) <= 20);
-            defEtfHtml = '<div class="lp-prob-strip" style="' + (isBearDef ? 'background:#fffbeb;border-bottom:1px solid #fde68a' : 'background:#f8fafc') + '">'
-                + '<span style="font-weight:700;color:' + (isBearDef ? '#92400e' : '#334155') + '">'
-                + (isBearDef ? '🛡️ 熊市防守 · 全天候ETF参考：' : '🛡️ 底仓防御ETF参考：') + '</span>'
-                + defItems.map(function (it) {
-                    var r20 = it.ret20_pct != null ? ' 20日' + (it.ret20_pct >= 0 ? '+' : '') + it.ret20_pct + '%' : '';
-                    var wt = it.suggested_weight_pct != null ? ' · 建议' + it.suggested_weight_pct + '%' : '';
-                    return '<button type="button" class="lp-chip-btn" style="background:#fff;border-color:' + (isBearDef ? '#f59e0b' : '#cbd5e1') + '" data-lp-stock="' + esc(it.code) + '">'
-                        + '<b>' + esc(it.name) + '</b> ' + esc(it.code) + esc(r20) + esc(wt) + ' 📈</button>';
-                }).join('')
-                + '<span style="color:#64748b;font-size:11.5px;margin-left:auto">普通A股账户可买卖 · 仅供参考不自动下单</span>'
+
+        var verStr = mk.verified_strategy_version || '';
+        var verBadgeHtml = verStr
+            ? '<span class="lp-pill-soft" style="background:#eff6ff;color:#1d4ed8;border:1px solid #bfdbfe">🔒 规则已固定 · ' + esc(verStr) + '</span>'
+            : '';
+
+        var decObj = mk.decision || {};
+        var dataBarParts = [];
+        if (mk.flow_coverage != null) dataBarParts.push('资金流覆盖 ' + mk.flow_coverage + ' 只');
+        if (mk.overseas_status === 'MISSING') {
+            dataBarParts.push('<b style="color:#b45309">⚠️ 今日外盘缺失（里应外合与外盘避雷今天不可用）</b>');
+        } else if (mk.overseas_status === 'READY') {
+            dataBarParts.push('外盘数据已到位（' + esc((mk.overseas_captured_at || '').slice(11, 16)) + '）');
+        }
+        if (mk.paper_validation_label) dataBarParts.push(esc(mk.paper_validation_label));
+        var walletStripHtml = '<div class="lp-prob-strip" style="background:' + (mk.pool_status === 'WAITING_DATA' ? '#fffbeb' : '#f8fafc') + '">'
+            + '<span style="font-weight:700;color:#0f172a">' + esc(decObj.headline || mk.headline || '双钱包策略待更新') + '</span>'
+            + '<span style="font-size:11.5px;color:#475569">10万分配：主战5万（最多4只·每只1.25万）｜手感2万（最多2只·每只1万）｜备用3万不动</span>'
+            + (dataBarParts.length ? '<span style="font-size:11.5px;color:#475569;margin-left:auto">' + dataBarParts.join(' · ') + '</span>' : '')
+            + '</div>';
+
+        var radarObj = mk.mainline_radar || {};
+        var radarHtml = '';
+        if (radarObj && radarObj.label) {
+            var rSecs = Array.isArray(radarObj.sectors) ? radarObj.sectors : [];
+            radarHtml = '<div class="lp-prob-strip" style="background:' + (radarObj.active ? '#fff7ed' : '#f8fafc') + ';border-bottom:1px solid #e5e7eb">'
+                + '<span style="font-weight:700;color:' + (radarObj.active ? '#9a3412' : '#475569') + '">📡 抱团主线雷达：</span>'
+                + '<span style="font-size:12px;color:#334155">' + esc(radarObj.label) + '</span>'
+                + (rSecs.length ? rSecs.map(function (sec) {
+                    return '<span class="lp-pill-soft" style="background:#fff;border:1px solid #fed7aa;color:#9a3412">'
+                        + esc(sec.industry) + '（' + esc(sec.core_count) + '只20亿+：' + esc((sec.sample_names || []).join('/')) + '）</span>';
+                }).join('') : '')
+                + '<span style="color:#64748b;font-size:11px;margin-left:auto">仅观察板块，不在已验证范围，不提供买卖点</span>'
                 + '</div>';
         }
 
@@ -358,12 +376,12 @@
             + '<span style="width:9px;height:9px;border-radius:50%;display:inline-block;background:' + dotColor + '"></span>'
             + '<span>' + esc(mk.cycle || '市场研判') + '</span>'
             + '<span class="lp-pill">总仓上限 ≤' + esc(effCap) + esc(singleCap) + '</span>'
-            + (mk.style_mix_label ? '<span class="lp-pill-soft">' + esc(mk.style_mix_label) + '</span>' : '')
+            + verBadgeHtml
             + trendBadgeHtml
             + '</div>'
             + '<div style="font-size:12px;color:#6b7280">依据收盘 <b>' + esc(d.close_trade_date || '—') + '</b>' + (d.applicable_trade_date ? ' → 适用 <b>' + esc(d.applicable_trade_date) + '</b>' : '') + '</div>'
             + '</div>'
-            + defEtfHtml + probHtml + stageHtml + toolbarHtml
+            + walletStripHtml + radarHtml + probHtml + stageHtml + toolbarHtml
             + '<div class="lp-table-wrap">' + tableHtml + '</div>'
             + '</div></div>'
             + renderModalHtml();
@@ -553,12 +571,23 @@
                 }).join('') + '</div>';
             }
 
+            var vpCardHtml = '';
+            if (s.verified_plan) {
+                var vp = s.verified_plan;
+                vpCardHtml = '<div class="lp-sec" style="background:#eff6ff;border-color:#bfdbfe"><h4>📋 10万账户操作卡片（' + esc(vp.wallet_label || '') + ' · ' + esc(vp.strategy_label || '') + ' · ' + esc(vp.rank_label || '') + '）</h4>'
+                    + '<div><b>买入挂单：</b>' + esc(vp.buy_instruction || '—') + '</div>'
+                    + '<div style="margin-top:4px"><b>卖出时间：</b>' + esc(vp.sell_instruction || '—') + '</div>'
+                    + '<div style="margin-top:4px"><b>止损参考：</b>' + esc(vp.stop_instruction || '—') + '（最多亏约 <b>' + esc(Math.round(Number(vp.max_loss_yuan || 0))) + ' 元</b>）</div>'
+                    + '<div style="margin-top:4px;font-size:11.5px;color:#475569">规则版本 ' + esc(vp.version || '') + ' · ' + esc(vp.gap_rule || '') + '</div></div>';
+            }
+
             return '<div class="lp-mask" data-lp-close-modal="1"><div class="lp-modal" style="width:580px" onclick="event.stopPropagation()">'
                 + '<div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:6px">'
                 + '<div><button type="button" class="lp-stock-btn" data-lp-stock="' + esc(s.stock_code) + '" style="font-size:16px">' + esc(s.stock_name) + '（' + esc(s.stock_code) + '）📈</button>'
                 + '<div style="font-size:12px;color:#6b7280;margin-top:2px">' + esc(subTxt) + '</div></div>'
                 + '<button type="button" class="lp-btn" data-lp-close-modal="1">✕</button></div>'
                 + tlHtml
+                + vpCardHtml
                 + '<div class="lp-sec"><h4>📌 选股与入池逻辑（' + esc(s.lane_label || '') + ' · ' + esc(s.style_group || '') + '）</h4>'
                 + '<div><b>核心理由：</b>' + esc(s.reason || '—') + '</div>'
                 + '<div style="margin-top:4px"><b>风险排雷：</b>' + esc(s.risk_clearance || '—') + '</div></div>'
@@ -802,8 +831,10 @@
             var html = '<div class="lp-wrap">'
                 + '<div class="lp-card" style="padding:16px 18px">'
                 + '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px">'
-                + '<div><h3 style="margin:0;font-size:16px">🧬 系统自进化日志与每日自检成绩单</h3>'
-                + '<div style="font-size:12px;color:#6b7280;margin-top:2px">快慢双层自适应权重（严格锁在 0.70x~1.30x）· 影子对照组连续 ' + esc(sb.auto_rollback_threshold || 10) + ' 日跑输自动回退 · 数据日 ' + esc(d.trade_date || '—') + '</div></div>'
+                + '<div><h3 style="margin:0;font-size:16px">🧬 每日自检成绩单（规则版本 ' + esc(d.verified_strategy_version || 'dual-wallet-v1') + '）</h3>'
+                + '<div style="font-size:12px;color:#6b7280;margin-top:2px">'
+                + (d.auto_weight_evolution_frozen ? '🔒 规则权重已固定（1.00x，禁止自动漂移；仅做每日复盘与模拟盘对照）' : '快慢双层自适应权重（严格锁在 0.70x~1.30x）')
+                + ' · 数据日 ' + esc(d.trade_date || '—') + '</div></div>'
                 + '<button type="button" class="lp-btn" id="evoRollbackBtn">↩️ 一键回滚至 1.00x 基准权重</button>'
                 + '</div>'
                 + '<div class="lp-stage-bar" style="padding:0;background:none;border:none;margin-bottom:14px">'

@@ -40,6 +40,17 @@ from server.engine.market_truth import (
     price_limit_threshold_pct,
     resolve_style_bucket,
 )
+from server.engine.verified_strategy import (
+    GAP_UP_SKIP_PCT as VERIFIED_GAP_UP_SKIP_PCT,
+    STRATEGIES as VERIFIED_STRATEGIES,
+    VERIFIED_STRATEGY_VERSION,
+    auction_gate as verified_auction_gate,
+    build_operation_plan,
+    build_post_close_plan,
+    decision_summary,
+    next_trade_dates,
+    verified_action_policy,
+)
 
 POOL_SCHEMA = "probiga.daily-action-pool.v3"
 DEFAULT_MIN_QUALITY_SCORE = 84.0
@@ -1376,254 +1387,42 @@ def score_four_lanes_frame(
     }
 
 
-def _fetch_universe_frame(
-    engine: Engine, trade_date: str
-) -> tuple[pd.DataFrame, set[str], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Load PIT daily kline (65d), capital flow (20d), finance, and tiered risk/flaw notices."""
-    tds = _recent_trade_dates(engine, trade_date, limit=65)
-    start_65d = tds[0] if tds else (date.fromisoformat(trade_date) - timedelta(days=105)).isoformat()
-    start_20d = tds[-20] if len(tds) >= 20 else start_65d
+def load_stock_risk_flags(
+    engine: Engine,
+    trade_date: str,
+    *,
+    stock_codes: Sequence[str] | None = None,
+) -> tuple[set[str], dict[str, dict[str, Any]]]:
+    """Tiered black-history check strictly <= trade_date (zero look-ahead).
+
+    Tier 1 (hard veto): 7d critical notices, 180d unresolved fatal notices, mine-clearance score >= 80.
+    Tier 2 (warning label only): 365d penalties / warnings, mine-clearance 60..79.
+    Pass ``stock_codes`` in production so MySQL uses the stock_code index instead of scanning 365d market-wide notices.
+    """
+    if stock_codes is not None:
+        scoped = sorted({str(c).strip().zfill(6) for c in stock_codes if str(c).strip()})
+        if not scoped:
+            return set(), {}
+    else:
+        scoped = None
+    code_clause = ""
+    code_params: dict[str, Any] = {}
+    if scoped is not None:
+        ph = ",".join(f":rc{i}" for i in range(len(scoped)))
+        code_clause = f" AND stock_code IN ({ph})"
+        code_params = {f"rc{i}": c for i, c in enumerate(scoped)}
+
     notice_start = (date.fromisoformat(trade_date) - timedelta(days=7)).isoformat()
-    fin_start = (date.fromisoformat(trade_date) - timedelta(days=460)).isoformat()
-
+    td_date = date.fromisoformat(trade_date)
+    tier1_start = (td_date - timedelta(days=180)).isoformat()
+    tier2_start = (td_date - timedelta(days=365)).isoformat()
+    critical_codes: set[str] = set()
+    flaw_risk_map: dict[str, dict[str, Any]] = {}
     with engine.connect() as conn:
-        # 1. Today liquid A-shares
-        today_rows = conn.execute(
-            text(
-                """
-                SELECT k.stock_code,
-                       COALESCE(s.short_name, k.stock_code) AS short_name,
-                       COALESCE(s.industry, '') AS industry,
-                       k.open, k.high, k.low, k.close, k.pre_close, k.change_pct, k.volume, k.amount,
-                       COALESCE(s.turnover_ratio, 0) AS turnover_ratio
-                  FROM sm_stock_kline k
-                  LEFT JOIN sm_stock_snapshot s ON s.stock_code = k.stock_code
-                 WHERE k.k_type = 1 AND k.adjust_type = 0
-                   AND k.trade_date = :d
-                   AND k.close > 0
-                """
-            ),
-            {"d": trade_date},
-        ).fetchall()
-        if not today_rows:
-            return pd.DataFrame(), set(), {}, {}
-
-        today_df = pd.DataFrame(
-            today_rows,
-            columns=[
-                "stock_code", "short_name", "industry",
-                "open", "high", "low", "close", "pre_close",
-                "change_pct", "volume", "amount", "turnover_ratio",
-            ],
-        )
-        today_df["stock_code"] = today_df["stock_code"].astype(str).str.strip().str.zfill(6)
-        today_df = today_df[today_df["stock_code"].str.match(r"^(0|3|6)")].copy()
-        for c in ("open", "high", "low", "close", "pre_close", "change_pct", "volume", "amount", "turnover_ratio"):
-            today_df[c] = pd.to_numeric(today_df[c], errors="coerce")
-
-        # Enrich short_name from si_all_code when available (catches ST names accurately)
-        try:
-            ac_rows = conn.execute(text("SELECT stock_code, short_name FROM si_all_code")).fetchall()
-            if ac_rows:
-                ac_map = {str(r[0]).strip().zfill(6): str(r[1] or "") for r in ac_rows if r[1]}
-                today_df["short_name"] = [
-                    ac_map.get(c) or n for c, n in zip(today_df["stock_code"], today_df["short_name"])
-                ]
-        except Exception:
-            pass
-
-        # Narrow to liquid active pool (>=80M, fallback >=30M or all if tiny test DB)
-        liq_mask = today_df["amount"].fillna(0.0) >= 80_000_000
-        if int(liq_mask.sum()) >= 20:
-            active_df = today_df.loc[liq_mask].copy()
-        elif int((today_df["amount"].fillna(0.0) >= 30_000_000).sum()) >= 8:
-            active_df = today_df.loc[today_df["amount"].fillna(0.0) >= 30_000_000].copy()
-        else:
-            active_df = today_df.copy()
-
-        codes = active_df["stock_code"].tolist()
-        if not codes:
-            return pd.DataFrame(), set(), {}, {}
-
-        # 2. 65-day kline history for technical indicators (single date-range query + vectorized rolling)
-        code_set = set(codes)
-        h_rows = conn.execute(
-            text(
-                """
-                SELECT stock_code, trade_date, open, high, low, close, amount, change_pct
-                  FROM sm_stock_kline
-                 WHERE k_type = 1 AND adjust_type = 0
-                   AND trade_date BETWEEN :s AND :e
-                 ORDER BY stock_code, trade_date ASC
-                """
-            ),
-            {"s": start_65d, "e": trade_date},
-        ).fetchall()
-
-        if h_rows:
-            hdf = pd.DataFrame(h_rows, columns=["stock_code", "trade_date", "open", "high", "low", "close", "amount", "change_pct"])
-            hdf["stock_code"] = hdf["stock_code"].astype(str).str.strip().str.zfill(6)
-            hdf = hdf[hdf["stock_code"].isin(code_set)].copy()
-            if not hdf.empty:
-                for c in ("open", "high", "low", "close", "amount", "change_pct"):
-                    hdf[c] = pd.to_numeric(hdf[c], errors="coerce")
-                name_lookup = dict(zip(active_df["stock_code"], active_df["short_name"]))
-                sc_s = hdf["stock_code"]
-                is_st_h = sc_s.map(lambda c: "ST" in str(name_lookup.get(c, "")).upper() or "退" in str(name_lookup.get(c, "")))
-                is_20_h = sc_s.str.startswith(("300", "301", "688", "689"))
-                is_30_h = sc_s.str.startswith(("8", "4", "92"))
-                hdf["lim_pct"] = np.where(is_st_h, 4.8, np.where(is_30_h, 29.5, np.where(is_20_h, 19.5, 9.7)))
-                hdf["is_zt"] = (hdf["change_pct"] >= hdf["lim_pct"]).astype(float)
-                hdf["is_one_word"] = ((hdf["open"] > 0) & (hdf["open"] == hdf["high"]) & (hdf["open"] == hdf["low"]) & (hdf["is_zt"] > 0)).astype(float)
-
-                g = hdf.groupby("stock_code", sort=False)
-                hdf["ma5"] = g["close"].transform(lambda s: s.rolling(5, min_periods=5).mean())
-                hdf["ma10"] = g["close"].transform(lambda s: s.rolling(10, min_periods=10).mean())
-                hdf["ma20"] = g["close"].transform(lambda s: s.rolling(20, min_periods=20).mean())
-                hdf["ma60"] = g["close"].transform(lambda s: s.rolling(60, min_periods=60).mean())
-                hdf["amount_ma5"] = g["amount"].transform(lambda s: s.rolling(5, min_periods=5).mean())
-                hdf["amount_ma20"] = g["amount"].transform(lambda s: s.rolling(20, min_periods=20).mean())
-                hdf["amount_min_20"] = g["amount"].transform(lambda s: s.rolling(20, min_periods=10).min())
-                hdf["pct_5"] = (hdf["close"] / g["close"].shift(5).replace(0, np.nan) - 1.0) * 100.0
-                hdf["pct_10"] = (hdf["close"] / g["close"].shift(10).replace(0, np.nan) - 1.0) * 100.0
-                hdf["volatility_20"] = g["change_pct"].transform(lambda s: s.rolling(20, min_periods=10).std()).fillna(2.5)
-                hdf["high_20"] = g["high"].transform(lambda s: s.rolling(20, min_periods=5).max())
-                hdf["prev_high_20"] = g["high_20"].shift(1).fillna(hdf["high_20"])
-                hdf["high_60"] = g["high"].transform(lambda s: s.rolling(60, min_periods=10).max()).fillna(hdf["high_20"])
-                hdf["low_20"] = g["low"].transform(lambda s: s.rolling(20, min_periods=5).min())
-                hdf["zt_5d"] = g["is_zt"].transform(lambda s: s.rolling(5, min_periods=1).sum())
-                hdf["prior_lu_10d"] = g["is_zt"].shift(1).fillna(0.0).groupby(hdf["stock_code"]).transform(lambda s: s.rolling(10, min_periods=1).sum())
-                hdf["ret_10d_prev"] = (g["close"].shift(1) / g["close"].shift(11).replace(0, np.nan) - 1.0) * 100.0
-                hdf["prev_one_word_2d"] = g["is_one_word"].shift(1).fillna(0.0).groupby(hdf["stock_code"]).transform(lambda s: s.rolling(2, min_periods=1).sum())
-                hdf["dist_ma5"] = (hdf["close"] / hdf["ma5"].replace(0, np.nan) - 1.0) * 100.0
-                hdf["dist_ma20"] = (hdf["close"] / hdf["ma20"].replace(0, np.nan) - 1.0) * 100.0
-                hdf["amount_ratio_5"] = hdf["amount"] / hdf["amount_ma5"].replace(0, np.nan)
-                hdf["prev_amount_ratio_5"] = g["amount_ratio_5"].shift(1)
-                h_rng = (hdf["high"] - hdf["low"]).where((hdf["high"] - hdf["low"]) > 1e-6, np.nan)
-                h_us = ((hdf["high"] - np.maximum(hdf["open"], hdf["close"])).clip(lower=0.0) / h_rng).fillna(0.0)
-                is_div_day = ((hdf["change_pct"] < 0.0) | (h_us >= 0.35)) & (hdf["amount_ratio_5"].fillna(1.0) >= 1.2)
-                hdf["prev_divergence"] = is_div_day.astype(float).groupby(hdf["stock_code"]).shift(1).fillna(0.0)
-
-                last_feat = hdf.groupby("stock_code", sort=False).tail(1)[[
-                    "stock_code", "ma5", "ma10", "ma20", "ma60",
-                    "amount_ma5", "amount_ma20", "amount_min_20", "pct_5", "pct_10", "volatility_20",
-                    "high_20", "prev_high_20", "high_60", "low_20", "dist_ma5", "dist_ma20",
-                    "amount_ratio_5", "prev_amount_ratio_5", "zt_5d", "prior_lu_10d", "ret_10d_prev",
-                    "prev_one_word_2d", "prev_divergence",
-                ]]
-                active_df = active_df.merge(last_feat, on="stock_code", how="left")
-
-        # 3. 20-day capital flow (single date-range query, PIT <= trade_date)
-        try:
-            f_rows = conn.execute(
-                text(
-                    """
-                    SELECT stock_code, trade_date, main_net_inflow
-                      FROM sm_stock_capital_flow_daily
-                     WHERE trade_date BETWEEN :s AND :e
-                     ORDER BY stock_code, trade_date ASC
-                    """
-                ),
-                {"s": start_20d, "e": trade_date},
-            ).fetchall()
-        except Exception:
-            f_rows = []
-
-        if f_rows:
-            fdf = pd.DataFrame(f_rows, columns=["stock_code", "trade_date", "main_net_inflow"])
-            fdf["stock_code"] = fdf["stock_code"].astype(str).str.strip().str.zfill(6)
-            fdf = fdf[fdf["stock_code"].isin(code_set)].copy()
-            if not fdf.empty:
-                fdf["trade_date"] = fdf["trade_date"].astype(str).str[:10]
-                fdf["main_net_inflow"] = pd.to_numeric(fdf["main_net_inflow"], errors="coerce")
-                fdf = fdf.drop_duplicates(subset=["stock_code", "trade_date"], keep="last")
-                fg = fdf.groupby("stock_code", sort=False)
-                fdf["flow_5d"] = fg["main_net_inflow"].transform(lambda s: s.rolling(5, min_periods=1).sum())
-                fdf["flow_20d"] = fg["main_net_inflow"].transform(lambda s: s.rolling(20, min_periods=1).sum())
-                last_flow = fg.tail(1)[["stock_code", "main_net_inflow", "flow_5d", "flow_20d"]]
-                active_df = active_df.merge(last_flow, on="stock_code", how="left")
-
-        # 4. PIT finance (strictly notice_date <= trade_date; optional for minimal SQLite tests)
-        try:
-            fin_rows = conn.execute(
-                text(
-                    """
-                    SELECT stock_code, report_date, notice_date,
-                           roe_wtd, gross_margin, net_margin, oper_cf_ps,
-                           total_rev_yoy_gr, net_profit_yoy_gr, non_gaap_net_profit_yoy_gr,
-                           net_asset_ps, asset_liab_ratio, cash_flow_ratio, curr_ratio
-                      FROM si_stock_finance
-                     WHERE report_date >= :fs
-                    """
-                ),
-                {"fs": fin_start},
-            ).fetchall()
-            if fin_rows:
-                fin_cols = [
-                    "stock_code", "report_date", "notice_date",
-                    "roe_wtd", "gross_margin", "net_margin", "oper_cf_ps",
-                    "total_rev_yoy_gr", "net_profit_yoy_gr", "non_gaap_net_profit_yoy_gr",
-                    "net_asset_ps", "asset_liab_ratio", "cash_flow_ratio", "curr_ratio",
-                ]
-                fin_df = pd.DataFrame(fin_rows, columns=fin_cols)
-                fin_df["stock_code"] = fin_df["stock_code"].astype(str).str.strip().str.zfill(6)
-                fin_df["report_date"] = pd.to_datetime(fin_df["report_date"], errors="coerce")
-                fin_df["notice_date"] = pd.to_datetime(fin_df["notice_date"], errors="coerce")
-                fin_df["eff_date"] = fin_df["notice_date"].fillna(fin_df["report_date"] + pd.Timedelta(days=120))
-                td_ts = pd.Timestamp(trade_date)
-                fin_df = fin_df[fin_df["eff_date"].notna() & (fin_df["eff_date"] <= td_ts)]
-                fin_df = (
-                    fin_df.sort_values(["eff_date", "report_date"])
-                    .drop_duplicates(subset=["stock_code"], keep="last")
-                )
-                fin_df["has_finance"] = True
-                keep_fin = [
-                    "stock_code", "has_finance",
-                    "roe_wtd", "gross_margin", "net_margin", "oper_cf_ps",
-                    "total_rev_yoy_gr", "net_profit_yoy_gr", "non_gaap_net_profit_yoy_gr",
-                    "net_asset_ps", "asset_liab_ratio", "cash_flow_ratio", "curr_ratio",
-                ]
-                active_df = active_df.merge(fin_df[keep_fin], on="stock_code", how="left")
-                active_df["has_finance"] = active_df["has_finance"].fillna(False)
-        except Exception:
-            pass
-
-        # 5. Same-day hot-rank recognition (strictly snapshot_date = trade_date, zero look-ahead)
-        try:
-            hr_rows = conn.execute(
-                text(
-                    "SELECT stock_code, MIN(fused_rank) AS fused_rank "
-                    "FROM st_hot_rank_fused WHERE snapshot_date = :d GROUP BY stock_code"
-                ),
-                {"d": trade_date},
-            ).fetchall()
-            if hr_rows:
-                hr_df = pd.DataFrame(hr_rows, columns=["stock_code", "fused_rank"])
-                hr_df["stock_code"] = hr_df["stock_code"].astype(str).str.strip().str.zfill(6)
-                hr_df["fused_rank"] = pd.to_numeric(hr_df["fused_rank"], errors="coerce")
-                active_df = active_df.merge(hr_df, on="stock_code", how="left")
-        except Exception:
-            pass
-
-        # 6. Tiered & time-decayed black history (strictly <= trade_date, zero look-ahead; Item 7)
-        #    Tier 1 (hard veto -> critical_codes): 7d critical + 180d unresolved fatal notices + mine_clearance >= 80
-        #    Tier 2 (warning tag only -> flaw_risk_map, NO exclusion): 365d general penalties/warnings + mine_clearance 60..79
-        #    Tier 3 (>365d resolved or stripped ST): clean pass (neither vetoed nor flagged)
-        critical_codes: set[str] = set()
-        flaw_risk_map: dict[str, dict[str, Any]] = {}
-        td_date = date.fromisoformat(trade_date)
-        tier1_start = (td_date - timedelta(days=180)).isoformat()
-        tier2_start = (td_date - timedelta(days=365)).isoformat()
         try:
             n_rows = conn.execute(
-                text(
-                    """
-                    SELECT stock_code, title
-                      FROM si_notice_eastmoney
-                     WHERE notice_date BETWEEN :ns AND :ne
-                    """
-                ),
-                {"ns": notice_start, "ne": trade_date},
+                text(f"SELECT stock_code, title FROM si_notice_eastmoney WHERE notice_date BETWEEN :ns AND :ne{code_clause}"),
+                {"ns": notice_start, "ne": trade_date, **code_params},
             ).fetchall()
             for sc, title in n_rows:
                 t_str = str(title or "")
@@ -1639,10 +1438,10 @@ def _fetch_universe_frame(
         try:
             bh_rows = conn.execute(
                 text(
-                    """
+                    f"""
                     SELECT stock_code, notice_date, title
                       FROM si_notice_eastmoney
-                     WHERE notice_date BETWEEN :bhs AND :bhe
+                     WHERE notice_date BETWEEN :bhs AND :bhe{code_clause}
                        AND (
                            title LIKE '%立案调查%'
                            OR title LIKE '%立案告知书%'
@@ -1664,7 +1463,7 @@ def _fetch_universe_frame(
                      ORDER BY notice_date DESC
                     """
                 ),
-                {"bhs": tier2_start, "bhe": trade_date},
+                {"bhs": tier2_start, "bhe": trade_date, **code_params},
             ).fetchall()
             for sc, nd, title in bh_rows:
                 t_str = str(title or "")
@@ -1673,31 +1472,23 @@ def _fetch_universe_frame(
                 cs = str(sc).strip().zfill(6)
                 nd_str = str(nd)[:10]
                 is_resolved = any(r in t_str for r in _RESOLVED_NOTICE_KEYWORDS)
-                # Tier 1: within 180d + unresolved fatal mine -> hard veto
                 if nd_str >= tier1_start and not is_resolved and any(k in t_str for k in _TIER1_FATAL_NOTICE_KEYWORDS):
                     critical_codes.add(cs)
                     continue
-                # Tier 2: within 365d -> warning tag only (do NOT hard exclude!)
                 if any(k in t_str for k in _TIER2_FLAW_NOTICE_KEYWORDS) or any(k in t_str for k in _TIER1_FATAL_NOTICE_KEYWORDS):
                     prev_f = flaw_risk_map.get(cs)
                     if not prev_f or nd_str > str(prev_f.get("notice_date") or ""):
-                        flaw_risk_map[cs] = {
-                            "notice_date": nd_str,
-                            "reason": t_str[:80],
-                        }
+                        flaw_risk_map[cs] = {"notice_date": nd_str, "reason": t_str[:80]}
         except Exception:
             pass
 
         try:
             mc_rows = conn.execute(
                 text(
-                    """
-                    SELECT stock_code, score, f_type, reason
-                      FROM st_mine_clearance_tdx
-                     WHERE etl_sync_at IS NULL OR etl_sync_at <= :cut
-                    """
+                    f"SELECT stock_code, score, f_type, reason FROM st_mine_clearance_tdx "
+                    f"WHERE (etl_sync_at IS NULL OR etl_sync_at <= :cut){code_clause}"
                 ),
-                {"cut": f"{trade_date} 23:59:59"},
+                {"cut": f"{trade_date} 23:59:59", **code_params},
             ).fetchall()
             for sc_m, sc_val, f_t, rsn in mc_rows:
                 cs = str(sc_m).strip().zfill(6)
@@ -1710,39 +1501,112 @@ def _fetch_universe_frame(
         except Exception:
             pass
 
-        # Clean Tier 2 map of anything already Tier 1 vetoed
-        for cs in list(critical_codes):
-            flaw_risk_map.pop(cs, None)
+    for cs in list(critical_codes):
+        flaw_risk_map.pop(cs, None)
+    return critical_codes, flaw_risk_map
 
-        # 7. Upcoming 30-day share unlock risk from st_stock_lifting_last_month (PIT-known schedule)
-        lifting_risk_map: dict[str, dict[str, Any]] = {}
-        try:
-            lift_end = (date.fromisoformat(trade_date) + timedelta(days=30)).isoformat()
-            l_rows = conn.execute(
-                text(
-                    "SELECT stock_code, lift_date, ratio, amount "
-                    "FROM st_stock_lifting_last_month "
-                    "WHERE lift_date BETWEEN :ls AND :le"
-                ),
-                {"ls": trade_date, "le": lift_end},
-            ).fetchall()
-            for sc_l, ld_l, rat_l, amt_l in l_rows:
-                cs = str(sc_l).strip().zfill(6)
-                rat_f = float(rat_l or 0.0)
-                amt_yi_f = float(amt_l or 0.0) / 1e8
-                if rat_f < 1.0 and amt_yi_f < 1.0:
-                    continue
-                prev_l = lifting_risk_map.get(cs)
-                if not prev_l or rat_f > prev_l["ratio_pct"] or amt_yi_f > prev_l["amount_yi"]:
-                    lifting_risk_map[cs] = {
-                        "lift_date": str(ld_l)[:10],
-                        "ratio_pct": round(rat_f, 2),
-                        "amount_yi": round(amt_yi_f, 2),
-                    }
-        except Exception:
-            pass
 
-    return active_df, critical_codes, lifting_risk_map, flaw_risk_map
+def _flaw_obj(flaw: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if not flaw:
+        return None
+    return {
+        "has_risk": True,
+        "tier": "TIER2_WARNING",
+        "notice_date": str(flaw.get("notice_date") or ""),
+        "reason": str(flaw.get("reason") or ""),
+        "label": f"近1年历史瑕疵警示({flaw.get('notice_date') or '近期'})",
+    }
+
+
+def verified_pool_item(
+    cand: Mapping[str, Any],
+    vp: Mapping[str, Any],
+    policy: Mapping[str, Any],
+    *,
+    flaw: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Wrap one verified candidate + its operation card into the shared pool-item contract."""
+    key = str(vp["strategy_key"])
+    flaw_o = _flaw_obj(flaw)
+    reason = (
+        f"{vp['strategy_label']}（{vp['wallet_label']}·{vp['rank_label']}）：{VERIFIED_STRATEGIES[key]['desc']}"
+        f"｜5日主力净流入 {float(cand.get('cf5_yi') or 0.0):+.2f}亿（占成交 {float(cand.get('cf5_ratio_pct') or 0.0):.2f}%）"
+        f"｜当日主力 {float(cand.get('net_inflow_yi') or 0.0):+.2f}亿"
+        + (f"｜{cand['resonance_evidence']}" if cand.get("resonance_evidence") else "")
+        + (f"｜⚠️{flaw_o['label']}" if flaw_o else "")
+    )
+    levels = {
+        "entry_price_low": round(float(cand.get("close") or 0.0), 2),
+        "entry_price_high": vp["limit_price"],
+        "stop_loss_price": vp["stop_price"],
+        "take_profit_1": None,
+        "take_profit_2": None,
+        "risk_reward_ratio": None,
+        "invalidation_condition": vp["stop_instruction"],
+    }
+    item = _make_candidate(
+        lane="short_term",
+        stock_code=str(cand["stock_code"]),
+        stock_name=str(cand.get("stock_name") or cand["stock_code"]),
+        industry=str(cand.get("industry") or ""),
+        close=float(cand.get("close") or 0.0),
+        change_pct=float(cand.get("change_pct") or 0.0),
+        amount_yi=float(cand.get("amount_yi") or 0.0),
+        net_inflow_yi=float(cand.get("net_inflow_yi") or 0.0),
+        role=f"{vp['strategy_label']}·{vp['wallet_label']}",
+        entry_rule=str(vp["buy_instruction"]),
+        score=float(cand.get("score") or 0.0),
+        action_policy=policy,
+        reason=reason,
+        sub_strategy=f"verified_{key}",
+        levels=levels,
+        volume_price_tag=str(vp["strategy_label"]),
+        history_flaw_risk=flaw_o,
+        style_bucket="ELASTIC" if vp["wallet"] == "main" else "STEADY",
+    )
+    item.update({
+        "strategy_key": key,
+        "strategy_label": vp["strategy_label"],
+        "wallet": vp["wallet"],
+        "wallet_label": vp["wallet_label"],
+        "verified_plan": dict(vp),
+        "hold_rule": vp["hold_rule"],
+        "exit_rule": vp["sell_instruction"],
+        "stop_price": vp["stop_price"],
+        "no_chase_pct": VERIFIED_GAP_UP_SKIP_PCT,
+        "no_chase_price": vp["limit_price"],
+        "entry_reason": reason,
+        "cf5_yi": cand.get("cf5_yi"),
+        "cf5_ratio_pct": cand.get("cf5_ratio_pct"),
+        "execution_plan": {
+            "buy_order_style": vp["buy_instruction"],
+            "stop_order_style": vp["stop_instruction"],
+            "sell_rule": vp["sell_instruction"],
+            "gap_rule": vp["gap_rule"],
+            "probe_tranche_pct": vp["weight_pct"],
+            "add_tranche_pct": 0.0,
+            "add_tranche_rule": "一次买足计划股数，不加仓、不补仓",
+            "take_profit_split": vp["sell_instruction"],
+            "time_windows": [],
+        },
+    })
+    return item
+
+
+def _compact_pool_history(by_date: dict[str, Any], keep_latest: int = 2) -> dict[str, Any]:
+    """Keep the heavy resonance bench only on the latest pool days (premarket needs the newest one)."""
+    keys = sorted(by_date)[-MAX_POOL_DAYS:]
+    out = {k: by_date[k] for k in keys}
+    for k in keys[:-keep_latest]:
+        bucket = out.get(k)
+        if not isinstance(bucket, dict):
+            continue
+        docs = [bucket] + [e for e in (bucket.get("editions") or {}).values() if isinstance(e, dict)]
+        for d in docs:
+            ctx = d.get("verified_plan_context")
+            if isinstance(ctx, dict) and ctx.get("resonance_bench"):
+                d["verified_plan_context"] = {kk: vv for kk, vv in ctx.items() if kk != "resonance_bench"}
+    return out
 
 
 def _pool_edition_summary(doc: Mapping[str, Any] | None) -> dict[str, Any] | None:
@@ -1772,7 +1636,8 @@ def build_four_lane_pool(
     persist: bool = True,
     force: bool = False,
 ) -> dict[str, Any]:
-    """Generate the SINGLE authoritative 4-lane daily action pool from MarketTruthSnapshot."""
+    """Generate the authoritative daily pool from the frozen verified dual-wallet rules."""
+    del top_n  # pool size is fixed by the verified wallet slots
     truth = dict(market_truth) if market_truth else load_market_truth(engine, trade_date=trade_date)
     td = str(truth.get("trade_date") or trade_date or "")
     if not td or truth.get("status") != "READY":
@@ -1789,7 +1654,6 @@ def build_four_lane_pool(
                 "flat_items": [],
             }
 
-    target_n = max(1, int(top_n))
     hist_doc = _kv_read(engine, ACTION_POOL_KEY) or {"schema": POOL_SCHEMA, "by_date": {}}
     by_date: dict[str, dict[str, Any]] = dict(hist_doc.get("by_date") or {})
     existing = by_date.get(td) if isinstance(by_date.get(td), dict) else None
@@ -1797,71 +1661,91 @@ def build_four_lane_pool(
         not force
         and existing
         and existing.get("schema") == POOL_SCHEMA
+        and existing.get("status") == "READY"
         and existing.get("truth_hash") == truth.get("truth_hash")
-        and int(existing.get("top_n") or 0) == target_n
+        and existing.get("verified_strategy_version") == VERIFIED_STRATEGY_VERSION
     ):
         return existing
 
     sentiment = truth.get("sentiment") or {}
-    cycle = str(sentiment.get("cycle") or "EBB")
-    gate = truth.get("no_trade_gate") or {}
-    action_policy = dict(truth.get("action_policy") or {})
-    if not action_policy:
-        action_policy = evaluate_recommend_action_policy(
-            truth.get("metrics") or {},
-            sentiment=sentiment,
-            mainlines=truth.get("mainlines") or (),
-            external_gate=truth.get("external_gate"),
-            style_switch_facts=truth.get("style_switch_facts"),
-        )
-    if gate:
-        action_policy.setdefault("light", gate.get("light"))
-        action_policy.setdefault("no_trade", bool(gate.get("no_trade")))
-        action_policy.setdefault("frozen_lanes", list(gate.get("frozen_lanes") or []))
-    mainlines = list(truth.get("mainlines") or [])
-    active_mainlines = [m for m in mainlines if m.get("stage") in {"START", "FERMENT"}]
-
-    mainline_code_to_name: dict[str, str] = {}
-    for ml in (active_mainlines or mainlines):
-        ml_name_s = str(ml.get("name") or "")
-        for sc_m in (ml.get("member_codes") or []):
-            mainline_code_to_name.setdefault(str(sc_m).strip().zfill(6), ml_name_s)
-        for grp in ("leaders", "mid_caps", "low_catchups"):
-            for item in ml.get(grp) or []:
-                mainline_code_to_name.setdefault(str(item["stock_code"]).zfill(6), ml_name_s)
-
-    universe_df, critical_codes, lifting_risk_map, flaw_risk_map = _fetch_universe_frame(engine, td)
-    scored = score_four_lanes_frame(
-        universe_df,
-        action_policy=action_policy,
-        mainline_code_to_name=mainline_code_to_name,
-        trade_date=td,
-        top_n=target_n,
-        critical_risk_codes=critical_codes,
-        lifting_risk_map=lifting_risk_map,
-        flaw_risk_map=flaw_risk_map,
-    )
-
-    try:
-        from server.engine.strategy_evolution import EVOLUTION_STATE_KEY, get_active_lane_weights, _kv_read as _evo_kv_read
-        evo_weights = get_active_lane_weights(engine)
-        evo_pitfalls = (_evo_kv_read(engine, EVOLUTION_STATE_KEY) or {}).get("pitfall_tags") or {}
-        for item in (scored.get("flat_items") or []):
-            lane_k = str(item.get("lane") or "swing")
-            w = float(evo_weights.get(lane_k, 1.0))
-            raw_sc = float(item.get("score") or 0.0)
-            pit = evo_pitfalls.get(f"{lane_k}:{item.get('volume_price_tag') or ''}")
-            pen = float(pit.get("score_penalty") or 0.0) if isinstance(pit, dict) else 0.0
-            item["raw_score"] = round(raw_sc, 1)
-            item["evolution_weight"] = w
-            item["pitfall_penalty"] = pen
-            item["score"] = round(max(0.0, raw_sc * w + pen), 1)
-        if isinstance(scored.get("flat_items"), list):
-            scored["flat_items"].sort(key=lambda x: float(x.get("score") or 0.0), reverse=True)
-    except Exception:
-        pass
-
     observed_at = _now_shanghai().strftime("%Y-%m-%d %H:%M:%S")
+    plan = build_post_close_plan(engine, td)
+    base_doc: dict[str, Any] = {
+        "schema": POOL_SCHEMA,
+        "edition": "post_close",
+        "trade_date": td,
+        "close_trade_date": str(truth.get("close_trade_date") or td),
+        "applicable_trade_date": str(truth.get("applicable_trade_date") or ""),
+        "data_cutoff_at": f"{td} 15:00:00",
+        "observed_at": observed_at,
+        "truth_hash": truth.get("truth_hash"),
+        "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
+        "sentiment_cycle": str(sentiment.get("cycle") or ""),
+        "sentiment_label": sentiment.get("label", ""),
+        "flow_coverage": plan.get("flow_coverage"),
+    }
+
+    if plan["status"] == "WAITING_DATA":
+        if (
+            not force
+            and existing
+            and existing.get("status") == "WAITING_DATA"
+            and existing.get("truth_hash") == truth.get("truth_hash")
+            and existing.get("flow_coverage") == plan.get("flow_coverage")
+        ):
+            return existing
+        decision = decision_summary(status="WAITING_DATA", counts={}, plan_reasons=[], waiting_reason=str(plan["reason"]))
+        doc = {
+            **base_doc,
+            "status": "WAITING_DATA",
+            "reason": plan["reason"],
+            "decision": decision,
+            "action_policy": verified_action_policy({}, decision),
+            "lanes": {k: [] for k in LANE_ORDER},
+            "flat_items": [],
+            "total_candidates": 0,
+            "no_trade": True,
+            "light": decision["light"],
+            "position_cap_pct": 0,
+            "single_stock_cap_pct": 0,
+        }
+        if persist:
+            by_date[td] = doc
+            _kv_write(engine, ACTION_POOL_KEY, {"schema": POOL_SCHEMA, "updated_at": observed_at, "by_date": _compact_pool_history(by_date)}, updated_by="four_lanes")
+        return doc
+    if plan["status"] != "READY":
+        return {**base_doc, "status": "UNAVAILABLE", "reason": plan.get("reason"), "lanes": {}, "flat_items": []}
+
+    cand_codes = [
+        str(c["stock_code"])
+        for key in ("icepoint", "routine")
+        for c in ((plan.get("candidates") or {}).get(key) or [])
+    ]
+    critical, flaw_map = load_stock_risk_flags(engine, td, stock_codes=cand_codes)
+    buy_d, sell_d = next_trade_dates(engine, td, 2)
+    counts: dict[str, int] = {}
+    picked: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    vetoed: list[dict[str, str]] = []
+    for key in ("icepoint", "routine"):
+        rank = 0
+        for cand in (plan.get("candidates") or {}).get(key) or []:
+            if cand["stock_code"] in critical:
+                vetoed.append({"stock_code": cand["stock_code"], "stock_name": cand["stock_name"], "reason": "近期重大风险公告（立案/退市/造假等）一票否决"})
+                continue
+            rank += 1
+            picked.append((cand, build_operation_plan(cand, signal_date=td, buy_date=buy_d, sell_date=sell_d, rank=rank)))
+        counts[key] = rank
+    decision = decision_summary(
+        status="READY",
+        counts=counts,
+        plan_reasons=plan.get("reasons") or [],
+        crash_lock=bool((plan.get("market") or {}).get("crash_lock")),
+    )
+    policy = verified_action_policy(counts, decision)
+    flat = [verified_pool_item(c, vp, policy, flaw=flaw_map.get(c["stock_code"])) for c, vp in picked]
+    lanes: dict[str, list[dict[str, Any]]] = {k: [] for k in LANE_ORDER}
+    lanes["short_term"] = flat
+
     raw_existing_pm = ((existing or {}).get("editions") or {}).get("premarket") if isinstance(existing, dict) else None
     existing_premarket = (
         raw_existing_pm
@@ -1869,41 +1753,35 @@ def build_four_lane_pool(
         and (not truth.get("truth_hash") or raw_existing_pm.get("truth_hash") == truth.get("truth_hash"))
         else None
     )
-
     core_doc: dict[str, Any] = {
-        "schema": POOL_SCHEMA,
+        **base_doc,
         "status": "READY",
-        "edition": "post_close",
         "stage": "PRE_AUCTION_WATCH",
-        "trade_date": td,
-        "close_trade_date": str(truth.get("close_trade_date") or td),
-        "applicable_trade_date": str(truth.get("applicable_trade_date") or ""),
-        "data_cutoff_at": f"{td} 15:00:00",
-        "observed_at": observed_at,
-        "truth_hash": truth.get("truth_hash"),
-        "top_n": target_n,
-        "sentiment_cycle": cycle,
-        "sentiment_label": sentiment.get("label", cycle),
-        "action_policy": action_policy,
-        "active_styles": scored.get("active_styles") or [],
-        "dormant_styles": scored.get("dormant_styles") or [],
-        "frozen_lanes": list(gate.get("frozen_lanes") or action_policy.get("frozen_lanes") or []),
-        "style_reasons": scored.get("style_reasons") or {},
-        "elastic_ratio_pct": scored.get("elastic_ratio_pct"),
-        "steady_ratio_pct": scored.get("steady_ratio_pct"),
-        "style_mix_label": scored.get("style_mix_label") or action_policy.get("style_mix_label") or "",
-        "min_quality_score": scored.get("min_quality_score"),
+        "top_n": len(flat),
+        "decision": decision,
+        "mainline_radar": plan.get("mainline_radar") or {},
+        "flow_audit": plan.get("flow_audit") or {},
+        "verified_plan_context": plan,
+        "risk_vetoed": vetoed,
+        "action_policy": policy,
+        "active_styles": ["short_term"] if flat else [],
+        "dormant_styles": [k for k in LANE_ORDER if k != "short_term" or not flat],
+        "frozen_lanes": [],
+        "style_reasons": {},
+        "elastic_ratio_pct": None,
+        "steady_ratio_pct": None,
+        "style_mix_label": decision["headline"],
         "style_switch_facts": truth.get("style_switch_facts") or {},
-        "no_trade": bool(gate.get("no_trade") or action_policy.get("action_level") == "WATCH_ONLY"),
-        "light": gate.get("light", action_policy.get("light", "YELLOW")),
-        "position_cap_pct": int(action_policy.get("position_cap_pct") or 0),
-        "single_stock_cap_pct": int(action_policy.get("single_stock_cap_pct") or 0),
+        "no_trade": decision["status"] != "TRADE",
+        "light": decision["light"],
+        "position_cap_pct": int(policy["position_cap_pct"]),
+        "single_stock_cap_pct": int(policy["single_stock_cap_pct"]),
         "sector_concentration_cap_pct": SECTOR_CONCENTRATION_CAP_PCT,
-        "intraday_time_windows": [dict(w) for w in INTRADAY_TIME_WINDOWS],
-        "lane_notes": scored["lane_notes"],
-        "lanes": scored["lanes"],
-        "flat_items": scored["flat_items"],
-        "total_candidates": len(scored["flat_items"]),
+        "intraday_time_windows": [],
+        "lane_notes": {k: (f"已验证双钱包规则 {VERIFIED_STRATEGY_VERSION}" if k == "short_term" else "不在已验证规则内") for k in LANE_ORDER},
+        "lanes": lanes,
+        "flat_items": flat,
+        "total_candidates": len(flat),
         "auction_confirmed_at": None,
     }
     post_close_copy = json.loads(json.dumps(core_doc, ensure_ascii=False))
@@ -1920,8 +1798,7 @@ def build_four_lane_pool(
 
     if persist:
         by_date[td] = pool_doc
-        trimmed = {k: by_date[k] for k in sorted(by_date)[-MAX_POOL_DAYS:]}
-        _kv_write(engine, ACTION_POOL_KEY, {"schema": POOL_SCHEMA, "updated_at": observed_at, "by_date": trimmed}, updated_by="four_lanes")
+        _kv_write(engine, ACTION_POOL_KEY, {"schema": POOL_SCHEMA, "updated_at": observed_at, "by_date": _compact_pool_history(by_date)}, updated_by="four_lanes")
 
     return pool_doc
 
@@ -1970,17 +1847,21 @@ def confirm_auction_pool(
     pool_doc: Mapping[str, Any],
     *,
     quotes_by_code: Mapping[str, Mapping[str, Any]] | None = None,
-    sector_quotes: Mapping[str, Mapping[str, Any]] | None = None,
     persist: bool = True,
 ) -> dict[str, Any]:
-    """09:26 execution gate: upgrade valid opens to EXECUTABLE; invalidate over-consensus/nuclear/weak-vs-sector opens."""
+    """09:26 gate for verified picks: open gap in [-3.5%, +4%) -> EXECUTABLE (re-sized at the open), else skip."""
     updated = json.loads(json.dumps(pool_doc, ensure_ascii=False, default=str))
-    lanes = updated.get("lanes") or {}
-    all_codes = sorted({item["stock_code"] for items in lanes.values() for item in items})
+    items = [dict(x) for x in (updated.get("flat_items") or []) if isinstance(x, dict)]
+    if not items and isinstance(updated.get("lanes"), Mapping):
+        items = [
+            dict(x)
+            for ls in (updated.get("lanes") or {}).values()
+            for x in (ls or [])
+            if isinstance(x, dict)
+        ]
+    all_codes = sorted({str(it.get("stock_code") or "").zfill(6) for it in items if it.get("stock_code")})
     qmap: dict[str, dict[str, Any]] = {str(k): dict(v) for k, v in (quotes_by_code or {}).items()}
-    smap: dict[str, dict[str, Any]] = {str(k): dict(v) for k, v in (sector_quotes or {}).items()}
     td = str(updated.get("trade_date") or "")
-    is_def = bool((updated.get("action_policy") or {}).get("is_defensive"))
 
     if not qmap and all_codes:
         ph = ",".join(f":q{i}" for i in range(len(all_codes)))
@@ -1988,122 +1869,69 @@ def confirm_auction_pool(
             with engine.connect() as conn:
                 rows = conn.execute(
                     text(
-                        f"SELECT stock_code, open, price, pre_close, change_pct, amount "
+                        f"SELECT stock_code, open, price, pre_close, change_pct "
                         f"FROM sm_stock_snapshot WHERE stock_code IN ({ph})"
                     ),
                     {f"q{i}": c for i, c in enumerate(all_codes)},
                 ).fetchall()
-            for sc, op, px, pre, pct, amt in rows:
+            for sc, op, px, pre, pct in rows:
                 qmap[str(sc).zfill(6)] = {
                     "open": float(op or px or 0),
                     "pre_close": float(pre or 0),
                     "change_pct": float(pct or 0),
-                    "auction_amount": float(amt or 0),
                 }
         except Exception:
             pass
 
-    if not smap:
-        try:
-            with engine.connect() as conn:
-                c_rows = conn.execute(
-                    text(
-                        "SELECT COALESCE(c.name, cur.index_code), cur.change_pct "
-                        "FROM sm_concept_east_current cur "
-                        "LEFT JOIN si_concept_code_east c ON c.concept_code = cur.index_code"
-                    )
-                ).fetchall()
-            for nm, pct in c_rows:
-                if nm and pct is not None:
-                    smap[str(nm)] = {"change_pct": float(pct)}
-        except Exception:
-            pass
-
-    flat_out: list[dict[str, Any]] = []
     exec_cnt = inv_cnt = watch_cnt = pend_cnt = 0
-    for lane_key in LANE_ORDER:
-        for item in lanes.get(lane_key) or []:
-            if item.get("watch_only"):
-                item["auction_status"] = "WATCH_ONLY"
-                item["stage"] = "WATCH_ONLY"
-                watch_cnt += 1
-                flat_out.append(item)
-                continue
-            sc = str(item["stock_code"]).zfill(6)
-            q = qmap.get(sc)
-            if not q or float(q.get("open") or 0) <= 0:
-                item["auction_status"] = "PENDING_AUCTION"
-                item["stage"] = "PRE_AUCTION_WATCH"
-                item["auction_note"] = "竞价快照暂缺，待开盘观察"
-                pend_cnt += 1
-                flat_out.append(item)
-                continue
-            op = float(q["open"])
-            pre = float(q.get("pre_close") or item.get("close") or 0)
-            gap_pct = ((op / pre - 1.0) * 100.0) if pre > 0 else float(q.get("change_pct") or 0)
-            lim = _limit_ratio(sc, item.get("stock_name", ""), trade_date=td or None)
-            no_chase_pct = float(item.get("no_chase_pct") or _no_chase_cap_pct(sc))
-            sector_key = str(item.get("mainline_name") or item.get("industry") or "")
-            sec_q = smap.get(sector_key) or {}
-            sec_gap = float(sec_q["change_pct"]) if sec_q.get("change_pct") is not None else None
-            auc_amt = float(q.get("auction_amount") or 0.0)
-            prev_amt = float(item.get("amount_yi") or 0.0) * 1e8
-            auc_ratio = (auc_amt / prev_amt) if (auc_amt > 0 and prev_amt > 0) else None
+    for item in items:
+        if item.get("watch_only"):
+            item["auction_status"] = "WATCH_ONLY"
+            item["stage"] = "WATCH_ONLY"
+            watch_cnt += 1
+            continue
+        sc = str(item["stock_code"]).zfill(6)
+        q = qmap.get(sc)
+        if not q or float(q.get("open") or 0) <= 0:
+            item["auction_status"] = "PENDING_AUCTION"
+            item["stage"] = "PRE_AUCTION_WATCH"
+            item["auction_note"] = "竞价快照暂缺，待开盘观察"
+            pend_cnt += 1
+            continue
+        op = float(q["open"])
+        vp = dict(item.get("verified_plan") or {})
+        pre = float(q.get("pre_close") or vp.get("signal_close") or item.get("close") or 0)
+        gap_pct = ((op / pre - 1.0) * 100.0) if pre > 0 else float(q.get("change_pct") or 0)
+        lim = _limit_ratio(sc, item.get("stock_name", ""), trade_date=td or None)
+        status, note = verified_auction_gate(gap_pct, at_limit=bool(pre > 0 and op >= pre * lim * 0.997))
+        item["auction_open"] = round(op, 2)
+        item["auction_gap_pct"] = round(gap_pct, 2)
+        item["auction_status"] = status
+        item["stage"] = status
+        item["auction_note"] = note
+        item["auction_reason_code"] = "AUCTION_PASS" if status == "EXECUTABLE" else "VERIFIED_GAP_RULE"
+        if status == "EXECUTABLE":
+            exec_cnt += 1
+            if vp.get("strategy_key"):
+                item["verified_plan"] = build_operation_plan(
+                    {"strategy_key": vp["strategy_key"], "close": vp.get("signal_close") or pre},
+                    signal_date=str(vp.get("signal_date") or td),
+                    buy_date=str(vp.get("buy_date") or ""),
+                    sell_date=str(vp.get("sell_date") or ""),
+                    rank=int(vp.get("rank") or 1),
+                    entry_price=op,
+                )
+                item["stop_price"] = item["verified_plan"]["stop_price"]
+                item["stop_loss_price"] = item["verified_plan"]["stop_price"]
+                item["hard_stop_price"] = item["verified_plan"]["stop_price"]
+        else:
+            inv_cnt += 1
 
-            item["auction_open"] = round(op, 2)
-            item["auction_gap_pct"] = round(gap_pct, 2)
-            if sec_gap is not None:
-                item["sector_auction_gap_pct"] = round(sec_gap, 2)
-            if auc_ratio is not None:
-                item["auction_vol_ratio"] = round(auc_ratio, 4)
-
-            weak_floor = -2.5 if is_def else -4.0
-            if (pre > 0 and op >= pre * lim * 0.997) or gap_pct >= no_chase_pct:
-                item["auction_status"] = "INVALIDATED"
-                item["auction_reason_code"] = "OVER_CONSENSUS_OR_LIMIT"
-                item["stage"] = "INVALIDATED"
-                item["auction_note"] = f"竞价过度一致/涨停({gap_pct:+.2f}%)，买不到且禁追高，当场作废"
-                inv_cnt += 1
-            elif gap_pct <= weak_floor:
-                item["auction_status"] = "INVALIDATED"
-                item["auction_reason_code"] = "NUCLEAR_WEAK_OPEN"
-                item["stage"] = "INVALIDATED"
-                item["auction_note"] = f"竞价核按钮/大幅低开({gap_pct:+.2f}%)破承接，当场作废"
-                inv_cnt += 1
-            elif sec_gap is not None and sec_gap >= 0.8 and gap_pct < sec_gap - 2.5:
-                item["auction_status"] = "INVALIDATED"
-                item["auction_reason_code"] = "WEAKER_THAN_SECTOR"
-                item["stage"] = "INVALIDATED"
-                item["auction_note"] = f"明显弱于板块({sector_key} {sec_gap:+.2f}% vs 个股 {gap_pct:+.2f}%)，弃弱留强作废"
-                inv_cnt += 1
-            elif auc_ratio is not None and gap_pct >= 2.5 and auc_ratio < 0.015:
-                item["auction_status"] = "INVALIDATED"
-                item["auction_reason_code"] = "LOW_VOL_FAKE_HIGH"
-                item["stage"] = "INVALIDATED"
-                item["auction_note"] = f"竞价无量虚高({gap_pct:+.2f}% / 竞价量比{auc_ratio*100:.1f}%)，防诱多作废"
-                inv_cnt += 1
-            elif auc_ratio is not None and gap_pct <= -2.0 and auc_ratio >= 0.08:
-                item["auction_status"] = "INVALIDATED"
-                item["auction_reason_code"] = "NUCLEAR_VOLUME_DUMP"
-                item["stage"] = "INVALIDATED"
-                item["auction_note"] = f"竞价爆量核按钮({gap_pct:+.2f}% / 竞价量比{auc_ratio*100:.1f}%)，当场作废"
-                inv_cnt += 1
-            elif auc_ratio is not None and auc_ratio < 0.01 and gap_pct < 0 and lane_key == "short_term":
-                item["auction_status"] = "INVALIDATED"
-                item["auction_reason_code"] = "WEAK_AUCTION_SUPPORT"
-                item["stage"] = "INVALIDATED"
-                item["auction_note"] = f"短线低开({gap_pct:+.2f}%)且竞价承接量能不足({auc_ratio*100:.1f}%)，作废"
-                inv_cnt += 1
-            else:
-                item["auction_status"] = "EXECUTABLE"
-                item["auction_reason_code"] = "AUCTION_PASS"
-                item["stage"] = "EXECUTABLE"
-                sec_txt = f"｜板块 {sec_gap:+.2f}%" if sec_gap is not None else ""
-                item["auction_note"] = f"🟢 竞价 {gap_pct:+.2f}% 拍板绿灯可执行{sec_txt}"
-                exec_cnt += 1
-            flat_out.append(item)
-
-    updated["flat_items"] = flat_out
+    lanes: dict[str, list[dict[str, Any]]] = {k: [] for k in LANE_ORDER}
+    for it in items:
+        lanes.setdefault(str(it.get("lane") or "short_term"), []).append(it)
+    updated["flat_items"] = items
+    updated["lanes"] = lanes
     updated["stage"] = "AUCTION_CONFIRMED"
     updated["auction_summary"] = {
         "executable": exec_cnt,
@@ -2127,7 +1955,7 @@ def confirm_auction_pool(
         _kv_write(
             engine,
             ACTION_POOL_KEY,
-            {"schema": POOL_SCHEMA, "updated_at": updated["auction_confirmed_at"], "by_date": by_date},
+            {"schema": POOL_SCHEMA, "updated_at": updated["auction_confirmed_at"], "by_date": _compact_pool_history(by_date)},
             updated_by="four_lanes_auction",
         )
     return updated
