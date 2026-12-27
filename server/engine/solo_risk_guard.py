@@ -7,6 +7,7 @@ Strictly read-only on real broker accounts (real_order_authority = False).
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -422,10 +423,13 @@ UNIFIED_PAPER_FRICTION_PCT = 0.15
 
 
 def _default_unified_paper_state() -> dict[str, Any]:
+    from server.engine.verified_strategy import VERIFIED_STRATEGY_VERSION
+
     return {
         "schema": "probiga.unified-four-lane-paper-ledger.v1",
+        "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
         "mode": "SIMULATION_ONLY",
-        "label": "统一四赛道策略自动模拟账本（SIMULATION_ONLY / 样本外模拟跟踪）",
+        "label": f"已验证双钱包自动模拟盘（SIMULATION_ONLY · {VERIFIED_STRATEGY_VERSION}）",
         "automatic_real_order_submission": False,
         "real_order_authority": False,
         "initial_capital": UNIFIED_PAPER_INITIAL_CASH,
@@ -445,6 +449,8 @@ def _default_unified_paper_state() -> dict[str, Any]:
 
 
 def _summarize_unified_paper_state(state: dict[str, Any]) -> dict[str, Any]:
+    from server.engine.verified_strategy import VERIFIED_STRATEGY_VERSION
+
     open_pos = list(state.get("open_positions") or [])
     closed = list(state.get("closed_trades") or [])
     wins = sum(1 for t in closed if float(t.get("net_ret_pct") or 0.0) > 0)
@@ -463,11 +469,25 @@ def _summarize_unified_paper_state(state: dict[str, Any]) -> dict[str, Any]:
     max_dd = round(max(float(state.get("max_drawdown_pct") or 0.0), dd_pct), 2)
     cash_pct = round((cash / total_equity) * 100.0, 1) if total_equity > 0 else 100.0
     defense_days = int(state.get("cash_defense_days") or 0)
+    eq_curve = list(state.get("equity_curve") or [])
+    v_days = sum(1 for e in eq_curve if e.get("strategy_version") == VERIFIED_STRATEGY_VERSION)
+    main_mv = sum(
+        float(p.get("shares") or 0) * float(p.get("latest_price") or p.get("entry_price") or 0.0)
+        for p in open_pos if p.get("wallet") == "main"
+    )
+    rt_mv = sum(
+        float(p.get("shares") or 0) * float(p.get("latest_price") or p.get("entry_price") or 0.0)
+        for p in open_pos if p.get("wallet") == "routine"
+    )
     return {
         "schema": str(state.get("schema") or "probiga.unified-four-lane-paper-ledger.v1"),
+        "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
+        "verified_validation_days": v_days,
+        "verified_validation_target_days": 20,
+        "verified_validation_label": f"模拟盘实盘前检验进度：{v_days}/20 个交易日（版本 {VERIFIED_STRATEGY_VERSION}）",
         "mode": "SIMULATION_ONLY",
-        "label": "统一四赛道主模拟盘（SIMULATION_ONLY · 09:26竞价确认按实时价建仓）",
-        "entry_timing_rule": "09:26 竞价确认后按实时价统一建仓 · 18:15 仅收盘盯市与止损/止盈平仓",
+        "label": f"已验证双钱包自动模拟盘（SIMULATION_ONLY · {VERIFIED_STRATEGY_VERSION}）",
+        "entry_timing_rule": "09:26 开盘价买入（高开≥4%或低开<-3.5%跳过）· 第2个交易日14:57收盘卖出",
         "automatic_real_order_submission": False,
         "real_order_authority": False,
         "active": bool(state.get("last_trade_date")),
@@ -476,6 +496,12 @@ def _summarize_unified_paper_state(state: dict[str, Any]) -> dict[str, Any]:
         "initial_capital": round(init_cap, 2),
         "cash": round(cash, 2),
         "positions_market_value": round(pos_mv, 2),
+        "wallet_usage": {
+            "main_pct": round(main_mv / total_equity * 100.0, 1) if total_equity > 0 else 0.0,
+            "main_cap_pct": 50.0,
+            "routine_pct": round(rt_mv / total_equity * 100.0, 1) if total_equity > 0 else 0.0,
+            "routine_cap_pct": 20.0,
+        },
         "total_equity": total_equity,
         "cash_pct": cash_pct,
         "nav": nav,
@@ -489,7 +515,7 @@ def _summarize_unified_paper_state(state: dict[str, Any]) -> dict[str, Any]:
         "cash_defense_days": defense_days,
         "open_positions": open_pos[:12],
         "recent_closed_trades": closed[:15],
-        "equity_curve": list(state.get("equity_curve") or [])[-30:],
+        "equity_curve": eq_curve[-30:],
     }
 
 
@@ -600,22 +626,85 @@ def sync_unified_paper_ledger(
                 }
 
         remaining_open: list[dict[str, Any]] = []
+        from server.engine.verified_strategy import MAX_PER_INDUSTRY, VERIFIED_STRATEGY_VERSION, WALLETS
+
         for pos in open_positions:
             code = str(pos.get("stock_code") or "").zfill(6)
             entry_date = str(pos.get("entry_date") or "")[:10]
             last_mark = str(pos.get("last_mark_date") or entry_date)[:10]
             entry_px = float(pos.get("entry_price") or 0.0)
-            # Backfill missing hard_stop / stop_price so both UI and exit engine stay consistent
-            stop_px = float(pos.get("hard_stop") or pos.get("stop_price") or (round(entry_px * 0.94, 4) if entry_px > 0 else 0.0))
+            is_verified_pos = bool(pos.get("verified_strategy_version") or pos.get("wallet") in WALLETS)
+            w_key = str(pos.get("wallet") or "main")
+            def_stop_ratio = float((WALLETS.get(w_key) or {}).get("stop_ratio") or 0.93) if is_verified_pos else 0.94
+            stop_px = float(pos.get("hard_stop") or pos.get("stop_price") or (round(entry_px * def_stop_ratio, 4) if entry_px > 0 else 0.0))
             if stop_px > 0:
                 pos["hard_stop"] = round(stop_px, 4)
                 pos["stop_price"] = round(stop_px, 4)
             bar = bars_today.get(code)
-            if not bar or bar["close"] <= 0 or entry_date >= td:
+            if not bar or bar["close"] <= 0:
+                remaining_open.append(pos)
+                continue
+            if entry_date > td:
                 remaining_open.append(pos)
                 continue
 
             shares = int(pos.get("shares") or 0)
+            cls_pnl = ((bar["close"] / entry_px) - 1.0) * 100.0 if entry_px > 0 else 0.0
+            if is_verified_pos:
+                # Verified 2-day rule: Day 1 (entry_date == td) cannot sell in A-share T+1;
+                # Day 2 (td > entry_date, holding_days >= 2 or td >= sell_date) sells at close!
+                if entry_date == td:
+                    pos["latest_price"] = round(bar["close"], 4)
+                    pos["last_mark_date"] = td
+                    pos["holding_days"] = 1
+                    pos["unrealized_pnl_pct"] = round(cls_pnl, 2)
+                    pos["last_diagnosis"] = f"买入第1天(T+1锁仓) · 计划卖出日 {pos.get('sell_date') or '次日'} 14:57"
+                    remaining_open.append(pos)
+                    continue
+                hold_days = max(2, int(pos.get("holding_days") or 1) + (1 if last_mark < td else 0))
+                sell_date = str(pos.get("sell_date") or "")[:10]
+                if hold_days >= 2 or (sell_date and td >= sell_date):
+                    exit_px = bar["close"]
+                    exit_reason = "STOP_LOSS_CLOSE" if (stop_px > 0 and exit_px <= stop_px) else "TIME_EXIT_2D"
+                    gross_ret_pct = (exit_px / entry_px - 1.0) * 100.0
+                    net_ret_pct = round(gross_ret_pct - UNIFIED_PAPER_FRICTION_PCT, 2)
+                    half_fee = UNIFIED_PAPER_FRICTION_PCT / 2.0 / 100.0
+                    proceeds = round(shares * exit_px * (1.0 - half_fee), 2)
+                    pnl_yuan = round(proceeds - float(pos.get("cost_amount") or shares * entry_px * (1.0 + half_fee)), 2)
+                    cash = round(cash + proceeds, 2)
+                    closed_trades.insert(
+                        0,
+                        {
+                            "stock_code": code,
+                            "stock_name": str(pos.get("stock_name") or code),
+                            "lane": str(pos.get("lane") or "short_term"),
+                            "lane_name": str(pos.get("strategy_label") or pos.get("lane_name") or "双钱包"),
+                            "wallet": w_key,
+                            "strategy_key": str(pos.get("strategy_key") or ""),
+                            "verified_strategy_version": str(pos.get("verified_strategy_version") or VERIFIED_STRATEGY_VERSION),
+                            "entry_date": entry_date,
+                            "exit_date": td,
+                            "entry_price": round(entry_px, 4),
+                            "exit_price": round(exit_px, 4),
+                            "shares": shares,
+                            "holding_days": hold_days,
+                            "exit_reason": exit_reason,
+                            "net_ret_pct": net_ret_pct,
+                            "pnl_yuan": pnl_yuan,
+                        },
+                    )
+                    continue
+                pos["latest_price"] = round(bar["close"], 4)
+                pos["last_mark_date"] = td
+                pos["holding_days"] = hold_days
+                pos["unrealized_pnl_pct"] = round(cls_pnl, 2)
+                remaining_open.append(pos)
+                continue
+
+            if entry_date >= td:
+                remaining_open.append(pos)
+                continue
+
             tp_px = float(pos.get("take_profit_1") or 0.0)
             lane = str(pos.get("lane") or "swing")
             max_days = 5 if lane in {"short_term", "mainline"} else 15
@@ -625,11 +714,9 @@ def sync_unified_paper_ledger(
             vol_ratio = float(bar.get("vol_ratio") or 1.0)
             chg_v = float(bar.get("change_pct") or 0.0)
             hi_pnl = ((bar["high"] / entry_px) - 1.0) * 100.0 if entry_px > 0 else 0.0
-            cls_pnl = ((bar["close"] / entry_px) - 1.0) * 100.0 if entry_px > 0 else 0.0
             peak_pnl = max(float(pos.get("peak_pnl_pct") or 0.0), hi_pnl)
             pos["peak_pnl_pct"] = round(peak_pnl, 2)
 
-            # Delayed trailing profit lock (verified OOS: avoid choking winners early)
             if entry_px > 0:
                 if peak_pnl >= 14.0:
                     trail_px = max(ma5_v, entry_px * 1.07) if ma5_v > 0 else entry_px * 1.07
@@ -716,78 +803,167 @@ def sync_unified_paper_ledger(
         held_set = {str(p.get("stock_code") or "").zfill(6) for p in open_positions}
         opened_today = any(str(p.get("entry_date") or "")[:10] == exec_td for p in open_positions)
         opened_count = 0
+        is_verified_pool = bool(
+            action_pool.get("verified_strategy_version")
+            or any(isinstance(it.get("verified_plan"), Mapping) or it.get("wallet") in WALLETS for it in candidates)
+        )
 
-        if mode == "auction" and not no_trade and eff_pos_cap > 0 and eff_single_cap > 0 and candidates and not opened_today:
-            eligible_elastic: list[dict[str, Any]] = []
-            eligible_steady: list[dict[str, Any]] = []
-            for it in candidates:
-                code = str(it.get("stock_code") or "").zfill(6)
-                if not code or code in held_set:
-                    continue
-                auct_st = str(it.get("auction_status") or "").upper()
-                if auct_st != "EXECUTABLE":
-                    continue
-                px = float(it.get("auction_open") or it.get("live_price") or 0.0)
-                if px <= 0:
-                    continue
-                bucket, _ = resolve_style_bucket(it)
-                if bucket == "ELASTIC":
-                    eligible_elastic.append(it)
-                else:
-                    eligible_steady.append(it)
+        if mode == "auction" and candidates and not opened_today:
+            if is_verified_pool:
+                # Physically isolated dual-wallet execution: main (50%/4) and routine (20%/2) never steal slots!
+                half_fee = UNIFIED_PAPER_FRICTION_PCT / 2.0 / 100.0
+                for w_key in ("main", "routine"):
+                    w_meta = WALLETS[w_key]
+                    w_cap_yuan = total_eq_now * (float(w_meta["cap_pct"]) / 100.0)
+                    w_slots = int(w_meta["slots"])
+                    w_open = [p for p in open_positions if p.get("wallet") == w_key]
+                    w_used_yuan = sum(
+                        float(p.get("shares") or 0) * float(p.get("latest_price") or p.get("entry_price") or 0.0)
+                        for p in w_open
+                    )
+                    w_cnt = len(w_open)
+                    w_ind_used: dict[str, int] = {}
+                    for p in w_open:
+                        ind_p = str(p.get("industry") or "")
+                        if ind_p:
+                            w_ind_used[ind_p] = w_ind_used.get(ind_p, 0) + 1
+                    w_cands = [
+                        it for it in candidates
+                        if str((it.get("verified_plan") or {}).get("wallet") or it.get("wallet") or "") == w_key
+                        and str(it.get("auction_status") or "").upper() == "EXECUTABLE"
+                    ]
+                    slot_budget = total_eq_now * (float(w_meta["cap_pct"]) / w_slots / 100.0)
+                    for it in w_cands:
+                        if w_cnt >= w_slots:
+                            break
+                        code = str(it.get("stock_code") or "").zfill(6)
+                        ind = str(it.get("industry") or "")
+                        if not code or code in held_set:
+                            continue
+                        if ind and w_ind_used.get(ind, 0) >= MAX_PER_INDUSTRY:
+                            continue
+                        px = float(it.get("auction_open") or it.get("live_price") or 0.0)
+                        if px <= 0:
+                            continue
+                        avail_w = min(cash / (1.0 + half_fee), max(0.0, w_cap_yuan - w_used_yuan))
+                        target_alloc = min(avail_w, slot_budget)
+                        lots = int(target_alloc // (px * 100.0))
+                        if lots <= 0:
+                            continue
+                        shares = lots * 100
+                        gross_cost = round(shares * px, 2)
+                        cost_with_fee = round(gross_cost * (1.0 + half_fee), 2)
+                        if cost_with_fee > cash:
+                            continue
+                        vp = dict(it.get("verified_plan") or {})
+                        stop_px = round(px * float(w_meta["stop_ratio"]), 4)
+                        cash = round(cash - cost_with_fee, 2)
+                        w_used_yuan += gross_cost
+                        w_cnt += 1
+                        if ind:
+                            w_ind_used[ind] = w_ind_used.get(ind, 0) + 1
+                        held_set.add(code)
+                        open_positions.append({
+                            "stock_code": code,
+                            "stock_name": str(it.get("stock_name") or code),
+                            "industry": ind,
+                            "lane": str(it.get("lane") or "short_term"),
+                            "lane_name": str(vp.get("strategy_label") or it.get("strategy_label") or w_meta["label"]),
+                            "wallet": w_key,
+                            "wallet_label": str(w_meta["label"]),
+                            "strategy_key": str(vp.get("strategy_key") or it.get("strategy_key") or ""),
+                            "strategy_label": str(vp.get("strategy_label") or it.get("strategy_label") or ""),
+                            "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
+                            "style_bucket": "ELASTIC" if w_key == "main" else "STEADY",
+                            "style_bucket_label": str(w_meta["label"]),
+                            "entry_date": exec_td,
+                            "sell_date": str(vp.get("sell_date") or ""),
+                            "last_mark_date": exec_td,
+                            "entry_price": round(px, 4),
+                            "latest_price": round(px, 4),
+                            "shares": shares,
+                            "cost_amount": cost_with_fee,
+                            "weight_pct": round(gross_cost / total_eq_now * 100.0, 1) if total_eq_now > 0 else 0.0,
+                            "hard_stop": stop_px,
+                            "stop_price": stop_px,
+                            "take_profit_1": 0.0,
+                            "peak_pnl_pct": 0.0,
+                            "holding_days": 1,
+                            "unrealized_pnl_pct": 0.0,
+                            "entry_mode": "auction_0926_verified",
+                            "recorded_at": now_str,
+                        })
+                        opened_count += 1
+            elif not no_trade and eff_pos_cap > 0 and eff_single_cap > 0:
+                eligible_elastic: list[dict[str, Any]] = []
+                eligible_steady: list[dict[str, Any]] = []
+                for it in candidates:
+                    code = str(it.get("stock_code") or "").zfill(6)
+                    if not code or code in held_set:
+                        continue
+                    auct_st = str(it.get("auction_status") or "").upper()
+                    if auct_st != "EXECUTABLE":
+                        continue
+                    px = float(it.get("auction_open") or it.get("live_price") or 0.0)
+                    if px <= 0:
+                        continue
+                    bucket, _ = resolve_style_bucket(it)
+                    if bucket == "ELASTIC":
+                        eligible_elastic.append(it)
+                    else:
+                        eligible_steady.append(it)
 
-            # Interleave elastic & steady candidates so both buckets get fair allocation at 09:26
-            eligible: list[dict[str, Any]] = []
-            for idx in range(max(len(eligible_elastic), len(eligible_steady))):
-                if idx < len(eligible_steady):
-                    eligible.append(eligible_steady[idx])
-                if idx < len(eligible_elastic):
-                    eligible.append(eligible_elastic[idx])
+                eligible: list[dict[str, Any]] = []
+                for idx in range(max(len(eligible_elastic), len(eligible_steady))):
+                    if idx < len(eligible_steady):
+                        eligible.append(eligible_steady[idx])
+                    if idx < len(eligible_elastic):
+                        eligible.append(eligible_elastic[idx])
 
-            for it in eligible[:4]:
-                avail_budget = min(cash, max(0.0, max_invested_yuan - cur_invested_yuan))
-                if avail_budget < 1000.0:
-                    break
-                code = str(it.get("stock_code") or "").zfill(6)
-                px = float(it.get("auction_open") or it.get("live_price") or 0.0)
-                target_alloc = min(avail_budget, total_eq_now * (eff_single_cap / 100.0))
-                lots = int(target_alloc // (px * 100.0))
-                if lots <= 0:
-                    continue
-                shares = lots * 100
-                cost_amt = round(shares * px, 2)
-                if cost_amt > cash:
-                    continue
-                hard_stop = float(it.get("hard_stop_price") or it.get("stop_loss_price") or it.get("stop_price") or round(px * 0.94, 2))
-                tp1 = float(it.get("take_profit_1") or round(px * 1.12, 2))
-                sb, sb_lbl = resolve_style_bucket(it)
-                cash = round(cash - cost_amt, 2)
-                cur_invested_yuan += cost_amt
-                held_set.add(code)
-                open_positions.append({
-                    "stock_code": code,
-                    "stock_name": str(it.get("stock_name") or code),
-                    "lane": str(it.get("lane") or "swing"),
-                    "lane_name": str(it.get("lane_name") or it.get("lane") or "统一四赛道"),
-                    "style_bucket": sb,
-                    "style_bucket_label": sb_lbl,
-                    "entry_date": exec_td,
-                    "last_mark_date": exec_td,
-                    "entry_price": round(px, 4),
-                    "latest_price": round(px, 4),
-                    "shares": shares,
-                    "cost_amount": cost_amt,
-                    "weight_pct": round(cost_amt / total_eq_now * 100.0, 1) if total_eq_now > 0 else 0.0,
-                    "hard_stop": round(hard_stop, 4),
-                    "stop_price": round(hard_stop, 4),
-                    "take_profit_1": round(tp1, 4),
-                    "peak_pnl_pct": 0.0,
-                    "holding_days": 0,
-                    "unrealized_pnl_pct": 0.0,
-                    "entry_mode": "auction_0926",
-                    "recorded_at": now_str,
-                })
-                opened_count += 1
+                for it in eligible[:4]:
+                    avail_budget = min(cash, max(0.0, max_invested_yuan - cur_invested_yuan))
+                    if avail_budget < 1000.0:
+                        break
+                    code = str(it.get("stock_code") or "").zfill(6)
+                    px = float(it.get("auction_open") or it.get("live_price") or 0.0)
+                    target_alloc = min(avail_budget, total_eq_now * (eff_single_cap / 100.0))
+                    lots = int(target_alloc // (px * 100.0))
+                    if lots <= 0:
+                        continue
+                    shares = lots * 100
+                    cost_amt = round(shares * px, 2)
+                    if cost_amt > cash:
+                        continue
+                    hard_stop = float(it.get("hard_stop_price") or it.get("stop_loss_price") or it.get("stop_price") or round(px * 0.94, 2))
+                    tp1 = float(it.get("take_profit_1") or round(px * 1.12, 2))
+                    sb, sb_lbl = resolve_style_bucket(it)
+                    cash = round(cash - cost_amt, 2)
+                    cur_invested_yuan += cost_amt
+                    held_set.add(code)
+                    open_positions.append({
+                        "stock_code": code,
+                        "stock_name": str(it.get("stock_name") or code),
+                        "lane": str(it.get("lane") or "swing"),
+                        "lane_name": str(it.get("lane_name") or it.get("lane") or "统一四赛道"),
+                        "style_bucket": sb,
+                        "style_bucket_label": sb_lbl,
+                        "entry_date": exec_td,
+                        "last_mark_date": exec_td,
+                        "entry_price": round(px, 4),
+                        "latest_price": round(px, 4),
+                        "shares": shares,
+                        "cost_amount": cost_amt,
+                        "weight_pct": round(cost_amt / total_eq_now * 100.0, 1) if total_eq_now > 0 else 0.0,
+                        "hard_stop": round(hard_stop, 4),
+                        "stop_price": round(hard_stop, 4),
+                        "take_profit_1": round(tp1, 4),
+                        "peak_pnl_pct": 0.0,
+                        "holding_days": 0,
+                        "unrealized_pnl_pct": 0.0,
+                        "entry_mode": "auction_0926",
+                        "recorded_at": now_str,
+                    })
+                    opened_count += 1
 
         # Step 3: Record equity curve & empty-position defense day (idempotent per trade_date)
         pos_mv = sum(
@@ -800,15 +976,16 @@ def sync_unified_paper_ledger(
         dd_pct = round(max(0.0, (1.0 - nav / peak_nav) * 100.0), 2) if peak_nav > 0 else 0.0
         max_dd = round(max(float(state.get("max_drawdown_pct") or 0.0), dd_pct), 2)
 
+        curve_td = exec_td or td
         is_defense_day = bool(len(open_positions) == 0 and (eff_pos_cap == 0 or no_trade or not candidates))
         prev_curve_by_d = {str(e.get("trade_date")): e for e in equity_curve if e.get("trade_date")}
-        prev_was_defense = bool((prev_curve_by_d.get(td) or {}).get("cash_defense"))
+        prev_was_defense = bool((prev_curve_by_d.get(curve_td) or {}).get("cash_defense"))
         defense_days = int(state.get("cash_defense_days") or 0)
         if is_defense_day and not prev_was_defense:
             defense_days += 1
 
-        prev_curve_by_d[td] = {
-            "trade_date": td,
+        prev_curve_by_d[curve_td] = {
+            "trade_date": curve_td,
             "nav": nav,
             "total_equity": total_eq_end,
             "cash_pct": round((cash / total_eq_end) * 100.0, 1) if total_eq_end > 0 else 100.0,
@@ -816,13 +993,15 @@ def sync_unified_paper_ledger(
             "eff_pos_cap_pct": eff_pos_cap,
             "cash_defense": is_defense_day,
             "market_median_pct": round(med_pct, 2),
+            "strategy_version": VERIFIED_STRATEGY_VERSION if (is_verified_pool or action_pool.get("verified_strategy_version")) else str(state.get("verified_strategy_version") or VERIFIED_STRATEGY_VERSION),
         }
         new_curve = [prev_curve_by_d[k] for k in sorted(prev_curve_by_d)[-90:]]
 
         new_state = {
             "schema": "probiga.unified-four-lane-paper-ledger.v1",
+            "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
             "mode": "SIMULATION_ONLY",
-            "label": "统一四赛道策略自动模拟账本（SIMULATION_ONLY / 样本外模拟跟踪）",
+            "label": f"已验证双钱包自动模拟盘（SIMULATION_ONLY · {VERIFIED_STRATEGY_VERSION}）",
             "automatic_real_order_submission": False,
             "real_order_authority": False,
             "initial_capital": init_cap,
@@ -832,7 +1011,7 @@ def sync_unified_paper_ledger(
             "max_drawdown_pct": max_dd,
             "cum_return_pct": round((nav - 1.0) * 100.0, 2),
             "cash_defense_days": defense_days,
-            "last_trade_date": td,
+            "last_trade_date": curve_td,
             "updated_at": now_str,
             "open_positions": open_positions,
             "closed_trades": closed_trades[:120],

@@ -14209,7 +14209,28 @@ def recommended_stocks(
                     and unified_pool.get("truth_hash") != mt_doc.get("truth_hash")
                 ):
                     unified_pool = build_four_lane_pool(eng, mt_doc, trade_date=mt_doc.get("trade_date"), persist=True, force=True)
-                if isinstance(unified_pool, dict) and unified_pool.get("status") == "READY":
+                if isinstance(unified_pool, dict) and unified_pool.get("status") == "WAITING_DATA":
+                    wait_msg = str(unified_pool.get("reason") or "今日主力资金流尚未写全，暂不选股")
+                    result["date"] = str(unified_pool.get("trade_date") or result.get("date") or "")
+                    result["data"] = []
+                    result["total"] = 0
+                    result["publication_status"] = "WAITING_DATA"
+                    result["note"] = wait_msg
+                    result["verified_strategy_version"] = unified_pool.get("verified_strategy_version")
+                    result["decision"] = unified_pool.get("decision") or {}
+                    result["flow_coverage"] = unified_pool.get("flow_coverage") or {}
+                    result["action_policy"] = unified_pool.get("action_policy") or {}
+                    result["effective_position_cap_pct"] = 0
+                    result["effective_single_cap_pct"] = 0
+                    result["freshness"] = {
+                        **(dict(result.get("freshness") or {}) if isinstance(result.get("freshness"), dict) else {}),
+                        "status_label": wait_msg,
+                        "publication_status": "WAITING_DATA",
+                        "is_empty": True,
+                        "pool_count": 0,
+                        "stage": "WAITING_DATA",
+                    }
+                elif isinstance(unified_pool, dict) and unified_pool.get("status") == "READY":
                     raw_pol = dict(unified_pool.get("action_policy") or {})
                     if not isinstance(mt_doc, dict) or mt_doc.get("status") != "READY":
                         try:
@@ -14226,7 +14247,7 @@ def recommended_stocks(
                     pool_flat = list(unified_pool.get("flat_items") or [])
                     effective_caps = resolve_effective_position_caps(
                         raw_pol,
-                        external_gate=ext_gate,
+                        external_gate=None if unified_pool.get("verified_strategy_version") else ext_gate,
                         cool_off_guard=cool_off_guard,
                         has_candidates=bool(pool_flat),
                     )
@@ -14328,7 +14349,12 @@ def recommended_stocks(
                             "stage": str(it.get("stage") or unified_pool.get("stage") or "PRE_AUCTION_WATCH"),
                             "auction_status": str(it.get("auction_status") or "PENDING_AUCTION"),
                             "auction_note": str(it.get("auction_note") or ""),
-                            "model_version": str(unified_pool.get("schema") or "probiga.daily-action-pool.v3"),
+                            "wallet": it.get("wallet"),
+                            "wallet_label": it.get("wallet_label"),
+                            "strategy_key": it.get("strategy_key"),
+                            "strategy_label": it.get("strategy_label"),
+                            "verified_plan": it.get("verified_plan"),
+                            "model_version": str(unified_pool.get("verified_strategy_version") or unified_pool.get("schema") or "probiga.daily-action-pool.v3"),
                         })
                     result["date"] = str(unified_pool.get("trade_date") or result.get("date") or "")
                     result["close_trade_date"] = pool_close_td or result["date"]
@@ -14411,6 +14437,13 @@ def recommended_stocks(
                     result["post_close_edition"] = unified_pool.get("post_close_summary")
                     result["premarket_edition"] = unified_pool.get("premarket_summary")
                     result["lanes"] = unified_pool.get("lanes") or {}
+                    if unified_pool.get("verified_strategy_version"):
+                        result["verified_strategy_version"] = unified_pool.get("verified_strategy_version")
+                        result["decision"] = unified_pool.get("decision") or {}
+                        result["mainline_radar"] = unified_pool.get("mainline_radar") or {}
+                        result["flow_coverage"] = unified_pool.get("flow_coverage") or {}
+                        result["overseas_status"] = unified_pool.get("overseas_status")
+                        result["overseas_note"] = unified_pool.get("overseas_note")
                     if unified_pool.get("removed_items"):
                         result["removed_items"] = unified_pool.get("removed_items") or []
                     if unified_pool.get("added_items"):

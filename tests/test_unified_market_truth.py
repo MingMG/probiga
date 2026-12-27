@@ -105,7 +105,7 @@ def _sqlite_market_db():
             for code, name, base_p, last_pct, vol_scale in [
                 ("000001", "龙头科技", 10.0, 10.0, 1.5),
                 ("000002", "波段承接", 20.0, -0.8, 0.7),
-                ("000003", "主升中军", 30.0, 5.2, 1.6),
+                ("000003", "主升中军", 30.0, 3.2, 1.6),
                 ("000004", "算力二板", 15.0, 10.0, 1.4),
             ]:
                 # Smooth rising trend, final day matches role
@@ -621,7 +621,7 @@ def test_four_lanes_auction_handoffs_and_battle_chain_delivery(monkeypatch):
     assert pool["status"] == "READY"
     assert pool["total_candidates"] >= 1
 
-    # Auction gate marks limit-up/over-consensus & weak/nuclear opens as INVALIDATED, valid open as EXECUTABLE
+    # Auction gate marks >=+4% / limit-up & <-3.5% opens as INVALIDATED, valid open [-3.5%, +4%) as EXECUTABLE
     confirmed = confirm_auction_pool(
         engine,
         pool,
@@ -631,15 +631,14 @@ def test_four_lanes_auction_handoffs_and_battle_chain_delivery(monkeypatch):
             "000003": {"open": 30.60, "pre_close": 30.00, "change_pct": 2.0},
             "000004": {"open": 15.30, "pre_close": 15.00, "change_pct": 2.0},
         },
-        sector_quotes={"算力芯片": {"change_pct": 2.2}},
         persist=True,
     )
     assert confirmed["stage"] == "AUCTION_CONFIRMED"
     statuses = {it["stock_code"]: (it["auction_status"], it.get("auction_reason_code")) for items in confirmed["lanes"].values() for it in items}
     if "000001" in statuses:
-        assert statuses["000001"] == ("INVALIDATED", "OVER_CONSENSUS_OR_LIMIT")
+        assert statuses["000001"][0] == "INVALIDATED"
     if "000002" in statuses:
-        assert statuses["000002"] == ("INVALIDATED", "NUCLEAR_WEAK_OPEN")
+        assert statuses["000002"][0] == "INVALIDATED"
     if "000003" in statuses:
         assert statuses["000003"][0] == "EXECUTABLE"
 

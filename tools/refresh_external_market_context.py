@@ -60,11 +60,27 @@ def _capture_premarket_external_snapshot(engine) -> dict:
             return {**result, "reason_code": reason}
 
         stage = "SOURCE"
-        snapshot = fetch_external_market_snapshot(as_of=started)
+        snapshot = None
+        last_src_err: Exception | None = None
+        for src_try in range(3):
+            now_try = started if src_try == 0 else _now_shanghai()
+            if now_try >= cutoff:
+                break
+            try:
+                cand_snap = fetch_external_market_snapshot(as_of=now_try)
+                if int(cand_snap.get("available_count") or 0) > 0:
+                    snapshot = cand_snap
+                    break
+            except Exception as exc:
+                last_src_err = exc
+            if src_try < 2 and (_now_shanghai().timestamp() + 5.0) < cutoff.timestamp():
+                time.sleep(4.0)
         observed_at = _now_shanghai()
         if not started <= observed_at < cutoff:
             return {**result, "reason_code": "EXTERNAL_MARKET_SOURCE_DEADLINE"}
-        if int(snapshot.get("available_count") or 0) <= 0:
+        if snapshot is None:
+            if last_src_err is not None:
+                raise last_src_err
             return {**result, "reason_code": "EXTERNAL_MARKET_SOURCE_EMPTY"}
         captured_at = observed_at.replace(microsecond=0)
         snapshot = {**snapshot, "context_date": session, "captured_at": captured_at}

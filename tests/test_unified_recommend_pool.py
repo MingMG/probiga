@@ -217,7 +217,8 @@ def test_premarket_refresh_zero_lookahead_and_dual_editions(monkeypatch):
     removed_codes = [x["stock_code"] for x in res["removed_items"]]
     assert "600001" in removed_codes  # pre-08:30 critical notice excluded
     assert "600002" in kept_codes     # post-08:30 notice did NOT leak!
-    assert next(x for x in res["items"] if x["stock_code"] == "600003")["premarket_adjustment"] == "BOOSTED"
+    # Unverified overnight news flash no longer mutates scores (frozen verified rules)
+    assert next(x for x in res["items"] if x["stock_code"] == "600003")["premarket_adjustment"] == "UNCHANGED"
 
     # Both editions coexist cleanly inside _daily_action_pool
     pc_loaded = load_action_pool(engine, trade_date=prev_d, edition="post_close")
@@ -312,28 +313,44 @@ def test_find_missed_recent_recommend_dates():
 
 
 def test_premarket_dynamic_catalyst_addition_zero_lookahead(monkeypatch):
+    """Verified 08:30 premarket: adds overseas+3d-industry resonance (strictly <=08:30) and never injects random news-flash stocks."""
+    from server.engine.market_truth import _kv_write
+    from server.engine.strategy_four_lanes import ACTION_POOL_KEY, POOL_SCHEMA
+    from server.engine.verified_strategy import VERIFIED_STRATEGY_VERSION
+
     engine = _sqlite_db()
     prev_d = "2026-12-18"
     exec_d = "2026-12-21"
     with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE st_external_market_context (id INTEGER PRIMARY KEY, symbol VARCHAR(64), display_name VARCHAR(64), price REAL, change_pct REAL, market_time DATETIME, captured_at DATETIME, availability VARCHAR(32))"))
         conn.execute(text("INSERT INTO si_trade_calendar VALUES (:d, 1)"), {"d": prev_d})
         conn.execute(text("INSERT INTO si_trade_calendar VALUES (:d, 1)"), {"d": exec_d})
-        # Liquid non-ST stock 600888 with pre-08:30 positive P0 flash -> MUST be added as ADDED_CATALYST
-        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600888', :d, 1, 0, 15.0, 15.6, 14.9, 15.4, 15.0, 2.67, 10000000, 220000000)"), {"d": prev_d})
-        conn.execute(text("INSERT INTO sm_stock_snapshot (stock_code, short_name, industry) VALUES ('600888', '催化龙头', '算力')"))
-        conn.execute(text("INSERT INTO st_news_flash (title, content, publish_time, level, stocks) VALUES ('催化龙头签订百亿大额订单获批量产', '重磅利好', '2026-12-21 08:10:00', 'A', '600888')"))
-        # Stock 600999 with POST-08:30 flash -> MUST NOT leak into 08:30 edition!
-        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600999', :d, 1, 0, 20.0, 20.5, 19.9, 20.3, 20.0, 1.5, 10000000, 250000000)"), {"d": prev_d})
-        conn.execute(text("INSERT INTO sm_stock_snapshot (stock_code, short_name, industry) VALUES ('600999', '盘后泄漏测试', '算力')"))
-        conn.execute(text("INSERT INTO st_news_flash (title, content, publish_time, level, stocks) VALUES ('盘后泄漏测试重大利好中标', '重磅', '2026-12-21 08:45:00', 'A', '600999')"))
+        # Random news flash on 600888 -> MUST NOT inject unverified news-flash stocks
+        conn.execute(text("INSERT INTO st_news_flash (title, content, publish_time, level, stocks) VALUES ('随机快讯利好', '重磅利好', '2026-12-21 08:10:00', 'A', '600888')"))
+        # Pre-08:30 overseas semiconductor surge (+3.2%) -> qualifies resonance for 电子!
+        conn.execute(text("INSERT INTO st_external_market_context VALUES (1, 'us_semiconductor', '美股半导体ETF', 260.0, 3.2, '2026-12-21 05:00:00', '2026-12-21 08:15:00', 'available')"))
+        # Post-08:30 overseas oil surge (+4.5%) -> MUST NOT leak into 08:30 edition!
+        conn.execute(text("INSERT INTO st_external_market_context VALUES (2, 'wti_oil', 'WTI原油', 82.0, 4.5, '2026-12-21 08:40:00', '2026-12-21 08:45:00', 'available')"))
 
-    from server.engine.market_truth import _kv_write
-    from server.engine.strategy_four_lanes import ACTION_POOL_KEY, POOL_SCHEMA
-
+    plan_ctx = {
+        "status": "READY",
+        "trade_date": prev_d,
+        "market": {"crash_lock": False},
+        "reasons": [],
+        "resonance_bench": {
+            "industries_3d": {"电子": 3.5, "石油石化": 4.0},
+            "rows": [
+                {"stock_code": "600701", "stock_name": "共振电子", "industry": "电子", "strategy_key": "resonance", "close": 15.4, "change_pct": 2.6, "amount": 3.2e8, "amount_yi": 3.2, "main_net_inflow": 3.5e7, "net_inflow_yi": 0.35, "cf5_yi": 1.1, "cf5_ratio": 3.2, "cf5_ratio_pct": 3.2, "ret10_prev": 2.0, "vol20": 2.2},
+                {"stock_code": "600999", "stock_name": "盘后泄漏石油", "industry": "石油石化", "strategy_key": "resonance", "close": 12.0, "change_pct": 2.0, "amount": 3.5e8, "amount_yi": 3.5, "main_net_inflow": 3.0e7, "net_inflow_yi": 0.30, "cf5_yi": 0.9, "cf5_ratio": 2.8, "cf5_ratio_pct": 2.8, "ret10_prev": 1.5, "vol20": 2.1},
+            ],
+        },
+    }
     post_close = {
         "schema": POOL_SCHEMA, "status": "READY", "edition": "post_close", "stage": "PRE_AUCTION_WATCH",
         "trade_date": prev_d, "data_cutoff_at": f"{prev_d} 15:00:00",
-        "action_policy": {"action_level": "EXECUTABLE", "action_label": "可执行", "position_cap_pct": 60, "single_stock_cap_pct": 15},
+        "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
+        "verified_plan_context": plan_ctx,
+        "action_policy": {"action_level": "WATCH_ONLY", "action_label": "空仓等待", "position_cap_pct": 0, "single_stock_cap_pct": 0},
         "lanes": {k: [] for k in LANE_ORDER}, "flat_items": [], "total_candidates": 0,
     }
     _kv_write(engine, ACTION_POOL_KEY, {"schema": POOL_SCHEMA, "by_date": {prev_d: {**post_close, "editions": {"post_close": post_close}}}})
@@ -344,10 +361,12 @@ def test_premarket_dynamic_catalyst_addition_zero_lookahead(monkeypatch):
     res = refresh_premarket_recommend_pool(engine, execution_date=exec_d, cutoff_time="08:30:00", persist=True)
     assert res["status"] == "OK"
     codes_out = [x["stock_code"] for x in res["items"]]
-    assert "600888" in codes_out
-    assert "600999" not in codes_out  # Zero look-ahead strictly enforced!
-    added = next(x for x in res["items"] if x["stock_code"] == "600888")
-    assert added["premarket_adjustment"] == "ADDED_CATALYST"
+    assert "600701" in codes_out
+    assert "600999" not in codes_out  # Post-08:30 overseas quote did NOT leak!
+    assert "600888" not in codes_out  # Random news-flash stock NOT injected!
+    added = next(x for x in res["items"] if x["stock_code"] == "600701")
+    assert added["premarket_adjustment"] == "ADDED_RESONANCE"
+    assert added["strategy_key"] == "resonance"
     assert added["stage"] == "PRE_AUCTION_WATCH"
 
 
@@ -468,21 +487,21 @@ def test_volume_price_hard_veto_and_good_tags():
     assert "600102" not in picked_by_code  # High-volume long upper-shadow stall vetoed!
     assert "600103" not in picked_by_code  # Volume breakdown vetoed!
 
-    # 09:26 auction rejects low-vol fake high & nuclear volume dump
+    # 09:26 verified auction gate rejects >=+4.0% gap-up & <-3.5% gap-down, passes [-3.5%, +4.0%)
     engine = _sqlite_db()
     pool_doc = {"trade_date": "2026-12-18", "lanes": res["lanes"], "action_policy": pol}
     confirmed = confirm_auction_pool(
         engine,
         pool_doc,
         quotes_by_code={
-            "600101": {"open": 10.95, "pre_close": 10.60, "auction_amount": 2_000_000},  # +3.3% gap, <1.5% vol -> LOW_VOL_FAKE_HIGH
-            "600104": {"open": 9.82, "pre_close": 10.08, "auction_amount": 15_000_000},  # -2.6% gap, >8% vol -> NUCLEAR_VOLUME_DUMP
+            "600101": {"open": 11.08, "pre_close": 10.60},  # +4.53% gap -> INVALIDATED
+            "600104": {"open": 9.70, "pre_close": 10.08},   # -3.77% gap -> INVALIDATED
         },
         persist=False,
     )
     st_map = {it["stock_code"]: (it["auction_status"], it.get("auction_reason_code")) for it in confirmed["flat_items"]}
-    assert st_map["600101"] == ("INVALIDATED", "LOW_VOL_FAKE_HIGH")
-    assert st_map["600104"] == ("INVALIDATED", "NUCLEAR_VOLUME_DUMP")
+    assert st_map["600101"] == ("INVALIDATED", "VERIFIED_GAP_RULE")
+    assert st_map["600104"] == ("INVALIDATED", "VERIFIED_GAP_RULE")
 
 
 def test_bug1_guojin_real_etf_pnl_honest_diagnosis_and_cool_off():
@@ -622,7 +641,7 @@ def test_bug2_and_anti_trap_lifting_sector_cap_execution_plan(monkeypatch):
 def test_item7_black_history_hard_veto_and_item8_global_panorama():
     """Item 7 (tiered 180d fatal veto / 365d flaw warning / >365d cleared) + Item 8 (domestic + global A-share mapping)."""
     from server.engine.market_events import build_global_macro_panorama, classify_event_item
-    from server.engine.strategy_four_lanes import _fetch_universe_frame, score_four_lanes_frame
+    from server.engine.strategy_four_lanes import load_stock_risk_flags, score_four_lanes_frame
 
     engine = _sqlite_db()
     with engine.begin() as conn:
@@ -652,7 +671,7 @@ def test_item7_black_history_hard_veto_and_item8_global_panorama():
         conn.execute(text("INSERT INTO st_external_market_context VALUES (1, 'us_semiconductor', '美股半导体ETF', 260.0, 3.2, '2026-12-18 05:00:00', '2026-12-18 08:00:00', 'available')"))
         conn.execute(text("INSERT INTO st_external_market_context VALUES (2, 'gold', '黄金', 2720.0, 1.8, '2026-12-18 05:00:00', '2026-12-18 08:00:00', 'available')"))
 
-    u_df, crit_codes, _, flaw_map = _fetch_universe_frame(engine, "2026-12-18")
+    crit_codes, flaw_map = load_stock_risk_flags(engine, "2026-12-18")
     # Tier 1 hard veto
     assert "600301" in crit_codes and "600303" in crit_codes
     # Tier 2 warning only (NOT in crit_codes, IN flaw_map)
@@ -662,6 +681,17 @@ def test_item7_black_history_hard_veto_and_item8_global_panorama():
     assert "600305" not in crit_codes and "600305" not in flaw_map
 
     # Verify Tier 2 candidate is kept in scored pool with history_flaw_risk warning attached
+    u_df = pd.DataFrame([
+        {
+            "stock_code": sc, "short_name": nm, "industry": "科技",
+            "open": 10.0, "high": 10.3, "low": 9.9, "close": 10.2, "change_pct": 2.0,
+            "amount": 2.0e8, "turnover_ratio": 3.0,
+        }
+        for sc, nm in [
+            ("600301", "立案高危股"), ("600302", "正常审计股"), ("600303", "扫雷极危股"),
+            ("600304", "近1年瑕疵股"), ("600305", "超1年洗白股"),
+        ]
+    ])
     pol = {"action_level": "EXECUTABLE", "action_label": "可执行", "position_cap_pct": 60, "single_stock_cap_pct": 15, "active_styles": ["swing", "short_term"], "is_defensive": False}
     sc_out = score_four_lanes_frame(
         u_df, action_policy=pol, trade_date="2026-12-18", top_n=8,

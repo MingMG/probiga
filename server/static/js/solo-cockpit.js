@@ -515,19 +515,16 @@
         var laneNamesMap = { short_term: '短线', swing: '波段', main_wave: '主升浪', mainline: '主线' };
         var activeStyleNames = (data.active_styles || []).map(function (k) { return laneNamesMap[k] || k; });
         var mt20 = mk.market_trend_20d || {};
-        var defEtf = mk.defensive_etf_allocation || {};
-        var defItems = Array.isArray(defEtf.items) ? defEtf.items : [];
-        var defEtfBox = defItems.length
-            ? '<div style="margin:0 0 10px;padding:8px 10px;border-radius:8px;font-size:12px;background:' + (mt20.bear_gate_active ? '#fffbeb;border:1px solid #fde68a' : '#f8fafc;border:1px solid #e2e8f0') + '">' +
-              '<div style="font-weight:700;color:' + (mt20.bear_gate_active ? '#92400e' : '#334155') + ';margin-bottom:4px">' +
-              (mt20.bear_gate_active ? '🛡️ 20日线熊市防守 · 全天候ETF配置参考（普通A股账户可买·不自动下单）' : '🛡️ 全天候底仓防御ETF参考（不自动下单）') + '</div>' +
-              '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">' +
-              defItems.map(function (it) {
-                  var r20 = it.ret20_pct != null ? ' 20日' + (it.ret20_pct >= 0 ? '+' : '') + it.ret20_pct + '%' : '';
-                  var wt = it.suggested_weight_pct != null ? '（参考' + it.suggested_weight_pct + '%）' : '';
-                  return '<span style="background:#fff;border:1px solid #cbd5e1;border-radius:6px;padding:3px 8px">' + stockLink(it.code, it.name) + ' <span style="color:#475569">' + esc(it.role || '') + esc(r20) + esc(wt) + '</span></span>';
-              }).join('') +
-              '</div></div>'
+        var verVer = data.verified_strategy_version || '';
+        var radar = data.mainline_radar || {};
+        var fc = data.flow_coverage || {};
+        var verBox = verVer
+            ? '<div style="margin:0 0 10px;padding:8px 10px;border-radius:8px;font-size:12px;background:#f0fdfa;border:1px solid #99f6e4;color:#115e59">' +
+              '<div style="font-weight:700;margin-bottom:3px">🔒 规则已固定 · ' + esc(verVer) + '（纯A股双钱包 · 10万分两份钱 · 自动调权已冻结）</div>' +
+              '<div>主策略钱包 5万(冰点主战/里应外合·最多4只) ＋ 手感仓 2万(站上20日线·最多2只) ＋ 3万保命现金' +
+              (fc.flow_rows ? ' · 资金流覆盖 ' + esc(fc.flow_rows) + '/' + esc(fc.kline_rows) + ' 只' : '') + '</div>' +
+              (radar.label ? '<div style="margin-top:4px;color:#475569">📡 抱团主线雷达（仅观察不给买点）：' + esc(radar.label) + '</div>' : '') +
+              '</div>'
             : '';
         html += '<section style="' + cardStyle + ';margin-bottom:0">' +
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px">' +
@@ -539,7 +536,7 @@
             '</div>' +
             '</div>' +
             '<p style="margin:0 0 10px;font-size:13px;color:#0f172a;line-height:1.55;background:#f8fafc;padding:8px 10px;border-radius:8px;border-left:3px solid #2563eb">' + esc(mk.headline || '') + '</p>' +
-            defEtfBox +
+            verBox +
             '<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;font-size:12px;margin-bottom:10px">' +
             '<div><span style="color:#64748b">成交额</span><br><b>' + fmtNum(mk.total_amount_yi, 0) + '亿</b></div>' +
             '<div><span style="color:#64748b">红盘率</span><br><b>' + fmtNum(mk.breadth_pct, 1) + '%</b> (' + esc(mk.up_count) + '/' + esc(mk.down_count) + ')</div>' +
@@ -624,7 +621,7 @@
             '</div></div>' +
             (lmBlocked.length ? '<div style="background:#fef2f2;border:1px solid #fecaca;border-radius:8px;padding:8px 10px;font-size:12px;color:#991b1b;margin-bottom:12px"><b>💣 一票排雷已自动剔除：</b>' +
                 lmBlocked.map(function (b) { return esc(b.stock_code + ' ' + b.stock_name) + '（' + esc((b.reasons || []).join('；')) + '）'; }).join(' ｜ ') + '</div>' : '') +
-            '<h3 style="margin:0 0 10px;font-size:16px">⚡ 弹性试错 / 进攻赛道：短线 &amp; 主线（中盘首板接力 · 严守隔日不板即兑现）</h3>' +
+            '<h3 style="margin:0 0 10px;font-size:16px">⚡ 主策略钱包（5万 · 最多4只 · 冰点主战 / 08:30 里应外合）</h3>' +
             '<div style="overflow-x:auto;margin-bottom:16px"><table style="width:100%;border-collapse:collapse"><thead><tr>' +
             '<th style="' + thStyle + '">股票 / 风格 / 行业</th><th style="' + thStyle + '">身位角色</th><th style="' + thStyle + '">现价 / 涨跌 / 成交</th><th style="' + thStyle + '">主力资金（5档）</th><th style="' + thStyle + '">ATR建议仓</th><th style="' + thStyle + '">09:26 竞价灯</th><th style="' + thStyle + '">触发与卖点铁律</th>' +
             '</tr></thead><tbody>' +
@@ -647,7 +644,7 @@
                     ' <button type="button" data-sc-order-side="BUY" data-sc-order-code="' + esc(x.stock_code) + '" data-sc-order-name="' + esc(x.stock_name) + '" data-sc-order-px="' + fmtNum(x.close, 2) + '" data-sc-order-track="TRACK_A" style="margin-top:3px;padding:1px 6px;border:1px solid #dc2626;border-radius:4px;background:#fef2f2;color:#b91c1c;cursor:pointer;font-size:10.5px">实盘买</button></td></tr>';
             }).join('') : '<tr><td colspan="7" style="' + tdStyle + ';color:#64748b">当前无通过质量地板的弹性试错/进攻赛道标的</td></tr>') +
             '</tbody></table></div>' +
-            '<h3 style="margin:0 0 10px;font-size:16px">🛡️ 稳健趋势赛道：波段 / 主升浪（低追资金流 · 逆势抗跌低吸 / 多头趋势）</h3>' +
+            '<h3 style="margin:0 0 10px;font-size:16px">🛡️ 手感仓（2万 · 最多2只 · 大盘站上20日线低波动主板票）</h3>' +
             '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse"><thead><tr>' +
             '<th style="' + thStyle + '">股票 / 风格 / 行业</th><th style="' + thStyle + '">现价 / 涨跌</th><th style="' + thStyle + '">主力资金（5档）</th><th style="' + thStyle + '">成交额 / 量比</th><th style="' + thStyle + '">ATR建议仓</th><th style="' + thStyle + '">09:26 竞价灯</th><th style="' + thStyle + '">入场与止盈止损</th>' +
             '</tr></thead><tbody>' +
@@ -679,8 +676,9 @@
         var uplClosed = upl.recent_closed_trades || [];
         html += '<section style="' + cardStyle + ';border-left:4px solid #0f766e">' +
             '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">' +
-            '<div><div style="font-size:11px;color:#0f766e;font-weight:700">🧪 主模拟盘：统一四赛道模拟账本（100% 对应主票池 · 09:26 竞价确认按实时价建仓 · 18:15 仅盯市与止损/止盈）</div>' +
-            '<h3 style="margin:2px 0 0;font-size:16px">模拟净值 <b>' + fmtNum(upl.nav || 1, 4) + '</b>（累计 ' + fmtPct(upl.cum_return_pct || 0) + '）· 最大回撤 ' + fmtNum(upl.max_drawdown_pct || 0, 2) + '% · 空仓避险 ' + esc(upl.cash_defense_days || 0) + ' 天</h3></div>' +
+            '<div><div style="font-size:11px;color:#0f766e;font-weight:700">🧪 主模拟盘：已验证双钱包模拟账本（100% 对应主票池 · 09:26 竞价确认建仓 · 2天收盘止损/到期离场）</div>' +
+            '<h3 style="margin:2px 0 0;font-size:16px">模拟净值 <b>' + fmtNum(upl.nav || 1, 4) + '</b>（累计 ' + fmtPct(upl.cum_return_pct || 0) + '）· 最大回撤 ' + fmtNum(upl.max_drawdown_pct || 0, 2) + '% · 空仓避险 ' + esc(upl.cash_defense_days || 0) + ' 天' +
+            (upl.verified_validation_target_days ? ' · 模拟验证 ' + esc(upl.verified_validation_days || 0) + '/' + esc(upl.verified_validation_target_days) + '天' : '') + '</h3></div>' +
             '<div>' + badge('SIMULATION_ONLY · ' + (upl.active ? ('盯市至 ' + esc(upl.last_trade_date)) : '待09:26建仓'), upl.active ? 'safe' : 'neutral') + '</div></div>' +
             '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px;background:#f0fdfa;border:1px solid #ccfbf1;border-radius:8px;padding:8px 12px;font-size:12px;margin-bottom:10px">' +
             '<div><span style="color:#475569">模拟总资产</span><br><b>¥' + fmtNum(upl.total_equity || 100000, 0) + '</b></div>' +

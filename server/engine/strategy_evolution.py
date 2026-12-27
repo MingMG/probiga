@@ -36,6 +36,7 @@ LANE_META: dict[str, dict[str, str]] = {
 }
 WEIGHT_MIN = 0.70
 WEIGHT_MAX = 1.30
+AUTO_WEIGHT_EVOLUTION_FROZEN = True
 AUTO_ROLLBACK_STREAK = 10
 MAX_EVOLUTION_DAYS = 90
 MAX_VERSIONS = 40
@@ -217,7 +218,9 @@ def compute_scenario_probabilities(
 # ---------------------------------------------------------------------------
 
 def get_active_lane_weights(engine: Engine) -> dict[str, float]:
-    """Read current bounded lane weights [0.70, 1.30]; defaults to 1.0x if not yet evolved."""
+    """Return active lane weights. Frozen at 1.0x while verified rules are locked."""
+    if AUTO_WEIGHT_EVOLUTION_FROZEN:
+        return {lane: 1.0 for lane in LANES}
     state = _kv_read(engine, EVOLUTION_STATE_KEY) or {}
     w = state.get("lane_weights") or {}
     return {
@@ -517,11 +520,15 @@ def evaluate_and_evolve_daily(
                 fast_alerts.append(f"{LANE_META[lane]['label']} 近3日连续走弱（均 {avg_3:+.2f}%），快层收紧权重")
 
         bounded_w = round(max(WEIGHT_MIN, min(WEIGHT_MAX, target_w)), 3)
-        if abs(bounded_w - prev_weights[lane]) >= 0.01:
-            changes_log.append(f"{LANE_META[lane]['label']}: {prev_weights[lane]:.2f}x → {bounded_w:.2f}x")
-        new_weights[lane] = bounded_w
+        if AUTO_WEIGHT_EVOLUTION_FROZEN:
+            # Verified dual-wallet rules stay frozen at 1.0x; record alerts without mutating live selection.
+            new_weights[lane] = 1.0
+        else:
+            if abs(bounded_w - prev_weights[lane]) >= 0.01:
+                changes_log.append(f"{LANE_META[lane]['label']}: {prev_weights[lane]:.2f}x → {bounded_w:.2f}x")
+            new_weights[lane] = bounded_w
 
-    # --- D. Pitfall Memory (吃面陷阱记仇) ---
+    # --- D. Pitfall Memory (observation-only while verified rules are frozen) ---
     tag_stats: dict[str, list[float]] = {}
     for rec in recent_20:
         for pair in (rec.get("tag_returns") or []):
@@ -537,8 +544,8 @@ def evaluate_and_evolve_daily(
                     "samples": len(rets),
                     "win_rate_pct": round(wr_t, 1),
                     "avg_ret_pct": round(avg_t, 2),
-                    "score_penalty": -4.0,
-                    "label": f"⚠️ 近期吃面陷阱（近20日 {len(rets)}次 胜率{wr_t:.0f}%）",
+                    "score_penalty": 0.0 if AUTO_WEIGHT_EVOLUTION_FROZEN else -4.0,
+                    "label": f"⚠️ 近期吃面观察（近20日 {len(rets)}次 胜率{wr_t:.0f}%，仅提醒不改规则）" if AUTO_WEIGHT_EVOLUTION_FROZEN else f"⚠️ 近期吃面陷阱（近20日 {len(rets)}次 胜率{wr_t:.0f}%）",
                 }
 
     # --- E. Shadow Baseline Control Group & Auto-Rollback ---
@@ -628,9 +635,13 @@ def evaluate_and_evolve_daily(
         "avg_brier_20d": round(sum(sc_briers) / len(sc_briers), 4) if sc_briers else None,
     }
 
+    from server.engine.verified_strategy import VERIFIED_STRATEGY_VERSION
+
     trimmed_by_date = {k: by_date[k] for k in sorted(by_date.keys())[-MAX_EVOLUTION_DAYS:]}
     next_state = {
         "schema": EVOLUTION_SCHEMA,
+        "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
+        "auto_weight_evolution_frozen": AUTO_WEIGHT_EVOLUTION_FROZEN,
         "trade_date": td,
         "updated_at": _now_shanghai().strftime("%Y-%m-%d %H:%M:%S"),
         "lane_weights": new_weights,
@@ -977,6 +988,7 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
         vp_tag: str = "",
         news_badge: str = "",
         risk_clearance: str = "无 ST / 无立案处罚黑历史 / 量能承接正常",
+        verified_plan: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         q = quotes_map.get(code) or {}
         px = _safe_float(q.get("price"))
@@ -985,6 +997,9 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
         pnl_pct = round(((px / cost_price) - 1.0) * 100.0, 2) if (px and cost_price and cost_price > 0) else None
         lm = LANE_META.get(lane, LANE_META["swing"])
         pit = pitfall_tags.get(f"{lane}:{vp_tag}") if vp_tag else None
+        vp_d = dict(verified_plan) if isinstance(verified_plan, Mapping) and verified_plan else None
+        lane_lbl = str(vp_d.get("strategy_label") or lm["label"]) if vp_d else lm["label"]
+        style_grp = str(vp_d.get("wallet_label") or lm["group"]) if vp_d else lm["group"]
         return {
             "stock_code": code,
             "stock_name": name or q.get("stock_name") or code,
@@ -993,9 +1008,14 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
             "batch_date": batch_date,
             "days_in_pool": max(1, int(days or 1)),
             "lane": lane,
-            "lane_label": lm["label"],
-            "style_group": lm["group"],
+            "lane_label": lane_lbl,
+            "style_group": style_grp,
             "style_bucket": lm["bucket"],
+            "wallet": vp_d.get("wallet") if vp_d else None,
+            "wallet_label": vp_d.get("wallet_label") if vp_d else None,
+            "strategy_key": vp_d.get("strategy_key") if vp_d else None,
+            "strategy_label": vp_d.get("strategy_label") if vp_d else None,
+            "verified_plan": vp_d,
             "given_at": given_at,
             "given_price": round(given_price, 2) if given_price else None,
             "since_given_pct": since_pct,
@@ -1005,7 +1025,7 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
             "qty": qty,
             "pnl_pct": pnl_pct,
             "capital_flow_breakdown": None,
-            "reason": reason or "统一四赛道综合打分达标",
+            "reason": reason or "已验证双钱包规则入选",
             "risk_clearance": risk_clearance,
             "pitfall_warning": pit.get("label") if pit else "",
             "news_alert_badge": news_badge,
@@ -1127,30 +1147,43 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
         is_prev = code in prev_pool_items
         stage = "track" if is_prev else "new"
         lane = _normalize_lane(it.get("lane"), it.get("style_bucket"))
-        stop_p = _safe_float(it.get("stop_price"))
+        vp_plan = it.get("verified_plan") if isinstance(it.get("verified_plan"), Mapping) else None
+        stop_p = _safe_float((vp_plan or {}).get("stop_price")) or _safe_float(it.get("stop_price")) or _safe_float(it.get("hard_stop"))
         chg = _safe_float((quotes_map.get(code) or {}).get("change_pct"))
         vp_tag = str(it.get("volume_price_tag") or "")
-        reason_parts = [
-            str(it.get("role") or it.get("engine_label") or ""),
-            vp_tag,
-            f"综合分 {it['score']}" if it.get("score") else "",
-            f"盈亏比 {it['rr_ratio']}:1" if it.get("rr_ratio") else "",
-        ]
-        reason = " · ".join(p for p in reason_parts if p) or str(it.get("trigger") or "量价与资金达标")
-        if chg is not None and chg >= 9.5:
-            act_type, act_lbl = "warn", "已涨停加速 · 勿盲目追高"
-            act_text = "已拉板加速，没上车者次日严禁盲目追高，只看分歧换手承接。"
-        elif stage == "track":
-            act_type, act_lbl = "buy", "连续跟踪 · 回踩承接低吸"
-            act_text = str(it.get("trigger") or "昨日进池延续走强，分时回踩均线不破可轻仓试错。")
+        if vp_plan:
+            reason = str(it.get("reason") or it.get("entry_reason") or f"{vp_plan.get('strategy_label')}（{vp_plan.get('wallet_label')}）")
+            act_type = "buy"
+            act_lbl = f"{vp_plan.get('wallet_label') or '主战'} · {vp_plan.get('rank_label') or '按计划买'}"
+            act_text = f"{vp_plan.get('buy_instruction') or ''}；{vp_plan.get('sell_instruction') or ''}"
+            max_l = vp_plan.get("max_loss_yuan")
+            stop_lbl = f"{stop_p:.2f}（10万账户最多亏约 {int(round(float(max_l)))} 元 · {vp_plan.get('sell_date', '')[5:]} 14:57卖）" if (stop_p and max_l is not None) else (f"{stop_p:.2f}（止损参考）" if stop_p else "按计划止损")
         else:
-            act_type, act_lbl = "buy", f"今日新进 · {it.get('watch_window_label') or '09:26看承接'}"
-            act_text = str(it.get("trigger") or "观察次日 09:26 竞价承接，符合条件轻仓试错，禁追一字板。")
+            reason_parts = [
+                str(it.get("role") or it.get("engine_label") or ""),
+                vp_tag,
+                f"综合分 {it['score']}" if it.get("score") else "",
+                f"盈亏比 {it['rr_ratio']}:1" if it.get("rr_ratio") else "",
+            ]
+            reason = " · ".join(p for p in reason_parts if p) or str(it.get("trigger") or "量价与资金达标")
+            if chg is not None and chg >= 9.5:
+                act_type, act_lbl = "warn", "已涨停加速 · 勿盲目追高"
+                act_text = "已拉板加速，没上车者次日严禁盲目追高，只看分歧换手承接。"
+            elif stage == "track":
+                act_type, act_lbl = "buy", "连续跟踪 · 回踩承接低吸"
+                act_text = str(it.get("trigger") or "昨日进池延续走强，分时回踩均线不破可轻仓试错。")
+            else:
+                act_type, act_lbl = "buy", f"今日新进 · {it.get('watch_window_label') or '09:26看承接'}"
+                act_text = str(it.get("trigger") or "观察次日 09:26 竞价承接，符合条件轻仓试错，禁追一字板。")
+            stop_lbl = f"{stop_p:.2f}（跌破移出）" if stop_p else "跌破MA5/MA10移出"
         batch_dt = (fs or {}).get("date") or td
         days_cnt = _calc_days_in_pool(batch_dt)
         given_px = (fs or {}).get("given_price") or _safe_float(it.get("close"))
         tl_n = [{"dot": "", "time": (fs or {}).get("given_at") or f"{td[5:]} 18:15 盘后", "title": "首次入池", "note": f"入池成本 {given_px:.2f}" if given_px else "盘后入选"}]
-        if stage == "track":
+        if vp_plan:
+            tl_n.append({"dot": "green", "time": f"{str(vp_plan.get('buy_date') or '')[5:]} 9:20-9:25", "title": f"限价 {vp_plan.get('limit_price')} 买 {vp_plan.get('shares')} 股", "note": str(vp_plan.get("rank_label") or "")})
+            tl_n.append({"dot": "", "time": f"{str(vp_plan.get('sell_date') or '')[5:]} 14:57", "title": "到期收盘卖出", "note": f"止损参考 {stop_p:.2f}" if stop_p else "按收盘价卖"})
+        elif stage == "track":
             tl_n.append({"dot": "green", "time": f"{td[5:]} 收盘", "title": f"连续跟踪第 {days_cnt} 天", "note": act_lbl})
         else:
             tl_n.append({"dot": "green", "time": f"{applicable_td[5:] if applicable_td else '次日'} 09:26", "title": "待竞价确认", "note": "观察竞价承接决定是否试错"})
@@ -1170,10 +1203,11 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
             act_type=act_type,
             act_label=act_lbl,
             act_text=act_text,
-            stop_label=f"{stop_p:.2f}（跌破移出）" if stop_p else "跌破MA5/MA10移出",
+            stop_label=stop_lbl,
             timeline=tl_n,
             vp_tag=vp_tag,
             news_badge=str(it.get("news_alert_badge") or ""),
+            verified_plan=vp_plan,
         ))
 
     # 4. Yesterday's pool items NOT in today's pool: keep strong ones in 🔁 连续跟踪, move broken-stop ones to 📦 已移出!
@@ -1321,21 +1355,37 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
     track_cnt = sum(1 for x in items if x["stage"] == "track")
     new_cnt = sum(1 for x in items if x["stage"] == "new")
 
+    cur_pool_doc = ((cockpit.get("unified_truth") or {}).get("action_pool") or {})
+    pm_ctx = cur_pool_doc.get("premarket_context") or {}
+    from server.engine.verified_strategy import VERIFIED_STRATEGY_VERSION
+
     return {
         "status": "ok",
         "close_trade_date": td,
         "applicable_trade_date": applicable_td,
         "market_summary": {
             "cycle": mk.get("cycle") or "—",
-            "light": mk.get("light") or "YELLOW",
-            "headline": mk.get("headline") or "",
+            "light": cur_pool_doc.get("light") or mk.get("light") or "YELLOW",
+            "headline": (cur_pool_doc.get("decision") or {}).get("headline") or mk.get("headline") or "",
             "effective_position_cap_pct": cockpit.get("effective_position_cap_pct"),
             "effective_single_cap_pct": cockpit.get("effective_single_cap_pct"),
             "style_mix_label": pol.get("style_mix_label") or "",
+            "verified_strategy_version": cur_pool_doc.get("verified_strategy_version") or VERIFIED_STRATEGY_VERSION,
+            "auto_weight_evolution_frozen": AUTO_WEIGHT_EVOLUTION_FROZEN,
+            "pool_status": cur_pool_doc.get("status") or "READY",
+            "decision": cur_pool_doc.get("decision") or {},
+            "mainline_radar": cur_pool_doc.get("mainline_radar") or {},
+            "flow_coverage": cur_pool_doc.get("flow_coverage"),
+            "flow_audit": cur_pool_doc.get("flow_audit") or {},
+            "overseas_status": pm_ctx.get("overseas_status") or "",
+            "overseas_note": pm_ctx.get("overseas_note") or "",
+            "overseas_captured_at": pm_ctx.get("overseas_captured_at") or "",
+            "paper_validation_label": upl.get("verified_validation_label") or "",
+            "paper_validation_days": upl.get("verified_validation_days") or 0,
+            "paper_validation_target_days": upl.get("verified_validation_target_days") or 20,
             "scenarios": scenarios,
             "scenario_probabilities": sc_probs,
-            "market_trend_20d": mk.get("market_trend_20d") or mt.get("market_trend_20d") or {},
-            "defensive_etf_allocation": mk.get("defensive_etf_allocation") or mt.get("defensive_etf_allocation") or {},
+            "market_trend_20d": mk.get("market_trend_20d") or {},
         },
         "counts": {
             "all": len(items),
@@ -1350,6 +1400,8 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
         "exited_items": exited_items[:20],
         "evolution_snapshot": {
             "lane_weights": evo_state.get("lane_weights") or {},
+            "auto_weight_evolution_frozen": AUTO_WEIGHT_EVOLUTION_FROZEN,
+            "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
             "fast_alerts": evo_state.get("fast_alerts") or [],
             "shadow_baseline": evo_state.get("shadow_baseline") or {},
         },
