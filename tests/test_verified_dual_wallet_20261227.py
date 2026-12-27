@@ -494,3 +494,39 @@ def test_auto_weight_evolution_frozen_and_premarket_external_retry(monkeypatch):
     assert calls["n"] == 2
     assert receipt["status"] == "COMPLETE"
     assert receipt["automatic_real_order_submission"] is False
+
+
+def test_windows_primary_scheduler_role_isolation(monkeypatch):
+    """Primary scheduler on Windows runs ONLY non-QMT server tasks and never overlaps with qmt_windows_edge."""
+    from server.api import scheduler_runtime as sr
+
+    primary_task = {
+        "id": 147,
+        "task_name": "18:15 统一盘后复盘与明日计划推送",
+        "task_type": "battle_chain_review",
+        "script_path": "tools/run_battle_chain.py",
+    }
+    qmt_task = {
+        "id": 111,
+        "task_name": "国金QMT本地缓存股票日线发布",
+        "task_type": "qmt_stock_daily_canonical",
+        "script_path": "tools/import_qmt_datadir_daily.py",
+    }
+
+    monkeypatch.setattr(sr.os, "name", "nt")
+    # 1. Unconfigured Windows stays fail-closed
+    monkeypatch.delenv("PROBIGA_SCHEDULER_EXECUTOR_ROLE", raising=False)
+    assert sr._scheduler_executor_role("standalone") == "unclassified_scheduler"
+
+    # 2. Explicit QMT Windows edge owns ONLY QMT tasks
+    monkeypatch.setenv("PROBIGA_SCHEDULER_EXECUTOR_ROLE", "qmt_windows_edge")
+    assert sr._scheduler_executor_role("standalone") == "qmt_windows_edge"
+    assert sr._should_skip_task_for_host(qmt_task) is False
+    assert sr._should_skip_task_for_host(primary_task) is True
+
+    # 3. Explicit Windows primary server role owns ONLY primary non-QMT tasks
+    monkeypatch.setenv("PROBIGA_SCHEDULER_EXECUTOR_ROLE", "linux_standalone")
+    assert sr._scheduler_executor_role("standalone") == "linux_standalone"
+    assert sr._should_skip_task_for_host(primary_task) is False
+    assert sr._should_skip_task_for_host(qmt_task) is True
+
