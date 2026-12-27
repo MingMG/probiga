@@ -838,10 +838,13 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
     """Build the unified single-table Living Pool payload (real/paper + continuous tracking + new + exited)."""
     from server.engine.market_truth import attach_capital_flow_breakdown
     from server.engine.solo_cockpit import build_solo_cockpit
+    from server.engine.verified_strategy import VERIFIED_STRATEGY_VERSION
 
     cockpit = build_solo_cockpit(engine, requested_date=requested_date)
     td = str(cockpit.get("close_trade_date") or cockpit.get("trade_date") or _now_shanghai().strftime("%Y-%m-%d"))[:10]
     applicable_td = str(cockpit.get("applicable_trade_date") or "")
+    cur_pool_doc = ((cockpit.get("unified_truth") or {}).get("action_pool") or {})
+    cur_ver = str(cur_pool_doc.get("verified_strategy_version") or "")
 
     # Ensure daily evolution is up-to-date (idempotent)
     evo_state = evaluate_and_evolve_daily(engine, td, persist=True)
@@ -852,17 +855,18 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
     kicks_doc = _kv_read(engine, LIVING_POOL_KICKS_KEY) or {}
     kicks: dict[str, Any] = dict(kicks_doc.get("kicks") or {})
 
-    # Locate previous pool date (for 连续跟踪 & broken-stop auto-exits)
+    # Locate previous pool date (for 连续跟踪 & broken-stop auto-exits); never leak pre-upgrade deleted-strategy picks
     prior_dates = [d for d in sorted(pool_by_date.keys()) if d < td]
     prev_td = prior_dates[-1] if prior_dates else ""
     prev_pool_items: dict[str, dict[str, Any]] = {}
     if prev_td:
         p_entry = pool_by_date.get(prev_td) or {}
         p_pc = p_entry.get("post_close") or p_entry
-        for it in (p_pc.get("flat_items") or []):
-            c = str(it.get("stock_code") or "").zfill(6)
-            if c:
-                prev_pool_items[c] = dict(it)
+        if not cur_ver or str(p_pc.get("verified_strategy_version") or "") == cur_ver:
+            for it in (p_pc.get("flat_items") or []):
+                c = str(it.get("stock_code") or "").zfill(6)
+                if c:
+                    prev_pool_items[c] = dict(it)
 
     # Accurate trading-day counter helper
     def _calc_days_in_pool(start_dt: str | None) -> int:
@@ -968,7 +972,13 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
     except Exception:
         pass
 
-    # Real holdings diagnosis from daily_playbook
+    # Real holdings diagnosis: authoritative single source from cockpit holdings_guard + daily_playbook fallback
+    hg_by_code: dict[str, dict[str, Any]] = {}
+    for hg in ((cockpit.get("holdings_guard") or {}).get("items") or []):
+        c = str(hg.get("stock_code") or "").zfill(6)
+        if c and c not in hg_by_code:
+            hg_by_code[c] = dict(hg)
+
     diag_by_code: dict[str, dict[str, Any]] = {}
     for hd in ((cockpit.get("daily_playbook") or {}).get("real_holdings_diagnosis") or []):
         c = str(hd.get("stock_code") or "").zfill(6)
@@ -983,9 +993,20 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
         if c:
             paper_positions[c] = dict(pos)
 
-    # Collect all codes to batch-load live quotes and MA5/MA10
+    # Collect all codes to batch-load live quotes and MA5/MA10 (fill ETF quotes from holdings_guard when absent from stock kline)
     all_codes = sorted(set(real_holdings) | set(paper_positions) | set(today_pool_by_code) | set(prev_pool_items))
     quotes_map = _load_live_quotes_and_ma(engine, all_codes, td)
+    for c, hg in hg_by_code.items():
+        if c not in quotes_map or not _safe_float((quotes_map.get(c) or {}).get("price")):
+            quotes_map[c] = {
+                **(quotes_map.get(c) or {}),
+                "stock_name": hg.get("stock_name") or c,
+                "sector": hg.get("industry") or "ETF",
+                "price": _safe_float(hg.get("close")),
+                "change_pct": _safe_float(hg.get("change_pct")),
+                "ma5": _safe_float(hg.get("ma5")),
+                "ma10": _safe_float(hg.get("ma10")),
+            }
 
     items: list[dict[str, Any]] = []
     exited_items: list[dict[str, Any]] = []
@@ -1067,10 +1088,11 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
         q = quotes_map.get(code) or {}
         fs = first_seen.get(code)
         hd = diag_by_code.get(code) or {}
-        px = _safe_float(q.get("price")) or _safe_float(hd.get("close")) or 0.0
+        hg = hg_by_code.get(code) or {}
+        px = _safe_float(q.get("price")) or _safe_float(hg.get("close")) or _safe_float(hd.get("close")) or 0.0
         cost = _safe_float(rh.get("cost_price")) or 0.0
-        ma5 = _safe_float(q.get("ma5")) or _safe_float(hd.get("ma5"))
-        ma10 = _safe_float(q.get("ma10")) or _safe_float(hd.get("ma10"))
+        ma5 = _safe_float(q.get("ma5")) or _safe_float(hg.get("ma5")) or _safe_float(hd.get("ma5"))
+        ma10 = _safe_float(q.get("ma10")) or _safe_float(hg.get("ma10")) or _safe_float(hd.get("ma10"))
         pnl = ((px / cost) - 1.0) * 100.0 if (px > 0 and cost > 0) else 0.0
 
         # Dynamic trailing stop: auto-raise to cost/MA5 when in profit
@@ -1088,7 +1110,20 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
             stop_lbl = f"{(ma5 or ma10 or cost * 0.95):.2f}（承接防守位）"
             act_type, act_lbl = "trim" if pnl < 0 else "hold", "弱势观察 · 破位即走" if pnl < 0 else "持有观察"
 
-        if "集中" in str(hd.get("advice") or "") or "减仓" in str(hd.get("rule") or ""):
+        act_text = str(hd.get("advice") or f"现价 {px:.2f}，按动态防守位 {stop_lbl} 严格执行。")
+        if hg:
+            # Mirror cockpit holdings_guard verbatim so 实战交易台 and 票池 never give conflicting advice
+            sev = str(hg.get("severity") or "safe")
+            act_type = {"danger": "warn", "warning": "trim", "safe": "hold"}.get(sev, act_type)
+            act_lbl = str(hg.get("label") or act_lbl)
+            act_text = str(hg.get("action") or act_text)
+            if hg.get("verdict") == "EXIT_STOP":
+                stop_lbl = f"{(ma10 or cost * 0.92):.2f}（反死扛止损红线）"
+            elif hg.get("state") == "WARN_REDUCE_T0":
+                stop_lbl = f"{(ma5 or px * 0.96):.2f}（短线硬防守）"
+            elif hg.get("state") == "HOLD_ACCELERATE":
+                stop_lbl = f"{(ma5 or cost):.2f}（封板锁仓/次日不板兑现）"
+        elif "集中" in str(hd.get("advice") or "") or "减仓" in str(hd.get("rule") or ""):
             act_type = "trim"
 
         given_at = fs["given_at"] if fs else (f"实盘自买（{rh['position_date'][5:]}）" if rh.get("position_date") else "实盘自买持仓")
@@ -1117,7 +1152,7 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
             reason=reason,
             act_type=act_type,
             act_label=act_lbl,
-            act_text=str(hd.get("advice") or f"现价 {px:.2f}，按动态防守位 {stop_lbl} 严格执行。"),
+            act_text=act_text,
             stop_label=stop_lbl,
             timeline=tl,
         ))
@@ -1380,21 +1415,20 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
     track_cnt = sum(1 for x in items if x["stage"] == "track")
     new_cnt = sum(1 for x in items if x["stage"] == "new")
 
-    cur_pool_doc = ((cockpit.get("unified_truth") or {}).get("action_pool") or {})
+    cur_dec = cur_pool_doc.get("decision") or {}
     pm_ctx = cur_pool_doc.get("premarket_context") or {}
-    from server.engine.verified_strategy import VERIFIED_STRATEGY_VERSION
 
     return {
         "status": "ok",
         "close_trade_date": td,
         "applicable_trade_date": applicable_td,
         "market_summary": {
-            "cycle": mk.get("cycle") or "—",
-            "light": cur_pool_doc.get("light") or mk.get("light") or "YELLOW",
-            "headline": (cur_pool_doc.get("decision") or {}).get("headline") or mk.get("headline") or "",
+            "cycle": str(cur_dec.get("regime_label") or mk.get("cycle") or "—"),
+            "light": str(cur_dec.get("light") or cur_pool_doc.get("light") or mk.get("light") or "YELLOW"),
+            "headline": str(cur_dec.get("headline") or mk.get("headline") or ""),
             "effective_position_cap_pct": cockpit.get("effective_position_cap_pct"),
             "effective_single_cap_pct": cockpit.get("effective_single_cap_pct"),
-            "style_mix_label": pol.get("style_mix_label") or "",
+            "style_mix_label": str(pol.get("action_label") or pol.get("style_mix_label") or ""),
             "verified_strategy_version": cur_pool_doc.get("verified_strategy_version") or VERIFIED_STRATEGY_VERSION,
             "auto_weight_evolution_frozen": AUTO_WEIGHT_EVOLUTION_FROZEN,
             "pool_status": cur_pool_doc.get("status") or "READY",

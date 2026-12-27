@@ -549,3 +549,131 @@ def test_windows_primary_scheduler_role_isolation(monkeypatch):
     assert sr._should_skip_task_for_host(primary_task) is False
     assert sr._should_skip_task_for_host(qmt_task) is True
 
+
+def test_cross_surface_consistency_regime_living_pool_holdings_wecom_and_legacy_archive(monkeypatch):
+    """All surfaces (cockpit, living-pool, WeCom, paper ledger) share one verified truth with zero legacy residue."""
+    from server.common.battle_chain_delivery import render_battle_chain_markdown
+    from server.engine import strategy_evolution as se
+    from server.engine.verified_strategy import decision_summary
+
+    # 1. decision_summary emits aligned regime_label across every branch
+    d_cash = decision_summary(status="READY", counts={"icepoint": 0, "resonance": 0, "routine": 0}, plan_reasons=[])
+    assert d_cash["regime_label"] == "空仓等待" and "ICE" not in d_cash["regime_label"]
+    d_ice = decision_summary(status="READY", counts={"icepoint": 2, "resonance": 0, "routine": 0}, plan_reasons=[])
+    assert d_ice["regime_label"] == "冰点主战开放"
+    d_crash = decision_summary(status="READY", counts={"icepoint": 0, "resonance": 0, "routine": 0}, plan_reasons=[], crash_lock=True)
+    assert d_crash["regime_label"] == "暴跌熔断停买"
+
+    # 2. WeCom markdown uses verified decision banner instead of legacy ICE label
+    mt_legacy = {
+        "trade_date": "2026-12-25",
+        "applicable_trade_date": "2026-12-28",
+        "sentiment": {"cycle": "ICE", "label": "冰点试错期"},
+        "no_trade_gate": {"light": "YELLOW", "headline": "【冰点试错】极端冰点仅开放冰点首启低吸"},
+        "metrics": {"up_coverage_pct": 33.4, "return_median_pct": -0.7, "limit_up_count": 37, "limit_down_count": 75, "total_amount_yi": 13100},
+        "action_policy": {"action_level": "WATCH_ONLY", "action_label": "空仓等待", "position_cap_pct": 0, "single_stock_cap_pct": 0},
+    }
+    pool_verified = {
+        "status": "READY",
+        "edition": "post_close",
+        "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
+        "decision": d_cash,
+        "action_policy": {"action_level": "WATCH_ONLY", "action_label": "空仓等待", "position_cap_pct": 0, "single_stock_cap_pct": 0},
+        "flat_items": [],
+        "lanes": {k: [] for k in LANE_ORDER},
+    }
+    md = render_battle_chain_markdown("review", market_truth=mt_legacy, action_pool=pool_verified)["markdown"]
+    assert "空仓等待" in md
+    assert "冰点试错期" not in md
+    assert "没有冰点" in md
+
+    # 3. Living Pool ignores pre-upgrade prev_pool_items and mirrors cockpit holdings_guard verbatim
+    eng = _make_db()
+    with eng.begin() as conn:
+        conn.execute(text("CREATE TABLE sm_stock_current (stock_code VARCHAR(16), short_name VARCHAR(64), price REAL, change_pct REAL)"))
+        conn.execute(text("CREATE TABLE st_user_portfolio (stock_code VARCHAR(16), short_name VARCHAR(64), shares INT, cost_price REAL, position_date VARCHAR(10))"))
+        conn.execute(text("CREATE TABLE st_trade_flow (id INTEGER PRIMARY KEY AUTOINCREMENT, stock_code VARCHAR(16), short_name VARCHAR(64), trans_type VARCHAR(16), price REAL, shares INT, trans_date VARCHAR(10), trans_time VARCHAR(16))"))
+        conn.execute(text("INSERT INTO st_user_portfolio VALUES ('600152', '维科技术', 3000, 6.31, '2026-12-24')"))
+        conn.execute(text("INSERT INTO st_user_portfolio VALUES ('588000', '科创50ETF华夏', 10000, 1.32, '2026-12-10')"))
+    # Seed legacy 2026-12-24 pool (NO verified_strategy_version) containing deleted 首板接力 stock 002232
+    _kv_write(eng, ACTION_POOL_KEY, {
+        "schema": POOL_SCHEMA,
+        "by_date": {
+            "2026-12-24": {
+                "post_close": {
+                    "flat_items": [{"stock_code": "002232", "stock_name": "启明信息", "lane": "short_term", "close": 21.0, "role": "中盘首板接力"}],
+                }
+            },
+            "2026-12-25": {"post_close": pool_verified},
+        },
+    })
+    fake_cockpit = {
+        "close_trade_date": "2026-12-25",
+        "applicable_trade_date": "2026-12-28",
+        "market": {"cycle": "空仓等待", "light": "YELLOW", "headline": d_cash["headline"], "breadth_pct": 33.4},
+        "action_policy": pool_verified["action_policy"],
+        "effective_position_cap_pct": 0,
+        "effective_single_cap_pct": 0,
+        "playbooks": {"dragons": [], "pullbacks": []},
+        "unified_paper_ledger": {"open_positions": [], "verified_validation_label": "0/20", "verified_validation_days": 0, "verified_validation_target_days": 20},
+        "unified_truth": {"action_pool": pool_verified, "market_truth": mt_legacy},
+        "daily_playbook": {"scenarios": [], "real_holdings_diagnosis": []},
+        "holdings_guard": {
+            "items": [
+                {
+                    "stock_code": "600152", "stock_name": "维科技术", "industry": "电池", "close": 7.07, "change_pct": 9.95,
+                    "ma5": 6.42, "ma10": 6.18, "severity": "safe", "state": "HOLD_ACCELERATE", "verdict": "HOLD",
+                    "label": "主升加速 · 锁仓", "action": "连板封死继续锁仓不乱做T；次日不板或炸板回封无力果断兑现。",
+                },
+                {
+                    "stock_code": "588000", "stock_name": "科创50ETF华夏", "industry": "ETF", "close": 1.00, "change_pct": -0.5,
+                    "ma5": 1.01, "ma10": 1.03, "severity": "danger", "state": "RISK_DEAD_HOLD", "verdict": "EXIT_STOP",
+                    "label": "🔴 硬止损红线 (-24.24%)", "action": "单票深亏已破 -8% 硬红线（EXIT_STOP），严禁补仓死扛。",
+                },
+            ]
+        },
+    }
+    monkeypatch.setattr("server.engine.solo_cockpit.build_solo_cockpit", lambda *a, **kw: fake_cockpit)
+    monkeypatch.setattr(se, "evaluate_and_evolve_daily", lambda *a, **kw: {"pitfall_tags": {}})
+    lp = se.build_living_pool(eng, requested_date="2026-12-25")
+    assert lp["market_summary"]["cycle"] == "空仓等待"
+    assert [x["stock_code"] for x in lp["items"] if x["stage"] == "track"] == []  # 002232 filtered out!
+    by_code = {x["stock_code"]: x for x in lp["items"]}
+    assert by_code["600152"]["action_label"] == "主升加速 · 锁仓"
+    assert "连板封死" in by_code["600152"]["action_text"]
+    assert by_code["588000"]["action_type"] == "warn"
+    assert by_code["588000"]["price"] == 1.0
+
+    # 4. Paper ledger cleanly & reversibly archives legacy pre-upgrade positions on dual-wallet transition
+    eng_p = _make_db()
+    td_p, _ = _seed_market(eng_p, mode="routine", include_flow_last_day=True)
+    from server.engine.solo_risk_guard import KEY_UNIFIED_PAPER_LEDGER
+    _kv_write(eng_p, KEY_UNIFIED_PAPER_LEDGER, {
+        "schema": "probiga.unified-four-lane-paper-ledger.v1",
+        "initial_capital": 100000.0,
+        "cash": 65000.0,
+        "nav": 0.995,
+        "peak_nav": 1.01,
+        "max_drawdown_pct": 1.48,
+        "open_positions": [
+            {"stock_code": "601330", "stock_name": "绿色动力", "lane": "swing", "entry_date": "2026-12-19", "entry_price": 8.0, "shares": 1000, "entry_mode": "auction_0926"},
+        ],
+        "closed_trades": [],
+        "equity_curve": [],
+    })
+    res_p = sync_unified_paper_ledger(
+        eng_p,
+        market_truth={"trade_date": td_p, "no_trade_gate": {"no_trade": True}, "metrics": {"return_median_pct": -0.5}},
+        action_pool={"trade_date": td_p, "verified_strategy_version": VERIFIED_STRATEGY_VERSION, "flat_items": []},
+        effective_caps={"effective_position_cap_pct": 0, "effective_single_cap_pct": 0},
+        mode="review",
+    )
+    assert res_p["open_positions_count"] == 0
+    assert res_p["cash"] == 100000.0
+    assert res_p["nav"] == 1.0
+    assert res_p["max_drawdown_pct"] == 0.0
+    raw_ledger = _kv_read(eng_p, KEY_UNIFIED_PAPER_LEDGER)
+    assert len(raw_ledger["legacy_archived_positions"]) == 1
+    assert raw_ledger["legacy_archived_positions"][0]["stock_code"] == "601330"
+    assert raw_ledger["legacy_pre_verified_snapshot"]["cash"] == 65000.0
+

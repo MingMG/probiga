@@ -708,7 +708,13 @@ def build_operation_plan(cand: Mapping[str, Any], *, signal_date: str, buy_date:
 def decision_summary(*, status: str, counts: Mapping[str, int], plan_reasons: Sequence[str],
                      overseas_note: str = "", crash_lock: bool = False, waiting_reason: str = "") -> dict[str, Any]:
     if status == "WAITING_DATA":
-        return {"status": "WAITING_DATA", "light": "YELLOW", "headline": f"⏳ {waiting_reason}", "reasons": [waiting_reason]}
+        return {
+            "status": "WAITING_DATA",
+            "light": "YELLOW",
+            "regime_label": "等待数据",
+            "headline": f"⏳ {waiting_reason}",
+            "reasons": [waiting_reason],
+        }
     main_n = int(counts.get("icepoint", 0)) + int(counts.get("resonance", 0))
     rt_n = int(counts.get("routine", 0))
     parts = []
@@ -720,18 +726,34 @@ def decision_summary(*, status: str, counts: Mapping[str, int], plan_reasons: Se
         parts.append(f"手感仓 {rt_n} 只")
     reasons = list(plan_reasons) + ([overseas_note] if overseas_note else [])
     if crash_lock:
-        return {"status": "CASH", "light": "RED", "headline": "🔴 大盘10天跌超8%：停止新买入，宁可空仓", "reasons": reasons}
+        return {
+            "status": "CASH",
+            "light": "RED",
+            "regime_label": "暴跌熔断停买",
+            "headline": "🔴 大盘10天跌超8%：停止新买入，宁可空仓",
+            "reasons": reasons,
+        }
     if not parts:
         return {
-            "status": "CASH", "light": "YELLOW",
-            "headline": "⚪ 今天空仓：没有冰点、没有里应外合，大盘也没站稳20日线", "reasons": reasons,
+            "status": "CASH",
+            "light": "YELLOW",
+            "regime_label": "空仓等待",
+            "headline": "⚪ 今天空仓：没有冰点、没有里应外合，大盘也没站稳20日线",
+            "reasons": reasons,
         }
     caps = []
     if main_n:
         caps.append("主战钱包≤50%")
     if rt_n:
         caps.append("手感钱包≤20%")
-    return {"status": "TRADE", "light": "GREEN", "headline": f"🟢 可做：{' + '.join(parts)}（{'，'.join(caps)}）", "reasons": reasons}
+    active_labels = [STRATEGIES[k]["label"] for k in ("icepoint", "resonance", "routine") if counts.get(k)]
+    return {
+        "status": "TRADE",
+        "light": "GREEN",
+        "regime_label": f"{' + '.join(active_labels)}开放" if active_labels else "双钱包开放",
+        "headline": f"🟢 可做：{' + '.join(parts)}（{'，'.join(caps)}）",
+        "reasons": reasons,
+    }
 
 
 def verified_action_policy(counts: Mapping[str, int], decision: Mapping[str, Any]) -> dict[str, Any]:

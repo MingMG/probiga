@@ -576,6 +576,47 @@ def sync_unified_paper_ledger(
         closed_trades: list[dict[str, Any]] = [dict(t) for t in (state.get("closed_trades") or [])]
         equity_curve: list[dict[str, Any]] = [dict(e) for e in (state.get("equity_curve") or [])]
 
+        from server.engine.verified_strategy import MAX_PER_INDUSTRY, VERIFIED_STRATEGY_VERSION, WALLETS
+
+        is_verified_pool = bool(
+            action_pool.get("verified_strategy_version")
+            or any(isinstance(it.get("verified_plan"), Mapping) or it.get("wallet") in WALLETS for it in candidates)
+        )
+        legacy_archived_positions: list[dict[str, Any]] = list(state.get("legacy_archived_positions") or [])
+        legacy_pre_verified_snapshot = state.get("legacy_pre_verified_snapshot")
+        if is_verified_pool:
+            legacy_open = [
+                p for p in open_positions
+                if not (p.get("verified_strategy_version") == VERIFIED_STRATEGY_VERSION or p.get("wallet") in WALLETS)
+            ]
+            verified_open = [
+                p for p in open_positions
+                if (p.get("verified_strategy_version") == VERIFIED_STRATEGY_VERSION or p.get("wallet") in WALLETS)
+            ]
+            if legacy_open:
+                if legacy_pre_verified_snapshot is None:
+                    legacy_pre_verified_snapshot = {
+                        "archived_at": now_str,
+                        "reason": f"策略升级至 {VERIFIED_STRATEGY_VERSION}，旧模拟仓可逆归档，新策略独立从初始资金起算",
+                        "nav": float(state.get("nav") or 1.0),
+                        "cash": round(cash, 2),
+                        "closed_trades_count": len(closed_trades),
+                        "closed_trades": list(closed_trades[:120]),
+                    }
+                for lp in legacy_open:
+                    legacy_archived_positions.append({
+                        **lp,
+                        "archived_at": now_str,
+                        "archive_reason": f"策略升级至 {VERIFIED_STRATEGY_VERSION}，旧策略模拟仓归档留存",
+                    })
+                open_positions = verified_open
+                if not verified_open:
+                    cash = init_cap
+                    closed_trades = [t for t in closed_trades if t.get("verified_strategy_version") == VERIFIED_STRATEGY_VERSION]
+                    state["peak_nav"] = 1.0
+                    state["max_drawdown_pct"] = 0.0
+                    state["cash_defense_days"] = 0
+
         # Step 1: Mark-to-market & exit settlement using real sm_stock_kline bars (with MA5/MA20 & vol_ratio for washout vs dump)
         held_codes = sorted({str(p.get("stock_code") or "").zfill(6) for p in open_positions if p.get("stock_code")})
         bars_today: dict[str, dict[str, float]] = {}
@@ -626,7 +667,6 @@ def sync_unified_paper_ledger(
                 }
 
         remaining_open: list[dict[str, Any]] = []
-        from server.engine.verified_strategy import MAX_PER_INDUSTRY, VERIFIED_STRATEGY_VERSION, WALLETS
 
         for pos in open_positions:
             code = str(pos.get("stock_code") or "").zfill(6)
@@ -803,10 +843,6 @@ def sync_unified_paper_ledger(
         held_set = {str(p.get("stock_code") or "").zfill(6) for p in open_positions}
         opened_today = any(str(p.get("entry_date") or "")[:10] == exec_td for p in open_positions)
         opened_count = 0
-        is_verified_pool = bool(
-            action_pool.get("verified_strategy_version")
-            or any(isinstance(it.get("verified_plan"), Mapping) or it.get("wallet") in WALLETS for it in candidates)
-        )
 
         if mode == "auction" and candidates and not opened_today:
             if is_verified_pool:
@@ -1016,6 +1052,8 @@ def sync_unified_paper_ledger(
             "open_positions": open_positions,
             "closed_trades": closed_trades[:120],
             "equity_curve": new_curve,
+            "legacy_archived_positions": legacy_archived_positions[-50:],
+            "legacy_pre_verified_snapshot": legacy_pre_verified_snapshot,
         }
         _kv_set(conn, KEY_UNIFIED_PAPER_LEDGER, new_state, updated_by="unified_paper_ledger")
     return _summarize_unified_paper_state(new_state)
