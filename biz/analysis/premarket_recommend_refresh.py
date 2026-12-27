@@ -178,12 +178,12 @@ def refresh_premarket_recommend_pool(
             "data_cutoff_at": cutoff_str,
         }
 
-    # Load morning overseas quotes; on live execution morning attempt one bounded fallback capture if missing
+    # Load morning overseas quotes; on live execution morning attempt one bounded fallback capture before 09:15 auction
     overseas = load_premarket_overseas(engine, exec_d, cutoff_str)
     if (
         overseas.get("status") != "READY"
         and is_live_morning
-        and now <= datetime.fromisoformat(f"{exec_d} {cutoff_time[:8]}")
+        and now <= datetime.fromisoformat(f"{exec_d} 09:15:00")
         and getattr(engine.dialect, "name", "") != "sqlite"
     ):
         try:
@@ -249,7 +249,9 @@ def refresh_premarket_recommend_pool(
 
     # 2. Add verified 08:30 里应外合 picks into the main wallet (industry cap <= 2, zero unverified news picks)
     buy_d, sell_d = next_trade_dates(engine, prev_td, 2)
-    buy_d = exec_d or buy_d
+    if exec_d and exec_d != buy_d:
+        buy_d = exec_d
+        sell_d = next_trade_dates(engine, buy_d, 1)[0]
     added_cands: list[dict[str, Any]] = []
     for c in res_cands:
         sc = str(c["stock_code"]).zfill(6)
@@ -257,6 +259,9 @@ def refresh_premarket_recommend_pool(
         if sc in existing_codes or sc in crit_notices or sc in critical_hist or ind in bear_inds:
             continue
         if main_ind_used.get(ind, 0) >= MAX_PER_INDUSTRY:
+            continue
+        vp_chk = build_operation_plan(c, signal_date=prev_td, buy_date=buy_d, sell_date=sell_d, rank=1)
+        if int(vp_chk.get("shares") or 0) <= 0:
             continue
         main_ind_used[ind] = main_ind_used.get(ind, 0) + 1
         existing_codes.add(sc)
@@ -314,7 +319,10 @@ def refresh_premarket_recommend_pool(
         added_items.append(it)
 
     lanes_out: dict[str, list[dict[str, Any]]] = {k: [] for k in LANE_ORDER}
-    lanes_out["short_term"] = final_items
+    for it in final_items:
+        lanes_out.setdefault(str(it.get("lane") or "short_term"), []).append(it)
+    active_styles_out = [k for k in ("short_term", "swing") if lanes_out[k]]
+    dormant_styles_out = [k for k in LANE_ORDER if k not in active_styles_out]
 
     ctx = {
         "execution_date": exec_d,
@@ -365,8 +373,8 @@ def refresh_premarket_recommend_pool(
         "sentiment_cycle": base_pool.get("sentiment_cycle"),
         "sentiment_label": base_pool.get("sentiment_label"),
         "action_policy": policy,
-        "active_styles": ["short_term"] if final_items else [],
-        "dormant_styles": [k for k in LANE_ORDER if k != "short_term" or not final_items],
+        "active_styles": active_styles_out,
+        "dormant_styles": dormant_styles_out,
         "style_reasons": {},
         "style_switch_facts": base_pool.get("style_switch_facts") or {},
         "no_trade": decision["status"] != "TRADE",

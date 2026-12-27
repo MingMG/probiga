@@ -12,11 +12,10 @@ Converged 3-channel routing:
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime, timedelta
 import hashlib
 import json
 import os
-import urllib.request
 from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
@@ -180,16 +179,20 @@ def _load_real_holdings_enriched(engine: Engine, trade_date: str) -> list[dict[s
 
         codes = sorted({str(p["stock_code"]).strip().zfill(6) for p in raw_positions})
         ph = ",".join(f":hc{i}" for i in range(len(codes)))
+        try:
+            s45 = (date.fromisoformat(str(trade_date)[:10]) - timedelta(days=45)).isoformat()
+        except ValueError:
+            s45 = "2000-01-01"
         k_map: dict[str, list[tuple[float, float, float]]] = {}
         flow_map: dict[str, float] = {}
         try:
             k_rows = conn.execute(
                 text(
                     f"SELECT stock_code, close, change_pct, COALESCE(amount, 0) FROM sm_stock_kline "
-                    f"WHERE k_type = 1 AND adjust_type = 0 AND trade_date <= :d "
+                    f"WHERE k_type = 1 AND adjust_type = 0 AND trade_date BETWEEN :s45 AND :d "
                     f"AND stock_code IN ({ph}) ORDER BY stock_code, trade_date DESC"
                 ),
-                {"d": trade_date, **{f"hc{i}": c for i, c in enumerate(codes)}},
+                {"s45": s45, "d": trade_date, **{f"hc{i}": c for i, c in enumerate(codes)}},
             ).fetchall()
             for sc, cl, chg, amt in k_rows:
                 cs = str(sc).strip().zfill(6)
@@ -207,10 +210,10 @@ def _load_real_holdings_enriched(engine: Engine, trade_date: str) -> list[dict[s
                 e_rows = conn.execute(
                     text(
                         f"SELECT etf_code, close, change_pct, COALESCE(amount, 0) FROM sm_etf_kline "
-                        f"WHERE k_type = 1 AND adjust_type = 0 AND trade_date <= :d "
+                        f"WHERE k_type = 1 AND adjust_type = 0 AND trade_date BETWEEN :s45 AND :d "
                         f"AND etf_code IN ({ph_e}) ORDER BY etf_code, trade_date DESC"
                     ),
-                    {"d": trade_date, **{f"ec{i}": c for i, c in enumerate(missing_codes)}},
+                    {"s45": s45, "d": trade_date, **{f"ec{i}": c for i, c in enumerate(missing_codes)}},
                 ).fetchall()
                 for sc, cl, chg, amt in e_rows:
                     cs = str(sc).strip().zfill(6)
@@ -498,18 +501,6 @@ def build_cool_off_guard(
     }
 
 
-def _optional_deepseek_playbook_note(
-    *,
-    trade_date: str,
-    metrics: Mapping[str, Any],
-    facts: Mapping[str, Any],
-    scenarios: Sequence[Mapping[str, Any]],
-) -> str:
-    """DeepSeek is disabled in automatic pipelines; always use deterministic facts."""
-    del trade_date, metrics, facts, scenarios
-    return ""
-
-
 def _authoritative_policy_and_ext(
     market_truth: Mapping[str, Any] | None,
     action_pool: Mapping[str, Any] | None,
@@ -655,7 +646,7 @@ def build_daily_playbook_and_postmortem(
     cat_watch = [
         f"{x['stock_code']} {x['stock_name']}"
         for x in pool_items
-        if x.get("premarket_adjustment") in {"ADDED_CATALYST", "BOOSTED"}
+        if x.get("premarket_adjustment") in {"ADDED_CATALYST", "ADDED_RESONANCE", "BOOSTED"}
     ][:3]
     ml_names = [str(m.get("name") or "") for m in mainlines[:3]]
 
@@ -685,7 +676,7 @@ def build_daily_playbook_and_postmortem(
         scenario_probs=scenario_probabilities,
     )
 
-    llm_note = _optional_deepseek_playbook_note(trade_date=td, metrics=metrics, facts=facts, scenarios=scenarios) if allow_llm else ""
+    llm_note = ""
     cash_strategy = build_cash_strategy(
         engine, market_truth, action_pool, effective_caps=effective_caps, cool_off_guard=cool_off_guard
     )
@@ -1280,11 +1271,11 @@ def dispatch_battle_chain(
             events.get("events") or [],
             mainlines=truth.get("mainlines") or [],
         )
-    if window == "premarket" and not force_refresh:
-        # Directly reuse the 08:30 refreshed premarket edition (no recomputation in 08:45 briefing)
+    if window == "premarket":
+        # Always preserve the 08:30 refreshed premarket edition (even when force_refresh is passed)
         pool = load_action_pool(engine, trade_date=truth["trade_date"], edition="premarket")
         if pool.get("status") != "READY":
-            pool = build_four_lane_pool(engine, truth, persist=True, force=False)
+            pool = build_four_lane_pool(engine, truth, persist=True, force=force_refresh)
     elif window == "auction":
         pool = load_action_pool(engine, trade_date=truth["trade_date"], edition="auto")
         if pool.get("status") != "READY":
@@ -1340,8 +1331,9 @@ def dispatch_battle_chain(
                 effective_caps=eff_caps_live,
                 mode="auction" if window == "auction" else "review",
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).warning("dispatch_battle_chain sync_unified_paper_ledger failed (%s): %s", window, exc)
     if window in {"review", "premarket"}:
         # Precompute solo-cockpit persistent cache after close/premarket so web reads stay <300ms.
         try:
@@ -1350,8 +1342,9 @@ def dispatch_battle_chain(
             cockpit_snap = build_solo_cockpit(engine, requested_date=None, _force=True)
             if window == "review" and isinstance(cockpit_snap, dict):
                 record_shadow_snapshot(engine, cockpit_snap)
-        except Exception:
-            pass
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).warning("dispatch_battle_chain cockpit cache precompute failed (%s): %s", window, exc)
 
     rendered = render_battle_chain_markdown(
         window,
@@ -1428,10 +1421,17 @@ def load_unified_battle_bundle(engine: Engine, trade_date: str | None = None) ->
     if events.get("trade_date") != td:
         events = build_and_persist_event_stream(engine, truth, hours=24, persist=True)
     pool = load_action_pool(engine, trade_date=td)
+    waiting_stale = False
+    if pool.get("status") == "WAITING_DATA":
+        obs_s = str(pool.get("observed_at") or "")[:19]
+        try:
+            waiting_stale = (not obs_s) or (_now_shanghai().replace(tzinfo=None) - datetime.fromisoformat(obs_s)).total_seconds() >= 300
+        except Exception:
+            waiting_stale = True
     if (
         pool.get("status") not in {"READY", "WAITING_DATA"}
         or (truth.get("truth_hash") and pool.get("truth_hash") and pool.get("truth_hash") != truth.get("truth_hash"))
-        or (pool.get("status") == "WAITING_DATA")
+        or waiting_stale
     ):
         pool = build_four_lane_pool(engine, truth, persist=True, force=True)
     scorecard = load_scorecard(engine)

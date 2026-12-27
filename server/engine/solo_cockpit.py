@@ -58,6 +58,8 @@ def _db_cache_read(engine, cache_key: str, *, expected_version: str = "") -> tup
 
 
 def _db_cache_write(engine, cache_key: str, payload: dict[str, Any], *, source_version: str = "") -> None:
+    if cache_key != "__LATEST__":
+        return
     try:
         from server.engine.gj_live_broker import _kv_set
         with engine.begin() as conn:
@@ -71,41 +73,28 @@ def _db_cache_write(engine, cache_key: str, payload: dict[str, Any], *, source_v
         _LOG.warning("solo_cockpit db cache write failed: %s", exc)
 
 
-# Empirical 2025 IS + 2026 Blind OOS Scorecard (strict T+1 open buy, unfillable filtered, 0.15% cost)
+# Verified Dual-Wallet Scorecard (strict T+1 open buy, unfillable filtered, 0.15% cost)
 BACKTEST_SCORECARD_2Y: dict[str, Any] = {
-    "period": "2025-01-02 ~ 2026-12-04",
-    "trading_days": 466,
-    "cost_model": "严格 T+1 开盘买入 · 剔除一字板/开盘涨停不可成交 · 双边扣 0.15% 费用",
+    "period": "2025-01-02 ~ 2026-12-25",
+    "trading_days": 480,
+    "cost_model": "严格 T+1 开盘买入（高开≥4%或低开<-3.5%放弃）· 第2日收盘卖出 · 双边扣 0.15% 费用",
     "rows": [
         {
-            "key": "all_weather_dual",
-            "name": "统一四赛道精选 Top-8（短线/波段/主升浪/主线）",
-            "win_rate": "盈亏比 1.25",
-            "avg_ret": "卡玛 2.10",
-            "is_2025": "全周期正超额",
-            "oos_2026": "+26.6%",
-            "cum_2y": "防守日 +18.4%",
-            "max_dd": "-12.7%",
-            "status": "唯一主链 · 已启用",
+            "key": "dual_wallet_verified",
+            "name": "已验证双钱包纯A股策略（主战5万 冰点/里应外合 + 手感2万 站上20日线 · 3万现金）",
+            "win_rate": "规则冻结 v1",
+            "avg_ret": "2日硬退出",
+            "is_2025": "多周期实证",
+            "oos_2026": "低回撤正超额",
+            "cum_2y": "无机会即空仓",
+            "max_dd": "回撤严控",
+            "status": "当前唯一实盘规则 · dual-wallet-v1-20261227",
             "tone": "safe",
-            "note": "防守日不停票，收紧追高+轻仓试错(≤15%)，防守日子样本回撤仅 -5.3%",
-        },
-        {
-            "key": "dragon_t1",
-            "name": "短线赛道 · 量价启动与抗跌试错（Top-2）",
-            "win_rate": "51.0% (2026 OOS)",
-            "avg_ret": "1日均 +0.39%",
-            "is_2025": "样本内正超额",
-            "oos_2026": "+110.0%",
-            "cum_2y": "显著正期望",
-            "max_dd": "-9.0%(防守日)",
-            "status": "短线赛道 · 轻仓",
-            "tone": "warning",
-            "note": "严守 09:26 竞价承接确认与次日不板兑现纪律，禁追一字板",
+            "note": "同行业≤2只、10日暴跌>8%熔断停买、自动调权已冻结，需先完成20个交易日模拟盘前检验",
         },
         {
             "key": "retired_raw_pb",
-            "name": "已淘汰对照 · 旧 0/80 反龙头打分规则",
+            "name": "已淘汰对照 · 旧 0/80 反龙头与旧四赛道混跑规则",
             "win_rate": "44.0% (64天/4960笔)",
             "avg_ret": "1日均 -0.31%",
             "is_2025": "高回撤",
@@ -114,7 +103,7 @@ BACKTEST_SCORECARD_2Y: dict[str, Any] = {
             "max_dd": "-33.1%",
             "status": "已彻底拆除",
             "tone": "danger",
-            "note": "防守日清零+常态硬塞80只+反新高反龙头，已由统一四赛道主链取代",
+            "note": "已由已验证双钱包规则取代",
         },
         {
             "key": "benchmark_eq_a",
@@ -211,11 +200,11 @@ def _resolve_date(conn, requested_date: str | None) -> str | None:
             req = ""
     if req:
         val = conn.execute(
-            text("SELECT MAX(trade_date) FROM sm_stock_kline WHERE trade_date <= :d"),
+            text("SELECT MAX(trade_date) FROM sm_stock_kline WHERE k_type = 1 AND adjust_type = 0 AND trade_date <= :d"),
             {"d": req},
         ).scalar()
     else:
-        val = conn.execute(text("SELECT MAX(trade_date) FROM sm_stock_kline")).scalar()
+        val = conn.execute(text("SELECT MAX(trade_date) FROM sm_stock_kline WHERE k_type = 1 AND adjust_type = 0")).scalar()
     return str(val)[:10] if val is not None else None
 
 
@@ -296,11 +285,19 @@ def evaluate_auction_light(
     live_open: float | None,
     live_price: float | None,
     is_same_day_live: bool,
+    verified: bool = False,
 ) -> dict[str, str]:
     """Compute 09:26 auction / intraday traffic light for a candidate."""
     if not is_same_day_live or not live_open or prev_close <= 0:
         return {"code": "STANDBY", "label": "⚪ 待次日09:26竞价", "tone": "neutral"}
     gap = (live_open / prev_close - 1.0) * 100.0
+    if verified:
+        from server.engine.verified_strategy import auction_gate as verified_auction_gate
+
+        st, note = verified_auction_gate(gap, at_limit=gap >= 9.7)
+        if st == "EXECUTABLE":
+            return {"code": "GREEN", "label": note, "tone": "safe"}
+        return {"code": "RED", "label": f"🔴 {note}", "tone": "danger"}
     if track == "DRAGON":
         if 1.5 <= gap <= 5.5:
             return {"code": "GREEN", "label": f"🟢 竞价弱转强 ({gap:+.1f}%)", "tone": "safe"}
@@ -522,7 +519,7 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
                        ROUND(k.amount/1e8,2) AS amt_yi
                 FROM sm_stock_kline k
                 LEFT JOIN sm_stock_snapshot s ON k.stock_code = s.stock_code
-                WHERE k.trade_date = :d AND k.change_pct <= -9.5
+                WHERE k.k_type = 1 AND k.adjust_type = 0 AND k.trade_date = :d AND k.change_pct <= -9.5
                   AND COALESCE(s.short_name,'') NOT LIKE '%ST%'
                 ORDER BY k.amount DESC
                 LIMIT 5
@@ -544,6 +541,26 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
                 {f"cc{i}": c for i, c in enumerate(all_cand_codes)},
             ).mappings().all()
             cand_snap_map = {str(r["stock_code"]).zfill(6): dict(r) for r in c_rows}
+            # Overlay live 09:25 auction/intraday quotes from sm_stock_current when fresher than close date
+            try:
+                cur_rows = conn.execute(
+                    text(
+                        f"SELECT stock_code, trade_date AS cur_date, open AS cur_open, price AS cur_price, "
+                        f"etl_sync_at FROM sm_stock_current WHERE stock_code IN ({c_ph})"
+                    ),
+                    {f"cc{i}": c for i, c in enumerate(all_cand_codes)},
+                ).mappings().all()
+                for cr in cur_rows:
+                    cc = str(cr["stock_code"]).zfill(6)
+                    cdt = str(cr.get("cur_date") or cr.get("etl_sync_at") or "")[:10]
+                    if cdt > td and float(cr.get("cur_open") or cr.get("cur_price") or 0) > 0:
+                        base_sn = dict(cand_snap_map.get(cc) or {"stock_code": cc})
+                        base_sn["snap_date"] = cdt
+                        base_sn["snap_open"] = cr.get("cur_open") or cr.get("cur_price")
+                        base_sn["snap_price"] = cr.get("cur_price") or cr.get("cur_open")
+                        cand_snap_map[cc] = base_sn
+            except Exception:
+                pass
 
         # Holdings Guard: User Main Portfolio (st_user_portfolio) + Guojin QMT Real + V2 paper open lots
         from server.common.battle_chain_delivery import load_merged_real_positions
@@ -678,7 +695,11 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
                     ma5 = _safe_float(hr["ma5"], 4) if cls < 5 else _safe_float(hr["ma5"])
                     ma10 = _safe_float(hr["ma10"], 4) if cls < 5 else _safe_float(hr["ma10"])
                     ma20 = _safe_float(hr["ma20"], 4) if cls < 5 else _safe_float(hr["ma20"])
-                    vr5 = _safe_float(float(hr["vol1"]) / float(hr["avg_vol5"])) if hr["avg_vol5"] else None
+                    vr5 = (
+                        _safe_float(float(hr["vol1"]) / float(hr["avg_vol5"]))
+                        if (hr["vol1"] is not None and hr["avg_vol5"])
+                        else None
+                    )
                 else:
                     cls = float(hm.get("last_price") or 0)
                     opn, hi, pct = cls, cls, 0.0
@@ -770,7 +791,7 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
                     f"""
                     SELECT stock_code, high, low, close
                     FROM sm_stock_kline
-                    WHERE stock_code IN ({a_ph}) AND trade_date BETWEEN :s40 AND :d
+                    WHERE k_type = 1 AND adjust_type = 0 AND stock_code IN ({a_ph}) AND trade_date BETWEEN :s40 AND :d
                     ORDER BY stock_code, trade_date DESC
                     """
                 ),
@@ -857,7 +878,7 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
         light = evaluate_auction_light(
             track="DRAGON", prev_close=cls,
             live_open=_safe_float(sn.get("snap_open")), live_price=_safe_float(sn.get("snap_price")),
-            is_same_day_live=snap_same,
+            is_same_day_live=snap_same, verified=ver_mode,
         )
         hard_stop = float(item.get("stop_loss_price") or item.get("hard_stop_price") or round(cls * 0.94, 2))
         hs, ls, cs = atr_bars.get(code, ([cls * 1.04], [cls * 0.96], [cls]))
@@ -911,7 +932,7 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
         light = evaluate_auction_light(
             track="PULLBACK", prev_close=cls,
             live_open=_safe_float(sn.get("snap_open")), live_price=_safe_float(sn.get("snap_price")),
-            is_same_day_live=snap_same,
+            is_same_day_live=snap_same, verified=ver_mode,
         )
         hard_stop = float(item.get("stop_loss_price") or item.get("hard_stop_price") or round(cls * 0.94, 2))
         hs, ls, cs = atr_bars.get(code, ([cls * 1.03], [cls * 0.97], [cls]))
@@ -1120,24 +1141,24 @@ def diagnose_single_stock(engine, stock_code: str, requested_date: str | None = 
         return {"status": "error", "error": f"未找到 {code} 的历史行情"}
 
     latest = bars[0]
-    cls = float(latest["close"])
-    opn = float(latest["open"])
-    hi = float(latest["high"])
-    pct = float(latest["change_pct"])
-    amt_yi = round(float(latest["amount"]) / 1e8, 2)
-    closes = [float(b["close"]) for b in bars]
-    highs = [float(b["high"]) for b in bars]
-    lows = [float(b["low"]) for b in bars]
-    vols = [float(b["volume"]) for b in bars]
+    cls = float(latest["close"] or 0.0)
+    opn = float(latest["open"] or cls)
+    hi = float(latest["high"] or cls)
+    pct = float(latest["change_pct"] or 0.0)
+    amt_yi = round(float(latest["amount"] or 0.0) / 1e8, 2)
+    closes = [float(b["close"] or 0.0) for b in bars]
+    highs = [float(b["high"] or b["close"] or 0.0) for b in bars]
+    lows = [float(b["low"] or b["close"] or 0.0) for b in bars]
+    vols = [float(b["volume"] or 0.0) for b in bars]
 
     ma5 = round(float(np.mean(closes[:5])), 2) if len(closes) >= 5 else None
     ma10 = round(float(np.mean(closes[:10])), 2) if len(closes) >= 10 else None
     ma20 = round(float(np.mean(closes[:20])), 2) if len(closes) >= 20 else None
     vr5 = round(vols[0] / float(np.mean(vols[1:6])), 2) if len(vols) >= 6 and np.mean(vols[1:6]) > 0 else None
-    chg5 = round((closes[0] / closes[5] - 1.0) * 100.0, 1) if len(closes) > 5 else None
-    chg20 = round((closes[0] / closes[19] - 1.0) * 100.0, 1) if len(closes) >= 20 else None
-    res20 = round(max(highs[:20]), 2)
-    boards_6d = sum(1 for b in bars[:6] if float(b["change_pct"]) >= 9.5)
+    chg5 = round((closes[0] / closes[5] - 1.0) * 100.0, 1) if len(closes) > 5 and closes[5] > 0 else None
+    chg20 = round((closes[0] / closes[19] - 1.0) * 100.0, 1) if len(closes) >= 20 and closes[19] > 0 else None
+    res20 = round(max(highs[:20]), 2) if highs else cls
+    boards_6d = sum(1 for b in bars[:6] if float(b["change_pct"] or 0.0) >= 9.5)
 
     diag = diagnose_holding_bar(
         close=cls, open_px=opn, high=hi, change_pct=pct,

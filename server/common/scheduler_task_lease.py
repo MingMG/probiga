@@ -168,15 +168,13 @@ class TaskOwnerLease:
         self.on_lost()
 
     def _work(self) -> None:
-        failures = 0
         while not self.stop_event.wait(RENEW_SECONDS):
             try:
                 if not self.renew():
                     return
-                failures = 0
             except Exception:
-                failures += 1
-                if failures >= 2 or not self.authorized():
+                # Only abort a running child when lease authorization is actually exhausted, not on brief transient blips
+                if not self.authorized():
                     self._lose()
                     return
 

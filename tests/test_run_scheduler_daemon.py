@@ -1176,7 +1176,7 @@ def test_windows_state_roots_are_bound_outside_source_tree(monkeypatch, tmp_path
     monkeypatch.setenv("ProgramData", str(program_data))
     monkeypatch.setenv("PROBIGA_JOB_LOG_ROOT", "stale")
     monkeypatch.setenv("PROBIGA_SCHEDULER_STATE_ROOT", "stale")
-    monkeypatch.setenv("PROBIGA_API_SCHEDULER_POLL_SECONDS", "1")
+    monkeypatch.setenv("API_SCHEDULER_POLL_SECONDS", "1")
 
     result = run_scheduler_daemon._bind_windows_state_roots()
 
@@ -1184,7 +1184,7 @@ def test_windows_state_roots_are_bound_outside_source_tree(monkeypatch, tmp_path
     assert result["PROBIGA_SCHEDULER_STATE_ROOT"] == str(
         scheduler.resolve()
     )
-    assert os.environ["PROBIGA_API_SCHEDULER_POLL_SECONDS"] == "60"
+    assert os.environ["API_SCHEDULER_POLL_SECONDS"] == "60"
 
 
 def test_shutdown_request_requires_exact_fresh_runtime_identity():

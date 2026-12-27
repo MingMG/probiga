@@ -16,10 +16,13 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 import json
+import logging
 import math
 import statistics
 from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
+
+_LOG = logging.getLogger(__name__)
 
 import numpy as np
 import pandas as pd
@@ -1432,8 +1435,8 @@ def load_stock_risk_flags(
                     continue
                 if any(k in t_str for k in _CRITICAL_NOTICE_KEYWORDS):
                     critical_codes.add(str(sc).strip().zfill(6))
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.warning("load_stock_risk_flags critical notice scan failed (%s): %s", trade_date, exc)
 
         try:
             bh_rows = conn.execute(
@@ -1479,8 +1482,8 @@ def load_stock_risk_flags(
                     prev_f = flaw_risk_map.get(cs)
                     if not prev_f or nd_str > str(prev_f.get("notice_date") or ""):
                         flaw_risk_map[cs] = {"notice_date": nd_str, "reason": t_str[:80]}
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.warning("load_stock_risk_flags history flaw scan failed (%s): %s", trade_date, exc)
 
         try:
             mc_rows = conn.execute(
@@ -1498,8 +1501,8 @@ def load_stock_risk_flags(
                     critical_codes.add(cs)
                 elif sc_num >= 60.0 or any(k in blob for k in _MINE_CLEARANCE_FLAW_KEYWORDS):
                     flaw_risk_map.setdefault(cs, {"notice_date": trade_date, "reason": blob.strip()[:80]})
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.warning("load_stock_risk_flags mine clearance scan failed (%s): %s", trade_date, exc)
 
     for cs in list(critical_codes):
         flaw_risk_map.pop(cs, None)
@@ -1545,7 +1548,7 @@ def verified_pool_item(
         "invalidation_condition": vp["stop_instruction"],
     }
     item = _make_candidate(
-        lane="short_term",
+        lane="short_term" if vp["wallet"] == "main" else "swing",
         stock_code=str(cand["stock_code"]),
         stock_name=str(cand.get("stock_name") or cand["stock_code"]),
         industry=str(cand.get("industry") or ""),
@@ -1732,8 +1735,12 @@ def build_four_lane_pool(
             if cand["stock_code"] in critical:
                 vetoed.append({"stock_code": cand["stock_code"], "stock_name": cand["stock_name"], "reason": "近期重大风险公告（立案/退市/造假等）一票否决"})
                 continue
+            vp_try = build_operation_plan(cand, signal_date=td, buy_date=buy_d, sell_date=sell_d, rank=rank + 1)
+            if int(vp_try.get("shares") or 0) <= 0:
+                vetoed.append({"stock_code": cand["stock_code"], "stock_name": cand["stock_name"], "reason": "10万账户单只预算不足买1手，自动顺延下一只"})
+                continue
             rank += 1
-            picked.append((cand, build_operation_plan(cand, signal_date=td, buy_date=buy_d, sell_date=sell_d, rank=rank)))
+            picked.append((cand, vp_try))
         counts[key] = rank
     decision = decision_summary(
         status="READY",
@@ -1744,7 +1751,10 @@ def build_four_lane_pool(
     policy = verified_action_policy(counts, decision)
     flat = [verified_pool_item(c, vp, policy, flaw=flaw_map.get(c["stock_code"])) for c, vp in picked]
     lanes: dict[str, list[dict[str, Any]]] = {k: [] for k in LANE_ORDER}
-    lanes["short_term"] = flat
+    for it in flat:
+        lanes.setdefault(str(it.get("lane") or "short_term"), []).append(it)
+    active_styles = [k for k in ("short_term", "swing") if lanes[k]]
+    dormant_styles = [k for k in LANE_ORDER if k not in active_styles]
 
     raw_existing_pm = ((existing or {}).get("editions") or {}).get("premarket") if isinstance(existing, dict) else None
     existing_premarket = (
@@ -1764,8 +1774,8 @@ def build_four_lane_pool(
         "verified_plan_context": plan,
         "risk_vetoed": vetoed,
         "action_policy": policy,
-        "active_styles": ["short_term"] if flat else [],
-        "dormant_styles": [k for k in LANE_ORDER if k != "short_term" or not flat],
+        "active_styles": active_styles,
+        "dormant_styles": dormant_styles,
         "frozen_lanes": [],
         "style_reasons": {},
         "elastic_ratio_pct": None,
@@ -1778,7 +1788,12 @@ def build_four_lane_pool(
         "single_stock_cap_pct": int(policy["single_stock_cap_pct"]),
         "sector_concentration_cap_pct": SECTOR_CONCENTRATION_CAP_PCT,
         "intraday_time_windows": [],
-        "lane_notes": {k: (f"已验证双钱包规则 {VERIFIED_STRATEGY_VERSION}" if k == "short_term" else "不在已验证规则内") for k in LANE_ORDER},
+        "lane_notes": {
+            "short_term": f"主策略钱包（5万 · 已验证 {VERIFIED_STRATEGY_VERSION}）",
+            "swing": f"手感仓钱包（2万 · 已验证 {VERIFIED_STRATEGY_VERSION}）",
+            "main_wave": "不在已验证规则内",
+            "mainline": "不在已验证规则内",
+        },
         "lanes": lanes,
         "flat_items": flat,
         "total_candidates": len(flat),
@@ -1861,27 +1876,64 @@ def confirm_auction_pool(
         ]
     all_codes = sorted({str(it.get("stock_code") or "").zfill(6) for it in items if it.get("stock_code")})
     qmap: dict[str, dict[str, Any]] = {str(k): dict(v) for k, v in (quotes_by_code or {}).items()}
-    td = str(updated.get("trade_date") or "")
+    td = str(updated.get("trade_date") or "")[:10]
+    exec_td = str(updated.get("execution_date") or updated.get("applicable_trade_date") or "")[:10]
+
+    def _quote_is_fresh(row_dt: Any) -> bool:
+        d = str(row_dt or "").strip()[:10]
+        if not d:
+            return False
+        if exec_td:
+            return d == exec_td
+        if td:
+            return d > td
+        return True
 
     if not qmap and all_codes:
         ph = ",".join(f":q{i}" for i in range(len(all_codes)))
-        try:
-            with engine.connect() as conn:
-                rows = conn.execute(
+        params = {f"q{i}": c for i, c in enumerate(all_codes)}
+        with engine.connect() as conn:
+            # Prefer live 09:25 auction/intraday quotes from sm_stock_current (strict date freshness check)
+            try:
+                cur_rows = conn.execute(
                     text(
-                        f"SELECT stock_code, open, price, pre_close, change_pct "
-                        f"FROM sm_stock_snapshot WHERE stock_code IN ({ph})"
+                        f"SELECT stock_code, open, price, pre_close, change_pct, trade_date, etl_sync_at "
+                        f"FROM sm_stock_current WHERE stock_code IN ({ph})"
                     ),
-                    {f"q{i}": c for i, c in enumerate(all_codes)},
+                    params,
                 ).fetchall()
-            for sc, op, px, pre, pct in rows:
-                qmap[str(sc).zfill(6)] = {
-                    "open": float(op or px or 0),
-                    "pre_close": float(pre or 0),
-                    "change_pct": float(pct or 0),
-                }
-        except Exception:
-            pass
+                for sc, op, px, pre, pct, rdt, sync_at in cur_rows:
+                    if not (_quote_is_fresh(rdt) or _quote_is_fresh(sync_at)):
+                        continue
+                    qmap[str(sc).zfill(6)] = {
+                        "open": float(op or px or 0),
+                        "pre_close": float(pre or 0),
+                        "change_pct": float(pct or 0),
+                    }
+            except Exception as exc:
+                _LOG.warning("confirm_auction_pool sm_stock_current read failed: %s", exc)
+
+            missing = [c for c in all_codes if c not in qmap]
+            if missing:
+                mph = ",".join(f":m{i}" for i in range(len(missing)))
+                try:
+                    rows = conn.execute(
+                        text(
+                            f"SELECT stock_code, open, price, pre_close, change_pct, trade_date "
+                            f"FROM sm_stock_snapshot WHERE stock_code IN ({mph})"
+                        ),
+                        {f"m{i}": c for i, c in enumerate(missing)},
+                    ).fetchall()
+                    for sc, op, px, pre, pct, rdt in rows:
+                        if not _quote_is_fresh(rdt):
+                            continue
+                        qmap[str(sc).zfill(6)] = {
+                            "open": float(op or px or 0),
+                            "pre_close": float(pre or 0),
+                            "change_pct": float(pct or 0),
+                        }
+                except Exception as exc:
+                    _LOG.warning("confirm_auction_pool sm_stock_snapshot fallback failed: %s", exc)
 
     exec_cnt = inv_cnt = watch_cnt = pend_cnt = 0
     for item in items:
@@ -1924,6 +1976,7 @@ def confirm_auction_pool(
                 item["stop_price"] = item["verified_plan"]["stop_price"]
                 item["stop_loss_price"] = item["verified_plan"]["stop_price"]
                 item["hard_stop_price"] = item["verified_plan"]["stop_price"]
+                item["entry_rule"] = item["verified_plan"]["buy_instruction"]
         else:
             inv_cnt += 1
 

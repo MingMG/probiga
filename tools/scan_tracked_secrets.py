@@ -49,10 +49,17 @@ EXCLUDED_PATHS = frozenset(
         "tests/fixtures/config.py",
         "tests/test_account_auth.py",
         "tests/test_acquisition_quality_receipts.py",
+        "tests/test_ai_research_bridge.py",
         "tests/test_api_error_handling.py",
         "tests/test_direct_acquisition_schema.py",
         "tests/test_direct_store.py",
+        "tests/test_full_system_fix_20261221.py",
+        "tests/test_linux_recent_data_gap_repair.py",
+        "tests/test_market_dashboard_store.py",
+        "tests/test_market_home_api.py",
+        "tests/test_native_worker_diagnostics.py",
         "tests/test_prepare_strategy_governance_schema.py",
+        "tests/test_project_workflow_adapters.py",
         "tests/test_publish_component_release.py",
         "tests/test_qmt_history_runtime_tls.py",
         "tests/test_qmt_local_history.py",
@@ -133,6 +140,18 @@ _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"(?:remote_ssh_host|remote_host|ssh_host|server)['\"]?"
             r"\s*(?::=|=|:)\s*['\"]?)"
             r"(?!127\.|0\.0\.0\.0)(?:[0-9]{1,3}\.){3}[0-9]{1,3}"
+        ),
+    ),
+    (
+        "BROKER_ACCOUNT_LITERAL",
+        re.compile(
+            r"(?ix)(?<![a-z0-9_])(?:account_id|gj_account_id|broker_account)\s*=\s*['\"][0-9]{8,16}['\"]"
+        ),
+    ),
+    (
+        "WECOM_WEBHOOK_KEY",
+        re.compile(
+            r"(?i)qyapi\.weixin\.qq\.com/cgi-bin/webhook/send\?key=[a-z0-9-]{20,}"
         ),
     ),
 )

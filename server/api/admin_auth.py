@@ -8,11 +8,15 @@ is issued after a constant-time token check.
 """
 from __future__ import annotations
 
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 import hashlib
 import hmac
+import ipaddress
+import math
 import os
 import secrets
+import threading
 import time
 from urllib.parse import quote
 
@@ -31,12 +35,12 @@ OPERATOR_ROLE = "ADMIN"
 
 PUBLIC_API_PREFIXES = (
     "/api/auth",
-    "/api/health",
     "/api/ai-bridge/worker",
     "/api/qmt-ingest",
     "/api/briefing-tools",
 )
 PUBLIC_PATHS = {
+    "/api/health",
     "/login",
     "/favicon.ico",
 }
@@ -46,6 +50,7 @@ PROTECTED_PAGE_PATHS = {
     "/battle",
     "/deploy",
     "/market-radar",
+    "/market-pulse",
     "/ai-stock",
     "/ai-general",
     "/trading-v2",
@@ -54,6 +59,107 @@ PROTECTED_PAGE_PATHS = {
     "/redoc",
     "/openapi.json",
 }
+
+_SESSION_GEN_LOCK = threading.Lock()
+_SESSION_REVOCATION_GEN = 0
+
+_TOKEN_RL_LOCK = threading.Lock()
+_TOKEN_FAILURES: OrderedDict[str, deque[float]] = OrderedDict()
+_TOKEN_LOCKOUTS: OrderedDict[str, float] = OrderedDict()
+_TOKEN_RL_MAX_IPS = 4096
+
+
+def revoke_all_operator_sessions() -> int:
+    """Invalidate all previously issued operator session cookies in this process."""
+    global _SESSION_REVOCATION_GEN
+    with _SESSION_GEN_LOCK:
+        _SESSION_REVOCATION_GEN += 1
+        return _SESSION_REVOCATION_GEN
+
+
+def _current_session_gen() -> int:
+    with _SESSION_GEN_LOCK:
+        return _SESSION_REVOCATION_GEN
+
+
+def _auth_client_ip(request: Request) -> str:
+    peer = str(getattr(request.client, "host", None) or "").strip()
+    if peer:
+        try:
+            is_lb = ipaddress.ip_address(peer).is_loopback
+        except ValueError:
+            is_lb = False
+        if is_lb:
+            xff = request.headers.get("x-forwarded-for", "")
+            for raw in reversed(xff.split(",")):
+                cand = raw.strip()
+                if not cand:
+                    continue
+                try:
+                    parsed = ipaddress.ip_address(cand)
+                except ValueError:
+                    continue
+                if not parsed.is_loopback:
+                    return str(parsed)
+    return peer or "unknown"
+
+
+def _token_rate_limits() -> tuple[int, float]:
+    cfg = get_account_auth_config()
+    max_fail = max(3, int(cfg.get("max_failures") or 5))
+    lock_sec = max(60.0, float(cfg.get("lock_minutes") or 15) * 60.0)
+    return max_fail, lock_sec
+
+
+def token_lockout_remaining(request: Request, *, scope: str = "header") -> float:
+    key = f"{scope}:{_auth_client_ip(request)}"
+    now = time.monotonic()
+    with _TOKEN_RL_LOCK:
+        until = _TOKEN_LOCKOUTS.get(key)
+        if until is None:
+            return 0.0
+        if until > now:
+            _TOKEN_LOCKOUTS.move_to_end(key)
+            return until - now
+        _TOKEN_LOCKOUTS.pop(key, None)
+        return 0.0
+
+
+def record_token_failure(request: Request, *, scope: str = "header") -> None:
+    key = f"{scope}:{_auth_client_ip(request)}"
+    now = time.monotonic()
+    max_fail, lock_sec = _token_rate_limits()
+    cutoff = now - lock_sec
+    with _TOKEN_RL_LOCK:
+        bucket = _TOKEN_FAILURES.get(key)
+        if bucket is None:
+            bucket = deque()
+            _TOKEN_FAILURES[key] = bucket
+        while bucket and bucket[0] < cutoff:
+            bucket.popleft()
+        bucket.append(now)
+        _TOKEN_FAILURES.move_to_end(key)
+        while len(_TOKEN_FAILURES) > _TOKEN_RL_MAX_IPS:
+            _TOKEN_FAILURES.popitem(last=False)
+        if len(bucket) >= max_fail:
+            _TOKEN_LOCKOUTS[key] = now + lock_sec
+            _TOKEN_LOCKOUTS.move_to_end(key)
+            while len(_TOKEN_LOCKOUTS) > _TOKEN_RL_MAX_IPS:
+                _TOKEN_LOCKOUTS.popitem(last=False)
+            _TOKEN_FAILURES.pop(key, None)
+
+
+def clear_token_failures(request: Request, *, scope: str = "header") -> None:
+    key = f"{scope}:{_auth_client_ip(request)}"
+    with _TOKEN_RL_LOCK:
+        _TOKEN_FAILURES.pop(key, None)
+        _TOKEN_LOCKOUTS.pop(key, None)
+
+
+def reset_token_rate_limiter() -> None:
+    with _TOKEN_RL_LOCK:
+        _TOKEN_FAILURES.clear()
+        _TOKEN_LOCKOUTS.clear()
 
 
 @dataclass(frozen=True)
@@ -98,12 +204,13 @@ def admin_auth_status() -> dict[str, object]:
     config = get_admin_auth_config()
     enabled = bool(config.get("enabled"))
     token_configured = bool(config.get("token"))
+    prod = _production_mode()
     return {
         "enabled": enabled,
         "required": enabled,
         "token_configured": token_configured,
-        "ready": (not enabled) or token_configured,
-        "production_mode": _production_mode(),
+        "ready": (enabled and token_configured) if prod else ((not enabled) or token_configured),
+        "production_mode": prod,
         "operator": OperatorIdentity().as_dict(),
         "accepted_credentials": [
             ADMIN_TOKEN_HEADER,
@@ -135,13 +242,14 @@ def issue_operator_session_cookie_value(
     *,
     max_age_seconds: int | None = None,
 ) -> tuple[str, int]:
-    """Create an HMAC-signed operator session cookie bound to PROBIGA_ADMIN_TOKEN."""
+    """Create an HMAC-signed operator session cookie bound to PROBIGA_ADMIN_TOKEN and revocation epoch."""
     if max_age_seconds is None:
         session_hours = int(get_account_auth_config().get("session_hours") or 24)
         max_age_seconds = max(3600, session_hours * 3600)
     expires_at = int(time.time()) + int(max_age_seconds)
+    gen = _current_session_gen()
     nonce = secrets.token_hex(12)
-    payload = f"v1.{expires_at}.{nonce}"
+    payload = f"v2.{expires_at}.{gen}.{nonce}"
     sig = hmac.new(_session_signing_key(expected_token), payload.encode("ascii"), hashlib.sha256).hexdigest()
     return f"{payload}.{sig}", expires_at
 
@@ -150,18 +258,34 @@ def verify_operator_session_cookie(cookie_value: str, expected_token: str) -> bo
     if not cookie_value or not expected_token:
         return False
     parts = cookie_value.strip().split(".")
-    if len(parts) != 4 or parts[0] != "v1":
+    cur_gen = _current_session_gen()
+    if len(parts) == 5 and parts[0] == "v2":
+        _, raw_exp, raw_gen, nonce, supplied_sig = parts
+        if not nonce or len(supplied_sig) != 64:
+            return False
+        try:
+            expires_at = int(raw_exp)
+            token_gen = int(raw_gen)
+        except ValueError:
+            return False
+        if token_gen != cur_gen or expires_at <= int(time.time()):
+            return False
+        payload = f"v2.{expires_at}.{token_gen}.{nonce}"
+    elif len(parts) == 4 and parts[0] == "v1":
+        if cur_gen != 0:
+            return False
+        _, raw_exp, nonce, supplied_sig = parts
+        if not nonce or len(supplied_sig) != 64:
+            return False
+        try:
+            expires_at = int(raw_exp)
+        except ValueError:
+            return False
+        if expires_at <= int(time.time()):
+            return False
+        payload = f"v1.{expires_at}.{nonce}"
+    else:
         return False
-    _, raw_exp, nonce, supplied_sig = parts
-    if not nonce or len(supplied_sig) != 64:
-        return False
-    try:
-        expires_at = int(raw_exp)
-    except ValueError:
-        return False
-    if expires_at <= int(time.time()):
-        return False
-    payload = f"v1.{expires_at}.{nonce}"
     expected_sig = hmac.new(
         _session_signing_key(expected_token),
         payload.encode("ascii"),
@@ -222,9 +346,26 @@ def validate_admin_request(request: Request) -> Response | None:
         )
 
     supplied = _request_header_token(request)
-    if supplied and secrets.compare_digest(supplied, expected):
-        _set_operator(request, "operator_token")
-        return None
+    if supplied:
+        retry_after = token_lockout_remaining(request, scope="admin_header")
+        if retry_after > 0:
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "status": "error",
+                    "error": "too_many_auth_attempts",
+                    "message": "认证失败次数过多，请稍后再试。",
+                },
+                headers={
+                    "Retry-After": str(max(1, math.ceil(retry_after))),
+                    "Cache-Control": "no-store",
+                },
+            )
+        if secrets.compare_digest(supplied, expected):
+            clear_token_failures(request, scope="admin_header")
+            _set_operator(request, "operator_token")
+            return None
+        record_token_failure(request, scope="admin_header")
 
     cookie_value = request.cookies.get(ADMIN_SESSION_COOKIE, "")
     if verify_operator_session_cookie(cookie_value, expected):

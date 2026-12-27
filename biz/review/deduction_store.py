@@ -315,6 +315,8 @@ def commit_deduction_artifact(payload: Mapping[str, Any]) -> dict[str, Any]:
 
     day_dir = deduction_day_dir(trade_date, create=True)
     if html_text.strip():
+        if re.search(r"(?i)<script\b|javascript\s*:|\bon[a-z]+\s*=", html_text):
+            raise DeductionStoreError("html_text contains active script content and is rejected")
         _atomic_write_text(day_dir / f"deduction_{trade_date}.html", html_text)
     if srt_text.strip():
         _atomic_write_text(day_dir / f"deduction_{trade_date}.srt", srt_text)

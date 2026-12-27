@@ -589,9 +589,9 @@ _terminal_session_expectations: dict[str, dict] = {}
 _terminal_worker_exited: set[str] = set()
 _last_terminal_retry = 0.0
 _running_skip_logged_at: dict[int, datetime] = {}
-_intraday_skip_logged_for: set[tuple[int, str]] = set()
-_overdue_skip_logged_for: set[tuple[int, str]] = set()
-_delegated_skip_logged_for: set[tuple[int, str]] = set()
+_intraday_skip_logged_for: dict[int, str] = {}
+_overdue_skip_logged_for: dict[int, str] = {}
+_delegated_skip_logged_for: dict[int, str] = {}
 _task_semaphore: threading.Semaphore | None = None
 _fast_lane_semaphore: threading.Semaphore | None = None
 _bulk_history_semaphore: threading.Semaphore | None = None
@@ -5518,7 +5518,17 @@ def _terminate_process(proc: subprocess.Popen | None) -> None:
         return
     try:
         if os.name == "nt":
-            proc.kill()
+            # Kill the full Windows process tree so timed-out tasks cannot orphan grandchildren holding DB locks/pipes
+            try:
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(int(proc.pid))],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=False,
+                )
+            except Exception:
+                proc.kill()
         else:
             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
     except Exception as exc:
@@ -7353,14 +7363,21 @@ def start_detached_python_job(
         stdout_handle.close()
         raise
     try:
-        popen_kwargs = {
+        popen_kwargs: dict[str, Any] = {
             "cwd": str(root),
             "env": env,
             "stdout": stdout_handle,
             "stderr": stderr_handle,
             "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
         }
-        if os.name != "nt":
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = (
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            )
+        else:
             popen_kwargs["start_new_session"] = True
             if int(nice) > 0:
                 cmd = ["nice", "-n", str(int(nice)), *cmd]
@@ -11379,6 +11396,7 @@ def _retry_pending_terminal_writes(engine) -> None:
         if pending_expired:
             try:
                 with engine.begin() as conn:
+                    fin_ts = _now_shanghai_naive()
                     conn.execute(
                         text(
                             "UPDATE st_scheduled_task_history "
@@ -11387,13 +11405,22 @@ def _retry_pending_terminal_writes(engine) -> None:
                             "WHERE run_uid=:run_uid AND status='running' AND finished_at IS NULL"
                         ),
                         {
-                            "finished_at": _now_shanghai_naive(),
+                            "finished_at": fin_ts,
                             "suffix": (
                                 "\nDAILY_DELIVERY_FINALIZATION_FAILED: pending terminal write expired"
                                 + (f" ({last_pending_err})" if last_pending_err else "")
                             ),
                             "run_uid": run_uid,
                         },
+                    )
+                    # Also clear st_scheduled_tasks.last_run_status so exclusive tasks are never permanently bricked
+                    conn.execute(
+                        text(
+                            "UPDATE st_scheduled_tasks "
+                            "SET last_run_status='failed', updated_at=:finished_at "
+                            "WHERE id=:task_id AND last_run_status='running'"
+                        ),
+                        {"finished_at": fin_ts, "task_id": int(task_id)},
                     )
             except Exception as expire_exc:
                 logger.warning("Failed to mark expired pending run %s failed: %s", run_uid, expire_exc)
@@ -11653,10 +11680,6 @@ def _run_task_impl(
         parent_executor_role = str(
             child_env.get("PROBIGA_SCHEDULER_EXECUTOR_ROLE") or ""
         ).strip()
-        if os.name != "posix":
-            raise RuntimeError(
-                "Linux gap-repair child role override requires a POSIX host"
-            )
         if parent_executor_role != "linux_standalone":
             raise RuntimeError(
                 "Linux gap-repair child role override requires the exact "
@@ -11878,19 +11901,6 @@ def _run_task_impl(
         with _running_lock:
             if _running_procs.get(task_id) is proc:
                 _running_procs.pop(task_id, None)
-
-        # The child can spend several minutes computing while pooled parent
-        # connections sit idle through the local database relay.  Re-open the
-        # parent pool before postvalidation so a relay-closed socket cannot
-        # stall terminal publication until its lease expires.
-        try:
-            engine.dispose()
-        except Exception as exc:
-            logger.warning(
-                "Scheduler post-child database pool reset failed for %s: %s",
-                task_id,
-                exc,
-            )
 
         duration = int((datetime.now() - start_t).total_seconds())
         stopped_by_user = _task_stop_requested(int(task_id))
@@ -12156,6 +12166,16 @@ def launch_scheduler_task(
     target_trade_date = str(target_trade_date or "").strip()
     if trigger_source not in {"manual", "release_catchup"}:
         raise ValueError("scheduler launch trigger source is invalid")
+    if trigger_source == "manual":
+        from server.common.release_data_readiness_contract import MANUAL_SCHEDULER_RUN_FORBIDDEN_TASK_TYPES
+        if str(row.get("task_type") or "").strip() in MANUAL_SCHEDULER_RUN_FORBIDDEN_TASK_TYPES:
+            return {
+                "accepted": False,
+                "status": "manual_run_forbidden",
+                "task_id": task_id,
+                "task_name": task_name,
+                "job_id": "",
+            }
     if row.get("task_type") in _FROZEN_SCHEDULED_TASK_TYPES:
         return {
             "accepted": False, "status": "scheduled_source_only", "task_id": task_id,
@@ -12212,24 +12232,6 @@ def launch_scheduler_task(
             "task_name": task_name,
             "job_id": "",
         }
-    if not scheduler_task_owned_by_current_host(row):
-        return {
-            "accepted": False,
-            "status": "delegated_to_other_host",
-            "task_id": task_id,
-            "task_name": task_name,
-        }
-    if (
-        str(os.environ.get("PROBIGA_DEPLOYMENT_MODE") or "").strip().lower()
-        == "production"
-        and _scheduler_build_commit_sha() == "0" * 40
-    ):
-        return {
-            "accepted": False,
-            "status": "build_identity_unavailable",
-            "task_id": task_id,
-            "task_name": task_name,
-        }
     if int(row.get("enabled") or 0) != 1:
         return {
             "accepted": False,
@@ -12261,6 +12263,24 @@ def launch_scheduler_task(
             "task_id": task_id,
             "task_name": task_name,
             "job_id": "",
+        }
+    if not scheduler_task_owned_by_current_host(row):
+        return {
+            "accepted": False,
+            "status": "delegated_to_other_host",
+            "task_id": task_id,
+            "task_name": task_name,
+        }
+    if (
+        str(os.environ.get("PROBIGA_DEPLOYMENT_MODE") or "").strip().lower()
+        == "production"
+        and _scheduler_build_commit_sha() == "0" * 40
+    ):
+        return {
+            "accepted": False,
+            "status": "build_identity_unavailable",
+            "task_id": task_id,
+            "task_name": task_name,
         }
 
     with _running_lock:
@@ -12554,7 +12574,7 @@ def _check_and_run_tasks(mode: str = "embedded", stop_event: threading.Event | N
                     now=now,
                 )
                 _attach_release_catchup_history(engine, rows)
-                if os.name != "nt":
+                if _scheduler_executor_role(mode) == SCHEDULER_OWNER_LINUX:
                     _attach_completed_stock_finance_target(engine, rows, now=now)
                 release_authorized, release_authorization_reason = (
                     _attach_release_catchup_authorization(
@@ -12585,8 +12605,8 @@ def _check_and_run_tasks(mode: str = "embedded", stop_event: threading.Event | N
                 task_name = row["task_name"]
                 owner = scheduler_task_host_owner(row)
                 if _should_skip_task_for_host(row):
-                    skip_key = (int(task_id), now.strftime("%Y-%m-%d"))
-                    if skip_key not in _delegated_skip_logged_for:
+                    today_key = now.strftime("%Y-%m-%d")
+                    if _delegated_skip_logged_for.get(int(task_id)) != today_key:
                         if owner == SCHEDULER_OWNER_UNAVAILABLE:
                             logger.error(
                                 "Skip task with unavailable/unfrozen provider identity: "
@@ -12602,7 +12622,7 @@ def _check_and_run_tasks(mode: str = "embedded", stop_event: threading.Event | N
                                 row.get("task_type"),
                                 owner,
                             )
-                        _delegated_skip_logged_for.add(skip_key)
+                        _delegated_skip_logged_for[int(task_id)] = today_key
                     continue
 
                 candidates.append(row)
@@ -12767,15 +12787,15 @@ def _check_and_run_tasks(mode: str = "embedded", stop_event: threading.Event | N
                             cron_time=cron_time,
                             startup_time=startup_time,
                         ):
-                            skip_key = (int(task_id), now.strftime("%Y-%m-%d"))
-                            if skip_key not in _overdue_skip_logged_for:
+                            today_key = now.strftime("%Y-%m-%d")
+                            if _overdue_skip_logged_for.get(int(task_id)) != today_key:
                                 logger.info(
                                     "Skip stale overdue cron task after restart: %s (cron=%s, now=%s)",
                                     task_name,
                                     cron_time,
                                     time_str,
                                 )
-                                _overdue_skip_logged_for.add(skip_key)
+                                _overdue_skip_logged_for[int(task_id)] = today_key
                             continue
                         status = str(row.get("last_run_status") or "").strip().lower()
                         if _task_status_is_retryable(row):
@@ -12868,15 +12888,15 @@ def _check_and_run_tasks(mode: str = "embedded", stop_event: threading.Event | N
                     continue
 
                 if _should_skip_outside_intraday_window(row, now):
-                    skip_key = (int(task_id), now.strftime("%Y-%m-%d"))
-                    if skip_key not in _intraday_skip_logged_for:
+                    today_key = now.strftime("%Y-%m-%d")
+                    if _intraday_skip_logged_for.get(int(task_id)) != today_key:
                         logger.info(
                             "Skip intraday task outside trading window: %s (type=%s, now=%s)",
                             task_name,
                             row.get("task_type"),
                             time_str,
                         )
-                        _intraday_skip_logged_for.add(skip_key)
+                        _intraday_skip_logged_for[int(task_id)] = today_key
                     continue
 
                 if release_catchup_due:
@@ -13225,6 +13245,7 @@ def wait_for_owned_scheduler_tasks(
             _windows_scheduler_lease.stop()
     with _running_lock:
         _scheduler_stopping = True
+    deadline = time.monotonic() + 30.0
     while True:
         with _running_lock:
             active_task_ids = tuple(sorted(_running_task_ids))
@@ -13240,6 +13261,12 @@ def wait_for_owned_scheduler_tasks(
             not stop_owned
             or _owned_shutdown_runs_are_terminal(runs)
         ):
+            return
+        if time.monotonic() >= deadline:
+            logger.warning(
+                "Bounded scheduler shutdown deadline (30s) reached; exiting cleanly with active_tasks=%s",
+                active_task_ids,
+            )
             return
         if stop_owned:
             for task_id in active_task_ids:

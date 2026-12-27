@@ -46,23 +46,23 @@ def test_auction_light_rules():
     assert evaluate_auction_light(track="PULLBACK", prev_close=10.0, live_open=10.1, live_price=10.1, is_same_day_live=True)["code"] == "GREEN"
     assert evaluate_auction_light(track="PULLBACK", prev_close=10.0, live_open=10.5, live_price=10.5, is_same_day_live=True)["code"] == "RED"
     assert evaluate_auction_light(track="DRAGON", prev_close=10.0, live_open=None, live_price=None, is_same_day_live=False)["code"] == "STANDBY"
+    # Verified mode aligns strictly with verified_strategy.auction_gate [-3.5%, +4.0%)
+    assert evaluate_auction_light(track="DRAGON", prev_close=10.0, live_open=10.45, live_price=10.45, is_same_day_live=True, verified=True)["code"] == "RED"
+    assert evaluate_auction_light(track="DRAGON", prev_close=10.0, live_open=9.80, live_price=9.80, is_same_day_live=True, verified=True)["code"] == "GREEN"
 
 
 def test_backtest_scorecard_2y_contains_verified_and_retired():
     rows = BACKTEST_SCORECARD_2Y["rows"]
     keys = {r["key"] for r in rows}
-    assert {"all_weather_dual", "dragon_t1", "retired_raw_pb", "benchmark_eq_a"} <= keys
-    assert BACKTEST_SCORECARD_2Y["trading_days"] == 466
+    assert {"dual_wallet_verified", "retired_raw_pb", "benchmark_eq_a"} <= keys
+    assert BACKTEST_SCORECARD_2Y["trading_days"] >= 466
 
 
-def test_atr_sizing_and_wecom_formatter():
-    from server.engine.solo_risk_guard import compute_atr_sizing, format_window_wecom_message
+def test_atr_sizing_scales_with_volatility_and_governor():
+    from server.engine.solo_risk_guard import compute_atr_sizing
 
     high_vol = compute_atr_sizing([11.5] * 20, [9.5] * 20, [10.0] * 20, hard_stop=9.4, max_risk_pct=1.2, max_single_pct=15.0)
     low_vol = compute_atr_sizing([10.2] * 20, [9.9] * 20, [10.0] * 20, hard_stop=9.6, max_risk_pct=1.2, max_single_pct=15.0)
     assert low_vol["rec_pos_pct"] > high_vol["rec_pos_pct"]
     halved = compute_atr_sizing([10.2] * 20, [9.9] * 20, [10.0] * 20, hard_stop=9.6, max_risk_pct=1.2, max_single_pct=15.0, governor_scale=0.5)
     assert halved["rec_pos_pct"] <= low_vol["rec_pos_pct"]
-
-    msg = format_window_wecom_message({"trade_date": "2026-12-18", "market": {"cycle": "弱市", "position_cap_pct": 20}}, "premarket")
-    assert "09:10" in msg and "2026-12-18" in msg

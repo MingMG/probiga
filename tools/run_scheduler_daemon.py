@@ -93,7 +93,7 @@ def _bind_windows_state_roots() -> dict[str, str]:
             raise RuntimeError("Windows scheduler state root is a reparse point")
         bound[name] = str(resolved)
         os.environ[name] = str(resolved)
-    os.environ["PROBIGA_API_SCHEDULER_POLL_SECONDS"] = str(
+    os.environ["API_SCHEDULER_POLL_SECONDS"] = str(
         _WINDOWS_SCHEDULER_POLL_SECONDS
     )
     return bound
@@ -616,7 +616,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     check_runtime_only = arguments == ["--check-runtime"]
     _load_windows_runtime_env()
-    singleton = _acquire_windows_singleton()
+    singleton = None if check_runtime_only else _acquire_windows_singleton()
     control = None
     try:
         build_sha = str(os.environ.get("PROBIGA_BUILD_COMMIT_SHA") or "")

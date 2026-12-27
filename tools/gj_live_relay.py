@@ -7,11 +7,14 @@ and never triggers Guojin QMT's onIllegalIPFind security check.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
 import sys
 import time
+from urllib.parse import urlparse
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -41,11 +44,50 @@ _load_env_defaults()
 IPC_DIR = r"D:\国金证券QMT交易端\userdata\probiga_live_broker"
 STATE_OUT_PATH = os.path.join(IPC_DIR, "state_out.json")
 ORDERS_IN_PATH = os.path.join(IPC_DIR, "orders_in.json")
-PROBIGA_API_BASE = os.environ.get("PROBIGA_API_BASE", "http://47.113.123.190").rstrip("/")
+# Default strictly to local loopback to never leak tokens or unsigned orders over plaintext public HTTP
+PROBIGA_API_BASE = os.environ.get("PROBIGA_API_BASE", "http://127.0.0.1:18000").rstrip("/")
 POLL_INTERVAL_SEC = 5
 STALE_STATE_SEC = 90
 
 _SENT_ACKS: set[str] = set()
+
+
+def _assert_safe_api_base(url: str) -> None:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme == "https" or host in {"127.0.0.1", "localhost", "::1"}:
+        return
+    if os.environ.get("PROBIGA_ALLOW_INSECURE_RELAY", "").strip() == "1":
+        return
+    raise RuntimeError(
+        f"Refusing plaintext HTTP relay to non-loopback host '{host}'. "
+        "Use http://127.0.0.1:18000 or https://..."
+    )
+
+
+def _bridge_signing_secret() -> str:
+    return (
+        os.environ.get("PROBIGA_AI_BRIDGE_TOKEN", "").strip()
+        or os.environ.get("PROBIGA_ADMIN_TOKEN", "").strip()
+    )
+
+
+def _verify_bridge_response(res: dict) -> bool:
+    secret = _bridge_signing_secret()
+    if not secret:
+        return False
+    supplied = str(res.get("bridge_signature") or "").strip()
+    if not supplied:
+        return False
+    canonical = json.dumps(
+        {k: v for k, v in res.items() if k != "bridge_signature"},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    ).encode("utf-8")
+    expected = hmac.new(secret.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(supplied, expected)
 
 
 def _auth_headers() -> dict[str, str]:
@@ -53,6 +95,7 @@ def _auth_headers() -> dict[str, str]:
     bridge_token = os.environ.get("PROBIGA_AI_BRIDGE_TOKEN", "").strip()
     if bridge_token:
         headers["X-ProBigA-Bridge-Token"] = bridge_token
+        return headers
     admin_token = os.environ.get("PROBIGA_ADMIN_TOKEN", "").strip()
     if admin_token:
         headers["X-ProBigA-Admin-Token"] = admin_token
@@ -60,6 +103,7 @@ def _auth_headers() -> dict[str, str]:
 
 
 def _post_json(url: str, payload: dict, timeout: int = 10) -> dict:
+    _assert_safe_api_base(url)
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -127,12 +171,16 @@ def sync_once() -> bool:
         },
     )
 
+    if not _verify_bridge_response(res):
+        raise RuntimeError("Invalid or missing bridge_signature on /api/live-broker/bridge/sync response; refusing orders")
+
     _atomic_write_json(
         ORDERS_IN_PATH,
         {
             "ts": time.time(),
             "live_switch_enabled": bool(res.get("live_switch_enabled")),
-            "execution_mode": str(res.get("execution_mode") or "SEMI_AUTO"),
+            "execution_mode": "SEMI_AUTO",
+            "risk_limits": dict(res.get("risk_limits") or {}),
             "queued_orders": list(res.get("queued_orders") or []),
         },
     )

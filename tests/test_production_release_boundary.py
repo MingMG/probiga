@@ -2392,6 +2392,9 @@ def test_root_broker_and_engine_pin_separate_adata_runtime() -> None:
     assert "PROBIGA_ADATA_SOURCE_DIR" in release_surface
     assert "probiga.deploy-receipt.v4" in deploy_script
     assert "PROBIGA_ADMIN_AUTH_ENABLED=true" in deploy_script
+    write_dropin_body = _shell_function_bodies(deploy_script)["write_dropin"]
+    assert "PROBIGA_ADMIN_AUTH_ENABLED=true" in write_dropin_body
+    assert "PROBIGA_ADMIN_AUTH_ENABLED=false" not in write_dropin_body
     assert "systemctl stop probiga-scheduler" in deploy_script
     assert "systemctl disable probiga-scheduler" in deploy_script
     assert 'print(f"{sys.version_info.major}.{sys.version_info.minor}")' in deploy_script

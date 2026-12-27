@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 import secrets
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request
@@ -12,6 +13,9 @@ from server.api.admin_auth import (
     ADMIN_BEARER_SCHEME,
     ADMIN_SESSION_COOKIE,
     ADMIN_TOKEN_HEADER,
+    clear_token_failures,
+    record_token_failure,
+    token_lockout_remaining,
     verify_operator_session_cookie,
 )
 from server.api.routers._engine import get_engine
@@ -23,6 +27,7 @@ from server.engine.gj_live_broker import (
     dismiss_live_trigger,
     get_live_broker_status,
     scan_live_triggers,
+    sign_bridge_payload,
     submit_semi_auto_order,
     sync_from_bigqmt_bridge,
     update_live_broker_switch,
@@ -48,12 +53,19 @@ def _require_live_broker_operator(request: Request) -> None:
             status_code=503,
             detail="PROBIGA_ADMIN_TOKEN is required for /api/live-broker/* endpoints.",
         )
+    retry = token_lockout_remaining(request, scope="live_broker_op")
+    if retry > 0:
+        raise HTTPException(status_code=429, detail="Too many authentication attempts.", headers={"Retry-After": str(max(1, math.ceil(retry)))})
     supplied = request.headers.get(ADMIN_TOKEN_HEADER, "").strip() or _extract_bearer(request)
     if supplied and secrets.compare_digest(supplied, expected):
+        clear_token_failures(request, scope="live_broker_op")
         return
     cookie_value = request.cookies.get(ADMIN_SESSION_COOKIE, "")
     if verify_operator_session_cookie(cookie_value, expected):
+        clear_token_failures(request, scope="live_broker_op")
         return
+    if supplied:
+        record_token_failure(request, scope="live_broker_op")
     raise HTTPException(
         status_code=401,
         detail="A valid operator token or session is required for /api/live-broker/*.",
@@ -70,13 +82,20 @@ def _require_live_broker_bridge(request: Request) -> None:
             status_code=503,
             detail="PROBIGA_AI_BRIDGE_TOKEN or PROBIGA_ADMIN_TOKEN is required for bridge endpoints.",
         )
+    retry = token_lockout_remaining(request, scope="live_broker_bridge")
+    if retry > 0:
+        raise HTTPException(status_code=429, detail="Too many authentication attempts.", headers={"Retry-After": str(max(1, math.ceil(retry)))})
     bearer = _extract_bearer(request)
     bridge_supplied = request.headers.get(BRIDGE_TOKEN_HEADER, "").strip() or bearer
     if bridge_expected and bridge_supplied and secrets.compare_digest(bridge_supplied, bridge_expected):
+        clear_token_failures(request, scope="live_broker_bridge")
         return
     admin_supplied = request.headers.get(ADMIN_TOKEN_HEADER, "").strip() or bearer
     if admin_expected and admin_supplied and secrets.compare_digest(admin_supplied, admin_expected):
+        clear_token_failures(request, scope="live_broker_bridge")
         return
+    if bridge_supplied or admin_supplied:
+        record_token_failure(request, scope="live_broker_bridge")
     raise HTTPException(
         status_code=401,
         detail="A valid bridge or operator token is required for /api/live-broker/bridge/*.",
@@ -86,10 +105,10 @@ def _require_live_broker_bridge(request: Request) -> None:
 
 class LiveSwitchPayload(BaseModel):
     enabled: bool
-    execution_mode: str | None = Field(default=None, pattern=r"^(SEMI_AUTO|FULL_AUTO)$")
-    max_single_order_yuan: float | None = Field(default=None, ge=1000, le=5000000)
-    max_daily_buy_yuan: float | None = Field(default=None, ge=1000, le=20000000)
-    max_daily_loss_pct: float | None = Field(default=None, ge=0.5, le=20.0)
+    execution_mode: str | None = Field(default="SEMI_AUTO", pattern=r"^SEMI_AUTO$")
+    max_single_order_yuan: float | None = Field(default=None, ge=1000, le=200000)
+    max_daily_buy_yuan: float | None = Field(default=None, ge=1000, le=500000)
+    max_daily_loss_pct: float | None = Field(default=None, ge=0.5, le=10.0)
 
 
 class SemiAutoOrderPayload(BaseModel):
@@ -98,7 +117,7 @@ class SemiAutoOrderPayload(BaseModel):
     side: str = Field(..., pattern=r"^(BUY|SELL|buy|sell)$")
     quantity: int = Field(..., gt=0, le=1000000)
     limit_price: float = Field(..., gt=0)
-    price_type: str = Field(default="LIMIT", pattern=r"^(LIMIT|LATEST)$")
+    price_type: str = Field(default="LIMIT", pattern=r"^LIMIT$")
     source_track: str = Field(default="COCKPIT")
 
 
@@ -158,7 +177,7 @@ class BridgeOrderAckPayload(BaseModel):
 
 @router.post("/bridge/sync", dependencies=[Depends(_require_live_broker_bridge)])
 def live_broker_bridge_sync(payload: BridgeSyncPayload):
-    return sync_from_bigqmt_bridge(
+    res = sync_from_bigqmt_bridge(
         get_engine(),
         account_mask=payload.account_mask,
         total_asset=payload.total_asset,
@@ -169,6 +188,10 @@ def live_broker_bridge_sync(payload: BridgeSyncPayload):
         bridge_mode=payload.bridge_mode,
         bridge_note=payload.bridge_note,
     )
+    secret = str(get_ai_bridge_config().get("token") or get_admin_auth_config().get("token") or "").strip()
+    if secret:
+        res["bridge_signature"] = sign_bridge_payload(res, secret)
+    return res
 
 
 @router.post("/bridge/order-ack", dependencies=[Depends(_require_live_broker_bridge)])

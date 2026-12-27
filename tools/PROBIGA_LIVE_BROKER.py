@@ -12,14 +12,55 @@ import json
 import os
 import time
 
-ACCOUNT_ID = "8890678845"
 IPC_DIR = r"D:\国金证券QMT交易端\userdata\probiga_live_broker"
+ACCOUNT_CFG_PATH = os.path.join(IPC_DIR, "account_config.json")
 ARM_FLAG_PATH = os.path.join(IPC_DIR, "ARM_LIVE.flag")
 STATE_OUT_PATH = os.path.join(IPC_DIR, "state_out.json")
 ORDERS_IN_PATH = os.path.join(IPC_DIR, "orders_in.json")
+HANDLED_UIDS_PATH = os.path.join(IPC_DIR, "handled_uids.json")
 SYNC_INTERVAL_SEC = 10
+HARD_MAX_SINGLE_ORDER_YUAN = 200000.0
 
-_HANDLED_UIDS = set()
+
+def _load_account_id():
+    env_acc = str(os.environ.get("PROBIGA_GJ_ACCOUNT_ID") or "").strip()
+    if env_acc:
+        return env_acc
+    try:
+        if os.path.exists(ACCOUNT_CFG_PATH):
+            with open(ACCOUNT_CFG_PATH, "r", encoding="utf-8") as f:
+                cfg = json.load(f) or {}
+            acc = str(cfg.get("account_id") or "").strip()
+            if acc:
+                return acc
+    except Exception:
+        pass
+    return ""
+
+
+ACCOUNT_ID = _load_account_id()
+
+
+def _load_handled_uids():
+    try:
+        if os.path.exists(HANDLED_UIDS_PATH):
+            with open(HANDLED_UIDS_PATH, "r", encoding="utf-8") as f:
+                raw = json.load(f) or []
+            if isinstance(raw, list):
+                return set(str(x) for x in raw[-500:])
+    except Exception:
+        pass
+    return set()
+
+
+def _save_handled_uids(uids):
+    try:
+        _atomic_write_json(HANDLED_UIDS_PATH, sorted(uids)[-500:])
+    except Exception:
+        pass
+
+
+_HANDLED_UIDS = _load_handled_uids()
 _ORDER_ACKS = {}
 
 
@@ -108,6 +149,9 @@ def _read_account_and_positions():
 
 def sync_live_broker(ContextInfo):
     try:
+        if not ACCOUNT_ID:
+            print("[PROBIGA_LIVE_BROKER] missing PROBIGA_GJ_ACCOUNT_ID or account_config.json; refusing live sync")
+            return
         armed = _is_local_armed()
         mode = "LIVE_ARMED" if armed else "READONLY_SYNC"
         total_asset, cash, market_value, frozen_cash, positions = _read_account_and_positions()
@@ -118,15 +162,19 @@ def sync_live_broker(ContextInfo):
         if inbox and (time.time() - inbox_ts) <= 120:
             queued = inbox.get("queued_orders") or []
             switch_on = bool(inbox.get("live_switch_enabled"))
+            limits = inbox.get("risk_limits") or {}
+            single_cap = min(float(limits.get("max_single_order_yuan") or 20000.0), HARD_MAX_SINGLE_ORDER_YUAN)
             for o in queued:
                 uid = str(o.get("order_uid") or "")
                 if not uid or uid in _HANDLED_UIDS:
                     continue
                 side = str(o.get("side") or "").upper()
-                code6 = str(o.get("stock_code") or "")
+                code6 = str(o.get("stock_code") or "").strip()
                 qty = int(o.get("quantity") or 0)
                 px = float(o.get("limit_price") or 0.0)
+                ptype = str(o.get("price_type") or "LIMIT").upper()
                 _HANDLED_UIDS.add(uid)
+                _save_handled_uids(_HANDLED_UIDS)
                 if not armed:
                     _ORDER_ACKS[uid] = {
                         "order_uid": uid,
@@ -143,9 +191,26 @@ def sync_live_broker(ContextInfo):
                         "broker_msg": "网页实盘总开关未开启，大QMT已拦截",
                     }
                     continue
+                # Local fail-closed risk gate inside Big-QMT before passorder()
+                if (
+                    ptype != "LIMIT"
+                    or side not in ("BUY", "SELL")
+                    or not (len(code6) == 6 and code6.isdigit())
+                    or qty <= 0
+                    or px <= 0
+                    or (side == "BUY" and (qty % 100 != 0 or qty * px > single_cap))
+                    or (side == "SELL" and qty * px > HARD_MAX_SINGLE_ORDER_YUAN * 5.0)
+                ):
+                    _ORDER_ACKS[uid] = {
+                        "order_uid": uid,
+                        "status": "BLOCKED",
+                        "broker_order_id": "",
+                        "broker_msg": "大QMT本地硬风控拦截（仅允许合法限价单且不得超单笔上限）",
+                    }
+                    continue
                 qcode = _to_qmt_code(code6)
                 op_type = 23 if side == "BUY" else 24
-                pr_type = 5 if str(o.get("price_type") or "").upper() == "LATEST" else 11
+                pr_type = 11  # LIMIT only; LATEST disabled for safety
                 try:
                     passorder(op_type, 1101, ACCOUNT_ID, qcode, pr_type, px, qty, "PROBIGA_LIVE", 2, uid, ContextInfo)
                     _ORDER_ACKS[uid] = {
