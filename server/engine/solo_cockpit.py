@@ -817,12 +817,29 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
     cap_binding_label = str(eff_caps.get("binding_label") or mt_policy.get("cap_binding_label") or "")
     gov_scale = float(drawdown_governor.get("position_scale", 1.0))
 
-    cycle_code = str(mt_sent.get("cycle") or "EBB")
-    cycle = f"{cycle_code} · {mt_sent.get('label', cycle_code)}"
-    action_label = str(mt_policy.get("action_label") or "轻仓试错")
-    bind_suffix = f" · {cap_binding_label}" if cap_binding_label and cap_binding_label != action_label else ""
-    style_route = f"{action_label}（总仓≤{pos_cap_pct}% / 单票≤{single_cap_pct}%{bind_suffix}）"
-    headline = str(mt_gate.get("headline") or f"统一真相层：{cycle} · {action_label}（生效总仓上限 ≤{pos_cap_pct}%{bind_suffix}）")
+    ver_mode = bool(pool.get("verified_strategy_version") and isinstance(pool.get("decision"), dict) and pool.get("decision"))
+    ver_dec = dict(pool.get("decision") or {}) if ver_mode else {}
+    if ver_mode:
+        cycle_code = str(ver_dec.get("status") or "CASH")
+        cycle = str(ver_dec.get("regime_label") or ("空仓等待" if cycle_code != "TRADE" else "双钱包开放"))
+        action_label = str(mt_policy.get("action_label") or cycle)
+        style_route = f"总仓≤{pos_cap_pct}% / 单票≤{single_cap_pct}%" if pos_cap_pct > 0 else "今天不买新票（总仓≤0%）"
+        headline = str(ver_dec.get("headline") or f"已验证双钱包：{cycle}")
+        market_light = str(ver_dec.get("light") or "YELLOW")
+        market_no_trade = cycle_code != "TRADE"
+        defensive_etf_alloc: dict[str, Any] = {}
+        aw_action_label = f"已验证双钱包 · {action_label}"
+    else:
+        cycle_code = str(mt_sent.get("cycle") or "EBB")
+        cycle = f"{cycle_code} · {mt_sent.get('label', cycle_code)}"
+        action_label = str(mt_policy.get("action_label") or "轻仓试错")
+        bind_suffix = f" · {cap_binding_label}" if cap_binding_label and cap_binding_label != action_label else ""
+        style_route = f"{action_label}（总仓≤{pos_cap_pct}% / 单票≤{single_cap_pct}%{bind_suffix}）"
+        headline = str(mt_gate.get("headline") or f"统一真相层：{cycle} · {action_label}（生效总仓上限 ≤{pos_cap_pct}%{bind_suffix}）")
+        market_light = str(mt_gate.get("light") or mt_policy.get("light") or "YELLOW")
+        market_no_trade = bool(mt_gate.get("no_trade") or mt_policy.get("no_trade"))
+        defensive_etf_alloc = mt.get("defensive_etf_allocation") or {}
+        aw_action_label = f"统一四赛道 · {action_label}"
 
     top3_mainlines = {str(m.get("name") or "") for m in mt_mainlines[:3]}
     ai_themes_index, _ = _load_ai_theme_radar(engine, td)
@@ -998,19 +1015,19 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
             "limit_down": limit_down,
             "total_amount_yi": amt_yi,
             "cycle": cycle,
-            "light": str(mt_gate.get("light") or mt_policy.get("light") or "YELLOW"),
-            "no_trade": bool(mt_gate.get("no_trade") or mt_policy.get("no_trade")),
+            "light": market_light,
+            "no_trade": market_no_trade,
             "style_route": style_route,
             "position_cap_pct": pos_cap_pct,
             "single_stock_cap_pct": single_cap_pct,
             "headline": headline,
             "nuclear_feedback": [dict(r) for r in nuc_rows],
             "market_trend_20d": mt.get("market_trend_20d") or {},
-            "defensive_etf_allocation": mt.get("defensive_etf_allocation") or {},
+            "defensive_etf_allocation": defensive_etf_alloc,
         },
         "all_weather": {
             "action": str(mt_policy.get("action_level") or "LIGHT_TRIAL"),
-            "action_label": f"统一四赛道 · {action_label}",
+            "action_label": aw_action_label,
             "regime": {
                 "cycle": cycle_code,
                 "action_level": mt_policy.get("action_level"),

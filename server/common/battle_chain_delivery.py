@@ -1087,14 +1087,27 @@ def render_battle_chain_markdown(
     bind_lbl = str(eff_caps.get("binding_label") or "")
     bind_tag = f"（{bind_lbl}）" if bind_lbl else ""
 
-    # Prominent No-Trade Banner on every decision window
-    lines.append(f"> {light_icon} **{gate.get('headline') or '状态待更新'}**")
-    lines.append(
-        f"- **情绪周期**：`{sent.get('cycle', '-')}` {sent.get('label', '—')}｜"
-        f"生效总仓上限 `≤{eff_pos}%` / 单票 `≤{eff_single}%`{bind_tag}｜"
-        f"红盘 `{metrics.get('up_coverage_pct', '-')}%`｜中位 `{metrics.get('return_median_pct', '-')}%`｜"
-        f"涨停/跌停 `{metrics.get('limit_up_count', 0)}/{metrics.get('limit_down_count', 0)}`｜成交 `{metrics.get('total_amount_yi', '-')}亿`"
-    )
+    # Prominent No-Trade Banner on every decision window (align to verified dual-wallet decision when active)
+    ver_mode = bool(pool.get("verified_strategy_version") and isinstance(pool.get("decision"), Mapping) and pool.get("decision"))
+    if ver_mode:
+        ver_dec = dict(pool.get("decision") or {})
+        v_icon = {"RED": "🔴", "YELLOW": "🟡", "GREEN": "🟢"}.get(str(ver_dec.get("light") or "YELLOW"), "🟡")
+        v_regime = str(ver_dec.get("regime_label") or ("空仓等待" if ver_dec.get("status") != "TRADE" else "双钱包开放"))
+        lines.append(f"> {v_icon} **{ver_dec.get('headline') or gate.get('headline') or '状态待更新'}**")
+        lines.append(
+            f"- **策略状态**：`{v_regime}`（版本 `{pool['verified_strategy_version']}`）｜"
+            f"生效总仓上限 `≤{eff_pos}%` / 单票 `≤{eff_single}%`{bind_tag}｜"
+            f"红盘 `{metrics.get('up_coverage_pct', '-')}%`｜中位 `{metrics.get('return_median_pct', '-')}%`｜"
+            f"涨停/跌停 `{metrics.get('limit_up_count', 0)}/{metrics.get('limit_down_count', 0)}`｜成交 `{metrics.get('total_amount_yi', '-')}亿`"
+        )
+    else:
+        lines.append(f"> {light_icon} **{gate.get('headline') or '状态待更新'}**")
+        lines.append(
+            f"- **情绪周期**：`{sent.get('cycle', '-')}` {sent.get('label', '—')}｜"
+            f"生效总仓上限 `≤{eff_pos}%` / 单票 `≤{eff_single}%`{bind_tag}｜"
+            f"红盘 `{metrics.get('up_coverage_pct', '-')}%`｜中位 `{metrics.get('return_median_pct', '-')}%`｜"
+            f"涨停/跌停 `{metrics.get('limit_up_count', 0)}/{metrics.get('limit_down_count', 0)}`｜成交 `{metrics.get('total_amount_yi', '-')}亿`"
+        )
     if facts.get("rotation_chaos") or facts.get("huddle_collapse"):
         flags = []
         if facts.get("rotation_chaos"):
