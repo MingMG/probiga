@@ -434,13 +434,32 @@ def test_isolated_dual_wallet_paper_ledger_2day_exit_and_validation_gate():
 
 
 def test_auto_weight_evolution_frozen_and_premarket_external_retry(monkeypatch):
-    # 1. Auto weight evolution is strictly frozen at 1.0x
+    # 1. Auto weight evolution is strictly frozen at 1.0x (including replay of pre-freeze evaluated day)
     assert AUTO_WEIGHT_EVOLUTION_FROZEN is True
     eng = _make_db()
     assert all(v == 1.0 for v in get_active_lane_weights(eng).values())
     evo = evaluate_and_evolve_daily(eng, trade_date="2026-12-25", persist=False)
     assert evo["auto_weight_evolution_frozen"] is True
     assert all(v == 1.0 for v in evo["lane_weights"].values())
+
+    # Pre-freeze already-evaluated cached state must also lock to 1.0x on idempotent replay
+    _kv_write(
+        eng,
+        "_strategy_evolution_state",
+        {
+            "schema": "probiga.strategy-evolution.v1",
+            "trade_date": "2026-12-25",
+            "lane_weights": {"short_term": 1.15, "swing": 0.88, "main_wave": 1.0, "mainline": 0.92},
+            "pitfall_tags": [{"tag": "高位放量", "score_penalty": -3.0}],
+            "by_date": {"2026-12-25": {"evaluated": True}},
+        },
+        updated_by="pre_freeze_test",
+    )
+    evo_replay = evaluate_and_evolve_daily(eng, trade_date="2026-12-25", persist=False)
+    assert evo_replay["auto_weight_evolution_frozen"] is True
+    assert evo_replay["verified_strategy_version"] == VERIFIED_STRATEGY_VERSION
+    assert all(v == 1.0 for v in evo_replay["lane_weights"].values())
+    assert evo_replay["pitfall_tags"][0]["score_penalty"] == 0.0
 
     # 2. Premarket external capture retries transient source drop up to 3 attempts
     from tools import refresh_external_market_context as ext_mod

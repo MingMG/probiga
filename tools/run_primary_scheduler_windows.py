@@ -72,6 +72,7 @@ def _load_env() -> str:
         pass
     os.environ["PROBIGA_SCHEDULER_EXECUTOR_ROLE"] = "linux_standalone"
     os.environ["API_EMBEDDED_SCHEDULER_ENABLED"] = "false"
+    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     os.environ.setdefault("API_SCHEDULER_MAX_CONCURRENT_TASKS", "2")
     os.environ.setdefault("PROBIGA_API_SCHEDULER_POLL_SECONDS", "30")
     os.environ["PROBIGA_CODE_ROOT"] = str(ROOT)

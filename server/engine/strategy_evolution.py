@@ -392,7 +392,32 @@ def evaluate_and_evolve_daily(
 
     # Already evaluated for this exact trade_date -> return refreshed human view without double-compounding NAV
     if td in by_date and by_date[td].get("evaluated"):
+        from server.engine.verified_strategy import VERIFIED_STRATEGY_VERSION
+
+        changed = False
+        if state.get("verified_strategy_version") != VERIFIED_STRATEGY_VERSION:
+            state["verified_strategy_version"] = VERIFIED_STRATEGY_VERSION
+            changed = True
+        if state.get("auto_weight_evolution_frozen") != AUTO_WEIGHT_EVOLUTION_FROZEN:
+            state["auto_weight_evolution_frozen"] = AUTO_WEIGHT_EVOLUTION_FROZEN
+            changed = True
+        if AUTO_WEIGHT_EVOLUTION_FROZEN:
+            locked_w = {k: 1.0 for k in LANES}
+            if state.get("lane_weights") != locked_w:
+                state["lane_weights"] = locked_w
+                changed = True
+            if isinstance(state.get("lane_summary"), dict):
+                for k in LANES:
+                    if k in state["lane_summary"] and state["lane_summary"][k].get("weight") != 1.0:
+                        state["lane_summary"][k]["weight"] = 1.0
+                        changed = True
+            for tag in (state.get("pitfall_tags") or []):
+                if isinstance(tag, dict) and float(tag.get("score_penalty") or 0.0) != 0.0:
+                    tag["score_penalty"] = 0.0
+                    changed = True
         state["human_vs_pool"] = _evaluate_human_vs_pool(engine, pool_by_date, as_of_date=td)
+        if changed and persist:
+            _kv_write(engine, EVOLUTION_STATE_KEY, state, updated_by="strategy_evolution_freeze")
         return state
 
     prior_pool_dates = [d for d in sorted(pool_by_date.keys()) if d < td]
