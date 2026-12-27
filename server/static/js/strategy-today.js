@@ -459,7 +459,9 @@
 
             var actCls = { hold: 'lp-act-hold', trim: 'lp-act-trim', buy: 'lp-act-buy', warn: 'lp-act-warn' }[s.action_type] || 'lp-act-buy';
             var opsHtml = s.stage === 'real'
-                ? '<button type="button" class="lp-btn lp-btn-sell" data-lp-trade="sell" data-lp-code="' + esc(s.stock_code) + '">已卖</button>'
+                ? (s.holding_source === 'GUOJIN_REAL'
+                    ? '<span style="font-size:11px;color:#64748b;padding:2px 6px;border-radius:6px;background:#f1f5f9;white-space:nowrap" title="由国金QMT实盘自动同步，无需手工记卖">国金自动同步</span>'
+                    : '<button type="button" class="lp-btn lp-btn-sell" data-lp-trade="sell" data-lp-code="' + esc(s.stock_code) + '">已卖</button>')
                 : '<button type="button" class="lp-btn lp-btn-buy" data-lp-trade="buy" data-lp-code="' + esc(s.stock_code) + '">已买</button>'
                   + '<button type="button" class="lp-btn" data-lp-kick="' + esc(s.stock_code) + '">踢出</button>';
 

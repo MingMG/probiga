@@ -1729,9 +1729,13 @@ def build_four_lane_pool(
     counts: dict[str, int] = {}
     picked: list[tuple[dict[str, Any], dict[str, Any]]] = []
     vetoed: list[dict[str, str]] = []
+    from server.engine.verified_strategy import STRATEGIES as _VER_STRATS
     for key in ("icepoint", "routine"):
+        max_picks = int((_VER_STRATS.get(key) or {}).get("max_picks") or 4)
         rank = 0
         for cand in (plan.get("candidates") or {}).get(key) or []:
+            if rank >= max_picks:
+                break
             if cand["stock_code"] in critical:
                 vetoed.append({"stock_code": cand["stock_code"], "stock_name": cand["stock_name"], "reason": "近期重大风险公告（立案/退市/造假等）一票否决"})
                 continue
@@ -1889,25 +1893,45 @@ def confirm_auction_pool(
             return d > td
         return True
 
+    def _current_quote_is_fresh(snap_at: Any, sync_at: Any) -> bool:
+        ts = str(snap_at or sync_at or "").strip()[:19]
+        if len(ts) < 10:
+            return False
+        d = ts[:10]
+        if exec_td:
+            if d != exec_td:
+                return False
+            # Reject pre-09:25 cancelable virtual auction prices when a timestamp is present
+            if len(ts) >= 16 and ts[11:16] < "09:25":
+                return False
+            return True
+        if td:
+            return d > td
+        return True
+
     if not qmap and all_codes:
         ph = ",".join(f":q{i}" for i in range(len(all_codes)))
         params = {f"q{i}": c for i, c in enumerate(all_codes)}
         with engine.connect() as conn:
-            # Prefer live 09:25 auction/intraday quotes from sm_stock_current (strict date freshness check)
+            # Prefer live >=09:25 auction/intraday quotes from sm_stock_current (real production DDL columns only)
             try:
                 cur_rows = conn.execute(
                     text(
-                        f"SELECT stock_code, open, price, pre_close, change_pct, trade_date, etl_sync_at "
+                        f"SELECT stock_code, price, `change`, change_pct, snapshot_at, etl_sync_at "
                         f"FROM sm_stock_current WHERE stock_code IN ({ph})"
                     ),
                     params,
                 ).fetchall()
-                for sc, op, px, pre, pct, rdt, sync_at in cur_rows:
-                    if not (_quote_is_fresh(rdt) or _quote_is_fresh(sync_at)):
+                for sc, px, chg, pct, snap_at, sync_at in cur_rows:
+                    if not _current_quote_is_fresh(snap_at, sync_at):
                         continue
+                    px_f = float(px or 0)
+                    if px_f <= 0:
+                        continue
+                    pre_f = (px_f - float(chg)) if chg is not None else 0.0
                     qmap[str(sc).zfill(6)] = {
-                        "open": float(op or px or 0),
-                        "pre_close": float(pre or 0),
+                        "open": px_f,
+                        "pre_close": pre_f if pre_f > 0 else 0.0,
                         "change_pct": float(pct or 0),
                     }
             except Exception as exc:
@@ -2052,7 +2076,7 @@ def evaluate_holding_handoffs(
         is_limit_up = bool(h.get("is_limit_up")) or chg_pct >= price_limit_threshold_pct(code, name)
 
         # Redline 1: Structural stop breach OR hard drawdown stop (NEVER downgrade losing position into longer lane!)
-        stop_limit = -5.0 if lane == "short_term" else (-6.0 if lane == "swing" else -7.0)
+        stop_limit = -8.0 if lane == "real_holding" else (-5.0 if lane == "short_term" else (-6.0 if lane == "swing" else -7.0))
         if (
             (stop_px > 0 and close > 0 and close < stop_px)
             or pnl_pct <= stop_limit
@@ -2360,7 +2384,16 @@ def load_action_pool(
         pm_ed = None
     req_ed = str(edition or "auto").strip().lower()
     chosen: dict[str, Any]
-    if req_ed == "premarket" and isinstance(pm_ed, dict):
+    if req_ed == "premarket":
+        if not isinstance(pm_ed, dict):
+            return {
+                "schema": POOL_SCHEMA,
+                "status": "UNAVAILABLE",
+                "reason": "premarket_edition_missing",
+                "trade_date": key,
+                "lanes": {},
+                "flat_items": [],
+            }
         chosen = dict(pm_ed)
     elif req_ed == "post_close" and isinstance(pc_ed, dict):
         chosen = dict(pc_ed)

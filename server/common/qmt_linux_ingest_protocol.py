@@ -68,7 +68,7 @@ def decode_object(raw: bytes, *, limit: int) -> dict[str, Any]:
         )
     except QmtLinuxIngestProtocolError:
         raise
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise QmtLinuxIngestProtocolError("ingestion body is not canonical JSON") from exc
     if not isinstance(value, dict):
         raise QmtLinuxIngestProtocolError("ingestion body must be an object")

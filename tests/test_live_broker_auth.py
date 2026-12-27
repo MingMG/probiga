@@ -10,7 +10,7 @@ from server.api.admin_auth import ADMIN_SESSION_COOKIE, issue_operator_session_c
 from server.api.routers import live_broker
 
 
-def _build_client(monkeypatch, *, admin_token="op-secret-123", bridge_token="bridge-secret-456"):
+def _build_client(monkeypatch, *, admin_token="op-secret-123", bridge_token="bridge-secret-456", ai_token="ai-only-secret-789"):
     # Even when global PROBIGA_ADMIN_AUTH_ENABLED is False, /api/live-broker/* must require auth.
     monkeypatch.setattr(
         live_broker,
@@ -20,8 +20,12 @@ def _build_client(monkeypatch, *, admin_token="op-secret-123", bridge_token="bri
     monkeypatch.setattr(
         live_broker,
         "get_ai_bridge_config",
-        lambda: {"token": bridge_token, "lease_seconds": 900},
+        lambda: {"token": ai_token, "lease_seconds": 900},
     )
+    if bridge_token is not None:
+        monkeypatch.setenv("PROBIGA_LIVE_BROKER_TOKEN", bridge_token)
+    else:
+        monkeypatch.delenv("PROBIGA_LIVE_BROKER_TOKEN", raising=False)
     monkeypatch.setattr(live_broker, "get_engine", lambda: object())
     monkeypatch.setattr(live_broker, "get_live_broker_status", lambda _e: {"status": "ok", "live_switch_enabled": False})
     monkeypatch.setattr(live_broker, "update_live_broker_switch", lambda _e, **kw: {"status": "ok", **kw})
@@ -69,11 +73,13 @@ def test_operator_and_bridge_token_separation(monkeypatch):
     cookie_val, _ = issue_operator_session_cookie_value("op-secret-123")
     assert client.get("/api/live-broker/status", cookies={ADMIN_SESSION_COOKIE: cookie_val}).status_code == 200
 
-    # Bridge token accesses /bridge/* ONLY, never /switch or /order or /status.
+    # Dedicated live-broker token accesses /bridge/* ONLY, never /switch or /order or /status.
     assert client.post("/api/live-broker/bridge/sync", json={"account_mask": "1234"}, headers=br_hdr).status_code == 200
     assert client.post("/api/live-broker/bridge/order-ack", json={
         "order_uid": "ord12345678", "status": "SUBMITTED",
     }, headers=br_hdr).status_code == 200
+    # AI worker token MUST NEVER access live-broker bridge endpoints!
+    assert client.post("/api/live-broker/bridge/sync", json={"account_mask": "1234"}, headers={"X-ProBigA-Bridge-Token": "ai-only-secret-789"}).status_code == 401
     assert client.post("/api/live-broker/switch", json={"enabled": True}, headers=br_hdr).status_code == 401
     assert client.post("/api/live-broker/order", json={
         "stock_code": "000001", "side": "BUY", "quantity": 100, "limit_price": 10.5,
@@ -106,9 +112,10 @@ def test_gj_live_relay_sends_bridge_token(monkeypatch):
         captured["headers"] = dict(req.header_items())
         return FakeResp()
 
-    monkeypatch.setenv("PROBIGA_AI_BRIDGE_TOKEN", "br-tok-999")
+    monkeypatch.setenv("PROBIGA_LIVE_BROKER_TOKEN", "live-br-tok-999")
+    monkeypatch.setenv("PROBIGA_AI_BRIDGE_TOKEN", "ai-tok-should-not-be-used")
     monkeypatch.delenv("PROBIGA_ADMIN_TOKEN", raising=False)
     monkeypatch.setattr(gj_live_relay.urllib.request, "urlopen", fake_urlopen)
-    out = gj_live_relay._post_json("http://example.invalid/api/live-broker/bridge/sync", {"cash": 1.0})
+    out = gj_live_relay._post_json("https://example.invalid/api/live-broker/bridge/sync", {"cash": 1.0})
     assert out == {"ok": True}
-    assert captured["headers"].get("X-probiga-bridge-token") == "br-tok-999"
+    assert captured["headers"].get("X-probiga-live-broker-token") == "live-br-tok-999"

@@ -44,18 +44,8 @@ def _load_dotenv_bom_safe() -> None:
 
 
 def _is_trading_day(engine, target_date: str) -> bool:
-    try:
-        with engine.connect() as conn:
-            val = conn.execute(
-                text("SELECT is_open FROM si_trade_calendar WHERE trade_date = :d LIMIT 1"),
-                {"d": target_date},
-            ).scalar()
-        if val is not None:
-            return bool(int(val))
-    except Exception:
-        pass
-    dt = datetime.strptime(target_date, "%Y-%m-%d")
-    return dt.weekday() < 5
+    from server.common.authoritative_market_clock import is_trade_day
+    return is_trade_day(engine, target_date, fail_closed=True)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -318,6 +318,7 @@ def push_to_wecom(content_md, webhook_url=None):
     if not webhook_url:
         log.warning("WECOM intraday/news webhook is not configured; skip push.")
         return True
+    eng = None
     try:
         eng = get_engine()
         res = deliver_markdown(
@@ -333,6 +334,9 @@ def push_to_wecom(content_md, webhook_url=None):
     except Exception as e:
         log.error("企业微信推送异常: %s", type(e).__name__)
         return False
+    finally:
+        if eng is not None:
+            eng.dispose()
 
 
 def push_wecom_batched(blocks, header=None, webhook_url=None):
@@ -345,6 +349,7 @@ def push_wecom_batched(blocks, header=None, webhook_url=None):
         log.warning("WECOM webhook is not configured; skip %d batched message(s).", len(blocks))
         return True
     body = ((str(header).strip() + "\n\n") if header else "") + "\n".join(str(b) for b in blocks)
+    eng = None
     try:
         eng = get_engine()
         res = deliver_markdown(
@@ -360,6 +365,9 @@ def push_wecom_batched(blocks, header=None, webhook_url=None):
     except Exception as e:
         log.error("企业微信批量推送异常: %s", type(e).__name__)
         return False
+    finally:
+        if eng is not None:
+            eng.dispose()
 
 
 def _load_rows_as_dicts(result):
@@ -725,6 +733,7 @@ def main():
 
     if not args.push_only:
         log.info("开始同步多源快讯 (pages=%d)...", args.pages)
+        source_errors = 0
         with httpx.Client(headers={"User-Agent": "Mozilla/5.0 ProBigA-sync"}, timeout=15) as client:
             all_items = []
             try:
@@ -732,31 +741,39 @@ def main():
                 all_items.extend(cls_items)
                 log.info("  财联社: %d 条", len(cls_items))
             except Exception as e:
+                source_errors += 1
                 log.warning("  财联社失败: %s", e)
             try:
                 em_items = fetch_eastmoney(client, max(1, args.pages // 2))
                 all_items.extend(em_items)
                 log.info("  东方财富: %d 条", len(em_items))
             except Exception as e:
+                source_errors += 1
                 log.warning("  东方财富失败: %s", e)
             try:
                 sina_items = fetch_sina(client, max(1, args.pages // 2))
                 all_items.extend(sina_items)
                 log.info("  新浪财经: %d 条", len(sina_items))
             except Exception as e:
+                source_errors += 1
                 log.warning("  新浪财经失败: %s", e)
             try:
                 fed_items = fetch_official_macro_news()
                 all_items.extend(fed_items)
                 log.info("  美联储官方: %d 条", len(fed_items))
             except Exception as e:
+                source_errors += 1
                 log.warning("  美联储官方失败: %s", e)
 
         if all_items:
             saved = save_to_db(engine, all_items)
             log.info("同步完成: %d 条入库 (总计拉取 %d 条)", saved, len(all_items))
+        elif source_errors >= 4:
+            log.error("全部 4 个快讯源拉取失败，非零退出以触发调度告警")
+            engine.dispose()
+            sys.exit(1)
         else:
-            log.warning("所有源均无数据")
+            log.warning("所有源均无新数据（合法空窗口）")
 
     if not args.no_push:
         if args.mode == "daily":

@@ -138,23 +138,8 @@ def _scheduler_build_sha() -> str:
 
 
 def _is_trade_day(engine, day: date | None = None) -> bool:
-    day = day or date.today()
-    try:
-        with engine.connect() as conn:
-            row = conn.execute(
-                text(
-                    """
-                    SELECT COUNT(*)
-                    FROM si_trade_calendar
-                    WHERE trade_date = :d
-                      AND trade_status = 1
-                    """
-                ),
-                {"d": day.isoformat()},
-            ).scalar()
-        return bool(row)
-    except Exception:
-        return day.weekday() < 5
+    from server.common.authoritative_market_clock import is_trade_day
+    return is_trade_day(engine, day, fail_closed=True)
 
 
 def is_trading_time(engine, now: datetime | None = None) -> bool:

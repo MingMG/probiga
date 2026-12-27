@@ -500,8 +500,9 @@ def build_post_close_plan(
     ew_above = bool(not math.isnan(idx_ma20) and m.get("idx", 0.0) >= idx_ma20)
     routine_on = bool(not crash and ew_above)
 
-    icepoint = _ranked(_filter(s0, 0.5, 5.5, 1.5e8), "icepoint", STRATEGIES["icepoint"]["max_picks"]) if icepoint_on else []
-    routine = _ranked(_filter(s0, 0.5, 4.5, 2.0e8, max_vol=3.5), "routine", STRATEGIES["routine"]["max_picks"]) if routine_on else []
+    # Keep a ranked buffer (12 per strategy, max 2/industry) so downstream notice/affordability vetoes cascade cleanly
+    icepoint = _ranked(_filter(s0, 0.5, 5.5, 1.5e8), "icepoint", max(12, STRATEGIES["icepoint"]["max_picks"] * 3)) if icepoint_on else []
+    routine = _ranked(_filter(s0, 0.5, 4.5, 2.0e8, max_vol=3.5), "routine", max(12, STRATEGIES["routine"]["max_picks"] * 3)) if routine_on else []
 
     strong = {ind: p3 for ind, p3 in ind3.items() if p3 >= RESONANCE_INDUSTRY_3D_PCT}
     bench_rows: list[dict[str, Any]] = []
@@ -642,7 +643,7 @@ def select_resonance(plan: Mapping[str, Any], overseas: Mapping[str, Any]) -> li
             f"{r['industry']}近3天合计 {strong[r['industry']]:+.1f}% + 外盘{b['name']} {b['change_pct']:+.2f}%"
         )
         out.append(r)
-    return cap_per_industry(out, STRATEGIES["resonance"]["max_picks"])
+    return cap_per_industry(out, max(12, STRATEGIES["resonance"]["max_picks"] * 3))
 
 
 def wallet_weight_pct(wallet: str) -> float:
@@ -764,13 +765,15 @@ def verified_action_policy(counts: Mapping[str, int], decision: Mapping[str, Any
     main_on = bool(counts.get("icepoint") or counts.get("resonance"))
     rt_on = bool(counts.get("routine"))
     pos = int((WALLETS["main"]["cap_pct"] if main_on else 0) + (WALLETS["routine"]["cap_pct"] if rt_on else 0))
-    single = int(wallet_weight_pct("main")) if main_on else (int(wallet_weight_pct("routine")) if rt_on else 0)
+    single = round(wallet_weight_pct("main"), 2) if main_on else (round(wallet_weight_pct("routine"), 2) if rt_on else 0.0)
     labels = [STRATEGIES[k]["label"] for k in ("icepoint", "resonance", "routine") if counts.get(k)]
     return {
         "action_level": "EXECUTABLE" if pos > 0 else "WATCH_ONLY",
         "action_label": " + ".join(labels) if labels else "空仓等待",
         "position_cap_pct": pos,
         "single_stock_cap_pct": single,
+        "no_trade": pos <= 0,
+        "light": str(decision.get("light") or ("GREEN" if pos > 0 else "YELLOW")),
         "reasons": list(decision.get("reasons") or []),
         "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
         "is_defensive": False,

@@ -13,6 +13,7 @@ import time
 from typing import Callable
 
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 from server.common.engine_factory import create_pooled_engine
 
@@ -168,13 +169,21 @@ class TaskOwnerLease:
         self.on_lost()
 
     def _work(self) -> None:
+        failures = 0
         while not self.stop_event.wait(RENEW_SECONDS):
             try:
                 if not self.renew():
                     return
+                failures = 0
+            except (SQLAlchemyError, TimeoutError, OSError):
+                failures += 1
+                if failures >= 4 or not self.authorized():
+                    self._lose()
+                    return
             except Exception:
-                # Only abort a running child when lease authorization is actually exhausted, not on brief transient blips
-                if not self.authorized():
+                # Deterministic lease loss (CAS lost / audit disappeared / expired) stops promptly within 2 attempts
+                failures += 1
+                if failures >= 2 or not self.authorized():
                     self._lose()
                     return
 

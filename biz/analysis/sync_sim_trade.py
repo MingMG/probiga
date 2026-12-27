@@ -41,8 +41,9 @@ SIM_TRADE_TASK_RESULT_SCHEMA = "probiga.sim-trade-task-result.v1"
 
 
 def _is_intraday_runtime() -> bool:
-    now = datetime.now()
-    if now.weekday() >= 5:
+    from server.common.authoritative_market_clock import PRODUCTION_TIMEZONE, is_trade_day
+    now = datetime.now(PRODUCTION_TIMEZONE)
+    if not is_trade_day(get_engine(), now.date(), fail_closed=True):
         return False
     return time(9, 20) <= now.time() <= time(15, 5)
 

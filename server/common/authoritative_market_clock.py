@@ -101,6 +101,29 @@ def resolve_strategy_pool_decision_slot(
     return StrategyPoolDecisionSlot(phase, data_trade_date, execution_session_date, scheduled_at, actual, cutoff)
 
 
+def is_trade_day(engine, target_date: date | str | None = None, *, fail_closed: bool = True) -> bool:
+    """Authoritative trading-day check backed by si_trade_calendar.trade_status (never guesses holidays)."""
+    if target_date is None:
+        day_obj = datetime.now(PRODUCTION_TIMEZONE).date()
+    elif isinstance(target_date, datetime):
+        day_obj = target_date.date()
+    elif isinstance(target_date, date):
+        day_obj = target_date
+    else:
+        day_obj = date.fromisoformat(str(target_date).strip()[:10])
+    try:
+        with (engine.connect() if hasattr(engine, "connect") else nullcontext(engine)) as conn:
+            val = conn.execute(
+                text("SELECT trade_status FROM si_trade_calendar WHERE trade_date = :d LIMIT 1"),
+                {"d": day_obj.isoformat()},
+            ).scalar()
+        if val is not None:
+            return int(val) == 1
+        return False if fail_closed else (day_obj.weekday() < 5)
+    except Exception:
+        return False if fail_closed else (day_obj.weekday() < 5)
+
+
 def authoritative_elapsed_trade_date(engine, now: datetime | None = None) -> str:
     """Latest exchange date strictly before today's Shanghai civil date.
 

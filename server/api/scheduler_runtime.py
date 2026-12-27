@@ -10,6 +10,7 @@ import signal
 import socket
 import stat
 import subprocess
+_REAL_POPEN = subprocess.Popen
 import sys
 import threading
 import time
@@ -339,6 +340,13 @@ CRITICAL_CRON_CATCHUP_TASK_TYPES.update(
         "news_sync",
         "screener_premarket_delivery",
         "screener_intraday_delivery",
+        "analysis_premarket_external",
+        "premarket_theme_auction_confirmation",
+        "daily_data_closeout_repair",
+        "daily_data_closeout_verify",
+        "all_code",
+        "index_constituent",
+        "hot_rank_sina",
     }
 )
 CRITICAL_CRON_CATCHUP_WINDOWS_SECONDS = {
@@ -5258,9 +5266,11 @@ def _task_timeout_minutes(
         # Bound release_catchup analysis_fast runs so a broken catch-up cannot
         # hold the exclusive lane into the morning 08:30/08:45/09:26 window.
         return 60
-    # Other selection tasks retain their existing ownership and lease policy.
-    if task_type in UNLIMITED_SELECTION_TASK_TYPES or task_type in DAILY_RESULT_RECOVERY_TASK_TYPES:
+    # Selection tasks retain their existing ownership and lease policy; recovery tasks stay bounded to 180 min.
+    if task_type in UNLIMITED_SELECTION_TASK_TYPES:
         return None
+    if task_type in DAILY_RESULT_RECOVERY_TASK_TYPES:
+        return 180
     script_path = str(row.get("script_path") or "").replace("\\", "/").strip()
     interval_minutes = int(row.get("interval_minutes") or 0)
     current = now or _now_shanghai_naive()
@@ -8227,6 +8237,35 @@ def _standalone_heartbeat_allows_dispatch(
     if expected_poll_seconds < 15:
         errors.append("expected_poll_seconds_invalid")
 
+    def _pid_is_alive_local(check_pid: int) -> bool:
+        if check_pid <= 0:
+            return False
+        if check_pid == os.getpid():
+            return True
+        if os.name == "nt":
+            try:
+                import ctypes
+                k32 = ctypes.windll.kernel32
+                handle = k32.OpenProcess(0x1000, False, int(check_pid))
+                if not handle:
+                    return False
+                try:
+                    code = ctypes.c_ulong()
+                    if k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                        return code.value == 259  # STILL_ACTIVE
+                    return False
+                finally:
+                    k32.CloseHandle(handle)
+            except Exception:
+                return True
+        try:
+            os.kill(int(check_pid), 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except Exception:
+            return True
+
     fresh_rows: list[dict[str, object]] = []
     future_rows: list[dict[str, object]] = []
     for row in rows:
@@ -8249,6 +8288,14 @@ def _standalone_heartbeat_allows_dispatch(
         ):
             errors.append("fresh_heartbeat_poll_invalid")
         if poll >= 15 and 0 <= age <= 2 * poll:
+            # Ignore a superseded same-host PID that has already exited so clean restarts never suffer a 60s blackout
+            row_host = str(row.get("host_name") or "")
+            try:
+                row_pid = int(row.get("pid") or 0)
+            except (TypeError, ValueError):
+                row_pid = 0
+            if row_host == host_name and row_pid != pid and not _pid_is_alive_local(row_pid):
+                continue
             fresh_rows.append(row)
 
     if future_rows:
@@ -11734,20 +11781,34 @@ def _run_task_impl(
     ):
         return
     try:
+        import tempfile as _tempfile
         formal_initial = _is_formal_initial_analysis(argument_row)
         timeout_seconds = (
             None if task_timeout_minutes is None
             else max(60, task_timeout_minutes * 60)
         )
-        popen_kwargs = dict(
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            cwd=str(root),
-            env=child_env,
-        )
+        stdout_tmp = None
+        stderr_tmp = None
+        if formal_initial:
+            popen_kwargs = dict(
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                cwd=str(root),
+                env=child_env,
+            )
+        else:
+            # Bound scheduler RAM by spooling child output to anonymous temp files instead of unbounded PIPE buffers
+            stdout_tmp = _tempfile.TemporaryFile(mode="w+b")
+            stderr_tmp = _tempfile.TemporaryFile(mode="w+b")
+            popen_kwargs = dict(
+                stdout=stdout_tmp,
+                stderr=stderr_tmp,
+                cwd=str(root),
+                env=child_env,
+            )
         if os.name == "nt":
             popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         else:
@@ -11818,6 +11879,38 @@ def _run_task_impl(
                 name=f"daily-stage-lease-{task_id}",
             )
             lease_thread.start()
+        def _read_bounded_spool(handle, max_bytes: int = 262144) -> str:
+            if handle is None:
+                return ""
+            try:
+                handle.flush()
+                handle.seek(0, os.SEEK_END)
+                total = handle.tell()
+                if total <= max_bytes:
+                    handle.seek(0)
+                    return handle.read().decode("utf-8", errors="replace")
+                head_sz = 32768
+                tail_sz = max(0, max_bytes - head_sz)
+                handle.seek(0)
+                head_b = handle.read(head_sz)
+                handle.seek(max(head_sz, total - tail_sz))
+                tail_b = handle.read(tail_sz)
+                return (
+                    head_b.decode("utf-8", errors="replace")
+                    + f"\n... [truncated {total - max_bytes} bytes] ...\n"
+                    + tail_b.decode("utf-8", errors="replace")
+                )
+            except Exception:
+                return ""
+
+        def _close_spools() -> None:
+            for h in (stdout_tmp, stderr_tmp):
+                if h is not None:
+                    try:
+                        h.close()
+                    except OSError:
+                        pass
+
         try:
             if formal_initial:
                 stdout, stderr = _wait_for_formal_analysis_child(
@@ -11827,7 +11920,15 @@ def _run_task_impl(
                     timeout_seconds=timeout_seconds,
                 )
             else:
-                stdout, stderr = proc.communicate(timeout=timeout_seconds)
+                # Hard 12-hour backstop even when task_timeout_minutes is None so no child can hang forever
+                effective_wait = timeout_seconds if timeout_seconds is not None else 12 * 3600
+                if isinstance(proc, _REAL_POPEN):
+                    proc.wait(timeout=effective_wait)
+                    stdout = _read_bounded_spool(stdout_tmp)
+                    stderr = _read_bounded_spool(stderr_tmp)
+                else:
+                    stdout, stderr = proc.communicate(timeout=effective_wait)
+                _close_spools()
         except subprocess.TimeoutExpired as exc:
             if isinstance(exc, _FormalAnalysisProgressTimeout):
                 if scheduler_diagnostic_stream is not None:
@@ -11855,20 +11956,26 @@ def _run_task_impl(
                     scheduler_diagnostic_stream.close()
                     scheduler_diagnostic_stream = None
                 _terminate_process(proc)
-                try:
-                    stdout, stderr = proc.communicate(timeout=2)
-                except subprocess.TimeoutExpired:
+                if isinstance(proc, _REAL_POPEN):
                     try:
-                        proc.kill()
-                    except OSError:
-                        pass
-                    for stream in (proc.stdout, proc.stderr):
-                        if stream is not None:
-                            try:
-                                stream.close()
-                            except OSError:
-                                pass
-                    stdout, stderr = "", ""
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                    stdout = _read_bounded_spool(stdout_tmp)
+                    stderr = _read_bounded_spool(stderr_tmp)
+                else:
+                    try:
+                        stdout, stderr = proc.communicate(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                        stdout, stderr = "", ""
+                _close_spools()
             with _running_lock:
                 if _running_procs.get(task_id) is proc:
                     _running_procs.pop(task_id, None)
@@ -12142,7 +12249,7 @@ def _should_delegate_manual_to_standalone(row: dict, *, trigger_source: str) -> 
     role = str(os.environ.get("PROBIGA_SCHEDULER_EXECUTOR_ROLE") or "").strip().lower()
     if role == "linux_standalone":
         return False
-    return not bool(get_scheduler_runtime_config().get("embedded_scheduler_enabled"))
+    return not bool(get_scheduler_runtime_config().get("embedded_enabled"))
 
 
 def launch_scheduler_task(
@@ -13312,8 +13419,19 @@ def run_scheduler_forever(
                 except Exception as exc:
                     logger.warning("QMT input preparation drain error: %s", exc)
         threading.Thread(target=_qmt_input_prep_loop, name="qmt-input-prep-drain", daemon=True).start()
-        _check_and_run_tasks(mode="standalone", stop_event=stop_event)
-        prep_stop.set()
+        try:
+            _check_and_run_tasks(mode="standalone", stop_event=stop_event)
+        finally:
+            prep_stop.set()
+            try:
+                eng = get_engine()
+                with eng.begin() as conn:
+                    conn.execute(
+                        text("DELETE FROM st_scheduler_runtime WHERE instance_id = :id"),
+                        {"id": _scheduler_instance_id},
+                    )
+            except Exception:
+                pass
         return
     owner_stop = stop_event if stop_event is not None else threading.Event()
     with _windows_scheduler_lease_lock:

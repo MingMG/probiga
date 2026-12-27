@@ -47,20 +47,26 @@ def _load_handled_uids():
             with open(HANDLED_UIDS_PATH, "r", encoding="utf-8") as f:
                 raw = json.load(f) or []
             if isinstance(raw, list):
-                return set(str(x) for x in raw[-500:])
+                ordered = []
+                seen = set()
+                for x in raw[-500:]:
+                    s = str(x)
+                    if s and s not in seen:
+                        ordered.append(s)
+                        seen.add(s)
+                return ordered
     except Exception:
         pass
-    return set()
+    return []
 
 
-def _save_handled_uids(uids):
-    try:
-        _atomic_write_json(HANDLED_UIDS_PATH, sorted(uids)[-500:])
-    except Exception:
-        pass
+def _save_handled_uids(uid_list):
+    # Fail closed: propagate write errors so caller refuses passorder() rather than risking duplicate real orders
+    _atomic_write_json(HANDLED_UIDS_PATH, list(uid_list)[-500:])
 
 
-_HANDLED_UIDS = _load_handled_uids()
+_HANDLED_UID_LIST = _load_handled_uids()
+_HANDLED_UIDS = set(_HANDLED_UID_LIST)
 _ORDER_ACKS = {}
 
 
@@ -173,8 +179,21 @@ def sync_live_broker(ContextInfo):
                 qty = int(o.get("quantity") or 0)
                 px = float(o.get("limit_price") or 0.0)
                 ptype = str(o.get("price_type") or "LIMIT").upper()
-                _HANDLED_UIDS.add(uid)
-                _save_handled_uids(_HANDLED_UIDS)
+                _HANDLED_UID_LIST.append(uid)
+                if len(_HANDLED_UID_LIST) > 500:
+                    del _HANDLED_UID_LIST[:-500]
+                _HANDLED_UIDS.clear()
+                _HANDLED_UIDS.update(_HANDLED_UID_LIST)
+                try:
+                    _save_handled_uids(_HANDLED_UID_LIST)
+                except Exception as save_ex:
+                    _ORDER_ACKS[uid] = {
+                        "order_uid": uid,
+                        "status": "BLOCKED",
+                        "broker_order_id": "",
+                        "broker_msg": "防重单状态落盘失败，为防重复真实报单已拒绝执行: %s" % str(save_ex)[:120],
+                    }
+                    continue
                 if not armed:
                     _ORDER_ACKS[uid] = {
                         "order_uid": uid,

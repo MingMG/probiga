@@ -92,8 +92,7 @@
             '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
             '<label style="font-size:12px;color:#334155;font-weight:600">执行模式：</label>' +
             '<select id="scExecModeSel" style="padding:6px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:12.5px;font-weight:600;background:#fff;cursor:pointer">' +
-            '<option value="SEMI_AUTO"' + (execMode === 'SEMI_AUTO' ? ' selected' : '') + '>🖐️ 半自动确认（点确认才报单）</option>' +
-            '<option value="FULL_AUTO"' + (execMode === 'FULL_AUTO' ? ' selected' : '') + '>⚡ 全自动执行（绿灯买/破位卖）</option>' +
+            '<option value="SEMI_AUTO" selected>🖐️ 半自动确认（点确认才报单）</option>' +
             '</select>' +
             '<button type="button" id="scScanTriggersBtn" style="padding:7px 10px;border:1px solid #2563eb;border-radius:8px;background:#eff6ff;color:#1d4ed8;font-weight:600;cursor:pointer;font-size:12px">⚡ 扫描盘中触发</button>' +
             '<button type="button" id="scLiveSwitchBtn" style="' + switchBtnStyle + '">' +
@@ -123,7 +122,7 @@
                         ' <b>' + esc(t.stock_code + ' ' + t.stock_name) + '</b> · 建议 ¥' + fmtNum(t.suggested_price, 2) + ' × ' + esc(t.suggested_qty) + '股' +
                         ' <span style="color:#7c2d12">｜' + esc(t.reason || '') + '</span></div>' +
                         '<div style="display:flex;gap:6px">' +
-                        '<button type="button" data-sc-trig-confirm="' + esc(t.trigger_uid) + '" style="padding:3px 9px;border:none;border-radius:6px;background:#dc2626;color:#fff;font-weight:700;cursor:pointer;font-size:11.5px">✅ 一键确认报送</button>' +
+                        '<button type="button" data-sc-trig-confirm="' + esc(t.trigger_uid) + '" data-sc-trig-summary="' + esc((isSell ? '卖出 ' : '买入 ') + t.stock_code + ' ' + t.stock_name + ' | 限价 ¥' + fmtNum(t.suggested_price, 2) + ' × ' + t.suggested_qty + ' 股 | 触发时间 ' + (t.created_at || '未知') + ' | 理由：' + (t.reason || '')) + '" style="padding:3px 9px;border:none;border-radius:6px;background:#dc2626;color:#fff;font-weight:700;cursor:pointer;font-size:11.5px">✅ 一键确认报送</button>' +
                         '<button type="button" data-sc-trig-dismiss="' + esc(t.trigger_uid) + '" style="padding:3px 8px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;color:#475569;cursor:pointer;font-size:11.5px">忽略</button>' +
                         '</div></div>';
                 }).join('') + '</div>';
@@ -223,7 +222,8 @@
         box.querySelectorAll('[data-sc-trig-confirm]').forEach(function (btn) {
             btn.addEventListener('click', function () {
                 var uid = btn.getAttribute('data-sc-trig-confirm');
-                if (!window.confirm('确认将该触发信号报送国金证券实盘？')) return;
+                var summary = btn.getAttribute('data-sc-trig-summary') || uid;
+                if (!window.confirm('确认向国金证券实盘报送以下委托？\n\n' + summary + '\n\n请核对标的、方向、数量与限价后再确认！')) return;
                 btn.disabled = true;
                 fetch('/api/live-broker/triggers/' + encodeURIComponent(uid) + '/confirm', { method: 'POST' })
                     .then(function (r) { return r.json(); })
@@ -246,7 +246,7 @@
         });
     }
 
-    function openSemiAutoOrderBox(rootEl, code, name, side, price, track) {
+    function openSemiAutoOrderBox(rootEl, code, name, side, price, track, suggestedShares) {
         var box = rootEl && rootEl.querySelector('#scLiveOrderBox');
         if (!box) return;
         var on = liveBrokerState && liveBrokerState.live_switch_enabled;
@@ -259,7 +259,10 @@
             return;
         }
         var px = Number(price || 0);
-        var defaultQty = side === 'BUY' ? Math.max(100, Math.floor((10000 / Math.max(px, 1)) / 100) * 100) : 100;
+        var planQty = parseInt(suggestedShares || '0', 10);
+        var defaultQty = (planQty >= 100 && planQty % 100 === 0)
+            ? planQty
+            : (side === 'BUY' ? Math.max(100, Math.floor((10000 / Math.max(px, 1)) / 100) * 100) : 100);
         box.style.display = 'block';
         box.innerHTML = '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">' +
             '<div><b>' + (side === 'BUY' ? '🔴 国金实盘买入确认' : '🟢 国金实盘卖出确认') + '：' + esc(code + ' ' + name) + '</b></div>' +
@@ -625,10 +628,10 @@
             '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
             '<button type="button" onclick="switchTab(\'strategy-center\')" style="padding:3px 10px;border:1px solid #cbd5e1;border-radius:999px;background:#f8fafc;color:#1d4ed8;font-size:11.5px;font-weight:600;cursor:pointer">📊 查看2年实证回测对比 →</button>' +
             (lmBlocked.length
-                ? badge('💣 已排雷拦截 ' + lmBlocked.length + ' 只', 'danger')
+                ? badge('⚠️ 风险复核提醒 ' + lmBlocked.length + ' 只', 'warning')
                 : badge('🟢 今日候选池 0 踩雷', 'safe')) +
             '</div></div>' +
-            (lmBlocked.length ? '<div style="background:#fef2f2;border:1px solid #fecaca;border-radius:8px;padding:8px 10px;font-size:12px;color:#991b1b;margin-bottom:12px"><b>💣 一票排雷已自动剔除：</b>' +
+            (lmBlocked.length ? '<div style="background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:8px 10px;font-size:12px;color:#92400e;margin-bottom:12px"><b>⚠️ 公告/资金面提醒（供人工复核，未自动剔除）：</b>' +
                 lmBlocked.map(function (b) { return esc(b.stock_code + ' ' + b.stock_name) + '（' + esc((b.reasons || []).join('；')) + '）'; }).join(' ｜ ') + '</div>' : '') +
             '<h3 style="margin:0 0 10px;font-size:16px">⚡ 主策略钱包（5万 · 最多4只 · 冰点主战 / 08:30 里应外合）</h3>' +
             '<div style="overflow-x:auto;margin-bottom:16px"><table style="width:100%;border-collapse:collapse"><thead><tr>' +
@@ -650,7 +653,7 @@
                     '<td style="' + tdStyle + ';white-space:nowrap"><b style="color:#1d4ed8">≤' + fmtNum(atr.rec_pos_pct, 1) + '%</b><br><span style="font-size:11px;color:#64748b">ATR ' + fmtNum(atr.atr_pct, 1) + '%</span></td>' +
                     '<td style="' + tdStyle + '">' + badge(lt.label || '待竞价', lt.tone || 'neutral') + '</td>' +
                     '<td style="' + tdStyle + '">' + esc(x.trigger) + '<br><span style="color:#b91c1c;font-size:11.5px">' + esc(x.stop_rule) + '</span>' +
-                    ' <button type="button" data-sc-order-side="BUY" data-sc-order-code="' + esc(x.stock_code) + '" data-sc-order-name="' + esc(x.stock_name) + '" data-sc-order-px="' + fmtNum(x.close, 2) + '" data-sc-order-track="TRACK_A" style="margin-top:3px;padding:1px 6px;border:1px solid #dc2626;border-radius:4px;background:#fef2f2;color:#b91c1c;cursor:pointer;font-size:10.5px">实盘买</button></td></tr>';
+                    ' <button type="button" data-sc-order-side="BUY" data-sc-order-code="' + esc(x.stock_code) + '" data-sc-order-name="' + esc(x.stock_name) + '" data-sc-order-px="' + fmtNum((x.verified_plan && x.verified_plan.limit_price) || x.close, 2) + '" data-sc-order-shares="' + esc((x.verified_plan && x.verified_plan.shares) || '') + '" data-sc-order-track="TRACK_A" style="margin-top:3px;padding:1px 6px;border:1px solid #dc2626;border-radius:4px;background:#fef2f2;color:#b91c1c;cursor:pointer;font-size:10.5px">实盘买</button></td></tr>';
             }).join('') : '<tr><td colspan="7" style="' + tdStyle + ';color:#64748b">当前无通过质量地板的弹性试错/进攻赛道标的</td></tr>') +
             '</tbody></table></div>' +
             '<h3 style="margin:0 0 10px;font-size:16px">🛡️ 手感仓（2万 · 最多2只 · 大盘站上20日线低波动主板票）</h3>' +
@@ -673,7 +676,7 @@
                     '<td style="' + tdStyle + ';white-space:nowrap"><b style="color:#1d4ed8">≤' + fmtNum(atr.rec_pos_pct, 1) + '%</b><br><span style="font-size:11px;color:#64748b">ATR ' + fmtNum(atr.atr_pct, 1) + '%</span></td>' +
                     '<td style="' + tdStyle + '">' + badge(lt.label || '待竞价', lt.tone || 'neutral') + '</td>' +
                     '<td style="' + tdStyle + '">' + esc(x.trigger) + '<br><span style="color:#b91c1c;font-size:11.5px">' + esc(x.stop_rule) + '</span>' +
-                    ' <button type="button" data-sc-order-side="BUY" data-sc-order-code="' + esc(x.stock_code) + '" data-sc-order-name="' + esc(x.stock_name) + '" data-sc-order-px="' + fmtNum(x.close, 2) + '" data-sc-order-track="TRACK_B" style="margin-top:3px;padding:1px 6px;border:1px solid #dc2626;border-radius:4px;background:#fef2f2;color:#b91c1c;cursor:pointer;font-size:10.5px">实盘买</button></td></tr>';
+                    ' <button type="button" data-sc-order-side="BUY" data-sc-order-code="' + esc(x.stock_code) + '" data-sc-order-name="' + esc(x.stock_name) + '" data-sc-order-px="' + fmtNum((x.verified_plan && x.verified_plan.limit_price) || x.close, 2) + '" data-sc-order-shares="' + esc((x.verified_plan && x.verified_plan.shares) || '') + '" data-sc-order-track="TRACK_B" style="margin-top:3px;padding:1px 6px;border:1px solid #dc2626;border-radius:4px;background:#fef2f2;color:#b91c1c;cursor:pointer;font-size:10.5px">实盘买</button></td></tr>';
             }).join('') : '<tr><td colspan="7" style="' + tdStyle + ';background:#fffbeb;color:#92400e;font-weight:600">🛡️ 当前无通过硬及格线或处于冻结/休眠状态的波段/主升浪标的，严格执行控仓/空仓防守。</td></tr>') +
             '</tbody></table></div></section>';
 
@@ -822,7 +825,8 @@
                     ordEl.getAttribute('data-sc-order-name'),
                     ordEl.getAttribute('data-sc-order-side'),
                     ordEl.getAttribute('data-sc-order-px'),
-                    ordEl.getAttribute('data-sc-order-track')
+                    ordEl.getAttribute('data-sc-order-track'),
+                    ordEl.getAttribute('data-sc-order-shares')
                 );
                 return;
             }

@@ -73,21 +73,34 @@ def _require_live_broker_operator(request: Request) -> None:
     )
 
 
+def _live_broker_bridge_secret() -> str:
+    import os
+    dedicated = str(os.environ.get("PROBIGA_LIVE_BROKER_TOKEN") or "").strip()
+    if dedicated:
+        return dedicated
+    return str(get_admin_auth_config().get("token") or "").strip()
+
+
 def _require_live_broker_bridge(request: Request) -> None:
-    """Enforce bridge or operator token on Big-QMT Windows relay endpoints unconditionally."""
-    bridge_expected = str(get_ai_bridge_config().get("token") or "").strip()
+    """Enforce dedicated PROBIGA_LIVE_BROKER_TOKEN (or operator token) on Big-QMT relay endpoints; never accepts AI worker token."""
+    import os
+    dedicated = str(os.environ.get("PROBIGA_LIVE_BROKER_TOKEN") or "").strip()
     admin_expected = str(get_admin_auth_config().get("token") or "").strip()
-    if not bridge_expected and not admin_expected:
+    if not dedicated and not admin_expected:
         raise HTTPException(
             status_code=503,
-            detail="PROBIGA_AI_BRIDGE_TOKEN or PROBIGA_ADMIN_TOKEN is required for bridge endpoints.",
+            detail="PROBIGA_LIVE_BROKER_TOKEN or PROBIGA_ADMIN_TOKEN is required for bridge endpoints.",
         )
     retry = token_lockout_remaining(request, scope="live_broker_bridge")
     if retry > 0:
         raise HTTPException(status_code=429, detail="Too many authentication attempts.", headers={"Retry-After": str(max(1, math.ceil(retry)))})
     bearer = _extract_bearer(request)
-    bridge_supplied = request.headers.get(BRIDGE_TOKEN_HEADER, "").strip() or bearer
-    if bridge_expected and bridge_supplied and secrets.compare_digest(bridge_supplied, bridge_expected):
+    bridge_supplied = (
+        request.headers.get("X-ProBigA-Live-Broker-Token", "").strip()
+        or request.headers.get(BRIDGE_TOKEN_HEADER, "").strip()
+        or bearer
+    )
+    if dedicated and bridge_supplied and secrets.compare_digest(bridge_supplied, dedicated):
         clear_token_failures(request, scope="live_broker_bridge")
         return
     admin_supplied = request.headers.get(ADMIN_TOKEN_HEADER, "").strip() or bearer
@@ -98,7 +111,7 @@ def _require_live_broker_bridge(request: Request) -> None:
         record_token_failure(request, scope="live_broker_bridge")
     raise HTTPException(
         status_code=401,
-        detail="A valid bridge or operator token is required for /api/live-broker/bridge/*.",
+        detail="A valid PROBIGA_LIVE_BROKER_TOKEN or operator token is required for /api/live-broker/bridge/*.",
         headers={"WWW-Authenticate": "Bearer"},
     )
 
@@ -188,7 +201,7 @@ def live_broker_bridge_sync(payload: BridgeSyncPayload):
         bridge_mode=payload.bridge_mode,
         bridge_note=payload.bridge_note,
     )
-    secret = str(get_ai_bridge_config().get("token") or get_admin_auth_config().get("token") or "").strip()
+    secret = _live_broker_bridge_secret()
     if secret:
         res["bridge_signature"] = sign_bridge_payload(res, secret)
     return res

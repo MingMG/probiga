@@ -560,7 +560,7 @@ def main(argv: list[str] | None = None) -> int:
     server_url = (
         args.server_url.strip()
         or os.environ.get("PROBIGA_AI_BRIDGE_SERVER_URL", "").strip()
-        or (f"http://{os.environ['PROBIGA_REMOTE_SSH_HOST'].strip()}" if os.environ.get("PROBIGA_REMOTE_SSH_HOST") else "")
+        or "http://127.0.0.1:18000"
     )
     if not server_url:
         logger.error("Server URL is not configured (pass --server-url or set PROBIGA_AI_BRIDGE_SERVER_URL)")

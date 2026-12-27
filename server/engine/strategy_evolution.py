@@ -283,6 +283,7 @@ def _evaluate_human_vs_pool(
                     SELECT stock_code, short_name, price AS trade_price, shares AS trade_shares, trans_date AS td
                     FROM st_trade_flow
                     WHERE LOWER(COALESCE(trans_type, '')) = 'buy'
+                      AND COALESCE(source, '') != 'simulation'
                       AND trans_date BETWEEN :s AND :e
                     ORDER BY trans_date DESC, id DESC
                     LIMIT 120
@@ -437,8 +438,9 @@ def evaluate_and_evolve_daily(
 
     if prev_td:
         prev_pool_entry = pool_by_date.get(prev_td) or {}
-        prev_pc = (prev_pool_entry.get("editions") or {}).get("post_close") or prev_pool_entry.get("post_close") or prev_pool_entry
-        prev_items = list(prev_pc.get("flat_items") or [])
+        prev_eds = prev_pool_entry.get("editions") if isinstance(prev_pool_entry.get("editions"), dict) else {}
+        prev_pc = prev_eds.get("premarket") or prev_eds.get("post_close") or prev_pool_entry.get("post_close") or prev_pool_entry
+        prev_items = [x for x in (prev_pc.get("flat_items") or []) if not x.get("watch_only") and str(x.get("stage") or "") != "PREMARKET_EXCLUDED"]
         codes = [str(x.get("stock_code") or "").zfill(6) for x in prev_items if x.get("stock_code")]
         today_bars = _fetch_kline_bars_for_date(engine, codes, td)
 
@@ -900,7 +902,9 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
                     """
                     SELECT stock_code, price, shares, trans_date, trans_time
                     FROM st_trade_flow
-                    WHERE LOWER(COALESCE(trans_type, '')) = 'buy' AND trans_date BETWEEN :s AND :e
+                    WHERE LOWER(COALESCE(trans_type, '')) = 'buy'
+                      AND COALESCE(source, '') != 'simulation'
+                      AND trans_date BETWEEN :s AND :e
                     ORDER BY trans_date DESC, id DESC
                     LIMIT 80
                     """
@@ -969,24 +973,29 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
                 "qty": int(r.get("shares") or 0),
                 "cost_price": _safe_float(r.get("cost_price")),
                 "position_date": str(r.get("position_date") or "")[:10],
+                "holding_source": "USER_MAIN_PORTFOLIO",
             }
     except Exception:
         pass
 
-    # Real holdings diagnosis: authoritative single source from cockpit holdings_guard + daily_playbook fallback
+    # Real holdings diagnosis: match USER_MAIN_PORTFOLIO diagnosis first for main-account stocks so dual-account stocks don't mix
     hg_by_code: dict[str, dict[str, Any]] = {}
     for hg in ((cockpit.get("holdings_guard") or {}).get("items") or []):
         c = str(hg.get("stock_code") or "").zfill(6)
-        if c and c not in hg_by_code:
+        if not c:
+            continue
+        hg_src = str(hg.get("source") or "GUOJIN_REAL")
+        if c not in hg_by_code or (c in real_holdings and hg_src == real_holdings[c].get("holding_source")):
             hg_by_code[c] = dict(hg)
-            if c not in real_holdings:
-                real_holdings[c] = {
-                    "stock_code": c,
-                    "stock_name": str(hg.get("stock_name") or c),
-                    "qty": int(hg.get("qty") or 0),
-                    "cost_price": _safe_float(hg.get("cost_price")),
-                    "position_date": "",
-                }
+        if c not in real_holdings:
+            real_holdings[c] = {
+                "stock_code": c,
+                "stock_name": str(hg.get("stock_name") or c),
+                "qty": int(hg.get("qty") or 0),
+                "cost_price": _safe_float(hg.get("cost_price")),
+                "position_date": "",
+                "holding_source": hg_src,
+            }
 
     diag_by_code: dict[str, dict[str, Any]] = {}
     for hd in ((cockpit.get("daily_playbook") or {}).get("real_holdings_diagnosis") or []):
@@ -1044,6 +1053,7 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
         news_badge: str = "",
         risk_clearance: str = "无 ST / 无立案处罚黑历史 / 量能承接正常",
         verified_plan: Mapping[str, Any] | None = None,
+        holding_source: str | None = None,
     ) -> dict[str, Any]:
         q = quotes_map.get(code) or {}
         px = _safe_float(q.get("price"))
@@ -1088,6 +1098,7 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
             "action_label": act_label,
             "action_text": act_text,
             "stop_price_label": stop_label,
+            "holding_source": holding_source,
             "timeline": timeline or [],
         }
 
@@ -1163,6 +1174,7 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
             act_label=act_lbl,
             act_text=act_text,
             stop_label=stop_lbl,
+            holding_source=str(rh.get("holding_source") or "USER_MAIN_PORTFOLIO"),
             timeline=tl,
         ))
 
@@ -1220,11 +1232,19 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
         stop_p = _safe_float((vp_plan or {}).get("stop_price")) or _safe_float(it.get("stop_price")) or _safe_float(it.get("hard_stop"))
         chg = _safe_float((quotes_map.get(code) or {}).get("change_pct"))
         vp_tag = str(it.get("volume_price_tag") or "")
+        auc_st = str(it.get("auction_status") or "").upper()
+        auc_note = str(it.get("auction_note") or "").strip()
+        pm_adj = str(it.get("premarket_adjustment") or "").upper()
         if vp_plan:
             reason = str(it.get("reason") or it.get("entry_reason") or f"{vp_plan.get('strategy_label')}（{vp_plan.get('wallet_label')}）")
-            act_type = "buy"
-            act_lbl = f"{vp_plan.get('wallet_label') or '主战'} · {vp_plan.get('rank_label') or '按计划买'}"
-            act_text = f"{vp_plan.get('buy_instruction') or ''}；{vp_plan.get('sell_instruction') or ''}"
+            if auc_st in {"INVALIDATED", "PREMARKET_EXCLUDED"}:
+                act_type = "warn"
+                act_lbl = "🔴 09:26竞价放弃" if auc_st == "INVALIDATED" else "🔴 盘前避雷剔除"
+                act_text = auc_note or "未通过09:26竞价/盘前过滤，按规则放弃买入。"
+            else:
+                act_type = "buy"
+                act_lbl = f"{vp_plan.get('wallet_label') or '主战'} · {vp_plan.get('rank_label') or '按计划买'}"
+                act_text = f"{vp_plan.get('buy_instruction') or ''}；{vp_plan.get('sell_instruction') or ''}"
             max_l = vp_plan.get("max_loss_yuan")
             stop_lbl = f"{stop_p:.2f}（10万账户最多亏约 {int(round(float(max_l)))} 元 · {vp_plan.get('sell_date', '')[5:]} 14:57卖）" if (stop_p and max_l is not None) else (f"{stop_p:.2f}（止损参考）" if stop_p else "按计划止损")
         else:
@@ -1235,7 +1255,10 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
                 f"盈亏比 {it['rr_ratio']}:1" if it.get("rr_ratio") else "",
             ]
             reason = " · ".join(p for p in reason_parts if p) or str(it.get("trigger") or "量价与资金达标")
-            if chg is not None and chg >= 9.5:
+            if auc_st in {"INVALIDATED", "PREMARKET_EXCLUDED"}:
+                act_type, act_lbl = "warn", ("🔴 09:26竞价放弃" if auc_st == "INVALIDATED" else "🔴 盘前避雷剔除")
+                act_text = auc_note or "竞价或盘前风控未达标，放弃买入。"
+            elif chg is not None and chg >= 9.5:
                 act_type, act_lbl = "warn", "已涨停加速 · 勿盲目追高"
                 act_text = "已拉板加速，没上车者次日严禁盲目追高，只看分歧换手承接。"
             elif stage == "track":
@@ -1248,7 +1271,12 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
         batch_dt = (fs or {}).get("date") or td
         days_cnt = _calc_days_in_pool(batch_dt)
         given_px = (fs or {}).get("given_price") or _safe_float(it.get("close"))
-        tl_n = [{"dot": "", "time": (fs or {}).get("given_at") or f"{td[5:]} 18:15 盘后", "title": "首次入池", "note": f"入池成本 {given_px:.2f}" if given_px else "盘后入选"}]
+        default_given_at = (
+            f"{(applicable_td or td)[5:]} 08:30 盘前增补"
+            if pm_adj in {"ADDED_RESONANCE", "ADDED_CATALYST"}
+            else f"{td[5:]} 18:15 盘后"
+        )
+        tl_n = [{"dot": "", "time": (fs or {}).get("given_at") or default_given_at, "title": "盘前增补入池" if pm_adj in {"ADDED_RESONANCE", "ADDED_CATALYST"} else "首次入池", "note": f"入池成本 {given_px:.2f}" if given_px else "盘后入选"}]
         if vp_plan:
             tl_n.append({"dot": "green", "time": f"{str(vp_plan.get('buy_date') or '')[5:]} 9:20-9:25", "title": f"限价 {vp_plan.get('limit_price')} 买 {vp_plan.get('shares')} 股", "note": str(vp_plan.get("rank_label") or "")})
             tl_n.append({"dot": "", "time": f"{str(vp_plan.get('sell_date') or '')[5:]} 14:57", "title": "到期收盘卖出", "note": f"止损参考 {stop_p:.2f}" if stop_p else "按收盘价卖"})
@@ -1367,7 +1395,9 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
                     """
                     SELECT stock_code, short_name, price AS trade_price, shares AS trade_shares, trans_date, trans_time
                     FROM st_trade_flow
-                    WHERE LOWER(COALESCE(trans_type, '')) = 'sell' AND trans_date BETWEEN :s AND :e
+                    WHERE LOWER(COALESCE(trans_type, '')) = 'sell'
+                      AND COALESCE(source, '') != 'simulation'
+                      AND trans_date BETWEEN :s AND :e
                     ORDER BY trans_date DESC, id DESC
                     LIMIT 12
                     """

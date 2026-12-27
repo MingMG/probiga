@@ -235,7 +235,7 @@ def build_daily_ops_log(
         sched_hhmm = str(ms["scheduled_time"])
         sched_dt = datetime.fromisoformat(f"{day_str} {sched_hhmm}:00")
         if ms["key"] == "paper_ledger_mtm":
-            last_mtm = str(paper_ledger_state.get("last_trade_date") or "")[:10]
+            last_mtm = str(paper_ledger_state.get("last_review_date") or ("" if "last_review_date" in paper_ledger_state else paper_ledger_state.get("last_trade_date")) or "")[:10]
             updated_at = str(paper_ledger_state.get("updated_at") or "")[:19]
             if last_mtm >= day_str and day_str:
                 ms_status = "PASS"

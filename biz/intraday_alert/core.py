@@ -1914,8 +1914,8 @@ def scan_candidate_pool_live_alerts(
         name = str(it.get("stock_name") or it.get("short_name") or code)
         lane_name = str(it.get("lane_name") or it.get("lane") or "票池")
         pm_adj = str(it.get("premarket_adjustment") or "").strip().upper()
-        if pm_adj in {"ADDED_CATALYST", "ADDED_INTRADAY"}:
-            badge_lbl = "盘前新增" if pm_adj == "ADDED_CATALYST" else "盘中新增"
+        if pm_adj in {"ADDED_CATALYST", "ADDED_RESONANCE", "ADDED_INTRADAY"}:
+            badge_lbl = "盘前新增" if pm_adj in {"ADDED_CATALYST", "ADDED_RESONANCE"} else "盘中新增"
             reason_txt = str((it.get("premarket_reasons") or [""])[0] or it.get("reason") or "")[:80]
             specs.append({
                 "key": f"POOL_NEW:{code}",

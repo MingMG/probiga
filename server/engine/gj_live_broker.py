@@ -186,7 +186,8 @@ def get_live_broker_status(engine) -> dict[str, Any]:
         all_orders = _kv_get(conn, KEY_ORDERS, []) or []
         all_triggers = _kv_get(conn, KEY_TRIGGERS, []) or []
 
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    now_sh = _now_shanghai()
+    today_str = now_sh.strftime("%Y-%m-%d")
     orders = [o for o in all_orders if str(o.get("created_at") or "").startswith(today_str)]
     pending_triggers = [
         t for t in all_triggers
@@ -197,7 +198,7 @@ def get_live_broker_status(engine) -> dict[str, Any]:
     bridge_online = False
     if isinstance(hb, str) and hb:
         try:
-            bridge_online = (datetime.now() - datetime.fromisoformat(hb[:19])).total_seconds() <= HEARTBEAT_STALE_SECONDS
+            bridge_online = (now_sh - datetime.fromisoformat(hb[:19])).total_seconds() <= HEARTBEAT_STALE_SECONDS
         except Exception:
             bridge_online = False
 
@@ -214,7 +215,7 @@ def get_live_broker_status(engine) -> dict[str, Any]:
         "broker_name": str(cfg.get("broker_name") or "国金证券 QMT"),
         "account_mask": str(cfg.get("account_mask") or snap.get("account_mask") or ""),
         "live_switch_enabled": bool(cfg.get("live_switch_enabled")),
-        "execution_mode": "FULL_AUTO" if str(cfg.get("execution_mode") or "").upper() == "FULL_AUTO" else "SEMI_AUTO",
+        "execution_mode": "SEMI_AUTO",
         "bridge_online": bridge_online,
         "bridge_status": str(cfg.get("bridge_status") or "OFFLINE") if bridge_online else "OFFLINE",
         "bridge_mode": str(cfg.get("bridge_mode") or "READONLY_SYNC"),
@@ -355,20 +356,22 @@ def submit_semi_auto_order(
                 "message": "；".join(reasons),
             }
 
+        expires_str = (now_dt + timedelta(minutes=3)).strftime("%Y-%m-%d %H:%M:%S")
         ticket = {
             "order_uid": order_uid,
             "stock_code": code,
             "stock_name": str(stock_name or code)[:60],
             "side": sd,
-            "price_type": "LATEST" if str(price_type).upper() == "LATEST" else "LIMIT",
+            "price_type": "LIMIT",
             "limit_price": round(float(limit_price), 3),
             "quantity": int(quantity),
             "est_amount": est_amount,
             "source_track": str(source_track or "COCKPIT")[:30],
             "status": "QUEUED",
             "broker_order_id": "",
-            "broker_msg": "已入队等待本机国金QMT桥接执行",
+            "broker_msg": "已入队等待本机国金QMT桥接执行（3分钟内有效）",
             "created_at": now_str,
+            "expires_at": expires_str,
             "updated_at": now_str,
         }
         all_orders.insert(0, ticket)
@@ -472,13 +475,35 @@ def sync_from_bigqmt_bridge(
         all_orders = list(_kv_get(conn, KEY_ORDERS, [], for_update=True) or [])
         hhmm = now_dt.hour * 100 + now_dt.minute
         in_live_window = (now_dt.weekday() < 5) and ((926 <= hhmm <= 1130) or (1300 <= hhmm <= 1455))
-        # FULL_AUTO is permanently disabled: real orders are NEVER enqueued automatically without per-order user confirmation.
+        orders_dirty = False
+        fresh_queued: list[dict[str, Any]] = []
+        for o in all_orders:
+            if str(o.get("status")) != "QUEUED":
+                continue
+            created_s = str(o.get("created_at") or "")[:19]
+            expires_s = str(o.get("expires_at") or "")[:19]
+            expired = not created_s.startswith(today_str)
+            if not expired:
+                try:
+                    if expires_s:
+                        expired = now_dt > datetime.fromisoformat(expires_s)
+                    elif created_s:
+                        expired = (now_dt - datetime.fromisoformat(created_s)).total_seconds() > 180.0
+                except Exception:
+                    expired = True
+            if expired:
+                o["status"] = "EXPIRED"
+                o["broker_msg"] = "排队委托已超过3分钟有效期，自动失效（防止陈旧意图成交）"
+                o["updated_at"] = now_str
+                orders_dirty = True
+            else:
+                fresh_queued.append(o)
+        if orders_dirty:
+            _kv_set(conn, KEY_ORDERS, all_orders[:100], updated_by="bigqmt_bridge_expire")
+        # FULL_AUTO is permanently disabled: real orders dispatch ONLY inside live trading hours, non-expired, and switch armed.
         queued = (
-            [
-                o for o in all_orders
-                if str(o.get("created_at") or "").startswith(today_str) and str(o.get("status")) == "QUEUED"
-            ]
-            if (is_live_broker_enabled() and bool(cfg.get("live_switch_enabled")))
+            fresh_queued
+            if (in_live_window and is_live_broker_enabled() and bool(cfg.get("live_switch_enabled")))
             else []
         )
 
@@ -588,7 +613,7 @@ def scan_live_triggers(
     """
     from server.engine.solo_cockpit import build_solo_cockpit
 
-    now = datetime.now()
+    now = _now_shanghai()
     now_str = now.strftime("%Y-%m-%d %H:%M:%S")
     today_str = now.strftime("%Y-%m-%d")
 
@@ -714,6 +739,24 @@ def confirm_live_trigger(engine, trigger_uid: str) -> dict[str, Any]:
         return {"status": "error", "accepted": False, "message": "未找到该触发提醒"}
     if str(target.get("status")) != "PENDING_CONFIRM":
         return {"status": "error", "accepted": False, "message": f"该提醒已处理（{target.get('status')}）"}
+    now_sh = _now_shanghai()
+    created_s = str(target.get("created_at") or "")[:19]
+    is_stale_trig = False
+    try:
+        if created_s and (now_sh - datetime.fromisoformat(created_s)).total_seconds() > 600.0:
+            is_stale_trig = True
+    except Exception:
+        is_stale_trig = True
+    if is_stale_trig:
+        with engine.begin() as conn:
+            all_triggers = list(_kv_get(conn, KEY_TRIGGERS, [], for_update=True) or [])
+            for t in all_triggers:
+                if str(t.get("trigger_uid")) == uid and str(t.get("status")) == "PENDING_CONFIRM":
+                    t["status"] = "EXPIRED"
+                    t["handled_at"] = now_sh.strftime("%Y-%m-%d %H:%M:%S")
+                    break
+            _kv_set(conn, KEY_TRIGGERS, all_triggers[:60], updated_by="trigger_expire")
+        return {"status": "error", "accepted": False, "message": "该触发提醒已超过10分钟有效期（价格可能已偏离），请重新扫描确认"}
 
     order_res = submit_semi_auto_order(
         engine,
@@ -727,12 +770,12 @@ def confirm_live_trigger(engine, trigger_uid: str) -> dict[str, Any]:
     )
     if order_res.get("accepted"):
         with engine.begin() as conn:
-            all_triggers = list(_kv_get(conn, KEY_TRIGGERS, []) or [])
+            all_triggers = list(_kv_get(conn, KEY_TRIGGERS, [], for_update=True) or [])
             for t in all_triggers:
                 if str(t.get("trigger_uid")) == uid:
                     t["status"] = "CONFIRMED"
                     t["order_uid"] = order_res.get("order_uid")
-                    t["handled_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    t["handled_at"] = _now_shanghai().strftime("%Y-%m-%d %H:%M:%S")
                     break
             _kv_set(conn, KEY_TRIGGERS, all_triggers[:60], updated_by="trigger_confirm")
     return order_res
@@ -742,11 +785,11 @@ def dismiss_live_trigger(engine, trigger_uid: str) -> dict[str, Any]:
     uid = str(trigger_uid or "").strip()
     updated = False
     with engine.begin() as conn:
-        all_triggers = list(_kv_get(conn, KEY_TRIGGERS, []) or [])
+        all_triggers = list(_kv_get(conn, KEY_TRIGGERS, [], for_update=True) or [])
         for t in all_triggers:
             if str(t.get("trigger_uid")) == uid and str(t.get("status")) == "PENDING_CONFIRM":
                 t["status"] = "DISMISSED"
-                t["handled_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                t["handled_at"] = _now_shanghai().strftime("%Y-%m-%d %H:%M:%S")
                 updated = True
                 break
         if updated:

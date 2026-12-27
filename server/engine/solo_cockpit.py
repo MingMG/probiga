@@ -422,7 +422,16 @@ def _with_live_quotes(engine, payload: dict[str, Any]) -> dict[str, Any]:
 
         enrich_candidates_live_news_and_badges(engine, all_items)
         attach_capital_flow_breakdown(engine, flow_targets, trade_date=close_td)
-        lm = overlay_live_quotes_on_items(engine, all_items, pool_trade_date=td)
+        lm = overlay_live_quotes_on_items(engine, all_items + hg_items, pool_trade_date=td)
+        for h in hg_items:
+            lpx = _safe_float(h.get("live_price"))
+            cpx = _safe_float(h.get("cost_price"))
+            if lpx and lpx > 0:
+                h["close"] = round(lpx, 4 if lpx < 5 else 2)
+                if h.get("live_change_pct") is not None:
+                    h["change_pct"] = round(float(h["live_change_pct"]), 2)
+                if cpx and cpx > 0:
+                    h["pnl_pct"] = round((lpx / cpx - 1.0) * 100.0, 2)
         out["quote_is_live"] = bool(lm.get("quote_is_live"))
         out["live_snapshot_at"] = lm.get("live_snapshot_at")
         return out
@@ -541,26 +550,28 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
                 {f"cc{i}": c for i, c in enumerate(all_cand_codes)},
             ).mappings().all()
             cand_snap_map = {str(r["stock_code"]).zfill(6): dict(r) for r in c_rows}
-            # Overlay live 09:25 auction/intraday quotes from sm_stock_current when fresher than close date
+            # Overlay live >=09:25 auction/intraday quotes from sm_stock_current (real production DDL columns only)
             try:
                 cur_rows = conn.execute(
                     text(
-                        f"SELECT stock_code, trade_date AS cur_date, open AS cur_open, price AS cur_price, "
-                        f"etl_sync_at FROM sm_stock_current WHERE stock_code IN ({c_ph})"
+                        f"SELECT stock_code, price AS cur_price, snapshot_at, etl_sync_at "
+                        f"FROM sm_stock_current WHERE stock_code IN ({c_ph})"
                     ),
                     {f"cc{i}": c for i, c in enumerate(all_cand_codes)},
                 ).mappings().all()
                 for cr in cur_rows:
                     cc = str(cr["stock_code"]).zfill(6)
-                    cdt = str(cr.get("cur_date") or cr.get("etl_sync_at") or "")[:10]
-                    if cdt > td and float(cr.get("cur_open") or cr.get("cur_price") or 0) > 0:
+                    ts = str(cr.get("snapshot_at") or cr.get("etl_sync_at") or "").strip()[:19]
+                    cdt = ts[:10]
+                    if cdt > td and (len(ts) < 16 or ts[11:16] >= "09:25") and float(cr.get("cur_price") or 0) > 0:
                         base_sn = dict(cand_snap_map.get(cc) or {"stock_code": cc})
                         base_sn["snap_date"] = cdt
-                        base_sn["snap_open"] = cr.get("cur_open") or cr.get("cur_price")
-                        base_sn["snap_price"] = cr.get("cur_price") or cr.get("cur_open")
+                        base_sn["snap_open"] = cr.get("cur_price")
+                        base_sn["snap_price"] = cr.get("cur_price")
                         cand_snap_map[cc] = base_sn
-            except Exception:
-                pass
+            except Exception as exc:
+                import logging
+                logging.getLogger(__name__).warning("solo_cockpit sm_stock_current overlay failed: %s", exc)
 
         # Holdings Guard: User Main Portfolio (st_user_portfolio) + Guojin QMT Real + V2 paper open lots
         from server.common.battle_chain_delivery import load_merged_real_positions
@@ -866,6 +877,27 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
     ai_themes_index, _ = _load_ai_theme_radar(engine, td)
     landmines_blocked: list[dict[str, Any]] = []
 
+    def _confirmed_or_live_light(item: dict[str, Any], *, track: str, cls: float, sn: dict[str, Any]) -> dict[str, Any]:
+        ast = str(item.get("auction_status") or "").upper()
+        anote = str(item.get("auction_note") or "").strip()
+        aop = _safe_float(item.get("auction_open"))
+        if ast == "EXECUTABLE":
+            return {"code": "GREEN", "label": anote or "🟢 09:26竞价通过", "tone": "safe", "live_open": aop}
+        if ast in {"INVALIDATED", "PREMARKET_EXCLUDED"}:
+            return {"code": "RED", "label": f"🔴 {anote or ('09:26竞价放弃' if ast == 'INVALIDATED' else '盘前避雷剔除')}", "tone": "danger", "live_open": aop}
+        if ast == "WATCH_ONLY":
+            return {"code": "YELLOW", "label": f"🟡 {anote or '仅观察不买入'}", "tone": "warning", "live_open": aop}
+        snap_same = str(sn.get("snap_date") or "")[:10] > td
+        lo = _safe_float(sn.get("snap_open"))
+        lt = evaluate_auction_light(
+            track=track, prev_close=cls,
+            live_open=lo, live_price=_safe_float(sn.get("snap_price")),
+            is_same_day_live=snap_same, verified=ver_mode,
+        )
+        if snap_same and lo:
+            lt = {**lt, "live_open": lo}
+        return lt
+
     dragons = []
     for item in dragon_pool_items:
         code = str(item["stock_code"]).zfill(6)
@@ -874,15 +906,15 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
         cls = float(item.get("close") or 0.0)
         ind = str(item.get("industry") or item.get("mainline_name") or "")
         sn = cand_snap_map.get(code) or {}
-        snap_same = str(sn.get("snap_date") or "")[:10] > td
-        light = evaluate_auction_light(
-            track="DRAGON", prev_close=cls,
-            live_open=_safe_float(sn.get("snap_open")), live_price=_safe_float(sn.get("snap_price")),
-            is_same_day_live=snap_same, verified=ver_mode,
-        )
+        light = _confirmed_or_live_light(item, track="DRAGON", cls=cls, sn=sn)
         hard_stop = float(item.get("stop_loss_price") or item.get("hard_stop_price") or round(cls * 0.94, 2))
         hs, ls, cs = atr_bars.get(code, ([cls * 1.04], [cls * 0.96], [cls]))
-        atr_sz = compute_atr_sizing(hs, ls, cs, hard_stop, max_risk_pct=1.0, max_single_pct=float(single_cap_pct), governor_scale=gov_scale)
+        vp_d = item.get("verified_plan") if isinstance(item.get("verified_plan"), dict) else None
+        if ver_mode and vp_d:
+            atr_sz = compute_atr_sizing(hs, ls, cs, hard_stop, max_risk_pct=1.0, max_single_pct=float(vp_d.get("weight_pct") or single_cap_pct or 12.5), governor_scale=1.0)
+            atr_sz["rec_pos_pct"] = round(float(vp_d.get("weight_pct") or 12.5), 1)
+        else:
+            atr_sz = compute_atr_sizing(hs, ls, cs, hard_stop, max_risk_pct=1.0, max_single_pct=float(single_cap_pct), governor_scale=gov_scale)
         dragons.append({
             "lane": item.get("lane"),
             "lane_name": item.get("lane_name"),
@@ -903,9 +935,13 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
             "role": str(item.get("role") or item.get("lane_name") or ""),
             "reason": str(item.get("reason") or item.get("entry_reason") or ""),
             "trigger": str(item.get("entry_rule") or ""),
-            "stop_rule": str(item.get("invalidation_condition") or item.get("exit_rule") or ""),
+            "stop_rule": str((vp_d or {}).get("sell_instruction") or item.get("invalidation_condition") or item.get("exit_rule") or ""),
             "stop_price": item.get("stop_price") or hard_stop,
             "hard_stop": hard_stop,
+            "auction_status": item.get("auction_status"),
+            "auction_open": item.get("auction_open"),
+            "auction_note": item.get("auction_note"),
+            "premarket_adjustment": item.get("premarket_adjustment"),
             "wallet": item.get("wallet"),
             "wallet_label": item.get("wallet_label"),
             "strategy_key": item.get("strategy_key"),
@@ -928,15 +964,23 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
         cls = float(item.get("close") or 0.0)
         ind = str(item.get("industry") or item.get("mainline_name") or "")
         sn = cand_snap_map.get(code) or {}
-        snap_same = str(sn.get("snap_date") or "")[:10] > td
-        light = evaluate_auction_light(
-            track="PULLBACK", prev_close=cls,
-            live_open=_safe_float(sn.get("snap_open")), live_price=_safe_float(sn.get("snap_price")),
-            is_same_day_live=snap_same, verified=ver_mode,
-        )
+        light = _confirmed_or_live_light(item, track="PULLBACK", cls=cls, sn=sn)
         hard_stop = float(item.get("stop_loss_price") or item.get("hard_stop_price") or round(cls * 0.94, 2))
         hs, ls, cs = atr_bars.get(code, ([cls * 1.03], [cls * 0.97], [cls]))
-        atr_sz = compute_atr_sizing(hs, ls, cs, hard_stop, max_risk_pct=1.2, max_single_pct=float(single_cap_pct), governor_scale=gov_scale)
+        vp_p = item.get("verified_plan") if isinstance(item.get("verified_plan"), dict) else None
+        if ver_mode and vp_p:
+            atr_sz = compute_atr_sizing(hs, ls, cs, hard_stop, max_risk_pct=1.2, max_single_pct=float(vp_p.get("weight_pct") or single_cap_pct or 10.0), governor_scale=1.0)
+            atr_sz["rec_pos_pct"] = round(float(vp_p.get("weight_pct") or 10.0), 1)
+            pb_stop_rule = f"止损参考 {hard_stop:.2f} · {vp_p.get('sell_instruction') or '第2日收盘卖出'}"
+        else:
+            atr_sz = compute_atr_sizing(hs, ls, cs, hard_stop, max_risk_pct=1.2, max_single_pct=float(single_cap_pct), governor_scale=gov_scale)
+            tp1 = item.get("take_profit_1")
+            rr1 = item.get("risk_reward_ratio")
+            pb_stop_rule = (
+                f"结构止损 {hard_stop} / 目标 {tp1} / 盈亏比 {rr1}:1"
+                if (tp1 is not None and rr1 is not None)
+                else str(item.get("invalidation_condition") or item.get("exit_rule") or f"结构止损 {hard_stop}")
+            )
         pullbacks.append({
             "lane": item.get("lane"),
             "lane_name": item.get("lane_name"),
@@ -956,9 +1000,13 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
             "amount_yi": float(item.get("amount_yi") or 0.0),
             "reason": str(item.get("reason") or item.get("entry_reason") or ""),
             "trigger": str(item.get("entry_rule") or ""),
-            "stop_rule": f"结构止损 {hard_stop} / 目标 {item.get('take_profit_1')} / 盈亏比 {item.get('risk_reward_ratio')}:1",
+            "stop_rule": pb_stop_rule,
             "stop_price": item.get("stop_price") or hard_stop,
             "hard_stop": hard_stop,
+            "auction_status": item.get("auction_status"),
+            "auction_open": item.get("auction_open"),
+            "auction_note": item.get("auction_note"),
+            "premarket_adjustment": item.get("premarket_adjustment"),
             "wallet": item.get("wallet"),
             "wallet_label": item.get("wallet_label"),
             "strategy_key": item.get("strategy_key"),
@@ -1043,7 +1091,19 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
             "single_stock_cap_pct": single_cap_pct,
             "headline": headline,
             "nuclear_feedback": [dict(r) for r in nuc_rows],
-            "market_trend_20d": mt.get("market_trend_20d") or {},
+            "market_trend_20d": (
+                {
+                    **(dict(mt.get("market_trend_20d") or {})),
+                    "above_ma20": bool(((pool.get("verified_plan_context") or {}).get("market") or {}).get("ew_above_ma20")),
+                    "label": (
+                        "📈 全市场等权指数站上20日线 · 手感仓开放"
+                        if ((pool.get("verified_plan_context") or {}).get("market") or {}).get("ew_above_ma20")
+                        else "📉 全市场等权指数在20日线下方 · 手感仓关闭"
+                    ),
+                }
+                if (ver_mode and isinstance(((pool.get("verified_plan_context") or {}).get("market")), dict) and "ew_above_ma20" in ((pool.get("verified_plan_context") or {}).get("market") or {}))
+                else (mt.get("market_trend_20d") or {})
+            ),
             "defensive_etf_allocation": defensive_etf_alloc,
         },
         "all_weather": {

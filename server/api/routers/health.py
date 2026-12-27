@@ -7,13 +7,14 @@ from pathlib import Path, PurePosixPath
 import re
 import secrets
 import subprocess
+import threading
 from time import monotonic
 
 from fastapi import APIRouter, HTTPException, Request
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 
-from server.api.admin_auth import admin_auth_status
+from server.api.admin_auth import admin_auth_status, is_request_authenticated
 from server.api.scheduler_runtime import (
     _detached_job_log_root,
     _open_detached_job_log,
@@ -1208,8 +1209,27 @@ def _component_release_readiness() -> dict[str, object]:
         return {"ready": False, "error_code": "component_release_identity_failed"}
 
 
+_PUBLIC_HEALTH_CACHE_LOCK = threading.Lock()
+_PUBLIC_HEALTH_CACHE: tuple[float, dict[str, object]] | None = None
+_PUBLIC_HEALTH_CACHE_TTL = 10.0
+
+
 @router.get("/health")
-def health():
+def health(request: Request | None = None):
+    auth = admin_auth_status()
+    if request is not None and bool(auth.get("enabled")) and not is_request_authenticated(request):
+        return {
+            "status": "ok",
+            "admin_auth_ready": bool(auth.get("ready")),
+            "automatic_real_order_submission": False,
+            "real_order_authority": False,
+        }
+    use_cache = not bool(os.environ.get("PYTEST_CURRENT_TEST"))
+    now_mono = monotonic()
+    if use_cache:
+        with _PUBLIC_HEALTH_CACHE_LOCK:
+            if _PUBLIC_HEALTH_CACHE is not None and (now_mono - _PUBLIC_HEALTH_CACHE[0]) < _PUBLIC_HEALTH_CACHE_TTL:
+                return _PUBLIC_HEALTH_CACHE[1]
     revision = _deployed_git_revision()
     production_mode = revision["deployment_mode"] == "production"
     component_release = (
@@ -1222,7 +1242,6 @@ def health():
         and governance_mode is StrategyGovernanceMode.DEFERRED_DB
     )
     adata_revision = _deployed_adata_revision()
-    auth = admin_auth_status()
     database = _primary_database_readiness()
     funding_schema = (
         {
@@ -1405,7 +1424,7 @@ def health():
             status_code=503,
             detail="standalone scheduler heartbeat could not be proven",
         )
-    return {
+    payload = {
         "status": "degraded" if governance_database_deferred else "ok",
         "strategy_governance_mode": governance_mode.value,
         "base_schema_ready": (
@@ -1444,6 +1463,11 @@ def health():
             os.environ.get("PROBIGA_IN_APP_DEPLOY_ENABLED", "").strip() == "1"
         ),
     }
+    if use_cache:
+        with _PUBLIC_HEALTH_CACHE_LOCK:
+            global _PUBLIC_HEALTH_CACHE
+            _PUBLIC_HEALTH_CACHE = (monotonic(), payload)
+    return payload
 
 
 @router.get("/health/runtime")

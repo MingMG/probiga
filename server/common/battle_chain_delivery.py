@@ -294,7 +294,7 @@ def _load_real_holdings_enriched(engine: Engine, trade_date: str) -> list[dict[s
             "stock_name": str(p.get("short_name") or cs),
             "industry": str(p.get("industry") or ""),
             "source": str(p.get("source") or "GUOJIN_REAL"),
-            "lane": str(p.get("lane") or "short_term"),
+            "lane": str(p.get("lane") or "real_holding"),
             "qty": qty,
             "cost_price": round(cost, 4) if cost > 0 else None,
             "market_value": round(mv, 2) if mv > 0 else None,
@@ -853,13 +853,18 @@ def build_live_vs_pool_ledger(
         if isinstance(o, dict) and str(o.get("status") or "").upper() in {"FILLED", "PARTIAL_FILLED", "SUBMITTED_FILLED", "DONE"}
     ]
 
-    # Also check imported statement rows in st_trade_flow if present
+    # Also check imported/bookkept real trade rows in st_trade_flow (strictly excluding simulation rows)
     statement_trades = 0
     try:
         with engine.connect() as conn:
             statement_trades = int(
                 conn.execute(
-                    text("SELECT COUNT(*) FROM st_trade_flow WHERE trade_mode IN ('LIVE', 'REAL', 'GUOJIN')")
+                    text(
+                        "SELECT COUNT(*) FROM st_trade_flow "
+                        "WHERE COALESCE(source, '') != 'simulation' "
+                        "AND (trade_mode IN ('LIVE', 'REAL', 'GUOJIN', 'manual_bookkeeping') "
+                        "     OR source IN ('watchlist', 'broker_import'))"
+                    )
                 ).scalar()
                 or 0
             )
@@ -1272,10 +1277,21 @@ def dispatch_battle_chain(
             mainlines=truth.get("mainlines") or [],
         )
     if window == "premarket":
-        # Always preserve the 08:30 refreshed premarket edition (even when force_refresh is passed)
+        # Always require a genuine 08:30 refreshed premarket edition; auto-refresh once if missing, warn loudly if still unavailable
         pool = load_action_pool(engine, trade_date=truth["trade_date"], edition="premarket")
         if pool.get("status") != "READY":
-            pool = build_four_lane_pool(engine, truth, persist=True, force=force_refresh)
+            try:
+                from biz.analysis.premarket_recommend_refresh import refresh_premarket_recommend_pool
+                refresh_premarket_recommend_pool(engine, persist=True)
+                pool = load_action_pool(engine, trade_date=truth["trade_date"], edition="premarket")
+            except Exception as exc:
+                import logging
+                logging.getLogger(__name__).warning("dispatch_battle_chain premarket auto-refresh failed: %s", exc)
+        if pool.get("status") != "READY":
+            pool = load_action_pool(engine, trade_date=truth["trade_date"], edition="post_close")
+            if pool.get("status") != "READY":
+                pool = build_four_lane_pool(engine, truth, persist=True, force=force_refresh)
+            pool["premarket_warning"] = "⚠️ 08:30 盘前刷新未完成（外盘大跌避雷与盘前重大公告尚未过滤，请勿盲目照买）"
     elif window == "auction":
         pool = load_action_pool(engine, trade_date=truth["trade_date"], edition="auto")
         if pool.get("status") != "READY":
@@ -1315,9 +1331,27 @@ def dispatch_battle_chain(
         has_candidates=bool(pool.get("flat_items")),
     )
     truth["action_policy"] = apply_effective_caps_to_policy(truth.get("action_policy"), eff_caps_live)
+    if isinstance(pool, dict) and pool.get("verified_strategy_version") and isinstance(pool.get("decision"), dict):
+        vdec = pool["decision"]
+        vpol = pool.get("action_policy") or {}
+        v_no_trade = (str(vdec.get("status") or "").upper() != "TRADE") or int(eff_caps_live["effective_position_cap_pct"]) <= 0
+        v_light = str(vdec.get("light") or ("GREEN" if not v_no_trade else "YELLOW"))
+        v_headline = str(vdec.get("headline") or "")
+        v_label = str(vpol.get("action_label") or vdec.get("regime_label") or ("空仓等待" if v_no_trade else "双钱包开放"))
+        if isinstance(truth.get("action_policy"), dict):
+            truth["action_policy"]["action_level"] = "WATCH_ONLY" if v_no_trade else "EXECUTABLE"
+            truth["action_policy"]["action_label"] = v_label
+            truth["action_policy"]["no_trade"] = v_no_trade
+            truth["action_policy"]["light"] = v_light
+        if isinstance(truth.get("no_trade_gate"), dict):
+            truth["no_trade_gate"]["no_trade"] = v_no_trade
+            truth["no_trade_gate"]["light"] = v_light
+            if v_headline:
+                truth["no_trade_gate"]["headline"] = v_headline
+            truth["no_trade_gate"]["action_label"] = v_label
     if isinstance(truth.get("no_trade_gate"), dict):
         truth["no_trade_gate"]["position_cap_pct"] = int(eff_caps_live["effective_position_cap_pct"])
-        truth["no_trade_gate"]["single_stock_cap_pct"] = int(eff_caps_live["effective_single_cap_pct"])
+        truth["no_trade_gate"]["single_stock_cap_pct"] = float(eff_caps_live["effective_single_cap_pct"])
     if isinstance(pool, dict):
         _sync_pool_effective_caps(pool, eff_caps_live)
     if window in {"auction", "review"}:
@@ -1356,6 +1390,9 @@ def dispatch_battle_chain(
         daily_playbook=daily_playbook,
         live_ledger=live_ledger,
     )
+    if window == "premarket" and isinstance(pool, dict) and pool.get("premarket_warning") and isinstance(rendered, dict):
+        warn_banner = f"> **{pool['premarket_warning']}**\n\n"
+        rendered["markdown"] = warn_banner + str(rendered.get("markdown") or "")
 
     delivery_info: dict[str, Any] = {"status": "NOT_REQUESTED"}
     if push and rendered.get("should_push"):
@@ -1454,9 +1491,27 @@ def load_unified_battle_bundle(engine: Engine, trade_date: str | None = None) ->
         has_candidates=bool(pool.get("flat_items")),
     )
     truth["action_policy"] = apply_effective_caps_to_policy(truth.get("action_policy"), effective_caps)
+    if isinstance(pool, dict) and pool.get("verified_strategy_version") and isinstance(pool.get("decision"), dict):
+        vdec = pool["decision"]
+        vpol = pool.get("action_policy") or {}
+        v_no_trade = (str(vdec.get("status") or "").upper() != "TRADE") or int(effective_caps["effective_position_cap_pct"]) <= 0
+        v_light = str(vdec.get("light") or ("GREEN" if not v_no_trade else "YELLOW"))
+        v_headline = str(vdec.get("headline") or "")
+        v_label = str(vpol.get("action_label") or vdec.get("regime_label") or ("空仓等待" if v_no_trade else "双钱包开放"))
+        if isinstance(truth.get("action_policy"), dict):
+            truth["action_policy"]["action_level"] = "WATCH_ONLY" if v_no_trade else "EXECUTABLE"
+            truth["action_policy"]["action_label"] = v_label
+            truth["action_policy"]["no_trade"] = v_no_trade
+            truth["action_policy"]["light"] = v_light
+        if isinstance(truth.get("no_trade_gate"), dict):
+            truth["no_trade_gate"]["no_trade"] = v_no_trade
+            truth["no_trade_gate"]["light"] = v_light
+            if v_headline:
+                truth["no_trade_gate"]["headline"] = v_headline
+            truth["no_trade_gate"]["action_label"] = v_label
     if isinstance(truth.get("no_trade_gate"), dict):
         truth["no_trade_gate"]["position_cap_pct"] = int(effective_caps["effective_position_cap_pct"])
-        truth["no_trade_gate"]["single_stock_cap_pct"] = int(effective_caps["effective_single_cap_pct"])
+        truth["no_trade_gate"]["single_stock_cap_pct"] = float(effective_caps["effective_single_cap_pct"])
     if isinstance(pool, dict):
         _sync_pool_effective_caps(pool, effective_caps)
     cash_strategy = build_cash_strategy(
@@ -1515,7 +1570,7 @@ def load_unified_battle_bundle(engine: Engine, trade_date: str | None = None) ->
             cat_watch = [
                 f"{x['stock_code']} {x['stock_name']}"
                 for x in pool_items
-                if x.get("premarket_adjustment") in {"ADDED_CATALYST", "BOOSTED"}
+                if x.get("premarket_adjustment") in {"ADDED_CATALYST", "ADDED_RESONANCE", "BOOSTED"}
             ][:3]
             ml_names = [str(m.get("name") or "") for m in (truth.get("mainlines") or [])[:3]]
             p0_p1_titles = [
