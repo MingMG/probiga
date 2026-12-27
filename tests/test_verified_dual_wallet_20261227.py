@@ -594,7 +594,7 @@ def test_cross_surface_consistency_regime_living_pool_holdings_wecom_and_legacy_
         conn.execute(text("CREATE TABLE st_user_portfolio (stock_code VARCHAR(16), short_name VARCHAR(64), shares INT, cost_price REAL, position_date VARCHAR(10))"))
         conn.execute(text("CREATE TABLE st_trade_flow (id INTEGER PRIMARY KEY AUTOINCREMENT, stock_code VARCHAR(16), short_name VARCHAR(64), trans_type VARCHAR(16), price REAL, shares INT, trans_date VARCHAR(10), trans_time VARCHAR(16))"))
         conn.execute(text("INSERT INTO st_user_portfolio VALUES ('600152', '维科技术', 3000, 6.31, '2026-12-24')"))
-        conn.execute(text("INSERT INTO st_user_portfolio VALUES ('588000', '科创50ETF华夏', 10000, 1.32, '2026-12-10')"))
+        # 588000 intentionally absent from st_user_portfolio (GUOJIN_REAL only) to reproduce live mismatch
     # Seed legacy 2026-12-24 pool (NO verified_strategy_version) containing deleted 首板接力 stock 002232
     _kv_write(eng, ACTION_POOL_KEY, {
         "schema": POOL_SCHEMA,
@@ -626,7 +626,8 @@ def test_cross_surface_consistency_regime_living_pool_holdings_wecom_and_legacy_
                     "label": "主升加速 · 锁仓", "action": "连板封死继续锁仓不乱做T；次日不板或炸板回封无力果断兑现。",
                 },
                 {
-                    "stock_code": "588000", "stock_name": "科创50ETF华夏", "industry": "ETF", "close": 1.00, "change_pct": -0.5,
+                    "stock_code": "588000", "stock_name": "科创50ETF华夏", "industry": "ETF", "source": "GUOJIN_REAL",
+                    "qty": 600, "cost_price": 1.32, "close": 1.00, "change_pct": -0.5,
                     "ma5": 1.01, "ma10": 1.03, "severity": "danger", "state": "RISK_DEAD_HOLD", "verdict": "EXIT_STOP",
                     "label": "🔴 硬止损红线 (-24.24%)", "action": "单票深亏已破 -8% 硬红线（EXIT_STOP），严禁补仓死扛。",
                 },

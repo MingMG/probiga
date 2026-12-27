@@ -978,6 +978,14 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
         c = str(hg.get("stock_code") or "").zfill(6)
         if c and c not in hg_by_code:
             hg_by_code[c] = dict(hg)
+            if c not in real_holdings:
+                real_holdings[c] = {
+                    "stock_code": c,
+                    "stock_name": str(hg.get("stock_name") or c),
+                    "qty": int(hg.get("qty") or 0),
+                    "cost_price": _safe_float(hg.get("cost_price")),
+                    "position_date": "",
+                }
 
     diag_by_code: dict[str, dict[str, Any]] = {}
     for hd in ((cockpit.get("daily_playbook") or {}).get("real_holdings_diagnosis") or []):
