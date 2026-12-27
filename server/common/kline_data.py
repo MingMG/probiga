@@ -7,10 +7,11 @@ import threading
 
 from sqlalchemy.engine import Engine
 
-from server.common.config import get_kline_mysql_url, get_minute_mysql_pool_config
+from server.common.config import get_kline_mysql_url, get_minute_mysql_pool_config, get_mysql_url
 from server.common.engine_factory import create_pooled_engine
 
 _KLINE_ENGINE: Engine | None = None
+_KLINE_ENGINE_IS_SHARED = False
 _KLINE_ENGINE_LOCK = threading.Lock()
 
 KLINE_TABLES = {
@@ -33,26 +34,33 @@ _TABLE_REF_RE = re.compile(r"\b(?:FROM|JOIN)\s+`?([A-Za-z0-9_]+)`?", re.IGNORECA
 
 
 def get_kline_engine() -> Engine:
-    """Return the engine used for pure K-line reads."""
-    global _KLINE_ENGINE
+    """Return the engine used for pure K-line reads (reuses primary API pool when URLs match)."""
+    global _KLINE_ENGINE, _KLINE_ENGINE_IS_SHARED
     if _KLINE_ENGINE is None:
         with _KLINE_ENGINE_LOCK:
             if _KLINE_ENGINE is None:
-                pool = get_minute_mysql_pool_config()
-                _KLINE_ENGINE = create_pooled_engine(
-                    get_kline_mysql_url(),
-                    pool_config=pool,
-                )
+                k_url = get_kline_mysql_url()
+                primary_url = get_mysql_url(required=False)
+                if primary_url and k_url == primary_url:
+                    from server.api.routers._engine import get_engine
+                    _KLINE_ENGINE = get_engine()
+                    _KLINE_ENGINE_IS_SHARED = True
+                else:
+                    pool = get_minute_mysql_pool_config()
+                    _KLINE_ENGINE = create_pooled_engine(k_url, pool_config=pool)
+                    _KLINE_ENGINE_IS_SHARED = False
     return _KLINE_ENGINE
 
 
 def dispose_kline_engine() -> None:
     """Dispose the shared K-line engine if it has been initialized."""
-    global _KLINE_ENGINE
+    global _KLINE_ENGINE, _KLINE_ENGINE_IS_SHARED
     with _KLINE_ENGINE_LOCK:
         engine = _KLINE_ENGINE
+        is_shared = _KLINE_ENGINE_IS_SHARED
         _KLINE_ENGINE = None
-        if engine is not None:
+        _KLINE_ENGINE_IS_SHARED = False
+        if engine is not None and not is_shared:
             engine.dispose()
 
 

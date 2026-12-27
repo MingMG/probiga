@@ -29,7 +29,13 @@ _ERROR_ALREADY_EXISTS = 183
 def _acquire_mutex():
     if os.name != "nt":
         return None
+    from ctypes import wintypes
+
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
     handle = kernel32.CreateMutexW(None, False, _PRIMARY_MUTEX_NAME)
     if not handle:
         raise RuntimeError(f"CreateMutexW failed: {ctypes.get_last_error()}")
@@ -43,7 +49,12 @@ def _release_mutex(handle) -> None:
     if handle is None or os.name != "nt":
         return
     try:
-        ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(handle)
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle(handle)
     except Exception:
         pass
 
@@ -74,7 +85,7 @@ def _load_env() -> str:
     os.environ["API_EMBEDDED_SCHEDULER_ENABLED"] = "false"
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     os.environ.setdefault("API_SCHEDULER_MAX_CONCURRENT_TASKS", "2")
-    os.environ.setdefault("PROBIGA_API_SCHEDULER_POLL_SECONDS", "30")
+    os.environ.setdefault("API_SCHEDULER_POLL_SECONDS", "30")
     os.environ["PROBIGA_CODE_ROOT"] = str(ROOT)
     if sha:
         os.environ["PROBIGA_BUILD_COMMIT_SHA"] = sha
@@ -103,7 +114,10 @@ def main() -> int:
             begin_scheduler_shutdown()
             stop_event.set()
 
-        for sig in (signal.SIGINT, signal.SIGTERM):
+        sigs = [signal.SIGINT, signal.SIGTERM]
+        if hasattr(signal, "SIGBREAK"):
+            sigs.append(signal.SIGBREAK)
+        for sig in sigs:
             try:
                 signal.signal(sig, _handle_stop)
             except Exception:

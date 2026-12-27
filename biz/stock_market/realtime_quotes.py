@@ -196,17 +196,23 @@ def _ensure_rt_snapshot_table(engine) -> None:
 
 
 def save_to_mysql(df: pd.DataFrame, *, run_ddl: bool) -> int:
-    engine = create_engine(get_mysql_url(required=True), pool_pre_ping=True, future=True)
+    from zoneinfo import ZoneInfo
+    from server.common.batch_db import create_batch_engine
+
     if run_ddl:
         raise RuntimeError(
             "runtime DDL is disabled; run privileged_migrate_rt_snapshot_table during release"
         )
-    _ensure_rt_snapshot_table(engine)
-    ts = datetime.now().replace(microsecond=0)
-    out = df.copy()
-    out["snapshot_at"] = ts
-    out.to_sql("sm_rt_quote_snapshot", engine, if_exists="append", index=False, chunksize=500, method="multi")
-    return len(out)
+    engine = create_batch_engine()
+    try:
+        _ensure_rt_snapshot_table(engine)
+        ts = datetime.now(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None, microsecond=0)
+        out = df.copy()
+        out["snapshot_at"] = ts
+        out.to_sql("sm_rt_quote_snapshot", engine, if_exists="append", index=False, chunksize=500, method="multi")
+        return len(out)
+    finally:
+        engine.dispose()
 
 
 def main() -> None:

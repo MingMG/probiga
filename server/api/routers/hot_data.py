@@ -2050,7 +2050,8 @@ def _capital_flow_daily_rows(trade_date: str, sort: str, top: int, stock_code: s
         ORDER BY f.main_net_inflow {order}
     """
     if top > 0:
-        sql += f" LIMIT {top}"
+        safe_top = min(int(top), 5000)
+        sql += f" LIMIT {safe_top}"
     rows = _read_sql(sql, params)
     if not rows and not stock_code.strip() and not fallback:
         fb = _fallback_date("sm_stock_capital_flow_daily", "trade_date", trade_date)
@@ -3747,13 +3748,17 @@ _AI_SCREEN_ALLOWED_TABLES = frozenset({
 })
 _AI_SCREEN_FORBIDDEN_SQL_RE = re.compile(
     r"(?:--|/\*|\*/|;|#|\b(?:insert|update|delete|drop|alter|create|replace|truncate|"
-    r"grant|revoke|call|set|show|describe|desc\s+table|explain|load|outfile|dumpfile|"
+    r"grant|revoke|call|set|show|describe|desc\s+table|explain|load|load_file|outfile|dumpfile|straight_join|"
     r"into\s+outfile|into\s+dumpfile|sleep|benchmark|get_lock|release_lock|lock|"
     r"information_schema|mysql|performance_schema|sys|union\s+all\s+select\s+.*from\s+information_schema)\b)",
     re.IGNORECASE,
 )
 _AI_SCREEN_TABLE_REF_RE = re.compile(
     r"\b(?:FROM|JOIN)\s+`?([A-Za-z0-9_]+)`?(?:\.`?([A-Za-z0-9_]+)`?)?",
+    re.IGNORECASE,
+)
+_AI_SCREEN_COMMA_JOIN_RE = re.compile(
+    r"\bFROM\s+`?[A-Za-z0-9_]+`?(?:\s+(?:AS\s+)?`?[A-Za-z0-9_]+`?)?\s*,",
     re.IGNORECASE,
 )
 
@@ -3767,10 +3772,13 @@ def _validate_ai_screen_sql(raw_sql: str, *, max_limit: int = 50) -> str:
         raise ValueError("AI 生成的 SQL 过长")
     if not re.match(r"^SELECT\b", sql, re.IGNORECASE):
         raise ValueError("仅允许执行只读 SELECT 查询")
-    # Strip single-quoted literals before checking keywords and table references.
+    # Strip single- and double-quoted literals before checking keywords and table references.
     scrubbed = re.sub(r"'(?:''|\\'|[^'])*'", "''", sql)
+    scrubbed = re.sub(r'"(?:""|\\"|[^"])*"', '""', scrubbed)
     if _AI_SCREEN_FORBIDDEN_SQL_RE.search(scrubbed):
         raise ValueError("SQL 包含禁止的关键字、注释或多语句")
+    if _AI_SCREEN_COMMA_JOIN_RE.search(scrubbed):
+        raise ValueError("禁止使用逗号联表（请使用显式 JOIN 白名单表）")
     referenced = set()
     for match in _AI_SCREEN_TABLE_REF_RE.finditer(scrubbed):
         first = (match.group(1) or "").lower()
@@ -7356,7 +7364,13 @@ def daily_review_deduction(
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"生成客观复盘数据失败: {type(exc).__name__}") from exc
     if format.lower() == "html":
-        return HTMLResponse(content=html_text)
+        return HTMLResponse(
+            content=html_text,
+            headers={
+                "Content-Security-Policy": "default-src 'self'; script-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
     return {
         **plan,
         "requested_date": requested_clean or "",
@@ -9957,12 +9971,22 @@ def _parse_statement_records(records: list[dict[str, str]]) -> dict[str, Any]:
 @router.post("/portfolio/import-statement")
 async def portfolio_import_statement(request: Request, filename: str = Query(default="")):
     """导入券商（东财/同花顺/QMT等）导出的持仓表或交割单（CSV/TXT/XLS/XLSX）"""
+    from starlette.concurrency import run_in_threadpool
+
+    raw = await request.body()
+    if not raw:
+        return {"status": "error", "error": "上传文件为空"}
+    if len(raw) > 5 * 1024 * 1024:
+        return {"status": "error", "error": "文件超过 5MB 上限"}
+
+    def _run_sync() -> dict[str, Any]:
+        return _portfolio_import_statement_sync(raw, filename or "")
+
+    return await run_in_threadpool(_run_sync)
+
+
+def _portfolio_import_statement_sync(raw: bytes, filename: str) -> dict[str, Any]:
     try:
-        raw = await request.body()
-        if not raw:
-            return {"status": "error", "error": "上传文件为空"}
-        if len(raw) > 5 * 1024 * 1024:
-            return {"status": "error", "error": "文件超过 5MB 上限"}
         records = _parse_statement_table(raw, filename or "")
         parsed = _parse_statement_records(records)
         rows = parsed["rows"]
@@ -13908,10 +13932,10 @@ def _recommended_stocks_v2(
             payload.update(publication_contract or {})
         return payload
 
-    empty_name_codes = [r["stock_code"] for r in rows if not r.get("short_name")]
+    empty_name_codes = [str(r["stock_code"]).strip() for r in rows if not r.get("short_name") and r.get("stock_code")]
     if empty_name_codes:
-        ph = ",".join(f"'{c}'" for c in empty_name_codes)
-        name_rows = _read_sql(f"SELECT stock_code, short_name FROM si_all_code WHERE stock_code IN ({ph})")
+        ph, name_params = _sql_in_params(empty_name_codes, "en_")
+        name_rows = _read_sql(f"SELECT stock_code, short_name FROM si_all_code WHERE stock_code IN ({ph})", name_params)
         name_map = {nr["stock_code"]: nr["short_name"] for nr in name_rows if nr.get("short_name")}
         for r in rows:
             if not r.get("short_name"):
@@ -14268,12 +14292,19 @@ def recommended_stocks(
                         if strategy and strategy != "all" and lane_k != strategy:
                             continue
                         sc_val = float(it.get("score") or 0.0)
-                        sig_st = (
-                            "WATCH" if act_lvl == "WATCH_ONLY"
-                            else ("CONFIRM" if act_lvl in {"LIGHT_TRIAL", "TRIAL", "TRIAL_REPAIR"} and sc_val >= 70.0
-                                  else ("BUY_READY" if act_lvl == "EXECUTABLE" and sc_val >= 78.0
-                                        else ("CONFIRM" if sc_val >= 66.0 else "WATCH")))
-                        )
+                        vp_it = it.get("verified_plan") if isinstance(it.get("verified_plan"), dict) else None
+                        if vp_it:
+                            sig_st = (
+                                "WATCH" if act_lvl == "WATCH_ONLY"
+                                else ("BUY_READY" if vp_it.get("is_primary", True) else "CONFIRM")
+                            )
+                        else:
+                            sig_st = (
+                                "WATCH" if act_lvl == "WATCH_ONLY"
+                                else ("CONFIRM" if act_lvl in {"LIGHT_TRIAL", "TRIAL", "TRIAL_REPAIR"} and sc_val >= 70.0
+                                      else ("BUY_READY" if act_lvl == "EXECUTABLE" and sc_val >= 78.0
+                                            else ("CONFIRM" if sc_val >= 66.0 else "WATCH")))
+                            )
                         if signal_status and signal_status != "all" and sig_st != signal_status:
                             continue
                         synced_ep = apply_effective_caps_to_execution_plan(it.get("execution_plan"), effective_caps)

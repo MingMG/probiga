@@ -221,11 +221,15 @@ def test_verified_icepoint_routine_crash_lock_industry_cap_and_radar():
     assert len(ice_picks) == 3  # 2 from 电子 (capped from 3) + 1 from 医药生物
     assert sum(1 for x in ice_picks if x["industry"] == "电子") == MAX_PER_INDUSTRY
 
-    # 100k operation card math
+    # 100k operation card math (strict floor below +4% boundary)
+    import math
     vp = build_operation_plan(ice_picks[0], signal_date=td_ice, buy_date="2026-12-07", sell_date="2026-12-08", rank=1)
     assert vp["wallet"] == "main"
     assert vp["shares"] % 100 == 0 and vp["shares"] > 0
-    assert vp["limit_price"] == round(ice_picks[0]["close"] * 1.04 - 0.005, 2)
+    assert vp["limit_price"] == math.floor((ice_picks[0]["close"] * 1.04 - 1e-9) * 100.0) / 100.0
+    assert vp["limit_price"] < ice_picks[0]["close"] * 1.04
+    vp_20 = build_operation_plan({"strategy_key": "icepoint", "close": 20.00}, signal_date=td_ice, buy_date="2026-12-07", sell_date="2026-12-08", rank=1)
+    assert vp_20["limit_price"] == 20.79
     assert vp["stop_price"] == round(ice_picks[0]["close"] * 0.93, 2)
     assert vp["max_loss_yuan"] > 0
 

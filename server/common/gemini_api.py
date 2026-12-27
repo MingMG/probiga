@@ -475,16 +475,25 @@ def synthesize_slide_audio_with_fallback(
 
     if sys.platform == "win32":
         wav_path = out_base.with_suffix(".wav")
-        escaped = text_val.replace("'", "''")
+        txt_path = out_base.with_suffix(".tts.txt")
+        # Pass text & paths via UTF-8 temp file + env vars so Unicode quotes/metacharacters can never break PowerShell
+        txt_path.write_text(text_val, encoding="utf-8")
+        ps_env = {**os.environ, "PROBIGA_TTS_IN": str(txt_path), "PROBIGA_TTS_OUT": str(wav_path)}
         ps_script = (
             "Add-Type -AssemblyName System.Speech; "
             "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
             "$s.Rate = 1; "
-            f"$s.SetOutputToWaveFile('{str(wav_path).replace(chr(39), chr(39)*2)}'); "
-            f"$s.Speak('{escaped}'); "
+            "$s.SetOutputToWaveFile($env:PROBIGA_TTS_OUT); "
+            "$s.Speak([System.IO.File]::ReadAllText($env:PROBIGA_TTS_IN, [System.Text.Encoding]::UTF8)); "
             "$s.Dispose()"
         )
-        subprocess.run(["powershell", "-NoProfile", "-Command", ps_script], check=True)
+        try:
+            subprocess.run(["powershell", "-NoProfile", "-Command", ps_script], env=ps_env, check=True)
+        finally:
+            try:
+                txt_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         if wav_path.is_file() and wav_path.stat().st_size > 1000:
             return wav_path
     raise RuntimeError("TTS_FAILED: Gemini TTS, edge-tts, and Windows SpeechSynthesizer all failed")

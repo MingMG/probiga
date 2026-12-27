@@ -22,8 +22,11 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 import hashlib
+import logging
 import math
 from typing import Any, Mapping, Sequence
+
+_LOG = logging.getLogger(__name__)
 
 import numpy as np
 import pandas as pd
@@ -593,7 +596,8 @@ def load_premarket_overseas(engine: Engine, execution_date: str, cutoff_at: str)
                     "change_pct": round(_f(r["change_pct"]), 2),
                     "captured_at": str(r.get("captured_at") or "")[:19],
                 }
-    except Exception:
+    except Exception as exc:
+        _LOG.warning("load_premarket_overseas failed for %s: %s", execution_date, exc)
         quotes = {}
     latest = max((q["captured_at"] for q in quotes.values()), default="")
     return {
@@ -623,8 +627,8 @@ def select_resonance(plan: Mapping[str, Any], overseas: Mapping[str, Any]) -> li
         return []
     bench = plan.get("resonance_bench") or {}
     strong = dict(bench.get("industries_3d") or {})
-    bull, _ = overseas_industry_signals(overseas)
-    hit = {ind for ind in bull if ind in strong}
+    bull, bear = overseas_industry_signals(overseas)
+    hit = {ind for ind in bull if ind in strong and ind not in bear}
     rows = [r for r in (bench.get("rows") or []) if r.get("industry") in hit]
     if not rows:
         return []
@@ -658,7 +662,7 @@ def build_operation_plan(cand: Mapping[str, Any], *, signal_date: str, buy_date:
     ref = _f(entry_price) if entry_price else close
     weight = wallet_weight_pct(wallet)
     budget = ACCOUNT_CAPITAL_YUAN * weight / 100.0
-    limit_px = round(close * (1.0 + GAP_UP_SKIP_PCT / 100.0) - 0.005, 2)
+    limit_px = math.floor((close * (1.0 + GAP_UP_SKIP_PCT / 100.0) - 1e-9) * 100.0) / 100.0
     floor_px = round(close * (1.0 + GAP_DOWN_SKIP_PCT / 100.0), 2)
     size_px = ref if entry_price else limit_px
     shares = int(budget // (size_px * 100.0)) * 100 if size_px > 0 else 0

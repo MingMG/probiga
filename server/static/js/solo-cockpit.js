@@ -396,16 +396,22 @@
         var effCapPct = data.effective_position_cap_pct != null ? data.effective_position_cap_pct : mtGate.position_cap_pct;
         var styleMixLabel = (data.action_policy && data.action_policy.style_mix_label) || (mtGate && mtGate.style_mix_label) || '';
         if (mt.status === 'READY') {
-            var isRed = !!mtGate.no_trade || mtGate.light === 'RED';
-            var isYellow = mtGate.light === 'YELLOW';
+            var verDec = (data.verified_strategy_version && data.decision && data.decision.headline) ? data.decision : null;
+            var bLight = verDec ? verDec.light : mtGate.light;
+            var bNoTrade = verDec ? (verDec.status !== 'TRADE') : !!mtGate.no_trade;
+            var isRed = bLight === 'RED' || (!verDec && bNoTrade);
+            var isYellow = !isRed && (bLight === 'YELLOW' || bNoTrade);
             var bannerBg = isRed ? 'background:#fef2f2;border:2px solid #dc2626;color:#991b1b' : (isYellow ? 'background:#fffbeb;border:2px solid #f59e0b;color:#92400e' : 'background:#f0fdf4;border:2px solid #16a34a;color:#166534');
             var lightIcon = isRed ? '🔴' : (isYellow ? '🟡' : '🟢');
+            var bHead = verDec ? verDec.headline : (mtGate.headline || '市场真相已同步');
+            var bRegime = verDec ? (verDec.regime_label || mk.cycle || '空仓等待') : ((mtSent.cycle || '') + ' ' + (mtSent.label || ''));
+            var bReasons = verDec ? (verDec.reasons || []) : (mtGate.reasons || []);
             html += '<section style="border-radius:12px;padding:14px 18px;margin-bottom:14px;' + bannerBg + '">' +
                 '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">' +
-                '<div style="font-size:17px;font-weight:800">' + lightIcon + ' ' + esc(mtGate.headline || '市场真相已同步') + '</div>' +
-                '<div style="font-size:11.5px;opacity:.9">' + esc(dateSpanText) + ' · 情绪 <b>' + esc((mtSent.cycle || '') + ' ' + (mtSent.label || '')) + '</b>' + (styleMixLabel ? ' · 配比 <b>' + esc(styleMixLabel) + '</b>' : '') + ' · 生效总仓上限 <b>≤' + esc(effCapPct) + '%</b> · 哈希 <code>' + esc(ut.truth_hash || '') + '</code></div>' +
+                '<div style="font-size:17px;font-weight:800">' + lightIcon + ' ' + esc(bHead) + '</div>' +
+                '<div style="font-size:11.5px;opacity:.9">' + esc(dateSpanText) + ' · 状态 <b>' + esc(bRegime) + '</b>' + (!verDec && styleMixLabel ? ' · 配比 <b>' + esc(styleMixLabel) + '</b>' : '') + ' · 生效总仓上限 <b>≤' + esc(effCapPct) + '%</b> · 哈希 <code>' + esc(ut.truth_hash || '') + '</code></div>' +
                 '</div>' +
-                ((mtGate.reasons || []).length ? '<div style="font-size:12.5px;margin-top:6px">依据：' + esc((mtGate.reasons || []).join('；')) + '</div>' : '') +
+                (bReasons.length ? '<div style="font-size:12.5px;margin-top:6px">依据：' + esc(bReasons.join('；')) + '</div>' : '') +
                 '</section>';
 
             var dpb = data.daily_playbook || {};
@@ -468,7 +474,7 @@
                         '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px"><b>' + lTitle + '</b><span style="font-size:11px;color:#475569">' + esc(scTag) + '</span></div>' +
                         '<div style="font-size:11px;color:#64748b;margin-bottom:6px">' + esc(lNote) + '</div>' +
                         (lItems.length ? lItems.map(function (it) {
-                            var aTone = it.auction_status === 'UNFILLABLE_SKIP' || it.auction_status === 'REJECT_WEAK' ? 'danger' : (it.auction_status === 'EXECUTABLE' ? 'safe' : 'neutral');
+                            var aTone = (it.auction_status === 'UNFILLABLE_SKIP' || it.auction_status === 'REJECT_WEAK' || it.auction_status === 'INVALIDATED' || it.auction_status === 'PREMARKET_EXCLUDED') ? 'danger' : (it.auction_status === 'EXECUTABLE' ? 'safe' : 'neutral');
                             var qSub = it.quote_is_live ? (' <span style="font-size:10px;color:#2563eb">[实时 ' + esc(String(it.live_snapshot_at || '').slice(11, 16)) + ']</span>') : ' <span style="font-size:10px;color:#94a3b8">[选股日收]</span>';
                             var cfInline = it.capital_flow_breakdown && it.capital_flow_breakdown.available
                                 ? ('<div style="font-size:10.5px;margin-top:2px;color:' + (Number(it.capital_flow_breakdown.main_net) > 0 ? '#dc2626' : '#16a34a') + '"><b>' + esc(it.capital_flow_breakdown.main_label) + '</b> <span style="color:#64748b">(' + esc(it.capital_flow_breakdown.detail_label) + ')</span></div>')
@@ -517,12 +523,15 @@
         var mt20 = mk.market_trend_20d || {};
         var verVer = data.verified_strategy_version || '';
         var radar = data.mainline_radar || {};
-        var fc = data.flow_coverage || {};
+        var fcVal = data.flow_coverage;
+        var fcText = (typeof fcVal === 'number')
+            ? (' · 资金流覆盖 ' + esc(fcVal) + ' 只')
+            : (fcVal && fcVal.flow_rows ? (' · 资金流覆盖 ' + esc(fcVal.flow_rows) + (fcVal.kline_rows ? '/' + esc(fcVal.kline_rows) : '') + ' 只') : '');
         var verBox = verVer
             ? '<div style="margin:0 0 10px;padding:8px 10px;border-radius:8px;font-size:12px;background:#f0fdfa;border:1px solid #99f6e4;color:#115e59">' +
               '<div style="font-weight:700;margin-bottom:3px">🔒 规则已固定 · ' + esc(verVer) + '（纯A股双钱包 · 10万分两份钱 · 自动调权已冻结）</div>' +
               '<div>主策略钱包 5万(冰点主战/里应外合·最多4只) ＋ 手感仓 2万(站上20日线·最多2只) ＋ 3万保命现金' +
-              (fc.flow_rows ? ' · 资金流覆盖 ' + esc(fc.flow_rows) + '/' + esc(fc.kline_rows) + ' 只' : '') + '</div>' +
+              fcText + '</div>' +
               (radar.label ? '<div style="margin-top:4px;color:#475569">📡 抱团主线雷达（仅观察不给买点）：' + esc(radar.label) + '</div>' : '') +
               '</div>'
             : '';
@@ -690,7 +699,8 @@
                 '<th style="' + thStyle + '">建仓日</th><th style="' + thStyle + '">风格 / 赛道</th><th style="' + thStyle + '">模拟标的</th><th style="' + thStyle + '">买入 / 现价</th><th style="' + thStyle + '">浮盈</th><th style="' + thStyle + '">止损 / 止盈</th><th style="' + thStyle + '">仓位</th>' +
                 '</tr></thead><tbody>' +
                 uplOpen.map(function (p) {
-                    return '<tr><td style="' + tdStyle + '">' + esc(p.entry_date) + '</td><td style="' + tdStyle + '">' + styleBucketTag(p) + ' <span style="font-size:11px;color:#475569">' + esc(p.lane_name || p.lane) + '</span></td><td style="' + tdStyle + '">' + stockLink(p.stock_code, p.stock_name) + '</td><td style="' + tdStyle + '">' + fmtNum(p.entry_price) + ' / ' + fmtNum(p.latest_price) + '</td><td style="' + tdStyle + '">' + fmtPct(p.unrealized_pnl_pct) + '</td><td style="' + tdStyle + '">' + fmtNum(p.hard_stop) + ' / ' + fmtNum(p.take_profit_1) + '</td><td style="' + tdStyle + '">' + fmtNum(p.weight_pct, 1) + '%</td></tr>';
+                    var tpDisp = p.sell_date ? ('计划卖 ' + esc(String(p.sell_date).slice(5))) : fmtNum(p.take_profit_1);
+                    return '<tr><td style="' + tdStyle + '">' + esc(p.entry_date) + '</td><td style="' + tdStyle + '">' + styleBucketTag(p) + ' <span style="font-size:11px;color:#475569">' + esc(p.lane_name || p.lane) + '</span></td><td style="' + tdStyle + '">' + stockLink(p.stock_code, p.stock_name) + '</td><td style="' + tdStyle + '">' + fmtNum(p.entry_price) + ' / ' + fmtNum(p.latest_price) + '</td><td style="' + tdStyle + '">' + fmtPct(p.unrealized_pnl_pct) + '</td><td style="' + tdStyle + '">' + fmtNum(p.hard_stop) + ' / ' + tpDisp + '</td><td style="' + tdStyle + '">' + fmtNum(p.weight_pct, 1) + '%</td></tr>';
                 }).join('') + '</tbody></table></div>' : '<div style="font-size:12px;color:#475569;margin-bottom:10px">当前模拟空仓等待（18:15 盘后仅盯市/平仓，次日 09:26 竞价确认后按实时价统一建仓）。</div>') +
             (uplClosed.length ? '<div style="font-size:11.5px;color:#475569;margin-bottom:8px">最近模拟平仓：' + uplClosed.slice(0, 4).map(function (c) { return esc(c.stock_code + ' ' + c.stock_name) + '(' + esc(c.exit_reason) + ' ' + fmtPct(c.net_ret_pct) + ')'; }).join(' · ') + '</div>' : '') +
             '<div style="border-top:1px solid #e2e8f0;padding-top:10px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">' +
@@ -794,8 +804,10 @@
                 });
             });
         }
-        container.addEventListener('click', function (ev) {
-            var diagEl = ev.target && ev.target.closest ? ev.target.closest('[data-sc-diag]') : null;
+        if (!container.__scClickBound) {
+            container.__scClickBound = true;
+            container.addEventListener('click', function (ev) {
+                var diagEl = ev.target && ev.target.closest ? ev.target.closest('[data-sc-diag]') : null;
             if (diagEl) {
                 runDiagnosis(diagEl.getAttribute('data-sc-diag'), container);
                 var box = container.querySelector('#scDiagForm');
@@ -824,7 +836,8 @@
                     global.openStockDetail(kCode);
                 }
             }
-        });
+            });
+        }
     }
 
     function renderBacktestCardHtml(bt) {

@@ -21,7 +21,7 @@ def get_engine() -> Engine:
             if _ENGINE is None:
                 url = get_mysql_url(required=True)
                 pool = get_api_mysql_pool_config()
-                socket_timeout = get_mysql_socket_timeout_seconds()
+                socket_timeout = min(60, max(5, int(get_mysql_socket_timeout_seconds())))
                 _ENGINE = create_pooled_engine(
                     url,
                     pool_config=pool,

@@ -235,11 +235,22 @@ def _amount_json_from_text(text: str) -> list[Any]:
 
 
 def _eval_factor_data(res_text: str) -> Any:
-    """东财式 hfq/qfq.js 返回 var xxx=({\"data\":...});"""
-    blob = res_text.split("=", 1)[1].split("\n", 1)[0].strip().rstrip(";")
-    if blob.endswith(";"):
-        blob = blob[:-1]
-    return eval(blob, {"__builtins__": {}}, {})  # noqa: S307
+    """东财式 hfq/qfq.js 返回 var xxx=({\"data\":...}); 安全解析（禁止 eval）。"""
+    import ast
+    import re
+
+    blob = res_text.split("=", 1)[1].split("\n", 1)[0].strip().rstrip(";").strip()
+    if blob.startswith("(") and blob.endswith(")"):
+        blob = blob[1:-1].strip()
+    try:
+        return json.loads(blob)
+    except json.JSONDecodeError:
+        # Normalize unquoted JS object keys (e.g. {data:{...}}) before safe parsing
+        normalized = re.sub(r'([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*:)', r'\1"\2"\3', blob)
+        try:
+            return json.loads(normalized)
+        except json.JSONDecodeError:
+            return ast.literal_eval(normalized)
 
 
 def fetch_sina_a_daily_kline(

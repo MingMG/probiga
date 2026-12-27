@@ -300,7 +300,7 @@ def _evaluate_human_vs_pool(
     code_lane: dict[str, str] = {}
     for d in sorted(pool_by_date.keys())[-30:]:
         pdoc = pool_by_date.get(d) or {}
-        pc = pdoc.get("post_close") or pdoc
+        pc = (pdoc.get("editions") or {}).get("post_close") or pdoc.get("post_close") or pdoc
         for it in (pc.get("flat_items") or []):
             c = str(it.get("stock_code") or "").zfill(6)
             if c:
@@ -411,7 +411,9 @@ def evaluate_and_evolve_daily(
                     if k in state["lane_summary"] and state["lane_summary"][k].get("weight") != 1.0:
                         state["lane_summary"][k]["weight"] = 1.0
                         changed = True
-            for tag in (state.get("pitfall_tags") or []):
+            raw_pt = state.get("pitfall_tags")
+            pt_iter = raw_pt.values() if isinstance(raw_pt, dict) else (raw_pt or [])
+            for tag in pt_iter:
                 if isinstance(tag, dict) and float(tag.get("score_penalty") or 0.0) != 0.0:
                     tag["score_penalty"] = 0.0
                     changed = True
@@ -435,7 +437,7 @@ def evaluate_and_evolve_daily(
 
     if prev_td:
         prev_pool_entry = pool_by_date.get(prev_td) or {}
-        prev_pc = prev_pool_entry.get("post_close") or prev_pool_entry
+        prev_pc = (prev_pool_entry.get("editions") or {}).get("post_close") or prev_pool_entry.get("post_close") or prev_pool_entry
         prev_items = list(prev_pc.get("flat_items") or [])
         codes = [str(x.get("stock_code") or "").zfill(6) for x in prev_items if x.get("stock_code")]
         today_bars = _fetch_kline_bars_for_date(engine, codes, td)
@@ -855,18 +857,17 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
     kicks_doc = _kv_read(engine, LIVING_POOL_KICKS_KEY) or {}
     kicks: dict[str, Any] = dict(kicks_doc.get("kicks") or {})
 
-    # Locate previous pool date (for 连续跟踪 & broken-stop auto-exits); never leak pre-upgrade deleted-strategy picks
+    # Locate previous pool date (for 连续跟踪 & broken-stop auto-exits); never leak pre-upgrade or expired 2-day picks
     prior_dates = [d for d in sorted(pool_by_date.keys()) if d < td]
     prev_td = prior_dates[-1] if prior_dates else ""
     prev_pool_items: dict[str, dict[str, Any]] = {}
-    if prev_td:
+    if prev_td and not cur_ver:
         p_entry = pool_by_date.get(prev_td) or {}
-        p_pc = p_entry.get("post_close") or p_entry
-        if not cur_ver or str(p_pc.get("verified_strategy_version") or "") == cur_ver:
-            for it in (p_pc.get("flat_items") or []):
-                c = str(it.get("stock_code") or "").zfill(6)
-                if c:
-                    prev_pool_items[c] = dict(it)
+        p_pc = (p_entry.get("editions") or {}).get("post_close") or p_entry.get("post_close") or p_entry
+        for it in (p_pc.get("flat_items") or []):
+            c = str(it.get("stock_code") or "").zfill(6)
+            if c:
+                prev_pool_items[c] = dict(it)
 
     # Accurate trading-day counter helper
     def _calc_days_in_pool(start_dt: str | None) -> int:
@@ -923,7 +924,7 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
     recent_pool_dates = [d for d in sorted(pool_by_date.keys()) if d <= td][-10:]
     for d in recent_pool_dates:
         p_entry = pool_by_date.get(d) or {}
-        p_pc = p_entry.get("post_close") or p_entry
+        p_pc = (p_entry.get("editions") or {}).get("post_close") or p_entry.get("post_close") or p_entry
         for it in (p_pc.get("flat_items") or []):
             c = str(it.get("stock_code") or "").zfill(6)
             if c and c not in first_seen:
@@ -956,7 +957,7 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
                     """
                     SELECT stock_code, short_name, shares, cost_price, position_date
                     FROM st_user_portfolio
-                    WHERE shares > 0
+                    WHERE shares > 0 AND COALESCE(is_holding, 1) = 1
                     """
                 )
             ).mappings().all()

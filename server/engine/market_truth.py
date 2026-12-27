@@ -454,9 +454,9 @@ def build_candidate_window_labels(
     if st == "AUCTION_CONFIRMED" or ed == "auction":
         ts_lbl = _fmt_mmdd_hm(auction_confirmed_at or observed_at, app_td or close_td, "09:26")
         selected_window_label = f"{ts_lbl} 竞价确认"
-    elif ed == "premarket" or pm_adj == "ADDED_CATALYST":
+    elif ed == "premarket" or pm_adj in {"ADDED_CATALYST", "ADDED_RESONANCE"}:
         ts_lbl = _fmt_mmdd_hm(data_cutoff_at or observed_at, app_td or close_td, "08:30")
-        selected_window_label = f"{ts_lbl} {'盘前增补' if pm_adj == 'ADDED_CATALYST' else '盘前刷新'}"
+        selected_window_label = f"{ts_lbl} {'盘前增补' if pm_adj in {'ADDED_CATALYST', 'ADDED_RESONANCE'} else '盘前刷新'}"
     else:
         ts_lbl = _fmt_mmdd_hm(observed_at or data_cutoff_at, close_td, "15:00")
         selected_window_label = f"{ts_lbl} 盘后选出"
@@ -528,7 +528,7 @@ def enrich_candidates_live_news_and_badges(
     for it in valid_items:
         code = str(it.get("stock_code") or "").strip().zfill(6)
         pm_adj = str(it.get("premarket_adjustment") or "").strip().upper()
-        if pm_adj == "ADDED_CATALYST":
+        if pm_adj in {"ADDED_CATALYST", "ADDED_RESONANCE"}:
             it["is_intraday_new"] = True
             it["new_badge_label"] = "🆕 盘前新增"
         elif pm_adj == "ADDED_INTRADAY" or bool(it.get("is_intraday_new")):
@@ -1265,13 +1265,20 @@ def apply_effective_caps_to_execution_plan(
     ep = dict(execution_plan or {})
     eff_pos = int(effective_caps.get("effective_position_cap_pct") or 0)
     eff_single = int(effective_caps.get("effective_single_cap_pct") or 0)
-    probe_pct = float(effective_caps.get("probe_tranche_pct") or 0.0)
-    add_pct = float(effective_caps.get("add_tranche_pct") or 0.0)
     bind_lbl = str(effective_caps.get("binding_label") or "")
     ep["effective_position_cap_pct"] = eff_pos
     ep["effective_single_cap_pct"] = eff_single
     ep["cap_binding_source"] = str(effective_caps.get("binding_source") or "action_policy")
     ep["cap_binding_label"] = bind_lbl
+    # Verified 2-day dual-wallet picks buy once at 09:26 open with zero T+1 add-on; never overwrite with old 50%+50% rule
+    if ep.get("sell_rule") or "一次买足" in str(ep.get("add_tranche_rule") or ""):
+        ep["add_tranche_pct"] = 0.0
+        if eff_single <= 0:
+            ep["probe_tranche_pct"] = 0.0
+            ep["add_tranche_rule"] = f"当前生效上限 0%（{bind_lbl or '空仓/只观察'}），暂不开新仓"
+        return ep
+    probe_pct = float(effective_caps.get("probe_tranche_pct") or 0.0)
+    add_pct = float(effective_caps.get("add_tranche_pct") or 0.0)
     ep["probe_tranche_pct"] = probe_pct
     ep["add_tranche_pct"] = add_pct
     if eff_single <= 0:
@@ -1291,11 +1298,12 @@ UNIFIED_VERSION_KEYS: tuple[str, ...] = (
     "_market_truth_daily",
     "_gj_qmt_snapshot",
     "_gj_qmt_orders",
+    "_unified_four_lane_paper_ledger",
 )
 
 
 def read_unified_db_version(engine: Engine) -> str:
-    """Ultra-light DB version stamp across unified state keys to keep multi-worker caches in sync."""
+    """Ultra-light DB version stamp across unified state keys & user portfolio to keep caches in sync."""
     try:
         with engine.connect() as conn:
             rows = conn.execute(
@@ -1305,13 +1313,28 @@ def read_unified_db_version(engine: Engine) -> str:
                     "FROM st_strategy_center_config "
                     "WHERE strategy_key IN ("
                     "'_daily_action_pool','_daily_playbook_history','_market_truth_daily',"
-                    "'_gj_qmt_snapshot','_gj_qmt_orders') "
+                    "'_gj_qmt_snapshot','_gj_qmt_orders','_unified_four_lane_paper_ledger') "
                     "ORDER BY strategy_key"
                 )
             ).fetchall()
-        if not rows:
+            pf_stamp = ""
+            try:
+                pf = conn.execute(
+                    text(
+                        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_holding=1 THEN shares ELSE 0 END), 0), "
+                        "COALESCE(MAX(etl_sync_at), '') FROM st_user_portfolio"
+                    )
+                ).first()
+                if pf:
+                    pf_stamp = f"pf:{pf[0]}:{pf[1]}:{pf[2]}"
+            except Exception:
+                pf_stamp = ""
+        if not rows and not pf_stamp:
             return ""
-        return "|".join(f"{r[0]}:{r[1]}:{r[2]}:{r[3]}" for r in rows)
+        parts = [f"{r[0]}:{r[1]}:{r[2]}:{r[3]}" for r in rows]
+        if pf_stamp:
+            parts.append(pf_stamp)
+        return "|".join(parts)
     except Exception:
         return ""
 
@@ -2574,11 +2597,12 @@ def compute_eastmoney_mainlines(
     return top3, summary
 
 
-def _load_external_gate_summary(engine: Engine) -> dict[str, Any]:
+def _load_external_gate_summary(engine: Engine, *, trade_date: str | None = None) -> dict[str, Any]:
     try:
         from server.engine.solo_risk_guard import evaluate_external_market_gate
+        cutoff = f"{str(trade_date)[:10]} 23:59:59" if trade_date else None
         with engine.connect() as conn:
-            ext = evaluate_external_market_gate(conn)
+            ext = evaluate_external_market_gate(conn, as_of_cutoff=cutoff)
         items = list(ext.get("items") or [])
         worst_chg = None
         worst_name = ""
@@ -2859,7 +2883,7 @@ def build_market_truth_snapshot(
         rotation_chaos=bool(style_switch_facts.get("rotation_chaos")),
     )
     sentiment = classify_sentiment_cycle(metrics, previous_truth=previous_truth, mainline_count=len(mainlines))
-    ext_gate = _load_external_gate_summary(engine)
+    ext_gate = _load_external_gate_summary(engine, trade_date=td)
     decision = derive_unified_market_decision(
         metrics,
         sentiment=sentiment,

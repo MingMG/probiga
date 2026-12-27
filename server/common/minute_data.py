@@ -15,11 +15,12 @@ from typing import Any
 from sqlalchemy.engine import Engine
 
 from server.common.batch_db import quote_identifier
-from server.common.config import get_minute_mysql_pool_config, get_minute_mysql_url, get_settings
+from server.common.config import get_minute_mysql_pool_config, get_minute_mysql_url, get_mysql_url, get_settings
 from server.common.engine_factory import create_pooled_engine
 from server.common.sql_reader import read_sql_rows
 
 _MINUTE_ENGINE: Engine | None = None
+_MINUTE_ENGINE_IS_SHARED = False
 _MINUTE_ENGINE_LOCK = threading.Lock()
 
 CAPITAL_FLOW_TABLES = {
@@ -30,26 +31,33 @@ _TABLE_REF_RE = re.compile(r"\b(?:FROM|JOIN)\s+`?([A-Za-z0-9_]+)`?", re.IGNORECA
 
 
 def get_minute_engine() -> Engine:
-    """Return the engine used for stock-minute reads."""
-    global _MINUTE_ENGINE
+    """Return the engine used for stock-minute reads (reuses primary pool when URLs match)."""
+    global _MINUTE_ENGINE, _MINUTE_ENGINE_IS_SHARED
     if _MINUTE_ENGINE is None:
         with _MINUTE_ENGINE_LOCK:
             if _MINUTE_ENGINE is None:
-                pool = get_minute_mysql_pool_config()
-                _MINUTE_ENGINE = create_pooled_engine(
-                    get_minute_mysql_url(),
-                    pool_config=pool,
-                )
+                m_url = get_minute_mysql_url()
+                primary_url = get_mysql_url(required=False)
+                if primary_url and m_url == primary_url:
+                    from server.api.routers._engine import get_engine
+                    _MINUTE_ENGINE = get_engine()
+                    _MINUTE_ENGINE_IS_SHARED = True
+                else:
+                    pool = get_minute_mysql_pool_config()
+                    _MINUTE_ENGINE = create_pooled_engine(m_url, pool_config=pool)
+                    _MINUTE_ENGINE_IS_SHARED = False
     return _MINUTE_ENGINE
 
 
 def dispose_minute_engine() -> None:
     """Dispose the shared minute-data engine if it has been initialized."""
-    global _MINUTE_ENGINE
+    global _MINUTE_ENGINE, _MINUTE_ENGINE_IS_SHARED
     with _MINUTE_ENGINE_LOCK:
         engine = _MINUTE_ENGINE
+        is_shared = _MINUTE_ENGINE_IS_SHARED
         _MINUTE_ENGINE = None
-        if engine is not None:
+        _MINUTE_ENGINE_IS_SHARED = False
+        if engine is not None and not is_shared:
             engine.dispose()
 
 

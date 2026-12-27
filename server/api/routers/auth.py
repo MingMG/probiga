@@ -19,6 +19,7 @@ from server.api.admin_auth import (
     admin_auth_status,
     is_request_authenticated,
     issue_operator_session_cookie_value,
+    revoke_all_operator_sessions,
 )
 from server.common.config import get_account_auth_config, get_admin_auth_config
 
@@ -76,7 +77,10 @@ def _login_lockout_remaining(ip: str, now: float) -> float:
 
 
 def _record_login_failure(ip: str, now: float) -> None:
-    cutoff = now - _LOGIN_FAIL_WINDOW_SECONDS
+    auth_cfg = get_account_auth_config()
+    max_fail = max(3, int(auth_cfg.get("max_failures") or _LOGIN_MAX_FAILURES))
+    lock_sec = max(60.0, float(auth_cfg.get("lock_minutes") or (_LOGIN_LOCKOUT_SECONDS / 60.0)) * 60.0)
+    cutoff = now - max(lock_sec, _LOGIN_FAIL_WINDOW_SECONDS)
     with _login_rate_lock:
         bucket = _login_failures.get(ip)
         if bucket is None:
@@ -88,8 +92,8 @@ def _record_login_failure(ip: str, now: float) -> None:
         _login_failures.move_to_end(ip)
         while len(_login_failures) > _LOGIN_TRACKED_IPS_MAX:
             _login_failures.popitem(last=False)
-        if len(bucket) >= _LOGIN_MAX_FAILURES:
-            _login_lockouts[ip] = now + _LOGIN_LOCKOUT_SECONDS
+        if len(bucket) >= max_fail:
+            _login_lockouts[ip] = now + lock_sec
             _login_lockouts.move_to_end(ip)
             while len(_login_lockouts) > _LOGIN_TRACKED_IPS_MAX:
                 _login_lockouts.popitem(last=False)
@@ -157,8 +161,12 @@ def _session_response(request: Request, expected_token: str) -> JSONResponse:
 def auth_status(request: Request):
     status = admin_auth_status()
     authenticated = is_request_authenticated(request)
-    operator = status["operator"]
+    operator = status["operator"] if authenticated else None
     session_hours = int(get_account_auth_config().get("session_hours") or 24) if status["enabled"] else 0
+    public_status = dict(status)
+    if not authenticated:
+        public_status["operator"] = None
+        public_status["accepted_credentials"] = []
     return {
         "status": "ok",
         "authenticated": authenticated,
@@ -166,8 +174,8 @@ def auth_status(request: Request):
         "user_initialized": True,
         "user_count": 1,
         "session_hours": session_hours,
-        "user": operator if authenticated else None,
-        **status,
+        "user": operator,
+        **public_status,
     }
 
 
@@ -252,6 +260,8 @@ def refresh(request: Request):
 
 @router.post("/logout")
 def logout(request: Request):
+    if is_request_authenticated(request):
+        revoke_all_operator_sessions()
     response = JSONResponse(
         status_code=200,
         content={"status": "ok", "authenticated": False},

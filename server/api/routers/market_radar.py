@@ -68,8 +68,9 @@ def _sync_radar_if_stale(engine: Any) -> None:
                 needs_refresh = True
         if needs_refresh:
             get_shared_radar_engine(engine).scan_once()
-    except Exception:
-        pass
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).warning("market_radar auto-sync failed: %s", exc)
     finally:
         _SYNC_LOCK.release()
 
@@ -356,7 +357,6 @@ def _attach_sector_relation_members(
 def radar_status() -> dict[str, Any]:
     engine = get_engine()
     ensure_radar_tables(engine)
-    _sync_radar_if_stale(engine)
     rows = _read_rows(
         engine,
         f"""
@@ -460,7 +460,6 @@ def radar_stocks(
 ) -> dict[str, Any]:
     engine = get_engine()
     ensure_radar_tables(engine)
-    _sync_radar_if_stale(engine)
     where = "WHERE 1=1"
     relation_index = _load_relation_index(engine)
     if not _scope_available(scope, relation_index):
@@ -517,7 +516,6 @@ def radar_sectors(
 ) -> dict[str, Any]:
     engine = get_engine()
     ensure_radar_tables(engine)
-    _sync_radar_if_stale(engine)
     where = "WHERE 1=1"
     relation_index = _load_relation_index(engine)
     if not _scope_available(scope, relation_index):

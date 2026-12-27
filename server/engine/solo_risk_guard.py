@@ -10,9 +10,16 @@ from __future__ import annotations
 from collections.abc import Mapping
 from datetime import date, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import numpy as np
 from sqlalchemy import text
+
+_SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+def _now_shanghai_str() -> str:
+    return datetime.now(_SHANGHAI).strftime("%Y-%m-%d %H:%M:%S")
 
 LANDMINE_KEYWORDS: tuple[str, ...] = (
     "减持",
@@ -52,12 +59,21 @@ def _sf(v: Any, nd: int = 2) -> float | None:
         return None
 
 
-def evaluate_external_market_gate(conn) -> dict[str, Any]:
+def evaluate_external_market_gate(conn, *, as_of_cutoff: str | None = None) -> dict[str, Any]:
     """09:15 overnight external market gate (A50, Nasdaq, Hang Seng, USD/CNH, VIX)."""
     try:
-        snap_id = conn.execute(
-            text("SELECT snapshot_id FROM st_external_market_context ORDER BY id DESC LIMIT 1")
-        ).scalar()
+        if as_of_cutoff:
+            snap_id = conn.execute(
+                text(
+                    "SELECT snapshot_id FROM st_external_market_context "
+                    "WHERE captured_at <= :cut ORDER BY id DESC LIMIT 1"
+                ),
+                {"cut": str(as_of_cutoff)[:19]},
+            ).scalar()
+        else:
+            snap_id = conn.execute(
+                text("SELECT snapshot_id FROM st_external_market_context ORDER BY id DESC LIMIT 1")
+            ).scalar()
     except Exception:
         snap_id = None
     if not snap_id:
@@ -192,7 +208,7 @@ def evaluate_sector_crowding(conn, td: str, leading_industries: list[str]) -> di
                 """
                 SELECT trade_date, SUM(amount) AS mkt_amt
                 FROM sm_stock_kline
-                WHERE trade_date BETWEEN :s AND :d
+                WHERE k_type = 1 AND adjust_type = 0 AND trade_date BETWEEN :s AND :d
                 GROUP BY trade_date
                 """
             ),
@@ -217,7 +233,7 @@ def evaluate_sector_crowding(conn, td: str, leading_industries: list[str]) -> di
                 f"""
                 SELECT trade_date, stock_code, amount
                 FROM sm_stock_kline
-                WHERE stock_code IN ({c_ph}) AND trade_date BETWEEN :s AND :d
+                WHERE k_type = 1 AND adjust_type = 0 AND stock_code IN ({c_ph}) AND trade_date BETWEEN :s AND :d
                 """
             ),
             {"s": start_16d, "d": td, **{f"sc{i}": c for i, c in enumerate(c_list)}},
@@ -302,8 +318,9 @@ def screen_landmines(
                     if len(lst) < 2 and reason not in lst:
                         lst.append(reason)
                     break
-    except Exception:
-        pass
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).warning("screen_landmines notice query failed: %s", exc)
 
     if snap_flow_map:
         for c, (net_yi, turn_pct) in snap_flow_map.items():
@@ -408,7 +425,7 @@ def evaluate_premarket_health(conn, td: str) -> dict[str, Any]:
         overall, tone, label = "RED", "danger", "🔴 核心行情异常 · 暂停开新仓"
 
     return {
-        "checked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "checked_at": _now_shanghai_str(),
         "overall": overall,
         "tone": tone,
         "label": label,
@@ -560,7 +577,7 @@ def sync_unified_paper_ledger(
         else td
     )
 
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = _now_shanghai_str()
     eff_pos_cap = max(0, min(100, int(effective_caps.get("effective_position_cap_pct") or 0)))
     eff_single_cap = max(0, min(100, int(effective_caps.get("effective_single_cap_pct") or 0)))
     no_trade = bool((market_truth.get("no_trade_gate") or {}).get("no_trade"))
@@ -846,9 +863,12 @@ def sync_unified_paper_ledger(
 
         if mode == "auction" and candidates and not opened_today:
             if is_verified_pool:
-                # Physically isolated dual-wallet execution: main (50%/4) and routine (20%/2) never steal slots!
+                # Physically isolated dual-wallet execution: main (50%/4) and routine (20%/2) never steal slots,
+                # while still obeying an explicit cool-off / no-trade ceiling when effective_position_cap_pct throttles exposure.
                 half_fee = UNIFIED_PAPER_FRICTION_PCT / 2.0 / 100.0
                 for w_key in ("main", "routine"):
+                    if no_trade or eff_pos_cap <= 0:
+                        break
                     w_meta = WALLETS[w_key]
                     w_cap_yuan = total_eq_now * (float(w_meta["cap_pct"]) / 100.0)
                     w_slots = int(w_meta["slots"])
@@ -881,7 +901,8 @@ def sync_unified_paper_ledger(
                         px = float(it.get("auction_open") or it.get("live_price") or 0.0)
                         if px <= 0:
                             continue
-                        avail_w = min(cash / (1.0 + half_fee), max(0.0, w_cap_yuan - w_used_yuan))
+                        avail_total = max(0.0, max_invested_yuan - cur_invested_yuan)
+                        avail_w = min(cash / (1.0 + half_fee), max(0.0, w_cap_yuan - w_used_yuan), avail_total)
                         target_alloc = min(avail_w, slot_budget)
                         lots = int(target_alloc // (px * 100.0))
                         if lots <= 0:
@@ -895,6 +916,7 @@ def sync_unified_paper_ledger(
                         stop_px = round(px * float(w_meta["stop_ratio"]), 4)
                         cash = round(cash - cost_with_fee, 2)
                         w_used_yuan += gross_cost
+                        cur_invested_yuan += gross_cost
                         w_cnt += 1
                         if ind:
                             w_ind_used[ind] = w_ind_used.get(ind, 0) + 1
@@ -1073,7 +1095,7 @@ def record_shadow_snapshot(engine, cockpit_payload: dict[str, Any]) -> dict[str,
         ("TRACK_B_ALL_WEATHER", x) for x in (pb.get("pullbacks") or [])[:3]
     ]
     recorded = 0
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = _now_shanghai_str()
     with engine.begin() as conn:
         rows = list(_kv_get(conn, KEY_SHADOW_LEDGER, []) or [])
         existing = {(str(r.get("trade_date")), str(r.get("track")), str(r.get("stock_code"))) for r in rows}
@@ -1133,7 +1155,7 @@ def get_shadow_and_deviation_summary(conn, td: str, actual_holding_codes: set[st
     latest_px = {
         str(r["stock_code"]): float(r["close"])
         for r in conn.execute(
-            text(f"SELECT stock_code, close FROM sm_stock_kline WHERE trade_date = :d AND stock_code IN ({ph})"),
+            text(f"SELECT stock_code, close FROM sm_stock_kline WHERE k_type = 1 AND adjust_type = 0 AND trade_date = :d AND stock_code IN ({ph})"),
             {"d": td, **{f"sc{i}": c for i, c in enumerate(codes)}},
         ).mappings().all()
     }
@@ -1181,61 +1203,3 @@ def get_shadow_and_deviation_summary(conn, td: str, actual_holding_codes: set[st
             "summary": f"影子信号已跟单 {followed} 只 · 未跟单 {missed} 只 · 计划外持仓 {len(unplanned)} 只" + (f" ({','.join(unplanned[:4])})" if unplanned else ""),
         },
     }
-
-
-def format_window_wecom_message(cockpit: dict[str, Any], window: str) -> str:
-    """Format concise, actionable WeCom markdown for each of the 4 solo-trader time windows."""
-    td = cockpit.get("trade_date") or ""
-    mk = cockpit.get("market") or {}
-    ext = cockpit.get("external_gate") or {}
-    gov = cockpit.get("drawdown_governor") or {}
-    hlth = cockpit.get("premarket_health") or {}
-    hg = cockpit.get("holdings_guard") or {}
-    pb = cockpit.get("playbooks") or {}
-    win = (window or "review").strip().lower()
-
-    if win == "premarket":
-        lines = [
-            f"### 🌅 ProBigA 09:10 战前体检（{td}）",
-            f"- 系统状态：**{hlth.get('label', '—')}**",
-            f"- 外盘门禁：**{ext.get('label', '—')}**（{ext.get('advice', '')}）",
-            f"- 账户回撤：**{gov.get('label', '—')}**",
-            f"- 今日仓位上限：**≤ {mk.get('position_cap_pct', 0)}%**（{mk.get('cycle', '')}）",
-        ]
-        return "\n".join(lines)
-
-    if win == "auction":
-        greens = [
-            x for x in (pb.get("dragons") or []) + (pb.get("pullbacks") or [])
-            if (x.get("auction_light") or {}).get("code") == "GREEN"
-        ]
-        lines = [
-            f"### 🚦 ProBigA 09:26 竞价红绿灯（{td}）",
-            f"- 外盘门禁：{ext.get('label', '—')}｜总仓上限 ≤ {mk.get('position_cap_pct', 0)}%",
-            f"- 🟢 竞价绿灯可关注：**{len(greens)}** 只",
-        ]
-        for x in greens[:5]:
-            pos = (x.get("atr_sizing") or {}).get("rec_pos_pct", "—")
-            lines.append(f"- **{x['stock_code']} {x['stock_name']}**｜建议仓位 ≤{pos}%｜{x.get('trigger', '')}")
-        if not greens:
-            lines.append("- 今日无竞价绿灯达标标的，严守空仓/观望纪律。")
-        return "\n".join(lines)
-
-    if win in ("intraday", "close"):
-        title = "🚨 盘中持仓止损秒预警" if win == "intraday" else "🔔 14:45 尾盘纪律确认"
-        alerts = [h for h in (hg.get("items") or []) if h.get("severity") == "danger"]
-        lines = [f"### {title}（{td}）", f"- 当前持仓 {hg.get('count', 0)} 只 · 危险预警 **{len(alerts)}** 只"]
-        for h in alerts:
-            lines.append(f"- **{h['stock_code']} {h['stock_name']}** {h.get('label', '')}：{h.get('action', '')}")
-        if not alerts:
-            lines.append("- 🟢 当前全部持仓结构健康，无需违纪乱做T。")
-        return "\n".join(lines)
-
-    # Default: 17:30 review
-    lines = [
-        f"### 📊 ProBigA 17:30 盘后一屏计划（{td}）",
-        f"- 情绪周期：**{mk.get('cycle', '')}**｜风格路由：{mk.get('style_route', '')}｜仓位上限 ≤ {mk.get('position_cap_pct', 0)}%",
-        f"- 统一四赛道：短线/主线 {len(pb.get('dragons') or [])} 只｜波段/主升浪 {len(pb.get('pullbacks') or [])} 只｜排雷拦截：{len(cockpit.get('landmines_blocked') or [])} 只",
-        f"- 持仓体检：监测 {hg.get('count', 0)} 只，危险预警 **{hg.get('alert_count', 0)}** 只",
-    ]
-    return "\n".join(lines)

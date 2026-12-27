@@ -13,13 +13,21 @@ Triple fail-closed safety architecture:
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
+import logging
+import os
 import uuid
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import text
+
+_LOG = logging.getLogger(__name__)
+SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 BROKER_ID = "gj_qmt"
 KEY_CONFIG = "_gj_qmt_config"
@@ -33,9 +41,32 @@ _LAST_SEMI_SCAN_TS = 0.0
 UNIFIED_SIGNAL_AUTO_ORDER_FROZEN = True
 
 
-def _kv_get(conn, key: str, default: Any) -> Any:
+def _now_shanghai() -> datetime:
+    return datetime.now(SHANGHAI).replace(tzinfo=None)
+
+
+def is_live_broker_enabled() -> bool:
+    """Explicit server-side env kill switch; defaults to False so live order queueing stays fail-closed."""
+    return str(os.environ.get("PROBIGA_LIVE_BROKER_ENABLED", "0")).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def sign_bridge_payload(payload: dict[str, Any], secret: str) -> str:
+    if not secret:
+        return ""
+    canonical = json.dumps(
+        {k: v for k, v in payload.items() if k != "bridge_signature"},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=_json_default,
+    ).encode("utf-8")
+    return hmac.new(secret.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+
+
+def _kv_get(conn, key: str, default: Any, *, for_update: bool = False) -> Any:
+    suffix = " FOR UPDATE" if (for_update and getattr(conn.dialect, "name", "") != "sqlite") else ""
     row = conn.execute(
-        text("SELECT config_json FROM st_strategy_center_config WHERE strategy_key = :k"),
+        text(f"SELECT config_json FROM st_strategy_center_config WHERE strategy_key = :k{suffix}"),
         {"k": key},
     ).scalar()
     if not row:
@@ -56,7 +87,7 @@ def _json_default(obj: Any) -> Any:
 
 def _kv_set(conn, key: str, value: Any, updated_by: str = "gj_live_broker") -> None:
     payload = json.dumps(value, ensure_ascii=False, default=_json_default)
-    now_dt = datetime.now().replace(microsecond=0)
+    now_dt = _now_shanghai().replace(microsecond=0)
     exists = conn.execute(
         text("SELECT 1 FROM st_strategy_center_config WHERE strategy_key = :k LIMIT 1"),
         {"k": key},
@@ -140,6 +171,8 @@ def evaluate_order_risk_gate(
             reasons.append(
                 f"实盘回撤 {current_drawdown_pct:.2f}% 已触及熔断线 {max_daily_loss_pct:.2f}%，禁止新开买仓（仅允许卖出）"
             )
+    elif est_amount > max(max_single_order_yuan * 5.0, 200000.0):
+        reasons.append(f"卖出委托金额 ¥{est_amount:,.0f} 超过安全校验上限")
     if has_recent_duplicate:
         reasons.append("30秒内存在相同标的与方向委托，已触发防重复下单拦截")
     return (len(reasons) == 0), reasons
@@ -219,18 +252,22 @@ def update_live_broker_switch(
     max_daily_buy_yuan: float | None = None,
     max_daily_loss_pct: float | None = None,
 ) -> dict[str, Any]:
+    if enabled and not is_live_broker_enabled():
+        return {
+            "status": "blocked",
+            "live_switch_enabled": False,
+            "message": "服务器未开启 PROBIGA_LIVE_BROKER_ENABLED=1，实盘总开关保持安全锁定",
+        }
     with engine.begin() as conn:
-        cfg = {**_default_config(), **(_kv_get(conn, KEY_CONFIG, {}) or {})}
+        cfg = {**_default_config(), **(_kv_get(conn, KEY_CONFIG, {}, for_update=True) or {})}
         cfg["live_switch_enabled"] = bool(enabled)
-        if execution_mode is not None:
-            em = str(execution_mode).strip().upper()
-            if em in ("SEMI_AUTO", "FULL_AUTO"):
-                cfg["execution_mode"] = em
-        if max_single_order_yuan is not None and max_single_order_yuan >= 1000:
+        # FULL_AUTO is permanently disabled; real orders always require explicit per-order confirmation
+        cfg["execution_mode"] = "SEMI_AUTO"
+        if max_single_order_yuan is not None and 1000 <= max_single_order_yuan <= 200000:
             cfg["max_single_order_yuan"] = round(float(max_single_order_yuan), 2)
-        if max_daily_buy_yuan is not None and max_daily_buy_yuan >= 1000:
+        if max_daily_buy_yuan is not None and 1000 <= max_daily_buy_yuan <= 500000:
             cfg["max_daily_buy_yuan"] = round(float(max_daily_buy_yuan), 2)
-        if max_daily_loss_pct is not None and 0.5 <= max_daily_loss_pct <= 20.0:
+        if max_daily_loss_pct is not None and 0.5 <= max_daily_loss_pct <= 10.0:
             cfg["max_daily_loss_pct"] = round(float(max_daily_loss_pct), 2)
         _kv_set(conn, KEY_CONFIG, cfg, updated_by="web_switch")
     return get_live_broker_status(engine)
@@ -248,19 +285,33 @@ def submit_semi_auto_order(
     source_track: str = "COCKPIT",
 ) -> dict[str, Any]:
     """Validate against all risk locks and enqueue a semi-auto order ticket for Windows QMT bridge."""
+    if not is_live_broker_enabled():
+        return {
+            "status": "blocked",
+            "accepted": False,
+            "reasons": ["服务器未开启 PROBIGA_LIVE_BROKER_ENABLED=1，禁止实盘下单入队"],
+            "message": "服务器未开启 PROBIGA_LIVE_BROKER_ENABLED=1，禁止实盘下单入队",
+        }
+    if str(price_type or "LIMIT").upper() != "LIMIT":
+        return {
+            "status": "blocked",
+            "accepted": False,
+            "reasons": ["安全风控仅允许 LIMIT 限价单，禁止 LATEST 市价单绕过金额上限"],
+            "message": "安全风控仅允许 LIMIT 限价单，禁止 LATEST 市价单绕过金额上限",
+        }
     code = str(stock_code or "").strip()[:6]
     sd = str(side or "").strip().upper()
     est_amount = round(float(quantity) * float(limit_price), 2)
     order_uid = uuid.uuid4().hex[:24]
-    now = datetime.now()
+    now = _now_shanghai()
     now_str = now.strftime("%Y-%m-%d %H:%M:%S")
     today_str = now.strftime("%Y-%m-%d")
     dup_cutoff = now - timedelta(seconds=30)
 
     with engine.begin() as conn:
-        cfg = {**_default_config(), **(_kv_get(conn, KEY_CONFIG, {}) or {})}
+        cfg = {**_default_config(), **(_kv_get(conn, KEY_CONFIG, {}, for_update=True) or {})}
         snap = _kv_get(conn, KEY_SNAPSHOT, {}) or {}
-        all_orders = list(_kv_get(conn, KEY_ORDERS, []) or [])
+        all_orders = list(_kv_get(conn, KEY_ORDERS, [], for_update=True) or [])
 
         today_buy = sum(
             float(o.get("est_amount") or 0)
@@ -335,12 +386,12 @@ def cancel_queued_order(engine, order_uid: str) -> dict[str, Any]:
     uid = str(order_uid or "").strip()
     cancelled = False
     with engine.begin() as conn:
-        all_orders = list(_kv_get(conn, KEY_ORDERS, []) or [])
+        all_orders = list(_kv_get(conn, KEY_ORDERS, [], for_update=True) or [])
         for o in all_orders:
             if str(o.get("order_uid")) == uid and str(o.get("status")) == "QUEUED":
                 o["status"] = "CANCELLED"
                 o["broker_msg"] = "用户已取消排队委托"
-                o["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                o["updated_at"] = _now_shanghai().strftime("%Y-%m-%d %H:%M:%S")
                 cancelled = True
                 break
         if cancelled:
@@ -365,12 +416,13 @@ def sync_from_bigqmt_bridge(
     bridge_note: str = "",
 ) -> dict[str, Any]:
     """Receive real Guojin Big-QMT account/holdings snapshot and return any QUEUED semi-auto orders."""
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_dt = _now_shanghai()
+    now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
     today_str = now_str[:10]
     mode = "LIVE_ARMED" if str(bridge_mode).upper() == "LIVE_ARMED" else "READONLY_SYNC"
 
     with engine.begin() as conn:
-        prev_snap = _kv_get(conn, KEY_SNAPSHOT, {}) or {}
+        prev_snap = _kv_get(conn, KEY_SNAPSHOT, {}, for_update=True) or {}
         prev_peak = float(prev_snap.get("peak_asset") or 0.0)
         peak = max(prev_peak, float(total_asset or 0.0))
         dd_pct = round(max(0.0, (1.0 - float(total_asset or 0.0) / peak) * 100.0), 2) if peak > 0 else 0.0
@@ -407,7 +459,7 @@ def sync_from_bigqmt_bridge(
             updated_by="bigqmt_bridge",
         )
 
-        cfg = {**_default_config(), **(_kv_get(conn, KEY_CONFIG, {}) or {})}
+        cfg = {**_default_config(), **(_kv_get(conn, KEY_CONFIG, {}, for_update=True) or {})}
         cfg.update({
             "account_mask": str(account_mask or cfg.get("account_mask") or "")[:32],
             "bridge_status": "CONNECTED",
@@ -417,98 +469,22 @@ def sync_from_bigqmt_bridge(
         })
         _kv_set(conn, KEY_CONFIG, cfg, updated_by="bigqmt_bridge")
 
-        all_orders = list(_kv_get(conn, KEY_ORDERS, []) or [])
-
-        # Optional FULL_AUTO execution: ONLY during A-share live trading hours (09:26~14:55 weekdays)
-        # when BOTH Web switch=ON, execution_mode=FULL_AUTO, and Windows bridge=LIVE_ARMED.
-        now_dt = datetime.now()
+        all_orders = list(_kv_get(conn, KEY_ORDERS, [], for_update=True) or [])
         hhmm = now_dt.hour * 100 + now_dt.minute
         in_live_window = (now_dt.weekday() < 5) and ((926 <= hhmm <= 1130) or (1300 <= hhmm <= 1455))
-        if (
-            in_live_window
-            and bool(cfg.get("live_switch_enabled"))
-            and str(cfg.get("execution_mode") or "").upper() == "FULL_AUTO"
-            and mode == "LIVE_ARMED"
-        ):
-            try:
-                from server.engine.solo_cockpit import build_solo_cockpit
+        # FULL_AUTO is permanently disabled: real orders are NEVER enqueued automatically without per-order user confirmation.
+        queued = (
+            [
+                o for o in all_orders
+                if str(o.get("created_at") or "").startswith(today_str) and str(o.get("status")) == "QUEUED"
+            ]
+            if (is_live_broker_enabled() and bool(cfg.get("live_switch_enabled")))
+            else []
+        )
 
-                cockpit = build_solo_cockpit(engine)
-                today_ordered_keys = {
-                    (str(o.get("stock_code")), str(o.get("side") or "").upper())
-                    for o in all_orders
-                    if str(o.get("created_at") or "").startswith(today_str)
-                    and str(o.get("status") or "") in ("QUEUED", "SUBMITTED", "FILLED")
-                }
-                today_buy = sum(
-                    float(o.get("est_amount") or 0)
-                    for o in all_orders
-                    if str(o.get("created_at") or "").startswith(today_str)
-                    and str(o.get("side") or "").upper() == "BUY"
-                    and str(o.get("status") or "") in ("QUEUED", "SUBMITTED", "FILLED")
-                )
-                auto_added = False
-
-                # 1. Auto-SELL: Danger holdings with T+1 sellable shares (can_use_qty > 0)
-                pos_by_code = {p["stock_code"]: p for p in clean_pos}
-                for h in (cockpit.get("holdings_guard") or {}).get("items") or []:
-                    code = str(h.get("stock_code") or "")
-                    p = pos_by_code.get(code)
-                    if h.get("severity") != "danger" or not p or int(p.get("can_use_qty") or 0) <= 0:
-                        continue
-                    if (code, "SELL") in today_ordered_keys:
-                        continue
-                    px = float(h.get("close") or p.get("avg_price") or 0)
-                    qty = int(p["can_use_qty"])
-                    ok, _ = evaluate_order_risk_gate(
-                        live_switch_enabled=True, stock_code=code, side="SELL", quantity=qty, limit_price=px,
-                        max_single_order_yuan=float(cfg.get("max_single_order_yuan") or 20000.0),
-                        max_daily_buy_yuan=float(cfg.get("max_daily_buy_yuan") or 50000.0),
-                        today_buy_yuan=today_buy,
-                        max_daily_loss_pct=float(cfg.get("max_daily_loss_pct") or 2.0),
-                        current_drawdown_pct=dd_pct, has_recent_duplicate=False,
-                    )
-                    if ok:
-                        all_orders.insert(0, {
-                            "order_uid": uuid.uuid4().hex[:24],
-                            "stock_code": code,
-                            "stock_name": str(h.get("stock_name") or code)[:60],
-                            "side": "SELL",
-                            "price_type": "LATEST",
-                            "limit_price": round(px, 3),
-                            "quantity": qty,
-                            "est_amount": round(px * qty, 2),
-                            "source_track": "FULL_AUTO_STOP",
-                            "status": "QUEUED",
-                            "broker_order_id": "",
-                            "broker_msg": f"全自动硬止损入队：{h.get('label', '破位预警')}",
-                            "created_at": now_str,
-                            "updated_at": now_str,
-                        })
-                        today_ordered_keys.add((code, "SELL"))
-                        auto_added = True
-
-                # 2. Auto-BUY: FROZEN by safety redline (new unified signals MUST NOT auto-submit real orders)
-                if not UNIFIED_SIGNAL_AUTO_ORDER_FROZEN and 926 <= hhmm <= 940 and float(cash or 0) >= 1000:
-                    pass
-
-                if auto_added:
-                    _kv_set(conn, KEY_ORDERS, all_orders[:100], updated_by="full_auto_engine")
-            except Exception:
-                pass
-
-        queued = [
-            o for o in all_orders
-            if str(o.get("created_at") or "").startswith(today_str) and str(o.get("status")) == "QUEUED"
-        ]
-
-    # In SEMI_AUTO mode during live trading hours, scan once every 5 min for stop-loss / green-light triggers + WeCom alert
+    # In SEMI_AUTO mode during live trading hours, scan once every 5 min for stop-loss triggers + WeCom alert
     global _LAST_SEMI_SCAN_TS
-    if (
-        in_live_window
-        and bool(cfg.get("live_switch_enabled"))
-        and str(cfg.get("execution_mode") or "SEMI_AUTO").upper() != "FULL_AUTO"
-    ):
+    if in_live_window and bool(cfg.get("live_switch_enabled")):
         import time as _t
 
         now_ts = _t.time()
@@ -516,14 +492,14 @@ def sync_from_bigqmt_bridge(
             _LAST_SEMI_SCAN_TS = now_ts
             try:
                 scan_live_triggers(engine, notify_wecom=True)
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOG.warning("scan_live_triggers periodic scan failed: %s", exc)
 
     return {
         "status": "ok",
         "synced_at": now_str,
-        "live_switch_enabled": bool(cfg.get("live_switch_enabled")),
-        "execution_mode": "FULL_AUTO" if str(cfg.get("execution_mode") or "").upper() == "FULL_AUTO" else "SEMI_AUTO",
+        "live_switch_enabled": bool(cfg.get("live_switch_enabled")) and is_live_broker_enabled(),
+        "execution_mode": "SEMI_AUTO",
         "risk_limits": {
             "max_single_order_yuan": float(cfg.get("max_single_order_yuan") or 20000.0),
             "max_daily_buy_yuan": float(cfg.get("max_daily_buy_yuan") or 50000.0),
@@ -549,7 +525,7 @@ def ack_bridge_order(
         return {"status": "error", "updated": False, "message": "invalid status"}
     updated = False
     with engine.begin() as conn:
-        all_orders = list(_kv_get(conn, KEY_ORDERS, []) or [])
+        all_orders = list(_kv_get(conn, KEY_ORDERS, [], for_update=True) or [])
         for o in all_orders:
             if str(o.get("order_uid")) == uid:
                 o["status"] = st
@@ -557,7 +533,7 @@ def ack_bridge_order(
                     o["broker_order_id"] = str(broker_order_id)[:64]
                 if broker_msg:
                     o["broker_msg"] = str(broker_msg)[:250]
-                o["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                o["updated_at"] = _now_shanghai().strftime("%Y-%m-%d %H:%M:%S")
                 updated = True
                 break
         if updated:
@@ -681,19 +657,33 @@ def scan_live_triggers(
     wecom_sent = False
     if notify_wecom and newly_created:
         try:
-            from server.engine.solo_risk_guard import send_wecom_markdown
+            from integrations.wecom.delivery import deliver_markdown
+            from server.common.config import get_wecom_webhook
 
-            lines = [f"### ⚡ ProBigA 国金盘中触发待确认（{today_str}）"]
-            for t in newly_created[:6]:
-                icon = "🟢 卖出止损" if t["side"] == "SELL" else "🔴 绿灯买入"
-                lines.append(
-                    f"- **{icon}** `{t['stock_code']} {t['stock_name']}` "
-                    f"建议 ¥{t['suggested_price']} × {t['suggested_qty']}股｜{t['reason']}"
+            webhook = get_wecom_webhook("intraday", required=False) or get_wecom_webhook("briefing", required=False)
+            if webhook:
+                lines = [f"### ⚡ ProBigA 国金盘中触发待确认（{today_str}）"]
+                for t in newly_created[:6]:
+                    icon = "🟢 卖出止损" if t["side"] == "SELL" else "🔴 绿灯买入"
+                    lines.append(
+                        f"- **{icon}** `{t['stock_code']} {t['stock_name']}` "
+                        f"建议 ¥{t['suggested_price']} × {t['suggested_qty']}股｜{t['reason']}"
+                    )
+                lines.append("\n> 请前往「🎯 我的实战交易台」一键确认或忽略。")
+                res = deliver_markdown(
+                    webhook,
+                    "\n".join(lines),
+                    engine=engine,
+                    delivery_kind="gj_live_stop_trigger",
+                    webhook_kind="intraday",
+                    title=f"国金盘中止损提醒 {today_str}",
+                    timeout=10.0,
                 )
-            lines.append("\n> 请前往「🎯 我的实战交易台」一键确认或忽略。")
-            res = send_wecom_markdown("\n".join(lines))
-            wecom_sent = bool(res.get("sent"))
-        except Exception:
+                wecom_sent = bool(res.success)
+            else:
+                _LOG.warning("scan_live_triggers WeCom alert skipped: no intraday/briefing webhook configured")
+        except Exception as exc:
+            _LOG.warning("scan_live_triggers WeCom alert failed: %s", exc)
             wecom_sent = False
 
     pending = [

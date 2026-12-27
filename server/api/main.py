@@ -347,9 +347,17 @@ async def add_security_headers(request: Request, call_next):
     )
     if embedded_same_origin_page:
         response.headers["X-Frame-Options"] = "SAMEORIGIN"
-        response.headers["Content-Security-Policy"] = "frame-ancestors 'self'"
+        existing_csp = response.headers.get("Content-Security-Policy", "").strip()
+        if existing_csp:
+            if "frame-ancestors" not in existing_csp.lower():
+                response.headers["Content-Security-Policy"] = f"{existing_csp}; frame-ancestors 'self'"
+        else:
+            response.headers["Content-Security-Policy"] = "frame-ancestors 'self'"
     else:
         response.headers.setdefault("X-Frame-Options", "DENY")
+    forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    if forwarded_proto == "https" or request.url.scheme == "https":
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     response.headers.setdefault("Referrer-Policy", "same-origin")
     response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
     return response

@@ -3,12 +3,17 @@ from __future__ import annotations
 from collections.abc import Sequence
 from contextlib import nullcontext
 import re
+import threading
 from typing import Any, Mapping
+from weakref import WeakKeyDictionary
 
 from sqlalchemy import inspect, text
 from sqlalchemy.engine import Connection, Engine
 
 from server.common.batch_db import quote_identifier
+
+_TABLE_COLUMNS_CACHE: WeakKeyDictionary[Engine, dict[str, set[str]]] = WeakKeyDictionary()
+_TABLE_COLUMNS_LOCK = threading.Lock()
 
 SCHEDULED_TASK_TABLE = "st_scheduled_tasks"
 SCHEDULER_RUNTIME_TABLE = "st_scheduler_runtime"
@@ -160,28 +165,40 @@ def read_fresh_scheduler_writers_on_connection(
     )
 
 
-def table_columns(engine: Engine, table_name: str = SCHEDULED_TASK_TABLE) -> set[str]:
+def table_columns(engine: Engine, table_name: str = SCHEDULED_TASK_TABLE, *, refresh: bool = False) -> set[str]:
+    if not refresh:
+        with _TABLE_COLUMNS_LOCK:
+            cached = (_TABLE_COLUMNS_CACHE.get(engine) or {}).get(table_name)
+            if cached is not None:
+                return set(cached)
+    cols: set[str] = set()
     try:
         columns = inspect(engine).get_columns(table_name)
         if columns:
-            return {str(column["name"]) for column in columns}
+            cols = {str(column["name"]) for column in columns}
     except Exception:
         # Restricted MySQL writers may be unable to use SHOW FULL COLUMNS even
         # though information_schema metadata remains readable.
         pass
-    with engine.connect() as conn:
-        rows = conn.execute(
-            text(
-                """
-                SELECT COLUMN_NAME
-                FROM information_schema.COLUMNS
-                WHERE TABLE_SCHEMA = DATABASE()
-                  AND TABLE_NAME = :table_name
-                """
-            ),
-            {"table_name": table_name},
-        ).fetchall()
-    return {str(row[0]) for row in rows}
+    if not cols:
+        with engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    """
+                    SELECT COLUMN_NAME
+                    FROM information_schema.COLUMNS
+                    WHERE TABLE_SCHEMA = DATABASE()
+                      AND TABLE_NAME = :table_name
+                    """
+                ),
+                {"table_name": table_name},
+            ).fetchall()
+        cols = {str(row[0]) for row in rows}
+    if cols:
+        with _TABLE_COLUMNS_LOCK:
+            bucket = _TABLE_COLUMNS_CACHE.setdefault(engine, {})
+            bucket[table_name] = set(cols)
+    return cols
 
 
 def ensure_scheduler_columns(
@@ -266,7 +283,7 @@ def privileged_migrate_scheduler_task_columns(
 ) -> dict[str, Any]:
     """Add scheduler extension columns from the fenced release migrator only."""
 
-    columns = table_columns(engine, table_name)
+    columns = table_columns(engine, table_name, refresh=True)
     if not columns:
         raise RuntimeError(f"{table_name} does not exist")
     missing_base = sorted(
