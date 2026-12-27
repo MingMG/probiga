@@ -3775,10 +3775,16 @@ def _should_skip_task_for_host(
 ) -> bool:
     """Run only tasks bound to this host; ambiguous identities never run."""
 
-    current_platform = platform_name or os.name
     owner = scheduler_task_host_owner(row)
     if owner == SCHEDULER_OWNER_UNAVAILABLE:
         return True
+    if platform_name is None:
+        configured_role = str(
+            os.environ.get("PROBIGA_SCHEDULER_EXECUTOR_ROLE") or ""
+        ).strip().lower()
+        if configured_role == SCHEDULER_OWNER_LINUX:
+            return owner != SCHEDULER_OWNER_LINUX
+    current_platform = platform_name or os.name
     if current_platform == "nt":
         return owner not in {
             SCHEDULER_OWNER_WINDOWS_QMT,
@@ -7495,7 +7501,9 @@ def _scheduler_executor_role(mode: str) -> str:
     configured = str(
         os.environ.get("PROBIGA_SCHEDULER_EXECUTOR_ROLE") or ""
     ).strip().lower()
-    if str(mode or "").strip().lower() == "standalone" and os.name != "nt":
+    if str(mode or "").strip().lower() == "standalone" and (
+        os.name != "nt" or configured == SCHEDULER_OWNER_LINUX
+    ):
         return "linux_standalone"
     if os.name == "nt" and configured == "qmt_windows_edge":
         return configured
