@@ -682,3 +682,132 @@ def test_cross_surface_consistency_regime_living_pool_holdings_wecom_and_legacy_
     assert raw_ledger["legacy_archived_positions"][0]["stock_code"] == "601330"
     assert raw_ledger["legacy_pre_verified_snapshot"]["cash"] == 65000.0
 
+
+def test_etf_trend_wallet_and_hotspot_cluster_news_radar():
+    from server.common.battle_chain_delivery import render_battle_chain_markdown
+    from server.engine.verified_strategy import (
+        ETF_TREND_BUDGET_YUAN,
+        ETF_TREND_MAX_WEIGHT,
+        attach_domestic_news_to_radar,
+        compute_etf_trend_wallet,
+        compute_hotspot_cluster_radar,
+    )
+
+    eng = _make_db()
+    days = _trading_days(65, start=date(2026, 9, 1))
+    td = days[-1]
+    with eng.begin() as conn:
+        conn.execute(text("""
+            CREATE TABLE sm_etf_kline (
+                etf_code VARCHAR(16), short_name VARCHAR(64), trade_date VARCHAR(10),
+                k_type INT, adjust_type INT, open REAL, close REAL, high REAL, low REAL,
+                volume REAL, amount REAL, change_pct REAL
+            )
+        """))
+        conn.execute(text("CREATE TABLE si_concept_code_ths (index_code VARCHAR(16), concept_code VARCHAR(16), name VARCHAR(64))"))
+        conn.execute(text("CREATE TABLE si_concept_constituent_ths (query_type VARCHAR(16), query_key VARCHAR(16), stock_code VARCHAR(16))"))
+
+        # 1. Seed 4 ETFs: 511010 (tiny vol bond) + 512890 (low vol) + 518880 (med vol) + 513100 (high vol)
+        etf_specs = [
+            ("511010", "国债ETF", 140.0, 0.04),
+            ("512890", "红利低波ETF", 1.25, 0.55),
+            ("518880", "黄金ETF", 7.40, 1.10),
+            ("513100", "纳指ETF", 2.25, 1.50),
+        ]
+        for code, name, base_px, amp in etf_specs:
+            px = base_px
+            for i, d in enumerate(days):
+                chg = amp if i % 2 == 0 else -amp * 0.85
+                px = round(px * (1.0 + chg / 100.0), 4)
+                conn.execute(
+                    text("INSERT INTO sm_etf_kline VALUES (:c,:n,:d,1,0,:p,:p,:p,:p,100000,1e8,:chg)"),
+                    {"c": code, "n": name, "d": d, "p": px, "chg": chg},
+                )
+
+        # 2. Seed THS concept with 10 members (sector median negative, but 2 ZT + 3 strong inflow leaders!)
+        conn.execute(text("INSERT INTO si_concept_code_ths VALUES ('886001', '300001', '量子科技')"))
+        conn.execute(text("INSERT INTO si_concept_code_ths VALUES ('886002', '300002', '数字货币')"))
+        for i in range(10):
+            sc = f"6009{i:02d}"
+            conn.execute(text("INSERT INTO si_concept_constituent_ths VALUES ('index_code', '886001', :c)"), {"c": sc})
+            conn.execute(text("INSERT INTO si_concept_constituent_ths VALUES ('index_code', '886002', :c)"), {"c": sc})
+
+        # 3. Seed domestic news flashes: one pre-cutoff (included) and one post-cutoff (MUST NOT leak!)
+        conn.execute(
+            text("INSERT INTO st_news_flash (title, content, publish_time, level, stocks) VALUES (:t,:c,:pt,'1','')"),
+            {"t": "北京十五五金融规划：探索量子技术在金融领域应用", "c": "详情", "pt": f"{td} 19:30:00"},
+        )
+        conn.execute(
+            text("INSERT INTO st_news_flash (title, content, publish_time, level, stocks) VALUES (:t,:c,:pt,'1','')"),
+            {"t": "未来泄漏新闻：量子突发大消息", "c": "详情", "pt": "2099-01-01 10:00:00"},
+        )
+
+    # Verify 30% Risk-Parity ETF wallet math
+    etf_w = compute_etf_trend_wallet(eng, td)
+    assert etf_w["status"] == "READY"
+    assert etf_w["budget_yuan"] == ETF_TREND_BUDGET_YUAN
+    assert len(etf_w["items"]) == 4
+    by_etf = {x["etf_code"]: x for x in etf_w["items"]}
+    # Bond cap <= 55% prevents single-asset domination & leaves meaningful budget for 红利/黄金/纳指
+    assert by_etf["511010"]["weight_pct"] <= ETF_TREND_MAX_WEIGHT * 100.0 + 0.1
+    assert abs(sum(x["weight_pct"] for x in etf_w["items"]) - 100.0) <= 0.4
+    assert all(x["shares"] % 100 == 0 and x["shares"] > 0 for x in etf_w["items"])
+    assert etf_w["est_total_yuan"] <= ETF_TREND_BUDGET_YUAN
+
+    # Verify extreme local hotspot cluster detection + dedup + strictly causal domestic news
+    rows_s0 = []
+    for i in range(10):
+        sc = f"6009{i:02d}"
+        if i < 2:
+            chg, mf, amt = 10.0, 4.0e8 - i * 5e7, 1.5e9
+        elif i == 2:
+            chg, mf, amt = 5.5, 2.0e8, 1.2e9
+        else:
+            chg, mf, amt = -2.5, -3.0e7, 2.0e8
+        rows_s0.append({
+            "stock_code": sc, "name": f"量子股{i}", "industry": "计算机", "is_main": True,
+            "change_pct": chg, "main_net_inflow": mf, "amount": amt,
+        })
+    s0 = pd.DataFrame(rows_s0).set_index("stock_code")
+    clusters = compute_hotspot_cluster_radar(eng, s0, td)
+    assert len(clusters) == 1  # 数字货币 shares identical top-3 leaders and merges into related_tags!
+    c0 = clusters[0]
+    assert c0["median_change_pct"] < 0
+    assert c0["zt_count"] == 2
+    assert c0["strong_count"] == 3
+    assert len(c0["related_tags"]) == 1
+    for forbidden in ("entry_price", "limit_price", "stop_price", "buy_instruction"):
+        assert forbidden not in c0
+
+    radar = attach_domestic_news_to_radar(
+        eng,
+        {"active": True, "sectors": [], "hot_clusters": clusters, "label": "🔥 局部情绪抱团"},
+        td,
+        cutoff_at=f"{td} 23:59:59",
+    )
+    assert len(radar["hot_clusters"][0]["news"]) == 1
+    assert "十五五" in radar["hot_clusters"][0]["news"][0]["title"]
+    assert all("未来泄漏" not in n["title"] for n in radar["hot_clusters"][0]["news"])
+    assert all("未来泄漏" not in n["title"] for n in radar["domestic_news_highlights"])
+
+    # Verify WeCom markdown renders both the 30% ETF wallet & hotspot radar warning cleanly
+    md = render_battle_chain_markdown(
+        "review",
+        market_truth={"trade_date": td, "applicable_trade_date": td},
+        action_pool={
+            "status": "READY",
+            "edition": "post_close",
+            "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
+            "decision": {"status": "CASH", "light": "YELLOW", "regime_label": "空仓等待", "headline": "⚪ 今天股票空仓"},
+            "etf_trend_wallet": etf_w,
+            "mainline_radar": radar,
+            "flat_items": [],
+            "lanes": {k: [] for k in LANE_ORDER},
+        },
+    )["markdown"]
+    assert "稳健趋势ETF底仓" in md
+    assert "红利低波ETF" in md
+    assert "量子科技" in md or "数字货币" in md
+    assert "大面率35.7%" in md
+
+

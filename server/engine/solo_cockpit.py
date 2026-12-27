@@ -1049,6 +1049,7 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
         "verified_strategy_version": pool.get("verified_strategy_version"),
         "decision": pool.get("decision") or {},
         "mainline_radar": pool.get("mainline_radar") or {},
+        "etf_trend_wallet": pool.get("etf_trend_wallet") or {},
         "flow_coverage": pool.get("flow_coverage"),
         "action_policy": mt_policy,
         "effective_position_cap_pct": pos_cap_pct,

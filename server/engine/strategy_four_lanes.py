@@ -1667,6 +1667,8 @@ def build_four_lane_pool(
         and existing.get("status") == "READY"
         and existing.get("truth_hash") == truth.get("truth_hash")
         and existing.get("verified_strategy_version") == VERIFIED_STRATEGY_VERSION
+        and isinstance(existing.get("etf_trend_wallet"), dict)
+        and isinstance((existing.get("mainline_radar") or {}).get("hot_clusters"), list)
     ):
         return existing
 
@@ -1774,6 +1776,7 @@ def build_four_lane_pool(
         "top_n": len(flat),
         "decision": decision,
         "mainline_radar": plan.get("mainline_radar") or {},
+        "etf_trend_wallet": plan.get("etf_trend_wallet") or {},
         "flow_audit": plan.get("flow_audit") or {},
         "verified_plan_context": plan,
         "risk_vetoed": vetoed,

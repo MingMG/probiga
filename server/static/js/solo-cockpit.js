@@ -526,16 +526,51 @@
         var mt20 = mk.market_trend_20d || {};
         var verVer = data.verified_strategy_version || '';
         var radar = data.mainline_radar || {};
+        var etfWallet = data.etf_trend_wallet || {};
         var fcVal = data.flow_coverage;
         var fcText = (typeof fcVal === 'number')
             ? (' · 资金流覆盖 ' + esc(fcVal) + ' 只')
             : (fcVal && fcVal.flow_rows ? (' · 资金流覆盖 ' + esc(fcVal.flow_rows) + (fcVal.kline_rows ? '/' + esc(fcVal.kline_rows) : '') + ' 只') : '');
+        var etfBoxHtml = '';
+        if (etfWallet && etfWallet.status === 'READY' && Array.isArray(etfWallet.items) && etfWallet.items.length) {
+            etfBoxHtml = '<div style="margin-top:6px;padding:6px 8px;border-radius:6px;background:#ffffff;border:1px solid #a7f3d0;color:#0f172a">' +
+                '<div style="font-weight:700;color:#065f46;margin-bottom:4px">🛡️ 稳健趋势ETF底仓（30% · 3万 · 月初调仓 · 免印花税）</div>' +
+                '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:4px">' +
+                etfWallet.items.map(function (it) {
+                    var upCls = it.above_ma20 ? '#15803d' : '#64748b';
+                    return '<span style="padding:3px 7px;border-radius:6px;background:#f8fafc;border:1px solid #cbd5e1;font-size:11.5px">' +
+                        stockLink(it.etf_code, it.name) + ' <b>' + esc(it.shares) + '股</b>' +
+                        ' (¥' + fmtNum(it.est_amount_yuan, 0) + ' · ' + esc(it.weight_pct) + '%)' +
+                        ' <span style="color:' + upCls + '">20日' + fmtPct(it.ret20_pct) + '</span></span>';
+                }).join('') +
+                '</div><div style="font-size:11px;color:#475569">' + esc(etfWallet.audit_proof || '') + ' · ' + esc(etfWallet.rebalance_rule || '') + '</div></div>';
+        }
+        var hotClusters = Array.isArray(radar.hot_clusters) ? radar.hot_clusters : [];
+        var domNews = Array.isArray(radar.domestic_news_highlights) ? radar.domestic_news_highlights : [];
+        var radarBoxHtml = '';
+        if (radar.label) {
+            radarBoxHtml = '<div style="margin-top:6px;padding:6px 8px;border-radius:6px;background:' + (radar.active ? '#fff7ed' : '#f8fafc') + ';border:1px solid ' + (radar.active ? '#fed7aa' : '#e2e8f0') + ';color:#334155">' +
+                '<div style="font-weight:700;color:' + (radar.active ? '#9a3412' : '#475569') + '">📡 热点抱团与国内快讯雷达（仅观察 · 不入自动买点）</div>' +
+                '<div style="margin-top:2px">' + esc(radar.label) + '</div>' +
+                (hotClusters.length ? ('<div style="margin-top:4px;display:flex;flex-direction:column;gap:4px">' + hotClusters.map(function (hc) {
+                    var lds = (hc.leaders || []).slice(0, 4).map(function (ld) {
+                        return stockLink(ld.stock_code, ld.stock_name) + '<span style="color:#64748b">(' + (ld.is_zt ? '涨停' : fmtPct(ld.change_pct)) + '/' + fmtNum(ld.net_inflow_yi, 1) + '亿)</span>';
+                    }).join(' · ');
+                    var newsLine = (hc.news && hc.news.length) ? '<div style="font-size:11px;color:#b45309;margin-top:2px">📰 ' + esc(hc.news[0].title) + '</div>' : '';
+                    return '<div style="background:#fff;border:1px solid #ffedd5;border-radius:6px;padding:4px 7px;font-size:11.5px">' +
+                        '<b>🔥 ' + esc(hc.concept_name) + '</b>' + (hc.related_tags && hc.related_tags.length ? ' <span style="color:#64748b">(' + esc(hc.related_tags.join('/')) + ')</span>' : '') +
+                        ' · 板块中位 ' + fmtPct(hc.median_change_pct) + ' · 涨停 <b>' + esc(hc.zt_count) + '</b> 只 · 正流入 <b>' + esc(hc.inflow_yi) + '亿</b>' +
+                        '<div style="margin-top:2px">前排：' + lds + '</div>' + newsLine + '</div>';
+                }).join('') + '</div>') : '') +
+                (domNews.length ? '<div style="margin-top:4px;font-size:11px;color:#475569">📰 国内盘后/周末快讯：' + domNews.slice(0, 3).map(function (n) { return esc(n.title); }).join(' ｜ ') + '</div>' : '') +
+                '<div style="margin-top:3px;font-size:11px;color:#b91c1c">⚠️ ' + esc(radar.risk_warning || radar.disclaimer || '严禁当作买点追高') + '</div></div>';
+        }
         var verBox = verVer
             ? '<div style="margin:0 0 10px;padding:8px 10px;border-radius:8px;font-size:12px;background:#f0fdfa;border:1px solid #99f6e4;color:#115e59">' +
-              '<div style="font-weight:700;margin-bottom:3px">🔒 规则已固定 · ' + esc(verVer) + '（纯A股双钱包 · 10万分两份钱 · 自动调权已冻结）</div>' +
-              '<div>主策略钱包 5万(冰点主战/里应外合·最多4只) ＋ 手感仓 2万(站上20日线·最多2只) ＋ 3万保命现金' +
+              '<div style="font-weight:700;margin-bottom:3px">🔒 规则已固定 · ' + esc(verVer) + '（70%股票 + 30%趋势ETF · 自动调权已冻结）</div>' +
+              '<div>股票主战 5万(冰点/里应外合·最多4只) ＋ 股票手感 2万(站上20日线·最多2只) ＋ 稳健趋势ETF底仓 3万' +
               fcText + '</div>' +
-              (radar.label ? '<div style="margin-top:4px;color:#475569">📡 抱团主线雷达（仅观察不给买点）：' + esc(radar.label) + '</div>' : '') +
+              etfBoxHtml + radarBoxHtml +
               '</div>'
             : '';
         html += '<section style="' + cardStyle + ';margin-bottom:0">' +

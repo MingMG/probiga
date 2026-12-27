@@ -942,13 +942,14 @@ def _fmt_four_lanes(
     decision = pool.get("decision") or {}
     pm_ctx = pool.get("premarket_context") or {}
     radar = pool.get("mainline_radar") or {}
+    etf_wallet = pool.get("etf_trend_wallet") or {}
     flow_cov = pool.get("flow_coverage")
 
     if ver:
-        lines = [f"### 已验证双钱包操作名单（{ed_lbl} · 版本 `{ver}` · 规则已固定）"]
+        lines = [f"### 已验证三钱包操作名单（{ed_lbl} · 版本 `{ver}` · 70%股票 + 30%趋势ETF）"]
         if decision.get("headline"):
-            lines.append(f"- **今日结论**：{decision['headline']}")
-        lines.append("- **10万账户钱包分配**：主战钱包 `5万`（最多4只·每只1.25万）｜手感钱包 `2万`（最多2只·每只1万）｜备用现金 `3万`（不动）")
+            lines.append(f"- **今日股票结论**：{decision['headline']}")
+        lines.append("- **10万资金分配**：股票 `7万`（主战5万·最多4只｜手感2万·最多2只）＋ 稳健趋势ETF底仓 `3万`（全天候风险平价·月度调仓）")
         data_parts: list[str] = []
         if flow_cov is not None:
             data_parts.append(f"资金流覆盖 `{flow_cov}` 只")
@@ -988,12 +989,32 @@ def _fmt_four_lanes(
         if removed_items:
             rm_txt = "、".join(f"{x['stock_code']}{x['stock_name']}" for x in removed_items[:5])
             lines.append(f"- **08:30 盘前剔除**（公告/外盘大跌避雷）：{rm_txt}")
+        if etf_wallet.get("status") == "READY" and etf_wallet.get("items"):
+            lines.append(
+                f"- **稳健趋势ETF底仓（30% · 3万 · 月初调仓）**：{etf_wallet.get('summary') or ''}"
+                f"（余现金约 `{int(round(float(etf_wallet.get('residual_cash_yuan') or 0)))}` 元）"
+            )
         if radar.get("label"):
             s_names = "；".join(
                 f"{s['industry']}({s['core_count']}只：{'/'.join(s.get('sample_names') or [])})"
                 for s in (radar.get("sectors") or [])[:2]
             )
-            lines.append(f"- **抱团主线雷达（仅观察·不给买卖点）**：{radar['label']}" + (f" → {s_names}" if s_names else ""))
+            lines.append(f"- **热点抱团观察雷达（仅观察·不入买点）**：{radar['label']}" + (f" → {s_names}" if s_names else ""))
+            for hc in (radar.get("hot_clusters") or [])[:3]:
+                rel = f"（关联:{'/'.join(hc.get('related_tags') or [])}）" if hc.get("related_tags") else ""
+                lds = "、".join(
+                    f"{x['stock_name']}({x['change_pct']:+.1f}%/{x['net_inflow_yi']:+.1f}亿)"
+                    for x in (hc.get("leaders") or [])[:3]
+                )
+                n_txt = f"｜催化：{(hc.get('news') or [{}])[0].get('title', '')}" if hc.get("news") else ""
+                lines.append(
+                    f"  - 🔥 `{hc['concept_name']}`{rel} 板块中位 `{float(hc.get('median_change_pct') or 0):+.1f}%`"
+                    f"｜涨停 `{hc['zt_count']}` 只｜正流入 `{hc['inflow_yi']}亿`｜前排：{lds}{n_txt}"
+                )
+            hl_news = list(radar.get("domestic_news_highlights") or [])
+            if hl_news:
+                lines.append("  - 📰 盘后/周末国内快讯：" + "；".join(f"{x['title']}" for x in hl_news[:3]))
+            lines.append("  - ⚠️ 仅观察不追高（2026样本外：涨停+利好次日追高大面率35.7%）。")
         return lines
 
     lanes = pool.get("lanes") or {}

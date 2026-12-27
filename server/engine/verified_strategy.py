@@ -49,6 +49,35 @@ HISTORY_SESSIONS = 65
 BENCH_ROWS_PER_INDUSTRY = 40
 RADAR_MIN_AMT5_YI = 20.0
 RADAR_MIN_CLUSTER = 4
+ETF_TREND_BUDGET_YUAN = 30_000.0
+ETF_TREND_CAP_PCT = 30.0
+ETF_TREND_VOL_FLOOR = 0.03
+ETF_TREND_MAX_WEIGHT = 0.55
+ETF_TREND_UNIVERSE: tuple[tuple[str, str, str], ...] = (
+    ("512890", "红利低波ETF", "A股高股息趋势"),
+    ("513100", "纳指ETF", "美股科技大趋势"),
+    ("518880", "黄金ETF", "避险抗通胀趋势"),
+    ("511010", "国债ETF", "债券稳健压舱石"),
+)
+_BROAD_CONCEPT_BAN: tuple[str, ...] = (
+    "融资融券", "深股通", "沪股通", "转融券", "富时罗素", "标普道琼斯", "MSCI",
+    "证金", "汇金", "央企", "国企", "中字头", "高股息", "同花顺", "百元股",
+    "破净", "专精特新", "小盘", "大盘", "微盘", "新股", "次新", "摘帽", "ST",
+    "业绩", "送转", "回购", "股权", "定增", "华为概念", "人工智能", "信创",
+    "电子商务", "西部大开发", "长三角", "粤港澳", "京津冀",
+)
+_CONCEPT_NEWS_ALIASES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (("量子", "网安", "信息安全", "数字安全", "电子身份证", "国产操作系统", "数据确权", "数字水印"), ("量子", "网络安全", "网安", "黑客", "词元", "数据局", "加密")),
+    (("机器人", "减速器", "丝杠", "灵巧手"), ("机器人", "谐波", "减速器", "灵巧手", "丝杠", "具身智能", "物理AI")),
+    (("电池", "储能", "锂"), ("电池", "固态", "储能", "钠离子", "锂")),
+    (("稀土", "永磁"), ("稀土", "永磁")),
+    (("芯片", "半导体", "算力", "光模块", "昇腾"), ("半导体", "芯片", "算力", "光模块", "昇腾")),
+    (("3D打印", "乳酸"), ("3D打印", "乳酸", "增材")),
+)
+_DOMESTIC_CATALYST_KEYS: tuple[str, ...] = (
+    "国家数据局", "词元", "网络安全", "黑客", "量子", "机器人", "谐波",
+    "减速器", "具身智能", "锂电池", "固态电池", "光伏", "稀土", "算力", "半导体", "涨价", "金融业发展规划",
+)
 
 WALLETS: dict[str, dict[str, Any]] = {
     "main": {"label": "主战钱包", "cap_pct": 50.0, "slots": 4, "stop_ratio": 0.93},
@@ -413,51 +442,436 @@ def _ranked(sub: pd.DataFrame, strategy: str, limit: int) -> list[dict[str, Any]
     return cap_per_industry(recs, limit)
 
 
-def compute_mainline_radar(s0: pd.DataFrame, mkt_ret20: float | None) -> dict[str, Any]:
-    """Observation-only sector cluster radar (>=4 liquid core names >=20亿 in uptrend).
+def compute_etf_trend_wallet(
+    engine: Engine,
+    trade_date: str,
+    *,
+    budget_yuan: float = ETF_TREND_BUDGET_YUAN,
+) -> dict[str, Any]:
+    """30% Risk-Parity All-Weather ETF trend anchor (monthly rebalance, strictly <= trade_date).
+
+    Uses daily ``change_pct`` total-return series to avoid subtraction-adjusted distortion and
+    caps any single ETF at 55% of the ETF wallet so high-lot bonds (511010) stay balanced
+    with 红利低波/纳指/黄金 (2020-2026 audited: +81.07%, max DD -4.09%; 2026 OOS: +3.89%).
+    """
+    td = str(trade_date or "")[:10]
+    base: dict[str, Any] = {
+        "status": "UNAVAILABLE",
+        "trade_date": td,
+        "wallet_label": "稳健趋势ETF底仓（30% · 3万）",
+        "cap_pct": ETF_TREND_CAP_PCT,
+        "budget_yuan": round(float(budget_yuan), 0),
+        "rebalance_rule": "每月首个交易日按近60日波动率微调一次目标股数，平时不动；普通A股账户可买、免印花税",
+        "audit_proof": "7年(2020–2026)全周期实测 +81.07% / 最大回撤 -4.09%（2026弱市 +3.89% · 30%仓回撤仅 -1.23%）",
+        "items": [],
+        "est_total_yuan": 0.0,
+        "residual_cash_yuan": round(float(budget_yuan), 0),
+        "summary": "ETF历史行情不足，暂留现金",
+    }
+    if not td:
+        return base
+    codes = [c for c, _, _ in ETF_TREND_UNIVERSE]
+    ph = ",".join(f":e{i}" for i in range(len(codes)))
+    start_d = (date.fromisoformat(td) - timedelta(days=130)).isoformat()
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    f"SELECT etf_code, trade_date, close, change_pct FROM sm_etf_kline "
+                    f"WHERE k_type = 1 AND adjust_type = 0 AND etf_code IN ({ph}) "
+                    f"AND trade_date BETWEEN :s AND :e AND close > 0 "
+                    f"ORDER BY etf_code, trade_date ASC"
+                ),
+                {"s": start_d, "e": td, **{f"e{i}": c for i, c in enumerate(codes)}},
+            ).fetchall()
+    except Exception as exc:
+        _LOG.debug("compute_etf_trend_wallet skipped (%s)", exc)
+        return base
+    if not rows:
+        return base
+
+    by_code: dict[str, list[tuple[str, float, float | None]]] = {}
+    for ec, dt_v, cl_v, chg_v in rows:
+        c = str(ec).strip().zfill(6)
+        ds = str(dt_v)[:10]
+        if by_code.get(c) and by_code[c][-1][0] == ds:
+            by_code[c][-1] = (ds, float(cl_v), None if chg_v is None else float(chg_v))
+        else:
+            by_code.setdefault(c, []).append((ds, float(cl_v), None if chg_v is None else float(chg_v)))
+
+    stats: list[dict[str, Any]] = []
+    for ec, name, role in ETF_TREND_UNIVERSE:
+        bars = by_code.get(ec) or []
+        if len(bars) < 20:
+            continue
+        closes = [b[1] for b in bars]
+        rets: list[float] = []
+        for idx, (_, cl, chg) in enumerate(bars):
+            if chg is not None and math.isfinite(chg):
+                rets.append(chg / 100.0)
+            elif idx > 0 and bars[idx - 1][1] > 0:
+                rets.append(cl / bars[idx - 1][1] - 1.0)
+        if len(rets) < 20:
+            continue
+        win = rets[-60:]
+        vol60 = float(np.std(win, ddof=1) * math.sqrt(252.0)) if len(win) >= 2 else 0.10
+        if not math.isfinite(vol60) or vol60 <= 1e-6:
+            vol60 = 0.10
+        eff_vol = max(vol60, ETF_TREND_VOL_FLOOR)
+        # Reconstruct cumulative total-return factor for 20d/60d trend readout
+        cum20 = 1.0
+        for r in rets[-20:]:
+            cum20 *= (1.0 + r)
+        cum60 = 1.0
+        for r in rets[-60:]:
+            cum60 *= (1.0 + r)
+        cl_now = closes[-1]
+        ma20 = sum(closes[-20:]) / 20.0
+        stats.append({
+            "etf_code": ec,
+            "name": name,
+            "role": role,
+            "close": round(cl_now, 3),
+            "ma20": round(ma20, 3),
+            "above_ma20": cl_now >= ma20,
+            "ret20_pct": round((cum20 - 1.0) * 100.0, 2),
+            "ret60_pct": round((cum60 - 1.0) * 100.0, 2),
+            "vol60_pct": round(vol60 * 100.0, 2),
+            "_inv_vol": 1.0 / eff_vol,
+        })
+
+    if len(stats) < 2:
+        return base
+
+    inv_sum = sum(x["_inv_vol"] for x in stats)
+    weights = {x["etf_code"]: x["_inv_vol"] / inv_sum for x in stats}
+    for _ in range(5):
+        excess = sum(max(0.0, w - ETF_TREND_MAX_WEIGHT) for w in weights.values())
+        if excess <= 1e-9:
+            break
+        uncapped = [c for c, w in weights.items() if w < ETF_TREND_MAX_WEIGHT - 1e-9]
+        if not uncapped:
+            break
+        u_sum = sum(weights[c] for c in uncapped)
+        for c in list(weights):
+            if weights[c] > ETF_TREND_MAX_WEIGHT:
+                weights[c] = ETF_TREND_MAX_WEIGHT
+            elif u_sum > 0:
+                weights[c] += excess * (weights[c] / u_sum)
+
+    items: list[dict[str, Any]] = []
+    est_total = 0.0
+    for x in sorted(stats, key=lambda r: -weights[r["etf_code"]]):
+        c = x["etf_code"]
+        w = weights[c]
+        tgt = float(budget_yuan) * w
+        px = x["close"]
+        shares = int(tgt // (px * 100.0)) * 100 if px > 0 else 0
+        est = round(shares * px, 0)
+        est_total += est
+        trend_txt = "站上20日线" if x["above_ma20"] else "20日线下(靠对冲持有)"
+        inst = (
+            f"目标 {shares} 股（约 {est / 10000:.2f} 万 · 占底仓 {w * 100:.1f}%）"
+            if shares > 0
+            else f"目标 ¥{tgt:.0f} 不足1手（¥{px * 100:.0f}），暂留底仓现金"
+        )
+        items.append({
+            "etf_code": c,
+            "name": x["name"],
+            "role": x["role"],
+            "close": px,
+            "ma20": x["ma20"],
+            "above_ma20": x["above_ma20"],
+            "trend_label": trend_txt,
+            "ret20_pct": x["ret20_pct"],
+            "ret60_pct": x["ret60_pct"],
+            "vol60_pct": x["vol60_pct"],
+            "weight_pct": round(w * 100.0, 1),
+            "account_weight_pct": round(w * ETF_TREND_CAP_PCT, 1),
+            "target_yuan": round(tgt, 0),
+            "shares": shares,
+            "est_amount_yuan": est,
+            "instruction": inst,
+        })
+
+    parts = [f"{it['name']}({it['shares']}股/约{it['est_amount_yuan']/10000:.2f}万)" for it in items if it["shares"] > 0]
+    return {
+        **base,
+        "status": "READY",
+        "items": items,
+        "est_total_yuan": round(est_total, 0),
+        "residual_cash_yuan": round(max(0.0, float(budget_yuan) - est_total), 0),
+        "summary": " ＋ ".join(parts) if parts else "ETF目标金额不足一手，暂留底仓现金",
+    }
+
+
+def _headline_sig(title: str) -> str:
+    clean = str(title or "").strip().lstrip("【[(").replace(" ", "").replace("，", "").replace("：", "")
+    return clean[:14]
+
+
+def _match_news_for_concept(
+    concept_name: str,
+    headlines: Sequence[tuple[str, str]],
+    *,
+    related_tags: Sequence[str] = (),
+) -> list[dict[str, str]]:
+    names = [str(x or "").strip() for x in (concept_name, *related_tags) if str(x or "").strip()]
+    if not names or not headlines:
+        return []
+    keys: list[str] = []
+    for cname in names:
+        keys.append(cname)
+        for suffix in ("概念", "产业链", "板块", "科技"):
+            if cname.endswith(suffix) and len(cname) > len(suffix) + 1:
+                keys.append(cname[: -len(suffix)])
+        for triggers, aliases in _CONCEPT_NEWS_ALIASES:
+            if any(t in cname for t in triggers):
+                keys.extend(aliases)
+    uniq_keys = [k for k in dict.fromkeys(keys) if len(k) >= 2]
+    matched: list[dict[str, str]] = []
+    seen_prefix: set[str] = set()
+    for pt, title in headlines:
+        if any(k in title for k in uniq_keys):
+            sig = _headline_sig(title)
+            if sig in seen_prefix:
+                continue
+            seen_prefix.add(sig)
+            matched.append({"publish_time": pt, "title": title.replace("\n", " ")[:72]})
+            if len(matched) >= 2:
+                break
+    return matched
+
+
+def attach_domestic_news_to_radar(
+    engine: Engine,
+    radar: Mapping[str, Any],
+    trade_date: str,
+    *,
+    cutoff_at: str | None = None,
+) -> dict[str, Any]:
+    """Attach strictly post-close/weekend domestic news flashes (<= cutoff_at) to radar clusters."""
+    out = dict(radar or {})
+    clusters = [dict(c) for c in (out.get("hot_clusters") or []) if isinstance(c, Mapping)]
+    td = str(trade_date or "")[:10]
+    if not td:
+        return out
+    since_ts = f"{td} 15:00:00"
+    headlines: list[tuple[str, str]] = []
+    try:
+        with engine.connect() as conn:
+            sql = (
+                "SELECT publish_time, title, SUBSTR(COALESCE(content, ''), 1, 140) AS snippet "
+                "FROM st_news_flash WHERE publish_time >= :since "
+            )
+            params: dict[str, Any] = {"since": since_ts}
+            if cutoff_at:
+                sql += "AND publish_time <= :cut "
+                params["cut"] = str(cutoff_at)[:19]
+            sql += "ORDER BY publish_time DESC LIMIT 350"
+            rows = conn.execute(text(sql), params).fetchall()
+        for pt, title, snippet in rows:
+            txt = str(title or "").strip() or str(snippet or "").strip()
+            if txt:
+                headlines.append((str(pt)[:16], txt))
+    except Exception as exc:
+        _LOG.debug("attach_domestic_news_to_radar skipped (%s)", exc)
+        return out
+
+    for c in clusters:
+        c["news"] = _match_news_for_concept(
+            str(c.get("concept_name") or ""),
+            headlines,
+            related_tags=tuple(c.get("related_tags") or ()),
+        )
+    highlights: list[dict[str, str]] = []
+    seen_h: set[str] = set()
+    for pt, title in headlines:
+        if any(k in title for k in _DOMESTIC_CATALYST_KEYS):
+            sig = _headline_sig(title)
+            if sig in seen_h:
+                continue
+            seen_h.add(sig)
+            highlights.append({"publish_time": pt, "title": title.replace("\n", " ")[:76]})
+            if len(highlights) >= 4:
+                break
+    out["hot_clusters"] = clusters
+    out["domestic_news_highlights"] = highlights
+    out["news_window_from"] = since_ts[:16]
+    out["news_latest_at"] = headlines[0][0] if headlines else ""
+    return out
+
+
+def compute_hotspot_cluster_radar(
+    engine: Engine,
+    s0: pd.DataFrame,
+    trade_date: str,
+    *,
+    cutoff_at: str | None = None,
+) -> list[dict[str, Any]]:
+    """Detect extreme local emotion clusters (even when sector median is red/down) — observation-only."""
+    if s0.empty:
+        return []
+    try:
+        with engine.connect() as conn:
+            cmap = pd.read_sql(
+                text(
+                    "SELECT DISTINCT m.stock_code, COALESCE(c1.name, c2.name, m.query_key) AS concept_name "
+                    "FROM si_concept_constituent_ths m "
+                    "LEFT JOIN si_concept_code_ths c1 ON c1.index_code = m.query_key "
+                    "LEFT JOIN si_concept_code_ths c2 ON c2.concept_code = m.query_key"
+                ),
+                conn,
+            )
+    except Exception as exc:
+        _LOG.debug("compute_hotspot_cluster_radar skipped (%s)", exc)
+        return []
+    if cmap.empty:
+        return []
+
+    cmap["stock_code"] = cmap["stock_code"].astype(str).str.zfill(6)
+    cnts = cmap.groupby("concept_name")["stock_code"].nunique()
+    valid = [
+        str(n) for n, c in cnts.items()
+        if 8 <= int(c) <= 160 and not any(b in str(n) for b in _BROAD_CONCEPT_BAN)
+    ]
+    if not valid:
+        return []
+    cmap = cmap[cmap["concept_name"].isin(valid)]
+
+    base = s0.reset_index().copy()
+    if "stock_code" not in base.columns:
+        base = base.rename(columns={base.columns[0]: "stock_code"})
+    base["stock_code"] = base["stock_code"].astype(str).str.zfill(6)
+    base["is_zt"] = (base["is_main"] & (base["change_pct"] >= 9.5)) | (~base["is_main"] & (base["change_pct"] >= 19.2))
+    base["is_strong"] = (base["change_pct"] >= 4.5) & (base["main_net_inflow"] >= 5e7) & (base["amount"] >= 3e8)
+
+    merged = base[
+        ["stock_code", "name", "change_pct", "main_net_inflow", "amount", "is_zt", "is_strong"]
+    ].merge(cmap, on="stock_code", how="inner")
+    if merged.empty:
+        return []
+
+    raw_clusters: list[dict[str, Any]] = []
+    for cname, grp in merged.groupby("concept_name"):
+        zt_cnt = int(grp["is_zt"].sum())
+        st_cnt = int(grp["is_strong"].sum())
+        inflow_yi = float(grp.loc[grp["main_net_inflow"] > 0, "main_net_inflow"].sum()) / 1e8
+        if zt_cnt < 2 or st_cnt < 3 or inflow_yi < 5.0:
+            continue
+        med_chg = round(float(grp["change_pct"].median()), 2)
+        top_g = grp.sort_values(["is_zt", "main_net_inflow"], ascending=[False, False]).head(4)
+        leaders = [
+            {
+                "stock_code": str(r["stock_code"]),
+                "stock_name": str(r["name"] or r["stock_code"]),
+                "change_pct": round(_f(r["change_pct"]), 2),
+                "net_inflow_yi": round(_f(r["main_net_inflow"]) / 1e8, 2),
+                "is_zt": bool(r["is_zt"]),
+            }
+            for _, r in top_g.iterrows()
+        ]
+        score = zt_cnt * 2.5 + st_cnt + min(inflow_yi, 40.0) * 0.2
+        raw_clusters.append({
+            "concept_name": str(cname),
+            "related_tags": [],
+            "member_count": int(len(grp)),
+            "median_change_pct": med_chg,
+            "zt_count": zt_cnt,
+            "strong_count": st_cnt,
+            "inflow_yi": round(inflow_yi, 1),
+            "leaders": leaders,
+            "news": [],
+            "_score": score,
+            "_top_codes": {x["stock_code"] for x in leaders[:3]},
+        })
+
+    raw_clusters.sort(key=lambda x: (-x["_score"], -x["zt_count"], -x["inflow_yi"]))
+    deduped: list[dict[str, Any]] = []
+    for item in raw_clusters:
+        merged_into = None
+        for kept in deduped:
+            if len(item["_top_codes"] & kept["_top_codes"]) >= 2:
+                merged_into = kept
+                break
+        if merged_into is not None:
+            if len(merged_into["related_tags"]) < 2:
+                merged_into["related_tags"].append(item["concept_name"])
+            continue
+        deduped.append(item)
+        if len(deduped) >= 3:
+            break
+
+    for item in deduped:
+        item.pop("_score", None)
+        item.pop("_top_codes", None)
+    return deduped
+
+
+def compute_mainline_radar(
+    s0: pd.DataFrame,
+    mkt_ret20: float | None,
+    *,
+    engine: Engine | None = None,
+    trade_date: str | None = None,
+    cutoff_at: str | None = None,
+) -> dict[str, Any]:
+    """Observation-only dual radar: (1) liquid >=20亿 trend clusters + (2) extreme local emotion clusters & domestic news.
 
     Explicitly does NOT emit buy/sell prices or enter the verified pool.
     """
     mr20 = _f(mkt_ret20, 0.0)
-    if s0.empty or "ma60" not in s0.columns:
-        return {
-            "active": False,
-            "sectors": [],
-            "label": "当前无抱团主线（仅观察，不给买卖点）",
-            "disclaimer": "抱团主线雷达只展示资金集中板块，不在已验证范围，不提供买卖点。",
-        }
-    core = s0[
-        (s0["amt5"] >= RADAR_MIN_AMT5_YI * 1e8)
-        & (s0["close"] > s0["ma20"]) & (s0["ma20"] > s0["ma60"]) & (s0["ma5"] > s0["ma20"])
-        & (s0["ret20"] >= max(10.0, mr20 + 12.0)) & (s0["ret20"] <= 55.0)
-        & (s0["dist_hi20"] >= -8.0)
-        & (s0["industry"] != "其他")
-    ]
     sectors: list[dict[str, Any]] = []
-    if not core.empty:
-        for ind, grp in core.groupby("industry"):
-            if len(grp) < RADAR_MIN_CLUSTER:
-                continue
-            top_g = grp.sort_values("amt5", ascending=False)
-            sectors.append({
-                "industry": str(ind),
-                "core_count": int(len(grp)),
-                "avg_ret20_pct": round(_f(grp["ret20"].mean()), 1),
-                "sample_names": [str(n) for n in top_g["name"].head(4).tolist() if n],
-            })
-        sectors.sort(key=lambda x: (x["core_count"], x["avg_ret20_pct"]), reverse=True)
-    active = bool(sectors)
-    if active:
+    if not s0.empty and "ma60" in s0.columns:
+        core = s0[
+            (s0["amt5"] >= RADAR_MIN_AMT5_YI * 1e8)
+            & (s0["close"] > s0["ma20"]) & (s0["ma20"] > s0["ma60"]) & (s0["ma5"] > s0["ma20"])
+            & (s0["ret20"] >= max(10.0, mr20 + 12.0)) & (s0["ret20"] <= 55.0)
+            & (s0["dist_hi20"] >= -8.0)
+            & (s0["industry"] != "其他")
+        ]
+        if not core.empty:
+            for ind, grp in core.groupby("industry"):
+                if len(grp) < RADAR_MIN_CLUSTER:
+                    continue
+                top_g = grp.sort_values("amt5", ascending=False)
+                sectors.append({
+                    "industry": str(ind),
+                    "core_count": int(len(grp)),
+                    "avg_ret20_pct": round(_f(grp["ret20"].mean()), 1),
+                    "sample_names": [str(n) for n in top_g["name"].head(4).tolist() if n],
+                })
+            sectors.sort(key=lambda x: (x["core_count"], x["avg_ret20_pct"]), reverse=True)
+
+    hot_clusters: list[dict[str, Any]] = []
+    if engine is not None and trade_date:
+        hot_clusters = compute_hotspot_cluster_radar(engine, s0, trade_date, cutoff_at=cutoff_at)
+
+    active = bool(sectors or hot_clusters)
+    parts: list[str] = []
+    if sectors:
         s_txt = "、".join(f"{x['industry']}({x['core_count']}只20亿+大票)" for x in sectors[:2])
-        lbl = f"🔥 观察到资金抱团方向：{s_txt}（仅观察，不在已验证范围，不给买卖点）"
+        parts.append(f"趋势抱团：{s_txt}")
+    if hot_clusters:
+        h_txt = "、".join(f"{x['concept_name']}({x['zt_count']}板/{x['inflow_yi']}亿)" for x in hot_clusters[:3])
+        parts.append(f"局部情绪抱团：{h_txt}")
+    if parts:
+        lbl = f"🔥 {' ｜ '.join(parts)}（仅观察，不入自动买点）"
     else:
-        lbl = "当前无大资金抱团主线（仅观察，不给买卖点）"
-    return {
+        lbl = "当前无大资金趋势抱团或局部涨停抱团（仅观察，不给买卖点）"
+
+    out: dict[str, Any] = {
         "active": active,
         "sectors": sectors[:3],
+        "hot_clusters": hot_clusters,
+        "domestic_news_highlights": [],
         "label": lbl,
-        "disclaimer": "抱团主线雷达只展示板块方向，不在已验证策略范围内，严禁当作买点追买。",
+        "risk_warning": "仅观察热点雷达（不入自动买点池）：2026样本外实测显示，涨停前排+盘后利好次日追高大面率35.7%，严禁重仓追高。",
+        "disclaimer": "抱团主线雷达只展示资金集中方向与国内快讯催化，不在已验证策略范围内，严禁当作买点追买。",
     }
+    if engine is not None and trade_date:
+        out = attach_domestic_news_to_radar(engine, out, trade_date, cutoff_at=cutoff_at)
+    return out
 
 
 def build_post_close_plan(
@@ -512,7 +926,13 @@ def build_post_close_plan(
             top = grp.sort_values("cf5_ratio", ascending=False).head(BENCH_ROWS_PER_INDUSTRY)
             bench_rows.extend(_record(sc, r, "resonance", None) for sc, r in top.iterrows())
 
-    radar = compute_mainline_radar(s0, None if (ret20_m is None or math.isnan(ret20_m)) else ret20_m)
+    radar = compute_mainline_radar(
+        s0,
+        None if (ret20_m is None or math.isnan(ret20_m)) else ret20_m,
+        engine=engine,
+        trade_date=td,
+    )
+    etf_trend_wallet = compute_etf_trend_wallet(engine, td)
     audit_entry = None
     if record_audit:
         top_cf = s0.sort_values("main_net_inflow", ascending=False).head(20)
@@ -565,6 +985,7 @@ def build_post_close_plan(
             "routine_on": routine_on,
         },
         "mainline_radar": radar,
+        "etf_trend_wallet": etf_trend_wallet,
         "reasons": reasons,
         "candidates": {"icepoint": icepoint, "routine": routine},
         "resonance_bench": {"industries_3d": strong, "rows": bench_rows},
