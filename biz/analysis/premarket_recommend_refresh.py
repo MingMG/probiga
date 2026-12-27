@@ -39,7 +39,9 @@ from server.engine.strategy_four_lanes import (
 from server.engine.verified_strategy import (
     MAX_PER_INDUSTRY,
     VERIFIED_STRATEGY_VERSION,
+    attach_domestic_news_to_radar,
     build_operation_plan,
+    compute_etf_trend_wallet,
     decision_summary,
     load_premarket_overseas,
     next_trade_dates,
@@ -142,6 +144,8 @@ def refresh_premarket_recommend_pool(
         base_pool.get("status") != "READY"
         or base_pool.get("verified_strategy_version") != VERIFIED_STRATEGY_VERSION
         or not isinstance(base_pool.get("verified_plan_context"), dict)
+        or not isinstance(base_pool.get("etf_trend_wallet"), dict)
+        or not isinstance((base_pool.get("mainline_radar") or {}).get("hot_clusters"), list)
     )
     if need_rebuild:
         truth = load_market_truth(engine, trade_date=prev_td, auto_build=True)
@@ -353,6 +357,17 @@ def refresh_premarket_recommend_pool(
         "added_count": len(added_items),
         "added_codes": [x["stock_code"] for x in added_items],
     }
+    radar_pm = attach_domestic_news_to_radar(
+        engine,
+        base_pool.get("mainline_radar") or plan.get("mainline_radar") or {},
+        prev_td,
+        cutoff_at=cutoff_str,
+    )
+    etf_wallet_pm = (
+        base_pool.get("etf_trend_wallet")
+        or plan.get("etf_trend_wallet")
+        or compute_etf_trend_wallet(engine, prev_td)
+    )
     observed_at = _now_shanghai().strftime("%Y-%m-%d %H:%M:%S")
     premarket_doc: dict[str, Any] = {
         "schema": POOL_SCHEMA,
@@ -372,7 +387,8 @@ def refresh_premarket_recommend_pool(
         "flow_coverage": base_pool.get("flow_coverage"),
         "flow_audit": base_pool.get("flow_audit") or {},
         "decision": decision,
-        "mainline_radar": base_pool.get("mainline_radar") or plan.get("mainline_radar") or {},
+        "mainline_radar": radar_pm,
+        "etf_trend_wallet": etf_wallet_pm,
         "top_n": len(final_items),
         "sentiment_cycle": base_pool.get("sentiment_cycle"),
         "sentiment_label": base_pool.get("sentiment_label"),

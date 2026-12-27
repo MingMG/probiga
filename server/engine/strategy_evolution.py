@@ -1473,6 +1473,7 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
             "pool_status": cur_pool_doc.get("status") or "READY",
             "decision": cur_pool_doc.get("decision") or {},
             "mainline_radar": cur_pool_doc.get("mainline_radar") or {},
+            "etf_trend_wallet": cur_pool_doc.get("etf_trend_wallet") or {},
             "flow_coverage": cur_pool_doc.get("flow_coverage"),
             "flow_audit": cur_pool_doc.get("flow_audit") or {},
             "overseas_status": pm_ctx.get("overseas_status") or "",

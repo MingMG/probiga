@@ -350,23 +350,56 @@
         }
         if (mk.paper_validation_label) dataBarParts.push(esc(mk.paper_validation_label));
         var walletStripHtml = '<div class="lp-prob-strip" style="background:' + (mk.pool_status === 'WAITING_DATA' ? '#fffbeb' : '#f8fafc') + '">'
-            + '<span style="font-weight:700;color:#0f172a">' + esc(decObj.headline || mk.headline || '双钱包策略待更新') + '</span>'
-            + '<span style="font-size:11.5px;color:#475569">10万分配：主战5万（最多4只·每只1.25万）｜手感2万（最多2只·每只1万）｜备用3万不动</span>'
+            + '<span style="font-weight:700;color:#0f172a">' + esc(decObj.headline || mk.headline || '三钱包策略待更新') + '</span>'
+            + '<span style="font-size:11.5px;color:#475569">10万分配：股票7万（主战5万·最多4只｜手感2万·最多2只）＋ 稳健趋势ETF底仓3万（全天候风险平价·月度调仓）</span>'
             + (dataBarParts.length ? '<span style="font-size:11.5px;color:#475569;margin-left:auto">' + dataBarParts.join(' · ') + '</span>' : '')
             + '</div>';
+
+        var etfWalletObj = mk.etf_trend_wallet || {};
+        var etfWalletHtml = '';
+        if (etfWalletObj && etfWalletObj.status === 'READY' && Array.isArray(etfWalletObj.items) && etfWalletObj.items.length) {
+            etfWalletHtml = '<div class="lp-prob-strip" style="background:#f0fdf4;border-bottom:1px solid #bbf7d0;flex-wrap:wrap;gap:8px">'
+                + '<span style="font-weight:700;color:#166534">🛡️ 稳健趋势ETF底仓（30%·3万）：</span>'
+                + etfWalletObj.items.map(function (it) {
+                    var pctStr = (it.ret20_pct >= 0 ? '+' : '') + Number(it.ret20_pct || 0).toFixed(1) + '%';
+                    return '<span class="lp-pill-soft" style="background:#fff;border:1px solid #86efac;color:#14532d">'
+                        + '<button type="button" class="lp-stock-btn" data-lp-stock="' + esc(it.etf_code) + '" style="font-size:12px">' + esc(it.name) + ' <span class="lp-code">' + esc(it.etf_code) + '</span></button>'
+                        + ' · <b>' + esc(it.shares) + '股</b>（约¥' + Math.round(Number(it.est_amount_yuan || 0)) + ' · ' + esc(it.weight_pct) + '% · 20日' + esc(pctStr) + '）</span>';
+                }).join('')
+                + '<span style="color:#166534;font-size:11px;margin-left:auto">' + esc(etfWalletObj.audit_proof || etfWalletObj.rebalance_rule || '') + '</span>'
+                + '</div>';
+        }
 
         var radarObj = mk.mainline_radar || {};
         var radarHtml = '';
         if (radarObj && radarObj.label) {
             var rSecs = Array.isArray(radarObj.sectors) ? radarObj.sectors : [];
-            radarHtml = '<div class="lp-prob-strip" style="background:' + (radarObj.active ? '#fff7ed' : '#f8fafc') + ';border-bottom:1px solid #e5e7eb">'
-                + '<span style="font-weight:700;color:' + (radarObj.active ? '#9a3412' : '#475569') + '">📡 抱团主线雷达：</span>'
+            var rHots = Array.isArray(radarObj.hot_clusters) ? radarObj.hot_clusters : [];
+            var rNews = Array.isArray(radarObj.domestic_news_highlights) ? radarObj.domestic_news_highlights : [];
+            radarHtml = '<div class="lp-prob-strip" style="background:' + (radarObj.active ? '#fff7ed' : '#f8fafc') + ';border-bottom:1px solid #e5e7eb;flex-direction:column;align-items:stretch;gap:6px">'
+                + '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px">'
+                + '<span style="font-weight:700;color:' + (radarObj.active ? '#9a3412' : '#475569') + '">📡 热点抱团与国内快讯雷达：</span>'
                 + '<span style="font-size:12px;color:#334155">' + esc(radarObj.label) + '</span>'
                 + (rSecs.length ? rSecs.map(function (sec) {
                     return '<span class="lp-pill-soft" style="background:#fff;border:1px solid #fed7aa;color:#9a3412">'
                         + esc(sec.industry) + '（' + esc(sec.core_count) + '只20亿+：' + esc((sec.sample_names || []).join('/')) + '）</span>';
                 }).join('') : '')
-                + '<span style="color:#64748b;font-size:11px;margin-left:auto">仅观察板块，不在已验证范围，不提供买卖点</span>'
+                + '<span style="color:#b91c1c;font-size:11px;margin-left:auto">⚠️ 仅观察不入自动买点（涨停+利好次日追高大面率35.7%）</span>'
+                + '</div>'
+                + (rHots.length ? ('<div style="display:flex;flex-wrap:wrap;gap:8px">' + rHots.map(function (hc) {
+                    var medTxt = (hc.median_change_pct >= 0 ? '+' : '') + Number(hc.median_change_pct || 0).toFixed(1) + '%';
+                    var ldsHtml = (hc.leaders || []).slice(0, 4).map(function (ld) {
+                        return '<button type="button" class="lp-stock-btn" data-lp-stock="' + esc(ld.stock_code) + '" style="font-size:11.5px">' + esc(ld.stock_name) + '</button>'
+                            + '<span style="font-size:11px;color:#64748b">(' + (ld.is_zt ? '涨停' : ((ld.change_pct >= 0 ? '+' : '') + Number(ld.change_pct || 0).toFixed(1) + '%')) + '/' + Number(ld.net_inflow_yi || 0).toFixed(1) + '亿)</span>';
+                    }).join(' · ');
+                    var newsHtml = (hc.news && hc.news.length) ? '<div style="font-size:11px;color:#b45309;margin-top:2px">📰 ' + esc(hc.news[0].title) + '</div>' : '';
+                    return '<div style="flex:1 1 280px;background:#fff;border:1px solid #fed7aa;border-radius:8px;padding:6px 10px;font-size:11.5px">'
+                        + '<div><b style="color:#9a3412">🔥 ' + esc(hc.concept_name) + '</b>'
+                        + (hc.related_tags && hc.related_tags.length ? ' <span style="color:#64748b">(' + esc(hc.related_tags.join('/')) + ')</span>' : '')
+                        + ' · 板块中位 <b>' + esc(medTxt) + '</b> · 涨停 <b>' + esc(hc.zt_count) + '</b> 只 · 正流入 <b>' + esc(hc.inflow_yi) + '亿</b></div>'
+                        + '<div style="margin-top:3px">前排：' + ldsHtml + '</div>' + newsHtml + '</div>';
+                }).join('') + '</div>') : '')
+                + (rNews.length ? '<div style="font-size:11px;color:#475569">📰 盘后/周末国内快讯：' + rNews.slice(0, 3).map(function (n) { return esc(n.title); }).join(' ｜ ') + '</div>' : '')
                 + '</div>';
         }
 
@@ -381,7 +414,7 @@
             + '</div>'
             + '<div style="font-size:12px;color:#6b7280">依据收盘 <b>' + esc(d.close_trade_date || '—') + '</b>' + (d.applicable_trade_date ? ' → 适用 <b>' + esc(d.applicable_trade_date) + '</b>' : '') + '</div>'
             + '</div>'
-            + walletStripHtml + radarHtml + probHtml + stageHtml + toolbarHtml
+            + walletStripHtml + etfWalletHtml + radarHtml + probHtml + stageHtml + toolbarHtml
             + '<div class="lp-table-wrap">' + tableHtml + '</div>'
             + '</div></div>'
             + renderModalHtml();
