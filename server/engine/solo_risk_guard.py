@@ -530,6 +530,7 @@ def _summarize_unified_paper_state(state: dict[str, Any]) -> dict[str, Any]:
         "win_rate_pct": win_rate,
         "avg_trade_ret_pct": avg_ret,
         "cash_defense_days": defense_days,
+        "last_review_date": str(state.get("last_review_date") or ""),
         "open_positions": open_pos[:12],
         "recent_closed_trades": closed[:15],
         "equity_curve": eq_curve[-30:],
@@ -579,13 +580,14 @@ def sync_unified_paper_ledger(
 
     now_str = _now_shanghai_str()
     eff_pos_cap = max(0, min(100, int(effective_caps.get("effective_position_cap_pct") or 0)))
-    eff_single_cap = max(0, min(100, int(effective_caps.get("effective_single_cap_pct") or 0)))
+    eff_single_cap = max(0.0, min(100.0, float(effective_caps.get("effective_single_cap_pct") or 0)))
+    cap_binding_src = str(effective_caps.get("binding_source") or "").strip()
     no_trade = bool((market_truth.get("no_trade_gate") or {}).get("no_trade"))
     med_pct = float((market_truth.get("metrics") or {}).get("return_median_pct") or 0.0)
     candidates = list(action_pool.get("flat_items") or [])
 
     with engine.begin() as conn:
-        raw = _kv_get(conn, KEY_UNIFIED_PAPER_LEDGER, None)
+        raw = _kv_get(conn, KEY_UNIFIED_PAPER_LEDGER, None, for_update=True)
         state = dict(raw) if isinstance(raw, dict) else _default_unified_paper_state()
         init_cap = float(state.get("initial_capital") or UNIFIED_PAPER_INITIAL_CASH)
         cash = float(state.get("cash") if state.get("cash") is not None else init_cap)
@@ -599,6 +601,16 @@ def sync_unified_paper_ledger(
             action_pool.get("verified_strategy_version")
             or any(isinstance(it.get("verified_plan"), Mapping) or it.get("wallet") in WALLETS for it in candidates)
         )
+        if is_verified_pool:
+            vdec = action_pool.get("decision") if isinstance(action_pool.get("decision"), Mapping) else {}
+            if vdec:
+                no_trade = str(vdec.get("status") or "").upper() != "TRADE"
+            elif "no_trade" in action_pool:
+                no_trade = bool(action_pool.get("no_trade"))
+            else:
+                no_trade = not bool(candidates)
+            if cap_binding_src not in {"", "action_policy"} and eff_pos_cap <= 0:
+                no_trade = True
         legacy_archived_positions: list[dict[str, Any]] = list(state.get("legacy_archived_positions") or [])
         legacy_pre_verified_snapshot = state.get("legacy_pre_verified_snapshot")
         if is_verified_pool:
@@ -646,9 +658,12 @@ def sync_unified_paper_ledger(
         if held_codes:
             ph = ",".join(f":pc{i}" for i in range(len(held_codes)))
             s_hist = (datetime.strptime(td, "%Y-%m-%d").date() - timedelta(days=40)).isoformat()
+            from server.common.scheduler_tasks import table_columns as _tbl_cols
+            kline_cols = _tbl_cols(engine, "sm_stock_kline")
+            qs_sel = ", quality_status" if "quality_status" in kline_cols else ""
             rows = conn.execute(
                 text(
-                    f"SELECT stock_code, trade_date, open, high, low, close, volume, change_pct "
+                    f"SELECT stock_code, trade_date, open, high, low, close, volume, change_pct{qs_sel} "
                     f"FROM sm_stock_kline "
                     f"WHERE k_type = 1 AND adjust_type = 0 AND trade_date BETWEEN :s AND :d AND stock_code IN ({ph}) "
                     f"ORDER BY stock_code, trade_date ASC"
@@ -677,6 +692,8 @@ def sync_unified_paper_ledger(
                     "high": float(cur_b["high"] or cur_b["close"] or 0.0),
                     "low": float(cur_b["low"] or cur_b["close"] or 0.0),
                     "close": float(cur_b["close"] or 0.0),
+                    "volume": cur_vol,
+                    "quality_status": str(cur_b.get("quality_status") or "").upper(),
                     "change_pct": chg_v,
                     "ma5": ma5_v,
                     "ma20": ma20_v,
@@ -720,7 +737,13 @@ def sync_unified_paper_ledger(
                     continue
                 hold_days = max(2, int(pos.get("holding_days") or 1) + (1 if last_mark < td else 0))
                 sell_date = str(pos.get("sell_date") or "")[:10]
-                if hold_days >= 2 or (sell_date and td >= sell_date):
+                is_suspended = (bar.get("volume", 1.0) <= 0) or (bar.get("quality_status") == "SUSPENDED")
+                is_limit_down_locked = (
+                    bar.get("high", 0.0) > 0
+                    and abs(bar.get("high", 0.0) - bar.get("low", 0.0)) < 1e-6
+                    and bar.get("change_pct", 0.0) <= -9.5
+                )
+                if (hold_days >= 2 or (sell_date and td >= sell_date)) and not is_suspended and not is_limit_down_locked:
                     exit_px = bar["close"]
                     exit_reason = "STOP_LOSS_CLOSE" if (stop_px > 0 and exit_px <= stop_px) else "TIME_EXIT_2D"
                     gross_ret_pct = (exit_px / entry_px - 1.0) * 100.0
@@ -755,6 +778,10 @@ def sync_unified_paper_ledger(
                 pos["last_mark_date"] = td
                 pos["holding_days"] = hold_days
                 pos["unrealized_pnl_pct"] = round(cls_pnl, 2)
+                if is_suspended:
+                    pos["last_diagnosis"] = "今日停牌无法成交卖出 · 顺延至复牌日"
+                elif is_limit_down_locked:
+                    pos["last_diagnosis"] = "今日一字跌停无法卖出 · 顺延至次日"
                 remaining_open.append(pos)
                 continue
 
@@ -863,11 +890,12 @@ def sync_unified_paper_ledger(
 
         if mode == "auction" and candidates and not opened_today:
             if is_verified_pool:
-                # Physically isolated dual-wallet execution: main (50%/4) and routine (20%/2) never steal slots,
-                # while still obeying an explicit cool-off / no-trade ceiling when effective_position_cap_pct throttles exposure.
+                # Physically isolated dual-wallet execution: main (50%/4) and routine (20%/2) never steal slots or cash caps
+                # from each other; apply global eff_pos_cap ONLY when an external risk brake (cool-off/ext_gate) binds.
                 half_fee = UNIFIED_PAPER_FRICTION_PCT / 2.0 / 100.0
+                ext_brake_active = cap_binding_src not in {"", "action_policy"}
                 for w_key in ("main", "routine"):
-                    if no_trade or eff_pos_cap <= 0:
+                    if no_trade or (ext_brake_active and eff_pos_cap <= 0):
                         break
                     w_meta = WALLETS[w_key]
                     w_cap_yuan = total_eq_now * (float(w_meta["cap_pct"]) / 100.0)
@@ -901,8 +929,10 @@ def sync_unified_paper_ledger(
                         px = float(it.get("auction_open") or it.get("live_price") or 0.0)
                         if px <= 0:
                             continue
-                        avail_total = max(0.0, max_invested_yuan - cur_invested_yuan)
-                        avail_w = min(cash / (1.0 + half_fee), max(0.0, w_cap_yuan - w_used_yuan), avail_total)
+                        avail_w = min(cash / (1.0 + half_fee), max(0.0, w_cap_yuan - w_used_yuan))
+                        if ext_brake_active:
+                            avail_total = max(0.0, max_invested_yuan - cur_invested_yuan)
+                            avail_w = min(avail_w, avail_total)
                         target_alloc = min(avail_w, slot_budget)
                         lots = int(target_alloc // (px * 100.0))
                         if lots <= 0:
@@ -1070,6 +1100,7 @@ def sync_unified_paper_ledger(
             "cum_return_pct": round((nav - 1.0) * 100.0, 2),
             "cash_defense_days": defense_days,
             "last_trade_date": curve_td,
+            "last_review_date": td if mode == "review" else str(state.get("last_review_date") or ""),
             "updated_at": now_str,
             "open_positions": open_positions,
             "closed_trades": closed_trades[:120],
@@ -1112,7 +1143,7 @@ def record_shadow_snapshot(engine, cockpit_payload: dict[str, Any]) -> dict[str,
                     "stock_code": code,
                     "stock_name": str(x.get("stock_name") or code)[:60],
                     "signal_close": float(x.get("close") or 0),
-                    "auction_open": _sf(lt.get("live_open")),
+                    "auction_open": _sf(lt.get("live_open") or x.get("auction_open")),
                     "auction_light": str(lt.get("code") or "STANDBY")[:32],
                     "rec_pos_pct": float((x.get("atr_sizing") or {}).get("rec_pos_pct") or 0),
                     "hard_stop": _sf(x.get("hard_stop")),

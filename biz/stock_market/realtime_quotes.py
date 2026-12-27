@@ -123,9 +123,9 @@ def fetch_list_market_current(
     result_df = pd.DataFrame(data=rows, columns=_MARKET_CURRENT_COLUMNS)
     for col in ("price", "change", "change_pct", "volume", "amount"):
         result_df[col] = pd.to_numeric(result_df[col], errors="coerce")
-    mask = result_df["stock_code"].astype(str).str.startswith(("0", "3", "6", "9"))
-    result_df.loc[mask, "volume"] = result_df.loc[mask, "volume"].fillna(0) * 100
-    result_df.loc[mask, "amount"] = result_df.loc[mask, "amount"].fillna(0) * 10000
+    mask = result_df["stock_code"].astype(str).str.startswith(("0", "3", "6"))
+    result_df.loc[mask, "volume"] = result_df.loc[mask, "volume"] * 100
+    result_df.loc[mask, "amount"] = result_df.loc[mask, "amount"] * 10000
     return result_df
 
 

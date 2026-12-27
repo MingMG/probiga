@@ -107,7 +107,7 @@ def _pre_cutoff_critical_notices(
             title = str(r.get("title") or "")
             if sc in out:
                 continue
-            if classify_notice_title(title) == "CRITICAL" or any(k in title for k in _CRIT_NOTICE_KEYWORDS):
+            if int((classify_notice_title(title) or {}).get("critical", 0)) > 0 or any(k in title for k in _CRIT_NOTICE_KEYWORDS):
                 out[sc] = f"盘前重大利空公告({str(r.get('known_at') or '')[:16]}): {title[:60]}"
     except Exception as exc:
         _LOG.warning("premarket critical notice query failed: %s", exc)
@@ -252,8 +252,12 @@ def refresh_premarket_recommend_pool(
     if exec_d and exec_d != buy_d:
         buy_d = exec_d
         sell_d = next_trade_dates(engine, buy_d, 1)[0]
+    from server.engine.verified_strategy import STRATEGIES as _VER_STRATS
+    res_max = int((_VER_STRATS.get("resonance") or {}).get("max_picks") or 3)
     added_cands: list[dict[str, Any]] = []
     for c in res_cands:
+        if len(added_cands) >= res_max:
+            break
         sc = str(c["stock_code"]).zfill(6)
         ind = str(c.get("industry") or "")
         if sc in existing_codes or sc in crit_notices or sc in critical_hist or ind in bear_inds:

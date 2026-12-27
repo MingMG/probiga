@@ -67,7 +67,7 @@ def _assert_safe_api_base(url: str) -> None:
 
 def _bridge_signing_secret() -> str:
     return (
-        os.environ.get("PROBIGA_AI_BRIDGE_TOKEN", "").strip()
+        os.environ.get("PROBIGA_LIVE_BROKER_TOKEN", "").strip()
         or os.environ.get("PROBIGA_ADMIN_TOKEN", "").strip()
     )
 
@@ -92,9 +92,9 @@ def _verify_bridge_response(res: dict) -> bool:
 
 def _auth_headers() -> dict[str, str]:
     headers = {"Content-Type": "application/json"}
-    bridge_token = os.environ.get("PROBIGA_AI_BRIDGE_TOKEN", "").strip()
-    if bridge_token:
-        headers["X-ProBigA-Bridge-Token"] = bridge_token
+    live_token = os.environ.get("PROBIGA_LIVE_BROKER_TOKEN", "").strip()
+    if live_token:
+        headers["X-ProBigA-Live-Broker-Token"] = live_token
         return headers
     admin_token = os.environ.get("PROBIGA_ADMIN_TOKEN", "").strip()
     if admin_token:

@@ -11765,7 +11765,8 @@ def _read_dotenv_key():
 
 def _is_monitor_trading_time():
     from datetime import datetime as _dt
-    now = _dt.now()
+    from zoneinfo import ZoneInfo as _ZI
+    now = _dt.now(_ZI("Asia/Shanghai"))
     if now.weekday() >= 5:
         return False
     t = now.hour * 100 + now.minute
@@ -14227,10 +14228,15 @@ def recommended_stocks(
                     isinstance(mt_doc, dict)
                     and mt_doc.get("status") == "READY"
                     and isinstance(unified_pool, dict)
-                    and unified_pool.get("status") == "READY"
-                    and mt_doc.get("truth_hash")
-                    and unified_pool.get("truth_hash")
-                    and unified_pool.get("truth_hash") != mt_doc.get("truth_hash")
+                    and (
+                        unified_pool.get("status") == "UNAVAILABLE"
+                        or (
+                            unified_pool.get("status") == "READY"
+                            and mt_doc.get("truth_hash")
+                            and unified_pool.get("truth_hash")
+                            and unified_pool.get("truth_hash") != mt_doc.get("truth_hash")
+                        )
+                    )
                 ):
                     unified_pool = build_four_lane_pool(eng, mt_doc, trade_date=mt_doc.get("trade_date"), persist=True, force=True)
                 if isinstance(unified_pool, dict) and unified_pool.get("status") == "WAITING_DATA":
@@ -14358,14 +14364,20 @@ def recommended_stocks(
                             "no_chase_price": it.get("no_chase_price"),
                             "invalidation_reason": it.get("invalidation_condition") or "",
                             "recommend_status": "WATCH" if (act_lvl == "WATCH_ONLY" or pos_cap <= 0) else "ALLOW",
+                            "chase_risk_status": "ALLOW" if (sig_st in {"BUY_READY", "CONFIRM"} and act_lvl != "WATCH_ONLY" and pos_cap > 0) else "WATCH",
+                            "ordinary_buy_eligible": 1 if (sig_st in {"BUY_READY", "CONFIRM"} and act_lvl != "WATCH_ONLY" and pos_cap > 0) else 0,
                             "signal_status": sig_st,
                             "action_level": act_lvl,
                             "action_label": str(pol.get("action_label") or ""),
                             "position_cap_pct": pos_cap,
-                            "single_stock_cap_pct": single_cap,
+                            "single_stock_cap_pct": float(vp_it.get("weight_pct")) if vp_it and vp_it.get("weight_pct") is not None else single_cap,
                             "effective_position_cap_pct": pos_cap,
-                            "effective_single_cap_pct": single_cap,
-                            "position_weight": 0.0 if (act_lvl == "WATCH_ONLY" or single_cap <= 0) else round(min(float(single_cap), max(2.0, float(single_cap) * 0.85)), 2),
+                            "effective_single_cap_pct": float(vp_it.get("weight_pct")) if vp_it and vp_it.get("weight_pct") is not None else single_cap,
+                            "position_weight": (
+                                0.0
+                                if (act_lvl == "WATCH_ONLY" or single_cap <= 0)
+                                else (round(float(vp_it["weight_pct"]), 2) if (vp_it and vp_it.get("weight_pct") is not None) else round(min(float(single_cap), max(2.0, float(single_cap) * 0.85)), 2))
+                            ),
                             "reason": str(it.get("reason") or ""),
                             "volume_price_tag": str(it.get("volume_price_tag") or "量价均衡"),
                             "volume_price_features": dict(it.get("volume_price_features") or {}),
@@ -14396,6 +14408,12 @@ def recommended_stocks(
                         mt_gate_out = dict(mt_doc.get("no_trade_gate") or {})
                         mt_gate_out["position_cap_pct"] = pos_cap
                         mt_gate_out["single_stock_cap_pct"] = single_cap
+                        if unified_pool.get("verified_strategy_version") and isinstance(unified_pool.get("decision"), dict):
+                            vdec = unified_pool["decision"]
+                            mt_gate_out["no_trade"] = (str(vdec.get("status") or "").upper() != "TRADE") or pos_cap <= 0
+                            mt_gate_out["light"] = str(vdec.get("light") or ("GREEN" if not mt_gate_out["no_trade"] else "YELLOW"))
+                            if vdec.get("headline"):
+                                mt_gate_out["headline"] = str(vdec["headline"])
                         result["no_trade_gate"] = mt_gate_out
                         result["sentiment"] = dict(mt_doc.get("sentiment") or {})
                     live_quote_meta = {"quote_is_live": False, "live_snapshot_at": None, "live_count": 0}

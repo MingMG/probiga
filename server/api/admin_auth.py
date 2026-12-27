@@ -15,10 +15,11 @@ import hmac
 import ipaddress
 import math
 import os
+import posixpath
 import secrets
 import threading
 import time
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from fastapi import Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
@@ -62,6 +63,9 @@ PROTECTED_PAGE_PATHS = {
 
 _SESSION_GEN_LOCK = threading.Lock()
 _SESSION_REVOCATION_GEN = 0
+_SESSION_GEN_CACHE_TS = 0.0
+_SESSION_GEN_KV_KEY = "_admin_session_revocation_gen"
+_SESSION_GEN_CACHE_TTL = 2.0
 
 _TOKEN_RL_LOCK = threading.Lock()
 _TOKEN_FAILURES: OrderedDict[str, deque[float]] = OrderedDict()
@@ -69,16 +73,61 @@ _TOKEN_LOCKOUTS: OrderedDict[str, float] = OrderedDict()
 _TOKEN_RL_MAX_IPS = 4096
 
 
+def _db_read_session_gen() -> int | None:
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return None
+    try:
+        from server.api.routers._engine import get_engine
+        from server.engine.gj_live_broker import _kv_get
+        eng = get_engine()
+        with eng.connect() as conn:
+            val = _kv_get(conn, _SESSION_GEN_KV_KEY, None)
+        if isinstance(val, dict) and "gen" in val:
+            return max(0, int(val["gen"]))
+        if isinstance(val, int):
+            return max(0, val)
+    except Exception:
+        return None
+    return None
+
+
+def _db_bump_session_gen(min_gen: int) -> int:
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return min_gen
+    try:
+        from server.api.routers._engine import get_engine
+        from server.engine.gj_live_broker import _kv_get, _kv_set
+        eng = get_engine()
+        with eng.begin() as conn:
+            cur = _kv_get(conn, _SESSION_GEN_KV_KEY, None, for_update=True)
+            cur_gen = int(cur["gen"]) if isinstance(cur, dict) and "gen" in cur else (int(cur) if isinstance(cur, int) else 0)
+            nxt = max(cur_gen + 1, int(min_gen))
+            _kv_set(conn, _SESSION_GEN_KV_KEY, {"gen": nxt}, updated_by="admin_auth")
+            return nxt
+    except Exception:
+        return min_gen
+
+
 def revoke_all_operator_sessions() -> int:
-    """Invalidate all previously issued operator session cookies in this process."""
-    global _SESSION_REVOCATION_GEN
+    """Invalidate all previously issued operator session cookies across restarts and workers."""
+    global _SESSION_REVOCATION_GEN, _SESSION_GEN_CACHE_TS
     with _SESSION_GEN_LOCK:
-        _SESSION_REVOCATION_GEN += 1
+        target = _SESSION_REVOCATION_GEN + 1
+        persisted = _db_bump_session_gen(target)
+        _SESSION_REVOCATION_GEN = max(target, persisted)
+        _SESSION_GEN_CACHE_TS = time.monotonic()
         return _SESSION_REVOCATION_GEN
 
 
 def _current_session_gen() -> int:
+    global _SESSION_REVOCATION_GEN, _SESSION_GEN_CACHE_TS
+    now = time.monotonic()
     with _SESSION_GEN_LOCK:
+        if now - _SESSION_GEN_CACHE_TS >= _SESSION_GEN_CACHE_TTL:
+            persisted = _db_read_session_gen()
+            if persisted is not None and persisted > _SESSION_REVOCATION_GEN:
+                _SESSION_REVOCATION_GEN = persisted
+            _SESSION_GEN_CACHE_TS = now
         return _SESSION_REVOCATION_GEN
 
 
@@ -184,13 +233,18 @@ def _prefix_match(path: str, prefix: str) -> bool:
 
 def is_admin_protected_path(path: str, method: str) -> bool:
     del method
-    normalized_path = path or "/"
+    raw_path = unquote(path or "/")
+    normalized_path = posixpath.normpath(raw_path) if raw_path.startswith("/") else raw_path
+    if raw_path == "/":
+        normalized_path = "/"
     if any(_prefix_match(normalized_path, prefix) for prefix in PUBLIC_API_PREFIXES):
         return False
     if normalized_path in PUBLIC_PATHS:
         return False
     if normalized_path.startswith("/static/"):
-        return normalized_path.lower().endswith((".html", ".htm"))
+        # Strip trailing slashes, dots, spaces, and Windows NTFS alternate data stream suffixes (::$DATA)
+        clean_leaf = normalized_path.split("::", 1)[0].rstrip("/. ").lower()
+        return clean_leaf.endswith((".html", ".htm"))
     if normalized_path.startswith("/api/"):
         return True
     return normalized_path in PROTECTED_PAGE_PATHS
@@ -271,19 +325,6 @@ def verify_operator_session_cookie(cookie_value: str, expected_token: str) -> bo
         if token_gen != cur_gen or expires_at <= int(time.time()):
             return False
         payload = f"v2.{expires_at}.{token_gen}.{nonce}"
-    elif len(parts) == 4 and parts[0] == "v1":
-        if cur_gen != 0:
-            return False
-        _, raw_exp, nonce, supplied_sig = parts
-        if not nonce or len(supplied_sig) != 64:
-            return False
-        try:
-            expires_at = int(raw_exp)
-        except ValueError:
-            return False
-        if expires_at <= int(time.time()):
-            return False
-        payload = f"v1.{expires_at}.{nonce}"
     else:
         return False
     expected_sig = hmac.new(
@@ -302,8 +343,14 @@ def is_request_authenticated(request: Request) -> bool:
     if not expected:
         return False
     supplied = _request_header_token(request)
-    if supplied and secrets.compare_digest(supplied, expected):
-        return True
+    if supplied:
+        if token_lockout_remaining(request, scope="admin_header") > 0:
+            return False
+        if secrets.compare_digest(supplied, expected):
+            clear_token_failures(request, scope="admin_header")
+            return True
+        record_token_failure(request, scope="admin_header")
+        return False
     cookie_value = request.cookies.get(ADMIN_SESSION_COOKIE, "")
     return verify_operator_session_cookie(cookie_value, expected)
 

@@ -1207,8 +1207,7 @@ def run_research_worker(args, token: str) -> int:
 def build_parser() -> argparse.ArgumentParser:
     # Library consumers may inspect a local browser without configuring a
     # production worker. Keep the required host guard at the worker entry.
-    host = os.environ.get("PROBIGA_REMOTE_SSH_HOST", "").strip()
-    default_server_url = f"http://{host}" if host else ""
+    default_server_url = "http://127.0.0.1:18000"
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server-url", default=os.environ.get("PROBIGA_AI_BRIDGE_SERVER_URL", default_server_url))
     parser.add_argument("--token", default="", help="Worker token; prefer PROBIGA_AI_BRIDGE_TOKEN or .env")

@@ -13968,7 +13968,8 @@
                 return '<button type="button" onclick="openStockDetail(\'' + escAttr(x.stock_code) + '\')" style="padding:3px 8px;border-radius:6px;border:1px solid #bfdbfe;background:#eff6ff;color:#1d4ed8;font-size:11.5px;font-weight:700;cursor:pointer;margin-right:6px;margin-top:4px">'
                     + safeText(x.stock_code + ' ' + x.stock_name) + ' · ' + safeText(x._track) + '</button>';
             }).join('');
-            var light = String(mtGate.light || mk.light || 'YELLOW').toUpperCase();
+            var vDec = cp.decision || {};
+            var light = String(vDec.light || mk.light || mtGate.light || 'YELLOW').toUpperCase();
             var lightIcon = light === 'RED' ? '🔴' : (light === 'GREEN' ? '🟢' : '🟡');
             var effCap = cp.effective_position_cap_pct != null ? cp.effective_position_cap_pct : mk.position_cap_pct;
             var laneNames = { short_term: '短线', swing: '波段', main_wave: '主升浪', mainline: '主线' };
@@ -13979,7 +13980,7 @@
             box.innerHTML = '<section style="background:linear-gradient(135deg,#eff6ff,#f8fafc);border:1px solid #bfdbfe;border-radius:12px;padding:12px 14px">'
                 + '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">'
                 + '<div><div style="font-size:11px;color:#1d4ed8;font-weight:800">🎯 与「我的实战交易台」联动结论（' + safeText(dateSpan) + '）</div>'
-                + '<div style="font-size:14px;font-weight:900;color:#0f172a;margin-top:2px">' + lightIcon + ' ' + safeText(mtGate.headline || mk.headline || mk.cycle || '') + '</div>'
+                + '<div style="font-size:14px;font-weight:900;color:#0f172a;margin-top:2px">' + lightIcon + ' ' + safeText(vDec.headline || mk.headline || mtGate.headline || mk.cycle || '') + '</div>'
                 + '<div style="font-size:12px;color:#475569;margin-top:2px">情绪 ' + safeText(mk.cycle || '—') + ' · 生效总仓上限 ≤' + safeText(effCap != null ? effCap + '%' : '—') + ' · 统一四赛道开放：' + safeText(openLanes.length ? openLanes.join(' / ') : '全部冻结（停手空仓）') + ' · 精选 ' + allCands.length + ' 只</div></div>'
                 + '<button type="button" onclick="switchTab(\'my-cockpit\')" style="padding:6px 12px;border:none;border-radius:8px;background:#1d4ed8;color:#fff;font-size:12px;font-weight:700;cursor:pointer">🎯 打开实战交易台体检/下单 →</button></div>'
                 + (chips ? '<div style="margin-top:6px;font-size:11.5px;color:#334155"><strong>统一四赛道精选标的：</strong>' + chips + '</div>' : '')
@@ -14238,7 +14239,7 @@
         h += '<span style="font-size:12px;color:#888;">' + (data.model_version || '') + '</span>';
         h += '</div>';
 
-        var todayStr = new Date().toISOString().split('T')[0];
+        var todayStr = localDateString(new Date());
         var displayDate = data.date || dateStr;
         var dateInfo = todayStr;
         if (displayDate && displayDate !== todayStr) {
