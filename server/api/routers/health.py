@@ -1215,7 +1215,8 @@ _PUBLIC_HEALTH_CACHE_TTL = 10.0
 
 
 @router.get("/health")
-def health(request: Request | None = None):
+def health(request: Request = None):  # type: ignore[assignment]
+    global _PUBLIC_HEALTH_CACHE
     auth = admin_auth_status()
     if request is not None and bool(auth.get("enabled")) and not is_request_authenticated(request):
         return {
@@ -1465,7 +1466,6 @@ def health(request: Request | None = None):
     }
     if use_cache:
         with _PUBLIC_HEALTH_CACHE_LOCK:
-            global _PUBLIC_HEALTH_CACHE
             _PUBLIC_HEALTH_CACHE = (monotonic(), payload)
     return payload
 
