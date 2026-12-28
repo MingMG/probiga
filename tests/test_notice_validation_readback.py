@@ -285,3 +285,43 @@ def test_mysql_native_space_protection_trailer_is_verified():
     missing_trailer = {**group, "packed_rows": group["packed_rows"][:-1]}
     with pytest.raises(RuntimeError, match="trailing bytes"):
         validation._decode_notice_readback_group(missing_trailer, expected_codes={"000001"})
+
+
+def test_notice_source_snapshot_allows_batch_page_count_above_single_stock_hits():
+    from biz.notice import sync_notice_em
+
+    # A 20-stock batch can span 3 pages while one member stock has only 1 notice.
+    payload = {
+        "rows": [{
+            "art_code": "AN202612280001",
+            "title": "关于公司进展的公告",
+            "notice_date": "2026-12-23 00:00:00:000",
+            "codes": [{"stock_code": "000006", "short_name": "深振业A"}],
+            "columns": [{"column_name": "临时公告"}],
+        }],
+        "total_hits": 1,
+        "page_count": 3,
+        "captured_at": "2026-12-28T21:20:21",
+    }
+    fetch, rows, entry = sync_notice_em._notice_source_snapshot(
+        "000006",
+        payload,
+        window_start=date(2026, 11, 13),
+        window_end=date(2026, 12, 29),
+        batch_id="b" * 64,
+        finished_at=datetime(2026, 12, 28, 21, 25, 0),
+    )
+    assert fetch.page_count == 3
+    assert fetch.total_hits == 1
+    assert len(rows) == 1
+    assert entry["stock_code"] == "000006"
+
+    with pytest.raises(ValueError, match="pagination is incomplete"):
+        sync_notice_em._notice_source_snapshot(
+            "000006",
+            {**payload, "page_count": 0},
+            window_start=date(2026, 11, 13),
+            window_end=date(2026, 12, 29),
+            batch_id="b" * 64,
+            finished_at=datetime(2026, 12, 28, 21, 25, 0),
+        )
