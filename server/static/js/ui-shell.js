@@ -558,8 +558,10 @@
         var st = document.createElement('style');
         st.id = 'recentTabsStyle';
         st.textContent = [
-            '.recent-tabs-bar{display:flex;align-items:center;gap:6px;padding:6px 16px;background:#f1f5f9;border-bottom:1px solid #e2e8f0;overflow-x:auto;scrollbar-width:none;min-height:36px}',
+            '.recent-tabs-bar{position:sticky;top:0;z-index:55;display:flex;align-items:center;gap:6px;padding:6px 16px;background:#f1f5f9;border-bottom:1px solid #e2e8f0;overflow-x:auto;scrollbar-width:none;min-height:38px;box-sizing:border-box}',
             '.recent-tabs-bar::-webkit-scrollbar{display:none}',
+            'body.has-recent-tabs .main-content > .header{top:var(--recent-tabs-h,38px)}',
+            'body.has-recent-tabs.ui-shell-modern .modern-subtabs{top:calc(var(--ms-header-h,56px) + var(--recent-tabs-h,38px))}',
             '.recent-tabs-label{font-size:11.5px;color:#64748b;font-weight:600;white-space:nowrap;margin-right:2px}',
             '.recent-tab{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:7px;font-size:12px;font-weight:600;color:#475569;background:#e2e8f0;border:1px solid transparent;cursor:pointer;white-space:nowrap;transition:all .12s}',
             '.recent-tab:hover{background:#fff;color:#0f172a;border-color:#cbd5e1}',
@@ -611,6 +613,8 @@
         ensureRecentTabsStyle();
         if (!recentTabs.length) {
             bar.style.display = 'none';
+            if (document.body) document.body.classList.remove('has-recent-tabs');
+            if (document.documentElement) document.documentElement.style.setProperty('--recent-tabs-h', '0px');
             return;
         }
         bar.style.display = 'flex';
@@ -628,6 +632,8 @@
             html += '<button type="button" class="recent-tabs-clear" onclick="ProBigAUiShell.closeOtherRecentTabs()">关闭其他</button>';
         }
         bar.innerHTML = html;
+        if (document.body) document.body.classList.add('has-recent-tabs');
+        if (document.documentElement) document.documentElement.style.setProperty('--recent-tabs-h', (bar.offsetHeight || 38) + 'px');
     }
     function closeRecentTab(tabId) {
         var idx = -1;
