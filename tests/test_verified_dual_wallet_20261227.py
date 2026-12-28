@@ -811,3 +811,16 @@ def test_etf_trend_wallet_and_hotspot_cluster_news_radar():
     assert "大面率35.7%" in md
 
 
+def test_living_pool_modal_does_not_swallow_delegated_button_clicks():
+    from pathlib import Path
+
+    js = Path("server/static/js/strategy-today.js").read_text(encoding="utf-8")
+    assert 'class="lp-modal' in js
+    # Delegated container click handler handles [data-lp-submit-trade]/[data-lp-close-modal];
+    # inline event.stopPropagation() on .lp-modal swallows every modal button click.
+    assert 'lp-modal" style="width:580px" onclick="event.stopPropagation()"' not in js
+    assert 'lp-modal sm" onclick="event.stopPropagation()"' not in js
+    assert 'if (btn.classList.contains(\'lp-mask\') && e.target !== btn) return;' in js
+
+
+
