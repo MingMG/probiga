@@ -1631,8 +1631,9 @@ def run_daily_zhukuang_funnel(
         with engine.connect() as conn:
             latest = conn.execute(
                 text(
-                    "SELECT MAX(trade_date) FROM sm_stock_kline "
-                    "WHERE k_type = 1 AND adjust_type = 0"
+                    "SELECT trade_date FROM sm_stock_kline "
+                    "WHERE k_type = 1 AND adjust_type = 0 "
+                    "ORDER BY trade_date DESC LIMIT 1"
                 )
             ).scalar()
         if not latest:
@@ -1795,8 +1796,9 @@ def update_zhukuang_paper_scorecard(
     with engine.connect() as conn:
         latest_db_date = conn.execute(
             text(
-                "SELECT MAX(trade_date) FROM sm_stock_kline "
-                "WHERE k_type = 1 AND adjust_type = 0"
+                "SELECT trade_date FROM sm_stock_kline "
+                "WHERE k_type = 1 AND adjust_type = 0 "
+                "ORDER BY trade_date DESC LIMIT 1"
             )
         ).scalar()
         eff_end = str(as_of_date or latest_db_date or tracked_dates[-1])[:10]

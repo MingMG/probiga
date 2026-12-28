@@ -9551,6 +9551,11 @@ def _invalidate_portfolio_snapshot_cache() -> None:
     # Stock-detail results and their short-lived shared holding-strategy overlay
     # must never retain an old position/action after a portfolio mutation.
     _cache_drop_prefix("stock_detail_")
+    try:
+        from server.engine.solo_cockpit import invalidate_solo_cockpit_cache
+        invalidate_solo_cockpit_cache(get_engine())
+    except Exception:
+        pass
 
 
 def _invalidate_market_runtime_caches() -> None:
@@ -9775,12 +9780,13 @@ _STATEMENT_CODE_COLS = ("证券代码", "股票代码", "标的代码", "代码"
 _STATEMENT_NAME_COLS = ("证券名称", "股票名称", "名称", "简称", "short_name", "name")
 _STATEMENT_HOLD_QTY_COLS = ("股票余额", "持仓数量", "当前持仓", "股份余额", "当前余额", "持仓股数", "持仓", "可用余额", "shares")
 _STATEMENT_COST_COLS = ("成本价", "参考成本价", "买入均价", "摊薄成本价", "保本价", "cost_price")
-_STATEMENT_DIR_COLS = ("买卖标志", "交易类别", "业务名称", "操作", "方向", "买卖", "交易类型", "trans_type")
+_STATEMENT_DIR_COLS = ("买卖标志", "委托方向", "交易类别", "业务名称", "操作", "方向", "买卖", "交易类型", "trans_type")
 _STATEMENT_TRADE_QTY_COLS = ("成交数量", "发生数量", "数量", "成交股数", "股数")
 _STATEMENT_TRADE_PRICE_COLS = ("成交均价", "成交价格", "成交价", "价格", "price")
 _STATEMENT_DATE_COLS = ("成交日期", "发生日期", "交收日期", "交割日期", "委托日期", "日期", "trans_date")
 _STATEMENT_TIME_COLS = ("成交时间", "发生时间", "委托时间", "时间", "trans_time")
 _STATEMENT_AMOUNT_COLS = ("成交金额", "发生金额", "金额", "amount")
+_STATEMENT_DEAL_ID_COLS = ("成交编号", "成交序号", "合同编号", "deal_id", "trade_id")
 _STATEMENT_FEE_COLS = ("手续费", "佣金", "净佣金", "印花税", "过户费", "其他费", "交易规费", "费用", "fee")
 _STATEMENT_NON_TRADE_KEYWORDS = (
     "利息归本", "银行转证券", "证券转银行", "红利入账", "股息入账",
@@ -9845,12 +9851,25 @@ def _parse_statement_table(raw_bytes: bytes, filename: str) -> list[dict[str, st
     if not text_body:
         raise ValueError("无法识别文件编码，请另存为 UTF-8 或 GBK 格式的 CSV/TXT/XLSX")
 
+    def _norm_hdr(cell: str) -> str:
+        return re.sub(r"[↓↑▲▼\s]+$", "", str(cell or "").strip().strip("'\"="))
+
     lines = [ln for ln in text_body.splitlines() if ln.strip()]
     header_idx = -1
-    delimiter = "\t"
+    delimiter: str | None = "\t"
     for idx, ln in enumerate(lines[:30]):
-        delim = "\t" if "\t" in ln else ("," if "," in ln else ";")
-        cells = [c.strip().strip("'\"=") for c in next(csv.reader([ln], delimiter=delim))]
+        if "\t" in ln:
+            delim: str | None = "\t"
+            cells = [_norm_hdr(c) for c in next(csv.reader([ln], delimiter="\t"))]
+        elif "," in ln:
+            delim = ","
+            cells = [_norm_hdr(c) for c in next(csv.reader([ln], delimiter=","))]
+        elif ";" in ln:
+            delim = ";"
+            cells = [_norm_hdr(c) for c in next(csv.reader([ln], delimiter=";"))]
+        else:
+            delim = None
+            cells = [_norm_hdr(c) for c in re.split(r"\s+", ln.strip())]
         if any(c in _STATEMENT_CODE_COLS for c in cells):
             header_idx = idx
             delimiter = delim
@@ -9858,10 +9877,15 @@ def _parse_statement_table(raw_bytes: bytes, filename: str) -> list[dict[str, st
     if header_idx < 0:
         raise ValueError("未找到“证券代码/股票代码”表头列，请确认导出的是交割单或持仓表")
 
-    reader = csv.reader(lines[header_idx:], delimiter=delimiter)
-    headers = [c.strip().strip("'\"=") for c in next(reader)]
+    if delimiter is None:
+        headers = [_norm_hdr(c) for c in re.split(r"\s+", lines[header_idx].strip())]
+        row_iter = [re.split(r"\s+", ln.strip()) for ln in lines[header_idx + 1:]]
+    else:
+        reader = csv.reader(lines[header_idx:], delimiter=delimiter)
+        headers = [_norm_hdr(c) for c in next(reader)]
+        row_iter = list(reader)
     records: list[dict[str, str]] = []
-    for row in reader:
+    for row in row_iter:
         if not row or not any(str(c).strip() for c in row):
             continue
         rec = {}
@@ -9898,6 +9922,7 @@ def _parse_statement_records(records: list[dict[str, str]]) -> dict[str, Any]:
         date_col = _pick_col(headers, _STATEMENT_DATE_COLS)
         time_col = _pick_col(headers, _STATEMENT_TIME_COLS)
         amount_col = _pick_col(headers, _STATEMENT_AMOUNT_COLS)
+        deal_id_col = _pick_col(headers, _STATEMENT_DEAL_ID_COLS)
         fee_cols = [c for c in _STATEMENT_FEE_COLS if c in headers]
         balance_col = hold_qty_col if (hold_qty_col and hold_qty_col != qty_col) else None
         trades: list[dict[str, Any]] = []
@@ -9930,6 +9955,9 @@ def _parse_statement_records(records: list[dict[str, str]]) -> dict[str, Any]:
             tm = re.search(r"(\d{1,2}:\d{2}(?::\d{2})?)", t_raw)
             bal_f = _clean_statement_float(r.get(balance_col)) if balance_col else None
             post_balance = max(0, int(round(bal_f))) if bal_f is not None else None
+            deal_id = str(r.get(deal_id_col) or "").strip() if deal_id_col else ""
+            if deal_id in {"-", "--", "nan", "None"}:
+                deal_id = ""
             trades.append({
                 "stock_code": code,
                 "short_name": str(r.get(name_col) or "").strip() if name_col else "",
@@ -9939,8 +9967,9 @@ def _parse_statement_records(records: list[dict[str, str]]) -> dict[str, Any]:
                 "amount": amount,
                 "fee": round(fee_sum, 2) if fee_cols else None,
                 "trans_date": _clean_statement_date(r.get(date_col)) if date_col else date.today().isoformat(),
-                "trans_time": tm.group(1)[:5] if tm else "15:00",
+                "trans_time": tm.group(1)[:8] if tm else "15:00",
                 "trans_time_full": tm.group(1) if tm else "15:00:00",
+                "deal_id": deal_id,
                 "post_balance": post_balance,
                 "row_idx": row_idx,
             })
@@ -9969,23 +9998,53 @@ def _parse_statement_records(records: list[dict[str, str]]) -> dict[str, Any]:
 
 
 @router.post("/portfolio/import-statement")
-async def portfolio_import_statement(request: Request, filename: str = Query(default="")):
-    """导入券商（东财/同花顺/QMT等）导出的持仓表或交割单（CSV/TXT/XLS/XLSX）"""
+async def portfolio_import_statement(
+    request: Request,
+    filename: str = Query(default=""),
+    preview: bool = Query(default=False),
+):
+    """导入券商（东财/同花顺/QMT等）导出的持仓表或交割单（支持文件上传或直接粘贴文本，支持 preview 预览）"""
     from starlette.concurrency import run_in_threadpool
 
     raw = await request.body()
     if not raw:
-        return {"status": "error", "error": "上传文件为空"}
+        return {"status": "error", "error": "上传内容为空"}
     if len(raw) > 5 * 1024 * 1024:
         return {"status": "error", "error": "文件超过 5MB 上限"}
 
     def _run_sync() -> dict[str, Any]:
-        return _portfolio_import_statement_sync(raw, filename or "")
+        return _portfolio_import_statement_sync(raw, filename or "", preview=preview)
 
     return await run_in_threadpool(_run_sync)
 
 
-def _portfolio_import_statement_sync(raw: bytes, filename: str) -> dict[str, Any]:
+def _is_statement_trade_duplicate(item: dict[str, Any]) -> bool:
+    code = item["stock_code"]
+    deal_id = str(item.get("deal_id") or "").strip()
+    if deal_id:
+        dup = _read_sql(
+            "SELECT 1 FROM st_trade_flow WHERE stock_code = :c AND source = 'broker_import' "
+            "AND reason LIKE :pat LIMIT 1",
+            {"c": code, "pat": f"%[deal:{deal_id}]%"},
+        )
+        return bool(dup)
+    dup = _read_sql(
+        """
+        SELECT 1 FROM st_trade_flow
+        WHERE stock_code = :c AND source = 'broker_import'
+          AND trans_date = :td AND trans_type = :tt
+          AND shares = :sh AND ABS(price - :pr) < 0.001
+        LIMIT 1
+        """,
+        {
+            "c": code, "td": item["trans_date"], "tt": item["trans_type"],
+            "sh": item["shares"], "pr": item["price"],
+        },
+    )
+    return bool(dup)
+
+
+def _portfolio_import_statement_sync(raw: bytes, filename: str, *, preview: bool = False) -> dict[str, Any]:
     try:
         records = _parse_statement_table(raw, filename or "")
         parsed = _parse_statement_records(records)
@@ -9993,9 +10052,69 @@ def _portfolio_import_statement_sync(raw: bytes, filename: str) -> dict[str, Any
         if not rows:
             return {"status": "error", "error": "未解析到有效的 A 股持仓或买卖记录"}
 
+        mode = parsed["mode"]
+        if preview:
+            if mode == "holdings":
+                preview_rows = [
+                    {
+                        "stock_code": item["stock_code"],
+                        "short_name": item["short_name"],
+                        "shares": item["shares"],
+                        "cost_price": item["cost_price"],
+                        "duplicate": False,
+                    }
+                    for item in rows
+                ]
+                return {
+                    "status": "ok",
+                    "preview": True,
+                    "mode": "holdings",
+                    "rows": preview_rows,
+                    "new_count": len(preview_rows),
+                    "duplicate_count": 0,
+                    "skipped_non_trade": 0,
+                    "message": f"识别到 {len(preview_rows)} 只持仓记录（预览模式，尚未写入）",
+                }
+            rows_sorted = sorted(
+                rows,
+                key=lambda x: (x["trans_date"], x.get("trans_time_full") or x["trans_time"], int(x.get("row_idx") or 0)),
+            )
+            seen_batch_deals: set[tuple[str, str]] = set()
+            preview_rows = []
+            dup_cnt = 0
+            for item in rows_sorted:
+                did = str(item.get("deal_id") or "").strip()
+                is_dup = _is_statement_trade_duplicate(item) or (bool(did) and (item["stock_code"], did) in seen_batch_deals)
+                if did:
+                    seen_batch_deals.add((item["stock_code"], did))
+                if is_dup:
+                    dup_cnt += 1
+                preview_rows.append({
+                    "stock_code": item["stock_code"],
+                    "short_name": item["short_name"],
+                    "trans_type": item["trans_type"],
+                    "price": item["price"],
+                    "shares": item["shares"],
+                    "amount": item["amount"],
+                    "trans_date": item["trans_date"],
+                    "trans_time": item["trans_time"],
+                    "deal_id": did,
+                    "duplicate": is_dup,
+                })
+            new_cnt = len(preview_rows) - dup_cnt
+            return {
+                "status": "ok",
+                "preview": True,
+                "mode": "trades",
+                "rows": preview_rows,
+                "new_count": new_cnt,
+                "duplicate_count": dup_cnt,
+                "skipped_non_trade": int(parsed.get("skipped_non_trade") or 0),
+                "message": f"识别到 {len(preview_rows)} 笔成交（新增 {new_cnt} 笔 · 已导入重复 {dup_cnt} 笔，预览未写入）",
+            }
+
         _ensure_portfolio_position_columns()
         _ensure_portfolio_trans_log_table()
-        mode = parsed["mode"]
         if mode == "holdings":
             updated = 0
             for item in rows:
@@ -10064,17 +10183,7 @@ def _portfolio_import_statement_sync(raw: bytes, filename: str) -> dict[str, Any
 
         for item in rows_sorted:
             code = item["stock_code"]
-            dup = _read_sql("""
-                SELECT 1 FROM st_trade_flow
-                WHERE stock_code = :c AND source = 'broker_import'
-                  AND trans_date = :td AND trans_type = :tt
-                  AND shares = :sh AND ABS(price - :pr) < 0.001
-                LIMIT 1
-            """, {
-                "c": code, "td": item["trans_date"], "tt": item["trans_type"],
-                "sh": item["shares"], "pr": item["price"],
-            })
-            if dup:
+            if _is_statement_trade_duplicate(item):
                 skipped += 1
                 continue
             name = item["short_name"]
@@ -10083,17 +10192,30 @@ def _portfolio_import_statement_sync(raw: bytes, filename: str) -> dict[str, Any
                 name = nr[0].get("short_name", code) if nr else code
             fee = item["fee"] if item["fee"] is not None else round(_fee(item["trans_type"], item["price"], item["shares"]), 2)
             ft = "watch_buy" if item["trans_type"] == "buy" else "watch_sell"
+            deal_id = str(item.get("deal_id") or "").strip()
+            reason_txt = f"交割单导入 [deal:{deal_id}]" if deal_id else "交割单导入"
             _exec_sql("""
                 INSERT INTO st_trade_flow
                 (stock_code, short_name, flow_type, source, strategy_type, trade_mode, trans_type,
                  price, shares, amount, fee, reason, ai_score, trans_date, trans_time)
                 VALUES (:c, :n, :ft, 'broker_import', '', 'manual_bookkeeping', :tt,
-                        :pr, :sh, :amt, :fee, '交割单导入', 0, :td, :tm)
+                        :pr, :sh, :amt, :fee, :rsn, 0, :td, :tm)
             """, {
                 "c": code, "n": name, "ft": ft, "tt": item["trans_type"],
                 "pr": item["price"], "sh": item["shares"], "amt": item["amount"],
-                "fee": fee, "td": item["trans_date"], "tm": item["trans_time"],
+                "fee": fee, "rsn": reason_txt, "td": item["trans_date"], "tm": item["trans_time"],
             })
+            try:
+                _portfolio_log_trans(
+                    code,
+                    item["trans_type"],
+                    item["price"],
+                    item["shares"],
+                    source="broker_import",
+                    trans_date=item["trans_date"],
+                )
+            except Exception as exc:
+                _record_fallback("portfolio_import_log_trans", exc)
             cur = _read_sql("SELECT shares, cost_price, sort_order FROM st_user_portfolio WHERE stock_code = :c LIMIT 1", {"c": code})
             old_sh = int(cur[0].get("shares") or 0) if cur else 0
             old_cp = float(cur[0].get("cost_price") or 0.0) if cur else 0.0

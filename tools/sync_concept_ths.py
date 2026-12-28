@@ -7,6 +7,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+from contextlib import nullcontext
 from sqlalchemy import text
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -14,10 +15,13 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from server.common.batch_db import create_batch_engine
+from server.common.mysql_lock import mysql_named_lock
 from biz.stock_info.sync_stock_info import sync_concept_code_ths
 from biz.stock_info.ths_members import RESULT_SCHEMA, result_hash, sync_member_partitions
 from server.common.batch_db import read_frame
 from server.common.authoritative_market_clock import authoritative_closed_trade_date
+
+THS_RUN_LOCK_NAME = "probiga.ths.members.run"
 
 
 def resume_catalog(engine):
@@ -78,9 +82,19 @@ def run_sync(engine):
 def main():
     engine = create_batch_engine()
     try:
-        result = run_sync(engine)
+        # Prevent overlapping sync_concept_ths processes from colliding on THS rate limits.
+        lock_ctx = (
+            mysql_named_lock(engine, THS_RUN_LOCK_NAME, timeout_seconds=0)
+            if getattr(getattr(engine, "dialect", None), "name", "") == "mysql"
+            else nullcontext()
+        )
+        with lock_ctx:
+            result = run_sync(engine)
         print(json.dumps(result, ensure_ascii=False, separators=(",", ":")), flush=True)
         return 0 if result["status"] == "COMPLETE" else 2
+    except TimeoutError:
+        print(f"THS acquisition skipped: another instance holds {THS_RUN_LOCK_NAME}", file=sys.stderr, flush=True)
+        return 2
     except Exception as exc:
         reason = str(exc)[:1200] if isinstance(exc, RuntimeError) and str(exc).startswith("THS ") else type(exc).__name__
         print(f"THS acquisition failed: {reason}", file=sys.stderr, flush=True)

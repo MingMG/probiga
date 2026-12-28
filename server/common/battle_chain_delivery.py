@@ -439,7 +439,16 @@ def build_cool_off_guard(
         td_resolved = str(trade_date or "").strip()[:10]
         if not td_resolved and holdings is None:
             try:
-                td_resolved = str(conn.execute(text("SELECT MAX(trade_date) FROM sm_stock_kline")).scalar() or "")[:10]
+                td_resolved = str(
+                    conn.execute(
+                        text(
+                            "SELECT trade_date FROM sm_stock_kline "
+                            "WHERE k_type = 1 AND adjust_type = 0 "
+                            "ORDER BY trade_date DESC LIMIT 1"
+                        )
+                    ).scalar()
+                    or ""
+                )[:10]
             except Exception:
                 td_resolved = _now_shanghai().date().isoformat()
     if not isinstance(orders, list):
@@ -990,9 +999,21 @@ def _fmt_four_lanes(
             rm_txt = "、".join(f"{x['stock_code']}{x['stock_name']}" for x in removed_items[:5])
             lines.append(f"- **08:30 盘前剔除**（公告/外盘大跌避雷）：{rm_txt}")
         if etf_wallet.get("status") == "READY" and etf_wallet.get("items"):
+            from server.engine.verified_strategy import attach_etf_real_holdings_diff
+            ew_view = (
+                etf_wallet
+                if "rebalance_status_label" in etf_wallet
+                else attach_etf_real_holdings_diff(etf_wallet, None, trade_date=str(pool.get("trade_date") or ""))
+            )
+            diff_parts = [
+                f"{it['name']}({it['shares']}股｜{it.get('delta_action', '')})"
+                for it in (ew_view.get("items") or [])
+                if it.get("shares") or it.get("held_shares")
+            ]
+            reb_tag = f"｜{ew_view['rebalance_status_label']}" if ew_view.get("rebalance_status_label") else ""
             lines.append(
-                f"- **稳健趋势ETF底仓（30% · 3万 · 月初调仓）**：{etf_wallet.get('summary') or ''}"
-                f"（余现金约 `{int(round(float(etf_wallet.get('residual_cash_yuan') or 0)))}` 元）"
+                f"- **稳健趋势ETF底仓（30% · 3万 · 月初调仓）**：{' ＋ '.join(diff_parts) or ew_view.get('summary') or ''}"
+                f"（余现金约 `{int(round(float(ew_view.get('residual_cash_yuan') or 0)))}` 元{reb_tag}）"
             )
         if radar.get("label"):
             s_names = "；".join(

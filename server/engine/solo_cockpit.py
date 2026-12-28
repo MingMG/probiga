@@ -73,6 +73,19 @@ def _db_cache_write(engine, cache_key: str, payload: dict[str, Any], *, source_v
         _LOG.warning("solo_cockpit db cache write failed: %s", exc)
 
 
+def invalidate_solo_cockpit_cache(engine=None) -> None:
+    """Clear in-process and optional DB cockpit cache immediately after portfolio changes."""
+    with _CACHE_LOCK:
+        _CACHE.clear()
+    if engine is not None:
+        try:
+            from server.engine.gj_live_broker import _kv_set
+            with engine.begin() as conn:
+                _kv_set(conn, _DB_CACHE_KEY, {}, updated_by="solo_cache_invalidate")
+        except Exception as exc:
+            _LOG.debug("solo_cockpit db cache invalidate skipped: %s", exc)
+
+
 # Verified Dual-Wallet Scorecard (strict T+1 open buy, unfillable filtered, 0.15% cost)
 BACKTEST_SCORECARD_2Y: dict[str, Any] = {
     "period": "2025-01-02 ~ 2026-12-25",
@@ -200,11 +213,21 @@ def _resolve_date(conn, requested_date: str | None) -> str | None:
             req = ""
     if req:
         val = conn.execute(
-            text("SELECT MAX(trade_date) FROM sm_stock_kline WHERE k_type = 1 AND adjust_type = 0 AND trade_date <= :d"),
+            text(
+                "SELECT trade_date FROM sm_stock_kline "
+                "WHERE k_type = 1 AND adjust_type = 0 AND trade_date <= :d "
+                "ORDER BY trade_date DESC LIMIT 1"
+            ),
             {"d": req},
         ).scalar()
     else:
-        val = conn.execute(text("SELECT MAX(trade_date) FROM sm_stock_kline WHERE k_type = 1 AND adjust_type = 0")).scalar()
+        val = conn.execute(
+            text(
+                "SELECT trade_date FROM sm_stock_kline "
+                "WHERE k_type = 1 AND adjust_type = 0 "
+                "ORDER BY trade_date DESC LIMIT 1"
+            )
+        ).scalar()
     return str(val)[:10] if val is not None else None
 
 
@@ -1035,6 +1058,13 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
     real_holdings_items = [h for h in holdings_diag if h.get("source") != "PAPER_V2"]
     legacy_v2_items = [h for h in holdings_diag if h.get("source") == "PAPER_V2"]
     holding_handoffs = evaluate_holding_handoffs(real_holdings_items, mt)
+    from server.engine.verified_strategy import attach_etf_real_holdings_diff
+    etf_trend_wallet_view = attach_etf_real_holdings_diff(
+        pool.get("etf_trend_wallet") or {},
+        real_holdings_items,
+        engine=engine,
+        trade_date=td,
+    )
 
     payload = {
         "status": "ok",
@@ -1049,7 +1079,7 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
         "verified_strategy_version": pool.get("verified_strategy_version"),
         "decision": pool.get("decision") or {},
         "mainline_radar": pool.get("mainline_radar") or {},
-        "etf_trend_wallet": pool.get("etf_trend_wallet") or {},
+        "etf_trend_wallet": etf_trend_wallet_view,
         "flow_coverage": pool.get("flow_coverage"),
         "action_policy": mt_policy,
         "effective_position_cap_pct": pos_cap_pct,

@@ -1896,8 +1896,9 @@ def resolve_latest_trade_date(
     with engine.connect() as conn:
         d = conn.execute(
             text(
-                f"SELECT MAX(trade_date) FROM sm_stock_kline "
-                f"WHERE k_type = 1 AND adjust_type = 0 AND trade_date {comparator} :today"
+                f"SELECT trade_date FROM sm_stock_kline "
+                f"WHERE k_type = 1 AND adjust_type = 0 AND trade_date {comparator} :today "
+                f"ORDER BY trade_date DESC LIMIT 1"
             ),
             {"today": today_str},
         ).scalar()

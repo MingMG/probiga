@@ -1463,6 +1463,7 @@ def run_intraday_scan(
     delivered = 0
     market_error: Exception | None = None
     holding_t0 = {"checked": 0, "triggered": 0, "delivered": 0}
+    holding_risk = {"checked": 0, "triggered": 0, "delivered": 0}
     pattern_theme: dict[str, Any] = {"status": "skipped", "delivered": 0}
     try:
         expired_batches = expire_research_batches(main_engine, now=observed_at, limit=10)
@@ -1602,6 +1603,17 @@ def run_intraday_scan(
             LOGGER.warning("holding t0 pullback scan skipped: %s", type(exc).__name__)
         try:
             obs_hhmm = observed_at.hour * 60 + observed_at.minute
+            if 9 * 60 + 35 <= obs_hhmm <= 14 * 60 + 55:
+                holding_risk = scan_holding_risk_discipline_alerts(
+                    main_engine,
+                    current_engine,
+                    mode=normalized_mode,
+                    now=observed_at,
+                )
+        except Exception as exc:
+            LOGGER.warning("holding risk discipline scan skipped: %s", type(exc).__name__)
+        try:
+            obs_hhmm = observed_at.hour * 60 + observed_at.minute
             if 14 * 60 + 45 <= obs_hhmm <= 14 * 60 + 55:
                 scan_holding_t0_eod_buyback_decision(
                     main_engine,
@@ -1648,6 +1660,7 @@ def run_intraday_scan(
         "research_status": (research_result or {}).get("status"),
         "delivered": delivered,
         "holding_t0": holding_t0,
+        "holding_risk": holding_risk,
         "pattern_theme": pattern_theme,
         "warnings": warnings,
     }
@@ -2528,6 +2541,318 @@ def scan_holding_t0_pullback_alerts(
         "triggered": len(evaluated),
         "delivered": delivered,
         "alerts": evaluated,
+    }
+
+
+def evaluate_holding_risk_discipline_rules(
+    *,
+    stock_code: str,
+    stock_name: str,
+    price: float,
+    cost_price: float | None,
+    change_pct: float | None,
+    high: float | None = None,
+    ma5: float | None = None,
+    ma10: float | None = None,
+    vol_ratio: float | None = None,
+    prev_change_pct: float | None = None,
+    qty: int | None = None,
+    source: str = "USER_MAIN_PORTFOLIO",
+) -> list[dict[str, Any]]:
+    """Pure intraday risk-discipline checks for real holdings (stop-loss, stall, profit protect)."""
+    if price is None or price <= 0:
+        return []
+    pnl_pct = round((price / cost_price - 1.0) * 100.0, 2) if (cost_price and cost_price > 0) else None
+    chg = float(change_pct) if change_pct is not None else 0.0
+    pullback_pct = round((price / high - 1.0) * 100.0, 2) if (high and high > 0) else 0.0
+    hits: list[dict[str, Any]] = []
+
+    def _hit(rule: str, severity: int, label: str, detail: str) -> None:
+        hits.append({
+            "stock_code": stock_code,
+            "stock_name": stock_name,
+            "source": source,
+            "rule": rule,
+            "event_key": f"HOLDING_RISK:{stock_code}:{rule}",
+            "severity": severity,
+            "label": label,
+            "detail": detail,
+            "price": round(price, 4 if price < 5 else 2),
+            "cost_price": round(cost_price, 4) if cost_price else None,
+            "pnl_pct": pnl_pct,
+            "change_pct": round(chg, 2),
+            "qty": qty,
+        })
+
+    if pnl_pct is not None and pnl_pct <= -8.0:
+        _hit(
+            "HARD_STOP",
+            3,
+            f"🔴 硬止损红线 ({pnl_pct:+.2f}%)",
+            f"浮亏 {pnl_pct:+.2f}% 已破 -8% 硬红线（现价 {price:.2f} / 成本 {cost_price:.2f}），严禁补仓死扛，反抽减仓/果断止损。",
+        )
+    elif pnl_pct is not None and pnl_pct < 0 and ma10 and price < ma10 * 0.985:
+        _hit(
+            "BREAK_MA10_LOSS",
+            2,
+            "🟠 破10日线止损警示",
+            f"现价 {price:.2f} 低于 MA10({ma10:.2f}) 且浮亏 {pnl_pct:+.2f}%，反抽减仓控回撤。",
+        )
+
+    had_big_gain = (pnl_pct is not None and pnl_pct >= 4.0) or (prev_change_pct is not None and prev_change_pct >= 9.5)
+    if had_big_gain and vol_ratio is not None and vol_ratio >= 2.2 and -2.0 <= chg <= 3.0:
+        _hit(
+            "HIGH_VOL_STALL",
+            2,
+            f"🟡 高位放量滞涨 (量比{vol_ratio:.1f}x)",
+            f"前期大涨/浮盈 {pnl_pct:+.2f}% 但盘中放量 {vol_ratio:.1f}x 滞涨（今日 {chg:+.2f}%），可分批兑现锁定利润。"
+            if pnl_pct is not None
+            else f"昨涨停/高位放量 {vol_ratio:.1f}x 滞涨（今日 {chg:+.2f}%），注意分批兑现。",
+        )
+    elif pnl_pct is not None and pnl_pct >= 5.0 and pullback_pct <= -3.5 and chg < 9.5:
+        _hit(
+            "PROFIT_PROTECT",
+            2,
+            f"🟡 利润回撤保护 ({pullback_pct:+.1f}%)",
+            f"浮盈 {pnl_pct:+.2f}% 但自日内高点回落 {pullback_pct:+.1f}%（现价 {price:.2f}"
+            + (f" / MA5 {ma5:.2f}" if ma5 else "")
+            + "），逢反抽锁利不坐过山车。",
+        )
+    return hits
+
+
+def scan_holding_risk_discipline_alerts(
+    main_engine: Engine,
+    current_engine: Engine | None = None,
+    *,
+    mode: str = "shadow",
+    now: datetime | None = None,
+    delivery_fn: Callable[..., Any] | None = None,
+    webhook_getter: Callable[..., str] | None = None,
+) -> dict[str, Any]:
+    """Watch real holdings intraday for hard-stop, MA10 break, high-vol stall, and profit protection.
+
+    Deduplicates once per (trade_date, stock_code, rule) in ``st_intraday_alert_state`` so
+    it never spams the same alert repeatedly during the trading session.
+    """
+    from server.common.battle_chain_delivery import load_merged_real_positions
+
+    observed_at = _as_naive_cn(now or china_now())
+    trade_date = observed_at.date().isoformat()
+    with main_engine.connect() as conn:
+        holdings = load_merged_real_positions(conn)
+    if not holdings:
+        return {"checked": 0, "triggered": 0, "delivered": 0, "alerts": []}
+
+    codes = sorted({str(h["stock_code"]).strip().zfill(6) for h in holdings if h.get("stock_code")})
+    ph = ", ".join(f":c{i}" for i in range(len(codes)))
+    c_params = {f"c{i}": c for i, c in enumerate(codes)}
+
+    # 1. Load live intraday quotes (prefer sm_stock_current on current_engine, fallback sm_stock_snapshot)
+    live_map: dict[str, dict[str, Any]] = {}
+    q_eng = current_engine or main_engine
+    for eng_try, tbl in ((q_eng, "sm_stock_current"), (main_engine, "sm_stock_snapshot")):
+        missing = [c for c in codes if c not in live_map]
+        if not missing:
+            break
+        try:
+            with eng_try.connect() as conn:
+                if tbl == "sm_stock_current":
+                    rows = conn.execute(
+                        text(
+                            f"SELECT stock_code, price, open, high, pre_close, change_pct, volume, snapshot_at "
+                            f"FROM sm_stock_current WHERE stock_code IN ({ph})"
+                        ),
+                        c_params,
+                    ).mappings().all()
+                    for r in rows:
+                        sc = str(r["stock_code"]).strip().zfill(6)
+                        px = _finite(r.get("price"), 0.0)
+                        snap_dt = str(r.get("snapshot_at") or "")[:10]
+                        if px > 0 and (not snap_dt or snap_dt == trade_date):
+                            live_map[sc] = dict(r)
+                else:
+                    rows = conn.execute(
+                        text(
+                            f"SELECT stock_code, price, open, high, pre_close, change_pct, volume, trade_date "
+                            f"FROM sm_stock_snapshot WHERE stock_code IN ({ph})"
+                        ),
+                        c_params,
+                    ).mappings().all()
+                    for r in rows:
+                        sc = str(r["stock_code"]).strip().zfill(6)
+                        px = _finite(r.get("price"), 0.0)
+                        if sc not in live_map and px > 0 and str(r.get("trade_date") or "")[:10] == trade_date:
+                            live_map[sc] = dict(r)
+        except Exception as exc:
+            LOGGER.debug("holding risk live quote read from %s skipped: %s", tbl, type(exc).__name__)
+
+    # 2. Load prior <=20 daily closes & 5d avg volume strictly < trade_date (stocks + ETFs)
+    start_45d = (observed_at.date() - timedelta(days=45)).isoformat()
+    hist_bars: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    with main_engine.connect() as conn:
+        for tbl, col in (("sm_stock_kline", "stock_code"), ("sm_etf_kline", "etf_code")):
+            need = [c for c in codes if c not in hist_bars]
+            if not need:
+                break
+            n_ph = ", ".join(f":h{i}" for i in range(len(need)))
+            n_params = {"s": start_45d, "d": trade_date, **{f"h{i}": c for i, c in enumerate(need)}}
+            try:
+                rows = conn.execute(
+                    text(
+                        f"SELECT {col} AS stock_code, trade_date, close, volume, change_pct "
+                        f"FROM {tbl} WHERE k_type = 1 AND adjust_type = 0 "
+                        f"AND {col} IN ({n_ph}) AND trade_date >= :s AND trade_date < :d "
+                        f"ORDER BY {col}, trade_date DESC"
+                    ),
+                    n_params,
+                ).mappings().all()
+                for r in rows:
+                    sc = str(r["stock_code"]).strip().zfill(6)
+                    if len(hist_bars[sc]) < 20:
+                        hist_bars[sc].append(dict(r))
+            except Exception:
+                continue
+
+    # 3. Evaluate rules per real holding (dedup by stock_code + rule)
+    alerts: list[dict[str, Any]] = []
+    seen_event_keys: set[str] = set()
+    for h in holdings:
+        sc = str(h.get("stock_code") or "").strip().zfill(6)
+        q = live_map.get(sc) or {}
+        px = _finite(q.get("price"), 0.0) or _finite(h.get("last_price"), 0.0)
+        if px <= 0:
+            continue
+        bars = hist_bars.get(sc) or []
+        closes = [_finite(b.get("close"), 0.0) for b in bars if _finite(b.get("close"), 0.0) > 0]
+        vols = [_finite(b.get("volume"), 0.0) for b in bars[:5] if _finite(b.get("volume"), 0.0) > 0]
+        prev_chg = _finite(bars[0].get("change_pct"), 0.0) if bars else None
+        ma5 = round((sum(closes[:4]) + px) / 5.0, 4) if len(closes) >= 4 else None
+        ma10 = round((sum(closes[:9]) + px) / 10.0, 4) if len(closes) >= 9 else None
+        cur_vol = _finite(q.get("volume"), 0.0)
+        avg_v5 = (sum(vols) / len(vols)) if vols else 0.0
+        vol_ratio = round(cur_vol / avg_v5, 2) if (cur_vol > 0 and avg_v5 > 0) else None
+        pre_close = _finite(q.get("pre_close"), 0.0) or (closes[0] if closes else 0.0)
+        chg_pct = q.get("change_pct")
+        if chg_pct is None and pre_close > 0:
+            chg_pct = (px / pre_close - 1.0) * 100.0
+        cost = _finite(h.get("cost_price"), 0.0) or None
+        hi = _finite(q.get("high"), 0.0) or None
+        for hit in evaluate_holding_risk_discipline_rules(
+            stock_code=sc,
+            stock_name=str(h.get("short_name") or sc),
+            price=px,
+            cost_price=cost,
+            change_pct=None if chg_pct is None else float(chg_pct),
+            high=hi,
+            ma5=ma5,
+            ma10=ma10,
+            vol_ratio=vol_ratio,
+            prev_change_pct=prev_chg,
+            qty=int(h["qty"]) if h.get("qty") else None,
+            source=str(h.get("source") or "USER_MAIN_PORTFOLIO"),
+        ):
+            if hit["event_key"] not in seen_event_keys:
+                seen_event_keys.add(hit["event_key"])
+                alerts.append(hit)
+
+    if not alerts:
+        return {"checked": len(holdings), "triggered": 0, "delivered": 0, "alerts": []}
+
+    # 4. Daily once-per-(trade_date, event_key) dedup via st_intraday_alert_state
+    already_sent: set[str] = set()
+    try:
+        k_ph = ", ".join(f":k{i}" for i in range(len(alerts)))
+        k_params = {"td": trade_date, **{f"k{i}": a["event_key"] for i, a in enumerate(alerts)}}
+        with main_engine.connect() as conn:
+            sent_rows = conn.execute(
+                text(
+                    f"SELECT event_key FROM {STATE_TABLE} "
+                    f"WHERE trade_date = :td AND event_key IN ({k_ph}) AND last_sent_state = 'SENT'"
+                ),
+                k_params,
+            ).scalars().all()
+            already_sent = {str(x) for x in sent_rows}
+    except Exception as exc:
+        LOGGER.debug("holding risk state lookup skipped: %s", type(exc).__name__)
+
+    fresh = [a for a in alerts if a["event_key"] not in already_sent]
+    delivered = 0
+    if fresh and str(mode).lower() == "live":
+        resolve_wh = webhook_getter or get_wecom_webhook
+        webhook = (
+            resolve_wh("holding_t0", required=False)
+            or resolve_wh("intraday", required=False)
+            or resolve_wh("briefing", required=False)
+        )
+        if webhook:
+            lines = [
+                f"### 🛡️ ProBigA 盘中实盘持仓风控预警 ({trade_date} {observed_at.strftime('%H:%M')})",
+                "> 仅提示风控纪律，不会自动下真实委托。",
+            ]
+            for a in sorted(fresh, key=lambda x: (-int(x["severity"]), x["stock_code"])):
+                qty_txt = f" · {a['qty']}股" if a.get("qty") else ""
+                lines.append(
+                    f"- **{a['stock_code']} {a['stock_name']}**{qty_txt}｜**{a['label']}**：{a['detail']}"
+                )
+            send_fn = delivery_fn or deliver_markdown
+            res = send_fn(
+                webhook,
+                "\n".join(lines),
+                engine=main_engine,
+                delivery_kind="intraday_holding_risk_alert",
+                webhook_kind="holding_t0",
+                title=f"盘中实盘持仓风控预警 ({trade_date})",
+                timeout=10.0,
+            )
+            if getattr(res, "success", bool(res)):
+                delivered = len(fresh)
+                try:
+                    with main_engine.begin() as conn:
+                        for a in fresh:
+                            ev_hash = hashlib.sha256(_json(a).encode("utf-8")).hexdigest()
+                            conn.execute(
+                                text(
+                                    f"DELETE FROM {STATE_TABLE} WHERE trade_date = :td AND event_key = :ek"
+                                ),
+                                {"td": trade_date, "ek": a["event_key"]},
+                            )
+                            conn.execute(
+                                text(
+                                    f"""
+                                    INSERT INTO {STATE_TABLE} (
+                                        trade_date, event_key, cycle, event_type, subject_code, subject_name,
+                                        direction, state, severity, hit_count, miss_count,
+                                        first_seen_at, last_seen_at, last_sent_state, last_sent_at,
+                                        cooldown_until, evidence_hash, evidence_json, updated_at
+                                    ) VALUES (
+                                        :td, :ek, 1, 'HOLDING_RISK', :sc, :sn,
+                                        'DOWN', 'SENT', :sev, 1, 0,
+                                        :now, :now, 'SENT', :now,
+                                        NULL, :eh, :ej, :now
+                                    )
+                                    """
+                                ),
+                                {
+                                    "td": trade_date,
+                                    "ek": a["event_key"],
+                                    "sc": a["stock_code"],
+                                    "sn": a["stock_name"][:190],
+                                    "sev": int(a["severity"]),
+                                    "now": observed_at,
+                                    "eh": ev_hash,
+                                    "ej": _json(a),
+                                },
+                            )
+                except Exception as exc:
+                    LOGGER.warning("holding risk state persist failed: %s", type(exc).__name__)
+
+    return {
+        "checked": len(holdings),
+        "triggered": len(alerts),
+        "fresh": len(fresh),
+        "delivered": delivered,
+        "alerts": alerts,
     }
 
 
