@@ -515,3 +515,51 @@ def test_transient_source_block_remains_scheduler_retryable():
     assert exact.validate_task_result(transient, 2) == "failed"
     assert terminal["retryable"] is False
     assert exact.validate_task_result(terminal, 2) == "blocked"
+
+
+def test_normalize_daily_allows_one_sided_null_sell_or_buy_amount():
+    observed = datetime(2026, 12, 28, 17, 45, 0)
+    raw = {
+        "TRADE_DATE": "2026-12-28 00:00:00",
+        "SECURITY_NAME_ABBR": "乐凯胶片",
+        "SECURITY_CODE": "600135",
+        "SECUCODE": "600135.SH",
+        "CLOSE_PRICE": 10.50,
+        "CHANGE_RATE": 10.06,
+        "TURNOVERRATE": 1.23,
+        "BILLBOARD_NET_AMT": 39504113.46,
+        "BILLBOARD_BUY_AMT": 39504113.46,
+        "BILLBOARD_SELL_AMT": None,
+        "BILLBOARD_DEAL_AMT": 39504113.46,
+        "ACCUM_AMOUNT": 80000000.0,
+        "DEAL_NET_RATIO": 49.38,
+        "DEAL_AMOUNT_RATIO": 49.38,
+        "EXPLANATION": "日涨幅偏离值达7%的证券",
+    }
+    ev = exact.ReportEvidence(
+        report=exact.DAILY_REPORT,
+        trade_date="2026-12-28",
+        rows=(raw,),
+        declared_count=1,
+        declared_pages=1,
+        fetched_pages=1,
+        authoritative_empty=False,
+        response_hash="a" * 64,
+    )
+    rows = exact.normalize_daily(ev, observed_at=observed, build_sha="b" * 40)
+    assert len(rows) == 1
+    assert rows[0]["a_sell_amount"] is None
+    assert rows[0]["a_buy_amount"] == exact.Decimal("39504113.460000")
+
+    both_null = exact.ReportEvidence(
+        report=exact.DAILY_REPORT,
+        trade_date="2026-12-28",
+        rows=({**raw, "BILLBOARD_BUY_AMT": None, "BILLBOARD_SELL_AMT": None},),
+        declared_count=1,
+        declared_pages=1,
+        fetched_pages=1,
+        authoritative_empty=False,
+        response_hash="a" * 64,
+    )
+    with pytest.raises(exact.AListDataBlocked, match="both buy and sell"):
+        exact.normalize_daily(both_null, observed_at=observed, build_sha="b" * 40)

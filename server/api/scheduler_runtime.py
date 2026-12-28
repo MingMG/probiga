@@ -2153,8 +2153,15 @@ def _attach_release_catchup_history(engine, rows: list[dict]) -> bool:
 
 
 def _load_local_release_health(*, timeout_seconds: int = 5) -> dict:
+    health_url = str(os.environ.get("PROBIGA_LOCAL_HEALTH_URL") or "").strip()
+    if not health_url:
+        health_url = (
+            "http://127.0.0.1:18000/api/health"
+            if os.name == "nt"
+            else "http://127.0.0.1/api/health"
+        )
     request = Request(
-        "http://127.0.0.1/api/health",
+        health_url,
         headers={"Accept": "application/json", "User-Agent": "probiga-scheduler/1"},
         method="GET",
     )
@@ -2171,6 +2178,21 @@ def _load_local_release_health(*, timeout_seconds: int = 5) -> dict:
     return payload
 
 
+def _windows_primary_git_identity(code_root: str) -> tuple[str, bool]:
+    """Return (head_sha, worktree_clean) for a Windows primary server checkout."""
+    head = subprocess.run(
+        ["git", "-C", code_root, "rev-parse", "HEAD"],
+        capture_output=True, text=True, timeout=10, check=False,
+    )
+    if head.returncode != 0:
+        return "", False
+    status = subprocess.run(
+        ["git", "-C", code_root, "status", "--porcelain"],
+        capture_output=True, text=True, timeout=10, check=False,
+    )
+    return head.stdout.strip().lower(), (status.returncode == 0 and not status.stdout.strip())
+
+
 def _linux_active_release_ready(
     build_sha: str,
     *,
@@ -2178,8 +2200,35 @@ def _linux_active_release_ready(
     active_code_root_loader=lambda: Path("/opt/ProBigA-current").resolve(
         strict=True
     ),
+    windows_git_identity_loader=_windows_primary_git_identity,
 ) -> tuple[bool, str]:
     """Require the exact healthy API and static link before Linux catch-up."""
+
+    if (
+        os.name == "nt"
+        and str(os.environ.get("PROBIGA_SCHEDULER_EXECUTOR_ROLE") or "").strip().lower()
+        == "linux_standalone"
+    ):
+        code_root = str(os.environ.get("PROBIGA_CODE_ROOT") or "").strip()
+        if not code_root or not Path(code_root).is_dir():
+            return False, "code_root_mismatch"
+        try:
+            head_sha, clean = windows_git_identity_loader(code_root)
+        except Exception as exc:
+            return False, f"windows_git_identity_unavailable:{type(exc).__name__}"
+        if head_sha != build_sha or not clean:
+            return False, "windows_code_identity_mismatch"
+        try:
+            health = health_loader()
+        except Exception as exc:
+            return False, f"active_health_unavailable:{type(exc).__name__}"
+        if (
+            health.get("status") != "ok"
+            or health.get("automatic_real_order_submission") is not False
+            or health.get("real_order_authority") is not False
+        ):
+            return False, "active_health_identity_mismatch"
+        return True, "ready"
 
     expected_root = f"/opt/ProBigA-releases/{build_sha}"
     if os.name != "posix":
@@ -2548,16 +2597,24 @@ def _attach_release_catchup_authorization(
         if (
             cached_at is not None
             and (time.monotonic() - cached_at) < _LINUX_RELEASE_ACTIVATION_TTL_SECONDS
-            and os.name == "posix"
-            and str(os.environ.get("PROBIGA_CODE_ROOT") or "").replace("\\", "/") == expected_root
         ):
-            try:
-                if str(Path("/opt/ProBigA-current").resolve(strict=True)).replace("\\", "/") == expected_root:
+            if (
+                os.name == "posix"
+                and str(os.environ.get("PROBIGA_CODE_ROOT") or "").replace("\\", "/") == expected_root
+            ):
+                try:
+                    if str(Path("/opt/ProBigA-current").resolve(strict=True)).replace("\\", "/") == expected_root:
+                        for row in selected:
+                            row["_release_catchup_authorized"] = True
+                        return True, "ready"
+                except OSError:
+                    pass
+            elif os.name == "nt":
+                code_root = str(os.environ.get("PROBIGA_CODE_ROOT") or "").strip()
+                if code_root and Path(code_root).is_dir():
                     for row in selected:
                         row["_release_catchup_authorized"] = True
                     return True, "ready"
-            except OSError:
-                pass
         ready, reason = _linux_active_release_ready(build_sha)
         if ready:
             ready, reason = _publish_linux_release_activation(
