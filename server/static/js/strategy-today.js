@@ -616,7 +616,7 @@
                     + '<div style="margin-top:4px;font-size:11.5px;color:#475569">规则版本 ' + esc(vp.version || '') + ' · ' + esc(vp.gap_rule || '') + '</div></div>';
             }
 
-            return '<div class="lp-mask" data-lp-close-modal="1"><div class="lp-modal" style="width:580px" onclick="event.stopPropagation()">'
+            return '<div class="lp-mask" data-lp-close-modal="1"><div class="lp-modal" style="width:580px">'
                 + '<div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:6px">'
                 + '<div><button type="button" class="lp-stock-btn" data-lp-stock="' + esc(s.stock_code) + '" style="font-size:16px">' + esc(s.stock_name) + '（' + esc(s.stock_code) + '）📈</button>'
                 + '<div style="font-size:12px;color:#6b7280;margin-top:2px">' + esc(subTxt) + '</div></div>'
@@ -638,7 +638,7 @@
         var isBuy = m.type === 'buy';
         var defaultPrice = s.price != null ? Number(s.price).toFixed(2) : '';
         var defaultQty = isBuy ? 1000 : (s.qty || 1000);
-        return '<div class="lp-mask" data-lp-close-modal="1"><div class="lp-modal sm" onclick="event.stopPropagation()">'
+        return '<div class="lp-mask" data-lp-close-modal="1"><div class="lp-modal sm">'
             + '<h3 style="font-size:15px;margin:0 0 6px">' + (isBuy ? '标记已买：' : '记卖出 / 减仓：') + esc(s.stock_name) + '（' + esc(s.stock_code) + '）</h3>'
             + '<p style="font-size:12.5px;color:#6b7280;margin:0 0 14px">'
             + (isBuy ? '确认后同步写入「我的实盘持仓 / 自选股」，并置顶在车上每天盯止损与卖点（不会给券商下真实委托）。'
