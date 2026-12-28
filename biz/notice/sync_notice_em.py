@@ -1772,7 +1772,7 @@ def _notice_source_snapshot(
         not isinstance(raw, list)
         or any(not isinstance(item, dict) for item in raw)
         or type(total) is not int or total < 0 or len(raw) != total
-        or type(pages) is not int or not 1 <= pages <= max(1, total)
+        or type(pages) is not int or pages < 1
     ):
         raise ValueError("notice source checkpoint pagination is incomplete")
     try:
