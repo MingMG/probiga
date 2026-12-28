@@ -605,6 +605,120 @@ def compute_etf_trend_wallet(
     }
 
 
+def _is_month_start_rebalance_window(engine: Engine | None, trade_date: str) -> bool:
+    """Return True on the first 2 trading days of the calendar month."""
+    td = str(trade_date or "")[:10]
+    if len(td) != 10:
+        return False
+    month_start = td[:8] + "01"
+    if engine is not None:
+        try:
+            with engine.connect() as conn:
+                rows = conn.execute(
+                    text(
+                        "SELECT trade_date FROM si_trade_calendar "
+                        "WHERE trade_status = 1 AND trade_date >= :ms AND trade_date <= :td "
+                        "ORDER BY trade_date ASC LIMIT 3"
+                    ),
+                    {"ms": month_start, "td": td},
+                ).scalars().all()
+            if rows:
+                return len(rows) <= 2
+        except Exception:
+            pass
+    try:
+        return date.fromisoformat(td).day <= 3
+    except ValueError:
+        return False
+
+
+def attach_etf_real_holdings_diff(
+    etf_wallet: Mapping[str, Any] | None,
+    real_holdings: Sequence[Mapping[str, Any]] | None,
+    *,
+    engine: Engine | None = None,
+    trade_date: str | None = None,
+) -> dict[str, Any]:
+    """Overlay actual ETF holdings onto target Risk-Parity shares for one-glance rebalance diffs."""
+    if not isinstance(etf_wallet, Mapping) or not etf_wallet:
+        return {}
+    out = dict(etf_wallet)
+    items = [dict(it) for it in (etf_wallet.get("items") or []) if isinstance(it, Mapping)]
+    if out.get("status") != "READY" or not items:
+        return out
+
+    held_qty_by_code: dict[str, int] = {}
+    for h in (real_holdings or ()):
+        if not isinstance(h, Mapping):
+            continue
+        code = str(h.get("stock_code") or h.get("etf_code") or "").strip().zfill(6)
+        qty = int(h.get("qty") if h.get("qty") is not None else (h.get("shares") or 0))
+        if code and qty > 0:
+            held_qty_by_code[code] = held_qty_by_code.get(code, 0) + qty
+
+    td = str(trade_date or out.get("trade_date") or "")[:10]
+    is_month_start = _is_month_start_rebalance_window(engine, td)
+    held_total = 0.0
+    needs_rebalance = 0
+    enriched: list[dict[str, Any]] = []
+    for it in items:
+        code = str(it.get("etf_code") or "").strip().zfill(6)
+        px = float(it.get("close") or 0.0)
+        tgt_shares = int(it.get("shares") or 0)
+        held_sh = int(held_qty_by_code.get(code, 0))
+        held_val = round(held_sh * px, 0) if px > 0 else 0.0
+        held_total += held_val
+        delta_sh = tgt_shares - held_sh
+        delta_yuan = round(delta_sh * px, 0) if px > 0 else 0.0
+        if delta_sh >= 100:
+            action = f"买 +{delta_sh}股"
+            needs_rebalance += 1
+        elif delta_sh <= -100:
+            action = f"减 {delta_sh}股"
+            needs_rebalance += 1
+        elif tgt_shares == 0 and held_sh == 0:
+            action = "暂留现金"
+        else:
+            action = "已对齐 ✓"
+        enriched.append({
+            **it,
+            "held_shares": held_sh,
+            "held_value_yuan": held_val,
+            "delta_shares": delta_sh,
+            "delta_yuan": delta_yuan,
+            "delta_action": action,
+        })
+
+    est_total = float(out.get("est_total_yuan") or 0.0)
+    if held_total <= 0:
+        reb_label = "🆕 尚未建仓（3万ETF底仓当前0持仓，可随时按目标股数买入）"
+        reb_active = True
+    elif is_month_start:
+        reb_label = (
+            f"📅 月初调仓窗（{needs_rebalance} 只存在 ≥1手差额，按差额微调即可）"
+            if needs_rebalance > 0
+            else "📅 月初调仓窗（当前持仓已对齐目标，无需调仓）"
+        )
+        reb_active = needs_rebalance > 0
+    elif needs_rebalance == 0:
+        reb_label = "✅ 底仓已对齐目标（平时不动，下月初第1交易日再复核）"
+        reb_active = False
+    else:
+        reb_label = f"⏸️ 非月初调仓窗（{needs_rebalance} 只略有偏差，平时不动，等下月初第1交易日微调）"
+        reb_active = False
+
+    out.update({
+        "items": enriched,
+        "held_total_yuan": round(held_total, 0),
+        "gap_total_yuan": round(est_total - held_total, 0),
+        "needs_rebalance_count": needs_rebalance,
+        "is_month_start_window": is_month_start,
+        "rebalance_action_due": reb_active,
+        "rebalance_status_label": reb_label,
+    })
+    return out
+
+
 def _headline_sig(title: str) -> str:
     clean = str(title or "").strip().lstrip("【[(").replace(" ", "").replace("，", "").replace("：", "")
     return clean[:14]

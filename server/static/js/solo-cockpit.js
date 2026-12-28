@@ -532,18 +532,32 @@
             ? (' · 资金流覆盖 ' + esc(fcVal) + ' 只')
             : (fcVal && fcVal.flow_rows ? (' · 资金流覆盖 ' + esc(fcVal.flow_rows) + (fcVal.kline_rows ? '/' + esc(fcVal.kline_rows) : '') + ' 只') : '');
         var etfBoxHtml = '';
+        var uplSummary = ((data.shadow_ledger || {}).unified_paper_ledger) || data.unified_paper_ledger || {};
+        var triNav = uplSummary.tri_wallet_summary || {};
         if (etfWallet && etfWallet.status === 'READY' && Array.isArray(etfWallet.items) && etfWallet.items.length) {
+            var rebLine = etfWallet.rebalance_status_label
+                ? '<div style="font-size:11.5px;font-weight:600;color:' + (etfWallet.rebalance_action_due ? '#0369a1' : '#065f46') + ';margin-bottom:4px">' + esc(etfWallet.rebalance_status_label) +
+                  (etfWallet.held_total_yuan != null ? ' · 当前实持 ¥' + fmtNum(etfWallet.held_total_yuan, 0) + ' / 目标 ¥' + fmtNum(etfWallet.est_total_yuan, 0) : '') + '</div>'
+                : '';
             etfBoxHtml = '<div style="margin-top:6px;padding:6px 8px;border-radius:6px;background:#ffffff;border:1px solid #a7f3d0;color:#0f172a">' +
-                '<div style="font-weight:700;color:#065f46;margin-bottom:4px">🛡️ 稳健趋势ETF底仓（30% · 3万 · 月初调仓 · 免印花税）</div>' +
+                '<div style="font-weight:700;color:#065f46;margin-bottom:3px">🛡️ 稳健趋势ETF底仓（30% · 3万 · 月初调仓 · 免印花税）</div>' +
+                rebLine +
                 '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:4px">' +
                 etfWallet.items.map(function (it) {
                     var upCls = it.above_ma20 ? '#15803d' : '#64748b';
+                    var dSh = Number(it.delta_shares || 0);
+                    var dBg = dSh >= 100 ? '#eff6ff;color:#1d4ed8;border-color:#93c5fd'
+                        : (dSh <= -100 ? '#fffbeb;color:#b45309;border-color:#fcd34d' : '#f0fdf4;color:#15803d;border-color:#86efac');
+                    var diffTag = it.delta_action
+                        ? ' <span style="padding:1px 5px;border-radius:4px;border:1px solid;font-size:10.5px;background:' + dBg + '">实持' + esc(it.held_shares || 0) + ' · ' + esc(it.delta_action) + '</span>'
+                        : '';
                     return '<span style="padding:3px 7px;border-radius:6px;background:#f8fafc;border:1px solid #cbd5e1;font-size:11.5px">' +
-                        stockLink(it.etf_code, it.name) + ' <b>' + esc(it.shares) + '股</b>' +
+                        stockLink(it.etf_code, it.name) + ' 目标<b>' + esc(it.shares) + '股</b>' +
                         ' (¥' + fmtNum(it.est_amount_yuan, 0) + ' · ' + esc(it.weight_pct) + '%)' +
-                        ' <span style="color:' + upCls + '">20日' + fmtPct(it.ret20_pct) + '</span></span>';
+                        ' <span style="color:' + upCls + '">20日' + fmtPct(it.ret20_pct) + '</span>' + diffTag + '</span>';
                 }).join('') +
-                '</div><div style="font-size:11px;color:#475569">' + esc(etfWallet.audit_proof || '') + ' · ' + esc(etfWallet.rebalance_rule || '') + '</div></div>';
+                '</div><div style="font-size:11px;color:#475569">' + esc(etfWallet.audit_proof || '') +
+                (triNav.label ? ' ｜ <b>' + esc(triNav.label) + '</b>' : '') + '</div></div>';
         }
         var hotClusters = Array.isArray(radar.hot_clusters) ? radar.hot_clusters : [];
         var domNews = Array.isArray(radar.domestic_news_highlights) ? radar.domestic_news_highlights : [];
@@ -633,7 +647,10 @@
             '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">' +
             '<div><div style="font-size:11px;color:#64748b;font-weight:600">STEP 4 · 我的实盘持仓防套牢体检（主账户 + 国金实盘 · 拿得住 vs 破位死扛 · 含 5 档主力资金流）</div>' +
             '<h3 style="margin:2px 0 0;font-size:16px">当前实盘监测 ' + esc(holdings.length) + ' 只持仓 · 危险预警 ' + esc(hg.alert_count || 0) + ' 只</h3></div>' +
+            '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+            '<button type="button" id="scImportEmBtn" style="padding:6px 12px;border:1px solid #0f766e;border-radius:8px;background:#f0fdfa;color:#0f766e;font-weight:600;cursor:pointer;font-size:12px">📥 导入东财成交/持仓</button>' +
             '<button type="button" id="scPushWecomBtn" style="padding:6px 12px;border:1px solid #2563eb;border-radius:8px;background:#eff6ff;color:#1d4ed8;font-weight:600;cursor:pointer;font-size:12px">📲 推送持仓预警到企微</button>' +
+            '</div>' +
             '</div>';
         if (holdings.length) {
             html += '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse"><thead><tr>' +
@@ -807,6 +824,16 @@
         if (pushBtn) {
             pushBtn.addEventListener('click', function () { sendHoldingNotify(pushBtn); });
         }
+        var impBtn = container.querySelector('#scImportEmBtn');
+        if (impBtn) {
+            impBtn.addEventListener('click', function () {
+                if (typeof global.openEastmoneyImportModal === 'function') {
+                    global.openEastmoneyImportModal(function () {
+                        global.SoloCockpit.load(currentTradeDate, container, opts);
+                    });
+                }
+            });
+        }
         var snapBtn = container.querySelector('#scShadowSnapBtn');
         if (snapBtn) {
             snapBtn.addEventListener('click', function () {
@@ -906,6 +933,116 @@
             }).join('') + '</tbody></table></div></section>';
     }
 
+    function openEastmoneyImportModal(onSuccess) {
+        var old = document.getElementById('emImportOverlay');
+        if (old) old.remove();
+        var wrap = document.createElement('div');
+        wrap.id = 'emImportOverlay';
+        wrap.style.cssText = 'position:fixed;inset:0;z-index:1200;background:rgba(15,23,42,.5);display:flex;align-items:center;justify-content:center;padding:16px';
+        wrap.innerHTML =
+            '<div style="background:#fff;border-radius:12px;width:680px;max-width:96vw;max-height:88vh;overflow:auto;padding:18px 20px;box-shadow:0 20px 50px rgba(15,23,42,.25);font-size:13px;color:#0f172a">' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">' +
+            '<h3 style="margin:0;font-size:16px">📥 一键导入东财成交 / 持仓表（自动去重防重复记账）</h3>' +
+            '<button type="button" id="emImpClose" style="border:1px solid #cbd5e1;background:#fff;border-radius:6px;padding:3px 9px;cursor:pointer">✕</button>' +
+            '</div>' +
+            '<p style="margin:0 0 10px;font-size:12px;color:#475569">支持直接上传东财「当日成交 / 历史成交 / 资金持仓」导出的 CSV/TXT/XLS/XLSX，或直接复制表格粘贴到下方。先预览核对无重复后再写入「我的实盘持仓」，绝不触发真实下单。</p>' +
+            '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">' +
+            '<input type="file" id="emImpFile" accept=".csv,.txt,.xls,.xlsx,.tsv" style="font-size:12px">' +
+            '<span id="emImpFileHint" style="font-size:11.5px;color:#64748b">或直接粘贴在下方文本框</span>' +
+            '</div>' +
+            '<textarea id="emImpText" rows="5" placeholder="可直接粘贴东财当日成交表（含表头：成交时间 证券代码 证券名称 委托方向 成交数量 成交价格 成交金额 成交编号）" style="width:100%;box-sizing:border-box;padding:8px;border:1px solid #cbd5e1;border-radius:8px;font-family:ui-monospace,monospace;font-size:12px"></textarea>' +
+            '<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px">' +
+            '<button type="button" id="emImpPreviewBtn" style="padding:7px 14px;border:1px solid #2563eb;border-radius:8px;background:#eff6ff;color:#1d4ed8;font-weight:600;cursor:pointer">🔍 解析并预览</button>' +
+            '<button type="button" id="emImpApplyBtn" disabled style="padding:7px 14px;border:none;border-radius:8px;background:#0f766e;color:#fff;font-weight:600;cursor:pointer;opacity:.5">✅ 确认导入并同步持仓</button>' +
+            '</div>' +
+            '<div id="emImpOut" style="margin-top:10px;font-size:12px"></div>' +
+            '</div>';
+        document.body.appendChild(wrap);
+        var closeModal = function () { wrap.remove(); };
+        wrap.addEventListener('click', function (e) { if (e.target === wrap) closeModal(); });
+        wrap.querySelector('#emImpClose').addEventListener('click', closeModal);
+
+        var fileEl = wrap.querySelector('#emImpFile');
+        var textEl = wrap.querySelector('#emImpText');
+        var outEl = wrap.querySelector('#emImpOut');
+        var prevBtn = wrap.querySelector('#emImpPreviewBtn');
+        var applyBtn = wrap.querySelector('#emImpApplyBtn');
+        var pendingBody = null;
+        var pendingName = '';
+
+        function resolvePayload() {
+            if (fileEl && fileEl.files && fileEl.files[0]) {
+                return { body: fileEl.files[0], filename: fileEl.files[0].name || 'statement.csv' };
+            }
+            var txt = (textEl && textEl.value || '').trim();
+            if (!txt) return null;
+            return { body: new Blob([txt], { type: 'text/plain;charset=utf-8' }), filename: 'paste.txt' };
+        }
+
+        prevBtn.addEventListener('click', function () {
+            var pl = resolvePayload();
+            if (!pl) { outEl.innerHTML = '<div style="color:#b91c1c">请先选择导出文件或粘贴成交内容。</div>'; return; }
+            pendingBody = pl.body; pendingName = pl.filename;
+            prevBtn.disabled = true; prevBtn.textContent = '解析中…';
+            outEl.innerHTML = '<div style="color:#2563eb">正在解析并比对已导入记录…</div>';
+            fetch('/api/portfolio/import-statement?preview=true&filename=' + encodeURIComponent(pendingName), {
+                method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: pendingBody
+            }).then(function (r) { return r.json(); }).then(function (d) {
+                prevBtn.disabled = false; prevBtn.textContent = '🔍 解析并预览';
+                if (!d || d.status !== 'ok') {
+                    applyBtn.disabled = true; applyBtn.style.opacity = '.5';
+                    outEl.innerHTML = '<div style="color:#b91c1c;background:#fef2f2;padding:8px 10px;border-radius:8px">解析失败：' + esc((d && d.error) || '格式不识别') + '</div>';
+                    return;
+                }
+                var rows = Array.isArray(d.rows) ? d.rows : [];
+                var isTrades = d.mode === 'trades';
+                var tbl = '<div style="margin-bottom:6px;font-weight:600;color:#0f766e">' + esc(d.message || '') + '</div>' +
+                    '<div style="max-height:220px;overflow:auto;border:1px solid #e2e8f0;border-radius:8px"><table style="width:100%;border-collapse:collapse;font-size:11.5px"><thead><tr style="background:#f8fafc">' +
+                    (isTrades
+                        ? '<th style="padding:5px 6px;text-align:left">日期时间</th><th style="padding:5px 6px;text-align:left">股票</th><th style="padding:5px 6px;text-align:left">方向</th><th style="padding:5px 6px;text-align:right">价格</th><th style="padding:5px 6px;text-align:right">股数</th><th style="padding:5px 6px;text-align:left">成交编号</th><th style="padding:5px 6px;text-align:left">状态</th>'
+                        : '<th style="padding:5px 6px;text-align:left">股票</th><th style="padding:5px 6px;text-align:right">持仓股数</th><th style="padding:5px 6px;text-align:right">成本价</th>') +
+                    '</tr></thead><tbody>' +
+                    rows.map(function (r) {
+                        var muted = r.duplicate ? 'opacity:.5;background:#f8fafc' : '';
+                        if (isTrades) {
+                            var sideTxt = r.trans_type === 'buy' ? '<b style="color:#dc2626">买入</b>' : '<b style="color:#16a34a">卖出</b>';
+                            var stTxt = r.duplicate ? '<span style="color:#64748b">已导入跳过</span>' : '<span style="color:#15803d;font-weight:600">待写入</span>';
+                            return '<tr style="border-top:1px solid #f1f5f9;' + muted + '"><td style="padding:4px 6px">' + esc(r.trans_date + ' ' + (r.trans_time || '')) + '</td><td style="padding:4px 6px">' + esc(r.stock_code + ' ' + (r.short_name || '')) + '</td><td style="padding:4px 6px">' + sideTxt + '</td><td style="padding:4px 6px;text-align:right">' + fmtNum(r.price, 3) + '</td><td style="padding:4px 6px;text-align:right">' + esc(r.shares) + '</td><td style="padding:4px 6px;font-family:monospace">' + esc(r.deal_id || '—') + '</td><td style="padding:4px 6px">' + stTxt + '</td></tr>';
+                        }
+                        return '<tr style="border-top:1px solid #f1f5f9"><td style="padding:4px 6px">' + esc(r.stock_code + ' ' + (r.short_name || '')) + '</td><td style="padding:4px 6px;text-align:right">' + esc(r.shares) + '</td><td style="padding:4px 6px;text-align:right">' + fmtNum(r.cost_price, 4) + '</td></tr>';
+                    }).join('') + '</tbody></table></div>';
+                outEl.innerHTML = tbl;
+                var canApply = Number(d.new_count || 0) > 0;
+                applyBtn.disabled = !canApply;
+                applyBtn.style.opacity = canApply ? '1' : '.5';
+            }).catch(function (err) {
+                prevBtn.disabled = false; prevBtn.textContent = '🔍 解析并预览';
+                outEl.innerHTML = '<div style="color:#b91c1c">请求失败：' + esc(err && err.message || err) + '</div>';
+            });
+        });
+
+        applyBtn.addEventListener('click', function () {
+            if (!pendingBody) return;
+            applyBtn.disabled = true; applyBtn.textContent = '导入中…';
+            fetch('/api/portfolio/import-statement?filename=' + encodeURIComponent(pendingName), {
+                method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: pendingBody
+            }).then(function (r) { return r.json(); }).then(function (d) {
+                if (d && d.status === 'ok') {
+                    outEl.innerHTML = '<div style="color:#15803d;background:#f0fdf4;border:1px solid #86efac;padding:8px 10px;border-radius:8px;font-weight:600">✅ ' + esc(d.message || '导入成功') + '</div>';
+                    applyBtn.textContent = '已完成';
+                    setTimeout(function () { closeModal(); if (typeof onSuccess === 'function') onSuccess(d); }, 700);
+                } else {
+                    applyBtn.disabled = false; applyBtn.textContent = '✅ 确认导入并同步持仓';
+                    outEl.innerHTML = '<div style="color:#b91c1c;background:#fef2f2;padding:8px 10px;border-radius:8px">导入失败：' + esc((d && d.error) || '未知错误') + '</div>';
+                }
+            }).catch(function (err) {
+                applyBtn.disabled = false; applyBtn.textContent = '✅ 确认导入并同步持仓';
+                outEl.innerHTML = '<div style="color:#b91c1c">请求失败：' + esc(err && err.message || err) + '</div>';
+            });
+        });
+    }
+
+    global.openEastmoneyImportModal = openEastmoneyImportModal;
     global.SoloCockpit = {
         mountBacktestScorecard: function (container) {
             if (!container) return;

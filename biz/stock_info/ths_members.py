@@ -380,7 +380,7 @@ def _reuse_published_partitions(engine, records, *, as_of, now):
     return {}
 
 
-def sync_member_partitions(engine, catalog):
+def sync_member_partitions(engine, catalog, *, deadline_seconds: int = 1800):
     if catalog is None or catalog.empty or not {"index_code", "concept_code"}.issubset(catalog.columns):
         raise RuntimeError("THS native catalog is empty or lacks identity columns")
     if catalog["index_code"].duplicated().any() or catalog["concept_code"].duplicated().any():
@@ -450,19 +450,27 @@ def sync_member_partitions(engine, catalog):
         else:
             written += publish_members(engine, collection, concept_code=str(row["concept_code"]))
         remember(index, collection)
+    run_deadline = (time.monotonic() + float(deadline_seconds)) if deadline_seconds and deadline_seconds > 0 else None
+    deadline_hit = False
     for attempt in range(3):
+        if run_deadline is not None and time.monotonic() >= run_deadline:
+            deadline_hit = True
+            break
         if attempt:
             # A gateway may stay unavailable across the reader's immediate
             # request retries. Retry only those partitions after the first
             # collection pass; never fetch or publish a successful index twice.
             time.sleep(5 * attempt)
         retry = []
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        pool = ThreadPoolExecutor(max_workers=4)
+        try:
             futures = {pool.submit(collect_members, str(row["index_code"]), as_of=as_of, fetch=reader): row
                        for row in pending}
+            handled: set[str] = set()
             for progress, future in enumerate(as_completed(futures), start=1):
                 row = futures[future]
                 index = str(row["index_code"])
+                handled.add(index)
                 try:
                     collection = future.result()
                     # Store immutable verified source records before the write;
@@ -482,9 +490,24 @@ def sync_member_partitions(engine, catalog):
                         failed.append({"index_code": index, "error": message[:300]})
                 if progress % 20 == 0 or progress == len(futures):
                     print(f"THS members: pass={attempt + 1} checked={progress}/{len(futures)} complete={len(complete)} failed={len(failed)} retry={len(retry)}", file=sys.stderr, flush=True)
+                if run_deadline is not None and time.monotonic() >= run_deadline and len(handled) < len(futures):
+                    deadline_hit = True
+                    for pending_future in futures:
+                        pending_future.cancel()
+                    break
+        finally:
+            pool.shutdown(wait=not deadline_hit, cancel_futures=deadline_hit)
+        if deadline_hit:
+            break
         if not retry:
             break
         pending = retry
+    if deadline_hit:
+        done_or_failed = set(complete) | {item["index_code"] for item in failed}
+        for row in records:
+            index = str(row["index_code"])
+            if index not in done_or_failed:
+                failed.append({"index_code": index, "error": "THS member sync deadline exceeded"})
     source_root = [[index, result_hash({"source_trade_date": value["source_trade_date"],
         "members": value["members"], "source_proofs": value["source_proofs"]})]
         for index, value in sorted(collections.items())]

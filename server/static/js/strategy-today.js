@@ -307,6 +307,8 @@
             + (state.activeView !== 'all' ? '<button type="button" class="lp-chip-btn" data-lp-view="all">返回全部在池</button>' : '')
             + (state.customOrder && state.groupMode === 'flat' && state.activeView !== 'exit' ? '<button type="button" class="lp-chip-btn" data-lp-reset-sort="1">恢复默认排序</button>' : '')
             + '</div>'
+            + '<div style="display:flex;align-items:center;gap:8px">'
+            + '<button type="button" class="lp-chip-btn" data-lp-import-em="1" style="border-color:#0f766e;color:#0f766e;background:#f0fdfa">📥 导入东财成交</button>'
             + (state.activeView === 'exit' ? '' : (
                 '<div class="lp-ms">'
                 + '<button type="button" class="lp-ms-btn' + (selKeys.length && selKeys.length < 4 ? ' has-filter' : '') + '" data-lp-ms-toggle="1">' + esc(styleBtnTxt) + ' ▾</button>'
@@ -325,6 +327,7 @@
                 ) : '')
                 + '</div>'
             ))
+            + '</div>'
             + '</div>';
 
         var tableHtml = state.activeView === 'exit' ? renderExitTable(d.exited_items || []) : renderActiveTable(d.items || []);
@@ -349,6 +352,7 @@
             dataBarParts.push('外盘数据已到位（' + esc((mk.overseas_captured_at || '').slice(11, 16)) + '）');
         }
         if (mk.paper_validation_label) dataBarParts.push(esc(mk.paper_validation_label));
+        if (mk.tri_wallet_summary && mk.tri_wallet_summary.label) dataBarParts.push('<b>' + esc(mk.tri_wallet_summary.label) + '</b>');
         var walletStripHtml = '<div class="lp-prob-strip" style="background:' + (mk.pool_status === 'WAITING_DATA' ? '#fffbeb' : '#f8fafc') + '">'
             + '<span style="font-weight:700;color:#0f172a">' + esc(decObj.headline || mk.headline || '三钱包策略待更新') + '</span>'
             + '<span style="font-size:11.5px;color:#475569">10万分配：股票7万（主战5万·最多4只｜手感2万·最多2只）＋ 稳健趋势ETF底仓3万（全天候风险平价·月度调仓）</span>'
@@ -360,11 +364,13 @@
         if (etfWalletObj && etfWalletObj.status === 'READY' && Array.isArray(etfWalletObj.items) && etfWalletObj.items.length) {
             etfWalletHtml = '<div class="lp-prob-strip" style="background:#f0fdf4;border-bottom:1px solid #bbf7d0;flex-wrap:wrap;gap:8px">'
                 + '<span style="font-weight:700;color:#166534">🛡️ 稳健趋势ETF底仓（30%·3万）：</span>'
+                + (etfWalletObj.rebalance_status_label ? '<span style="font-size:11.5px;font-weight:600;color:' + (etfWalletObj.rebalance_action_due ? '#0369a1' : '#166534') + '">' + esc(etfWalletObj.rebalance_status_label) + '</span>' : '')
                 + etfWalletObj.items.map(function (it) {
                     var pctStr = (it.ret20_pct >= 0 ? '+' : '') + Number(it.ret20_pct || 0).toFixed(1) + '%';
+                    var diffTxt = it.delta_action ? (' · 实持' + esc(it.held_shares || 0) + ' / <b>' + esc(it.delta_action) + '</b>') : '';
                     return '<span class="lp-pill-soft" style="background:#fff;border:1px solid #86efac;color:#14532d">'
                         + '<button type="button" class="lp-stock-btn" data-lp-stock="' + esc(it.etf_code) + '" style="font-size:12px">' + esc(it.name) + ' <span class="lp-code">' + esc(it.etf_code) + '</span></button>'
-                        + ' · <b>' + esc(it.shares) + '股</b>（约¥' + Math.round(Number(it.est_amount_yuan || 0)) + ' · ' + esc(it.weight_pct) + '% · 20日' + esc(pctStr) + '）</span>';
+                        + ' · 目标<b>' + esc(it.shares) + '股</b>（约¥' + Math.round(Number(it.est_amount_yuan || 0)) + ' · ' + esc(it.weight_pct) + '% · 20日' + esc(pctStr) + diffTxt + '）</span>';
                 }).join('')
                 + '<span style="color:#166534;font-size:11px;margin-left:auto">' + esc(etfWalletObj.audit_proof || etfWalletObj.rebalance_rule || '') + '</span>'
                 + '</div>';
@@ -672,8 +678,15 @@
         container.addEventListener('click', function (e) {
             var target = e.target;
             if (target.closest && target.closest('[data-lp-ms-menu]')) { e.stopPropagation(); }
-            var btn = target.closest ? target.closest('[data-lp-view],[data-lp-gmode],[data-lp-ms-toggle],[data-lp-ms-all],[data-lp-ms-clear],[data-lp-reset-sort],[data-lp-stock],[data-lp-detail],[data-lp-trade],[data-lp-kick],[data-lp-restore],[data-lp-close-modal],[data-lp-submit-trade],[data-lp-nav]') : null;
+            var btn = target.closest ? target.closest('[data-lp-view],[data-lp-gmode],[data-lp-ms-toggle],[data-lp-ms-all],[data-lp-ms-clear],[data-lp-reset-sort],[data-lp-stock],[data-lp-detail],[data-lp-trade],[data-lp-kick],[data-lp-restore],[data-lp-close-modal],[data-lp-submit-trade],[data-lp-nav],[data-lp-import-em]') : null;
             if (!btn || !container.contains(btn)) return;
+
+            if (btn.hasAttribute('data-lp-import-em')) {
+                if (typeof root.openEastmoneyImportModal === 'function') {
+                    root.openEastmoneyImportModal(function () { load(state.container, state.opts); });
+                }
+                return;
+            }
 
             if (btn.hasAttribute('data-lp-gmode')) {
                 state.groupMode = btn.getAttribute('data-lp-gmode') === 'flat' ? 'flat' : 'batch';

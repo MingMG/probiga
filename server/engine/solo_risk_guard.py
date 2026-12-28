@@ -496,6 +496,31 @@ def _summarize_unified_paper_state(state: dict[str, Any]) -> dict[str, Any]:
         float(p.get("shares") or 0) * float(p.get("latest_price") or p.get("entry_price") or 0.0)
         for p in open_pos if p.get("wallet") == "routine"
     )
+    etf_track = state.get("etf_paper_track") if isinstance(state.get("etf_paper_track"), Mapping) else {}
+    etf_init = float(etf_track.get("initial_capital") or 30000.0)
+    etf_nav = float(etf_track.get("nav") or 1.0)
+    etf_ret = round((etf_nav - 1.0) * 100.0, 2)
+    etf_eq = float(etf_track.get("total_equity") or round(etf_init * etf_nav, 2))
+    comb_nav = round(0.7 * nav + 0.3 * etf_nav, 4)
+    comb_ret = round((comb_nav - 1.0) * 100.0, 2)
+    tri_wallet_summary = {
+        "stock_weight_pct": 70,
+        "etf_weight_pct": 30,
+        "stock_nav": nav,
+        "stock_cum_return_pct": round((nav - 1.0) * 100.0, 2),
+        "etf_nav": round(etf_nav, 4),
+        "etf_cum_return_pct": etf_ret,
+        "etf_total_equity": round(etf_eq, 2),
+        "etf_last_rebalance_month": str(etf_track.get("last_rebalance_month") or ""),
+        "etf_active": bool(etf_track.get("last_trade_date")),
+        "combined_nav": comb_nav,
+        "combined_cum_return_pct": comb_ret,
+        "combined_equity_10w": round(100000.0 * comb_nav, 2),
+        "label": (
+            f"三钱包合成净值 {comb_nav:.4f} ({comb_ret:+.2f}%)｜"
+            f"70%股票 {nav:.4f} ＋ 30%趋势ETF {etf_nav:.4f}"
+        ),
+    }
     return {
         "schema": str(state.get("schema") or "probiga.unified-four-lane-paper-ledger.v1"),
         "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
@@ -519,6 +544,17 @@ def _summarize_unified_paper_state(state: dict[str, Any]) -> dict[str, Any]:
             "routine_pct": round(rt_mv / total_equity * 100.0, 1) if total_equity > 0 else 0.0,
             "routine_cap_pct": 20.0,
         },
+        "etf_paper_track": dict(etf_track) if etf_track else {
+            "initial_capital": 30000.0,
+            "cash": 30000.0,
+            "total_equity": 30000.0,
+            "nav": 1.0,
+            "cum_return_pct": 0.0,
+            "last_trade_date": "",
+            "last_rebalance_month": "",
+            "positions": [],
+        },
+        "tri_wallet_summary": tri_wallet_summary,
         "total_equity": total_equity,
         "cash_pct": cash_pct,
         "nav": nav,
@@ -1085,6 +1121,77 @@ def sync_unified_paper_ledger(
         }
         new_curve = [prev_curve_by_d[k] for k in sorted(prev_curve_by_d)[-90:]]
 
+        # Non-breaking 30% ETF Risk-Parity paper track (marked on review, monthly rebalance, never resets 20d stock counter)
+        etf_track_raw = state.get("etf_paper_track")
+        etf_track: dict[str, Any] = dict(etf_track_raw) if isinstance(etf_track_raw, Mapping) else {
+            "initial_capital": 30000.0,
+            "cash": 30000.0,
+            "total_equity": 30000.0,
+            "nav": 1.0,
+            "cum_return_pct": 0.0,
+            "last_trade_date": "",
+            "last_rebalance_month": "",
+            "positions": [],
+        }
+        etf_wallet_doc = action_pool.get("etf_trend_wallet") if isinstance(action_pool.get("etf_trend_wallet"), Mapping) else {}
+        if mode == "review" and etf_wallet_doc.get("status") == "READY" and etf_wallet_doc.get("items"):
+            etf_items = [dict(x) for x in (etf_wallet_doc.get("items") or []) if isinstance(x, Mapping)]
+            px_by_etf = {
+                str(x.get("etf_code") or "").zfill(6): float(x.get("close") or 0.0)
+                for x in etf_items if float(x.get("close") or 0.0) > 0
+            }
+            cur_etf_pos = [dict(p) for p in (etf_track.get("positions") or []) if int(p.get("shares") or 0) > 0]
+            etf_cash = float(etf_track.get("cash") if etf_track.get("cash") is not None else 30000.0)
+            etf_init_cap = float(etf_track.get("initial_capital") or 30000.0)
+            cur_month = td[:7]
+            if not cur_etf_pos or str(etf_track.get("last_rebalance_month") or "") != cur_month:
+                # Mark old holdings to close before monthly rebalance
+                eq_before = etf_cash + sum(
+                    int(p["shares"]) * px_by_etf.get(str(p["etf_code"]).zfill(6), float(p.get("latest_price") or p.get("cost_price") or 0.0))
+                    for p in cur_etf_pos
+                )
+                scale = (eq_before / float(etf_wallet_doc.get("budget_yuan") or 30000.0)) if eq_before > 0 else 1.0
+                new_pos: list[dict[str, Any]] = []
+                spent = 0.0
+                for it in etf_items:
+                    ec = str(it.get("etf_code") or "").zfill(6)
+                    px = px_by_etf.get(ec, 0.0)
+                    tgt_yuan = float(it.get("target_yuan") or 0.0) * scale
+                    sh = int(tgt_yuan // (px * 100.0)) * 100 if px > 0 else 0
+                    if sh > 0:
+                        cost_amt = round(sh * px, 2)
+                        spent += cost_amt
+                        new_pos.append({
+                            "etf_code": ec,
+                            "name": str(it.get("name") or ec),
+                            "shares": sh,
+                            "cost_price": round(px, 4),
+                            "latest_price": round(px, 4),
+                            "market_value": cost_amt,
+                        })
+                etf_cash = round(max(0.0, eq_before - spent), 2)
+                cur_etf_pos = new_pos
+                etf_track["last_rebalance_month"] = cur_month
+            else:
+                for p in cur_etf_pos:
+                    ec = str(p.get("etf_code") or "").zfill(6)
+                    px = px_by_etf.get(ec, float(p.get("latest_price") or p.get("cost_price") or 0.0))
+                    p["latest_price"] = round(px, 4)
+                    p["market_value"] = round(int(p["shares"]) * px, 2)
+            etf_mv = sum(float(p.get("market_value") or 0.0) for p in cur_etf_pos)
+            etf_tot = round(etf_cash + etf_mv, 2)
+            etf_nav_now = round(etf_tot / etf_init_cap, 4) if etf_init_cap > 0 else 1.0
+            etf_track.update({
+                "initial_capital": round(etf_init_cap, 2),
+                "cash": round(etf_cash, 2),
+                "positions_market_value": round(etf_mv, 2),
+                "total_equity": etf_tot,
+                "nav": etf_nav_now,
+                "cum_return_pct": round((etf_nav_now - 1.0) * 100.0, 2),
+                "last_trade_date": td,
+                "positions": cur_etf_pos,
+            })
+
         new_state = {
             "schema": "probiga.unified-four-lane-paper-ledger.v1",
             "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
@@ -1105,6 +1212,7 @@ def sync_unified_paper_ledger(
             "open_positions": open_positions,
             "closed_trades": closed_trades[:120],
             "equity_curve": new_curve,
+            "etf_paper_track": etf_track,
             "legacy_archived_positions": legacy_archived_positions[-50:],
             "legacy_pre_verified_snapshot": legacy_pre_verified_snapshot,
         }

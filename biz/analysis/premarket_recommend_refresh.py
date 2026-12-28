@@ -71,7 +71,11 @@ def _prev_trade_date(engine: Engine, execution_date: str) -> str:
         ).scalar()
         if not val:
             val = conn.execute(
-                text("SELECT MAX(trade_date) FROM sm_stock_kline WHERE trade_date < :d"),
+                text(
+                    "SELECT trade_date FROM sm_stock_kline "
+                    "WHERE k_type = 1 AND adjust_type = 0 AND trade_date < :d "
+                    "ORDER BY trade_date DESC LIMIT 1"
+                ),
                 {"d": execution_date},
             ).scalar()
     return str(val)[:10] if val else ""
