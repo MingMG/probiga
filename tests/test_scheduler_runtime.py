@@ -7868,6 +7868,49 @@ def test_linux_release_catchup_waits_for_exact_health_and_active_link(monkeypatc
     assert reason == "active_health_identity_mismatch"
 
 
+def test_linux_active_release_ready_supports_windows_primary_host(tmp_path, monkeypatch):
+    build_sha = "d" * 40
+    win_health = {
+        "status": "ok",
+        "automatic_real_order_submission": False,
+        "real_order_authority": False,
+    }
+    monkeypatch.setattr(
+        scheduler_runtime,
+        "os",
+        SimpleNamespace(
+            name="nt",
+            environ={
+                "PROBIGA_CODE_ROOT": str(tmp_path),
+                "PROBIGA_SCHEDULER_EXECUTOR_ROLE": "linux_standalone",
+            },
+        ),
+    )
+    ready, reason = scheduler_runtime._linux_active_release_ready(
+        build_sha,
+        health_loader=lambda: win_health,
+        windows_git_identity_loader=lambda _root: (build_sha, True),
+    )
+    assert ready
+    assert reason == "ready"
+
+    ready, reason = scheduler_runtime._linux_active_release_ready(
+        build_sha,
+        health_loader=lambda: win_health,
+        windows_git_identity_loader=lambda _root: (build_sha, False),
+    )
+    assert not ready
+    assert reason == "windows_code_identity_mismatch"
+
+    ready, reason = scheduler_runtime._linux_active_release_ready(
+        build_sha,
+        health_loader=lambda: {**win_health, "real_order_authority": True},
+        windows_git_identity_loader=lambda _root: (build_sha, True),
+    )
+    assert not ready
+    assert reason == "active_health_identity_mismatch"
+
+
 def test_linux_authorization_never_publishes_before_active_health():
     rows = [{"id": 910, "task_type": "stock_finance"}]
     with patch(

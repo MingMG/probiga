@@ -520,15 +520,20 @@ def _normalize_report_row(
     for column in numeric_columns:
         value = row[column]
         if (
-            tuple(business_columns) == INFO_BUSINESS_COLUMNS
-            and column in {
-                "a_buy_amount",
-                "a_sell_amount",
-                "a_buy_amount_rate",
-                "a_sell_amount_rate",
-            }
-            and value in (None, "")
-        ):
+            (
+                tuple(business_columns) == INFO_BUSINESS_COLUMNS
+                and column in {
+                    "a_buy_amount",
+                    "a_sell_amount",
+                    "a_buy_amount_rate",
+                    "a_sell_amount_rate",
+                }
+            )
+            or (
+                tuple(business_columns) == DAILY_BUSINESS_COLUMNS
+                and column in {"a_buy_amount", "a_sell_amount"}
+            )
+        ) and value in (None, ""):
             row[column] = None
         else:
             row[column] = _decimal(value, field=column)
@@ -704,6 +709,10 @@ def normalize_daily(
             numeric_columns=DAILY_NUMERIC_COLUMNS,
             target_date=evidence.trade_date,
         )
+        if row["a_buy_amount"] is None and row["a_sell_amount"] is None:
+            raise AListDataBlocked(
+                "DATA_BLOCKED: Eastmoney daily row omitted both buy and sell amounts"
+            )
         identity = (row["trade_date"], row["stock_code"], row["reason"])
         if identity in seen:
             raise AListDataBlocked(
