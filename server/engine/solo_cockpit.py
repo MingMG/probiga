@@ -474,6 +474,12 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
         mt_s = ((doc.get("unified_truth") or {}).get("market_truth") or {}).get("schema")
         if mt_s and mt_s != MT_SCHEMA:
             return False
+        etf_w = doc.get("etf_trend_wallet")
+        if isinstance(etf_w, dict) and etf_w.get("status") == "READY" and "rebalance_status_label" not in etf_w:
+            return False
+        upl_d = doc.get("unified_paper_ledger")
+        if isinstance(upl_d, dict) and "tri_wallet_summary" not in upl_d:
+            return False
         if expected_latest_td:
             doc_td = str(doc.get("close_trade_date") or doc.get("trade_date") or "")[:10]
             if doc_td and doc_td < expected_latest_td:

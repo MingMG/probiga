@@ -14,10 +14,11 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from server.common.acquisition_shards import AcquisitionShards
 from server.common.batch_db import create_batch_engine
 from server.common.mysql_lock import mysql_named_lock
 from biz.stock_info.sync_stock_info import sync_concept_code_ths
-from biz.stock_info.ths_members import RESULT_SCHEMA, result_hash, sync_member_partitions
+from biz.stock_info.ths_members import RESULT_SCHEMA, result_hash, sync_member_partitions, validate_collection
 from server.common.batch_db import read_frame
 from server.common.authoritative_market_clock import authoritative_closed_trade_date
 
@@ -69,6 +70,23 @@ def resume_catalog(engine):
                         return catalog
                 except (ValueError, TypeError, KeyError, AttributeError):
                     continue
+        # If an interrupted run already persisted verified member shards for this exact
+        # (source_trade_date, catalog_sha256), reuse the fresh catalog instead of re-crawling 390+ pages.
+        shards = AcquisitionShards(
+            "ths_native_members",
+            {"source_trade_date": as_of, "catalog_sha256": digest},
+            create=False,
+        )
+        if shards.root.is_dir():
+            for row in records:
+                idx = str(row["index_code"])
+                col = shards.load(idx)
+                if isinstance(col, dict) and col.get("index_code") == idx and col.get("source_trade_date") == as_of:
+                    try:
+                        validate_collection(col)
+                        return catalog
+                    except (ValueError, RuntimeError, KeyError, TypeError):
+                        continue
     except (ValueError, TypeError):
         return None
     return None
