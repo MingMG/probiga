@@ -18,7 +18,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from server.common.engine_factory import create_pooled_engine
 
 SCHEMA = "probiga.scheduler-task-owner-lease.v1"
-LEASE_SECONDS = 180
+LEASE_SECONDS = 900
 RENEW_SECONDS = 15
 MAX_RENEW_SECONDS = 90
 IDENTITY_FIELDS = (
