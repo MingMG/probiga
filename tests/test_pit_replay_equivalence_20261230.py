@@ -264,3 +264,50 @@ def test_announcement_inventory_and_envelope_collapse_bit_identical_replays_only
                 catalog_codes=["000001", "002507"], deadline=monotonic() + 5,
             )
     engine.dispose()
+
+
+def test_four_lanes_sub_strategies_fit_st_recommended_stocks_varchar20_contract(monkeypatch):
+    from contextlib import nullcontext
+    from biz.analysis import sync_analysis_fast
+    from server.engine.strategy_four_lanes import SUB_STRATEGY_REGISTRY
+
+    long_keys = [k for k in SUB_STRATEGY_REGISTRY if len(k) > 20]
+    assert "sw_shrink_pullback_ma" in long_keys
+    assert "st_defensive_resilient" in long_keys
+    assert "ml_core_leader_midcap" in long_keys
+
+    captured: list[dict] = []
+
+    class _FakeEngine:
+        def begin(self):
+            return nullcontext(object())
+
+    monkeypatch.setattr(sync_analysis_fast, "validate_analysis_output_schema", lambda _e: None)
+    monkeypatch.setattr(sync_analysis_fast, "_delete_scope_rows", lambda *a, **k: None)
+
+    def _capture_batches(_conn, sql, rows):
+        if "st_recommended_stocks" in sql:
+            for row in rows:
+                assert len(str(row["primary_strategy"])) <= 20
+                assert len(str(row["strategy_profile"])) <= 20
+                captured.append(row)
+
+    monkeypatch.setattr(sync_analysis_fast, "_execute_batches", _capture_batches)
+
+    rec_rows = [
+        {
+            "stock_code": f"00000{i}",
+            "primary_strategy": meta["lane"],
+            "strategy_profile": sub_key,
+            "recommend_status": "WATCH",
+        }
+        for i, (sub_key, meta) in enumerate(SUB_STRATEGY_REGISTRY.items(), start=1)
+    ]
+    sync_analysis_fast.save_outputs(_FakeEngine(), [], rec_rows, "2026-12-29")
+    assert len(captured) == len(SUB_STRATEGY_REGISTRY)
+    assert all(len(r["strategy_profile"]) <= 20 for r in captured)
+    assert all(
+        r["strategy_profile"].startswith(orig[:3])
+        for r, orig in zip(captured, SUB_STRATEGY_REGISTRY)
+    )
+
