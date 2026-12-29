@@ -30,6 +30,7 @@ from biz.review.deduction_data import (
     resolve_deduction_target_date,
 )
 from biz.review.deduction_store import (
+    ACTIVE_HTML_RE,
     CHINA_TZ,
     deduction_day_dir,
     plan_source_digest,
@@ -501,16 +502,25 @@ def render_deduction_html(
     active = slide_index or 1
     slide_blocks = []
     nav_buttons = []
+    radio_inputs = []
+    slide_css_rules = []
     for s in slides:
         idx = int(s["index"])
         if slide_index is not None and idx != slide_index:
             continue
         is_active = " active" if idx == active else ""
-        nav_buttons.append(
-            f'<button class="nav-btn{is_active}" onclick="goSlide({idx})">{idx}. {_esc(s["tag"].split("·")[-1].strip())}</button>'
-        )
+        if not video_mode:
+            checked = " checked" if idx == active else ""
+            radio_inputs.append(f'<input class="deck-ctrl" type="radio" name="slide-nav" id="slide-nav-{idx}"{checked}>')
+            nav_buttons.append(
+                f'<label class="nav-btn" for="slide-nav-{idx}">{idx}. {_esc(s["tag"].split("·")[-1].strip())}</label>'
+            )
+            slide_css_rules.append(
+                f'#slide-nav-{idx}:checked ~ .topbar label[for="slide-nav-{idx}"]{{background:#1d4ed8;border-color:#3b82f6;color:#fff}}'
+                f'#slide-nav-{idx}:checked ~ .slide[data-idx="{idx}"]{{display:flex;flex-direction:column;margin-bottom:18px}}'
+            )
         slide_blocks.append(
-            f'<section class="slide{is_active}" data-idx="{idx}">'
+            f'<section class="slide{is_active if video_mode else ""}" data-idx="{idx}">'
             f'<header class="slide-head"><div><div class="slide-tag">{_esc(s["tag"])}</div>'
             f'<h1>{_esc(s["title"])}</h1><p class="slide-sub">{_esc(s["subtitle"])}</p></div>'
             f'<div class="meta-pill">{_esc(plan["trade_date"])} · ProBigA 客观复盘 · {idx}/{len(slides)}</div></header>'
@@ -519,6 +529,11 @@ def render_deduction_html(
             f'</section>'
         )
 
+    deck_controls = (
+        ""
+        if video_mode
+        else '<input class="deck-ctrl" type="checkbox" id="mode-scroll">' + "".join(radio_inputs)
+    )
     toolbar = (
         ""
         if video_mode
@@ -527,12 +542,13 @@ def render_deduction_html(
       <div class="brand">ProBigA · 客观演绎与思考 <span>{ _esc(plan["trade_date"]) }</span></div>
       <div class="nav-pills">{"".join(nav_buttons)}</div>
       <div class="mode-actions">
-        <button class="mode-btn" id="modeBtn" onclick="toggleMode()">切换全览看板</button>
+        <label class="mode-btn" for="mode-scroll"><span class="lbl-scroll">切换全览看板</span><span class="lbl-slide">切换幻灯片模式</span></label>
       </div>
     </div>'''
     )
     extra_css = (
         "body{width:1920px;height:1080px;overflow:hidden;padding:18px 32px 92px 32px;}"
+        ".deck{height:100%}"
         ".slide{height:100%;display:flex;flex-direction:column;padding:22px 28px}"
         ".slide-body{flex:1;overflow:hidden;justify-content:space-between}"
         ".slide-foot{display:none!important}"
@@ -540,7 +556,16 @@ def render_deduction_html(
         ".panel h3{font-size:17px}.tbl{font-size:14.5px}.tbl th,.tbl td{padding:9px 9px}"
         ".mini-card .val,.kpi .val{font-size:25px}.sc-card{font-size:14px;padding:14px 16px}"
         if video_mode
-        else "body{padding:14px 24px 28px;max-width:1460px;margin:0 auto;}"
+        else (
+            "body{padding:14px 24px 28px;max-width:1460px;margin:0 auto;}"
+            ".deck-ctrl{position:absolute;opacity:0;pointer-events:none;width:0;height:0}"
+            ".lbl-slide{display:none}"
+            '#mode-scroll:checked ~ .slide{display:flex;flex-direction:column;margin-bottom:18px}'
+            '#mode-scroll:checked ~ .topbar label[for="mode-scroll"]{background:#1d4ed8;border-color:#60a5fa;color:#fff}'
+            '#mode-scroll:checked ~ .topbar label[for="mode-scroll"] .lbl-scroll{display:none}'
+            '#mode-scroll:checked ~ .topbar label[for="mode-scroll"] .lbl-slide{display:inline}'
+            + "".join(slide_css_rules)
+        )
     )
 
     return f"""<!DOCTYPE html>
@@ -555,7 +580,7 @@ def render_deduction_html(
   .topbar{{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px;padding:10px 16px;background:#0f172a;border:1px solid #1e293b;border-radius:12px}}
   .brand{{font-size:17px;font-weight:800;color:#f8fafc}}.brand span{{color:#38bdf8;margin-left:6px}}
   .nav-pills{{display:flex;gap:6px;flex-wrap:wrap}}
-  .nav-btn,.mode-btn{{background:#1e293b;color:#cbd5e1;border:1px solid #334155;border-radius:8px;padding:6px 11px;font-size:12px;cursor:pointer;font-weight:600}}
+  .nav-btn,.mode-btn{{display:inline-flex;align-items:center;user-select:none;background:#1e293b;color:#cbd5e1;border:1px solid #334155;border-radius:8px;padding:6px 11px;font-size:12px;cursor:pointer;font-weight:600}}
   .nav-btn.active{{background:#1d4ed8;border-color:#3b82f6;color:#fff}}
   .mode-btn{{background:#0f766e;border-color:#14b8a6;color:#ecfeff}}
   .slide{{display:none;background:linear-gradient(180deg,#0b1326 0%,#080f1e 100%);border:1px solid #1e293b;border-radius:16px;padding:22px 26px}}
@@ -615,32 +640,11 @@ def render_deduction_html(
 </style>
 </head>
 <body>
+<div class="deck">
+{deck_controls}
 {toolbar}
 {"".join(slide_blocks)}
-<script>
-var currentIdx = {active};
-var totalSlides = {len(slides)};
-function goSlide(idx) {{
-  currentIdx = Math.max(1, Math.min(totalSlides, idx));
-  document.querySelectorAll('.slide').forEach(function(el) {{
-    el.classList.toggle('active', Number(el.getAttribute('data-idx')) === currentIdx);
-  }});
-  document.querySelectorAll('.nav-btn').forEach(function(btn, i) {{
-    btn.classList.toggle('active', i + 1 === currentIdx);
-  }});
-}}
-function toggleMode() {{
-  var b = document.body;
-  var scroll = b.classList.toggle('scroll-mode');
-  var btn = document.getElementById('modeBtn');
-  if (btn) btn.textContent = scroll ? '切换幻灯片模式' : '切换全览看板';
-}}
-document.addEventListener('keydown', function(e) {{
-  if (document.body.classList.contains('scroll-mode')) return;
-  if (e.key === 'ArrowRight' || e.key === 'PageDown') goSlide(currentIdx + 1);
-  if (e.key === 'ArrowLeft' || e.key === 'PageUp') goSlide(currentIdx - 1);
-}});
-</script>
+</div>
 </body>
 </html>"""
 
@@ -1067,7 +1071,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-if-unchanged", action="store_true", help="源数据摘要未变化且本地视频就绪时跳过重编")
     parser.add_argument("--force", action="store_true", help="强制重新生成并覆盖同日视频")
     parser.add_argument("--upload", action="store_true", help="生成后使用签名分片协议同步到在线服务器")
-    parser.add_argument("--upload-url", default="", help="在线服务器地址（默认 PROBIGA_DEDUCTION_UPLOAD_URL 或 http://47.113.123.190）")
+    parser.add_argument("--upload-url", default="", help="在线服务器地址（默认 PROBIGA_DEDUCTION_UPLOAD_URL 或 http://127.0.0.1:18000）")
     parser.add_argument("--json", action="store_true", help="输出结构化执行回执 JSON")
     args = parser.parse_args(argv)
 
@@ -1101,6 +1105,10 @@ def main(argv: list[str] | None = None) -> int:
         and meta_existing.get("source_sha256") == src_sha
         and meta_existing.get("voice") == args.voice
     ):
+        # Upgrade any legacy script-bearing HTML in place so CSP/ingest accepts it without re-encoding MP4.
+        html_existing = out_dir / f"deduction_{plan['trade_date']}.html"
+        if not html_existing.is_file() or ACTIVE_HTML_RE.search(html_existing.read_text(encoding="utf-8")):
+            html_existing.write_text(render_deduction_html(plan), encoding="utf-8")
         receipt = {
             "status": "skipped_unchanged",
             "trade_date": plan["trade_date"],
@@ -1120,7 +1128,7 @@ def main(argv: list[str] | None = None) -> int:
         server_url = (
             args.upload_url
             or os.environ.get("PROBIGA_DEDUCTION_UPLOAD_URL", "").strip()
-            or "http://47.113.123.190"
+            or "http://127.0.0.1:18000"
         )
         secret = str(get_ai_bridge_config().get("token") or "")
         receipt["upload"] = upload_deduction_artifacts(

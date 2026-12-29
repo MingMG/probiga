@@ -112,13 +112,15 @@ def _sample_data() -> dict:
 
 
 def test_build_plan_and_render_html_objective_contract():
+    from biz.review.deduction_store import ACTIVE_HTML_RE
+
     plan = build_deduction_plan(_sample_data())
-    assert len(plan["slides"]) == 6
+    assert len(plan["slides"]) == 7
     assert plan["summary_metrics"]["up_coverage_pct"] == 93.8
     assert plan["summary_metrics"]["rot_corr"] == -0.44
     assert "缩量超跌普涨修复" in plan["regime_tag"]
-    assert "电科网安" in plan["slides"][2]["narration"]
-    assert "MA5" in plan["slides"][5]["narration"]
+    assert "电科网安" in plan["slides"][3]["narration"]
+    assert "MA5" in plan["slides"][6]["narration"]
 
     html_doc = render_deduction_html(plan)
     assert "<!DOCTYPE html>" in html_doc
@@ -127,6 +129,7 @@ def test_build_plan_and_render_html_objective_contract():
     assert "神州数码" in html_doc
     assert "切换全览看板" in html_doc
     assert "<svg" in html_doc
+    assert not ACTIVE_HTML_RE.search(html_doc)
 
 
 def test_subtitle_building_and_video_orchestration(tmp_path: Path):
@@ -168,7 +171,7 @@ def test_subtitle_building_and_video_orchestration(tmp_path: Path):
     ):
         receipt = render_deduction_video(plan, tmp_path)
 
-    assert receipt["slide_count"] == 6
+    assert receipt["slide_count"] == 7
     assert receipt["mp4_bytes"] > 0
     assert Path(receipt["html_path"]).is_file()
     assert Path(receipt["srt_path"]).is_file()
@@ -178,6 +181,7 @@ def test_subtitle_building_and_video_orchestration(tmp_path: Path):
 
 
 def test_deduction_api_route_serves_json_and_html(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("PROBIGA_ADMIN_AUTH_ENABLED", "false")
     monkeypatch.setenv("PROBIGA_DEDUCTION_DIR", str(tmp_path))
     client = TestClient(app)
     with (
@@ -215,6 +219,7 @@ def test_deduction_store_runtime_dir_chunk_ingest_and_range_streaming(tmp_path: 
     from server.common.qmt_linux_ingest_protocol import new_request_headers
 
     acc_root = tmp_path / "data-acceptance"
+    monkeypatch.setenv("PROBIGA_ADMIN_AUTH_ENABLED", "false")
     monkeypatch.delenv("PROBIGA_DEDUCTION_DIR", raising=False)
     monkeypatch.setenv("PROBIGA_JOB_LOG_ROOT", str(tmp_path / "jobs"))
     monkeypatch.setenv("PROBIGA_DATA_ACCEPTANCE_ROOT", str(acc_root))
@@ -360,4 +365,56 @@ def test_daily_deduction_daemon_slot_schedule(tmp_path: Path):
         encoding="utf-8",
     )
     assert probe("2026-12-08T20:10:00+08:00")["due_slot"] is None
+
+
+def test_upload_deduction_artifacts_rejects_redirect_status(tmp_path: Path, monkeypatch):
+    import pytest
+    import httpx
+    from biz.review.deduction_store import DeductionStoreError, upload_deduction_artifacts
+
+    day_dir = tmp_path / "2026-12-29"
+    day_dir.mkdir()
+    (day_dir / "deduction_2026-12-29.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 1024)
+
+    class _RedirectClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def post(self, url, **kwargs):
+            return httpx.Response(301, text="<html>301 Moved Permanently</html>", headers={"Location": "https://example.test/"})
+
+    monkeypatch.setattr(httpx, "Client", _RedirectClient)
+    with pytest.raises(DeductionStoreError, match=r"HTTP 301"):
+        upload_deduction_artifacts(day_dir, "2026-12-29", server_url="http://example.test", secret="t" * 40)
+
+
+def test_daily_deduction_video_script_defaults_to_local_api():
+    import shutil
+    import subprocess
+    import sys
+
+    root = Path(__file__).resolve().parents[1]
+    script_path = root / "tools/run_daily_deduction_video.ps1"
+    script_text = script_path.read_text(encoding="utf-8")
+    assert "http://127.0.0.1:18000" in script_text
+    assert "http://47.113.123.190" not in script_text
+    assert '$ErrorActionPreference = "Continue"' in script_text
+
+    if sys.platform != "win32":
+        return
+    pwsh = shutil.which("powershell.exe")
+    if not pwsh:
+        return
+    parse_cmd = (
+        "$errs = $null; "
+        f"[System.Management.Automation.Language.Parser]::ParseFile('{script_path}', [ref]$null, [ref]$errs) | Out-Null; "
+        "if ($errs -and $errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_.Message }; exit 1 }"
+    )
+    subprocess.check_call([pwsh, "-NoProfile", "-Command", parse_cmd])
 
