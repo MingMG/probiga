@@ -2510,6 +2510,65 @@ def _log_qmt_receipt_detail(detail: object) -> None:
     logger.warning("QMT release bootstrap receipt is not ready: %s", fields)
 
 
+def _co_located_windows_qmt_ready(
+    engine,
+    *,
+    build_sha: str,
+    health_loader=_load_local_release_health,
+    windows_git_identity_loader=_windows_primary_git_identity,
+) -> tuple[bool, str]:
+    """Verify co-located single-host Windows QMT edge against its same-host primary server.
+
+    Strictly opt-in via ``PROBIGA_CO_LOCATED_WINDOWS_QMT=1`` on Windows so remote
+    multi-host Linux-broker deployments keep requiring the full Linux root trigger seal.
+    """
+
+    if (
+        os.name != "nt"
+        or str(os.environ.get("PROBIGA_CO_LOCATED_WINDOWS_QMT") or "").strip() != "1"
+    ):
+        return False, "not_co_located_mode"
+    expected_sha = str(build_sha or "").strip().lower()
+    if not expected_sha or expected_sha == "0" * 40:
+        return False, "build_identity_unavailable"
+    code_root = str(os.environ.get("PROBIGA_CODE_ROOT") or "").strip()
+    if not code_root or not Path(code_root).is_dir():
+        return False, "code_root_mismatch"
+    try:
+        head_sha, clean = windows_git_identity_loader(code_root)
+    except Exception as exc:
+        return False, f"windows_git_identity_unavailable:{type(exc).__name__}"
+    if head_sha != expected_sha or not clean:
+        return False, "windows_code_identity_mismatch"
+    try:
+        health = health_loader()
+    except Exception as exc:
+        return False, f"active_health_unavailable:{type(exc).__name__}"
+    rev = health.get("release_revision") if isinstance(health, dict) else None
+    actual_api_sha = str((rev or {}).get("actual_git_sha") or "").strip().lower()
+    if (
+        not isinstance(health, dict)
+        or health.get("status") != "ok"
+        or health.get("automatic_real_order_submission") is not False
+        or health.get("real_order_authority") is not False
+        or actual_api_sha != expected_sha
+    ):
+        return False, "active_health_identity_mismatch"
+    try:
+        expected_poll_seconds = int(get_scheduler_runtime_config()["poll_seconds"])
+        with engine.connect() as connection:
+            linux_build_sha, reason = _verified_linux_activation_build(
+                connection,
+                build_sha=expected_sha,
+                expected_poll_seconds=expected_poll_seconds,
+            )
+    except Exception as exc:
+        return False, f"co_located_primary_check_failed:{type(exc).__name__}"
+    if linux_build_sha != expected_sha:
+        return False, reason or "co_located_primary_sha_mismatch"
+    return True, "ready"
+
+
 def _windows_release_activation_ready(
     engine,
     *,
@@ -2525,6 +2584,14 @@ def _windows_release_activation_ready(
     """
 
     global _qmt_receipt_detail_state
+    if (
+        os.name == "nt"
+        and str(os.environ.get("PROBIGA_CO_LOCATED_WINDOWS_QMT") or "").strip() == "1"
+    ):
+        ready, reason = _co_located_windows_qmt_ready(engine, build_sha=build_sha)
+        if ready:
+            _qmt_receipt_detail_state = None
+        return ready, reason
     try:
         expected_poll_seconds = int(
             get_scheduler_runtime_config()["poll_seconds"]
@@ -2688,6 +2755,11 @@ def _qmt_windows_loop_activation_ready(
     build_sha = _scheduler_build_commit_sha()
     if build_sha == "0" * 40:
         return False, "build_identity_unavailable"
+    if (
+        os.name == "nt"
+        and str(os.environ.get("PROBIGA_CO_LOCATED_WINDOWS_QMT") or "").strip() == "1"
+    ):
+        return _co_located_windows_qmt_ready(engine, build_sha=build_sha)
     try:
         with engine.connect() as connection:
             activation_granted, activation_detail = (

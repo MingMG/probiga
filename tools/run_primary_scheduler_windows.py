@@ -10,6 +10,7 @@ Physically isolated from ``ProBigA QMT Windows Edge Scheduler``:
 """
 from __future__ import annotations
 
+import argparse
 import ctypes
 import os
 import signal
@@ -23,10 +24,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 _PRIMARY_MUTEX_NAME = "Global\\ProBigA.PrimaryServerScheduler"
+_QMT_EDGE_MUTEX_NAME = "Global\\ProBigA.RunSchedulerDaemon"
 _ERROR_ALREADY_EXISTS = 183
 
 
-def _acquire_mutex():
+def _acquire_mutex(name: str = _PRIMARY_MUTEX_NAME):
     if os.name != "nt":
         return None
     from ctypes import wintypes
@@ -36,7 +38,7 @@ def _acquire_mutex():
     kernel32.CreateMutexW.restype = wintypes.HANDLE
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
-    handle = kernel32.CreateMutexW(None, False, _PRIMARY_MUTEX_NAME)
+    handle = kernel32.CreateMutexW(None, False, name)
     if not handle:
         raise RuntimeError(f"CreateMutexW failed: {ctypes.get_last_error()}")
     if ctypes.get_last_error() == _ERROR_ALREADY_EXISTS:
@@ -59,7 +61,7 @@ def _release_mutex(handle) -> None:
         pass
 
 
-def _load_env() -> str:
+def _load_env(role: str = "linux_standalone") -> str:
     env_path = ROOT / ".env"
     if env_path.is_file():
         for raw in env_path.read_text(encoding="utf-8-sig").splitlines():
@@ -81,7 +83,7 @@ def _load_env() -> str:
             sha = cp.stdout.strip().lower()
     except Exception:
         pass
-    os.environ["PROBIGA_SCHEDULER_EXECUTOR_ROLE"] = "linux_standalone"
+    os.environ["PROBIGA_SCHEDULER_EXECUTOR_ROLE"] = role
     os.environ["API_EMBEDDED_SCHEDULER_ENABLED"] = "false"
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     os.environ.setdefault("API_SCHEDULER_MAX_CONCURRENT_TASKS", "2")
@@ -90,23 +92,57 @@ def _load_env() -> str:
     if sha:
         os.environ["PROBIGA_BUILD_COMMIT_SHA"] = sha
         os.environ["PROBIGA_EXPECTED_GIT_SHA"] = sha
-    local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-    job_root = Path(local_app) / "ProBigA" / "server-runtime" / "jobs"
-    job_root.mkdir(parents=True, exist_ok=True)
-    os.environ.setdefault("PROBIGA_JOB_LOG_ROOT", str(job_root))
+    if role == "qmt_windows_edge":
+        os.environ["API_SCHEDULER_POLL_SECONDS"] = "60"
+        os.environ["PROBIGA_DEPLOYMENT_MODE"] = "production"
+        os.environ["PROBIGA_CO_LOCATED_WINDOWS_QMT"] = "1"
+        qmt_py = (ROOT / "runtime" / "qmt-py313" / "Scripts" / "python.exe").resolve(strict=True)
+        if not qmt_py.is_file() or ROOT.resolve(strict=True) not in qmt_py.parents:
+            raise RuntimeError("Windows QMT Python runtime escapes checkout")
+        os.environ["QMT_PYTHON"] = str(qmt_py)
+        prog_data = Path(os.environ.get("ProgramData") or r"C:\ProgramData")
+        job_root = prog_data / "ProBigA" / "jobs"
+        job_root.mkdir(parents=True, exist_ok=True)
+        os.environ["PROBIGA_JOB_LOG_ROOT"] = str(job_root)
+    else:
+        os.environ.pop("PROBIGA_CO_LOCATED_WINDOWS_QMT", None)
+        local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        job_root = Path(local_app) / "ProBigA" / "server-runtime" / "jobs"
+        job_root.mkdir(parents=True, exist_ok=True)
+        os.environ.setdefault("PROBIGA_JOB_LOG_ROOT", str(job_root))
     return sha
 
 
-def main() -> int:
-    mutex = _acquire_mutex()
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run ProBigA co-located Windows scheduler.")
+    parser.add_argument(
+        "--role",
+        choices=("linux_standalone", "qmt_windows_edge"),
+        default="linux_standalone",
+    )
+    args = parser.parse_args(argv)
+    mutex_name = _QMT_EDGE_MUTEX_NAME if args.role == "qmt_windows_edge" else _PRIMARY_MUTEX_NAME
+    mutex = _acquire_mutex(mutex_name)
     try:
-        sha = _load_env()
+        sha = _load_env(role=args.role)
         from server.api.scheduler_runtime import (
+            _co_located_windows_qmt_ready,
             begin_scheduler_shutdown,
             run_scheduler_forever,
             scheduler_runtime_info,
             wait_for_owned_scheduler_tasks,
         )
+        if args.role == "qmt_windows_edge":
+            from server.api.routers._engine import get_engine
+
+            ready, reason = _co_located_windows_qmt_ready(get_engine(), build_sha=sha)
+            if not ready:
+                print(
+                    f"ProBigA co-located QMT edge preflight not ready (sha={sha[:8]}, reason={reason})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return 4
 
         stop_event = threading.Event()
 

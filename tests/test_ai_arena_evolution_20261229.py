@@ -212,3 +212,136 @@ def test_site_wide_gemini_api_stock_diagnosis_and_wecom_use_local_agy(monkeypatc
     )["markdown"]
     assert "AI 每日打脸自我复盘" in md
     assert "1.0120" in md
+
+
+def test_stock_detail_light_promotes_newer_kline_and_live_ai_stamps_trade_date(monkeypatch):
+    from server.api.routers import hot_data
+
+    def _fake_read_sql(sql, params=None):
+        if "FROM si_all_code" in sql:
+            return [{"stock_code": "000948", "short_name": "南天信息", "exchange": "SZ", "list_date": "1999-10-14"}]
+        if "FROM si_stock_plate_east" in sql:
+            return [{"plate_name": "计算机"}]
+        if "FROM si_stock_concept_east" in sql:
+            return [{"name": "国产软件"}]
+        if "FROM sm_stock_snapshot" in sql:
+            return [{
+                "price": 14.48, "close": 14.48, "change_pct": -0.62, "open": 14.8,
+                "high": 14.85, "low": 14.3, "volume": 16770600, "amount": 242866355,
+                "turnover_ratio": 4.2, "pre_close": 14.57, "market_cap": 5.7e9,
+            }]
+        if "FROM sm_stock_kline" in sql:
+            return [
+                {"trade_date": "2026-12-29", "open": 14.35, "close": 15.05, "high": 15.20, "low": 14.30, "volume": 25551100, "amount": 383581701, "change_pct": 3.94, "turnover_ratio": 6.4, "pre_close": 14.48},
+                {"trade_date": "2026-12-28", "open": 14.80, "close": 14.48, "high": 14.85, "low": 14.30, "volume": 16770600, "amount": 242866355, "change_pct": -0.62, "turnover_ratio": 4.2, "pre_close": 14.57},
+                {"trade_date": "2026-12-25", "open": 14.54, "close": 14.57, "high": 14.70, "low": 14.40, "volume": 17355700, "amount": 253187755, "change_pct": 0.14, "turnover_ratio": 4.4, "pre_close": 14.55},
+                {"trade_date": "2026-12-24", "open": 14.26, "close": 14.55, "high": 14.65, "low": 14.20, "volume": 11868800, "amount": 171265677, "change_pct": 2.32, "turnover_ratio": 3.0, "pre_close": 14.22},
+                {"trade_date": "2026-12-23", "open": 14.34, "close": 14.22, "high": 14.45, "low": 14.10, "volume": 9760900, "amount": 139758934, "change_pct": -1.46, "turnover_ratio": 2.5, "pre_close": 14.43},
+                {"trade_date": "2026-12-22", "open": 14.40, "close": 14.43, "high": 14.50, "low": 14.20, "volume": 10000000, "amount": 144000000, "change_pct": 0.20, "turnover_ratio": 2.5, "pre_close": 14.40},
+            ]
+        if "FROM si_stock_shares" in sql:
+            return [{"total_shares": 393000000, "list_a_shares": 390000000}]
+        if "SELECT MAX(trade_date) AS d FROM sm_stock_capital_flow_daily" in sql:
+            return [{"d": "2026-12-29"}]
+        if "FROM sm_stock_capital_flow_daily WHERE stock_code = :c AND trade_date = :td" in sql:
+            return [{"main_net_inflow": 45000000, "max_net_inflow": 30000000, "lg_net_inflow": 15000000, "mid_net_inflow": -10000000, "sm_net_inflow": -35000000, "data_source": "sina_l1"}]
+        if "SELECT main_net_inflow FROM sm_stock_capital_flow_daily" in sql:
+            return [{"main_net_inflow": 20000000}] * 5
+        if "FROM si_stock_finance" in sql:
+            return [{"basic_eps": 0.5, "net_asset_ps": 6.5, "report_date": "2026-09-30"}]
+        if "FROM si_stock_holder" in sql:
+            return []
+        return []
+
+    monkeypatch.setattr(hot_data, "_portfolio_close_trade_date", lambda: "2026-12-29")
+    monkeypatch.setattr(hot_data, "_latest_date_not_after", lambda tbl, td: "2026-12-28")
+    monkeypatch.setattr(hot_data, "_read_sql", _fake_read_sql)
+
+    out = hot_data._load_stock_detail_payload("000948", mode="post_close", light=True)
+    assert out["trade_date"] == "2026-12-29"
+    assert out["quote_trade_date"] == "2026-12-29"
+    assert out["quote_source"] == "kline"
+    assert out["market"]["price"] == 15.05
+    assert out["market"]["change_pct"] == 3.94
+    assert out["market"]["volume_ratio"] > 1.5
+    assert out["technical"]["ma"]["ma5"] == 14.57
+    assert out["capital"]["flow_5d"] == 100000000.0
+
+    monkeypatch.setattr("server.engine.ai_copilot.is_local_agy_available", lambda: True)
+    monkeypatch.setattr(
+        "server.engine.ai_copilot.generate_local_llm_text",
+        lambda prompt, **kw: ("### 趋势判断\n2026-12-29放量上攻至15.05元。", "antigravity", "Gemini Hydrogen (Low)"),
+    )
+    ai = hot_data._generate_ai_analysis(
+        "000948", "南天信息", out["market"], out["capital"], out["finance"],
+        out["valuation"], out["technical"], "计算机", ["国产软件"],
+        trade_date="2026-12-29",
+        analysis_snapshot={"analysis_date": "2026-12-25", "conclusion": "旧快照"},
+        prefer_snapshot=True,
+    )
+    assert ai["source"] == "antigravity"
+    assert ai["analysis_date"] == "2026-12-29"
+    assert "15.05" in ai["conclusion"]
+
+
+def test_co_located_windows_qmt_ready_strict_checks(monkeypatch, tmp_path):
+    from server.api import scheduler_runtime
+
+    sha = "a" * 40
+    eng = create_engine("sqlite+pysqlite:///:memory:")
+
+    # Fails closed when opt-in env is absent
+    monkeypatch.delenv("PROBIGA_CO_LOCATED_WINDOWS_QMT", raising=False)
+    ok, reason = scheduler_runtime._co_located_windows_qmt_ready(eng, build_sha=sha)
+    assert ok is False and reason == "not_co_located_mode"
+
+    monkeypatch.setenv("PROBIGA_CO_LOCATED_WINDOWS_QMT", "1")
+    monkeypatch.setenv("PROBIGA_CODE_ROOT", str(tmp_path))
+    monkeypatch.setattr(scheduler_runtime.os, "name", "nt")
+    monkeypatch.setattr(
+        scheduler_runtime,
+        "_verified_linux_activation_build",
+        lambda conn, *, build_sha, expected_poll_seconds: (build_sha, "ready"),
+    )
+
+    # Fails closed when API real_order_authority is not False
+    ok, reason = scheduler_runtime._co_located_windows_qmt_ready(
+        eng,
+        build_sha=sha,
+        windows_git_identity_loader=lambda _r: (sha, True),
+        health_loader=lambda: {
+            "status": "ok",
+            "automatic_real_order_submission": False,
+            "real_order_authority": True,
+            "release_revision": {"actual_git_sha": sha},
+        },
+    )
+    assert ok is False and reason == "active_health_identity_mismatch"
+
+    # Fails closed when API actual_git_sha differs
+    ok, reason = scheduler_runtime._co_located_windows_qmt_ready(
+        eng,
+        build_sha=sha,
+        windows_git_identity_loader=lambda _r: (sha, True),
+        health_loader=lambda: {
+            "status": "ok",
+            "automatic_real_order_submission": False,
+            "real_order_authority": False,
+            "release_revision": {"actual_git_sha": "b" * 40},
+        },
+    )
+    assert ok is False and reason == "active_health_identity_mismatch"
+
+    # Passes only when clean checkout + healthy API matching SHA + real_order=False + co-located primary SHA match
+    ok, reason = scheduler_runtime._co_located_windows_qmt_ready(
+        eng,
+        build_sha=sha,
+        windows_git_identity_loader=lambda _r: (sha, True),
+        health_loader=lambda: {
+            "status": "ok",
+            "automatic_real_order_submission": False,
+            "real_order_authority": False,
+            "release_revision": {"actual_git_sha": sha},
+        },
+    )
+    assert ok is True and reason == "ready"
