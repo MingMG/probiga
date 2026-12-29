@@ -2529,6 +2529,78 @@ def _read_live_announcement_payload_rows(
     ]
 
 
+def _collapse_identical_batch_replay_keys(
+    connection: Any,
+    *,
+    source: str,
+    batch_id: str,
+    expected_codes: list[str],
+    bounds: str,
+    params: dict[str, Any],
+    index_hint: str,
+    timeout_hint: str,
+    deadline: float,
+    stage: str,
+) -> list[tuple[str, str]]:
+    """Collapse strictly bit-identical append-only replay rows within one batch range."""
+    from server.common.pit_facts import (
+        _coverage_payload_columns,
+        _coverage_payload_row,
+        _coverage_rows_bit_identical,
+    )
+
+    full_params = dict(params)
+    full_params["inventory_limit"] = len(expected_codes) * 10 + 1
+    with _live_announcement_reply_budget(connection, deadline=deadline, stage=f"{stage}:replay"):
+        full_keys = connection.execute(text(
+            f"SELECT {timeout_hint}coverage_id, stock_code FROM st_pit_source_coverage{index_hint} "
+            "WHERE fact_kind='event' AND source=:source AND batch_id=:batch_id"
+            f"{bounds} ORDER BY stock_code LIMIT :inventory_limit"
+        ), full_params).tuples().all()
+    if len(full_keys) >= full_params["inventory_limit"]:
+        raise ValueError("batch stock set differs from catalog")
+    by_code: dict[str, list[str]] = {}
+    for coverage_id, raw_code in full_keys:
+        by_code.setdefault(str(raw_code).zfill(6), []).append(str(coverage_id))
+    if sorted(by_code) != expected_codes:
+        raise ValueError("batch stock set differs from catalog")
+    dup_codes = [code for code in expected_codes if len(by_code[code]) > 1]
+    if not dup_codes:
+        raise ValueError("batch stock set differs from catalog")
+    mysql = connection.dialect.name == "mysql"
+    dup_stmt = text(
+        f"SELECT {timeout_hint}{_coverage_payload_columns(mysql)} "
+        f"FROM st_pit_source_coverage{index_hint} "
+        "WHERE fact_kind='event' AND source=:source AND batch_id=:batch_id "
+        "AND stock_code=:stock_code"
+    )
+    canonical_by_code: dict[str, str] = {}
+    try:
+        with _live_announcement_reply_budget(connection, deadline=deadline, stage=f"{stage}:replay-verify"):
+            for code in dup_codes:
+                res = connection.execute(dup_stmt, {
+                    "source": source,
+                    "batch_id": batch_id,
+                    "stock_code": code,
+                })
+                copies = [
+                    _coverage_payload_row(dict(row), mysql=mysql, stage=f"{stage}:replay-verify")
+                    for row in res.mappings().all()
+                ]
+                if len(copies) != len(by_code[code]) or not _coverage_rows_bit_identical(copies):
+                    raise ValueError("batch stock set differs from catalog")
+                canonical = min(copies, key=lambda item: int(item.get("revision_no") or 0))
+                canonical_by_code[code] = str(canonical["coverage_id"])
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError("batch stock set differs from catalog") from exc
+    return [
+        (canonical_by_code[code] if code in canonical_by_code else by_code[code][0], code)
+        for code in expected_codes
+    ]
+
+
 def _load_live_announcement_batch_inventory(
     connection: Any,
     *,
@@ -2566,7 +2638,26 @@ def _load_live_announcement_batch_inventory(
                 "WHERE fact_kind='event' AND source=:source AND batch_id=:batch_id"
                 f"{bounds} ORDER BY stock_code LIMIT :inventory_limit"
             ), params).tuples().all()
-        if [str(code).zfill(6) for _, code in range_keys] != expected_codes:
+        actual_codes = [str(code).zfill(6) for _, code in range_keys]
+        if actual_codes != expected_codes:
+            expected_set = set(expected_codes)
+            if (
+                len(actual_codes) > len(set(actual_codes))
+                and set(actual_codes).issubset(expected_set)
+            ):
+                keys.extend(_collapse_identical_batch_replay_keys(
+                    connection,
+                    source=source,
+                    batch_id=batch_id,
+                    expected_codes=expected_codes,
+                    bounds=bounds,
+                    params=params,
+                    index_hint=index_hint,
+                    timeout_hint=timeout_hint,
+                    deadline=deadline,
+                    stage=stage,
+                ))
+                continue
             raise ValueError("batch stock set differs from catalog")
         keys.extend((coverage_id, code) for coverage_id, code in range_keys)
     return keys

@@ -1671,3 +1671,60 @@ function New-RunningCompatibleReceipt($Value) {{ return @{{status='IDEMPOTENT';u
 """)
     assert result["calls"] == (1 if blocked == "none" else 0)
     assert result["exit"] == (0 if blocked == "none" else 1)
+
+
+def test_find_strategy_editor_toolbar_y_detects_desktop_and_legacy_layouts_and_fails_closed():
+    source = _source()
+    start = source.index("Add-Type @'\n") + len("Add-Type @'\n")
+    end = source.index("\n'@", start)
+    csharp = source[start:end]
+    result = _run_powershell(f"""
+$ErrorActionPreference='Stop'; Set-StrictMode -Version Latest
+Add-Type -TypeDefinition @'
+{csharp}
+'@
+function Build-EditorPixels([int]$w, [int]$h, [int]$chromeEnd, [int]$btnTop, [int]$btnBottom, [bool]$drawStop, [bool]$doubleEdge) {{
+    $buf = New-Object byte[] ($w * $h * 4)
+    for ($y = 0; $y -lt $h; $y++) {{
+        $blue = ($y -lt $chromeEnd) -or ($doubleEdge -and $y -ge ($chromeEnd + 28) -and $y -lt ($chromeEnd + 36))
+        [byte]$r = if ($blue) {{ 223 }} else {{ 253 }}
+        [byte]$g = if ($blue) {{ 240 }} else {{ 254 }}
+        [byte]$b = if ($blue) {{ 255 }} else {{ 255 }}
+        for ($x = 0; $x -lt $w; $x++) {{
+            $idx = (($y * $w) + $x) * 4
+            $buf[$idx] = $b; $buf[$idx+1] = $g; $buf[$idx+2] = $r; $buf[$idx+3] = 255
+        }}
+    }}
+    for ($y = $btnTop; $y -le $btnBottom; $y++) {{
+        for ($x = 330; $x -le 360; $x++) {{
+            $idx = (($y * $w) + $x) * 4
+            $buf[$idx] = 60; $buf[$idx+1] = 60; $buf[$idx+2] = 60
+        }}
+        if ($drawStop) {{
+            for ($x = 460; $x -le 490; $x++) {{
+                $idx = (($y * $w) + $x) * 4
+                $buf[$idx] = 60; $buf[$idx+1] = 60; $buf[$idx+2] = 60
+            }}
+        }}
+    }}
+    return $buf
+}}
+$desktop = Build-EditorPixels 800 180 85 91 102 $true $false
+$legacy  = Build-EditorPixels 800 180 104 110 121 $true $false
+$noStop  = Build-EditorPixels 800 180 85 91 102 $false $false
+$dblEdge = Build-EditorPixels 800 180 85 91 102 $true $true
+$blank   = New-Object byte[] (800 * 180 * 4)
+@{{
+    desktop = [ProBigAQmtReleaseWindow]::FindStrategyEditorToolbarYFromPixels($desktop, 800, 180)
+    legacy  = [ProBigAQmtReleaseWindow]::FindStrategyEditorToolbarYFromPixels($legacy, 800, 180)
+    noStop  = [ProBigAQmtReleaseWindow]::FindStrategyEditorToolbarYFromPixels($noStop, 800, 180)
+    dblEdge = [ProBigAQmtReleaseWindow]::FindStrategyEditorToolbarYFromPixels($dblEdge, 800, 180)
+    blank   = [ProBigAQmtReleaseWindow]::FindStrategyEditorToolbarYFromPixels($blank, 800, 180)
+}} | ConvertTo-Json -Compress
+""")
+    assert 91 <= result["desktop"] <= 102
+    assert 110 <= result["legacy"] <= 121
+    assert result["noStop"] == -1
+    assert result["dblEdge"] == -1
+    assert result["blank"] == -1
+

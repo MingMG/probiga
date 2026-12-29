@@ -1052,6 +1052,200 @@ public static class ProBigAQmtReleaseWindow
         }
     }
 
+    public static int FindStrategyEditorToolbarYFromPixels(
+        byte[] pixels,
+        int width,
+        int height
+    )
+    {
+        if (pixels == null || width < 600 || height < 150)
+        {
+            return -1;
+        }
+        int expectedLength = width * height * 4;
+        if (pixels.Length < expectedLength)
+        {
+            return -1;
+        }
+        int xStart = 260;
+        int xEnd = Math.Min(width - 1, 540);
+        int maxScanY = Math.Min(height - 26, 145);
+        bool[] isBlue = new bool[maxScanY + 6];
+        bool[] isWhite = new bool[maxScanY + 6];
+        for (int y = 40; y < maxScanY + 6; y++)
+        {
+            long sumR = 0;
+            long sumG = 0;
+            long sumB = 0;
+            int samples = 0;
+            for (int x = xStart; x <= xEnd; x += 2)
+            {
+                int idx = ((y * width) + x) * 4;
+                sumB += pixels[idx];
+                sumG += pixels[idx + 1];
+                sumR += pixels[idx + 2];
+                samples++;
+            }
+            if (samples == 0)
+            {
+                continue;
+            }
+            int avgR = (int)(sumR / samples);
+            int avgG = (int)(sumG / samples);
+            int avgB = (int)(sumB / samples);
+            isBlue[y] = avgB >= 200 && (avgB - avgR) >= 12;
+            isWhite[y] = avgR >= 242 && avgG >= 242 && avgB >= 242 &&
+                Math.Abs(avgB - avgR) <= 8;
+        }
+        int edgeCount = 0;
+        int edgeY = -1;
+        for (int y = 50; y <= maxScanY; y++)
+        {
+            if (
+                isBlue[y - 5] &&
+                isBlue[y - 3] &&
+                isBlue[y - 1] &&
+                isWhite[y] &&
+                isWhite[y + 2]
+            )
+            {
+                edgeCount++;
+                edgeY = y;
+            }
+        }
+        if (edgeCount != 1)
+        {
+            return -1;
+        }
+        int bandTop = edgeY + 2;
+        int bandBottom = Math.Min(height - 1, edgeY + 24);
+        int runDark = 0;
+        int stopDark = 0;
+        long sumY = 0;
+        int countY = 0;
+        int stopMaxX = Math.Min(width - 1, 566);
+        for (int y = bandTop; y <= bandBottom; y++)
+        {
+            for (int x = 315; x <= 380; x++)
+            {
+                if (Luminance(pixels, width, x, y) < 185)
+                {
+                    runDark++;
+                    sumY += y;
+                    countY++;
+                }
+            }
+            for (int x = 445; x <= stopMaxX; x++)
+            {
+                if (Luminance(pixels, width, x, y) < 185)
+                {
+                    stopDark++;
+                    sumY += y;
+                    countY++;
+                }
+            }
+        }
+        if (runDark < 20 || stopDark < 20 || countY == 0)
+        {
+            return -1;
+        }
+        int centerY = (int)Math.Round((double)sumY / countY);
+        return (centerY >= 75 && centerY <= 140) ? centerY : -1;
+    }
+
+    public static int FindStrategyEditorToolbarY(
+        int left,
+        int top,
+        int right,
+        int bottom
+    )
+    {
+        int width = right - left;
+        int height = Math.Min(bottom - top, 180);
+        if (width < 600 || height < 150)
+        {
+            return -1;
+        }
+        IntPtr screen = GetDC(IntPtr.Zero);
+        IntPtr memory = IntPtr.Zero;
+        IntPtr bitmap = IntPtr.Zero;
+        IntPtr previous = IntPtr.Zero;
+        try
+        {
+            if (screen == IntPtr.Zero)
+            {
+                return -1;
+            }
+            memory = CreateCompatibleDC(screen);
+            if (memory == IntPtr.Zero)
+            {
+                return -1;
+            }
+            BITMAPINFO info = new BITMAPINFO();
+            info.bmiHeader.biSize = (uint)Marshal.SizeOf(
+                typeof(BITMAPINFOHEADER)
+            );
+            info.bmiHeader.biWidth = width;
+            info.bmiHeader.biHeight = -height;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            IntPtr bits;
+            bitmap = CreateDIBSection(
+                screen,
+                ref info,
+                0,
+                out bits,
+                IntPtr.Zero,
+                0
+            );
+            if (bitmap == IntPtr.Zero || bits == IntPtr.Zero)
+            {
+                return -1;
+            }
+            previous = SelectObject(memory, bitmap);
+            if (previous == IntPtr.Zero)
+            {
+                return -1;
+            }
+            if (!BitBlt(
+                memory,
+                0,
+                0,
+                width,
+                height,
+                screen,
+                left,
+                top,
+                0x40CC0020
+            ))
+            {
+                return -1;
+            }
+            byte[] pixels = new byte[width * height * 4];
+            Marshal.Copy(bits, pixels, 0, pixels.Length);
+            return FindStrategyEditorToolbarYFromPixels(pixels, width, height);
+        }
+        finally
+        {
+            if (previous != IntPtr.Zero && memory != IntPtr.Zero)
+            {
+                SelectObject(memory, previous);
+            }
+            if (bitmap != IntPtr.Zero)
+            {
+                DeleteObject(bitmap);
+            }
+            if (memory != IntPtr.Zero)
+            {
+                DeleteDC(memory);
+            }
+            if (screen != IntPtr.Zero)
+            {
+                ReleaseDC(IntPtr.Zero, screen);
+            }
+        }
+    }
+
     [DllImport("user32.dll")]
     public static extern bool PostMessage(
         IntPtr handle,
@@ -1988,11 +2182,25 @@ function Invoke-ExactStrategyEditorControl(
         }
         $StrategyEditorStopXOffsets[$StopCandidateIndex]
     }
+    $DetectedToolbarY = [ProBigAQmtReleaseWindow]::FindStrategyEditorToolbarY(
+        $Rect.Left,
+        $Rect.Top,
+        $Rect.Right,
+        $Rect.Bottom
+    )
+    $ToolbarYOffset = if (
+        $DetectedToolbarY -ge 75 -and $DetectedToolbarY -le 140
+    ) {
+        $DetectedToolbarY
+    }
+    else {
+        $StrategyEditorToolbarYOffset
+    }
     Invoke-ExactScreenPointClick `
         $Editor `
         $EditorTitle `
         ([int]$Rect.Left + $XOffset) `
-        ([int]$Rect.Top + $StrategyEditorToolbarYOffset)
+        ([int]$Rect.Top + $ToolbarYOffset)
 }
 
 function Get-QmtStrategyPaneLayout {

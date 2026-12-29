@@ -3186,11 +3186,87 @@ def _validate_finance_expected_unavailable_row(
         raise ValueError("finance expected-unavailable row hash differs")
 
 
+def _coverage_replay_content_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
+    """Content identity shared by bit-identical append-only replay rows."""
+    return (
+        str(row.get("fact_kind") or ""),
+        str(row.get("source") or ""),
+        str(row.get("batch_id") or ""),
+        str(row.get("stock_code") or "").zfill(6),
+        _dt_text(_row_datetime(row.get("known_at"))),
+        _dt_text(_row_datetime(row.get("received_at"))),
+        _dt_text(_row_datetime(row.get("covered_through_at"))),
+        _date_value(row.get("window_start"), required=True).isoformat(),
+        _date_value(row.get("window_end"), required=True).isoformat(),
+        str(row.get("watermark_kind") or ""),
+        str(row.get("watermark_hash") or ""),
+        str(row.get("coverage_status") or ""),
+        int(row.get("result_count") or 0),
+        str(row.get("source_response_hash") or ""),
+        str(row.get("fact_set_hash") or ""),
+    )
+
+
+def _coverage_rows_bit_identical(rows: Sequence[Mapping[str, Any]]) -> bool:
+    """Return True iff every row is a COMPLETE same-batch bit-identical replay."""
+    if len(rows) < 2:
+        return False
+    try:
+        keys = {_coverage_replay_content_key(row) for row in rows}
+    except (TypeError, ValueError):
+        return False
+    if len(keys) != 1:
+        return False
+    first = rows[0]
+    if (
+        str(first.get("coverage_status") or "") != "COMPLETE"
+        or not str(first.get("batch_id") or "").strip()
+    ):
+        return False
+    try:
+        payload_hashes = {canonical_hash(_parse_payload(row)) for row in rows}
+    except (TypeError, ValueError):
+        return False
+    return len(payload_hashes) == 1
+
+
+def _verify_identical_coverage_replay_in_db(
+    connection: Connection,
+    *,
+    candidate_id: str,
+    prior_ids: Sequence[str],
+) -> bool:
+    """Prove via PK read that a backward-known row is a bit-identical replay of an earlier row."""
+    if not prior_ids:
+        return False
+    row_ids = [candidate_id, *prior_ids]
+    mysql = connection.dialect.name == "mysql"
+    index_hint = " FORCE INDEX (PRIMARY)" if mysql else ""
+    query = text(
+        f"SELECT {_coverage_payload_columns(mysql)} "
+        f"FROM {SOURCE_COVERAGE_TABLE}{index_hint} "
+        "WHERE coverage_id IN :row_ids"
+    ).bindparams(bindparam("row_ids", expanding=True))
+    fetched = {
+        str(r["coverage_id"]): _coverage_payload_row(dict(r), mysql=mysql, stage="coverage_replay_verify")
+        for r in connection.execute(query, {"row_ids": row_ids}).mappings()
+    }
+    candidate = fetched.get(candidate_id)
+    if candidate is None:
+        return False
+    for prior_id in prior_ids:
+        prior = fetched.get(prior_id)
+        if prior is not None and _coverage_rows_bit_identical((prior, candidate)):
+            return True
+    return False
+
+
 def _validate_coverage_chain(
     rows: Iterable[dict[str, Any]], *, first_revision: int = 1,
     previous_id: str | None = None, previous_known: datetime | None = None,
 ) -> None:
     """Validate payloads; a noninitial cursor requires a verified link prefix."""
+    seen_replays: dict[tuple[Any, ...], str] = {}
     for expected_no, row in enumerate(rows, first_revision):
         if int(row.get("revision_no") or 0) != expected_no:
             raise ValueError("PIT coverage chain has a sequence gap")
@@ -3200,16 +3276,15 @@ def _validate_coverage_chain(
         known = _row_datetime(row.get("known_at"))
         received = _row_datetime(row.get("received_at"))
         covered = _row_datetime(row.get("covered_through_at"))
-        if (
-            received > known
-            or covered > known
-            or (previous_known is not None and known < previous_known)
-        ):
+        backward_known = previous_known is not None and known < previous_known
+        if received > known or covered > known:
             raise ValueError("PIT coverage knowledge/watermark chain is invalid")
         if (
             str(row.get("coverage_status") or "")
             == FINANCE_EXPECTED_UNAVAILABLE_STATUS
         ):
+            if backward_known:
+                raise ValueError("PIT coverage knowledge/watermark chain is invalid")
             _validate_finance_expected_unavailable_row(
                 row,
                 supersedes=supersedes,
@@ -3424,8 +3499,20 @@ def _validate_coverage_chain(
         )
         if str(row.get("coverage_id") or "") != expected_id:
             raise ValueError("PIT coverage id differs")
+        replay_key = _coverage_replay_content_key(row)
+        payload_hash = canonical_hash(payload)
+        if backward_known:
+            if (
+                not str(row.get("batch_id") or "").strip()
+                or seen_replays.get(replay_key) != payload_hash
+            ):
+                raise ValueError("PIT coverage knowledge/watermark chain is invalid")
+        elif str(row.get("batch_id") or "").strip():
+            seen_replays[replay_key] = payload_hash
         previous_id = expected_id
-        previous_known = known
+        previous_known = (
+            max(previous_known, known) if previous_known is not None else known
+        )
 
 
 def _empty_coverage_receipt(
@@ -5566,6 +5653,8 @@ def _read_unbounded_event_coverage_chains(
         prev_known: datetime | None = None
         bad_reason: str | None = None
         tail_start = max(1, len(chain) - 1) if len(chain) > _UNBOUNDED_EVENT_FULL_CHAIN_MAX_ROWS else 1
+        seen_ts: dict[tuple[datetime, datetime], list[str]] = defaultdict(list)
+        verified_replay_indices: set[int] = set()
         for expected_no, item in enumerate(chain, 1):
             rev = item.get("revision_no")
             if type(rev) is not int or rev != expected_no:
@@ -5573,13 +5662,23 @@ def _read_unbounded_event_coverage_chains(
                 break
             known = _row_datetime(item.get("known_at"))
             received = _row_datetime(item.get("received_at"))
-            # Historical multi-writer interleavings in long chains must not poison a valid recent head.
-            if received > known or (
-                expected_no >= tail_start and prev_known is not None and known < prev_known
-            ):
+            cid = str(item.get("coverage_id") or "")
+            if received > known:
                 bad_reason = "PIT_EVENT_BAD_COVERAGE_CHAIN:PIT coverage knowledge/watermark chain is invalid"
                 break
-            prev_known = known
+            if expected_no >= tail_start and prev_known is not None and known < prev_known:
+                prior_ids = seen_ts.get((known, received), ())
+                if prior_ids and _verify_identical_coverage_replay_in_db(
+                    connection, candidate_id=cid, prior_ids=prior_ids,
+                ):
+                    verified_replay_indices.add(expected_no - 1)
+                else:
+                    bad_reason = "PIT_EVENT_BAD_COVERAGE_CHAIN:PIT coverage knowledge/watermark chain is invalid"
+                    break
+            else:
+                # Historical multi-writer interleavings in long chains must not poison a valid recent head.
+                prev_known = max(prev_known, known) if prev_known is not None else known
+            seen_ts[(known, received)].append(cid)
         if bad_reason is not None:
             scope_errors[code] = bad_reason
             continue
@@ -5589,12 +5688,25 @@ def _read_unbounded_event_coverage_chains(
         else:
             # Earlier append-only rows are trigger-immutable and were validated on append;
             # verify contiguous envelope links across 1..N and full payloads for parent+head.
-            selected = chain[-2:]
-            cursors[scope] = (
-                len(chain) - 1,
-                str(chain[-3]["coverage_id"]),
-                _row_datetime(chain[-3]["known_at"]),
-            )
+            if (len(chain) - 1) in verified_replay_indices:
+                selected = chain[-1:]
+                cursors[scope] = (
+                    len(chain),
+                    str(chain[-2]["coverage_id"]),
+                    _row_datetime(chain[-1]["known_at"]),
+                )
+            else:
+                selected = chain[-2:]
+                tail_cursor_known = (
+                    _row_datetime(chain[-2]["known_at"])
+                    if (len(chain) - 2) in verified_replay_indices
+                    else _row_datetime(chain[-3]["known_at"])
+                )
+                cursors[scope] = (
+                    len(chain) - 1,
+                    str(chain[-3]["coverage_id"]),
+                    tail_cursor_known,
+                )
         for item in selected:
             cid = str(item["coverage_id"])
             needed_rows[cid] = item
@@ -5682,6 +5794,8 @@ def _read_indexed_event_coverage_chains(
         code = str(chain[0]["stock_code"]).zfill(6)
         prev_known: datetime | None = None
         bad_reason: str | None = None
+        seen_ts: dict[tuple[datetime, datetime], list[str]] = defaultdict(list)
+        verified_replay_indices: set[int] = set()
         for expected_no, item in enumerate(chain, 1):
             rev = item.get("revision_no")
             if type(rev) is not int or rev != expected_no:
@@ -5689,10 +5803,22 @@ def _read_indexed_event_coverage_chains(
                 break
             known = _row_datetime(item.get("known_at"))
             received = _row_datetime(item.get("received_at"))
-            if received > known or (prev_known is not None and known < prev_known):
+            cid = str(item.get("coverage_id") or "")
+            if received > known:
                 bad_reason = "PIT coverage knowledge/watermark chain is invalid"
                 break
-            prev_known = known
+            if prev_known is not None and known < prev_known:
+                prior_ids = seen_ts.get((known, received), ())
+                if prior_ids and _verify_identical_coverage_replay_in_db(
+                    connection, candidate_id=cid, prior_ids=prior_ids,
+                ):
+                    verified_replay_indices.add(expected_no - 1)
+                else:
+                    bad_reason = "PIT coverage knowledge/watermark chain is invalid"
+                    break
+            else:
+                prev_known = known
+            seen_ts[(known, received)].append(cid)
         if bad_reason is not None:
             scope_errors[scope] = (code, bad_reason)
             continue
@@ -5720,9 +5846,19 @@ def _read_indexed_event_coverage_chains(
         run_ids: list[str] = []
         prev_idx: int | None = None
         for idx in indices:
-            if prev_idx is not None and idx != prev_idx + 1:
+            split_for_replay = (
+                prev_idx is not None
+                and idx in verified_replay_indices
+                and len(chain) > _UNBOUNDED_EVENT_FULL_CHAIN_MAX_ROWS
+            )
+            if prev_idx is not None and (idx != prev_idx + 1 or split_for_replay):
+                cursor_known = (
+                    _row_datetime(chain[run_start]["known_at"])
+                    if run_start in verified_replay_indices
+                    else _row_datetime(chain[run_start - 1]["known_at"])
+                ) if run_start > 0 else None
                 cursor = (
-                    (run_start + 1, str(chain[run_start - 1]["coverage_id"]), _row_datetime(chain[run_start - 1]["known_at"]))
+                    (run_start + 1, str(chain[run_start - 1]["coverage_id"]), cursor_known)
                     if run_start > 0 else (1, None, None)
                 )
                 segments.append((*cursor, run_ids))
@@ -5732,8 +5868,13 @@ def _read_indexed_event_coverage_chains(
             selected_expected[cid] = chain[idx]
             run_ids.append(cid)
             prev_idx = idx
+        cursor_known = (
+            _row_datetime(chain[run_start]["known_at"])
+            if run_start in verified_replay_indices
+            else _row_datetime(chain[run_start - 1]["known_at"])
+        ) if run_start > 0 else None
         cursor = (
-            (run_start + 1, str(chain[run_start - 1]["coverage_id"]), _row_datetime(chain[run_start - 1]["known_at"]))
+            (run_start + 1, str(chain[run_start - 1]["coverage_id"]), cursor_known)
             if run_start > 0 else (1, None, None)
         )
         segments.append((*cursor, run_ids))
