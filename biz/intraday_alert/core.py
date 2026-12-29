@@ -1464,6 +1464,7 @@ def run_intraday_scan(
     market_error: Exception | None = None
     holding_t0 = {"checked": 0, "triggered": 0, "delivered": 0}
     holding_risk = {"checked": 0, "triggered": 0, "delivered": 0}
+    intraday_pulse_alert: dict[str, Any] = {"triggered": 0, "delivered": 0}
     pattern_theme: dict[str, Any] = {"status": "skipped", "delivered": 0}
     try:
         expired_batches = expire_research_batches(main_engine, now=observed_at, limit=10)
@@ -1614,6 +1615,17 @@ def run_intraday_scan(
             LOGGER.warning("holding risk discipline scan skipped: %s", type(exc).__name__)
         try:
             obs_hhmm = observed_at.hour * 60 + observed_at.minute
+            if 9 * 60 + 35 <= obs_hhmm <= 14 * 60 + 40:
+                intraday_pulse_alert = scan_intraday_reversal_radar_alert(
+                    main_engine,
+                    current_engine,
+                    mode=normalized_mode,
+                    now=observed_at,
+                )
+        except Exception as exc:
+            LOGGER.warning("intraday reversal/radar pulse scan skipped: %s", type(exc).__name__)
+        try:
+            obs_hhmm = observed_at.hour * 60 + observed_at.minute
             if 14 * 60 + 45 <= obs_hhmm <= 14 * 60 + 55:
                 scan_holding_t0_eod_buyback_decision(
                     main_engine,
@@ -1661,6 +1673,7 @@ def run_intraday_scan(
         "delivered": delivered,
         "holding_t0": holding_t0,
         "holding_risk": holding_risk,
+        "intraday_pulse_alert": intraday_pulse_alert,
         "pattern_theme": pattern_theme,
         "warnings": warnings,
     }
@@ -2648,44 +2661,62 @@ def scan_holding_risk_discipline_alerts(
     ph = ", ".join(f":c{i}" for i in range(len(codes)))
     c_params = {f"c{i}": c for i, c in enumerate(codes)}
 
-    # 1. Load live intraday quotes (prefer sm_stock_current on current_engine, fallback sm_stock_snapshot)
+    # 1. Load live intraday quotes: sm_stock_current (real DDL columns) + enrich open/high from sm_stock_snapshot
     live_map: dict[str, dict[str, Any]] = {}
     q_eng = current_engine or main_engine
-    for eng_try, tbl in ((q_eng, "sm_stock_current"), (main_engine, "sm_stock_snapshot")):
-        missing = [c for c in codes if c not in live_map]
-        if not missing:
-            break
-        try:
-            with eng_try.connect() as conn:
-                if tbl == "sm_stock_current":
-                    rows = conn.execute(
-                        text(
-                            f"SELECT stock_code, price, open, high, pre_close, change_pct, volume, snapshot_at "
-                            f"FROM sm_stock_current WHERE stock_code IN ({ph})"
-                        ),
-                        c_params,
-                    ).mappings().all()
-                    for r in rows:
-                        sc = str(r["stock_code"]).strip().zfill(6)
-                        px = _finite(r.get("price"), 0.0)
-                        snap_dt = str(r.get("snapshot_at") or "")[:10]
-                        if px > 0 and (not snap_dt or snap_dt == trade_date):
-                            live_map[sc] = dict(r)
-                else:
-                    rows = conn.execute(
-                        text(
-                            f"SELECT stock_code, price, open, high, pre_close, change_pct, volume, trade_date "
-                            f"FROM sm_stock_snapshot WHERE stock_code IN ({ph})"
-                        ),
-                        c_params,
-                    ).mappings().all()
-                    for r in rows:
-                        sc = str(r["stock_code"]).strip().zfill(6)
-                        px = _finite(r.get("price"), 0.0)
-                        if sc not in live_map and px > 0 and str(r.get("trade_date") or "")[:10] == trade_date:
-                            live_map[sc] = dict(r)
-        except Exception as exc:
-            LOGGER.debug("holding risk live quote read from %s skipped: %s", tbl, type(exc).__name__)
+    try:
+        with q_eng.connect() as conn:
+            rows = conn.execute(
+                text(
+                    f"SELECT stock_code, price, `change`, change_pct, volume, amount, snapshot_at "
+                    f"FROM sm_stock_current WHERE stock_code IN ({ph})"
+                ),
+                c_params,
+            ).mappings().all()
+            for r in rows:
+                sc = str(r["stock_code"]).strip().zfill(6)
+                px = _finite(r.get("price"), 0.0)
+                snap_dt = str(r.get("snapshot_at") or "")[:10]
+                if px > 0 and (not snap_dt or snap_dt == trade_date):
+                    chg = r.get("change")
+                    pre_c = (px - _finite(chg, 0.0)) if chg is not None else 0.0
+                    live_map[sc] = {
+                        "stock_code": sc,
+                        "price": px,
+                        "open": None,
+                        "high": None,
+                        "pre_close": pre_c if pre_c > 0 else None,
+                        "change_pct": r.get("change_pct"),
+                        "volume": r.get("volume"),
+                        "snapshot_at": r.get("snapshot_at"),
+                    }
+    except Exception as exc:
+        LOGGER.debug("holding risk live quote read from sm_stock_current skipped: %s", type(exc).__name__)
+
+    try:
+        with main_engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    f"SELECT stock_code, price, open, high, pre_close, change_pct, volume, trade_date "
+                    f"FROM sm_stock_snapshot WHERE stock_code IN ({ph})"
+                ),
+                c_params,
+            ).mappings().all()
+            for r in rows:
+                sc = str(r["stock_code"]).strip().zfill(6)
+                if str(r.get("trade_date") or "")[:10] != trade_date:
+                    continue
+                if sc in live_map:
+                    if r.get("open") is not None:
+                        live_map[sc]["open"] = r.get("open")
+                    if r.get("high") is not None:
+                        live_map[sc]["high"] = r.get("high")
+                    if live_map[sc].get("pre_close") is None and r.get("pre_close") is not None:
+                        live_map[sc]["pre_close"] = r.get("pre_close")
+                elif _finite(r.get("price"), 0.0) > 0:
+                    live_map[sc] = dict(r)
+    except Exception as exc:
+        LOGGER.debug("holding risk snapshot enrich skipped: %s", type(exc).__name__)
 
     # 2. Load prior <=20 daily closes & 5d avg volume strictly < trade_date (stocks + ETFs)
     start_45d = (observed_at.date() - timedelta(days=45)).isoformat()
@@ -2853,6 +2884,181 @@ def scan_holding_risk_discipline_alerts(
         "fresh": len(fresh),
         "delivered": delivered,
         "alerts": alerts,
+    }
+
+
+def scan_intraday_reversal_radar_alert(
+    main_engine: Engine,
+    current_engine: Engine | None = None,
+    *,
+    mode: str = "shadow",
+    now: datetime | None = None,
+    delivery_fn: Callable[..., Any] | None = None,
+    webhook_getter: Callable[..., str] | None = None,
+) -> dict[str, Any]:
+    """Push a once-per-day WeCom alert when live tape ignites yesterday's radar sector or reverses a CASH plan."""
+    from server.engine.intraday_pulse import build_live_intraday_pulse
+    from server.engine.strategy_four_lanes import load_action_pool
+
+    observed_at = _as_naive_cn(now or china_now())
+    trade_date = observed_at.date().isoformat()
+    pool = load_action_pool(main_engine) or {}
+    close_td = str(pool.get("close_trade_date") or pool.get("trade_date") or "")[:10]
+    pulse = build_live_intraday_pulse(
+        main_engine,
+        close_trade_date=close_td,
+        mainline_radar=pool.get("mainline_radar") or {},
+        decision=pool.get("decision") or {},
+        current_engine=current_engine,
+        include_watch_candidates=True,
+        today=trade_date,
+    )
+    if not pulse.get("active"):
+        return {"active": False, "triggered": 0, "fresh": 0, "delivered": 0, "events": []}
+
+    session_min = int(pulse.get("session_minute") or 0)
+    rl = pulse.get("radar_live") or {}
+    ignited_secs = [s for s in (rl.get("sectors") or []) if s.get("ignited")]
+    events: list[dict[str, Any]] = []
+    if session_min >= 5:
+        for s in ignited_secs:
+            ind = str(s["industry"])
+            events.append({
+                "event_key": f"INTRADAY_RADAR_IGNITION:{ind}",
+                "kind": "RADAR_IGNITION",
+                "subject_code": ind[:32],
+                "subject_name": ind,
+                "label": f"📡 昨日雷达主线【{ind}】盘中点火",
+                "detail": (
+                    f"{ind} 实时 {s['live_return_pct']:+.2f}%（板块红盘 {s['live_breadth_pct']:.0f}% · "
+                    f"行业排名第 {s['live_rank']}）"
+                ),
+            })
+    if session_min >= 15 and pulse.get("regime_code") == "INTRADAY_REVERSAL" and pulse.get("diverged_from_plan"):
+        events.append({
+            "event_key": "INTRADAY_REGIME_REVERSAL",
+            "kind": "INTRADAY_REVERSAL",
+            "subject_code": "MARKET",
+            "subject_name": "全市场盘中反转",
+            "label": "🔥 盘中放量反转（已偏离昨日空仓结论）",
+            "detail": str(pulse.get("headline") or ""),
+        })
+
+    if not events:
+        return {"active": True, "triggered": 0, "fresh": 0, "delivered": 0, "events": [], "regime_code": pulse.get("regime_code")}
+
+    already_sent: set[str] = set()
+    try:
+        k_ph = ", ".join(f":k{i}" for i in range(len(events)))
+        k_params = {"td": trade_date, **{f"k{i}": e["event_key"] for i, e in enumerate(events)}}
+        with main_engine.connect() as conn:
+            sent_rows = conn.execute(
+                text(
+                    f"SELECT event_key FROM {STATE_TABLE} "
+                    f"WHERE trade_date = :td AND event_key IN ({k_ph}) AND last_sent_state = 'SENT'"
+                ),
+                k_params,
+            ).scalars().all()
+            already_sent = {str(x) for x in sent_rows}
+    except Exception as exc:
+        LOGGER.debug("intraday pulse state lookup skipped: %s", type(exc).__name__)
+
+    fresh = [e for e in events if e["event_key"] not in already_sent]
+    delivered = 0
+    if fresh and str(mode).lower() == "live":
+        resolve_wh = webhook_getter or get_wecom_webhook
+        webhook = resolve_wh("intraday", required=False) or resolve_wh("briefing", required=False)
+        if webhook:
+            m = pulse.get("metrics") or {}
+            benches = " · ".join(
+                f"{b['name']} {b['change_pct']:+.2f}%" for b in (pulse.get("benchmarks") or [])[:4]
+            )
+            top_s = " · ".join(
+                f"{s['name']}({s['return_pct']:+.2f}%/{s['breadth_pct']:.0f}%红)"
+                for s in (pulse.get("top_sectors") or [])[:3]
+            )
+            est_yi = m.get("est_full_day_amount_yi")
+            vs_pct = m.get("amount_vs_prev_pct")
+            vol_line = (
+                f"实时成交 **{m.get('live_amount_yi', 0):.0f}亿**（预估全天 **{est_yi/10000:.2f}万亿** / 较昨 **{vs_pct:+.0f}%**）"
+                if (est_yi and vs_pct is not None)
+                else f"实时成交 **{m.get('live_amount_yi', 0):.0f}亿**"
+            )
+            lines = [
+                f"### ⚡ ProBigA 盘中实盘异动与雷达点火 ({trade_date} {observed_at.strftime('%H:%M')})",
+                f"> **{pulse.get('regime_label')}**｜红盘 **{m.get('up_pct', 0):.1f}%**（中位数 {m.get('median_pct', 0):+.2f}% · 较早盘低点 +{m.get('rebound_from_low_pct', 0):.1f}%）｜{vol_line}",
+            ]
+            if benches:
+                lines.append(f"- **实时指数**：{benches}")
+            if top_s:
+                lines.append(f"- **领涨行业**：{top_s}")
+            for ev in fresh:
+                lines.append(f"- **{ev['label']}**：{ev['detail']}")
+            watches = [w for w in (pulse.get("watch_candidates") or []) if w.get("watch_status") == "WATCH_READY"][:4]
+            if watches:
+                w_txt = "、".join(
+                    f"{w['stock_name']}({w['stock_code']} {w['live_change_pct']:+.1f}%/5日净流+{w['cf5_yi']:.2f}亿)"
+                    for w in watches
+                )
+                lines.append(f"- **主线观察参考（5日主力净流入主板·未涨停）**：{w_txt}")
+            lines.append(f"> ⚠️ {pulse.get('action_hint') or '仅作盘中观察提示，不改变固定模拟盘规则，严禁追高已涨停前排。'}")
+
+            send_fn = delivery_fn or deliver_markdown
+            res = send_fn(
+                webhook,
+                "\n".join(lines),
+                engine=main_engine,
+                delivery_kind="intraday_reversal_radar_alert",
+                webhook_kind="intraday",
+                title=f"盘中异动与雷达点火 ({trade_date})",
+                timeout=10.0,
+            )
+            if getattr(res, "success", bool(res)):
+                delivered = len(fresh)
+                try:
+                    with main_engine.begin() as conn:
+                        for ev in fresh:
+                            ev_hash = hashlib.sha256(_json(ev).encode("utf-8")).hexdigest()
+                            conn.execute(
+                                text(f"DELETE FROM {STATE_TABLE} WHERE trade_date = :td AND event_key = :ek"),
+                                {"td": trade_date, "ek": ev["event_key"]},
+                            )
+                            conn.execute(
+                                text(
+                                    f"""
+                                    INSERT INTO {STATE_TABLE} (
+                                        trade_date, event_key, cycle, event_type, subject_code, subject_name,
+                                        direction, state, severity, hit_count, miss_count,
+                                        first_seen_at, last_seen_at, last_sent_state, last_sent_at,
+                                        cooldown_until, evidence_hash, evidence_json, updated_at
+                                    ) VALUES (
+                                        :td, :ek, 1, 'INTRADAY_PULSE', :sc, :sn,
+                                        'UP', 'SENT', 2, 1, 0,
+                                        :now, :now, 'SENT', :now,
+                                        NULL, :eh, :ej, :now
+                                    )
+                                    """
+                                ),
+                                {
+                                    "td": trade_date,
+                                    "ek": ev["event_key"],
+                                    "sc": ev["subject_code"],
+                                    "sn": ev["subject_name"][:190],
+                                    "now": observed_at,
+                                    "eh": ev_hash,
+                                    "ej": _json(ev),
+                                },
+                            )
+                except Exception as exc:
+                    LOGGER.warning("intraday pulse state persist failed: %s", type(exc).__name__)
+
+    return {
+        "active": True,
+        "regime_code": pulse.get("regime_code"),
+        "triggered": len(events),
+        "fresh": len(fresh),
+        "delivered": delivered,
+        "events": events,
     }
 
 

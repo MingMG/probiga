@@ -398,6 +398,52 @@
         var dateSpanText = '依据收盘数据：' + (closeTd || '—') + (appTd ? (' → 适用交易日：' + appTd) : '');
         var effCapPct = data.effective_position_cap_pct != null ? data.effective_position_cap_pct : mtGate.position_cap_pct;
         var styleMixLabel = (data.action_policy && data.action_policy.style_mix_label) || (mtGate && mtGate.style_mix_label) || '';
+        var pulse = data.live_intraday_pulse || {};
+        if (pulse && pulse.active) {
+            var pm = pulse.metrics || {};
+            var pTone = pulse.tone || 'neutral';
+            var pStyle = pulse.diverged_from_plan
+                ? 'background:linear-gradient(90deg,#fff7ed,#fefce8);border:2px solid #ea580c;color:#9a3412'
+                : (pTone === 'danger'
+                    ? 'background:#fef2f2;border:2px solid #dc2626;color:#991b1b'
+                    : (pTone === 'bull' || pTone === 'safe'
+                        ? 'background:#f0fdf4;border:2px solid #16a34a;color:#166534'
+                        : 'background:#f8fafc;border:1.5px solid #94a3b8;color:#334155'));
+            var pBench = (pulse.benchmarks || []).slice(0, 5).map(function (b) {
+                return '<span style="padding:2px 7px;border-radius:6px;background:rgba(255,255,255,.85);border:1px solid rgba(15,23,42,.12);font-size:11.5px">' + esc(b.name) + ' ' + fmtPct(b.change_pct) + '</span>';
+            }).join(' ');
+            var pSecs = (pulse.top_sectors || []).slice(0, 4).map(function (s) {
+                var isRad = ((pulse.radar_live || {}).ignited_industries || []).indexOf(s.name) >= 0;
+                return '<span style="padding:2px 7px;border-radius:6px;font-size:11.5px;' + (isRad ? 'background:#ffedd5;border:1px solid #fb923c;font-weight:700;color:#9a3412' : 'background:rgba(255,255,255,.85);border:1px solid rgba(15,23,42,.12);color:#334155') + '">' + (isRad ? '📡 ' : '') + esc(s.name) + ' ' + fmtPct(s.return_pct) + ' (' + fmtNum(s.breadth_pct, 0) + '%红)</span>';
+            }).join(' ');
+            var pWatches = (pulse.watch_candidates || []).slice(0, 5);
+            var pWatchHtml = pWatches.length
+                ? '<div style="margin-top:8px;padding:7px 10px;border-radius:8px;background:rgba(255,255,255,.85);border:1px solid rgba(234,88,12,.25);font-size:12px;color:#0f172a">' +
+                  '<div style="font-weight:700;color:#9a3412;margin-bottom:4px">🔭 已点火雷达主线 · 5日主力净流入主板观察（仅盘中参考 · 不入自动模拟盘）</div>' +
+                  '<div style="display:flex;flex-wrap:wrap;gap:6px">' +
+                  pWatches.map(function (w) {
+                      return '<span style="padding:3px 8px;border-radius:6px;background:#fff;border:1px solid #e2e8f0;font-size:11.5px">' +
+                          stockLink(w.stock_code, w.stock_name) + ' <b>' + fmtNum(w.live_price, 2) + '</b> ' + fmtPct(w.live_change_pct) +
+                          ' <span style="color:#64748b">(' + esc(w.industry) + '·5日流+' + fmtNum(w.cf5_yi, 2) + '亿)</span> ' +
+                          '<span style="font-size:10.5px">' + esc(w.watch_tag || '') + '</span></span>';
+                  }).join('') +
+                  '</div></div>'
+                : '';
+            var volTxt = pm.est_full_day_amount_yi
+                ? ('实时成交 <b>' + fmtNum(pm.live_amount_yi, 0) + '亿</b> · 预估全天 <b>' + fmtNum(pm.est_full_day_amount_yi / 10000, 2) + '万亿</b>' + (pm.amount_vs_prev_pct != null ? '（较昨 <b>' + (pm.amount_vs_prev_pct >= 0 ? '+' : '') + fmtNum(pm.amount_vs_prev_pct, 0) + '%</b>）' : ''))
+                : ('实时成交 <b>' + fmtNum(pm.live_amount_yi, 0) + '亿</b>');
+            html += '<section style="border-radius:12px;padding:13px 16px;margin-bottom:12px;' + pStyle + '">' +
+                '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">' +
+                '<div style="font-size:16px;font-weight:800">⚡ ' + esc(pulse.regime_label || '盘中实时脉搏') + '</div>' +
+                '<div style="font-size:11.5px;opacity:.92">实盘 ' + esc(pulse.trade_date || '') + ' <b>' + esc(String(pulse.observed_at || '').slice(11, 16)) + '</b> · 红盘 <b>' + fmtNum(pm.up_pct, 1) + '%</b>（低点 ' + fmtNum(pm.min_up_pct, 1) + '%） · 中位数 <b>' + fmtPct(pm.median_pct) + '</b> · ' + volTxt + '</div>' +
+                '</div>' +
+                '<div style="font-size:12.5px;margin-top:5px;line-height:1.5">' + esc(pulse.headline || '') + '</div>' +
+                (pBench ? '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px"><span style="font-size:11.5px;font-weight:700;align-self:center">指数：</span>' + pBench + '</div>' : '') +
+                (pSecs ? '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px"><span style="font-size:11.5px;font-weight:700;align-self:center">领涨：</span>' + pSecs + '</div>' : '') +
+                pWatchHtml +
+                (pulse.action_hint ? '<div style="font-size:11.5px;margin-top:6px;opacity:.92">💡 ' + esc(pulse.action_hint) + '</div>' : '') +
+                '</section>';
+        }
         if (mt.status === 'READY') {
             var verDec = (data.verified_strategy_version && data.decision && data.decision.headline) ? data.decision : null;
             var bLight = verDec ? verDec.light : mtGate.light;
@@ -568,7 +614,8 @@
                 '<div style="margin-top:2px">' + esc(radar.label) + '</div>' +
                 (hotClusters.length ? ('<div style="margin-top:4px;display:flex;flex-direction:column;gap:4px">' + hotClusters.map(function (hc) {
                     var lds = (hc.leaders || []).slice(0, 4).map(function (ld) {
-                        return stockLink(ld.stock_code, ld.stock_name) + '<span style="color:#64748b">(' + (ld.is_zt ? '涨停' : fmtPct(ld.change_pct)) + '/' + fmtNum(ld.net_inflow_yi, 1) + '亿)</span>';
+                        var liveTag = ld.live_change_pct != null ? (' <b style="color:' + (Number(ld.live_change_pct) >= 0 ? '#dc2626' : '#16a34a') + '">今' + (Number(ld.live_change_pct) >= 0 ? '+' : '') + Number(ld.live_change_pct).toFixed(1) + '%</b>') : '';
+                        return stockLink(ld.stock_code, ld.stock_name) + '<span style="color:#64748b">(' + (ld.is_zt ? '昨涨停' : fmtPct(ld.change_pct)) + '/' + fmtNum(ld.net_inflow_yi, 1) + '亿)</span>' + liveTag;
                     }).join(' · ');
                     var newsLine = (hc.news && hc.news.length) ? '<div style="font-size:11px;color:#b45309;margin-top:2px">📰 ' + esc(hc.news[0].title) + '</div>' : '';
                     return '<div style="background:#fff;border:1px solid #ffedd5;border-radius:6px;padding:4px 7px;font-size:11.5px">' +
