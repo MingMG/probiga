@@ -332,6 +332,20 @@ def test_co_located_windows_qmt_ready_strict_checks(monkeypatch, tmp_path):
     )
     assert ok is False and reason == "active_health_identity_mismatch"
 
+    # Passes when unauthenticated loopback /api/health omits release_revision (exact SHA still proven by checkout + primary receipt)
+    ok, reason = scheduler_runtime._co_located_windows_qmt_ready(
+        eng,
+        build_sha=sha,
+        windows_git_identity_loader=lambda _r: (sha, True),
+        health_loader=lambda: {
+            "status": "ok",
+            "admin_auth_ready": True,
+            "automatic_real_order_submission": False,
+            "real_order_authority": False,
+        },
+    )
+    assert ok is True and reason == "ready"
+
     # Passes only when clean checkout + healthy API matching SHA + real_order=False + co-located primary SHA match
     ok, reason = scheduler_runtime._co_located_windows_qmt_ready(
         eng,

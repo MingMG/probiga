@@ -2551,7 +2551,7 @@ def _co_located_windows_qmt_ready(
         or health.get("status") != "ok"
         or health.get("automatic_real_order_submission") is not False
         or health.get("real_order_authority") is not False
-        or actual_api_sha != expected_sha
+        or (actual_api_sha and actual_api_sha != expected_sha)
     ):
         return False, "active_health_identity_mismatch"
     try:
