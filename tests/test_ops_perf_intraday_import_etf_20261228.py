@@ -93,8 +93,8 @@ def test_holding_risk_discipline_rules_and_daily_dedup(monkeypatch):
     # End-to-end SQLite dedup test
     eng = create_engine("sqlite+pysqlite:///:memory:", future=True)
     with eng.begin() as conn:
-        conn.execute(text("CREATE TABLE sm_stock_current (stock_code TEXT, price REAL, open REAL, high REAL, pre_close REAL, change_pct REAL, volume REAL, snapshot_at TEXT)"))
-        conn.execute(text("INSERT INTO sm_stock_current VALUES ('300115', 25.70, 26.2, 26.4, 26.25, -2.10, 100000, '2026-12-28 10:15:00')"))
+        conn.execute(text("CREATE TABLE sm_stock_current (stock_code TEXT, price REAL, `change` REAL, change_pct REAL, volume REAL, amount REAL, snapshot_at TEXT)"))
+        conn.execute(text("INSERT INTO sm_stock_current VALUES ('300115', 25.70, -0.55, -2.10, 100000, 2.57e8, '2026-12-28 10:15:00')"))
         conn.execute(text("CREATE TABLE sm_stock_kline (stock_code TEXT, trade_date TEXT, k_type INTEGER, adjust_type INTEGER, close REAL, volume REAL, change_pct REAL)"))
         for i in range(1, 12):
             conn.execute(text("INSERT INTO sm_stock_kline VALUES ('300115', :d, 1, 0, 27.5, 50000, 0.5)"), {"d": f"2026-12-{i:02d}"})

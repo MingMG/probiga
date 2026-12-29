@@ -457,6 +457,20 @@ def _with_live_quotes(engine, payload: dict[str, Any]) -> dict[str, Any]:
                     h["pnl_pct"] = round((lpx / cpx - 1.0) * 100.0, 2)
         out["quote_is_live"] = bool(lm.get("quote_is_live"))
         out["live_snapshot_at"] = lm.get("live_snapshot_at")
+        try:
+            from server.engine.intraday_pulse import apply_live_quotes_to_radar, build_live_intraday_pulse
+
+            pulse = build_live_intraday_pulse(
+                engine,
+                close_trade_date=close_td,
+                mainline_radar=out.get("mainline_radar"),
+                decision=out.get("decision"),
+            )
+            out["live_intraday_pulse"] = pulse
+            if pulse.get("active"):
+                out["mainline_radar"] = apply_live_quotes_to_radar(out.get("mainline_radar"), pulse)
+        except Exception:
+            out.setdefault("live_intraday_pulse", {"active": False})
         return out
     except Exception:
         return payload
