@@ -114,21 +114,21 @@ def test_confirm_auction_pool_reads_real_sm_stock_current_ddl_and_rejects_pre092
         ))
 
     vp1 = build_operation_plan({"strategy_key": "icepoint", "close": 10.0}, signal_date="2026-12-25", buy_date="2026-12-28", sell_date="2026-12-29", rank=1)
-    vp2 = build_operation_plan({"strategy_key": "routine", "close": 10.0}, signal_date="2026-12-25", buy_date="2026-12-28", sell_date="2026-12-29", rank=1)
+    vp2 = build_operation_plan({"strategy_key": "domestic_mainline", "close": 10.0}, signal_date="2026-12-25", buy_date="2026-12-28", sell_date="2026-12-29", rank=1)
     vp3 = build_operation_plan({"strategy_key": "icepoint", "close": 10.0}, signal_date="2026-12-25", buy_date="2026-12-28", sell_date="2026-12-29", rank=2)
-    pol = {"action_level": "EXECUTABLE", "action_label": "可做", "position_cap_pct": 70, "single_stock_cap_pct": 12.5}
+    pol = {"action_level": "EXECUTABLE", "action_label": "可做", "position_cap_pct": 70, "single_stock_cap_pct": 17.5}
     it1 = verified_pool_item({"stock_code": "600101", "stock_name": "测试A", "close": 10.0}, vp1, pol)
     it2 = verified_pool_item({"stock_code": "600102", "stock_name": "测试B", "close": 10.0}, vp2, pol)
     it3 = verified_pool_item({"stock_code": "600103", "stock_name": "测试C", "close": 10.0}, vp3, pol)
     assert it1["lane"] == "short_term"
-    assert it2["lane"] == "swing"
+    assert it2["lane"] == "mainline"
 
     pool = {
         "trade_date": "2026-12-25",
         "execution_date": "2026-12-28",
         "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
         "flat_items": [it1, it2, it3],
-        "lanes": {"short_term": [it1, it3], "swing": [it2], "main_wave": [], "mainline": []},
+        "lanes": {"short_term": [it1, it3], "swing": [], "main_wave": [], "mainline": [it2]},
     }
     res = confirm_auction_pool(eng, pool, persist=False)
     by_code = {x["stock_code"]: x for x in res["flat_items"]}
@@ -293,11 +293,11 @@ def test_reaudit_fixes_notices_dual_wallet_suspension_auth_broker_calendar_and_q
     crit = _pre_cutoff_critical_notices(eng, ["600501", "600502"], prev_td="2026-12-25", cutoff_str="2026-12-28 08:30:00")
     assert "600501" in crit and "600502" in crit
 
-    # 2. Dual-wallet physical isolation + icepoint override of legacy market_truth.no_trade + suspended/limit-down exit deferral
+    # 2. Adaptive unified main wallet (70%/4 slots) + icepoint override of legacy market_truth.no_trade + suspended/limit-down exit deferral
     from server.engine.solo_risk_guard import sync_unified_paper_ledger
     vp_m = build_operation_plan({"strategy_key": "icepoint", "close": 10.0}, signal_date="2026-12-25", buy_date="2026-12-28", sell_date="2026-12-29", rank=1)
-    vp_r = build_operation_plan({"strategy_key": "routine", "close": 10.0}, signal_date="2026-12-28", buy_date="2026-12-29", sell_date="2026-12-30", rank=1)
-    pol_m = {"action_level": "EXECUTABLE", "action_label": "冰点主战", "position_cap_pct": 50, "single_stock_cap_pct": 12.5}
+    vp_ml = build_operation_plan({"strategy_key": "domestic_mainline", "close": 10.0}, signal_date="2026-12-28", buy_date="2026-12-29", sell_date="2026-12-30", rank=1)
+    pol_m = {"action_level": "EXECUTABLE", "action_label": "冰点承接", "position_cap_pct": 70, "single_stock_cap_pct": 17.5}
     # Day 1: Legacy market_truth says no_trade=True, but verified icepoint decision says TRADE -> MUST BUY!
     main_items = []
     for idx, sc in enumerate(("600201", "600202", "600203"), start=1):
@@ -309,31 +309,31 @@ def test_reaudit_fixes_notices_dual_wallet_suspension_auth_broker_calendar_and_q
         eng,
         market_truth={"trade_date": "2026-12-25", "no_trade_gate": {"no_trade": True, "light": "RED"}, "metrics": {"return_median_pct": -3.8}},
         action_pool={"trade_date": "2026-12-25", "execution_date": "2026-12-28", "verified_strategy_version": VERIFIED_STRATEGY_VERSION, "decision": {"status": "TRADE", "light": "GREEN"}, "flat_items": main_items},
-        effective_caps={"effective_position_cap_pct": 50, "effective_single_cap_pct": 12.5, "binding_source": "action_policy"},
+        effective_caps={"effective_position_cap_pct": 70, "effective_single_cap_pct": 17.5, "binding_source": "action_policy"},
         mode="auction",
     )
     assert len(st1["open_positions"]) == 3
     assert st1["last_review_date"] == ""  # 09:26 auction must NOT mark 18:15 review green!
 
-    # Day 2: Main wallet holds ~37,500 (>20% total); routine opens with 20% cap -> MUST NOT starve routine wallet!
-    pol_r = {"action_level": "EXECUTABLE", "action_label": "手感仓", "position_cap_pct": 20, "single_stock_cap_pct": 10.0}
-    rt_item = verified_pool_item({"stock_code": "600301", "stock_name": "手感1", "industry": "行业9", "close": 10.0}, vp_r, pol_r)
-    rt_item["auction_status"] = "EXECUTABLE"
-    rt_item["auction_open"] = 10.0
+    # Day 2: Main wallet holds 3 slots (~52.5%); 4th slot takes confirmed domestic_mainline pick cleanly
+    pol_ml = {"action_level": "EXECUTABLE", "action_label": "国内主线", "position_cap_pct": 70, "single_stock_cap_pct": 17.5}
+    ml_item = verified_pool_item({"stock_code": "600301", "stock_name": "主线1", "industry": "行业9", "close": 10.0}, vp_ml, pol_ml)
+    ml_item["auction_status"] = "EXECUTABLE"
+    ml_item["auction_open"] = 10.0
     st2 = sync_unified_paper_ledger(
         eng,
         market_truth={"trade_date": "2026-12-28", "no_trade_gate": {"no_trade": False}, "metrics": {}},
-        action_pool={"trade_date": "2026-12-28", "execution_date": "2026-12-29", "verified_strategy_version": VERIFIED_STRATEGY_VERSION, "decision": {"status": "TRADE", "light": "GREEN"}, "flat_items": [rt_item]},
-        effective_caps={"effective_position_cap_pct": 20, "effective_single_cap_pct": 10.0, "binding_source": "action_policy"},
+        action_pool={"trade_date": "2026-12-28", "execution_date": "2026-12-29", "verified_strategy_version": VERIFIED_STRATEGY_VERSION, "decision": {"status": "TRADE", "light": "GREEN"}, "flat_items": [ml_item]},
+        effective_caps={"effective_position_cap_pct": 70, "effective_single_cap_pct": 17.5, "binding_source": "action_policy"},
         mode="auction",
     )
-    assert any(p["stock_code"] == "600301" and p["wallet"] == "routine" for p in st2["open_positions"])
+    assert any(p["stock_code"] == "600301" and p["wallet"] == "main" for p in st2["open_positions"])
 
-    # Day 2 close review: 600201 suspended (vol=0), 600202 one-word limit-down, 600203 normal -> ONLY 600203 sells!
+    # Day 2 close review: 600201 suspended (vol=0), 600202 one-word limit-down, 600203 weak (+1% < +3%) -> ONLY 600203 sells!
     with eng.begin() as conn:
         conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600201', '2026-12-29', 1, 0, 0, 0, 0, 10.0, 0, 0.0, 'SUSPENDED')"))
         conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600202', '2026-12-29', 1, 0, 9.0, 9.0, 9.0, 9.0, 1000, -10.0, 'VALIDATED')"))
-        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600203', '2026-12-29', 1, 0, 10.2, 10.5, 10.1, 10.4, 50000, 4.0, 'VALIDATED')"))
+        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600203', '2026-12-29', 1, 0, 10.0, 10.2, 9.95, 10.1, 50000, 1.0, 'VALIDATED')"))
     st3 = sync_unified_paper_ledger(
         eng,
         market_truth={"trade_date": "2026-12-29", "no_trade_gate": {"no_trade": False}, "metrics": {}},

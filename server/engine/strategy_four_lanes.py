@@ -1536,6 +1536,7 @@ def verified_pool_item(
         f"｜5日主力净流入 {float(cand.get('cf5_yi') or 0.0):+.2f}亿（占成交 {float(cand.get('cf5_ratio_pct') or 0.0):.2f}%）"
         f"｜当日主力 {float(cand.get('net_inflow_yi') or 0.0):+.2f}亿"
         + (f"｜{cand['resonance_evidence']}" if cand.get("resonance_evidence") else "")
+        + (f"｜{cand['mainline_evidence']}" if cand.get("mainline_evidence") else "")
         + (f"｜⚠️{flaw_o['label']}" if flaw_o else "")
     )
     levels = {
@@ -1548,7 +1549,7 @@ def verified_pool_item(
         "invalidation_condition": vp["stop_instruction"],
     }
     item = _make_candidate(
-        lane="short_term" if vp["wallet"] == "main" else "swing",
+        lane="mainline" if key == "domestic_mainline" else "short_term",
         stock_code=str(cand["stock_code"]),
         stock_name=str(cand.get("stock_name") or cand["stock_code"]),
         industry=str(cand.get("industry") or ""),
@@ -1723,7 +1724,7 @@ def build_four_lane_pool(
 
     cand_codes = [
         str(c["stock_code"])
-        for key in ("icepoint", "routine")
+        for key in ("icepoint", "domestic_mainline")
         for c in ((plan.get("candidates") or {}).get(key) or [])
     ]
     critical, flaw_map = load_stock_risk_flags(engine, td, stock_codes=cand_codes)
@@ -1731,23 +1732,30 @@ def build_four_lane_pool(
     counts: dict[str, int] = {}
     picked: list[tuple[dict[str, Any], dict[str, Any]]] = []
     vetoed: list[dict[str, str]] = []
+    seen_pick_codes: set[str] = set()
     from server.engine.verified_strategy import STRATEGIES as _VER_STRATS
-    for key in ("icepoint", "routine"):
+    overall_rank = 0
+    for key in ("icepoint", "domestic_mainline"):
         max_picks = int((_VER_STRATS.get(key) or {}).get("max_picks") or 4)
-        rank = 0
+        key_cnt = 0
         for cand in (plan.get("candidates") or {}).get(key) or []:
-            if rank >= max_picks:
+            if key_cnt >= max_picks:
                 break
-            if cand["stock_code"] in critical:
-                vetoed.append({"stock_code": cand["stock_code"], "stock_name": cand["stock_name"], "reason": "近期重大风险公告（立案/退市/造假等）一票否决"})
+            sc_k = str(cand["stock_code"]).zfill(6)
+            if sc_k in seen_pick_codes:
                 continue
-            vp_try = build_operation_plan(cand, signal_date=td, buy_date=buy_d, sell_date=sell_d, rank=rank + 1)
+            if sc_k in critical:
+                vetoed.append({"stock_code": sc_k, "stock_name": cand["stock_name"], "reason": "近期重大风险公告（立案/退市/造假等）一票否决"})
+                continue
+            vp_try = build_operation_plan(cand, signal_date=td, buy_date=buy_d, sell_date=sell_d, rank=overall_rank + 1)
             if int(vp_try.get("shares") or 0) <= 0:
-                vetoed.append({"stock_code": cand["stock_code"], "stock_name": cand["stock_name"], "reason": "10万账户单只预算不足买1手，自动顺延下一只"})
+                vetoed.append({"stock_code": sc_k, "stock_name": cand["stock_name"], "reason": "10万账户单只预算不足买1手，自动顺延下一只"})
                 continue
-            rank += 1
+            overall_rank += 1
+            key_cnt += 1
+            seen_pick_codes.add(sc_k)
             picked.append((cand, vp_try))
-        counts[key] = rank
+        counts[key] = key_cnt
     decision = decision_summary(
         status="READY",
         counts=counts,
@@ -1796,10 +1804,10 @@ def build_four_lane_pool(
         "sector_concentration_cap_pct": SECTOR_CONCENTRATION_CAP_PCT,
         "intraday_time_windows": [],
         "lane_notes": {
-            "short_term": f"主策略钱包（5万 · 已验证 {VERIFIED_STRATEGY_VERSION}）",
-            "swing": f"手感仓钱包（2万 · 已验证 {VERIFIED_STRATEGY_VERSION}）",
-            "main_wave": "不在已验证规则内",
-            "mainline": "不在已验证规则内",
+            "short_term": f"自适应股票主仓（70% · 最多4只 · {VERIFIED_STRATEGY_VERSION}）",
+            "swing": "已合并至自适应主仓（动态5日线移动止盈）",
+            "main_wave": "已合并至自适应主仓",
+            "mainline": "已合并至自适应主仓（国内主线 09:26 红开≥50% 确认）",
         },
         "lanes": lanes,
         "flat_items": flat,
@@ -1869,9 +1877,10 @@ def confirm_auction_pool(
     pool_doc: Mapping[str, Any],
     *,
     quotes_by_code: Mapping[str, Mapping[str, Any]] | None = None,
+    market_open_up_pct: float | None = None,
     persist: bool = True,
 ) -> dict[str, Any]:
-    """09:26 gate for verified picks: open gap in [-3.5%, +4%) -> EXECUTABLE (re-sized at the open), else skip."""
+    """09:26 gate for adaptive-v2 picks: open gap in [-3.5%, +4%) (+ broad red-open ≥50% for domestic mainline)."""
     updated = json.loads(json.dumps(pool_doc, ensure_ascii=False, default=str))
     items = [dict(x) for x in (updated.get("flat_items") or []) if isinstance(x, dict)]
     if not items and isinstance(updated.get("lanes"), Mapping):
@@ -1962,6 +1971,43 @@ def confirm_auction_pool(
                 except Exception as exc:
                     _LOG.warning("confirm_auction_pool sm_stock_snapshot fallback failed: %s", exc)
 
+    # Resolve broad-market 09:26 red-open breadth for domestic_mainline confirmation (once per call)
+    resolved_open_up = market_open_up_pct
+    needs_mkt_open = any(
+        bool((it.get("verified_plan") or {}).get("requires_market_open_up_pct"))
+        or str(it.get("strategy_key") or "") == "domestic_mainline"
+        for it in items
+        if not it.get("watch_only")
+    )
+    if resolved_open_up is None and needs_mkt_open and exec_td:
+        try:
+            with engine.connect() as conn:
+                b_row = conn.execute(
+                    text(
+                        "SELECT COUNT(*) AS n, SUM(CASE WHEN change_pct > 0 THEN 1 ELSE 0 END) AS up_n "
+                        "FROM sm_stock_current "
+                        "WHERE price > 0 AND LEFT(CAST(snapshot_at AS CHAR), 10) = :d "
+                        "AND SUBSTR(CAST(snapshot_at AS CHAR), 12, 5) >= '09:25' "
+                        "AND (stock_code LIKE '00%' OR stock_code LIKE '30%' "
+                        "     OR stock_code LIKE '60%' OR stock_code LIKE '68%')"
+                    ),
+                    {"d": exec_td},
+                ).fetchone()
+                if b_row and int(b_row[0] or 0) >= 1000:
+                    resolved_open_up = round(float(b_row[1] or 0) / float(b_row[0]) * 100.0, 2)
+                else:
+                    obs_up = conn.execute(
+                        text(
+                            "SELECT positive_breadth_pct FROM sm_intraday_alert_observation "
+                            "WHERE trade_date = :d ORDER BY session_minute ASC LIMIT 1"
+                        ),
+                        {"d": exec_td},
+                    ).scalar()
+                    if obs_up is not None:
+                        resolved_open_up = round(float(obs_up), 2)
+        except Exception as exc:
+            _LOG.warning("confirm_auction_pool market_open_up_pct read failed: %s", exc)
+
     exec_cnt = inv_cnt = watch_cnt = pend_cnt = 0
     for item in items:
         if item.get("watch_only"):
@@ -1982,7 +2028,15 @@ def confirm_auction_pool(
         pre = float(q.get("pre_close") or vp.get("signal_close") or item.get("close") or 0)
         gap_pct = ((op / pre - 1.0) * 100.0) if pre > 0 else float(q.get("change_pct") or 0)
         lim = _limit_ratio(sc, item.get("stock_name", ""), trade_date=td or None)
-        status, note = verified_auction_gate(gap_pct, at_limit=bool(pre > 0 and op >= pre * lim * 0.997))
+        req_open_up = vp.get("requires_market_open_up_pct")
+        if req_open_up is None and str(vp.get("strategy_key") or item.get("strategy_key") or "") == "domestic_mainline":
+            req_open_up = 50.0
+        status, note = verified_auction_gate(
+            gap_pct,
+            at_limit=bool(pre > 0 and op >= pre * lim * 0.997),
+            requires_market_open_up_pct=float(req_open_up) if req_open_up else None,
+            market_open_up_pct=resolved_open_up,
+        )
         item["auction_open"] = round(op, 2)
         item["auction_gap_pct"] = round(gap_pct, 2)
         item["auction_status"] = status
@@ -1993,7 +2047,11 @@ def confirm_auction_pool(
             exec_cnt += 1
             if vp.get("strategy_key"):
                 item["verified_plan"] = build_operation_plan(
-                    {"strategy_key": vp["strategy_key"], "close": vp.get("signal_close") or pre},
+                    {
+                        "strategy_key": vp["strategy_key"],
+                        "close": vp.get("signal_close") or pre,
+                        "requires_market_open_up_pct": req_open_up,
+                    },
                     signal_date=str(vp.get("signal_date") or td),
                     buy_date=str(vp.get("buy_date") or ""),
                     sell_date=str(vp.get("sell_date") or ""),
@@ -2004,6 +2062,8 @@ def confirm_auction_pool(
                 item["stop_loss_price"] = item["verified_plan"]["stop_price"]
                 item["hard_stop_price"] = item["verified_plan"]["stop_price"]
                 item["entry_rule"] = item["verified_plan"]["buy_instruction"]
+        elif status == "PENDING_AUCTION":
+            pend_cnt += 1
         else:
             inv_cnt += 1
 
@@ -2013,11 +2073,13 @@ def confirm_auction_pool(
     updated["flat_items"] = items
     updated["lanes"] = lanes
     updated["stage"] = "AUCTION_CONFIRMED"
+    updated["market_open_up_pct"] = resolved_open_up
     updated["auction_summary"] = {
         "executable": exec_cnt,
         "invalidated": inv_cnt,
         "watch_only": watch_cnt,
         "pending": pend_cnt,
+        "market_open_up_pct": resolved_open_up,
     }
     updated["auction_confirmed_at"] = _now_shanghai().strftime("%Y-%m-%d %H:%M:%S")
     if persist and td:

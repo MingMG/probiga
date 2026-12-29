@@ -2387,6 +2387,26 @@ def strategy_center_solo_cockpit(
         )
 
 
+@router.post("/strategy-center/ai-copilot/refresh")
+def strategy_center_ai_copilot_refresh(
+    trade_date: str | None = Query(default=None),
+):
+    try:
+        from server.engine.ai_copilot import get_ai_trading_copilot
+        from server.engine.solo_cockpit import build_solo_cockpit
+
+        eng = get_engine()
+        snap = build_solo_cockpit(eng, requested_date=trade_date)
+        doc = get_ai_trading_copilot(eng, snap, force_refresh=True, allow_async_llm=False)
+        return {"status": "ok", "ai_copilot": doc}
+    except Exception as exc:
+        return _safe_read_degraded(
+            exc,
+            operation="ai_copilot_refresh",
+            trade_date=trade_date or "",
+        )
+
+
 @router.get("/strategy-center/stock-diagnosis/{stock_code}")
 def strategy_center_stock_diagnosis(
     stock_code: str = Path(..., min_length=6, max_length=6),

@@ -259,18 +259,6 @@
         var scProb = mk.scenario_probabilities || {};
 
         var probHtml = '';
-        if (scList.length) {
-            probHtml = '<div class="lp-prob-strip"><span style="font-weight:700;color:#0f172a">🎯 明日剧本概率：</span>'
-                + scList.map(function (sc) {
-                    var isTop = sc.role_tag === '主推';
-                    var pctTxt = sc.probability_pct != null ? (sc.role_tag ? sc.role_tag + ' ' : '') + sc.probability_pct + '%' : '';
-                    return '<span class="lp-prob-chip' + (isTop ? ' top' : '') + '" title="' + esc(sc.match_0926 || '') + '">'
-                        + '剧本' + esc(sc.id) + (pctTxt ? ' · ' + esc(pctTxt) : '') + '</span>';
-                }).join('')
-                + (scProb.calibration_label ? '<span style="color:#64748b;font-size:11.5px">' + esc(scProb.calibration_label) + '</span>' : '')
-                + '<button type="button" class="lp-chip-btn" style="margin-left:auto" data-lp-nav="evolution-log">🧬 系统进化日志 →</button>'
-                + '</div>';
-        }
 
         var stages = [
             { id: 'hold', cls: 's-hold', name: '⭐/🤖 在车上', num: cnt.hold || 0, sub: '实盘 ' + (cnt.real || 0) + ' · 模拟 ' + (cnt.paper || 0) + ' · 持续管卖' },
@@ -340,24 +328,33 @@
 
         var verStr = mk.verified_strategy_version || '';
         var verBadgeHtml = verStr
-            ? '<span class="lp-pill-soft" style="background:#eff6ff;color:#1d4ed8;border:1px solid #bfdbfe">🔒 规则已固定 · ' + esc(verStr) + '</span>'
+            ? '<span class="lp-pill-soft" style="background:#eff6ff;color:#1d4ed8;border:1px solid #bfdbfe">⚡ 自适应引擎 · ' + esc(verStr) + '</span>'
             : '';
 
         var decObj = mk.decision || {};
         var dataBarParts = [];
         if (mk.flow_coverage != null) dataBarParts.push('资金流覆盖 ' + mk.flow_coverage + ' 只');
         if (mk.overseas_status === 'MISSING') {
-            dataBarParts.push('<b style="color:#b45309">⚠️ 今日外盘缺失（里应外合与外盘避雷今天不可用）</b>');
+            dataBarParts.push('<b style="color:#b45309">⚠️ 今日外盘缺失</b>');
         } else if (mk.overseas_status === 'READY') {
-            dataBarParts.push('外盘数据已到位（' + esc((mk.overseas_captured_at || '').slice(11, 16)) + '）');
+            dataBarParts.push('外盘到位(' + esc((mk.overseas_captured_at || '').slice(11, 16)) + ')');
         }
-        if (mk.paper_validation_label) dataBarParts.push(esc(mk.paper_validation_label));
         if (mk.tri_wallet_summary && mk.tri_wallet_summary.label) dataBarParts.push('<b>' + esc(mk.tri_wallet_summary.label) + '</b>');
-        var walletStripHtml = '<div class="lp-prob-strip" style="background:' + (mk.pool_status === 'WAITING_DATA' ? '#fffbeb' : '#f8fafc') + '">'
-            + '<span style="font-weight:700;color:#0f172a">' + esc(decObj.headline || mk.headline || '三钱包策略待更新') + '</span>'
-            + '<span style="font-size:11.5px;color:#475569">10万分配：股票7万（主战5万·最多4只｜手感2万·最多2只）＋ 稳健趋势ETF底仓3万（全天候风险平价·月度调仓）</span>'
+        var pulseObj = mk.live_intraday_pulse || {};
+        var walletStripHtml = (pulseObj && pulseObj.active) ? '' : (
+            '<div class="lp-prob-strip" style="background:' + (mk.pool_status === 'WAITING_DATA' ? '#fffbeb' : '#f8fafc') + '">'
+            + '<span style="font-weight:700;color:#0f172a">' + esc(decObj.headline || mk.headline || '自适应双核策略待更新') + '</span>'
+            + '<span style="font-size:11.5px;color:#475569">10万分配：自适应股票主仓7万（最多4只·动态5日线止盈/-6.5%止损）＋ 稳健趋势ETF底仓3万</span>'
             + (dataBarParts.length ? '<span style="font-size:11.5px;color:#475569;margin-left:auto">' + dataBarParts.join(' · ') + '</span>' : '')
-            + '</div>';
+            + '</div>'
+        );
+        var cpObj = mk.ai_copilot || {};
+        var aiStripHtml = cpObj && cpObj.text
+            ? '<div class="lp-prob-strip" style="background:#f8fbff;border-bottom:1px solid #dbeafe;flex-direction:column;align-items:stretch;gap:2px">'
+              + '<div style="font-size:11.5px;font-weight:700;color:#1d4ed8">🧠 AI 交易参谋（' + esc(cpObj.source === 'gemini' ? 'Gemini 4 实时研判' : '数据速判') + ' · ' + esc(String(cpObj.generated_at || '').slice(11, 16)) + '）</div>'
+              + '<div style="font-size:12px;color:#1e293b;line-height:1.55">' + String(cpObj.text).split(/\n+/).filter(function (l) { return l.trim(); }).map(function (ln) { return '<div>' + esc(ln) + '</div>'; }).join('') + '</div>'
+              + '</div>'
+            : '';
 
         var etfWalletObj = mk.etf_trend_wallet || {};
         var etfWalletHtml = '';
@@ -376,7 +373,6 @@
                 + '</div>';
         }
 
-        var pulseObj = mk.live_intraday_pulse || {};
         var livePulseHtml = '';
         if (pulseObj && pulseObj.active) {
             var pm = pulseObj.metrics || {};
@@ -464,7 +460,7 @@
             + '</div>'
             + '<div style="font-size:12px;color:#6b7280">依据收盘 <b>' + esc(d.close_trade_date || '—') + '</b>' + (d.applicable_trade_date ? ' → 适用 <b>' + esc(d.applicable_trade_date) + '</b>' : '') + '</div>'
             + '</div>'
-            + livePulseHtml + walletStripHtml + etfWalletHtml + radarHtml + probHtml + stageHtml + toolbarHtml
+            + livePulseHtml + walletStripHtml + aiStripHtml + etfWalletHtml + radarHtml + stageHtml + toolbarHtml
             + '<div class="lp-table-wrap">' + tableHtml + '</div>'
             + '</div></div>'
             + renderModalHtml();
@@ -923,7 +919,7 @@
             var html = '<div class="lp-wrap">'
                 + '<div class="lp-card" style="padding:16px 18px">'
                 + '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px">'
-                + '<div><h3 style="margin:0;font-size:16px">🧬 每日自检成绩单（规则版本 ' + esc(d.verified_strategy_version || 'dual-wallet-v1') + '）</h3>'
+                + '<div><h3 style="margin:0;font-size:16px">🧬 每日自检成绩单（规则版本 ' + esc(d.verified_strategy_version || 'adaptive-v2') + '）</h3>'
                 + '<div style="font-size:12px;color:#6b7280;margin-top:2px">'
                 + (d.auto_weight_evolution_frozen ? '🔒 规则权重已固定（1.00x，禁止自动漂移；仅做每日复盘与模拟盘对照）' : '快慢双层自适应权重（严格锁在 0.70x~1.30x）')
                 + ' · 数据日 ' + esc(d.trade_date || '—') + '</div></div>'
