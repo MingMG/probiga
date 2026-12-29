@@ -1582,6 +1582,8 @@ def verified_pool_item(
         "entry_reason": reason,
         "cf5_yi": cand.get("cf5_yi"),
         "cf5_ratio_pct": cand.get("cf5_ratio_pct"),
+        "vol20": cand.get("vol20"),
+        "mainline_evidence": cand.get("mainline_evidence"),
         "execution_plan": {
             "buy_order_style": vp["buy_instruction"],
             "stop_order_style": vp["stop_instruction"],

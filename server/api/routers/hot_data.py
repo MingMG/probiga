@@ -6016,7 +6016,9 @@ def _generate_ai_analysis(
                 analysis_snapshot=analysis_snapshot,
                 fallback_reason="未配置本地 AI 或 DEEPSEEK_API_KEY，当前改用分析快照回退结果。",
             )
-        if prefer_snapshot and analysis_snapshot:
+        snap_dt = str((analysis_snapshot or {}).get("analysis_date") or "")[:10]
+        snap_is_fresh = bool(analysis_snapshot and trade_date and snap_dt == str(trade_date)[:10])
+        if prefer_snapshot and snap_is_fresh:
             return _build_snapshot_ai_analysis(
                 code,
                 name,
@@ -6025,7 +6027,7 @@ def _generate_ai_analysis(
                 holding=holding,
                 trade_date=trade_date,
                 analysis_snapshot=analysis_snapshot,
-                fallback_reason="当前详情页启用快照优先模式，以保证响应速度和稳定性。",
+                fallback_reason="已命中当日新鲜 AI 分析快照，秒级返回。",
             )
 
         # 构建摘要给AI

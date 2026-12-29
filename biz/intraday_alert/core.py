@@ -2916,6 +2916,21 @@ def scan_intraday_reversal_radar_alert(
     if not pulse.get("active"):
         return {"active": False, "triggered": 0, "fresh": 0, "delivered": 0, "events": []}
 
+    # Autonomously advance Challenger B (intraday reversal) during live trading hours (09:35-14:45)
+    try:
+        from server.engine.arena_evolution import sync_arena_challengers
+
+        sync_arena_challengers(
+            main_engine,
+            mode="intraday",
+            trade_date=close_td,
+            execution_date=trade_date,
+            intraday_pulse=pulse,
+            now_cn=observed_at,
+        )
+    except Exception as exc:
+        LOGGER.debug("intraday arena challenger sync skipped: %s", type(exc).__name__)
+
     session_min = int(pulse.get("session_minute") or 0)
     rl = pulse.get("radar_live") or {}
     ignited_secs = [s for s in (rl.get("sectors") or []) if s.get("ignited")]

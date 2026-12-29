@@ -52,10 +52,12 @@ def test_local_agy_cli_copilot_invocation_and_fallback(monkeypatch):
 
     def _ok_run(cmd, **kwargs):
         assert "--print" in cmd and "--disable-slash-commands" in cmd
+        prompt_arg = cmd[cmd.index("--print") + 1]
+        assert len(prompt_arg) <= ai_copilot._MAX_AGY_PROMPT_CHARS + 32
         return SimpleNamespace(returncode=0, stdout="【当下定性】本机大模型直出研判。", stderr="")
 
     monkeypatch.setattr(subprocess, "run", _ok_run)
-    txt, src, mdl = ai_copilot.generate_local_llm_text("test prompt", system_instruction="sys")
+    txt, src, mdl = ai_copilot.generate_local_llm_text("x" * 25000, system_instruction="sys")
     assert src == "antigravity"
     assert "本机大模型" in txt
     assert "Hydrogen" in mdl
@@ -77,10 +79,13 @@ def test_challenger_arena_parallel_entries_t2_vs_intraday_and_self_review(monkey
     # Yesterday (2026-12-28) main pool was empty -> today 12-29 rallies +5% -> slap-face must log missed opportunity!
     _kv_write(eng, ACTION_POOL_KEY, {"schema": POOL_SCHEMA, "by_date": {"2026-12-28": {"status": "READY", "trade_date": "2026-12-28", "flat_items": []}}}, updated_by="test")
 
-    # 1. Auction entry opens Challenger A (fast T+2) + Challenger C (steady defense above MA20 & vol20<=3.5)
+    # 1. Auction entry opens Challenger A (fast T+2, MAX_PER_INDUSTRY=2 caps 3rd 计算机 stock)
+    #    + Challenger C (steady defense: rejects missing vol20 and high vol20=5.2, accepts only vol20=2.5!)
     pool_auc = {
         "flat_items": [
             {"stock_code": "600100", "stock_name": "算力0", "industry": "计算机", "auction_status": "EXECUTABLE", "auction_open": 10.0, "vol20": 2.5},
+            {"stock_code": "600102", "stock_name": "算力2高波", "industry": "计算机", "auction_status": "EXECUTABLE", "auction_open": 10.0, "vol20": 5.2},
+            {"stock_code": "600103", "stock_name": "算力3缺波动", "industry": "计算机", "auction_status": "EXECUTABLE", "auction_open": 10.0},
         ]
     }
     arena_evolution.sync_arena_challengers(
@@ -92,7 +97,25 @@ def test_challenger_arena_parallel_entries_t2_vs_intraday_and_self_review(monkey
         market_truth={"market_trend_20d": {"above_ma20": True}},
     )
 
-    # 2. Intraday reversal pulse triggers Challenger B (catches 600101 on 2026-12-29!)
+    # 2a. After-hours (18:08) intraday pulse MUST BE BLOCKED (zero look-ahead after 14:45!)
+    from datetime import datetime as _dt
+    lb_after = arena_evolution.sync_arena_challengers(
+        eng,
+        mode="intraday",
+        trade_date="2026-12-28",
+        execution_date="2026-12-29",
+        intraday_pulse={
+            "active": True,
+            "trade_date": "2026-12-29",
+            "contradicts_eod_cash": True,
+            "metrics": {"up_pct": 62.0, "rebound_from_low_pct": 30.0},
+            "watch_candidates": [{"stock_code": "600101", "stock_name": "算力1", "industry": "计算机", "live_price": 10.2, "live_change_pct": 2.0}],
+        },
+        now_cn=_dt(2026, 12, 29, 18, 8, 0),
+    )
+    assert {r["key"]: r for r in lb_after["rows"]}["challenger_intraday_rev"]["open_count"] == 0
+
+    # 2b. Real trading-hours (10:15) intraday reversal pulse triggers Challenger B (catches 600101!)
     arena_evolution.sync_arena_challengers(
         eng,
         mode="intraday",
@@ -105,14 +128,16 @@ def test_challenger_arena_parallel_entries_t2_vs_intraday_and_self_review(monkey
             "metrics": {"up_pct": 62.0, "rebound_from_low_pct": 30.0},
             "watch_candidates": [{"stock_code": "600101", "stock_name": "算力1", "industry": "计算机", "live_price": 10.2, "live_change_pct": 2.0}],
         },
+        now_cn=_dt(2026, 12, 29, 10, 15, 0),
     )
 
-    # 3. Day 2 review (2026-12-29): Challenger A exits T2_FAST_EXIT on 600100 (+5% -> 10.50); Challenger C keeps riding (+5% >= +3%)!
+    # 3. Day 2 review (2026-12-29): Challenger A exited 2 stocks capped by MAX_PER_INDUSTRY=2; Challenger C held ONLY 600100 (vol20=2.5)!
     lb = arena_evolution.sync_arena_challengers(eng, mode="review", trade_date="2026-12-29")
     by_k = {r["key"]: r for r in lb["rows"]}
-    assert by_k["challenger_fast_t2"]["closed_count"] == 1
+    assert by_k["challenger_fast_t2"]["closed_count"] == 2
     assert by_k["challenger_fast_t2"]["recent_closed"][0]["exit_reason"] == "T2_FAST_EXIT"
     assert by_k["challenger_steady_defense"]["open_count"] == 1
+    assert by_k["challenger_steady_defense"]["open_positions"][0]["stock_code"] == "600100"
     assert by_k["challenger_intraday_rev"]["open_count"] == 1
 
     # 4. Day 3 (2026-12-30): 600100 rallies to 11.30 (+7.6% after Challenger A's exit at 10.50) -> sold_too_early detects it!
