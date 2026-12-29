@@ -691,7 +691,7 @@ def sync_unified_paper_ledger(
             and mt20_state.get("above_ma20") is False
             and float(mt20_state.get("dist_ma20_pct") or 0.0) <= -0.8
         )
-        if held_codes:
+        if held_codes and mode == "review":
             ph = ",".join(f":pc{i}" for i in range(len(held_codes)))
             s_hist = (datetime.strptime(td, "%Y-%m-%d").date() - timedelta(days=40)).isoformat()
             from server.common.scheduler_tasks import table_columns as _tbl_cols
@@ -754,7 +754,7 @@ def sync_unified_paper_ledger(
             if not bar or bar["close"] <= 0:
                 remaining_open.append(pos)
                 continue
-            if entry_date > td:
+            if entry_date > td or (last_mark and td < last_mark):
                 remaining_open.append(pos)
                 continue
 
@@ -814,7 +814,7 @@ def sync_unified_paper_ledger(
                         exit_px = cl_v
 
                 if exit_reason:
-                    gross_ret_pct = (exit_px / entry_px - 1.0) * 100.0
+                    gross_ret_pct = ((exit_px / entry_px - 1.0) * 100.0) if entry_px > 0 else 0.0
                     net_ret_pct = round(gross_ret_pct - UNIFIED_PAPER_FRICTION_PCT, 2)
                     half_fee = UNIFIED_PAPER_FRICTION_PCT / 2.0 / 100.0
                     proceeds = round(shares * exit_px * (1.0 - half_fee), 2)
@@ -1136,25 +1136,26 @@ def sync_unified_paper_ledger(
         dd_pct = round(max(0.0, (1.0 - nav / peak_nav) * 100.0), 2) if peak_nav > 0 else 0.0
         max_dd = round(max(float(state.get("max_drawdown_pct") or 0.0), dd_pct), 2)
 
-        curve_td = exec_td or td
-        is_defense_day = bool(len(open_positions) == 0 and (eff_pos_cap == 0 or no_trade or not candidates))
+        curve_td = td if mode == "review" else (exec_td or td)
+        is_defense_day = bool(mode == "review" and len(open_positions) == 0 and (eff_pos_cap == 0 or no_trade or not candidates))
         prev_curve_by_d = {str(e.get("trade_date")): e for e in equity_curve if e.get("trade_date")}
         prev_was_defense = bool((prev_curve_by_d.get(curve_td) or {}).get("cash_defense"))
         defense_days = int(state.get("cash_defense_days") or 0)
-        if is_defense_day and not prev_was_defense:
+        if mode == "review" and is_defense_day and not prev_was_defense:
             defense_days += 1
 
-        prev_curve_by_d[curve_td] = {
-            "trade_date": curve_td,
-            "nav": nav,
-            "total_equity": total_eq_end,
-            "cash_pct": round((cash / total_eq_end) * 100.0, 1) if total_eq_end > 0 else 100.0,
-            "open_positions": len(open_positions),
-            "eff_pos_cap_pct": eff_pos_cap,
-            "cash_defense": is_defense_day,
-            "market_median_pct": round(med_pct, 2),
-            "strategy_version": VERIFIED_STRATEGY_VERSION if (is_verified_pool or action_pool.get("verified_strategy_version")) else str(state.get("verified_strategy_version") or VERIFIED_STRATEGY_VERSION),
-        }
+        if mode == "review" or curve_td not in prev_curve_by_d:
+            prev_curve_by_d[curve_td] = {
+                "trade_date": curve_td,
+                "nav": nav,
+                "total_equity": total_eq_end,
+                "cash_pct": round((cash / total_eq_end) * 100.0, 1) if total_eq_end > 0 else 100.0,
+                "open_positions": len(open_positions),
+                "eff_pos_cap_pct": eff_pos_cap,
+                "cash_defense": is_defense_day,
+                "market_median_pct": round(med_pct, 2),
+                "strategy_version": VERIFIED_STRATEGY_VERSION if (is_verified_pool or action_pool.get("verified_strategy_version")) else str(state.get("verified_strategy_version") or VERIFIED_STRATEGY_VERSION),
+            }
         new_curve = [prev_curve_by_d[k] for k in sorted(prev_curve_by_d)[-90:]]
 
         # Non-breaking 30% ETF Risk-Parity paper track (marked on review, monthly rebalance, never resets 20d stock counter)
@@ -1273,12 +1274,27 @@ def record_shadow_snapshot(engine, cockpit_payload: dict[str, Any]) -> dict[str,
     now_str = _now_shanghai_str()
     with engine.begin() as conn:
         rows = list(_kv_get(conn, KEY_SHADOW_LEDGER, []) or [])
-        existing = {(str(r.get("trade_date")), str(r.get("track")), str(r.get("stock_code"))) for r in rows}
+        existing_idx = {
+            (str(r.get("trade_date")), str(r.get("track")), str(r.get("stock_code"))): idx
+            for idx, r in enumerate(rows)
+        }
         for track, x in items:
             code = str(x.get("stock_code") or "")
-            if not code or (td, track, code) in existing:
+            if not code:
                 continue
             lt = x.get("auction_light") or {}
+            new_open = _sf(lt.get("live_open") or x.get("auction_open"))
+            new_light = str(lt.get("code") or "STANDBY")[:32]
+            key = (td, track, code)
+            if key in existing_idx:
+                old_row = rows[existing_idx[key]]
+                # Allow real 09:26 auction data to upgrade a prior STANDBY/None placeholder
+                if old_row.get("auction_open") is None and (new_open is not None or new_light != "STANDBY"):
+                    old_row["auction_open"] = new_open
+                    old_row["auction_light"] = new_light
+                    old_row["recorded_at"] = now_str
+                    recorded += 1
+                continue
             rows.insert(
                 0,
                 {
@@ -1287,14 +1303,15 @@ def record_shadow_snapshot(engine, cockpit_payload: dict[str, Any]) -> dict[str,
                     "stock_code": code,
                     "stock_name": str(x.get("stock_name") or code)[:60],
                     "signal_close": float(x.get("close") or 0),
-                    "auction_open": _sf(lt.get("live_open") or x.get("auction_open")),
-                    "auction_light": str(lt.get("code") or "STANDBY")[:32],
+                    "auction_open": new_open,
+                    "auction_light": new_light,
                     "rec_pos_pct": float((x.get("atr_sizing") or {}).get("rec_pos_pct") or 0),
                     "hard_stop": _sf(x.get("hard_stop")),
                     "recorded_at": now_str,
                 },
             )
-            existing.add((td, track, code))
+            existing_idx = {k: v + 1 for k, v in existing_idx.items()}
+            existing_idx[key] = 0
             recorded += 1
         if recorded:
             _kv_set(conn, KEY_SHADOW_LEDGER, rows[:200], updated_by="solo_shadow")

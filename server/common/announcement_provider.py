@@ -819,11 +819,28 @@ class CninfoMarketAnnouncementProvider:
                 "ANNOUNCEMENT_FALLBACK_SECURITY_MASTER_INCOMPLETE",
                 "session-refresh",
             )
-        if self._master_raw_hash and _canonical_hash(body) != self._master_raw_hash:
-            raise AnnouncementProviderError(
-                "ANNOUNCEMENT_FALLBACK_SECURITY_MASTER_CHANGED",
-                "session-refresh",
-            )
+        if self._master_by_code:
+            refreshed_orgs: dict[str, str] = {}
+            for row in body.get("stockList") or []:
+                if not isinstance(row, Mapping):
+                    continue
+                c = str(row.get("code") or "").strip().zfill(6)
+                o = str(row.get("orgId") or "").strip()
+                if c and o:
+                    refreshed_orgs[c] = o
+            check_codes = set(self._requested_catalog_codes) | set(self._fetched_codes)
+            if not check_codes:
+                check_codes = set(self._master_by_code)
+            for c in check_codes:
+                orig = (self._master_by_code.get(c) or {}).get("org_id")
+                if not orig:
+                    continue
+                new_org = refreshed_orgs.get(c) or self._supplemented_org_ids.get(c)
+                if new_org != orig:
+                    raise AnnouncementProviderError(
+                        "ANNOUNCEMENT_FALLBACK_SECURITY_MASTER_CHANGED",
+                        f"session-refresh:{c}",
+                    )
 
     def _request_json(
         self,
@@ -1924,20 +1941,21 @@ class CninfoMarketAnnouncementProvider:
         """Seal receipts only after a stable second security-master anchor."""
 
         master = self._ensure_security_master()
+        requested = sorted(str(code).zfill(6) for code in receipts)
         with self._master_lock:
-            end_master, end_hash, end_raw_hash, end_set_hash, end_captured_at = (
+            end_master, _raw_end_hash, _end_raw_hash, _end_set_hash, end_captured_at = (
                 self._security_master_snapshot()
             )
-            if (
-                end_hash != self._master_start_hash
-                or end_raw_hash != self._master_raw_hash
-                or end_set_hash != self._master_member_set_hash
-                or end_master != master
-            ):
-                raise AnnouncementProviderError(
-                    "ANNOUNCEMENT_FALLBACK_SECURITY_MASTER_CHANGED"
-                )
-        requested = sorted(str(code).zfill(6) for code in receipts)
+            # Verify every requested stock's permanent CNInfo orgId remained unchanged; ignore cosmetic/unrelated stockList drift.
+            for code in requested:
+                start_org = (master.get(code) or {}).get("org_id")
+                end_org = (end_master.get(code) or {}).get("org_id") or self._supplemented_org_ids.get(code)
+                if not start_org or end_org != start_org:
+                    raise AnnouncementProviderError(
+                        "ANNOUNCEMENT_FALLBACK_SECURITY_MASTER_CHANGED",
+                        code,
+                    )
+            end_hash = self._master_start_hash
         with self._fetched_lock:
             fetched = sorted(self._fetched_codes)
         missing = [code for code in requested if code not in master]

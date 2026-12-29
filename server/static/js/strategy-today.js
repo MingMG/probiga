@@ -639,7 +639,9 @@
                 : '来源：' + (s.given_at || '—') + (s.cost_price != null ? ' · 持仓成本 ' + Number(s.cost_price).toFixed(2) : '');
 
             var actBtn = s.stage === 'real'
-                ? '<button type="button" class="lp-btn lp-btn-sell" data-lp-trade="sell" data-lp-code="' + esc(s.stock_code) + '">记卖出 / 减仓</button>'
+                ? (s.holding_source === 'GUOJIN_REAL'
+                    ? '<span class="lp-pill-soft" style="background:#f0fdfa;border:1px solid #99f6e4;color:#0f766e">国金实盘持仓（请在国金端或驾驶舱操作）</span>'
+                    : '<button type="button" class="lp-btn lp-btn-sell" data-lp-trade="sell" data-lp-code="' + esc(s.stock_code) + '">记卖出 / 减仓</button>')
                 : '<button type="button" class="lp-btn lp-btn-buy" data-lp-trade="buy" data-lp-code="' + esc(s.stock_code) + '">标记已买（同步自选持仓）</button>';
 
             var tlHtml = '';

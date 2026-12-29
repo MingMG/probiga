@@ -482,6 +482,7 @@ NON_TRADING_DAY_SKIP_TYPES = {
     "daily_review",
     "daily_pool",
     "evening_review",
+    "recommend_premarket_refresh",
     "hot_concept",
     "hot_rank_ths",
     "hot_pop_east",
@@ -1918,7 +1919,9 @@ def _release_history_evidence_valid(row: dict, build_sha: str) -> bool:
         expected_target = str(
             row.get("_release_expected_target_date") or ""
         ).strip()
-        evidence_target = str(evidence.get("release_target_date") or "").strip()
+        evidence_target = str(
+            evidence.get("release_target_date") or evidence.get("target_trade_date") or ""
+        ).strip()
         try:
             parsed_expected = date.fromisoformat(expected_target)
             parsed_evidence = date.fromisoformat(evidence_target)
@@ -5284,8 +5287,12 @@ def _strategy_pipeline_dependencies_ready(
     except Exception as exc:
         return False, f"dependency_query_failed:{type(exc).__name__}"
     if hot_dependencies is not None:
+        # Exclude the downstream task's own earlier run when checking whether upstream sources are ready for re-execution.
+        upstream_hot_rows = [
+            r for r in task_rows if str(r.get("task_type") or "").strip().lower() != task_type
+        ]
         return evaluate_hot_rank_pipeline_dependencies(
-            task_type, task_rows, now=now
+            task_type, upstream_hot_rows, now=now
         )
     if evidence_dependencies is not None:
         expected_task_counts = {
@@ -5941,13 +5948,39 @@ def _cleanup_stale_running_tasks(engine) -> int:
                 cleaned += 1
                 continue
             task_name = data.get("task_name") or task_id
-            logger.error(
-                "服务重启后发现归属不明的运行任务，保持 running 并禁止重跑: "
-                "%s (id=%s, started=%s)",
-                task_name,
-                task_id,
-                started_at,
-            )
+            waiting_lease = False
+            try:
+                with engine.connect() as _lconn:
+                    _hrow = _lconn.execute(
+                        text(
+                            "SELECT host_name, output FROM st_scheduled_task_history "
+                            "WHERE task_id=:tid AND status='running' ORDER BY id DESC LIMIT 1"
+                        ),
+                        {"tid": task_id},
+                    ).mappings().first()
+                    if (
+                        _hrow
+                        and str(_hrow.get("host_name") or "").strip() == gethostname()
+                        and read_task_owner_lease(_hrow) is not None
+                    ):
+                        waiting_lease = True
+            except Exception:
+                waiting_lease = False
+            if waiting_lease:
+                logger.info(
+                    "服务重启后等待原同机进程租约到期后自动回收: %s (id=%s, started=%s)",
+                    task_name,
+                    task_id,
+                    started_at,
+                )
+            else:
+                logger.error(
+                    "服务重启后发现归属不明的运行任务，保持 running 并禁止重跑: "
+                    "%s (id=%s, started=%s)",
+                    task_name,
+                    task_id,
+                    started_at,
+                )
             continue
         if (
             timeout_minutes is None
@@ -7867,6 +7900,15 @@ class _WindowsSchedulerLease:
         "scheduler_lease_activation_unavailable:qmt_release_activation_check_failed:OperationalError",
     })
 
+    @staticmethod
+    def _is_retryable_reason(reason: str) -> bool:
+        if reason in _WindowsSchedulerLease.RETRYABLE_CYCLE_REASONS:
+            return True
+        prefix = "scheduler_lease_activation_unavailable:"
+        if reason.startswith(prefix):
+            return _is_transient_colocated_activation_reason(reason[len(prefix):])
+        return False
+
     def __init__(self, stop_event: threading.Event):
         self.stop_event = stop_event
         self.done = threading.Event()
@@ -8273,7 +8315,7 @@ class _WindowsSchedulerLease:
                     # dispatch gated on that same window.  Treating a slow cycle
                     # as ownership loss drained the scheduler and killed its
                     # in-flight jobs while the DB lease still named this process.
-                    if (reason not in self.RETRYABLE_CYCLE_REASONS
+                    if (not self._is_retryable_reason(reason)
                             or attempt + 1 == self.MAX_ATTEMPTS
                             or time.monotonic() >= self.authorized_until):
                         self._lose(reason)
@@ -12795,6 +12837,21 @@ def _catchup_on_startup() -> None:
         logger.error("启动补跑异常: %s", exc)
 
 
+def _is_transient_colocated_activation_reason(reason: str) -> bool:
+    """Return True when a co-located Windows QMT activation check hit a transient local/peer blip."""
+    if os.name != "nt" or str(os.environ.get("PROBIGA_CO_LOCATED_WINDOWS_QMT") or "").strip() != "1":
+        return False
+    reason_txt = str(reason or "").strip()
+    return (
+        reason_txt.startswith("active_health_unavailable:")
+        or reason_txt.startswith("co_located_primary_check_failed:")
+        or reason_txt in {
+            "linux_active_lease_unavailable",
+            "linux_activation_receipt_not_unique",
+        }
+    )
+
+
 def _check_and_run_tasks(mode: str = "embedded", stop_event: threading.Event | None = None) -> None:
     """后台调度线程：每分钟检查一次，到点执行任务"""
     root = Path(__file__).resolve().parents[2]
@@ -12808,27 +12865,17 @@ def _check_and_run_tasks(mode: str = "embedded", stop_event: threading.Event | N
                 _qmt_windows_loop_activation_ready(engine, mode=mode)
             )
             if not loop_activation_ready:
-                is_colocated_qmt = (
-                    os.name == "nt"
-                    and str(os.environ.get("PROBIGA_CO_LOCATED_WINDOWS_QMT") or "").strip() == "1"
-                    and _scheduler_executor_role(mode) == SCHEDULER_OWNER_WINDOWS_QMT
+                is_transient_colocated = (
+                    _scheduler_executor_role(mode) == SCHEDULER_OWNER_WINDOWS_QMT
+                    and _is_transient_colocated_activation_reason(str(loop_activation_reason or ""))
                 )
-                reason_txt = str(loop_activation_reason or "")
-                is_transient_colocated = is_colocated_qmt and (
-                    reason_txt.startswith("active_health_unavailable:")
-                    or reason_txt.startswith("co_located_primary_check_failed:")
-                    or reason_txt in {
-                        "linux_active_lease_unavailable",
-                        "linux_activation_receipt_not_unique",
-                    }
-                )
-                if is_transient_colocated and consecutive_activation_failures < 3:
+                if is_transient_colocated and consecutive_activation_failures < 2:
                     consecutive_activation_failures += 1
                     logger.warning(
-                        "Co-located QMT edge transient activation failure (%d/3); "
+                        "Co-located QMT edge transient activation failure (%d/2); "
                         "pausing new dispatches while keeping in-flight jobs alive: %s",
                         consecutive_activation_failures,
-                        reason_txt,
+                        loop_activation_reason,
                     )
                     if _wait_for_scheduler_poll(stop_event, poll_seconds):
                         break

@@ -58,6 +58,26 @@ def is_local_agy_available() -> bool:
     return _resolve_agy_binary() is not None
 
 
+def _resolve_deepseek_creds() -> tuple[str, str]:
+    """Read DeepSeek API key and model from env first, falling back to project .env via Settings."""
+    import os
+
+    api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    model = os.environ.get("DEEPSEEK_MODEL", "").strip()
+    if not api_key or not model:
+        try:
+            from server.common.config import get_settings
+
+            st = get_settings()
+            if not api_key:
+                api_key = str(getattr(st, "deepseek_api_key", "") or "").strip()
+            if not model:
+                model = str(getattr(st, "deepseek_model", "") or "").strip()
+        except Exception:
+            pass
+    return api_key, (model or "deepseek-chat")
+
+
 def generate_local_llm_text(
     prompt: str,
     *,
@@ -65,6 +85,7 @@ def generate_local_llm_text(
     model: str | None = None,
     timeout_sec: int = 35,
     max_tokens: int = 1200,
+    allow_remote_fallback: bool = True,
 ) -> tuple[str, str, str]:
     """Call local Antigravity CLI (`agy --print`) -> Gemini API -> DeepSeek; returns `(text, source, model)`."""
     import os
@@ -121,7 +142,7 @@ def generate_local_llm_text(
                 _AGY_SEMAPHORE.release()
 
     # 2. Direct Gemini API SDK (when configured & reachable; _allow_local_agy=False breaks mutual recursion)
-    if is_gemini_configured():
+    if allow_remote_fallback and is_gemini_configured():
         try:
             res = generate_text(
                 prompt,
@@ -137,7 +158,8 @@ def generate_local_llm_text(
             errors.append(f"Gemini:{type(exc).__name__}")
 
     # 3. DeepSeek OpenAI-compatible API
-    if os.environ.get("DEEPSEEK_API_KEY", "").strip():
+    ds_key, _ds_model_cfg = _resolve_deepseek_creds()
+    if allow_remote_fallback and ds_key:
         try:
             txt, ds_model = _call_deepseek_chat(
                 prompt,
@@ -322,19 +344,19 @@ def _call_deepseek_chat(
     timeout_sec: float = 12.0,
     max_tokens: int = 1200,
 ) -> tuple[str, str]:
-    import os
     import urllib.request
 
-    api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    api_key, model = _resolve_deepseek_creds()
     if not api_key:
         raise RuntimeError("DEEPSEEK_API_KEY not configured")
+    messages = []
+    if str(system_instruction or "").strip():
+        messages.append({"role": "system", "content": str(system_instruction).strip()})
+    messages.append({"role": "user", "content": prompt})
     payload = json.dumps(
         {
-            "model": os.environ.get("DEEPSEEK_MODEL", "deepseek-chat").strip() or "deepseek-chat",
-            "messages": [
-                {"role": "system", "content": system_instruction or _SYSTEM_PROMPT},
-                {"role": "user", "content": prompt},
-            ],
+            "model": model,
+            "messages": messages,
             "max_tokens": max(256, int(max_tokens)),
             "temperature": 0.25,
         },
@@ -445,9 +467,9 @@ def get_ai_trading_copilot(
         pass
 
     # 3. Return instant deterministic synthesis immediately + trigger non-blocking LLM refresh in background
-    import os
     global _BG_FAIL_UNTIL
-    has_llm = is_local_agy_available() or is_gemini_configured() or bool(os.environ.get("DEEPSEEK_API_KEY", "").strip())
+    ds_key_bg, _ = _resolve_deepseek_creds()
+    has_llm = is_local_agy_available() or is_gemini_configured() or bool(ds_key_bg)
     can_bg = bool(allow_async_llm and has_llm and now_ts >= _BG_FAIL_UNTIL)
     if can_bg:
         inflight_key = f"{td}:{sig}"

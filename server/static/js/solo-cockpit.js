@@ -85,15 +85,11 @@
             '<div><div style="font-size:11px;color:#64748b;font-weight:600">🏦 国金证券 QMT 实盘总控台（网页一键开关 + 硬风控熔断）</div>' +
             '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:4px">' +
             badge(on ? '🔥 国金实盘总开关：已开启' : '🔒 国金实盘总开关：已关闭（模拟/只读）', on ? 'danger' : 'safe') +
-            badge(execMode === 'FULL_AUTO' ? '⚡ 执行模式：全自动执行' : '🖐️ 执行模式：半自动确认', execMode === 'FULL_AUTO' ? 'warning' : 'neutral') +
+            badge('🖐️ 执行模式：半自动确认', 'neutral') +
             badge(st.bridge_online ? '🟢 本机国金QMT已连接' : '⚪ 本机国金QMT未运行', st.bridge_online ? 'safe' : 'neutral') +
             (st.account_mask ? '<span style="font-size:12px;color:#475569">账号 ' + esc(st.account_mask) + '</span>' : '') +
             '</div></div>' +
             '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
-            '<label style="font-size:12px;color:#334155;font-weight:600">执行模式：</label>' +
-            '<select id="scExecModeSel" style="padding:6px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:12.5px;font-weight:600;background:#fff;cursor:pointer">' +
-            '<option value="SEMI_AUTO" selected>🖐️ 半自动确认（点确认才报单）</option>' +
-            '</select>' +
             '<button type="button" id="scScanTriggersBtn" style="padding:7px 10px;border:1px solid #2563eb;border-radius:8px;background:#eff6ff;color:#1d4ed8;font-weight:600;cursor:pointer;font-size:12px">⚡ 扫描盘中触发</button>' +
             '<button type="button" id="scLiveSwitchBtn" style="' + switchBtnStyle + '">' +
             (on ? '⏹ 立即关闭实盘（切回模拟）' : '🔓 开启国金实盘开关') + '</button></div></div>';
@@ -142,25 +138,6 @@
         }
         box.innerHTML = h;
 
-        var modeSel = box.querySelector('#scExecModeSel');
-        if (modeSel) {
-            modeSel.addEventListener('change', function () {
-                var nextMode = modeSel.value === 'FULL_AUTO' ? 'FULL_AUTO' : 'SEMI_AUTO';
-                if (nextMode === 'FULL_AUTO' && !window.confirm('确认切换为【⚡ 全自动执行】模式？\n当实盘总开关 + 本机安全锁同时开启时，系统将在交易时段自动执行 09:26 绿灯买入与破位硬止损卖出（仍受单笔/单日/回撤硬风控保护）。')) {
-                    modeSel.value = execMode;
-                    return;
-                }
-                modeSel.disabled = true;
-                fetch('/api/live-broker/switch', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ enabled: on, execution_mode: nextMode })
-                }).then(function (r) { return r.json(); }).then(function (ns) {
-                    liveBrokerState = ns;
-                    renderLiveBrokerCard(ns, box, rootEl);
-                }).catch(function () { modeSel.disabled = false; modeSel.value = execMode; });
-            });
-        }
         var swBtn = box.querySelector('#scLiveSwitchBtn');
         if (swBtn) {
             swBtn.addEventListener('click', function () {
@@ -249,6 +226,8 @@
     function openSemiAutoOrderBox(rootEl, code, name, side, price, track, suggestedShares) {
         var box = rootEl && rootEl.querySelector('#scLiveOrderBox');
         if (!box) return;
+        var det = box.closest && box.closest('details');
+        if (det) det.open = true;
         var on = liveBrokerState && liveBrokerState.live_switch_enabled;
         if (!on) {
             box.style.display = 'block';
@@ -698,8 +677,8 @@
                     }).join('') + '</tbody></table></div>' : '') +
                 '<div style="background:#fff;border:1px solid #e9d5ff;border-radius:10px;padding:10px 12px">' +
                 '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;margin-bottom:5px">' +
-                '<span style="font-size:12px;font-weight:700;color:#5b21b6">🪞 每日 AI 自动打脸复盘（' + esc(sr.trade_date || currentTradeDate || '') + ' · ' + esc(sr.ai_model || 'rule-synthesis') + '）</span>' +
-                '<span style="font-size:11px;color:#64748b">' + (defects.length ? ('🚨 发现 ' + defects.length + ' 项暗病') : '✅ 今日数据链路体检正常') + (missed.length ? ' · ⚠️ 踏空样本' : '') + (earlySold.length ? (' · 卖飞 ' + earlySold.length + ' 笔') : '') + '</span></div>' +
+                '<span id="scSelfReviewMeta" style="font-size:12px;font-weight:700;color:#5b21b6">🪞 每日 AI 自动打脸复盘（' + esc(sr.trade_date || currentTradeDate || '') + ' · ' + esc(sr.ai_model || 'rule-synthesis') + '）</span>' +
+                '<span id="scSelfReviewSummary" style="font-size:11px;color:#64748b">' + (defects.length ? ('🚨 发现 ' + defects.length + ' 项暗病') : '✅ 今日数据链路体检正常') + (missed.length ? ' · ⚠️ 踏空样本' : '') + (earlySold.length ? (' · 卖飞 ' + earlySold.length + ' 笔') : '') + '</span></div>' +
                 '<div id="scSelfReviewBody" style="font-size:12.5px;line-height:1.68;color:#1e293b">' +
                 String(sr.ai_diagnosis || '点击右上角立即触发今日 AI 深度自我复盘').split(/\n+/).filter(function (l) { return l.trim(); }).map(function (ln) {
                     return '<div style="margin-bottom:2px">' + esc(ln) + '</div>';
@@ -781,6 +760,17 @@
                     srBtn.disabled = false;
                     srBtn.textContent = '🧠 立即 AI 自我复盘';
                     var srDoc = d && d.self_review;
+                    var metaEl = container.querySelector('#scSelfReviewMeta');
+                    if (metaEl && srDoc) {
+                        metaEl.textContent = '🪞 每日 AI 自动打脸复盘（' + (srDoc.trade_date || currentTradeDate || '') + ' · ' + (srDoc.ai_model || 'rule-synthesis') + '）';
+                    }
+                    var sumEl = container.querySelector('#scSelfReviewSummary');
+                    if (sumEl && srDoc) {
+                        var dfN = (srDoc.defects || []).length;
+                        var msN = (srDoc.missed_opportunities || []).length;
+                        var esN = (srDoc.sold_too_early || []).length;
+                        sumEl.textContent = (dfN ? ('🚨 发现 ' + dfN + ' 项暗病') : '✅ 今日数据链路体检正常') + (msN ? ' · ⚠️ 踏空样本' : '') + (esN ? (' · 卖飞 ' + esN + ' 笔') : '');
+                    }
                     var body = container.querySelector('#scSelfReviewBody');
                     if (body && srDoc && srDoc.ai_diagnosis) {
                         body.innerHTML = String(srDoc.ai_diagnosis).split(/\n+/).filter(function (l) { return l.trim(); }).map(function (ln) {

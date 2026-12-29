@@ -530,6 +530,7 @@ def build_daily_playbook_and_postmortem(
     holdings: Sequence[Mapping[str, Any]] = (),
     persist: bool = True,
     allow_llm: bool = False,
+    force_llm: bool = False,
 ) -> dict[str, Any]:
     """Item 7: ① Yesterday Post-mortem -> ② Guojin Real Holdings Priority -> ③ Tomorrow A/B/C Playbook."""
     td = str(market_truth.get("trade_date") or "")
@@ -687,7 +688,7 @@ def build_daily_playbook_and_postmortem(
 
     existing_llm_note = str(((by_date.get(td) or {}).get("llm_note") or "")).strip()
     llm_note = existing_llm_note
-    if allow_llm:
+    if allow_llm and (force_llm or not existing_llm_note):
         try:
             from server.engine.ai_copilot import generate_local_llm_text
 
@@ -984,7 +985,7 @@ def _fmt_four_lanes(
         lines = [f"### 已验证三钱包操作名单（{ed_lbl} · 版本 `{ver}` · 70%股票 + 30%趋势ETF）"]
         if decision.get("headline"):
             lines.append(f"- **今日股票结论**：{decision['headline']}")
-        lines.append("- **10万资金分配**：股票 `7万`（主战5万·最多4只｜手感2万·最多2只）＋ 稳健趋势ETF底仓 `3万`（全天候风险平价·月度调仓）")
+        lines.append("- **10万资金分配**：自适应股票主仓 `7万`（最多4只·动态5日线追踪/-6.5%硬止损）＋ 稳健趋势ETF底仓 `3万`（全天候风险平价·月度调仓）")
         data_parts: list[str] = []
         if flow_cov is not None:
             data_parts.append(f"资金流覆盖 `{flow_cov}` 只")
@@ -1383,6 +1384,10 @@ def dispatch_battle_chain(
         if pool.get("status") != "READY":
             pool = build_four_lane_pool(engine, truth, persist=True, force=force_refresh)
         pool = confirm_auction_pool(engine, pool, persist=True)
+    elif window == "intraday":
+        pool = load_action_pool(engine, trade_date=truth["trade_date"], edition="auto")
+        if pool.get("status") != "READY":
+            pool = build_four_lane_pool(engine, truth, persist=True, force=force_refresh)
     else:
         pool = build_four_lane_pool(engine, truth, persist=True, force=force_refresh)
     if window == "review":
@@ -1403,6 +1408,7 @@ def dispatch_battle_chain(
             holdings=holdings,
             persist=True,
             allow_llm=push,
+            force_llm=bool(force_refresh),
         )
         if window in {"review", "premarket"}
         else None
@@ -1470,7 +1476,7 @@ def dispatch_battle_chain(
                     engine,
                     trade_date=str(truth.get("trade_date") or ""),
                     allow_llm=bool(push),
-                    force=bool(push),
+                    force=bool(force_refresh),
                 )
         except Exception as exc:
             import logging
@@ -1481,7 +1487,7 @@ def dispatch_battle_chain(
             from server.engine.solo_cockpit import build_solo_cockpit
             from server.engine.solo_risk_guard import record_shadow_snapshot
             cockpit_snap = build_solo_cockpit(engine, requested_date=None, _force=True)
-            if window == "review" and isinstance(cockpit_snap, dict):
+            if window == "auction" and isinstance(cockpit_snap, dict):
                 record_shadow_snapshot(engine, cockpit_snap)
         except Exception as exc:
             import logging
@@ -1501,6 +1507,7 @@ def dispatch_battle_chain(
     if window == "premarket" and isinstance(pool, dict) and pool.get("premarket_warning") and isinstance(rendered, dict):
         warn_banner = f"> **{pool['premarket_warning']}**\n\n"
         rendered["markdown"] = warn_banner + str(rendered.get("markdown") or "")
+        rendered["content_sha256"] = hashlib.sha256(rendered["markdown"].encode("utf-8")).hexdigest()[:16]
 
     delivery_info: dict[str, Any] = {"status": "NOT_REQUESTED"}
     if push and rendered.get("should_push"):
@@ -1512,12 +1519,14 @@ def dispatch_battle_chain(
         if not webhook:
             delivery_info = {"status": "SKIPPED", "reason": f"webhook_unconfigured:{channel}"}
         else:
-            # Intraday uses 30-min bucketed topic key; daily windows deduplicate once per day/window
+            # Intraday uses 30-min bucketed slot; daily windows deduplicate on deterministic truth_hash (not LLM prose)
             if window == "intraday":
-                slot = _now_shanghai().strftime("%Y-%m-%d:%H") + (":00" if _now_shanghai().minute < 30 else ":30")
-                idem_key = f"battle-chain:intraday:{slot}:{rendered['content_sha256']}"
+                now_sh = _now_shanghai()
+                slot = now_sh.strftime("%Y-%m-%d:%H") + (":00" if now_sh.minute < 30 else ":30")
+                idem_key = f"battle-chain:intraday:{slot}:{str(truth.get('truth_hash') or rendered['content_sha256'])[:16]}"
             else:
-                idem_key = f"battle-chain:{window}:{truth['trade_date']}:{rendered['content_sha256']}"
+                stable_sig = str(truth.get("truth_hash") or rendered["content_sha256"])[:16]
+                idem_key = f"battle-chain:{window}:{truth['trade_date']}:{stable_sig}"
             res = deliver_markdown(
                 webhook,
                 rendered["markdown"],

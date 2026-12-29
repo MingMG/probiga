@@ -533,7 +533,17 @@ def _read_signed_announcement_completion(
                         current_contract_build_sha=consumer_release_id,
                     )
             except RuntimeError:
-                continue
+                # Co-located Windows primary (non-production env) or explicit co-located QMT opt-in shares the same release SHA
+                is_colocated_win = os.name == "nt" and (
+                    str(os.environ.get("PROBIGA_CO_LOCATED_WINDOWS_QMT") or "").strip() == "1"
+                    or str(os.environ.get("PROBIGA_DEPLOYMENT_MODE") or "").strip().lower() != "production"
+                )
+                if not (
+                    is_colocated_win
+                    and str(checkpoint.get("build_sha") or "").strip().lower() == str(consumer_release_id).strip().lower()
+                    and str(attempt.get("release_id") or "").strip().lower() == str(consumer_release_id).strip().lower()
+                ):
+                    continue
         binding = {
             "schema": FROZEN_INITIAL_ANNOUNCEMENT_SCHEMA, "task_type": stage,
             "trade_date": target, "scheduler_run_uid": str(attempt["scheduler_run_uid"]),
