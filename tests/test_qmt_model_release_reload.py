@@ -1683,16 +1683,21 @@ $ErrorActionPreference='Stop'; Set-StrictMode -Version Latest
 Add-Type -TypeDefinition @'
 {csharp}
 '@
-function Build-EditorPixels([int]$w, [int]$h, [int]$chromeEnd, [int]$btnTop, [int]$btnBottom, [bool]$drawStop, [bool]$doubleEdge) {{
+function Build-EditorPixels([int]$w, [int]$h, [int]$chromeEnd, [int]$btnTop, [int]$btnBottom, [bool]$drawStop, [bool]$doubleEdge, [bool]$runningHighlight) {{
     $buf = New-Object byte[] ($w * $h * 4)
     for ($y = 0; $y -lt $h; $y++) {{
         $blue = ($y -lt $chromeEnd) -or ($doubleEdge -and $y -ge ($chromeEnd + 28) -and $y -lt ($chromeEnd + 36))
-        [byte]$r = if ($blue) {{ 223 }} else {{ 253 }}
-        [byte]$g = if ($blue) {{ 240 }} else {{ 254 }}
-        [byte]$b = if ($blue) {{ 255 }} else {{ 255 }}
+        $inBar = ($y -ge $chromeEnd) -and ($y -lt ($chromeEnd + 24))
+        [byte]$r = if ($blue) {{ 198 }} elseif ($inBar) {{ 237 }} else {{ 255 }}
+        [byte]$g = if ($blue) {{ 229 }} elseif ($inBar) {{ 244 }} else {{ 255 }}
+        [byte]$b = 255
         for ($x = 0; $x -lt $w; $x++) {{
             $idx = (($y * $w) + $x) * 4
-            $buf[$idx] = $b; $buf[$idx+1] = $g; $buf[$idx+2] = $r; $buf[$idx+3] = 255
+            if ($runningHighlight -and $inBar -and $x -ge 445 -and $x -le 505) {{
+                $buf[$idx] = 255; $buf[$idx+1] = 231; $buf[$idx+2] = 203; $buf[$idx+3] = 255
+            }} else {{
+                $buf[$idx] = $b; $buf[$idx+1] = $g; $buf[$idx+2] = $r; $buf[$idx+3] = 255
+            }}
         }}
     }}
     for ($y = $btnTop; $y -le $btnBottom; $y++) {{
@@ -1709,13 +1714,15 @@ function Build-EditorPixels([int]$w, [int]$h, [int]$chromeEnd, [int]$btnTop, [in
     }}
     return $buf
 }}
-$desktop = Build-EditorPixels 800 180 85 91 102 $true $false
-$legacy  = Build-EditorPixels 800 180 104 110 121 $true $false
-$noStop  = Build-EditorPixels 800 180 85 91 102 $false $false
-$dblEdge = Build-EditorPixels 800 180 85 91 102 $true $true
+$desktop = Build-EditorPixels 800 180 85 91 102 $true $false $false
+$running = Build-EditorPixels 800 180 85 91 102 $true $false $true
+$legacy  = Build-EditorPixels 800 180 104 110 121 $true $false $true
+$noStop  = Build-EditorPixels 800 180 85 91 102 $false $false $false
+$dblEdge = Build-EditorPixels 800 180 85 91 102 $true $true $false
 $blank   = New-Object byte[] (800 * 180 * 4)
 @{{
     desktop = [ProBigAQmtReleaseWindow]::FindStrategyEditorToolbarYFromPixels($desktop, 800, 180)
+    running = [ProBigAQmtReleaseWindow]::FindStrategyEditorToolbarYFromPixels($running, 800, 180)
     legacy  = [ProBigAQmtReleaseWindow]::FindStrategyEditorToolbarYFromPixels($legacy, 800, 180)
     noStop  = [ProBigAQmtReleaseWindow]::FindStrategyEditorToolbarYFromPixels($noStop, 800, 180)
     dblEdge = [ProBigAQmtReleaseWindow]::FindStrategyEditorToolbarYFromPixels($dblEdge, 800, 180)
@@ -1723,6 +1730,7 @@ $blank   = New-Object byte[] (800 * 180 * 4)
 }} | ConvertTo-Json -Compress
 """)
     assert 91 <= result["desktop"] <= 102
+    assert 91 <= result["running"] <= 102
     assert 110 <= result["legacy"] <= 121
     assert result["noStop"] == -1
     assert result["dblEdge"] == -1

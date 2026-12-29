@@ -1067,11 +1067,15 @@ public static class ProBigAQmtReleaseWindow
         {
             return -1;
         }
-        int xStart = 260;
-        int xEnd = Math.Min(width - 1, 540);
+        int xStart = 580;
+        int xEnd = Math.Min(width - 20, 780);
+        if (xEnd - xStart < 60)
+        {
+            return -1;
+        }
         int maxScanY = Math.Min(height - 26, 145);
-        bool[] isBlue = new bool[maxScanY + 6];
-        bool[] isWhite = new bool[maxScanY + 6];
+        bool[] isTabChrome = new bool[maxScanY + 6];
+        bool[] isToolbarBg = new bool[maxScanY + 6];
         for (int y = 40; y < maxScanY + 6; y++)
         {
             long sumR = 0;
@@ -1093,20 +1097,25 @@ public static class ProBigAQmtReleaseWindow
             int avgR = (int)(sumR / samples);
             int avgG = (int)(sumG / samples);
             int avgB = (int)(sumB / samples);
-            isBlue[y] = avgB >= 200 && (avgB - avgR) >= 12;
-            isWhite[y] = avgR >= 242 && avgG >= 242 && avgB >= 242 &&
-                Math.Abs(avgB - avgR) <= 8;
+            int blueDelta = avgB - avgR;
+            // Right of tabs/buttons (x=580..780), QMT's tab strip is sky blue
+            // (198,229,255; B-R~57) while the toolbar strip is pale ice blue
+            // (237,244,255; B-R~18) or white (253,254,255; B-R~2) in both
+            // stopped and running states.
+            isTabChrome[y] = avgB >= 200 && avgR <= 228 && blueDelta >= 24;
+            isToolbarBg[y] = avgR >= 230 && avgG >= 235 && avgB >= 242 &&
+                blueDelta >= -4 && blueDelta <= 22;
         }
         int edgeCount = 0;
         int edgeY = -1;
         for (int y = 50; y <= maxScanY; y++)
         {
             if (
-                isBlue[y - 5] &&
-                isBlue[y - 3] &&
-                isBlue[y - 1] &&
-                isWhite[y] &&
-                isWhite[y + 2]
+                isTabChrome[y - 5] &&
+                isTabChrome[y - 3] &&
+                isTabChrome[y - 1] &&
+                isToolbarBg[y] &&
+                isToolbarBg[y + 2]
             )
             {
                 edgeCount++;
