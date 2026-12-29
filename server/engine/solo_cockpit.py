@@ -470,18 +470,6 @@ def _with_live_quotes(engine, payload: dict[str, Any]) -> dict[str, Any]:
             out["live_intraday_pulse"] = pulse
             if pulse.get("active"):
                 out["mainline_radar"] = apply_live_quotes_to_radar(out.get("mainline_radar"), pulse)
-                try:
-                    from server.engine.arena_evolution import sync_arena_challengers
-
-                    sync_arena_challengers(
-                        engine,
-                        mode="intraday",
-                        trade_date=close_td,
-                        execution_date=str(pulse.get("trade_date") or ""),
-                        intraday_pulse=pulse,
-                    )
-                except Exception:
-                    pass
         except Exception:
             out.setdefault("live_intraday_pulse", {"active": False})
         try:
@@ -1005,6 +993,9 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
             "amount_yi": float(item.get("amount_yi") or 0.0),
             "turnover_pct": float(sn.get("turn_pct") or 0.0),
             "net_inflow_yi": float(item.get("net_inflow_yi") or 0.0),
+            "cf5_yi": item.get("cf5_yi"),
+            "cf5_ratio_pct": item.get("cf5_ratio_pct"),
+            "vol20": item.get("vol20"),
             "role": str(item.get("role") or item.get("lane_name") or ""),
             "reason": str(item.get("reason") or item.get("entry_reason") or ""),
             "trigger": str(item.get("entry_rule") or ""),
@@ -1071,6 +1062,9 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
             "close": cls,
             "change_pct": float(item.get("change_pct") or 0.0),
             "amount_yi": float(item.get("amount_yi") or 0.0),
+            "cf5_yi": item.get("cf5_yi"),
+            "cf5_ratio_pct": item.get("cf5_ratio_pct"),
+            "vol20": item.get("vol20"),
             "reason": str(item.get("reason") or item.get("entry_reason") or ""),
             "trigger": str(item.get("entry_rule") or ""),
             "stop_rule": pb_stop_rule,

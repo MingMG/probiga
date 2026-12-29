@@ -23,7 +23,7 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 from server.engine.market_truth import _kv_read, _kv_write
-from server.engine.verified_strategy import VERIFIED_STRATEGY_VERSION
+from server.engine.verified_strategy import MAX_PER_INDUSTRY, VERIFIED_STRATEGY_VERSION
 
 _LOG = logging.getLogger(__name__)
 _CN_TZ = timezone(timedelta(hours=8))
@@ -74,6 +74,15 @@ _SELF_REVIEW_SYSTEM_PROMPT = (
 
 def _now_str() -> str:
     return datetime.now(_CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _is_intraday_entry_window(now_cn: datetime | None = None) -> bool:
+    """Strictly allow Challenger B intraday paper entries only during live trading hours (09:35-14:45 Mon-Fri)."""
+    dt = now_cn if isinstance(now_cn, datetime) else datetime.now(_CN_TZ)
+    if dt.weekday() >= 5:
+        return False
+    hhmm = dt.strftime("%H:%M")
+    return "09:35" <= hhmm <= "14:45"
 
 
 def _default_book(key: str) -> dict[str, Any]:
@@ -187,13 +196,21 @@ def _open_entries(book: dict[str, Any], candidates: Sequence[Mapping[str, Any]],
     slot_budget = cap_yuan / max(1, slots)
     used_yuan = mv
     held = {str(p.get("stock_code") or "").zfill(6) for p in open_pos}
+    ind_counts: dict[str, int] = {}
+    for p in open_pos:
+        ind_p = str(p.get("industry") or "")
+        if ind_p:
+            ind_counts[ind_p] = ind_counts.get(ind_p, 0) + 1
     half_fee = ARENA_FRICTION_PCT / 2.0 / 100.0
     opened = 0
     for it in candidates:
         if len(open_pos) >= slots:
             break
         code = str(it.get("stock_code") or "").zfill(6)
+        ind = str(it.get("industry") or "")
         if not code or code in held:
+            continue
+        if ind and ind_counts.get(ind, 0) >= MAX_PER_INDUSTRY:
             continue
         px = float(it.get("entry_px") or it.get("auction_open") or it.get("live_price") or 0.0)
         if px <= 0:
@@ -213,7 +230,7 @@ def _open_entries(book: dict[str, Any], candidates: Sequence[Mapping[str, Any]],
         open_pos.append({
             "stock_code": code,
             "stock_name": str(it.get("stock_name") or code),
-            "industry": str(it.get("industry") or ""),
+            "industry": ind,
             "entry_date": exec_td,
             "last_mark_date": exec_td,
             "entry_price": round(px, 4),
@@ -227,6 +244,8 @@ def _open_entries(book: dict[str, Any], candidates: Sequence[Mapping[str, Any]],
             "entry_reason": str(it.get("entry_reason") or spec["name"]),
         })
         held.add(code)
+        if ind:
+            ind_counts[ind] = ind_counts.get(ind, 0) + 1
         opened += 1
     book["open_positions"] = open_pos
     book["cash"] = cash
@@ -350,6 +369,7 @@ def sync_arena_challengers(
     action_pool: Mapping[str, Any] | None = None,
     intraday_pulse: Mapping[str, Any] | None = None,
     market_truth: Mapping[str, Any] | None = None,
+    now_cn: datetime | None = None,
 ) -> dict[str, Any]:
     """Advance all 3 parallel shadow challenger paper books (never touches real orders)."""
     doc = _kv_read(engine, KEY_ARENA_LEDGER) or {"schema": "probiga.arena-challenger.v1", "books": {}}
@@ -368,13 +388,19 @@ def sync_arena_challengers(
         ]
         if exec_items:
             _open_entries(books["challenger_fast_t2"], exec_items, exec_td=exec_td, spec=CHALLENGER_SPECS["challenger_fast_t2"])
-        # Challenger C: only when equal-weight A-share >= MA20 and low-volatility <= 3.5%
+        # Challenger C: fail-closed low-volatility <= 3.5% (missing/zero vol20 excluded) & equal-weight >= MA20
         ew_ok = bool(((market_truth or {}).get("market_trend_20d") or {}).get("above_ma20"))
-        low_vol = [it for it in exec_items if float(it.get("vol20") or 0.0) <= 3.5]
+        low_vol = [
+            it for it in exec_items
+            if it.get("vol20") is not None and 0.0 < float(it.get("vol20") or 0.0) <= 3.5
+        ]
         if ew_ok and low_vol:
             _open_entries(books["challenger_steady_defense"], low_vol, exec_td=exec_td, spec=CHALLENGER_SPECS["challenger_steady_defense"])
 
     elif mode == "intraday" and isinstance(intraday_pulse, Mapping) and intraday_pulse.get("active"):
+        # Strictly enforce real live trading hours (09:35-14:45 Mon-Fri) so post-close reads never fake intraday fills
+        if not _is_intraday_entry_window(now_cn):
+            return build_arena_leaderboard(engine)
         m = intraday_pulse.get("metrics") or {}
         reb = float(m.get("rebound_from_low_pct") or 0.0)
         up_pct = float(m.get("up_pct") or 0.0)

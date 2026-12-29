@@ -27,6 +27,8 @@ _LOCK = threading.Lock()
 _INTRADAY_TTL_SEC = 20 * 60.0
 _EOD_TTL_SEC = 12 * 3600.0
 _DEFAULT_AGY_MODEL = "Gemini Hydrogen (Low)"
+_AGY_SEMAPHORE = threading.Semaphore(2)
+_MAX_AGY_PROMPT_CHARS = 14_000
 
 
 def _resolve_agy_binary() -> str | None:
@@ -74,39 +76,47 @@ def generate_local_llm_text(
         + (f"{system_instruction.strip()}\n\n" if system_instruction.strip() else "")
         + prompt.strip()
     )
+    if len(full_prompt) > _MAX_AGY_PROMPT_CHARS:
+        full_prompt = full_prompt[:_MAX_AGY_PROMPT_CHARS] + "\n...[上下文已安全截断]"
 
-    # 1. Local Antigravity CLI (`agy.exe --print` — zero extra API cost, uses existing Antigravity auth)
+    # 1. Local Antigravity CLI (`agy.exe --print` — zero extra API cost, bounded to 2 concurrent calls)
     agy_bin = None if os.environ.get("PROBIGA_DISABLE_LOCAL_AGY", "").strip().lower() in {"1", "true", "yes"} else _resolve_agy_binary()
     if agy_bin:
         agy_model = (model or os.environ.get("PROBIGA_AGY_COPILOT_MODEL") or _DEFAULT_AGY_MODEL).strip()
-        try:
-            cp = subprocess.run(
-                [
-                    agy_bin,
-                    "--print",
-                    full_prompt,
-                    "--model",
-                    agy_model,
-                    "--disable-slash-commands",
-                    "--output-format",
-                    "text",
-                    "--print-timeout",
-                    f"{max(15, int(timeout_sec))}s",
-                ],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=max(20, int(timeout_sec) + 8),
-                check=False,
-            )
-            out_txt = str(cp.stdout or "").strip()
-            if cp.returncode == 0 and out_txt:
-                return out_txt, "antigravity", agy_model
-            err_snip = (str(cp.stderr or "").strip() or f"exit={cp.returncode}")[:80]
-            errors.append(f"AGY:{err_snip}")
-        except Exception as exc:
-            errors.append(f"AGY:{type(exc).__name__}")
+        acquired = _AGY_SEMAPHORE.acquire(timeout=25.0)
+        if not acquired:
+            errors.append("AGY:BusySemaphore")
+        else:
+            try:
+                cp = subprocess.run(
+                    [
+                        agy_bin,
+                        "--print",
+                        full_prompt,
+                        "--model",
+                        agy_model,
+                        "--disable-slash-commands",
+                        "--output-format",
+                        "text",
+                        "--print-timeout",
+                        f"{max(15, int(timeout_sec))}s",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=max(20, int(timeout_sec) + 8),
+                    check=False,
+                )
+                out_txt = str(cp.stdout or "").strip()
+                if cp.returncode == 0 and out_txt:
+                    return out_txt, "antigravity", agy_model
+                err_snip = (str(cp.stderr or "").strip() or f"exit={cp.returncode}")[:80]
+                errors.append(f"AGY:{err_snip}")
+            except Exception as exc:
+                errors.append(f"AGY:{type(exc).__name__}")
+            finally:
+                _AGY_SEMAPHORE.release()
 
     # 2. Direct Gemini API SDK (when configured & reachable)
     if is_gemini_configured():

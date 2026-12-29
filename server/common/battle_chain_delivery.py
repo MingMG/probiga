@@ -1467,8 +1467,8 @@ def dispatch_battle_chain(
         except Exception as exc:
             import logging
             logging.getLogger(__name__).warning("dispatch_battle_chain arena_evolution failed (%s): %s", window, exc)
-    if window in {"review", "premarket"}:
-        # Precompute solo-cockpit persistent cache after close/premarket so web reads stay <300ms.
+    if window in {"review", "premarket", "auction"}:
+        # Precompute solo-cockpit persistent cache after close/premarket/09:26 auction so web reads stay <300ms.
         try:
             from server.engine.solo_cockpit import build_solo_cockpit
             from server.engine.solo_risk_guard import record_shadow_snapshot
