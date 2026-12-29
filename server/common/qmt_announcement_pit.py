@@ -58,6 +58,7 @@ ANNOUNCEMENT_FALLBACK_REASON_CODES = frozenset({
     "QMT_ANNOUNCEMENT_TERMINAL_DEPENDENCY_UNAVAILABLE",
     "QMT_ANNOUNCEMENT_API_UNAVAILABLE",
     "QMT_ANNOUNCEMENT_PROVIDER_TIMEOUT",
+    "QMT_ANNOUNCEMENT_RESOURCE_BLOCKED",
 })
 _QMT_ANNOUNCEMENT_PERMISSION_MARKERS = (
     "no_permission",
@@ -1979,6 +1980,12 @@ def _explicit_qmt_unavailability_reason(exc: BaseException) -> str:
         )
     ):
         return "QMT_ANNOUNCEMENT_TERMINAL_DEPENDENCY_UNAVAILABLE"
+    if (
+        type(exc).__name__ == "BigQmtResourceBlocked"
+        or "qmt_history_resource_pressure" in message
+        or "qmt_resource_sample_unavailable" in message
+    ):
+        return "QMT_ANNOUNCEMENT_RESOURCE_BLOCKED"
     if any(marker in message for marker in _QMT_ANNOUNCEMENT_PERMISSION_MARKERS):
         return "QMT_ANNOUNCEMENT_NO_PERMISSION_OR_QUERY_FAILED"
     return ""

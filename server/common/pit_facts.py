@@ -102,6 +102,7 @@ EVENT_FALLBACK_REASON_CODES = frozenset({
     "QMT_ANNOUNCEMENT_TERMINAL_DEPENDENCY_UNAVAILABLE",
     "QMT_ANNOUNCEMENT_API_UNAVAILABLE",
     "QMT_ANNOUNCEMENT_PROVIDER_TIMEOUT",
+    "QMT_ANNOUNCEMENT_RESOURCE_BLOCKED",
     "QMT_ANNOUNCEMENT_HISTORICAL_RECONSTRUCTION_REQUIRED",
 })
 EVENT_CAPTURE_PURPOSE_EXPOSURE_MONITOR = "EXPOSURE_MONITOR"
@@ -2044,10 +2045,60 @@ def _write_source_coverage_chunk(
                 if str(row["payload_json"] or "") == by_scope[scope]["payload_json"]:
                     matching_scopes.add(scope)
 
+    replayed_prior: dict[str, dict[str, Any]] = {}
+    non_latest_candidates = [
+        (scope, row)
+        for scope, row in by_scope.items()
+        if scope not in matching_scopes and scope in latest and str(row.get("batch_id") or "")
+    ]
+    if non_latest_candidates:
+        # Prefilter by (scope_hash, batch_id) metadata without reading payload_json so
+        # new cutoffs/batches never transfer old payloads. Only fetch payload_json if a
+        # non-latest row in the same batch matches covered_through_at + response/fact hashes.
+        by_batch: dict[str, list[str]] = {}
+        for scope, row in non_latest_candidates:
+            by_batch.setdefault(str(row["batch_id"]), []).append(scope)
+        prior_meta_by_id: dict[str, dict[str, Any]] = {}
+        for bid, b_scopes in by_batch.items():
+            prior_meta_query = text(
+                f"SELECT {columns} FROM {SOURCE_COVERAGE_TABLE} "
+                f"WHERE scope_hash IN :scopes AND batch_id = :batch_id"
+            ).bindparams(bindparam("scopes", expanding=True))
+            with connection.execute(
+                prior_meta_query.execution_options(stream_results=True),
+                {"scopes": b_scopes, "batch_id": bid},
+            ) as result:
+                for prow in result.mappings():
+                    pscope = str(prow["scope_hash"])
+                    cid = str(prow["coverage_id"])
+                    if cid == str(latest[pscope]["coverage_id"]):
+                        continue
+                    target_row = by_scope[pscope]
+                    if (
+                        _row_datetime(prow["covered_through_at"]) == target_row["covered_through_at"]
+                        and prow["source_response_hash"] == target_row["source_response_hash"]
+                        and prow["fact_set_hash"] == target_row["fact_set_hash"]
+                    ):
+                        prior_meta_by_id[cid] = dict(prow)
+        if prior_meta_by_id:
+            prior_payload_query = text(
+                f"SELECT coverage_id, scope_hash, payload_json FROM {SOURCE_COVERAGE_TABLE} "
+                f"WHERE coverage_id IN :ids{lock}"
+            ).bindparams(bindparam("ids", expanding=True))
+            with connection.execute(
+                prior_payload_query.execution_options(stream_results=True),
+                {"ids": sorted(prior_meta_by_id)},
+            ) as result:
+                for prow in result.mappings():
+                    cid = str(prow["coverage_id"])
+                    pscope = str(prow["scope_hash"])
+                    if str(prow.get("payload_json") or "") == by_scope[pscope]["payload_json"]:
+                        replayed_prior[pscope] = prior_meta_by_id[cid]
+
     pending: dict[str, dict[str, Any]] = {}
     for payload, row in prepared:
         scope = row["scope_hash"]
-        if scope in matching_scopes:
+        if scope in matching_scopes or scope in replayed_prior:
             continue
         previous = latest.get(scope) or {}
         supersedes = str(previous.get("coverage_id") or "") or None
@@ -2092,6 +2143,8 @@ def _write_source_coverage_chunk(
         scope = row["scope_hash"]
         if scope in matching_scopes:
             receipts.append(_coverage_receipt(latest[scope], idempotent=True))
+        elif scope in replayed_prior:
+            receipts.append(_coverage_receipt(replayed_prior[scope], idempotent=True))
         elif scope in existing:
             receipts.append(_coverage_receipt(existing[scope], idempotent=True))
         else:

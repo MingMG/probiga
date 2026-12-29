@@ -635,9 +635,13 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
                     cdt = ts[:10]
                     if cdt > td and (len(ts) < 16 or ts[11:16] >= "09:25") and float(cr.get("cur_price") or 0) > 0:
                         base_sn = dict(cand_snap_map.get(cc) or {"stock_code": cc})
+                        prev_sd = str(base_sn.get("snap_date") or "")[:10]
+                        if prev_sd != cdt:
+                            # Never leak D-1 snapshot open into D's live auction/intraday quote row.
+                            base_sn["snap_open"] = None
                         base_sn["snap_date"] = cdt
-                        # Only treat sm_stock_current.price as auction open during 09:25..09:30 when snapshot open is unset
-                        if (len(ts) >= 16 and "09:25" <= ts[11:16] <= "09:30") and not float(base_sn.get("snap_open") or 0):
+                        # Only treat sm_stock_current.price as auction open during official 09:25..09:29 auction window.
+                        if (len(ts) >= 16 and "09:25" <= ts[11:16] < "09:30") and not float(base_sn.get("snap_open") or 0):
                             base_sn["snap_open"] = cr.get("cur_price")
                         base_sn["snap_price"] = cr.get("cur_price")
                         cand_snap_map[cc] = base_sn
@@ -965,12 +969,17 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
         req_open_up = _safe_float(vp_it.get("requires_market_open_up_pct"))
         if req_open_up is None and str(vp_it.get("strategy_key") or item.get("strategy_key") or "") == "domestic_mainline":
             req_open_up = 50.0
+        mkt_open_up = pool.get("market_open_up_pct")
+        if mkt_open_up is None and isinstance(pool.get("auction_summary"), dict):
+            mkt_open_up = (pool.get("auction_summary") or {}).get("market_open_up_pct")
+        if mkt_open_up is None:
+            mkt_open_up = pool.get("auction_market_open_up_pct")
         lt = evaluate_auction_light(
             track=track, prev_close=cls,
             live_open=lo, live_price=_safe_float(sn.get("snap_price")),
             is_same_day_live=snap_same, verified=ver_mode,
             requires_market_open_up_pct=req_open_up,
-            market_open_up_pct=_safe_float(pool.get("auction_market_open_up_pct")),
+            market_open_up_pct=_safe_float(mkt_open_up),
         )
         if snap_same and lo:
             lt = {**lt, "live_open": lo}

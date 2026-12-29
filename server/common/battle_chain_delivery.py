@@ -1519,14 +1519,15 @@ def dispatch_battle_chain(
         if not webhook:
             delivery_info = {"status": "SKIPPED", "reason": f"webhook_unconfigured:{channel}"}
         else:
-            # Intraday uses 30-min bucketed slot; daily windows deduplicate on deterministic truth_hash (not LLM prose)
+            # Intraday uses 30-min bucketed slot; daily windows key on content_sha256 so
+            # deliver_markdown's strict receipt-identity check replays unchanged retries
+            # idempotently while allowing updated briefings (08:30 overseas / 09:26 auction / new P0 alert).
             if window == "intraday":
                 now_sh = _now_shanghai()
                 slot = now_sh.strftime("%Y-%m-%d:%H") + (":00" if now_sh.minute < 30 else ":30")
-                idem_key = f"battle-chain:intraday:{slot}:{str(truth.get('truth_hash') or rendered['content_sha256'])[:16]}"
+                idem_key = f"battle-chain:intraday:{slot}:{rendered['content_sha256']}"
             else:
-                stable_sig = str(truth.get("truth_hash") or rendered["content_sha256"])[:16]
-                idem_key = f"battle-chain:{window}:{truth['trade_date']}:{stable_sig}"
+                idem_key = f"battle-chain:{window}:{truth['trade_date']}:{rendered['content_sha256']}"
             res = deliver_markdown(
                 webhook,
                 rendered["markdown"],

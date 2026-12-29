@@ -3747,12 +3747,16 @@ _AI_SCREEN_ALLOWED_TABLES = frozenset({
     "si_all_code",
 })
 _AI_SCREEN_FORBIDDEN_WORDS = frozenset({
-    "insert", "update", "delete", "drop", "alter", "create", "replace", "truncate",
+    "insert", "update", "delete", "drop", "alter", "create", "truncate",
     "grant", "revoke", "call", "set", "show", "describe", "explain", "load",
     "load_file", "outfile", "dumpfile", "straight_join", "sleep", "benchmark",
     "get_lock", "release_lock", "lock", "information_schema", "mysql",
     "performance_schema", "sys", "union", "into",
 })
+_AI_SCREEN_FORBIDDEN_FUNCTIONS = frozenset({
+    "database", "schema", "version", "user", "current_user", "session_user", "system_user",
+})
+_AI_SCREEN_FROM_EXPR_FUNCTIONS = frozenset({"extract", "trim", "substring", "substr"})
 
 
 def _tokenize_ai_screen_sql(sql: str) -> list[tuple[str, str]]:
@@ -3765,8 +3769,8 @@ def _tokenize_ai_screen_sql(sql: str) -> list[tuple[str, str]]:
         if ch.isspace():
             i += 1
             continue
-        if ch == ";" or ch == "#":
-            raise ValueError("SQL 包含禁止的关键字、注释或多语句")
+        if ch in (";", "#", "@"):
+            raise ValueError("SQL 包含禁止的关键字、变量、注释或多语句")
         if ch == "-" and i + 1 < n and sql[i + 1] == "-":
             raise ValueError("SQL 包含禁止的关键字、注释或多语句")
         if (ch == "/" and i + 1 < n and sql[i + 1] == "*") or (ch == "*" and i + 1 < n and sql[i + 1] == "/"):
@@ -3803,7 +3807,7 @@ def _tokenize_ai_screen_sql(sql: str) -> list[tuple[str, str]]:
             i += 1
             if not re.fullmatch(r"[A-Za-z0-9_]+", ident):
                 raise ValueError(f"非法的表或列标识符: {ident}")
-            tokens.append(("IDENT", ident.lower()))
+            tokens.append(("QIDENT", ident.lower()))
             continue
         if ch.isalpha() or ch == "_":
             start = i
@@ -3836,33 +3840,51 @@ def _validate_ai_screen_sql(raw_sql: str, *, max_limit: int = 50) -> str:
         if kind == "IDENT":
             if val in _AI_SCREEN_FORBIDDEN_WORDS:
                 raise ValueError("SQL 包含禁止的关键字、注释或多语句")
+            if val in _AI_SCREEN_FORBIDDEN_FUNCTIONS and (
+                val == "current_user"
+                or (idx + 1 < len(tokens) and tokens[idx + 1] == ("OP", "("))
+            ):
+                raise ValueError("SQL 包含禁止的系统信息函数")
             if val == "desc" and idx + 1 < len(tokens) and tokens[idx + 1] == ("IDENT", "table"):
                 raise ValueError("SQL 包含禁止的关键字、注释或多语句")
 
     referenced: set[str] = set()
     in_from_by_depth: dict[int, bool] = {}
+    paren_fn_by_depth: dict[int, str] = {}
     depth = 0
-    clause_terminators = frozenset({"where", "group", "having", "order", "limit", "window"})
+    # Only strictly reserved MySQL clause keywords end a FROM-list; never treat
+    # unreserved words (like `window`) or backtick QIDENT aliases as clause boundaries.
+    clause_terminators = frozenset({"where", "group", "having", "order", "limit"})
     i = 0
     total = len(tokens)
     while i < total:
         kind, val = tokens[i]
         if kind == "OP" and val == "(":
             depth += 1
+            if i > 0 and tokens[i - 1][0] == "IDENT":
+                paren_fn_by_depth[depth] = tokens[i - 1][1]
             i += 1
             continue
         if kind == "OP" and val == ")":
             in_from_by_depth.pop(depth, None)
+            paren_fn_by_depth.pop(depth, None)
             depth = max(0, depth - 1)
             i += 1
             continue
-        if kind == "IDENT" and val in clause_terminators:
+        if (
+            kind == "IDENT"
+            and val in clause_terminators
+            and (i == 0 or tokens[i - 1] not in {("IDENT", "as"), ("OP", ".")})
+        ):
             in_from_by_depth[depth] = False
             i += 1
             continue
         if kind == "OP" and val == "," and in_from_by_depth.get(depth):
             raise ValueError("禁止使用逗号联表（请使用显式 JOIN 白名单表）")
         if kind == "IDENT" and val in {"from", "join"}:
+            if val == "from" and paren_fn_by_depth.get(depth) in _AI_SCREEN_FROM_EXPR_FUNCTIONS:
+                i += 1
+                continue
             in_from_by_depth[depth] = True
             if i + 1 >= total:
                 raise ValueError("SQL 语法不完整")
@@ -3873,7 +3895,7 @@ def _validate_ai_screen_sql(raw_sql: str, *, max_limit: int = 50) -> str:
                     raise ValueError("禁止括号包裹非子查询表因子")
                 i += 1
                 continue
-            if nk != "IDENT":
+            if nk not in {"IDENT", "QIDENT"}:
                 raise ValueError("FROM/JOIN 后必须是合法白名单表名")
             if i + 2 < total and tokens[i + 2] == ("OP", "."):
                 sec = tokens[i + 3][1] if i + 3 < total else ""
@@ -3905,6 +3927,22 @@ def _validate_ai_screen_sql(raw_sql: str, *, max_limit: int = 50) -> str:
         actual = int(float(tokens[-1][1]))
         if actual > bounded_limit:
             sql = re.sub(r"\bLIMIT\s+\d+\s*,\s*\d+\s*$", f"LIMIT {bounded_limit}", sql, flags=re.IGNORECASE)
+    elif (
+        len(tokens) >= 4
+        and tokens[-4] == ("IDENT", "limit")
+        and tokens[-3][0] == "NUM"
+        and tokens[-2] == ("IDENT", "offset")
+        and tokens[-1][0] == "NUM"
+    ):
+        has_outer_limit = True
+        actual = int(float(tokens[-3][1]))
+        if actual > bounded_limit:
+            sql = re.sub(
+                r"\bLIMIT\s+\d+\s+OFFSET\s+(\d+)\s*$",
+                rf"LIMIT {bounded_limit} OFFSET \1",
+                sql,
+                flags=re.IGNORECASE,
+            )
     if not has_outer_limit:
         sql = f"{sql} LIMIT {bounded_limit}"
     return re.sub(r"^SELECT\b", "SELECT /*+ MAX_EXECUTION_TIME(10000) */", sql, count=1, flags=re.IGNORECASE)
@@ -5285,15 +5323,20 @@ def _stock_detail_display(result: dict, mode: str) -> dict:
 
 
 @router.get("/hot-data/stock-detail")
-def stock_detail(stock_code: str = Query()):
+def stock_detail(stock_code: str = Query(), force: bool = Query(default=False)):
     """个股详情：7大模块投资决策数据"""
     code = stock_code.strip().zfill(6)
+    force_refresh = force is True
     mode = _portfolio_market_mode()
     portfolio_context = _stock_detail_portfolio_context(code)
     cache_key = f"stock_detail_{code}_{mode}"
-    cached = _cache_get(
-        cache_key,
-        ttl_seconds=_trading_live_ttl_seconds(60, intraday_seconds=12),
+    cached = (
+        None
+        if force_refresh
+        else _cache_get(
+            cache_key,
+            ttl_seconds=_trading_live_ttl_seconds(60, intraday_seconds=12),
+        )
     )
     if cached is not None:
         result = _stock_detail_staleness(
@@ -5341,6 +5384,8 @@ def stock_detail(stock_code: str = Query()):
             trade_date=trade_date,
             analysis_snapshot=analysis_snapshot,
             prefer_snapshot=True,
+            mode=mode,
+            force=force_refresh,
         )
         analysis_trade_date = ""
         if isinstance(ai_analysis, dict):
@@ -6245,6 +6290,8 @@ def _generate_ai_analysis(
     trade_date: str = "",
     analysis_snapshot: dict | None = None,
     prefer_snapshot: bool = False,
+    mode: str = "",
+    force: bool = False,
 ):
     """调用本机 Antigravity (Gemini Hydrogen) / DeepSeek 生成 AI 投资分析"""
     try:
@@ -6277,19 +6324,22 @@ def _generate_ai_analysis(
                 fallback_reason="已命中当日新鲜 AI 分析快照，秒级返回。",
             )
 
-        # Dedicated AI-analysis cache decouples live 12s quote refreshes from 25-40s LLM calls (prevents semaphore exhaustion).
+        # Dedicated AI-analysis cache decouples live 12s quote refreshes from 25-40s LLM calls,
+        # keyed by mode so intraday analysis never lingers as post-close conclusion.
         hold_sig = (
             f"{int(holding.get('shares') or 0)}@{round(float(holding.get('cost_price') or 0), 2)}"
             if (holding and int(holding.get("shares") or 0) > 0)
             else "0"
         )
-        ai_cache_key = f"stock_detail_ai:{str(code).zfill(6)}:{str(trade_date or '')[:10]}:{hold_sig}"
-        cached_ai = _cache_get(
-            ai_cache_key,
-            ttl_seconds=_trading_live_ttl_seconds(43200, intraday_seconds=1500),
-        )
-        if isinstance(cached_ai, dict) and str(cached_ai.get("conclusion") or "").strip():
-            return dict(cached_ai)
+        mode_key = str(mode or _portfolio_market_mode()).strip() or "post_close"
+        ai_cache_key = f"stock_detail_ai:{str(code).zfill(6)}:{str(trade_date or '')[:10]}:{mode_key}:{hold_sig}"
+        if not force:
+            cached_ai = _cache_get(
+                ai_cache_key,
+                ttl_seconds=_trading_live_ttl_seconds(43200, intraday_seconds=1500),
+            )
+            if isinstance(cached_ai, dict) and str(cached_ai.get("conclusion") or "").strip():
+                return dict(cached_ai)
 
         # 构建摘要给AI
         summary_parts = []
@@ -6382,10 +6432,13 @@ def _generate_ai_analysis(
 ### 风险提示
 [列出2-3个具体风险点，要具体不要泛泛而谈]"""
 
+        # Local Antigravity first (without remote DeepSeek inside ai_copilot so DeepSeek is attempted at most once).
         content = ""
         ai_src = "antigravity"
         try:
-            content, ai_src, _mdl = generate_local_llm_text(prompt, timeout_sec=40)
+            content, ai_src, _mdl = generate_local_llm_text(
+                prompt, timeout_sec=40, allow_remote_fallback=False
+            )
         except Exception:
             if not api_key:
                 raise
@@ -10753,11 +10806,16 @@ def _portfolio_last_trade_date(on_or_before: date | None = None) -> str:
     return d_str
 
 
+def _now_shanghai_naive():
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+    return _dt.now(_tz(_td(hours=8))).replace(tzinfo=None)
+
+
 def _portfolio_market_mode(now=None) -> str:
     """intraday=盘中用现价；post_close=盘后用收盘价"""
-    from datetime import datetime as _dt, time as _time, timedelta as _td, timezone as _tz
+    from datetime import time as _time
 
-    now = now or _dt.now(_tz(_td(hours=8))).replace(tzinfo=None)
+    now = now or _now_shanghai_naive()
     d = now.date()
     t = now.time()
     if not _portfolio_is_trading_day(d):
@@ -10769,9 +10827,9 @@ def _portfolio_market_mode(now=None) -> str:
 
 def _portfolio_close_trade_date(now=None) -> str:
     """盘后分析应对齐的交易日（收盘 bar 的 trade_date）。"""
-    from datetime import datetime as _dt, time as _time, timedelta as _td, timezone as _tz
+    from datetime import time as _time, timedelta as _td
 
-    now = now or _dt.now(_tz(_td(hours=8))).replace(tzinfo=None)
+    now = now or _now_shanghai_naive()
     d = now.date()
     t = now.time()
     if _portfolio_is_trading_day(d) and t >= _time(15, 0):
@@ -10809,9 +10867,7 @@ def _portfolio_kline_bar(code: str, trade_date: str, klines: list | None = None)
 
 def _portfolio_resolve_quote(code: str, klines: list | None) -> dict:
     """按交易时段选择：盘中现价 / 盘后（或休市）最近有效交易日收盘价。"""
-    from datetime import datetime as _dt
-
-    now = _dt.now()
+    now = _now_shanghai_naive()
     mode = _portfolio_market_mode(now)
     klines = klines or []
 
@@ -11332,6 +11388,7 @@ def portfolio_analyze(stock_code: str):
             trade_date=trade_date,
             analysis_snapshot=analysis_snapshot,
             prefer_snapshot=True,
+            mode=mode,
         )
 
         # 构建返回

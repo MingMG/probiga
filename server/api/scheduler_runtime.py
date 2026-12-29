@@ -479,6 +479,8 @@ NON_TRADING_DAY_SKIP_TYPES = {
     "concept_ths_current",
     "concept_ths_kline",
     "concept_ths_minute",
+    "daily_data_closeout_repair",
+    "daily_data_closeout_verify",
     "daily_review",
     "daily_pool",
     "evening_review",
@@ -1919,8 +1921,9 @@ def _release_history_evidence_valid(row: dict, build_sha: str) -> bool:
         expected_target = str(
             row.get("_release_expected_target_date") or ""
         ).strip()
+        explicit_release_target = str(evidence.get("release_target_date") or "").strip()
         evidence_target = str(
-            evidence.get("release_target_date") or evidence.get("target_trade_date") or ""
+            explicit_release_target or evidence.get("target_trade_date") or ""
         ).strip()
         try:
             parsed_expected = date.fromisoformat(expected_target)
@@ -1933,6 +1936,25 @@ def _release_history_evidence_valid(row: dict, build_sha: str) -> bool:
             or evidence_target != expected_target
         ):
             return False
+        if not explicit_release_target:
+            # Falling back to target_trade_date on closed/snapshot tasks must not accept an
+            # intraday manual run started before the authoritative ready cutoff on expected_target.
+            started_dt = _coerce_datetime(
+                evidence.get("started_at") or row.get("_release_terminal_run_at")
+            )
+            task_type_chk = str(row.get("task_type") or "").strip()
+            ready_cutoff = None
+            if task_type_chk in RELEASE_CATCHUP_RUN_DATE_SNAPSHOT_TASK_TYPES:
+                ready_cutoff = RELEASE_CATCHUP_CURRENT_SNAPSHOT_READY_TIMES.get(task_type_chk)
+            elif task_type_chk in RELEASE_CATCHUP_CLOSED_TARGET_TASK_TYPES:
+                ready_cutoff = release_catchup_closed_ready_time(task_type_chk)
+            if (
+                started_dt is not None
+                and ready_cutoff is not None
+                and started_dt.date() == parsed_expected
+                and started_dt.time() < ready_cutoff
+            ):
+                return False
     evidence_task_id = evidence.get("task_id")
     evidence_exit_code = evidence.get("exit_code")
     terminal_exit_code = row.get("_release_terminal_exit_code")
@@ -5953,17 +5975,17 @@ def _cleanup_stale_running_tasks(engine) -> int:
                 with engine.connect() as _lconn:
                     _hrow = _lconn.execute(
                         text(
-                            "SELECT host_name, output FROM st_scheduled_task_history "
+                            "SELECT run_uid, task_id, task_name, task_type, run_at, "
+                            "host_name, scheduler_instance_id, build_sha, trigger_source, output "
+                            "FROM st_scheduled_task_history "
                             "WHERE task_id=:tid AND status='running' ORDER BY id DESC LIMIT 1"
                         ),
                         {"tid": task_id},
                     ).mappings().first()
-                    if (
-                        _hrow
-                        and str(_hrow.get("host_name") or "").strip() == gethostname()
-                        and read_task_owner_lease(_hrow) is not None
-                    ):
-                        waiting_lease = True
+                    if _hrow and str(_hrow.get("host_name") or "").strip() == gethostname():
+                        _lease = read_task_owner_lease(dict(_hrow))
+                        if _lease is not None and _coerce_datetime(_lease.get("lease_until")) is not None:
+                            waiting_lease = _coerce_datetime(_lease.get("lease_until")) >= now
             except Exception:
                 waiting_lease = False
             if waiting_lease:
@@ -7901,13 +7923,15 @@ class _WindowsSchedulerLease:
     })
 
     @staticmethod
+    def _is_colocated_transient_reason(reason: str) -> bool:
+        prefix = "scheduler_lease_activation_unavailable:"
+        return reason.startswith(prefix) and _is_transient_colocated_activation_reason(reason[len(prefix):])
+
+    @staticmethod
     def _is_retryable_reason(reason: str) -> bool:
         if reason in _WindowsSchedulerLease.RETRYABLE_CYCLE_REASONS:
             return True
-        prefix = "scheduler_lease_activation_unavailable:"
-        if reason.startswith(prefix):
-            return _is_transient_colocated_activation_reason(reason[len(prefix):])
-        return False
+        return _WindowsSchedulerLease._is_colocated_transient_reason(reason)
 
     def __init__(self, stop_event: threading.Event):
         self.stop_event = stop_event
@@ -8301,7 +8325,8 @@ class _WindowsSchedulerLease:
         while not self.done.wait(self.interval_seconds):
             if self.stop_event.is_set():
                 return
-            for attempt in range(self.MAX_ATTEMPTS):
+            attempt = 0
+            while True:
                 try:
                     self._cycle()
                     break
@@ -8309,23 +8334,33 @@ class _WindowsSchedulerLease:
                     if self.stop_event.is_set() or self.done.is_set():
                         return
                     reason = str(exc)
+                    colocated_transient = self._is_colocated_transient_reason(reason)
+                    attempt += 1
                     # Renewal is paced against the window the last successful
                     # renew actually granted (2 * poll_seconds), not against the
                     # budget of this one attempt, and authorized() keeps new
-                    # dispatch gated on that same window.  Treating a slow cycle
-                    # as ownership loss drained the scheduler and killed its
-                    # in-flight jobs while the DB lease still named this process.
-                    if (not self._is_retryable_reason(reason)
-                            or attempt + 1 == self.MAX_ATTEMPTS
-                            or time.monotonic() >= self.authorized_until):
+                    # dispatch gated on that same window.  Co-located primary/web
+                    # restarts can take 15-40s, so retry them across the remaining
+                    # authorized_until window rather than exhausting 4x1s in 3.2s.
+                    if (
+                        not self._is_retryable_reason(reason)
+                        or (not colocated_transient and attempt >= self.MAX_ATTEMPTS)
+                        or time.monotonic() >= self.authorized_until
+                    ):
                         self._lose(reason)
                         return
                     self.verified.clear()
-                    if self.done.wait(min(1.0, self.interval_seconds)) or self.stop_event.is_set():
+                    wait_s = min(5.0, self.interval_seconds) if colocated_transient else min(1.0, self.interval_seconds)
+                    remaining = self.authorized_until - time.monotonic()
+                    if remaining <= 0:
+                        self._lose(reason)
+                        return
+                    if self.done.wait(min(wait_s, remaining)) or self.stop_event.is_set():
                         return
                 except Exception as exc:
                     self.verified.clear()
-                    if (attempt + 1 == self.MAX_ATTEMPTS
+                    attempt += 1
+                    if (attempt >= self.MAX_ATTEMPTS
                             or time.monotonic() >= self.authorized_until):
                         self._lose(f"scheduler_lease_transport_failed:{type(exc).__name__}")
                         return
@@ -8355,7 +8390,8 @@ class _WindowsSchedulerLease:
                     raise SchedulerOwnerLeaseLost(
                         "scheduler_lease_startup_owner_deadline_exceeded"
                     ) from exc
-                raise
+                if not self._is_retryable_reason(str(exc)):
+                    raise
             remaining = startup_deadline - time.monotonic()
             if remaining <= 0:
                 raise SchedulerOwnerLeaseLost("scheduler_lease_startup_owner_deadline_exceeded")

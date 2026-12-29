@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -86,8 +87,19 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _resolve_checkpoint_root(raw: Path) -> Path:
+    if os.name == "nt":
+        posix = str(raw).replace("\\", "/")
+        prefix = "/var/lib/probiga/"
+        if posix.startswith(prefix):
+            base = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "ProBigA" / "server-runtime"
+            return base / Path(posix[len(prefix):])
+    return raw
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    resolved_root = _resolve_checkpoint_root(args.checkpoint_root)
 
     def progress(payload: dict) -> None:
         if args.json:
@@ -96,7 +108,7 @@ def main(argv: list[str] | None = None) -> int:
     outcome = run_bounded_intelligence_job(
         _risk_worker,
         {
-            "checkpoint_root": str(args.checkpoint_root),
+            "checkpoint_root": str(resolved_root),
             "lookback_days": args.lookback_days,
             "deadline_minutes": args.deadline_minutes,
             "batch_size": args.batch_size,

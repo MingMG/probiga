@@ -824,11 +824,13 @@ class CninfoMarketAnnouncementProvider:
             for row in body.get("stockList") or []:
                 if not isinstance(row, Mapping):
                     continue
-                c = str(row.get("code") or "").strip().zfill(6)
+                raw_c = str(row.get("code") or "").strip()
                 o = str(row.get("orgId") or "").strip()
-                if c and o:
-                    refreshed_orgs[c] = o
-            check_codes = set(self._requested_catalog_codes) | set(self._fetched_codes)
+                if len(raw_c) == 6 and raw_c.isdigit() and o:
+                    refreshed_orgs[raw_c] = o
+            with self._fetched_lock:
+                fetched_snapshot = set(self._fetched_codes)
+            check_codes = set(self._requested_catalog_codes) | fetched_snapshot
             if not check_codes:
                 check_codes = set(self._master_by_code)
             for c in check_codes:

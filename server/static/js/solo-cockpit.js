@@ -76,7 +76,6 @@
     function renderLiveBrokerCard(st, box, rootEl) {
         if (!st || !box) return;
         var on = !!st.live_switch_enabled;
-        var execMode = st.execution_mode === 'FULL_AUTO' ? 'FULL_AUTO' : 'SEMI_AUTO';
         var rl = st.risk_limits || {}, acc = st.account || {}, orders = st.orders_today || [];
         var switchBtnStyle = on
             ? 'padding:7px 14px;border:none;border-radius:8px;background:#dc2626;color:#fff;font-weight:700;cursor:pointer;font-size:12.5px'
@@ -683,8 +682,9 @@
                 String(sr.ai_diagnosis || '点击右上角立即触发今日 AI 深度自我复盘').split(/\n+/).filter(function (l) { return l.trim(); }).map(function (ln) {
                     return '<div style="margin-bottom:2px">' + esc(ln) + '</div>';
                 }).join('') + '</div>' +
+                '<div id="scSelfReviewDefects">' +
                 (defects.length ? '<div style="margin-top:6px;padding:6px 8px;border-radius:6px;background:#fef2f2;border:1px solid #fecaca;font-size:11.5px;color:#991b1b">🚨 系统暗病清单：' + defects.map(function (df) { return esc(df.area + '：' + df.detail); }).join(' ｜ ') + '</div>' : '') +
-                '</div></section>';
+                '</div></div></section>';
         }
 
         // Clean Collapsible Ops & Broker Drawer (keeps main screen 100% clutter-free!)
@@ -765,11 +765,19 @@
                         metaEl.textContent = '🪞 每日 AI 自动打脸复盘（' + (srDoc.trade_date || currentTradeDate || '') + ' · ' + (srDoc.ai_model || 'rule-synthesis') + '）';
                     }
                     var sumEl = container.querySelector('#scSelfReviewSummary');
+                    var dfList = (srDoc && (srDoc.health_defects || srDoc.defects)) || [];
                     if (sumEl && srDoc) {
-                        var dfN = (srDoc.defects || []).length;
+                        var dfN = dfList.length;
                         var msN = (srDoc.missed_opportunities || []).length;
                         var esN = (srDoc.sold_too_early || []).length;
                         sumEl.textContent = (dfN ? ('🚨 发现 ' + dfN + ' 项暗病') : '✅ 今日数据链路体检正常') + (msN ? ' · ⚠️ 踏空样本' : '') + (esN ? (' · 卖飞 ' + esN + ' 笔') : '');
+                    }
+                    var defEl = container.querySelector('#scSelfReviewDefects');
+                    if (defEl && srDoc) {
+                        defEl.innerHTML = dfList.length
+                            ? ('<div style="margin-top:6px;padding:6px 8px;border-radius:6px;background:#fef2f2;border:1px solid #fecaca;font-size:11.5px;color:#991b1b">🚨 系统暗病清单：' +
+                                dfList.map(function (df) { return esc((df.area || '') + '：' + (df.detail || '')); }).join(' ｜ ') + '</div>')
+                            : '';
                     }
                     var body = container.querySelector('#scSelfReviewBody');
                     if (body && srDoc && srDoc.ai_diagnosis) {

@@ -1005,6 +1005,9 @@ def check_intraday_foundation(engine: Engine, trade_date: str) -> CheckResult:
     snapshot_date_ok = snapshot_date == intraday_date
     if not snapshot_date_ok and (snapshot_non_trading_snapshot or pre_first_intraday_sweep):
         snapshot_date_ok = True
+    # QMT realtime runs with --no-archive-snapshot; once sm_stock_current already covers
+    # the target day (>=70%), the legacy sm_rt_quote_snapshot archive is optional.
+    snapshot_optional_ok = current_date_ok and current_coverage >= 0.70
 
     ready = (
         expected_stocks > 0
@@ -1012,8 +1015,7 @@ def check_intraday_foundation(engine: Engine, trade_date: str) -> CheckResult:
         and minute_coverage >= 0.70
         and current_date_ok
         and current_coverage >= 0.70
-        and snapshot_date_ok
-        and (snapshot_coverage >= 0.70 or pre_first_intraday_sweep)
+        and (snapshot_optional_ok or (snapshot_date_ok and (snapshot_coverage >= 0.70 or pre_first_intraday_sweep)))
         and flow_min_date_ok
         and flow_min_coverage >= 0.50
     )
