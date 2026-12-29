@@ -64,6 +64,7 @@ def generate_local_llm_text(
     system_instruction: str = "",
     model: str | None = None,
     timeout_sec: int = 35,
+    max_tokens: int = 1200,
 ) -> tuple[str, str, str]:
     """Call local Antigravity CLI (`agy --print`) -> Gemini API -> DeepSeek; returns `(text, source, model)`."""
     import os
@@ -83,7 +84,8 @@ def generate_local_llm_text(
     agy_bin = None if os.environ.get("PROBIGA_DISABLE_LOCAL_AGY", "").strip().lower() in {"1", "true", "yes"} else _resolve_agy_binary()
     if agy_bin:
         agy_model = (model or os.environ.get("PROBIGA_AGY_COPILOT_MODEL") or _DEFAULT_AGY_MODEL).strip()
-        acquired = _AGY_SEMAPHORE.acquire(timeout=25.0)
+        sem_wait = min(25.0, max(5.0, float(timeout_sec)))
+        acquired = _AGY_SEMAPHORE.acquire(timeout=sem_wait)
         if not acquired:
             errors.append("AGY:BusySemaphore")
         else:
@@ -118,14 +120,15 @@ def generate_local_llm_text(
             finally:
                 _AGY_SEMAPHORE.release()
 
-    # 2. Direct Gemini API SDK (when configured & reachable)
+    # 2. Direct Gemini API SDK (when configured & reachable; _allow_local_agy=False breaks mutual recursion)
     if is_gemini_configured():
         try:
             res = generate_text(
                 prompt,
                 system_instruction=system_instruction or None,
                 store=False,
-                timeout_seconds=12,
+                timeout_seconds=max(12, int(timeout_sec)),
+                _allow_local_agy=False,
             )
             txt = str(res.get("text") or "").strip()
             if txt:
@@ -136,7 +139,12 @@ def generate_local_llm_text(
     # 3. DeepSeek OpenAI-compatible API
     if os.environ.get("DEEPSEEK_API_KEY", "").strip():
         try:
-            txt, ds_model = _call_deepseek_chat(prompt, system_instruction=system_instruction, timeout_sec=12.0)
+            txt, ds_model = _call_deepseek_chat(
+                prompt,
+                system_instruction=system_instruction,
+                timeout_sec=max(12.0, float(timeout_sec)),
+                max_tokens=max_tokens,
+            )
             return txt, "deepseek", ds_model
         except Exception as exc:
             code = getattr(exc, "code", None)
@@ -231,11 +239,11 @@ def _compact_context(cockpit: Mapping[str, Any]) -> tuple[dict[str, Any], str, b
                 "est_amt_yi": (pulse.get("metrics") or {}).get("est_full_day_amount_yi"),
                 "vs_prev_pct": (pulse.get("metrics") or {}).get("amount_vs_prev_pct"),
                 "top_sectors": [
-                    f"{s.get('name')}({s.get('return_pct'):+.1f}%/{s.get('breadth_pct'):.0f}%红)"
+                    f"{s.get('name')}({float(s.get('return_pct') or 0.0):+.1f}%/{float(s.get('breadth_pct') or 0.0):.0f}%红)"
                     for s in (pulse.get("top_sectors") or [])[:3]
                 ],
                 "benchmarks": [
-                    f"{b.get('name')}({b.get('change_pct'):+.2f}%)"
+                    f"{b.get('name')}({float(b.get('change_pct') or 0.0):+.2f}%)"
                     for b in (pulse.get("benchmarks") or [])[:4]
                 ],
             }
@@ -307,7 +315,13 @@ def _deterministic_brief(ctx: Mapping[str, Any]) -> str:
     return "\n".join((line1, line2, line3, line4))
 
 
-def _call_deepseek_chat(prompt: str, *, system_instruction: str = "", timeout_sec: float = 12.0) -> tuple[str, str]:
+def _call_deepseek_chat(
+    prompt: str,
+    *,
+    system_instruction: str = "",
+    timeout_sec: float = 12.0,
+    max_tokens: int = 1200,
+) -> tuple[str, str]:
     import os
     import urllib.request
 
@@ -321,7 +335,7 @@ def _call_deepseek_chat(prompt: str, *, system_instruction: str = "", timeout_se
                 {"role": "system", "content": system_instruction or _SYSTEM_PROMPT},
                 {"role": "user", "content": prompt},
             ],
-            "max_tokens": 420,
+            "max_tokens": max(256, int(max_tokens)),
             "temperature": 0.25,
         },
         ensure_ascii=False,

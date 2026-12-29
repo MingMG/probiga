@@ -265,6 +265,7 @@ EARLY_BRIEFING_CRON_CATCHUP_WINDOW_SECONDS = int(
 CRITICAL_CRON_CATCHUP_TASK_TYPES = {"analysis_fast", "qmt_local_history_2024"}
 CRITICAL_CRON_CATCHUP_TASK_TYPES.add("trading_v3_research_pool")
 CRITICAL_CRON_CATCHUP_TASK_TYPES.add("strategy_external_overlay")
+CRITICAL_CRON_CATCHUP_TASK_TYPES.add("strategy_external_market_evening")
 _FROZEN_SOURCE_STAGE_TYPES = frozenset({PREMARKET_ANNOUNCEMENT_TASK_TYPE, PREMARKET_EXTERNAL_TASK_TYPE})
 _FROZEN_SCHEDULED_TASK_TYPES = _FROZEN_SOURCE_STAGE_TYPES | {PREMARKET_POOL_TASK}
 CRITICAL_CRON_CATCHUP_TASK_TYPES.update(_FROZEN_SOURCE_STAGE_TYPES)
@@ -772,6 +773,8 @@ ALERT_LANE_TASK_TYPES = {
 # report, while report generation must not delay intraday safety checks.
 USER_DELIVERY_LANE_TASK_TYPES = {
     FINAL_POOL_WECOM_DELIVERY_TASK_TYPE,
+    "strategy_external_market_snapshot",
+    "strategy_external_market_evening",
     "daily_data_closeout_repair",
     "daily_data_closeout_verify",
     "news_daily",
@@ -2153,6 +2156,8 @@ def _attach_release_catchup_history(engine, rows: list[dict]) -> bool:
 
 
 def _load_local_release_health(*, timeout_seconds: int = 5) -> dict:
+    from urllib.parse import urlparse
+
     health_url = str(os.environ.get("PROBIGA_LOCAL_HEALTH_URL") or "").strip()
     if not health_url:
         health_url = (
@@ -2160,9 +2165,13 @@ def _load_local_release_health(*, timeout_seconds: int = 5) -> dict:
             if os.name == "nt"
             else "http://127.0.0.1/api/health"
         )
+    headers = {"Accept": "application/json", "User-Agent": "probiga-scheduler/1"}
+    admin_token = str(os.environ.get("PROBIGA_ADMIN_TOKEN") or "").strip()
+    if admin_token and (urlparse(health_url).hostname or "").lower() in {"127.0.0.1", "localhost", "::1"}:
+        headers["X-ProBigA-Admin-Token"] = admin_token
     request = Request(
         health_url,
-        headers={"Accept": "application/json", "User-Agent": "probiga-scheduler/1"},
+        headers=headers,
         method="GET",
     )
     with urlopen(request, timeout=max(1, int(timeout_seconds))) as response:
@@ -11523,7 +11532,14 @@ def _retry_pending_terminal_writes(engine) -> None:
             if failed is not None:
                 intent = json.loads(failed)
             _terminal_validate_observation(intent, uid)
-            pending.setdefault(uid, dict(intent["outcome"], _durable=True))
+            pending.setdefault(
+                uid,
+                dict(
+                    intent["outcome"],
+                    _durable=True,
+                    _task_id=(intent.get("identity") or {}).get("task_id"),
+                ),
+            )
             if len(pending) >= 8:
                 break
     except Exception:
@@ -11531,15 +11547,22 @@ def _retry_pending_terminal_writes(engine) -> None:
     pending = [(uid, values) for uid, values in pending.items()
                if uid not in active_runs or uid in exited][:8]
     for run_uid, values in pending:
+        expired_task_id: int | None = None
+        if values.get("_task_id") is not None:
+            try:
+                expired_task_id = int(values["_task_id"])
+            except (TypeError, ValueError):
+                expired_task_id = None
         pending_exit = values.get("_formal_analysis_pending_exit")
         if pending_exit is not None:
-            proc, stop_stage_lease, start_t, task_id = pending_exit
+            proc, stop_stage_lease, start_t, exit_task_id = pending_exit
+            expired_task_id = int(exit_task_id)
             if proc.poll() is None:
                 continue
             stdout, stderr = _drain_exited_formal_analysis_child(proc)
             stop_stage_lease()
-            stopped = _task_stop_requested(task_id)
-            message = _task_stop_message(task_id) if stopped else values["output"]
+            stopped = _task_stop_requested(exit_task_id)
+            message = _task_stop_message(exit_task_id) if stopped else values["output"]
             values = {
                 **{key: value for key, value in values.items() if key != "_formal_analysis_pending_exit"},
                 "status": "stopped" if stopped else "timeout",
@@ -11548,8 +11571,8 @@ def _retry_pending_terminal_writes(engine) -> None:
                 "output": message + "\n" + _redact_history_output(stdout + "\n---STDERR---\n" + stderr),
             }
             with _running_lock:
-                if _running_procs.get(task_id) is proc and _running_history_uids.get(task_id) == run_uid:
-                    _running_procs.pop(task_id, None)
+                if _running_procs.get(exit_task_id) is proc and _running_history_uids.get(exit_task_id) == run_uid:
+                    _running_procs.pop(exit_task_id, None)
                     _pending_terminal_writes[run_uid] = values
                 else:
                     continue
@@ -11557,7 +11580,7 @@ def _retry_pending_terminal_writes(engine) -> None:
         first_seen = _pending_terminal_first_seen.setdefault(run_uid, now)
         try:
             _task_history_finish(engine, run_uid,
-                **{key: value for key, value in values.items() if key != "_durable"})
+                **{key: value for key, value in values.items() if key not in {"_durable", "_task_id"}})
         except _TerminalPublicationRejected as exc:
             if task_type not in {"analysis_fast", "strategy_governance_daily"}:
                 raise
@@ -11591,18 +11614,19 @@ def _retry_pending_terminal_writes(engine) -> None:
             else:
                 last_pending_err = ""
             if run_uid in _terminal_worker_exited:
-                for task_id, uid in tuple(_running_history_uids.items()):
+                for active_tid, uid in tuple(_running_history_uids.items()):
                     if uid != run_uid:
                         continue
+                    expired_task_id = int(active_tid)
                     if retained is not None and (
                         not retained.get("_durable") or _owns_pending_pool_publication(
-                            task_type, task_id, run_uid
+                            task_type, active_tid, run_uid
                         )
                     ):
                         break
                     if task_type in {"analysis_fast", "strategy_governance_daily"}:
                         owner_to_stop = _task_owner_leases.get(run_uid)
-                    _release_task_registry(task_id, run_uid)
+                    _release_task_registry(active_tid, run_uid)
                     _terminal_worker_exited.discard(run_uid)
                     break
         if pending_expired:
@@ -11626,14 +11650,25 @@ def _retry_pending_terminal_writes(engine) -> None:
                         },
                     )
                     # Also clear st_scheduled_tasks.last_run_status so exclusive tasks are never permanently bricked
-                    conn.execute(
-                        text(
-                            "UPDATE st_scheduled_tasks "
-                            "SET last_run_status='failed', updated_at=:finished_at "
-                            "WHERE id=:task_id AND last_run_status='running'"
-                        ),
-                        {"finished_at": fin_ts, "task_id": int(task_id)},
-                    )
+                    if expired_task_id is not None:
+                        conn.execute(
+                            text(
+                                "UPDATE st_scheduled_tasks "
+                                "SET last_run_status='failed', updated_at=:finished_at "
+                                "WHERE id=:task_id AND last_run_status='running'"
+                            ),
+                            {"finished_at": fin_ts, "task_id": int(expired_task_id)},
+                        )
+                    else:
+                        conn.execute(
+                            text(
+                                "UPDATE st_scheduled_tasks "
+                                "SET last_run_status='failed', updated_at=:finished_at "
+                                "WHERE id=(SELECT task_id FROM st_scheduled_task_history WHERE run_uid=:run_uid LIMIT 1) "
+                                "AND last_run_status='running'"
+                            ),
+                            {"finished_at": fin_ts, "run_uid": run_uid},
+                        )
             except Exception as expire_exc:
                 logger.warning("Failed to mark expired pending run %s failed: %s", run_uid, expire_exc)
         if owner_to_stop is not None:
@@ -12765,6 +12800,7 @@ def _check_and_run_tasks(mode: str = "embedded", stop_event: threading.Event | N
     root = Path(__file__).resolve().parents[2]
     startup_time = _now_shanghai_naive()
     poll_seconds = int(get_scheduler_runtime_config()["poll_seconds"])
+    consecutive_activation_failures = 0
     while not (stop_event and stop_event.is_set()):
         try:
             engine = get_engine()
@@ -12772,6 +12808,31 @@ def _check_and_run_tasks(mode: str = "embedded", stop_event: threading.Event | N
                 _qmt_windows_loop_activation_ready(engine, mode=mode)
             )
             if not loop_activation_ready:
+                is_colocated_qmt = (
+                    os.name == "nt"
+                    and str(os.environ.get("PROBIGA_CO_LOCATED_WINDOWS_QMT") or "").strip() == "1"
+                    and _scheduler_executor_role(mode) == SCHEDULER_OWNER_WINDOWS_QMT
+                )
+                reason_txt = str(loop_activation_reason or "")
+                is_transient_colocated = is_colocated_qmt and (
+                    reason_txt.startswith("active_health_unavailable:")
+                    or reason_txt.startswith("co_located_primary_check_failed:")
+                    or reason_txt in {
+                        "linux_active_lease_unavailable",
+                        "linux_activation_receipt_not_unique",
+                    }
+                )
+                if is_transient_colocated and consecutive_activation_failures < 3:
+                    consecutive_activation_failures += 1
+                    logger.warning(
+                        "Co-located QMT edge transient activation failure (%d/3); "
+                        "pausing new dispatches while keeping in-flight jobs alive: %s",
+                        consecutive_activation_failures,
+                        reason_txt,
+                    )
+                    if _wait_for_scheduler_poll(stop_event, poll_seconds):
+                        break
+                    continue
                 # A newer per-attempt hold immediately revokes every older
                 # grant for this SHA.  Exit before heartbeat, cleanup, history
                 # or dispatch writes; the Windows task wrapper/updater owns the
@@ -12782,6 +12843,7 @@ def _check_and_run_tasks(mode: str = "embedded", stop_event: threading.Event | N
                     loop_activation_reason,
                 )
                 break
+            consecutive_activation_failures = 0
             dispatch_authorized = mode != "standalone"
             heartbeat_detail: dict[str, object] = {}
             try:

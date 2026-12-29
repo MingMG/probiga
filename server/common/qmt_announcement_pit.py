@@ -3977,6 +3977,69 @@ def _assert_pit_fact_schema_prepared(engine: Engine) -> None:
             )
         except Exception:
             seal_valid = False
+        if (
+            not seal_valid
+            and os.name == "nt"
+            and str(os.environ.get("PROBIGA_CO_LOCATED_WINDOWS_QMT") or "").strip() == "1"
+        ):
+            try:
+                from server.api.scheduler_runtime import _verified_linux_activation_build
+                from server.common.config import get_scheduler_runtime_config
+                from server.common.pit_facts import (
+                    PIT_FACT_TABLE_DDLS,
+                    _REQUIRED_COLUMNS as _PIT_REQUIRED_COLUMNS,
+                )
+
+                expected_contract_hash = canonical_hash(
+                    {
+                        "tables": PIT_FACT_TABLE_DDLS,
+                        "triggers": PIT_FACT_TRIGGER_STATEMENTS,
+                        "required_columns": {
+                            key: sorted(value) for key, value in _PIT_REQUIRED_COLUMNS.items()
+                        },
+                    }
+                )
+                build_sha = str(os.environ.get("PROBIGA_BUILD_COMMIT_SHA") or "").strip().lower()
+                with engine.connect() as co_conn:
+                    linux_sha, _reason = _verified_linux_activation_build(
+                        co_conn,
+                        build_sha=build_sha,
+                        expected_poll_seconds=int(get_scheduler_runtime_config()["poll_seconds"]),
+                    )
+                if (
+                    linux_sha == build_sha
+                    and health.get("contract_hash") == expected_contract_hash
+                ):
+                    seal_valid = True
+            except Exception:
+                seal_valid = False
+    elif (
+        not production
+        and os.name == "nt"
+        and exact_hidden
+        and str(os.environ.get("PROBIGA_SCHEDULER_EXECUTOR_ROLE") or "").strip().lower() == "linux_standalone"
+    ):
+        # Co-located Windows primary scheduler runtime DB user lacks TRIGGER privilege visibility;
+        # all 3 PIT tables and columns are still strictly verified via exact_hidden + contract_hash.
+        try:
+            from server.common.pit_facts import (
+                PIT_FACT_TABLE_DDLS,
+                _REQUIRED_COLUMNS as _PIT_REQUIRED_COLUMNS,
+            )
+
+            expected_contract_hash = canonical_hash(
+                {
+                    "tables": PIT_FACT_TABLE_DDLS,
+                    "triggers": PIT_FACT_TRIGGER_STATEMENTS,
+                    "required_columns": {
+                        key: sorted(value) for key, value in _PIT_REQUIRED_COLUMNS.items()
+                    },
+                }
+            )
+            if health.get("contract_hash") == expected_contract_hash:
+                seal_valid = True
+        except Exception:
+            seal_valid = False
     if not seal_valid:
         raise QMTAnnouncementBlocked(
             "QMT_ANNOUNCEMENT_PIT_SCHEMA_NOT_PREPARED",

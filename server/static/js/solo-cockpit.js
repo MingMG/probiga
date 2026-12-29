@@ -487,10 +487,17 @@
                 '</section>';
         }
 
-        // Live AI Trading Copilot Card (Gemini 4 Hydrogen grounded synthesis)
-        var cpSrcTag = copilot.source === 'gemini'
-            ? badge('🧠 Gemini 4 实时研判 · ' + String(copilot.generated_at || '').slice(11, 16), 'safe')
-            : badge(copilot.refreshing_llm ? '⚡ 数据速判（Gemini 后台生成中…）' : '⚡ 数据速判 · ' + String(copilot.generated_at || '').slice(11, 16), 'neutral');
+        // Live AI Trading Copilot Card (Antigravity / Gemini / DeepSeek grounded synthesis)
+        var _cpBadgeHtml = function (cp) {
+            var src = String((cp && cp.source) || '').toLowerCase();
+            var tm = String((cp && cp.generated_at) || '').slice(11, 16);
+            if (src === 'antigravity' || src === 'gemini' || src === 'deepseek') {
+                var lbl = src === 'antigravity' ? 'Antigravity AI 实时研判' : (src === 'deepseek' ? 'DeepSeek 实时研判' : 'Gemini 4 实时研判');
+                return badge('🧠 ' + lbl + (tm ? ' · ' + tm : ''), 'safe');
+            }
+            return badge((cp && cp.refreshing_llm) ? '⚡ 数据速判（AI 后台生成中…）' : ('⚡ 数据速判' + (tm ? ' · ' + tm : '')), 'neutral');
+        };
+        var cpSrcTag = '<span id="scAiCopilotBadge">' + _cpBadgeHtml(copilot) + '</span>';
         var cpLines = String(copilot.text || '').split(/\n+/).filter(function (l) { return l.trim(); });
         html += '<section id="scAiCopilotCard" style="' + cardStyle + ';border-left:4px solid #2563eb;background:linear-gradient(90deg,#f8fbff,#ffffff);padding:13px 16px">' +
             '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:7px">' +
@@ -746,6 +753,10 @@
                     cpBtn.disabled = false;
                     cpBtn.textContent = '🔄 刷新 AI 研判';
                     var doc = d && d.ai_copilot;
+                    var badgeEl = container.querySelector('#scAiCopilotBadge');
+                    if (badgeEl && doc) {
+                        badgeEl.innerHTML = _cpBadgeHtml(doc);
+                    }
                     var body = container.querySelector('#scAiCopilotBody');
                     if (body && doc && doc.text) {
                         body.innerHTML = String(doc.text).split(/\n+/).filter(function (l) { return l.trim(); }).map(function (ln) {

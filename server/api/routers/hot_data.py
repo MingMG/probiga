@@ -3820,16 +3820,21 @@ def ai_screen(
     if not api_key and not is_local_agy_available():
         return {"data": [], "total": 0, "error": "未配置本地 AI 或 DeepSeek API Key"}
 
-    td = _latest_date_inline("sm_stock_kline")
-    TOP = top
-
     import httpx, re as _re
+
+    latest_td = _latest_date_inline("sm_stock_kline")
+    req_td = str(trade_date or "").strip()[:10]
+    if req_td and _re.fullmatch(r"\d{4}-\d{2}-\d{2}", req_td) and (not latest_td or req_td <= latest_td):
+        td = _latest_date_not_after("sm_stock_kline", req_td) or latest_td
+    else:
+        td = latest_td
+    TOP = top
 
     _SCHEMA_PROMPT = """你是MySQL 5.7专家。生成SQL必须完全用标准MySQL 5.7语法。
 
 【数据库表】
-sm_stock_kline: stock_code short_name trade_date open close high low volume amount change_pct turnover_ratio k_type
-  用途: 个股日K线(k_type=1)+技术指标计算
+sm_stock_kline: stock_code short_name trade_date open close high low volume amount change_pct turnover_ratio k_type adjust_type
+  用途: 个股日K线(必须加 k_type=1 AND adjust_type=0 避免前/后复权重复行)+技术指标计算
 sm_stock_capital_flow_daily: stock_code trade_date main_net_inflow lg_net_inflow mid_net_inflow sm_net_inflow
   用途: 个股日度资金流向(主力/大单/中单/小单)
 si_concept_constituent_ths: stock_code short_name query_key query_type
@@ -3841,38 +3846,36 @@ si_all_code: stock_code short_name
   用途: 全量代码表
 
 【技术指标 MySQL 5.7 兼容公式】
-MA5: (SELECT AVG(k2.close) FROM sm_stock_kline k2 WHERE k2.stock_code=k.stock_code AND k2.k_type=1 AND k2.trade_date<=k.trade_date AND k2.trade_date>=DATE_SUB(k.trade_date,INTERVAL 4 DAY))
+MA5: (SELECT AVG(k2.close) FROM sm_stock_kline k2 WHERE k2.stock_code=k.stock_code AND k2.k_type=1 AND k2.adjust_type=0 AND k2.trade_date<=k.trade_date AND k2.trade_date>=DATE_SUB(k.trade_date,INTERVAL 4 DAY))
 MA10: 把INTERVAL 4 DAY改成INTERVAL 9 DAY
 MA20: 把INTERVAL 4 DAY改成INTERVAL 19 DAY
 MA60: 把INTERVAL 4 DAY改成INTERVAL 59 DAY
 
 "近N天站在MA5上方": 窗口用INTERVAL (N+5) DAY覆盖周末。统计每天close>MA5的天数。
-(SELECT COUNT(*) FROM sm_stock_kline kd WHERE kd.stock_code=k.stock_code AND kd.k_type=1 AND kd.trade_date<=k.trade_date AND kd.trade_date>=DATE_SUB(k.trade_date,INTERVAL {N_DAYS} DAY) AND kd.close > (SELECT AVG(kp.close) FROM sm_stock_kline kp WHERE kp.stock_code=kd.stock_code AND kp.k_type=1 AND kp.trade_date<=kd.trade_date AND kp.trade_date>=DATE_SUB(kd.trade_date,INTERVAL 4 DAY))) AS above_days
+(SELECT COUNT(*) FROM sm_stock_kline kd WHERE kd.stock_code=k.stock_code AND kd.k_type=1 AND kd.adjust_type=0 AND kd.trade_date<=k.trade_date AND kd.trade_date>=DATE_SUB(k.trade_date,INTERVAL {N_DAYS} DAY) AND kd.close > (SELECT AVG(kp.close) FROM sm_stock_kline kp WHERE kp.stock_code=kd.stock_code AND kp.k_type=1 AND kp.adjust_type=0 AND kp.trade_date<=kd.trade_date AND kp.trade_date>=DATE_SUB(kd.trade_date,INTERVAL 4 DAY))) AS above_days
 N=10时 N_DAYS=15, N=5时 N_DAYS=9, N=20时 N_DAYS=28
 
 "近N天站在MA5上方/下方": HAVING above_days >= N（无结果时用>=N-2）
-"MACD金叉": DIF上穿DEA → 当日DIF>DEA 且 前一日DIF<=DEA
-  子查询DIF: (SELECT AVG(k2.close)*12/13 - AVG(k3.close)*... 太复杂，改用:
-  EXISTS(SELECT 1 FROM sm_stock_kline kp WHERE kp.stock_code=k.stock_code AND kp.k_type=1 AND kp.trade_date=DATE_SUB(k.trade_date,INTERVAL 1 DAY) AND kp.change_pct > 0)
-  简化: MACD金叉→近期从跌转涨，用change_pct>=3 AND 前一日<=0近似
-"放量上涨": volume > (SELECT AVG(k2.volume) FROM sm_stock_kline k2 WHERE k2.stock_code=k.stock_code AND k2.k_type=1 AND k2.trade_date<k.trade_date AND k2.trade_date>=DATE_SUB(k.trade_date,INTERVAL 5 DAY)) * 1.5 AND k.change_pct > 0
-"突破前高": close > (SELECT MAX(k2.high) FROM sm_stock_kline k2 WHERE k2.stock_code=k.stock_code AND k2.k_type=1 AND k2.trade_date<k.trade_date AND k2.trade_date>=DATE_SUB(k.trade_date,INTERVAL 20 DAY))
+"MACD金叉": DIF上穿DEA → 当日DIF>DEA 且 前一交易日DIF<=DEA（注意周末/节假日无数据，严禁直接写 kp.trade_date=DATE_SUB(k.trade_date,INTERVAL 1 DAY)，必须用 kp.trade_date < k.trade_date ORDER BY kp.trade_date DESC LIMIT 1 找上一交易日）
+  简化: MACD金叉→近期从跌转涨，用 k.change_pct>=3 AND (SELECT kp.change_pct FROM sm_stock_kline kp WHERE kp.stock_code=k.stock_code AND kp.k_type=1 AND kp.adjust_type=0 AND kp.trade_date<k.trade_date ORDER BY kp.trade_date DESC LIMIT 1) <= 0 近似
+"放量上涨": volume > (SELECT AVG(k2.volume) FROM sm_stock_kline k2 WHERE k2.stock_code=k.stock_code AND k2.k_type=1 AND k2.adjust_type=0 AND k2.trade_date<k.trade_date AND k2.trade_date>=DATE_SUB(k.trade_date,INTERVAL 7 DAY)) * 1.5 AND k.change_pct > 0
+"突破前高": close > (SELECT MAX(k2.high) FROM sm_stock_kline k2 WHERE k2.stock_code=k.stock_code AND k2.k_type=1 AND k2.adjust_type=0 AND k2.trade_date<k.trade_date AND k2.trade_date>=DATE_SUB(k.trade_date,INTERVAL 20 DAY))
 "连续上涨": 要求change_pct>0 连续N天:
-(SELECT COUNT(*) FROM sm_stock_kline kd WHERE kd.stock_code=k.stock_code AND kd.k_type=1 AND kd.trade_date<=k.trade_date AND kd.trade_date>=DATE_SUB(k.trade_date,INTERVAL {UP_DAYS_WIN} DAY) AND kd.change_pct>0) AS up_days  HAVING up_days >= N
+(SELECT COUNT(*) FROM sm_stock_kline kd WHERE kd.stock_code=k.stock_code AND kd.k_type=1 AND kd.adjust_type=0 AND kd.trade_date<=k.trade_date AND kd.trade_date>=DATE_SUB(k.trade_date,INTERVAL {UP_DAYS_WIN} DAY) AND kd.change_pct>0) AS up_days  HAVING up_days >= N
 
 【概念子查询】(用户提概念/板块才用)
 概念筛选: EXISTS(SELECT 1 FROM si_concept_constituent_ths ct JOIN si_concept_code_ths cc ON ct.query_key=cc.index_code AND ct.query_type='index_code' WHERE ct.stock_code=k.stock_code AND cc.name LIKE '%关键词%')
 概念列表: (SELECT GROUP_CONCAT(DISTINCT cc.name SEPARATOR ',') FROM si_concept_constituent_ths ct JOIN si_concept_code_ths cc ON ct.query_key=cc.index_code AND ct.query_type='index_code' WHERE ct.stock_code=k.stock_code) AS concept_names
 
 【必须条件】
-k.k_type=1 AND k.trade_date=:d
+k.k_type=1 AND k.adjust_type=0 AND k.trade_date=:d
 k.stock_code REGEXP '^(0|60)' AND k.short_name NOT LIKE '%ST%'
 
 【输出格式】纯JSON:
 {{"sql":"SELECT ...", "reasons":{{"股票代码":"15字原因"}}}}
 
 用户需求: {query}
-当前最新交易日: {td}"""
+当前查询交易日: {td}"""
 
     def _call_deepseek(messages):
         content = ""
@@ -3885,6 +3888,7 @@ k.stock_code REGEXP '^(0|60)' AND k.short_name NOT LIKE '%ST%'
                 usr_txt,
                 system_instruction=sys_txt,
                 timeout_sec=45,
+                max_tokens=2048,
             )
         except Exception as local_exc:
             if not api_key:
@@ -5265,6 +5269,7 @@ def stock_detail(stock_code: str = Query()):
             ),
             "mode": mode,
             "data_mode_label": data_mode_label,
+            "trade_date": trade_date,
             "date": trade_date,
             "requested_trade_date": requested_trade_date,
             "quote_trade_date": quote_trade_date,
@@ -5848,6 +5853,15 @@ def _merge_ai_analysis_with_snapshot(
         result.setdefault("source", "deepseek")
         result.setdefault("analysis_date", trade_date or "")
         return result
+    snap_dt = str(analysis_snapshot.get("analysis_date") or "")[:10]
+    target_dt = str(trade_date or result.get("analysis_date") or "")[:10]
+    if target_dt and snap_dt and snap_dt != target_dt and str(result.get("conclusion") or "").strip():
+        # Never stamp stale-date snapshot action/scores onto today's live AI analysis
+        result.setdefault("source", "deepseek")
+        result["analysis_date"] = str(result.get("analysis_date") or target_dt)[:10]
+        result["snapshot_stale"] = True
+        result["snapshot_date"] = snap_dt
+        return result
     merged = dict(base)
     merged.update({k: v for k, v in result.items() if v is not None})
     merged["source"] = result.get("source") or "deepseek+snapshot"
@@ -5894,8 +5908,8 @@ def _load_stock_detail_payload(stock_code: str, mode: str | None = None, light: 
             {"c": code},
         )
         flow_td_rows = _read_sql(
-            "SELECT MAX(trade_date) AS d FROM sm_stock_capital_flow_daily WHERE trade_date <= :td",
-            {"td": td},
+            "SELECT MAX(trade_date) AS d FROM sm_stock_capital_flow_daily WHERE stock_code = :c AND trade_date <= :td",
+            {"c": code, "td": td},
         )
         flow_trade_date = str(flow_td_rows[0]["d"])[:10] if flow_td_rows and flow_td_rows[0].get("d") else td
         flow_rows = _read_sql(
@@ -5924,32 +5938,79 @@ def _load_stock_detail_payload(stock_code: str, mode: str | None = None, light: 
         snap_quote = market_rows[0] if market_rows else {}
         latest_kline = kline_rows[0] if kline_rows else {}
         kline_trade_date = str(latest_kline.get("trade_date") or "")[:10] if latest_kline else ""
-        # Prefer canonical daily kline whenever it is strictly newer than stale sm_stock_snapshot (or snapshot is absent).
-        use_kline_quote = bool(
-            latest_kline and (not snap_quote or (kline_trade_date and kline_trade_date > str(snapshot_trade_date or "")))
-        )
-        if use_kline_quote:
+        requested_td = td
+        effective_quote_status = ""
+        effective_quote_snapshot_at = ""
+        live_cur = None
+        if mode == "intraday":
+            intraday_today = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
+            requested_td = intraday_today
+            cur_rows = _read_sql(
+                "SELECT price, `change`, change_pct, volume, amount, snapshot_at, etl_sync_at "
+                "FROM sm_stock_current WHERE stock_code = :c LIMIT 1",
+                {"c": code},
+            )
+            if cur_rows and cur_rows[0].get("price") is not None and float(cur_rows[0].get("price") or 0) > 0:
+                cur_row = cur_rows[0]
+                cur_ts = str(cur_row.get("snapshot_at") or cur_row.get("etl_sync_at") or "")
+                if cur_ts[:10] == intraday_today:
+                    live_cur = cur_row
+                    effective_quote_snapshot_at = cur_ts
+        if live_cur is not None:
+            px_val = float(live_cur["price"])
+            chg_raw = live_cur.get("change")
+            pre_val = (
+                round(px_val - float(chg_raw), 4)
+                if chg_raw is not None
+                else (latest_kline.get("close") if latest_kline else snap_quote.get("close"))
+            )
+            same_day_snap = snap_quote if str(snapshot_trade_date or "")[:10] == requested_td else {}
             quote = {
-                "price": latest_kline.get("close"),
-                "close": latest_kline.get("close"),
-                "change_pct": latest_kline.get("change_pct"),
-                "open": latest_kline.get("open"),
-                "high": latest_kline.get("high"),
-                "low": latest_kline.get("low"),
-                "volume": latest_kline.get("volume"),
-                "amount": latest_kline.get("amount"),
-                "turnover_ratio": latest_kline.get("turnover_ratio"),
-                "pre_close": latest_kline.get("pre_close"),
-                "market_cap": None,
+                "price": px_val,
+                "close": px_val,
+                "change_pct": live_cur.get("change_pct"),
+                "open": same_day_snap.get("open"),
+                "high": same_day_snap.get("high"),
+                "low": same_day_snap.get("low"),
+                "volume": live_cur.get("volume"),
+                "amount": live_cur.get("amount"),
+                "turnover_ratio": same_day_snap.get("turnover_ratio"),
+                "pre_close": pre_val,
+                "market_cap": same_day_snap.get("market_cap"),
             }
-            effective_quote_date = kline_trade_date or td
-            effective_quote_source = "kline"
-            effective_detail_source = "kline_light"
+            effective_quote_date = requested_td
+            effective_quote_source = "current"
+            effective_detail_source = "intraday_light"
+            effective_quote_status = "fresh"
         else:
-            quote = snap_quote
-            effective_quote_date = snapshot_trade_date or td
-            effective_quote_source = "snapshot"
-            effective_detail_source = "snapshot_light"
+            # Prefer canonical daily kline whenever it is strictly newer than stale sm_stock_snapshot (or snapshot is absent).
+            use_kline_quote = bool(
+                latest_kline and (not snap_quote or (kline_trade_date and kline_trade_date > str(snapshot_trade_date or "")))
+            )
+            if use_kline_quote:
+                quote = {
+                    "price": latest_kline.get("close"),
+                    "close": latest_kline.get("close"),
+                    "change_pct": latest_kline.get("change_pct"),
+                    "open": latest_kline.get("open"),
+                    "high": latest_kline.get("high"),
+                    "low": latest_kline.get("low"),
+                    "volume": latest_kline.get("volume"),
+                    "amount": latest_kline.get("amount"),
+                    "turnover_ratio": latest_kline.get("turnover_ratio"),
+                    "pre_close": latest_kline.get("pre_close"),
+                    "market_cap": None,
+                }
+                effective_quote_date = kline_trade_date or td
+                effective_quote_source = "kline"
+                effective_detail_source = "kline_light"
+            else:
+                quote = snap_quote
+                effective_quote_date = snapshot_trade_date or td
+                effective_quote_source = "snapshot"
+                effective_detail_source = "snapshot_light"
+            if mode == "intraday":
+                effective_quote_status = "previous_close"
         shares = share_rows[0] if share_rows else {}
         fin = fin_rows[0] if fin_rows else {}
         holder = holder_rows[0] if holder_rows else {}
@@ -6038,10 +6099,12 @@ def _load_stock_detail_payload(stock_code: str, mode: str | None = None, light: 
             "industry": industry_rows[0].get("plate_name") if industry_rows else None,
             "concepts": [row.get("name") for row in concept_rows if row.get("name")],
             "trade_date": effective_quote_date,
-            "requested_trade_date": td,
+            "requested_trade_date": requested_td,
             "quote_trade_date": effective_quote_date,
             "flow_trade_date": flow_trade_date,
             "quote_source": effective_quote_source,
+            "quote_status": effective_quote_status,
+            "quote_snapshot_at": effective_quote_snapshot_at,
             "detail_source": effective_detail_source,
             "hot_rank": {},
         }

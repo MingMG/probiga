@@ -337,7 +337,7 @@ def refresh_premarket_recommend_pool(
     lanes_out: dict[str, list[dict[str, Any]]] = {k: [] for k in LANE_ORDER}
     for it in final_items:
         lanes_out.setdefault(str(it.get("lane") or "short_term"), []).append(it)
-    active_styles_out = [k for k in ("short_term", "swing") if lanes_out[k]]
+    active_styles_out = [k for k in ("short_term", "swing", "mainline") if lanes_out[k]]
     dormant_styles_out = [k for k in LANE_ORDER if k not in active_styles_out]
 
     ctx = {
@@ -397,6 +397,7 @@ def refresh_premarket_recommend_pool(
         "decision": decision,
         "mainline_radar": radar_pm,
         "etf_trend_wallet": etf_wallet_pm,
+        "verified_plan_context": base_pool.get("verified_plan_context") or plan,
         "top_n": len(final_items),
         "sentiment_cycle": base_pool.get("sentiment_cycle"),
         "sentiment_label": base_pool.get("sentiment_label"),
