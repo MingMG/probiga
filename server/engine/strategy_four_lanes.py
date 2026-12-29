@@ -2445,7 +2445,10 @@ def load_action_pool(
     editions = bucket.get("editions") if isinstance(bucket.get("editions"), dict) else {}
     pc_ed = editions.get("post_close") if isinstance(editions.get("post_close"), dict) else None
     pm_ed = editions.get("premarket") if isinstance(editions.get("premarket"), dict) else None
-    if pm_ed and pc_ed and pc_ed.get("truth_hash") and pm_ed.get("truth_hash") != pc_ed.get("truth_hash"):
+    if pm_ed and pc_ed and (
+        (pc_ed.get("truth_hash") and pm_ed.get("truth_hash") != pc_ed.get("truth_hash"))
+        or pm_ed.get("verified_strategy_version") != pc_ed.get("verified_strategy_version")
+    ):
         pm_ed = None
     req_ed = str(edition or "auto").strip().lower()
     chosen: dict[str, Any]
