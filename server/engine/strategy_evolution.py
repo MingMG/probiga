@@ -1474,6 +1474,7 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
             "decision": cur_pool_doc.get("decision") or {},
             "mainline_radar": cockpit.get("mainline_radar") or cur_pool_doc.get("mainline_radar") or {},
             "live_intraday_pulse": cockpit.get("live_intraday_pulse") or {},
+            "ai_copilot": cockpit.get("ai_copilot") or {},
             "etf_trend_wallet": cockpit.get("etf_trend_wallet") or cur_pool_doc.get("etf_trend_wallet") or {},
             "tri_wallet_summary": upl.get("tri_wallet_summary") or {},
             "flow_coverage": cur_pool_doc.get("flow_coverage"),

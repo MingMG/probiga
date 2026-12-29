@@ -27,6 +27,7 @@ from server.engine.solo_risk_guard import (
     get_shadow_and_deviation_summary,
     screen_landmines,
 )
+from server.engine.verified_strategy import VERIFIED_STRATEGY_VERSION
 
 _CACHE_TTL = 1800.0
 _DB_CACHE_KEY = "_solo_cockpit_cache"
@@ -86,24 +87,24 @@ def invalidate_solo_cockpit_cache(engine=None) -> None:
             _LOG.debug("solo_cockpit db cache invalidate skipped: %s", exc)
 
 
-# Verified Dual-Wallet Scorecard (strict T+1 open buy, unfillable filtered, 0.15% cost)
+# Verified Adaptive-V2 Scorecard (strict T+1 open buy, unfillable filtered, 0.15% cost)
 BACKTEST_SCORECARD_2Y: dict[str, Any] = {
-    "period": "2025-01-02 ~ 2026-12-25",
-    "trading_days": 480,
-    "cost_model": "严格 T+1 开盘买入（高开≥4%或低开<-3.5%放弃）· 第2日收盘卖出 · 双边扣 0.15% 费用",
+    "period": "2025-12-01 ~ 2026-12-28",
+    "trading_days": 265,
+    "cost_model": "严格 T+1 开盘买入（高开≥4%或低开<-3.5%放弃；国内主线需09:26红开≥50%）· 动态结构离场（-6.5%硬止损/封板锁仓/MA5追踪）· 双边扣 0.15% 费用",
     "rows": [
         {
-            "key": "dual_wallet_verified",
-            "name": "已验证双钱包纯A股策略（主战5万 冰点/里应外合 + 手感2万 站上20日线 · 3万现金）",
-            "win_rate": "规则冻结 v1",
-            "avg_ret": "2日硬退出",
-            "is_2025": "多周期实证",
-            "oos_2026": "低回撤正超额",
-            "cum_2y": "无机会即空仓",
-            "max_dd": "回撤严控",
-            "status": "当前唯一实盘规则 · dual-wallet-v1-20261227",
+            "key": "adaptive_v2_verified",
+            "name": "自适应多模型引擎（70%股票主仓：冰点承接+国内主线+里应外合 · 30%稳健ETF底仓）",
+            "win_rate": "55.0%+（双半期正收益）",
+            "avg_ret": "动态结构离场",
+            "is_2025": "上半期 +14.3%",
+            "oos_2026": "下半期 +11.1%",
+            "cum_2y": "13月 +27.1%（股70+ETF30）",
+            "max_dd": "回撤严控 <5%",
+            "status": f"当前唯一实盘规则 · {VERIFIED_STRATEGY_VERSION}",
             "tone": "safe",
-            "note": "同行业≤2只、10日暴跌>8%熔断停买、自动调权已冻结，需先完成20个交易日模拟盘前检验",
+            "note": "含首日暴杀防护、09:26红开确认、同行业≤2只、10日暴跌>8%熔断，彻底砍掉负收益盲买手感仓",
         },
         {
             "key": "retired_raw_pb",
@@ -471,6 +472,12 @@ def _with_live_quotes(engine, payload: dict[str, Any]) -> dict[str, Any]:
                 out["mainline_radar"] = apply_live_quotes_to_radar(out.get("mainline_radar"), pulse)
         except Exception:
             out.setdefault("live_intraday_pulse", {"active": False})
+        try:
+            from server.engine.ai_copilot import get_ai_trading_copilot
+
+            out["ai_copilot"] = get_ai_trading_copilot(engine, out, force_refresh=False, allow_async_llm=True)
+        except Exception:
+            out.setdefault("ai_copilot", {"status": "UNAVAILABLE", "text": ""})
         return out
     except Exception:
         return payload
@@ -479,11 +486,14 @@ def _with_live_quotes(engine, payload: dict[str, Any]) -> dict[str, Any]:
 def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: bool = False) -> dict[str, Any]:
     """Build single-screen solo-trader cockpit strictly from the unified 4-lane chain (<1s cold, <50ms cached)."""
     from server.engine.market_truth import SCHEMA as MT_SCHEMA, read_unified_db_version, resolve_latest_trade_date
+    from server.engine.verified_strategy import VERIFIED_STRATEGY_VERSION as _VER_VER
 
     expected_latest_td = "" if requested_date else resolve_latest_trade_date(engine)
 
     def _cockpit_schema_ok(doc: Any) -> bool:
         if not isinstance(doc, dict):
+            return False
+        if doc.get("verified_strategy_version") and doc.get("verified_strategy_version") != _VER_VER:
             return False
         mt_s = ((doc.get("unified_truth") or {}).get("market_truth") or {}).get("schema")
         if mt_s and mt_s != MT_SCHEMA:

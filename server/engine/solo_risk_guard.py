@@ -466,7 +466,7 @@ def _default_unified_paper_state() -> dict[str, Any]:
 
 
 def _summarize_unified_paper_state(state: dict[str, Any]) -> dict[str, Any]:
-    from server.engine.verified_strategy import VERIFIED_STRATEGY_VERSION
+    from server.engine.verified_strategy import VERIFIED_STRATEGY_VERSION, WALLETS
 
     open_pos = list(state.get("open_positions") or [])
     closed = list(state.get("closed_trades") or [])
@@ -517,8 +517,8 @@ def _summarize_unified_paper_state(state: dict[str, Any]) -> dict[str, Any]:
         "combined_cum_return_pct": comb_ret,
         "combined_equity_10w": round(100000.0 * comb_nav, 2),
         "label": (
-            f"三钱包合成净值 {comb_nav:.4f} ({comb_ret:+.2f}%)｜"
-            f"70%股票 {nav:.4f} ＋ 30%趋势ETF {etf_nav:.4f}"
+            f"股70+ETF30 合成净值 {comb_nav:.4f} ({comb_ret:+.2f}%)｜"
+            f"70%自适应股票 {nav:.4f} ＋ 30%稳健ETF {etf_nav:.4f}"
         ),
     }
     return {
@@ -528,8 +528,8 @@ def _summarize_unified_paper_state(state: dict[str, Any]) -> dict[str, Any]:
         "verified_validation_target_days": 20,
         "verified_validation_label": f"模拟盘实盘前检验进度：{v_days}/20 个交易日（版本 {VERIFIED_STRATEGY_VERSION}）",
         "mode": "SIMULATION_ONLY",
-        "label": f"已验证双钱包自动模拟盘（SIMULATION_ONLY · {VERIFIED_STRATEGY_VERSION}）",
-        "entry_timing_rule": "09:26 开盘价买入（高开≥4%或低开<-3.5%跳过）· 第2个交易日14:57收盘卖出",
+        "label": f"已验证自适应多模型模拟盘（SIMULATION_ONLY · {VERIFIED_STRATEGY_VERSION}）",
+        "entry_timing_rule": "09:26 开盘价买入（高开≥4%或低开<-3.5%跳过；国内主线需红开≥50%）· 动态结构离场（-6.5%硬止损 / 封板锁仓 / 冲高放量回落止盈 / 第2日弱切强留MA5追踪）",
         "automatic_real_order_submission": False,
         "real_order_authority": False,
         "active": bool(state.get("last_trade_date")),
@@ -540,9 +540,9 @@ def _summarize_unified_paper_state(state: dict[str, Any]) -> dict[str, Any]:
         "positions_market_value": round(pos_mv, 2),
         "wallet_usage": {
             "main_pct": round(main_mv / total_equity * 100.0, 1) if total_equity > 0 else 0.0,
-            "main_cap_pct": 50.0,
+            "main_cap_pct": float(WALLETS["main"]["cap_pct"]),
             "routine_pct": round(rt_mv / total_equity * 100.0, 1) if total_equity > 0 else 0.0,
-            "routine_cap_pct": 20.0,
+            "routine_cap_pct": 0.0,
         },
         "etf_paper_track": dict(etf_track) if etf_track else {
             "initial_capital": 30000.0,
@@ -761,27 +761,54 @@ def sync_unified_paper_ledger(
             shares = int(pos.get("shares") or 0)
             cls_pnl = ((bar["close"] / entry_px) - 1.0) * 100.0 if entry_px > 0 else 0.0
             if is_verified_pos:
-                # Verified 2-day rule: Day 1 (entry_date == td) cannot sell in A-share T+1;
-                # Day 2 (td > entry_date, holding_days >= 2 or td >= sell_date) sells at close!
+                # Dynamic structural exit (adaptive-v2): Day 1 T+1 lock; Day 2+ hard stop (-6.5%),
+                # limit-up lock, climax pullback take-profit, Day-2 weak cut vs Day 3..6 MA5 trend trail.
                 if entry_date == td:
                     pos["latest_price"] = round(bar["close"], 4)
                     pos["last_mark_date"] = td
                     pos["holding_days"] = 1
                     pos["unrealized_pnl_pct"] = round(cls_pnl, 2)
-                    pos["last_diagnosis"] = f"买入第1天(T+1锁仓) · 计划卖出日 {pos.get('sell_date') or '次日'} 14:57"
+                    pos["last_diagnosis"] = f"买入第1天(T+1锁仓) · 硬止损 {stop_px:.2f} · 动态跟踪"
                     remaining_open.append(pos)
                     continue
                 hold_days = max(2, int(pos.get("holding_days") or 1) + (1 if last_mark < td else 0))
-                sell_date = str(pos.get("sell_date") or "")[:10]
                 is_suspended = (bar.get("volume", 1.0) <= 0) or (bar.get("quality_status") == "SUSPENDED")
                 is_limit_down_locked = (
                     bar.get("high", 0.0) > 0
                     and abs(bar.get("high", 0.0) - bar.get("low", 0.0)) < 1e-6
                     and bar.get("change_pct", 0.0) <= -9.5
                 )
-                if (hold_days >= 2 or (sell_date and td >= sell_date)) and not is_suspended and not is_limit_down_locked:
-                    exit_px = bar["close"]
-                    exit_reason = "STOP_LOSS_CLOSE" if (stop_px > 0 and exit_px <= stop_px) else "TIME_EXIT_2D"
+                is_limit_up_sealed = bar.get("change_pct", 0.0) >= 9.5
+                ma5_v = float(bar.get("ma5") or 0.0)
+                vr_v = float(bar.get("vol_ratio") or 1.0)
+                hi_v = float(bar.get("high") or bar["close"])
+                lo_v = float(bar.get("low") or bar["close"])
+                op_v = float(bar.get("open") or bar["close"])
+                cl_v = float(bar["close"])
+                pullback_from_hi = ((cl_v / hi_v - 1.0) * 100.0) if hi_v > 0 else 0.0
+
+                exit_reason = ""
+                exit_px = cl_v
+                if not is_suspended and not is_limit_down_locked:
+                    if stop_px > 0 and (lo_v <= stop_px or cl_v <= stop_px):
+                        exit_reason = "HARD_STOP"
+                        exit_px = min(op_v, stop_px) if (lo_v <= stop_px and op_v > 0) else cl_v
+                    elif is_limit_up_sealed:
+                        exit_reason = ""  # Sealed limit-up: lock & ride trend!
+                    elif hi_v >= entry_px * 1.06 and pullback_from_hi <= -4.5 and vr_v >= 1.8:
+                        exit_reason = "CLIMAX_TAKE_PROFIT"
+                        exit_px = cl_v
+                    elif hold_days == 2 and (cls_pnl < 3.0 or (ma5_v > 0 and cl_v < ma5_v)):
+                        exit_reason = "T2_WEAK_ROTATE"
+                        exit_px = cl_v
+                    elif hold_days >= 3 and ((ma5_v > 0 and cl_v < ma5_v) or cl_v < entry_px):
+                        exit_reason = "MA5_TRAIL_EXIT"
+                        exit_px = cl_v
+                    elif hold_days >= 6:
+                        exit_reason = "TREND_CYCLE_EXIT"
+                        exit_px = cl_v
+
+                if exit_reason:
                     gross_ret_pct = (exit_px / entry_px - 1.0) * 100.0
                     net_ret_pct = round(gross_ret_pct - UNIFIED_PAPER_FRICTION_PCT, 2)
                     half_fee = UNIFIED_PAPER_FRICTION_PCT / 2.0 / 100.0
@@ -794,7 +821,7 @@ def sync_unified_paper_ledger(
                             "stock_code": code,
                             "stock_name": str(pos.get("stock_name") or code),
                             "lane": str(pos.get("lane") or "short_term"),
-                            "lane_name": str(pos.get("strategy_label") or pos.get("lane_name") or "双钱包"),
+                            "lane_name": str(pos.get("strategy_label") or pos.get("lane_name") or "自适应主仓"),
                             "wallet": w_key,
                             "strategy_key": str(pos.get("strategy_key") or ""),
                             "verified_strategy_version": str(pos.get("verified_strategy_version") or VERIFIED_STRATEGY_VERSION),
@@ -810,14 +837,19 @@ def sync_unified_paper_ledger(
                         },
                     )
                     continue
-                pos["latest_price"] = round(bar["close"], 4)
+                pos["latest_price"] = round(cl_v, 4)
                 pos["last_mark_date"] = td
                 pos["holding_days"] = hold_days
                 pos["unrealized_pnl_pct"] = round(cls_pnl, 2)
+                pos["peak_pnl_pct"] = round(max(float(pos.get("peak_pnl_pct") or 0.0), cls_pnl), 2)
                 if is_suspended:
                     pos["last_diagnosis"] = "今日停牌无法成交卖出 · 顺延至复牌日"
                 elif is_limit_down_locked:
                     pos["last_diagnosis"] = "今日一字跌停无法卖出 · 顺延至次日"
+                elif is_limit_up_sealed:
+                    pos["last_diagnosis"] = f"涨停封板锁仓({cls_pnl:+.1f}%) · 绝不卖飞，次日看承接"
+                else:
+                    pos["last_diagnosis"] = f"趋势走强({cls_pnl:+.1f}%) · 沿5日线({ma5_v:.2f})锁仓拿主升(第{hold_days}/6天)"
                 remaining_open.append(pos)
                 continue
 
@@ -926,14 +958,13 @@ def sync_unified_paper_ledger(
 
         if mode == "auction" and candidates and not opened_today:
             if is_verified_pool:
-                # Physically isolated dual-wallet execution: main (50%/4) and routine (20%/2) never steal slots or cash caps
-                # from each other; apply global eff_pos_cap ONLY when an external risk brake (cool-off/ext_gate) binds.
+                # Unified adaptive stock wallet execution (main 70%/4 slots);
+                # apply global eff_pos_cap ONLY when an external risk brake (cool-off/ext_gate) binds.
                 half_fee = UNIFIED_PAPER_FRICTION_PCT / 2.0 / 100.0
                 ext_brake_active = cap_binding_src not in {"", "action_policy"}
-                for w_key in ("main", "routine"):
+                for w_key, w_meta in WALLETS.items():
                     if no_trade or (ext_brake_active and eff_pos_cap <= 0):
                         break
-                    w_meta = WALLETS[w_key]
                     w_cap_yuan = total_eq_now * (float(w_meta["cap_pct"]) / 100.0)
                     w_slots = int(w_meta["slots"])
                     w_open = [p for p in open_positions if p.get("wallet") == w_key]

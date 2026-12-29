@@ -282,8 +282,8 @@ def refresh_premarket_recommend_pool(
     # 3. Recompute final per-strategy counts, decision summary, and 100k operation plans
     counts = {
         "icepoint": sum(1 for x in kept_raw if x.get("strategy_key") == "icepoint"),
+        "domestic_mainline": sum(1 for x in kept_raw if x.get("strategy_key") == "domestic_mainline"),
         "resonance": len(added_cands),
-        "routine": sum(1 for x in kept_raw if x.get("strategy_key") == "routine"),
     }
     decision = decision_summary(
         status="READY",
@@ -296,14 +296,18 @@ def refresh_premarket_recommend_pool(
 
     # Re-rank kept items cleanly per wallet so primary/backup ranks stay contiguous after exclusions
     final_items: list[dict[str, Any]] = []
-    wallet_rank = {"main": 0, "routine": 0}
+    wallet_rank = {"main": 0}
     for item in kept_raw:
         vp0 = dict(item.get("verified_plan") or {})
         w_key = str(vp0.get("wallet") or item.get("wallet") or "main")
         wallet_rank[w_key] = wallet_rank.get(w_key, 0) + 1
         if vp0.get("strategy_key"):
             new_vp = build_operation_plan(
-                {"strategy_key": vp0["strategy_key"], "close": vp0.get("signal_close") or item.get("close")},
+                {
+                    "strategy_key": vp0["strategy_key"],
+                    "close": vp0.get("signal_close") or item.get("close"),
+                    "requires_market_open_up_pct": vp0.get("requires_market_open_up_pct"),
+                },
                 signal_date=prev_td,
                 buy_date=buy_d,
                 sell_date=sell_d,

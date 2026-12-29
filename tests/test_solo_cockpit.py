@@ -54,8 +54,8 @@ def test_auction_light_rules():
 def test_backtest_scorecard_2y_contains_verified_and_retired():
     rows = BACKTEST_SCORECARD_2Y["rows"]
     keys = {r["key"] for r in rows}
-    assert {"dual_wallet_verified", "retired_raw_pb", "benchmark_eq_a"} <= keys
-    assert BACKTEST_SCORECARD_2Y["trading_days"] >= 466
+    assert {"adaptive_v2_verified", "retired_raw_pb", "benchmark_eq_a"} <= keys
+    assert BACKTEST_SCORECARD_2Y["trading_days"] >= 240
 
 
 def test_atr_sizing_scales_with_volatility_and_governor():

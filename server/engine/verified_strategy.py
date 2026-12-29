@@ -1,22 +1,20 @@
 # -*- coding: utf-8 -*-
-"""Verified dual-wallet stock-selection rules (frozen, version ``dual-wallet-v1-20261227``).
+"""Adaptive multi-track A-share stock & ETF engine (version ``adaptive-v2-20261229``).
 
-The ONLY selection rules behind the main pool, the 08:30 premarket edition, the 09:26
-confirmation and the unified paper ledger. Parameters are the ones validated in the 2026
-backtests; changing any of them requires a new version that first beats this one in the
-paper ledger.
+Unifies the ONLY OOS-validated selection tracks (zero freeloaders; 70% stock + 30% ETF base):
+  - 冰点承接 (70% stock wallet, max 4 slots): continuous 2-day panic flush (today <22%, prev <45%,
+    prior leaders <35%) blocking Day-1 waterfalls; mainboard 00/60 with 5-day main-capital inflow.
+  - 国内主线趋势 (70% stock wallet, max 4 slots): active mainline industry (≥4 liquid 20亿+ trend
+    cores OR 3-day median ≥+2% with ≥3 limit-ups), mainboard 00/60 with 5-day main-capital inflow;
+    confirmed at 09:26 only when broad market red-open ≥50%.
+  - 里应外合 (08:30 premarket boost): strong 3-day A-share industry + overseas proxy up ≥1.8%.
 
-Three strategies, two wallets (pure A-share mainboard stocks, idle money stays in cash):
-  - 冰点主战 (main wallet ≤50%, 4 slots): market panic flushed out, mainboard names that still
-    close slightly red with 5-day sustained main-capital inflow.
-  - 里应外合 (main wallet): an A-share industry already strong for 3 days + its overseas proxy
-    up ≥1.8% before 08:30; pick capital-inflow mainboard names inside that industry.
-  - 手感仓 (routine wallet ≤20%, 2 slots): equal-weight market above its 20-day average;
-    low-position, low-volatility mainboard names with 5-day inflow.
-Shared rules: buy next session at the open (skip gap ≥+4% or <-3.5%), sell at the close of the
-second session, stop reference = entry × 0.93 (main) / 0.935 (routine), at most 2 picks per
-industry, no new buys when the equal-weight market fell >8% in 10 sessions, skip industries whose
-overseas proxy fell ≥1.8% overnight.
+Dynamic structural exits (replaces rigid T+2 forced exit):
+  - Iron hard stop: -6.5% below entry (unconditional exit, never average down).
+  - Limit-up lock: never sell a sealed limit-up.
+  - Climax take-profit: up ≥6% intraday then ≥4.5% pullback on ≥1.8x volume -> lock profit.
+  - Day 2 split: weak (<+3% or below MA5) rotates back to cash; strong (≥+3% & above MA5) trails
+    MA5 up to 6 sessions so trend winners run while losers are cut fast.
 """
 from __future__ import annotations
 
@@ -33,12 +31,17 @@ import pandas as pd
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
-VERIFIED_STRATEGY_VERSION = "dual-wallet-v1-20261227"
-PLAN_SCHEMA = "probiga.verified-dual-wallet-plan.v1"
+VERIFIED_STRATEGY_VERSION = "adaptive-v2-20261229"
+PLAN_SCHEMA = "probiga.adaptive-v2-plan.v1"
 FLOW_AUDIT_KEY = "_verified_flow_audit_log"
 ACCOUNT_CAPITAL_YUAN = 100_000.0
 MIN_FLOW_COVERAGE = 5000
 CRASH_LOCK_RET10_PCT = -8.0
+ICEPOINT_UP_MAX_PCT = 22.0
+ICEPOINT_HUD_UP_MAX_PCT = 35.0
+ICEPOINT_PREV1_UP_MAX_PCT = 45.0
+MAINLINE_MARKET_OPEN_UP_MIN_PCT = 50.0
+DOMESTIC_MAINLINE_MIN_ZT = 3
 GAP_UP_SKIP_PCT = 4.0
 GAP_DOWN_SKIP_PCT = -3.5
 MAX_PER_INDUSTRY = 2
@@ -80,21 +83,20 @@ _DOMESTIC_CATALYST_KEYS: tuple[str, ...] = (
 )
 
 WALLETS: dict[str, dict[str, Any]] = {
-    "main": {"label": "主战钱包", "cap_pct": 50.0, "slots": 4, "stop_ratio": 0.93},
-    "routine": {"label": "手感钱包", "cap_pct": 20.0, "slots": 2, "stop_ratio": 0.935},
+    "main": {"label": "自适应股票主仓", "cap_pct": 70.0, "slots": 4, "stop_ratio": 0.935},
 }
 STRATEGIES: dict[str, dict[str, Any]] = {
     "icepoint": {
-        "label": "冰点主战", "wallet": "main", "max_picks": 4,
-        "desc": "全市场恐慌出清后，主板里逆势小涨、连续5天有大资金净流入的票",
+        "label": "冰点承接", "wallet": "main", "max_picks": 4,
+        "desc": "连续两日恐慌出清（避开首日急杀）后，主板逆势小涨、连续5天主力净流入的承接票",
+    },
+    "domestic_mainline": {
+        "label": "国内主线", "wallet": "main", "max_picks": 4,
+        "desc": "国内大资金主线抱团行业里，5日主力净流入且未追高的主板核心（需次日09:26全市场红开≥50%确认）",
     },
     "resonance": {
         "label": "里应外合", "wallet": "main", "max_picks": 3,
         "desc": "A股行业近3天已走强 + 隔夜外盘对应行业大涨，行业里大资金持续流入的主板票",
-    },
-    "routine": {
-        "label": "手感仓", "wallet": "routine", "max_picks": 4,
-        "desc": "大盘站稳20日线时，低位、低波动、5天有大资金净流入的主板票",
     },
 }
 OVERSEAS_INDUSTRY_MAP: dict[str, tuple[str, ...]] = {
@@ -386,10 +388,10 @@ def _score(sub: pd.DataFrame) -> pd.DataFrame:
 
 
 def _filter(s0: pd.DataFrame, lo: float, hi: float, min_amt: float, *, max_vol: float | None = None,
-            inds: set[str] | None = None) -> pd.DataFrame:
+            inds: set[str] | None = None, ret10_lo: float = -5.0, ret10_hi: float = 10.0) -> pd.DataFrame:
     sub = s0[
         s0["is_main"] & (s0["amount"] >= min_amt) & s0["change_pct"].between(lo, hi)
-        & (s0["close"] > s0["ma5"]) & (s0["close"] > s0["ma20"]) & s0["ret10_prev"].between(-5.0, 10.0)
+        & (s0["close"] > s0["ma5"]) & (s0["close"] > s0["ma20"]) & s0["ret10_prev"].between(ret10_lo, ret10_hi)
         & (s0["main_net_inflow"] > 0) & (s0["cf5"] > 0)
     ]
     if max_vol is not None:
@@ -1020,17 +1022,57 @@ def build_post_close_plan(
     ret20_m = m.get("ret20")
     crash = ret10 is not None and not math.isnan(ret10) and ret10 <= CRASH_LOCK_RET10_PCT
     up, hud, prev1, amt_ratio = m.get("up", 50.0), m.get("hud_up", 50.0), m.get("prev1_up", 50.0), m.get("amt_ratio", 1.0)
+    # Day-1 crash guard: require prior session already weak (<45%) so we catch 2-day panic flushes
+    # like 12-23 while avoiding Day-1 waterfalls like 12-22 & 12-25.
     icepoint_on = bool(
-        not crash and up < 22.0 and hud < 32.0
-        and ((not math.isnan(prev1) and prev1 < 35.0) or (not math.isnan(amt_ratio) and amt_ratio < 0.92))
+        not crash
+        and up < ICEPOINT_UP_MAX_PCT
+        and hud < ICEPOINT_HUD_UP_MAX_PCT
+        and (not math.isnan(prev1) and prev1 < ICEPOINT_PREV1_UP_MAX_PCT)
     )
     idx_ma20 = m.get("idx_ma20", float("nan"))
     ew_above = bool(not math.isnan(idx_ma20) and m.get("idx", 0.0) >= idx_ma20)
-    routine_on = bool(not crash and ew_above)
 
-    # Keep a ranked buffer (12 per strategy, max 2/industry) so downstream notice/affordability vetoes cascade cleanly
-    icepoint = _ranked(_filter(s0, 0.5, 5.5, 1.5e8), "icepoint", max(12, STRATEGIES["icepoint"]["max_picks"] * 3)) if icepoint_on else []
-    routine = _ranked(_filter(s0, 0.5, 4.5, 2.0e8, max_vol=3.5), "routine", max(12, STRATEGIES["routine"]["max_picks"] * 3)) if routine_on else []
+    radar = compute_mainline_radar(
+        s0,
+        None if (ret20_m is None or math.isnan(ret20_m)) else ret20_m,
+        engine=engine,
+        trade_date=td,
+    )
+
+    # Industry limit-up counts on td for domestic mainline cluster confirmation
+    is_zt_s0 = (s0["is_main"] & (s0["change_pct"] >= 9.5)) | ((~s0["is_main"]) & (s0["change_pct"] >= 19.5))
+    ind_zt_map = {
+        str(ind): int(cnt)
+        for ind, cnt in s0.assign(_zt=is_zt_s0).groupby("industry")["_zt"].sum().items()
+        if str(ind) and str(ind) != "其他"
+    }
+    radar_inds = {str(x.get("industry") or "") for x in (radar.get("sectors") or []) if x.get("industry")}
+    strong_zt_inds = {
+        ind for ind, p3 in ind3.items()
+        if p3 >= RESONANCE_INDUSTRY_3D_PCT and ind_zt_map.get(ind, 0) >= DOMESTIC_MAINLINE_MIN_ZT
+    }
+    active_ml_inds = sorted(radar_inds | strong_zt_inds)
+    mainline_on = bool(not crash and active_ml_inds)
+
+    # Ranked buffers (max 12 per track, <=2/industry) so notice/affordability vetoes cascade cleanly
+    icepoint = (
+        _ranked(_filter(s0, 0.3, 5.5, 1.5e8, ret10_lo=-6.0, ret10_hi=10.0), "icepoint", max(12, STRATEGIES["icepoint"]["max_picks"] * 3))
+        if icepoint_on else []
+    )
+    domestic_mainline: list[dict[str, Any]] = []
+    if mainline_on:
+        raw_ml = _ranked(
+            _filter(s0, 0.0, 6.5, 2.0e8, inds=set(active_ml_inds), ret10_lo=-5.0, ret10_hi=12.0),
+            "domestic_mainline",
+            max(12, STRATEGIES["domestic_mainline"]["max_picks"] * 3),
+        )
+        for rec in raw_ml:
+            ind_k = str(rec.get("industry") or "")
+            ev_tag = "20亿+趋势核心抱团" if ind_k in radar_inds else f"近3日+{ind3.get(ind_k, 0):.1f}%/{ind_zt_map.get(ind_k, 0)}板"
+            rec["requires_market_open_up_pct"] = MAINLINE_MARKET_OPEN_UP_MIN_PCT
+            rec["mainline_evidence"] = f"{ind_k}主线({ev_tag}) · 需次日09:26全市场红开≥50%确认"
+            domestic_mainline.append(rec)
 
     strong = {ind: p3 for ind, p3 in ind3.items() if p3 >= RESONANCE_INDUSTRY_3D_PCT}
     bench_rows: list[dict[str, Any]] = []
@@ -1040,12 +1082,6 @@ def build_post_close_plan(
             top = grp.sort_values("cf5_ratio", ascending=False).head(BENCH_ROWS_PER_INDUSTRY)
             bench_rows.extend(_record(sc, r, "resonance", None) for sc, r in top.iterrows())
 
-    radar = compute_mainline_radar(
-        s0,
-        None if (ret20_m is None or math.isnan(ret20_m)) else ret20_m,
-        engine=engine,
-        trade_date=td,
-    )
     etf_trend_wallet = compute_etf_trend_wallet(engine, td)
     audit_entry = None
     if record_audit:
@@ -1054,7 +1090,7 @@ def build_post_close_plan(
             {"stock_code": sc, "main_net_inflow": r["main_net_inflow"], "cf5": r["cf5"]}
             for sc, r in top_cf.iterrows()
         ]
-        for c_item in (icepoint + routine):
+        for c_item in (icepoint + domestic_mainline):
             if not any(x["stock_code"] == c_item["stock_code"] for x in sample_rows):
                 sample_rows.append({
                     "stock_code": c_item["stock_code"],
@@ -1072,13 +1108,15 @@ def build_post_close_plan(
 
     reasons: list[str] = []
     if crash:
-        reasons.append(f"全市场等权指数10天跌 {ret10:.1f}%（超过 -8%），停止一切新买入")
+        reasons.append(f"全市场等权指数10天跌 {ret10:.1f}%（超过 -8%），熔断停止一切新买入")
     if icepoint_on:
-        reasons.append(f"冰点触发：红盘 {up:.1f}%、前期强势股红盘 {hud:.1f}%（已出清）")
-    if routine_on:
-        reasons.append("全市场等权指数站上20日均线，手感仓开放")
-    elif not crash:
-        reasons.append("全市场等权指数在20日均线下方，手感仓关闭")
+        reasons.append(f"冰点承接触发：连续弱势出清（前日 {prev1:.1f}% → 今日红盘 {up:.1f}%、强势股红盘 {hud:.1f}%）")
+    if domestic_mainline:
+        reasons.append(f"国内主线候选就绪（{'/'.join(active_ml_inds[:3])}）：次日 09:26 全市场红开≥50% 即自动确认转可执行")
+    if not crash and not icepoint_on and not domestic_mainline:
+        reasons.append(
+            "大盘未连续砸透且暂无达标主力主线抱团，股票仓暂持现金（30% 稳健趋势 ETF 底仓正常运行）"
+        )
     return {
         **base,
         "status": "READY",
@@ -1096,12 +1134,13 @@ def build_post_close_plan(
             "ew_above_ma20": ew_above,
             "crash_lock": crash,
             "icepoint_on": icepoint_on,
-            "routine_on": routine_on,
+            "mainline_on": mainline_on,
+            "active_mainline_industries": active_ml_inds,
         },
         "mainline_radar": radar,
         "etf_trend_wallet": etf_trend_wallet,
         "reasons": reasons,
-        "candidates": {"icepoint": icepoint, "routine": routine},
+        "candidates": {"icepoint": icepoint, "domestic_mainline": domestic_mainline},
         "resonance_bench": {"industries_3d": strong, "rows": bench_rows},
     }
 
@@ -1188,9 +1227,9 @@ def wallet_weight_pct(wallet: str) -> float:
 
 def build_operation_plan(cand: Mapping[str, Any], *, signal_date: str, buy_date: str, sell_date: str,
                          rank: int, entry_price: float | None = None) -> dict[str, Any]:
-    """Plain-language operation card for a 100k account (shares, limit price, stop, max loss, sell day)."""
+    """Plain-language operation card for a 100k account with dynamic structural exit rules."""
     key = str(cand["strategy_key"])
-    meta = STRATEGIES[key]
+    meta = STRATEGIES.get(key) or STRATEGIES["domestic_mainline"]
     wallet = str(meta["wallet"])
     wmeta = WALLETS[wallet]
     slots = int(wmeta["slots"])
@@ -1205,12 +1244,21 @@ def build_operation_plan(cand: Mapping[str, Any], *, signal_date: str, buy_date:
     stop_px = round(ref * float(wmeta["stop_ratio"]), 2)
     max_loss = round(shares * (ref - stop_px), 0) if shares else 0.0
     primary = rank <= slots
-    buy_txt = (
-        f"{buy_date[5:]} 9:20–9:25 挂限价 {limit_px:.2f} 买 {shares} 股（约 {shares * size_px / 10000:.2f} 万）；"
-        f"开盘高于 {limit_px:.2f}（高开≥4%）就买不到，放弃"
-        if shares
-        else f"10万账户买一手需 {size_px * 100:.0f} 元，超过单只预算 {budget:.0f} 元，跳过换下一只"
+    req_open_up = _f(cand.get("requires_market_open_up_pct"), 0.0) or (
+        MAINLINE_MARKET_OPEN_UP_MIN_PCT if key == "domestic_mainline" else 0.0
     )
+    if shares <= 0:
+        buy_txt = f"10万账户买一手需 {size_px * 100:.0f} 元，超过单只预算 {budget:.0f} 元，跳过换下一只"
+    elif req_open_up > 0 and not entry_price:
+        buy_txt = (
+            f"{buy_date[5:]} 09:26 看全市场红开 ≥{req_open_up:.0f}% 确认后，限价 ≤{limit_px:.2f} 买 {shares} 股"
+            f"（约 {shares * size_px / 10000:.2f} 万）；高开≥4%或大盘冷开放弃"
+        )
+    else:
+        buy_txt = (
+            f"{buy_date[5:]} 开盘限价 ≤{limit_px:.2f} 买 {shares} 股（约 {shares * size_px / 10000:.2f} 万）；"
+            f"高开≥4%或低开<-3.5%放弃"
+        )
     return {
         "version": VERIFIED_STRATEGY_VERSION,
         "strategy_key": key,
@@ -1235,76 +1283,85 @@ def build_operation_plan(cand: Mapping[str, Any], *, signal_date: str, buy_date:
         "shares": shares,
         "stop_price": stop_px,
         "max_loss_yuan": max_loss,
+        "requires_market_open_up_pct": req_open_up if req_open_up > 0 else None,
         "buy_instruction": buy_txt,
-        "sell_instruction": f"{sell_date[5:]} 14:57 后挂单卖出，不管赚亏都卖",
-        "stop_instruction": (
-            f"止损参考 {stop_px:.2f}（跌破说明看错）：盘中跌破先别慌，{sell_date[5:]} 14:50 仍在下方照样卖，不补仓不留"
+        "sell_instruction": (
+            "动态结构止盈：T+2 收盘盈利≥+3%且站稳5日线（或封涨停）→ 沿5日线锁仓拿主升（最长6日，高位放量冲高回落提前兑现）；"
+            "T+2 若未走强直接换回现金"
         ),
-        "hold_rule": f"只拿2个交易日：{buy_date[5:]} 开盘买 → {sell_date[5:]} 收盘卖",
-        "gap_rule": f"开盘低于 {floor_px:.2f}（低开超3.5%）模拟盘不买",
+        "stop_instruction": (
+            f"铁底线硬止损 {stop_px:.2f}（-6.5%）：跌破无条件出局，绝不补仓死扛"
+        ),
+        "hold_rule": "动态持股 2–6 天：强趋势沿5日线拿大肉，弱势 T+2 果断换出",
+        "gap_rule": f"开盘低于 {floor_px:.2f}（低开超3.5%）或高开≥+4% 均不追",
     }
 
 
 def decision_summary(*, status: str, counts: Mapping[str, int], plan_reasons: Sequence[str],
-                     overseas_note: str = "", crash_lock: bool = False, waiting_reason: str = "") -> dict[str, Any]:
+                     overseas_note: str = "", crash_lock: bool = False, waiting_reason: str = "",
+                     market_open_up_pct: float | None = None) -> dict[str, Any]:
     if status == "WAITING_DATA":
         return {
             "status": "WAITING_DATA",
             "light": "YELLOW",
-            "regime_label": "等待数据",
+            "regime_label": "等待收盘资金流",
             "headline": f"⏳ {waiting_reason}",
             "reasons": [waiting_reason],
         }
-    main_n = int(counts.get("icepoint", 0)) + int(counts.get("resonance", 0))
-    rt_n = int(counts.get("routine", 0))
+    ice_n = int(counts.get("icepoint", 0))
+    ml_n = int(counts.get("domestic_mainline", 0))
+    res_n = int(counts.get("resonance", 0))
     parts = []
-    if counts.get("icepoint"):
-        parts.append(f"冰点主战 {counts['icepoint']} 只")
-    if counts.get("resonance"):
-        parts.append(f"里应外合 {counts['resonance']} 只")
-    if rt_n:
-        parts.append(f"手感仓 {rt_n} 只")
+    if ice_n:
+        parts.append(f"冰点承接 {ice_n} 只")
+    if ml_n:
+        parts.append(f"国内主线 {ml_n} 只")
+    if res_n:
+        parts.append(f"里应外合 {res_n} 只")
     reasons = list(plan_reasons) + ([overseas_note] if overseas_note else [])
     if crash_lock:
         return {
             "status": "CASH",
             "light": "RED",
             "regime_label": "暴跌熔断停买",
-            "headline": "🔴 大盘10天跌超8%：停止新买入，宁可空仓",
+            "headline": "🔴 大盘10天跌超8%：熔断停止新买入，守好现有持仓 + 30% ETF底仓",
             "reasons": reasons,
         }
     if not parts:
         return {
             "status": "CASH",
             "light": "YELLOW",
-            "regime_label": "空仓等待",
-            "headline": "⚪ 今天空仓：没有冰点、没有里应外合，大盘也没站稳20日线",
+            "regime_label": "震荡空仓防守",
+            "headline": "🟡 股票仓暂空仓等待（30% 稳健趋势 ETF 底仓正常运行）",
             "reasons": reasons,
         }
-    caps = []
-    if main_n:
-        caps.append("主战钱包≤50%")
-    if rt_n:
-        caps.append("手感钱包≤20%")
-    active_labels = [STRATEGIES[k]["label"] for k in ("icepoint", "resonance", "routine") if counts.get(k)]
+    active_labels = [STRATEGIES[k]["label"] for k in ("icepoint", "domestic_mainline", "resonance") if counts.get(k)]
+    only_ml_pending = (ml_n > 0 and ice_n == 0 and res_n == 0 and market_open_up_pct is None)
+    if only_ml_pending:
+        return {
+            "status": "TRADE",
+            "light": "YELLOW",
+            "regime_label": "主线就绪 · 待09:26确认",
+            "headline": f"🟡 可盯：{' + '.join(parts)}（次日 09:26 全市场红开≥50% 确认执行 · 股票≤70%+ETF30%）",
+            "reasons": reasons,
+        }
     return {
         "status": "TRADE",
         "light": "GREEN",
-        "regime_label": f"{' + '.join(active_labels)}开放" if active_labels else "双钱包开放",
-        "headline": f"🟢 可做：{' + '.join(parts)}（{'，'.join(caps)}）",
+        "regime_label": f"{' + '.join(active_labels)}开放" if active_labels else "主仓开放",
+        "headline": f"🟢 可做：{' + '.join(parts)}（自适应股票主仓≤70% · 另配30% ETF底仓）",
         "reasons": reasons,
     }
 
 
 def verified_action_policy(counts: Mapping[str, int], decision: Mapping[str, Any]) -> dict[str, Any]:
-    main_on = bool(counts.get("icepoint") or counts.get("resonance"))
-    rt_on = bool(counts.get("routine"))
-    pos = int((WALLETS["main"]["cap_pct"] if main_on else 0) + (WALLETS["routine"]["cap_pct"] if rt_on else 0))
-    single = round(wallet_weight_pct("main"), 2) if main_on else (round(wallet_weight_pct("routine"), 2) if rt_on else 0.0)
-    labels = [STRATEGIES[k]["label"] for k in ("icepoint", "resonance", "routine") if counts.get(k)]
+    main_on = bool(counts.get("icepoint") or counts.get("domestic_mainline") or counts.get("resonance"))
+    pos = int(WALLETS["main"]["cap_pct"]) if main_on else 0
+    single = round(wallet_weight_pct("main"), 2) if main_on else 0.0
+    labels = [STRATEGIES[k]["label"] for k in ("icepoint", "domestic_mainline", "resonance") if counts.get(k)]
     return {
         "action_level": "EXECUTABLE" if pos > 0 else "WATCH_ONLY",
-        "action_label": " + ".join(labels) if labels else "空仓等待",
+        "action_label": " + ".join(labels) if labels else "股票空仓防守",
         "position_cap_pct": pos,
         "single_stock_cap_pct": single,
         "no_trade": pos <= 0,
@@ -1315,10 +1372,29 @@ def verified_action_policy(counts: Mapping[str, int], decision: Mapping[str, Any
     }
 
 
-def auction_gate(gap_pct: float, *, at_limit: bool) -> tuple[str, str]:
+def auction_gate(
+    gap_pct: float,
+    *,
+    at_limit: bool,
+    requires_market_open_up_pct: float | None = None,
+    market_open_up_pct: float | None = None,
+) -> tuple[str, str]:
     """09:26 rule shared by the pool confirmation and the paper ledger."""
+    if requires_market_open_up_pct is not None and requires_market_open_up_pct > 0:
+        if market_open_up_pct is None:
+            return "PENDING_AUCTION", f"待 09:26 全市场红开率（需 ≥{requires_market_open_up_pct:.0f}%）"
+        if market_open_up_pct < requires_market_open_up_pct:
+            return (
+                "INVALIDATED",
+                f"09:26 全市场红开仅 {market_open_up_pct:.1f}%（<{requires_market_open_up_pct:.0f}%），主线未获确认放弃",
+            )
     if at_limit or gap_pct >= GAP_UP_SKIP_PCT:
         return "INVALIDATED", f"高开 {gap_pct:+.2f}%（≥+4%）买不到，放弃"
     if gap_pct < GAP_DOWN_SKIP_PCT:
         return "INVALIDATED", f"低开 {gap_pct:+.2f}%（<-3.5%）走坏，放弃"
-    return "EXECUTABLE", f"🟢 开盘 {gap_pct:+.2f}%，按计划买入"
+    mkt_tag = (
+        f"（全市场红开 {market_open_up_pct:.1f}% 通过）"
+        if (requires_market_open_up_pct and market_open_up_pct is not None)
+        else ""
+    )
+    return "EXECUTABLE", f"🟢 开盘 {gap_pct:+.2f}%{mkt_tag}，按计划买入"

@@ -211,7 +211,7 @@ def test_flow_coverage_gate_and_immutable_audit_log():
 
 
 def test_verified_icepoint_routine_crash_lock_industry_cap_and_radar():
-    # 1. Icepoint day: main wallet (50% / 4 slots), MAX_PER_INDUSTRY=2 caps 电子 at 2 + keeps 医药生物
+    # 1. Icepoint day: main wallet (70% / 4 slots, stop 0.935), MAX_PER_INDUSTRY=2 caps 电子 at 2 + keeps 医药生物
     eng_ice = _make_db()
     td_ice, _ = _seed_market(eng_ice, mode="icepoint", include_flow_last_day=True)
     plan_ice = build_post_close_plan(eng_ice, td_ice)
@@ -221,7 +221,7 @@ def test_verified_icepoint_routine_crash_lock_industry_cap_and_radar():
     assert len(ice_picks) == 3  # 2 from 电子 (capped from 3) + 1 from 医药生物
     assert sum(1 for x in ice_picks if x["industry"] == "电子") == MAX_PER_INDUSTRY
 
-    # 100k operation card math (strict floor below +4% boundary)
+    # 100k operation card math (strict floor below +4% boundary, unified -6.5% iron hard stop)
     import math
     vp = build_operation_plan(ice_picks[0], signal_date=td_ice, buy_date="2026-12-07", sell_date="2026-12-08", rank=1)
     assert vp["wallet"] == "main"
@@ -230,21 +230,16 @@ def test_verified_icepoint_routine_crash_lock_industry_cap_and_radar():
     assert vp["limit_price"] < ice_picks[0]["close"] * 1.04
     vp_20 = build_operation_plan({"strategy_key": "icepoint", "close": 20.00}, signal_date=td_ice, buy_date="2026-12-07", sell_date="2026-12-08", rank=1)
     assert vp_20["limit_price"] == 20.79
-    assert vp["stop_price"] == round(ice_picks[0]["close"] * 0.93, 2)
+    assert vp["stop_price"] == round(ice_picks[0]["close"] * 0.935, 2)
     assert vp["max_loss_yuan"] > 0
 
-    # 2. Routine day (idx >= MA20): routine wallet (20% / 2 slots, stop 0.935), MAX_PER_INDUSTRY=2
+    # 2. Routine/ordinary day without icepoint or active mainline cluster stays clean cash (no blind routine drag!)
     eng_rt = _make_db()
     td_rt, _ = _seed_market(eng_rt, mode="routine", include_flow_last_day=True)
     plan_rt = build_post_close_plan(eng_rt, td_rt)
     assert plan_rt["status"] == "READY"
-    rt_picks = plan_rt["candidates"]["routine"]
-    assert len(rt_picks) == 3  # 2 from 电子 + 1 from 医药生物
-    assert sum(1 for x in rt_picks if x["industry"] == "电子") == MAX_PER_INDUSTRY
-    vp_rt = build_operation_plan(rt_picks[0], signal_date=td_rt, buy_date="2026-12-07", sell_date="2026-12-08", rank=1)
-    assert vp_rt["wallet"] == "routine"
-    assert vp_rt["weight_pct"] == 10.0
-    assert vp_rt["stop_price"] == round(rt_picks[0]["close"] * 0.935, 2)
+    assert plan_rt["candidates"]["icepoint"] == []
+    assert plan_rt["candidates"]["domestic_mainline"] == []
 
     # 3. Crash lock (ret10 <= -8%): zero picks across all strategies
     eng_cr = _make_db()
@@ -253,7 +248,7 @@ def test_verified_icepoint_routine_crash_lock_industry_cap_and_radar():
     assert plan_cr["status"] == "READY"
     assert plan_cr["market"]["crash_lock"] is True
     assert plan_cr["candidates"]["icepoint"] == []
-    assert plan_cr["candidates"]["routine"] == []
+    assert plan_cr["candidates"]["domestic_mainline"] == []
 
     # 4. Observation-only mainline radar: displays sector clusters with ZERO buy/sell price fields
     df_radar = pd.DataFrame([
@@ -271,7 +266,7 @@ def test_verified_icepoint_routine_crash_lock_industry_cap_and_radar():
 
 def test_premarket_waiting_rebuild_overseas_missing_and_bearish_filter(monkeypatch):
     eng = _make_db()
-    td, exec_d = _seed_market(eng, mode="routine", include_flow_last_day=False)
+    td, exec_d = _seed_market(eng, mode="icepoint", include_flow_last_day=False)
     truth = {"status": "READY", "trade_date": td, "truth_hash": "th_wait", "sentiment": {"cycle": "START", "label": "修复"}}
 
     # 18:15 build returns WAITING_DATA because flow was missing
@@ -359,7 +354,7 @@ def test_auction_gate_resizes_100k_plan_and_blocks_extreme_gaps():
     )
     by_code = {x["stock_code"]: x for x in confirmed["flat_items"]}
     assert by_code["600101"]["auction_status"] == "EXECUTABLE"
-    assert by_code["600101"]["verified_plan"]["stop_price"] == round(10.15 * 0.93, 2)
+    assert by_code["600101"]["verified_plan"]["stop_price"] == round(10.15 * 0.935, 2)
     assert by_code["600102"]["auction_status"] == "INVALIDATED"
     assert by_code["600103"]["auction_status"] == "INVALIDATED"
 
@@ -370,7 +365,7 @@ def test_isolated_dual_wallet_paper_ledger_2day_exit_and_validation_gate():
     with eng.begin() as conn:
         for d, c1, c2, c3 in [
             ("2026-12-24", 10.10, 10.20, 10.05),  # Day 1 close (T+1 hold, MUST NOT exit)
-            ("2026-12-25", 9.10, 10.80, 10.50),   # Day 2 close: 600101 hits stop (-9.9%), 600102 & 002201 exit TIME_EXIT_2D
+            ("2026-12-25", 9.10, 10.50, 10.10),   # Day 2 close: 600101 hits HARD_STOP (-9.0%), 600102 strong (+5.0% stays open), 002201 weak (+1.0% T2_WEAK_ROTATE)
         ]:
             for sc, cl in (("600101", c1), ("600102", c2), ("600103", c2), ("002201", c3)):
                 conn.execute(
@@ -384,14 +379,14 @@ def test_isolated_dual_wallet_paper_ledger_2day_exit_and_validation_gate():
         "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
         "flat_items": [
             # 3 main-wallet picks in 电子 -> MAX_PER_INDUSTRY=2 must skip 600103
-            {"stock_code": "600101", "stock_name": "主战A", "industry": "电子", "lane": "short_term", "wallet": "main", "strategy_key": "icepoint", "close": 10.0, "auction_open": 10.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "main", "strategy_key": "icepoint", "stop_price": 9.30}},
-            {"stock_code": "600102", "stock_name": "主战B", "industry": "电子", "lane": "short_term", "wallet": "main", "strategy_key": "icepoint", "close": 10.0, "auction_open": 10.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "main", "strategy_key": "icepoint", "stop_price": 9.30}},
-            {"stock_code": "600103", "stock_name": "主战C同业拦截", "industry": "电子", "lane": "short_term", "wallet": "main", "strategy_key": "icepoint", "close": 10.0, "auction_open": 10.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "main", "strategy_key": "icepoint", "stop_price": 9.30}},
-            # 1 routine-wallet pick in 医药生物 -> uses isolated 10% (1万) slot
-            {"stock_code": "002201", "stock_name": "手感A", "industry": "医药生物", "lane": "short_term", "wallet": "routine", "strategy_key": "routine", "close": 10.0, "auction_open": 10.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "routine", "strategy_key": "routine", "stop_price": 9.35}},
+            {"stock_code": "600101", "stock_name": "主战A", "industry": "电子", "lane": "short_term", "wallet": "main", "strategy_key": "icepoint", "close": 10.0, "auction_open": 10.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "main", "strategy_key": "icepoint", "stop_price": 9.35}},
+            {"stock_code": "600102", "stock_name": "主战B", "industry": "电子", "lane": "short_term", "wallet": "main", "strategy_key": "icepoint", "close": 10.0, "auction_open": 10.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "main", "strategy_key": "icepoint", "stop_price": 9.35}},
+            {"stock_code": "600103", "stock_name": "主战C同业拦截", "industry": "电子", "lane": "short_term", "wallet": "main", "strategy_key": "icepoint", "close": 10.0, "auction_open": 10.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "main", "strategy_key": "icepoint", "stop_price": 9.35}},
+            # 1 main-wallet pick in 医药生物 -> takes slot 3 of 4 (17.5% each)
+            {"stock_code": "002201", "stock_name": "主线A", "industry": "医药生物", "lane": "mainline", "wallet": "main", "strategy_key": "domestic_mainline", "close": 10.0, "auction_open": 10.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "main", "strategy_key": "domestic_mainline", "stop_price": 9.35}},
         ],
     }
-    caps_ver = {"effective_position_cap_pct": 70, "effective_single_cap_pct": 12.5}
+    caps_ver = {"effective_position_cap_pct": 70, "effective_single_cap_pct": 17.5}
     s_auc = sync_unified_paper_ledger(
         eng,
         market_truth={"trade_date": "2026-12-23", "applicable_trade_date": "2026-12-24"},
@@ -402,10 +397,8 @@ def test_isolated_dual_wallet_paper_ledger_2day_exit_and_validation_gate():
     open_codes = {p["stock_code"] for p in s_auc["open_positions"]}
     assert open_codes == {"600101", "600102", "002201"}
     assert "600103" not in open_codes  # Industry cap <= 2 enforced!
-    assert sum(1 for p in s_auc["open_positions"] if p.get("wallet") == "main") == 2
-    assert sum(1 for p in s_auc["open_positions"] if p.get("wallet") == "routine") == 1
-    assert 20.0 <= s_auc["wallet_usage"]["main_pct"] <= 30.0
-    assert 8.0 <= s_auc["wallet_usage"]["routine_pct"] <= 12.0
+    assert sum(1 for p in s_auc["open_positions"] if p.get("wallet") == "main") == 3
+    assert 48.0 <= s_auc["wallet_usage"]["main_pct"] <= 56.0
     assert s_auc["verified_validation_target_days"] == 20
 
     # Day 1 18:15 review: T+1 hold, MUST NOT close any position
@@ -420,7 +413,7 @@ def test_isolated_dual_wallet_paper_ledger_2day_exit_and_validation_gate():
     assert s_d1["closed_trades_count"] == 0
     assert s_d1["verified_validation_days"] == 1
 
-    # Day 2 18:15 review: exits 600101 on STOP_LOSS_CLOSE and 600102/002201 on TIME_EXIT_2D
+    # Day 2 18:15 review: 600101 hits HARD_STOP, 002201 (+1.0% < 3%) hits T2_WEAK_ROTATE, 600102 (+5.0% >= 3%) stays open to ride trend!
     s_d2 = sync_unified_paper_ledger(
         eng,
         market_truth={"trade_date": "2026-12-25", "applicable_trade_date": "2026-12-28"},
@@ -428,12 +421,12 @@ def test_isolated_dual_wallet_paper_ledger_2day_exit_and_validation_gate():
         effective_caps=caps_ver,
         mode="review",
     )
-    assert s_d2["open_positions_count"] == 0
-    assert s_d2["closed_trades_count"] == 3
+    assert s_d2["open_positions_count"] == 1
+    assert s_d2["open_positions"][0]["stock_code"] == "600102"
+    assert s_d2["closed_trades_count"] == 2
     reasons = {t["stock_code"]: t["exit_reason"] for t in s_d2["recent_closed_trades"]}
-    assert reasons["600101"] == "STOP_LOSS_CLOSE"
-    assert reasons["600102"] == "TIME_EXIT_2D"
-    assert reasons["002201"] == "TIME_EXIT_2D"
+    assert reasons["600101"] == "HARD_STOP"
+    assert reasons["002201"] == "T2_WEAK_ROTATE"
     assert s_d2["verified_validation_days"] == 2
 
 
@@ -561,11 +554,13 @@ def test_cross_surface_consistency_regime_living_pool_holdings_wecom_and_legacy_
     from server.engine.verified_strategy import decision_summary
 
     # 1. decision_summary emits aligned regime_label across every branch
-    d_cash = decision_summary(status="READY", counts={"icepoint": 0, "resonance": 0, "routine": 0}, plan_reasons=[])
-    assert d_cash["regime_label"] == "空仓等待" and "ICE" not in d_cash["regime_label"]
-    d_ice = decision_summary(status="READY", counts={"icepoint": 2, "resonance": 0, "routine": 0}, plan_reasons=[])
-    assert d_ice["regime_label"] == "冰点主战开放"
-    d_crash = decision_summary(status="READY", counts={"icepoint": 0, "resonance": 0, "routine": 0}, plan_reasons=[], crash_lock=True)
+    d_cash = decision_summary(status="READY", counts={"icepoint": 0, "domestic_mainline": 0, "resonance": 0}, plan_reasons=[])
+    assert d_cash["regime_label"] == "震荡空仓防守" and "ICE" not in d_cash["regime_label"]
+    d_ice = decision_summary(status="READY", counts={"icepoint": 2, "domestic_mainline": 0, "resonance": 0}, plan_reasons=[])
+    assert d_ice["regime_label"] == "冰点承接开放"
+    d_ml = decision_summary(status="READY", counts={"icepoint": 0, "domestic_mainline": 2, "resonance": 0}, plan_reasons=[])
+    assert d_ml["regime_label"] == "主线就绪 · 待09:26确认"
+    d_crash = decision_summary(status="READY", counts={"icepoint": 0, "domestic_mainline": 0, "resonance": 0}, plan_reasons=[], crash_lock=True)
     assert d_crash["regime_label"] == "暴跌熔断停买"
 
     # 2. WeCom markdown uses verified decision banner instead of legacy ICE label
@@ -589,7 +584,7 @@ def test_cross_surface_consistency_regime_living_pool_holdings_wecom_and_legacy_
     md = render_battle_chain_markdown("review", market_truth=mt_legacy, action_pool=pool_verified)["markdown"]
     assert "空仓等待" in md
     assert "冰点试错期" not in md
-    assert "没有冰点" in md
+    assert "空仓" in md
 
     # 3. Living Pool ignores pre-upgrade prev_pool_items and mirrors cockpit holdings_guard verbatim
     eng = _make_db()
@@ -641,7 +636,7 @@ def test_cross_surface_consistency_regime_living_pool_holdings_wecom_and_legacy_
     monkeypatch.setattr("server.engine.solo_cockpit.build_solo_cockpit", lambda *a, **kw: fake_cockpit)
     monkeypatch.setattr(se, "evaluate_and_evolve_daily", lambda *a, **kw: {"pitfall_tags": {}})
     lp = se.build_living_pool(eng, requested_date="2026-12-25")
-    assert lp["market_summary"]["cycle"] == "空仓等待"
+    assert lp["market_summary"]["cycle"] == "震荡空仓防守"
     assert [x["stock_code"] for x in lp["items"] if x["stage"] == "track"] == []  # 002232 filtered out!
     by_code = {x["stock_code"]: x for x in lp["items"]}
     assert by_code["600152"]["action_label"] == "主升加速 · 锁仓"
