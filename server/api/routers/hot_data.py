@@ -5882,6 +5882,12 @@ def _load_stock_detail_payload(stock_code: str, mode: str | None = None, light: 
             "FROM sm_stock_snapshot WHERE stock_code = :c AND trade_date = :td LIMIT 1",
             {"c": code, "td": snapshot_trade_date},
         )
+        kline_rows = _read_sql(
+            "SELECT trade_date, open, close, high, low, volume, amount, change_pct, turnover_ratio, pre_close "
+            "FROM sm_stock_kline WHERE stock_code = :c AND k_type = 1 AND adjust_type = 0 AND trade_date <= :td "
+            "ORDER BY trade_date DESC LIMIT 25",
+            {"c": code, "td": td},
+        )
         share_rows = _read_sql(
             "SELECT total_shares, list_a_shares FROM si_stock_shares "
             "WHERE stock_code = :c ORDER BY change_date DESC, id DESC LIMIT 1",
@@ -5897,6 +5903,11 @@ def _load_stock_detail_payload(stock_code: str, mode: str | None = None, light: 
             "FROM sm_stock_capital_flow_daily WHERE stock_code = :c AND trade_date = :td",
             {"c": code, "td": flow_trade_date},
         )
+        flow_hist_rows = _read_sql(
+            "SELECT main_net_inflow FROM sm_stock_capital_flow_daily "
+            "WHERE stock_code = :c AND trade_date <= :td ORDER BY trade_date DESC LIMIT 20",
+            {"c": code, "td": flow_trade_date or td},
+        )
         fin_rows = _read_sql(
             "SELECT basic_eps, net_asset_ps, roe_wtd, roa_wtd, gross_margin, net_margin, "
             "total_rev, net_profit_attr_sh, total_rev_yoy_gr, net_profit_yoy_gr, report_date "
@@ -5910,7 +5921,35 @@ def _load_stock_detail_payload(stock_code: str, mode: str | None = None, light: 
             "ORDER BY report_date DESC LIMIT 1",
             {"c": code, "td": td},
         )
-        quote = market_rows[0] if market_rows else {}
+        snap_quote = market_rows[0] if market_rows else {}
+        latest_kline = kline_rows[0] if kline_rows else {}
+        kline_trade_date = str(latest_kline.get("trade_date") or "")[:10] if latest_kline else ""
+        # Prefer canonical daily kline whenever it is strictly newer than stale sm_stock_snapshot (or snapshot is absent).
+        use_kline_quote = bool(
+            latest_kline and (not snap_quote or (kline_trade_date and kline_trade_date > str(snapshot_trade_date or "")))
+        )
+        if use_kline_quote:
+            quote = {
+                "price": latest_kline.get("close"),
+                "close": latest_kline.get("close"),
+                "change_pct": latest_kline.get("change_pct"),
+                "open": latest_kline.get("open"),
+                "high": latest_kline.get("high"),
+                "low": latest_kline.get("low"),
+                "volume": latest_kline.get("volume"),
+                "amount": latest_kline.get("amount"),
+                "turnover_ratio": latest_kline.get("turnover_ratio"),
+                "pre_close": latest_kline.get("pre_close"),
+                "market_cap": None,
+            }
+            effective_quote_date = kline_trade_date or td
+            effective_quote_source = "kline"
+            effective_detail_source = "kline_light"
+        else:
+            quote = snap_quote
+            effective_quote_date = snapshot_trade_date or td
+            effective_quote_source = "snapshot"
+            effective_detail_source = "snapshot_light"
         shares = share_rows[0] if share_rows else {}
         fin = fin_rows[0] if fin_rows else {}
         holder = holder_rows[0] if holder_rows else {}
@@ -5919,6 +5958,36 @@ def _load_stock_detail_payload(stock_code: str, mode: str | None = None, light: 
         bvps = float(fin.get("net_asset_ps") or 0)
         total_shares = float(shares.get("total_shares") or 0)
         float_shares = float(shares.get("list_a_shares") or 0)
+        pe_ttm_val = round(price_val / eps, 2) if eps and eps > 0 and price_val else None
+        pb_val = round(price_val / bvps, 2) if bvps and bvps > 0 and price_val else None
+        technical_light: dict = {}
+        volume_ratio_val = None
+        if kline_rows:
+            closes = [float(r["close"]) for r in kline_rows if r.get("close") is not None]
+            vols = [float(r["volume"]) for r in kline_rows if r.get("volume") is not None]
+            lows = [float(r["low"]) for r in kline_rows[:10] if r.get("low") is not None]
+            highs = [float(r["high"]) for r in kline_rows[:10] if r.get("high") is not None]
+            ma5 = round(sum(closes[:5]) / len(closes[:5]), 2) if len(closes) >= 5 else None
+            ma10 = round(sum(closes[:10]) / len(closes[:10]), 2) if len(closes) >= 10 else None
+            ma20 = round(sum(closes[:20]) / len(closes[:20]), 2) if len(closes) >= 20 else None
+            if len(vols) >= 6:
+                avg5_prev = sum(vols[1:6]) / 5.0
+                if avg5_prev > 0:
+                    volume_ratio_val = round(vols[0] / avg5_prev, 2)
+            technical_light = {
+                "ma": {"ma5": ma5, "ma10": ma10, "ma20": ma20},
+                "support": round(min(lows), 2) if lows else None,
+                "resistance": round(max(highs), 2) if highs else None,
+                "trend": {
+                    "short": ("多头" if (ma5 and price_val >= ma5) else "偏弱") if ma5 else None,
+                    "mid": ("多头" if (ma20 and price_val >= ma20) else "偏弱") if ma20 else None,
+                    "long": ("多头" if (ma20 and ma5 and ma5 >= ma20) else "震荡") if (ma5 and ma20) else None,
+                },
+            }
+        flow_vals_wan = [float(r.get("main_net_inflow") or 0) / 10000 for r in flow_hist_rows]
+        flow_3d_val = round(sum(flow_vals_wan[:3]), 2) if len(flow_vals_wan) >= 3 else None
+        flow_5d_val = round(sum(flow_vals_wan[:5]), 2) if len(flow_vals_wan) >= 5 else None
+        flow_20d_val = round(sum(flow_vals_wan[:20]), 2) if len(flow_vals_wan) >= 5 else None
         payload = {
             "basic": basic,
             "market": {
@@ -5932,6 +6001,9 @@ def _load_stock_detail_payload(stock_code: str, mode: str | None = None, light: 
                 "volume": quote.get("volume"),
                 "amount": quote.get("amount"),
                 "turnover_ratio": quote.get("turnover_ratio"),
+                "volume_ratio": volume_ratio_val,
+                "pe_ttm": pe_ttm_val,
+                "pb": pb_val,
                 "total_shares": total_shares,
                 "float_shares": float_shares,
                 "market_cap": quote.get("market_cap") or (round(price_val * total_shares, 2) if price_val and total_shares else None),
@@ -5946,31 +6018,31 @@ def _load_stock_detail_payload(stock_code: str, mode: str | None = None, light: 
                     "sm_net_inflow": float(flow_rows[0].get("sm_net_inflow") or 0) / 10000,
                     "data_source": flow_rows[0].get("data_source") or "east",
                 } if flow_rows else {}),
-                "flow_3d": None,
-                "flow_5d": None,
-                "flow_20d": None,
+                "flow_3d": flow_3d_val,
+                "flow_5d": flow_5d_val,
+                "flow_20d": flow_20d_val,
                 "dragon_tiger": {"count_20d": 0, "inst_net_buy": None, "seats": []},
             },
             "finance": {"latest": fin, "quarters": [fin] if fin else []},
             "valuation": {
-                "pe_ttm": round(price_val / eps, 2) if eps and eps > 0 and price_val else None,
+                "pe_ttm": pe_ttm_val,
                 "pe_percentile": None,
-                "pb": round(price_val / bvps, 2) if bvps and bvps > 0 and price_val else None,
+                "pb": pb_val,
                 "pb_percentile": None,
                 "verdict": None,
             },
-            "technical": {},
+            "technical": technical_light,
             "news": {"notices": [], "news": []},
             "holder": holder,
             "holding": None,
             "industry": industry_rows[0].get("plate_name") if industry_rows else None,
             "concepts": [row.get("name") for row in concept_rows if row.get("name")],
-            "trade_date": snapshot_trade_date or td,
+            "trade_date": effective_quote_date,
             "requested_trade_date": td,
-            "quote_trade_date": snapshot_trade_date or td,
+            "quote_trade_date": effective_quote_date,
             "flow_trade_date": flow_trade_date,
-            "quote_source": "snapshot",
-            "detail_source": "snapshot_light",
+            "quote_source": effective_quote_source,
+            "detail_source": effective_detail_source,
             "hot_rank": {},
         }
     else:
@@ -6141,7 +6213,11 @@ def _generate_ai_analysis(
             content = content.split("```")[1] if content.startswith("```") else content
             content = content.split("```")[0]
         return _merge_ai_analysis_with_snapshot(
-            {"conclusion": content.strip(), "source": ai_src},
+            {
+                "conclusion": content.strip(),
+                "source": ai_src,
+                "analysis_date": str(trade_date or "")[:10] or None,
+            },
             code,
             name,
             market,

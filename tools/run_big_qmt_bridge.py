@@ -1019,15 +1019,29 @@ def _assert_membership_runtime(engine, build_sha: str) -> None:
     expected = resolve_reference_build_sha(build_sha)
     if _git_head() != expected:
         raise RuntimeError("QMT_REFERENCE_CHECKOUT_BUILD_CHANGED")
-    with engine.connect() as connection:
-        activated, _activation = check_qmt_edge_release_activation(
-            connection, expected_build_sha=expected,
-        )
-        if not activated:
+    if (
+        os.name == "nt"
+        and str(os.environ.get("PROBIGA_CO_LOCATED_WINDOWS_QMT") or "").strip() == "1"
+    ):
+        from server.api.scheduler_runtime import _co_located_windows_qmt_ready
+
+        co_ok, _co_reason = _co_located_windows_qmt_ready(engine, build_sha=expected)
+        if not co_ok:
             raise RuntimeError("QMT_REFERENCE_RELEASE_NOT_ACTIVE")
-        ready, identity = check_qmt_windows_edge_identity(
-            connection, expected_build_sha=expected,
-        )
+        with engine.connect() as connection:
+            ready, identity = check_qmt_windows_edge_identity(
+                connection, expected_build_sha=expected,
+            )
+    else:
+        with engine.connect() as connection:
+            activated, _activation = check_qmt_edge_release_activation(
+                connection, expected_build_sha=expected,
+            )
+            if not activated:
+                raise RuntimeError("QMT_REFERENCE_RELEASE_NOT_ACTIVE")
+            ready, identity = check_qmt_windows_edge_identity(
+                connection, expected_build_sha=expected,
+            )
     current = identity.get("current") or {}
     if not ready or str(current.get("host_name") or "").casefold() != socket.gethostname().casefold():
         raise RuntimeError("QMT_REFERENCE_EXECUTOR_IDENTITY_UNAVAILABLE")
