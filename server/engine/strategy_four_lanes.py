@@ -1915,8 +1915,8 @@ def confirm_auction_pool(
         if exec_td:
             if d != exec_td:
                 return False
-            # Strictly accept 09:25..09:30 official auction window (reject pre-09:25 virtual and post-09:30 continuous prices)
-            if len(ts) >= 16 and not ("09:25" <= ts[11:16] <= "09:30"):
+            # Strictly accept 09:25..09:29 official auction window (exclude 09:30+ continuous prices)
+            if len(ts) >= 16 and not ("09:25" <= ts[11:16] < "09:30"):
                 return False
             return True
         if td:
@@ -1982,10 +1982,45 @@ def confirm_auction_pool(
                 except Exception as exc:
                     _LOG.warning("confirm_auction_pool sm_stock_current read failed: %s", exc)
 
+            def _load_minute_open(codes_subset: list[str]) -> None:
+                if not codes_subset or not exec_td:
+                    return
+                mph = ",".join(f":mn{i}" for i in range(len(codes_subset)))
+                try:
+                    from server.common.db import get_minute_engine
+                    min_eng = get_minute_engine()
+                except Exception:
+                    min_eng = None
+                target_eng = min_eng if (min_eng is not None and getattr(engine.dialect, "name", "") != "sqlite") else engine
+                try:
+                    with target_eng.connect() as mconn:
+                        mrows = mconn.execute(
+                            text(
+                                f"SELECT stock_code, open, trade_time "
+                                f"FROM sm_stock_minute "
+                                f"WHERE trade_date = :d AND stock_code IN ({mph}) AND open > 0 "
+                                f"ORDER BY stock_code ASC, trade_time ASC"
+                            ),
+                            {"d": exec_td, **{f"mn{i}": c for i, c in enumerate(codes_subset)}},
+                        ).fetchall()
+                    for sc, op, _tt in mrows:
+                        code6 = str(sc).zfill(6)
+                        if code6 in qmap:
+                            continue
+                        op_f = float(op or 0)
+                        if op_f > 0:
+                            qmap[code6] = {"open": op_f, "pre_close": 0.0, "change_pct": 0.0}
+                except Exception as exc:
+                    _LOG.warning("confirm_auction_pool sm_stock_minute open fallback failed: %s", exc)
+
             # After 09:30 continuous trading starts, sm_stock_current.price is no longer the auction open;
-            # never contaminate auction_open with intraday continuous prices.
+            # never contaminate auction_open with intraday continuous prices. Prefer close snapshot, then
+            # earliest minute bar open, and only fall back to sm_stock_current if its timestamp is strictly
+            # inside the official 09:25..09:29 auction window (enforced by _current_quote_is_fresh).
             if prefer_snapshot_open:
                 _load_snapshot_open(all_codes)
+                _load_minute_open([c for c in all_codes if c not in qmap])
+                _load_current_quotes([c for c in all_codes if c not in qmap])
             else:
                 _load_current_quotes(all_codes)
                 _load_snapshot_open([c for c in all_codes if c not in qmap])
@@ -2002,13 +2037,13 @@ def confirm_auction_pool(
         now_hhmm_b = _now_shanghai().strftime("%H:%M")
         try:
             with engine.connect() as conn:
-                if now_hhmm_b <= "09:30":
+                if now_hhmm_b < "09:30":
                     b_row = conn.execute(
                         text(
                             "SELECT COUNT(*) AS n, SUM(CASE WHEN change_pct > 0 THEN 1 ELSE 0 END) AS up_n "
                             "FROM sm_stock_current "
                             "WHERE price > 0 AND LEFT(CAST(snapshot_at AS CHAR), 10) = :d "
-                            "AND SUBSTR(CAST(snapshot_at AS CHAR), 12, 5) BETWEEN '09:25' AND '09:30' "
+                            "AND SUBSTR(CAST(snapshot_at AS CHAR), 12, 5) BETWEEN '09:25' AND '09:29' "
                             "AND (stock_code LIKE '00%' OR stock_code LIKE '30%' "
                             "     OR stock_code LIKE '60%' OR stock_code LIKE '68%')"
                         ),

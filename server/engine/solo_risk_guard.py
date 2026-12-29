@@ -625,6 +625,10 @@ def sync_unified_paper_ledger(
     with engine.begin() as conn:
         raw = _kv_get(conn, KEY_UNIFIED_PAPER_LEDGER, None, for_update=True)
         state = dict(raw) if isinstance(raw, dict) else _default_unified_paper_state()
+        # Reject out-of-order historical review replays so D-1 never overwrites D's curve or positions.
+        prev_review_td = str(state.get("last_review_date") or "")[:10]
+        if mode == "review" and prev_review_td and td < prev_review_td:
+            return _summarize_unified_paper_state(state)
         init_cap = float(state.get("initial_capital") or UNIFIED_PAPER_INITIAL_CASH)
         cash = float(state.get("cash") if state.get("cash") is not None else init_cap)
         open_positions: list[dict[str, Any]] = [dict(p) for p in (state.get("open_positions") or [])]
@@ -1144,7 +1148,7 @@ def sync_unified_paper_ledger(
         if mode == "review" and is_defense_day and not prev_was_defense:
             defense_days += 1
 
-        if mode == "review" or curve_td not in prev_curve_by_d:
+        if mode == "review" or opened_count > 0 or curve_td not in prev_curve_by_d:
             prev_curve_by_d[curve_td] = {
                 "trade_date": curve_td,
                 "nav": nav,
@@ -1273,7 +1277,7 @@ def record_shadow_snapshot(engine, cockpit_payload: dict[str, Any]) -> dict[str,
     recorded = 0
     now_str = _now_shanghai_str()
     with engine.begin() as conn:
-        rows = list(_kv_get(conn, KEY_SHADOW_LEDGER, []) or [])
+        rows = list(_kv_get(conn, KEY_SHADOW_LEDGER, [], for_update=True) or [])
         existing_idx = {
             (str(r.get("trade_date")), str(r.get("track")), str(r.get("stock_code"))): idx
             for idx, r in enumerate(rows)

@@ -860,11 +860,15 @@ def test_v3_6_and_7_stock_detail_ai_cache_and_deepseek_no_forced_copilot_prompt(
         "generate_local_llm_text",
         lambda prompt, **kw: llm_calls.append(1) or ("### 趋势判断\n强势", "antigravity", "gemini-hydrogen"),
     )
-    hot_data._cache_set("stock_detail_ai:000948:2026-12-29:0", None)
-    r1 = hot_data._generate_ai_analysis("000948", "南天信息", {"price": 15.05}, {}, {}, {}, {}, "IT", [], None, trade_date="2026-12-29")
-    r2 = hot_data._generate_ai_analysis("000948", "南天信息", {"price": 15.15}, {}, {}, {}, {}, "IT", [], None, trade_date="2026-12-29")
+    hot_data._cache_drop_prefix("stock_detail_ai:000948:2026-12-29:")
+    r1 = hot_data._generate_ai_analysis("000948", "南天信息", {"price": 15.05}, {}, {}, {}, {}, "IT", [], None, trade_date="2026-12-29", mode="post_close")
+    r2 = hot_data._generate_ai_analysis("000948", "南天信息", {"price": 15.15}, {}, {}, {}, {}, "IT", [], None, trade_date="2026-12-29", mode="post_close")
     assert len(llm_calls) == 1
     assert r1["conclusion"] == r2["conclusion"]
+    # v4 #8: distinct market mode (intraday vs post_close) must not reuse stale intraday AI cache
+    r3 = hot_data._generate_ai_analysis("000948", "南天信息", {"price": 15.20}, {}, {}, {}, {}, "IT", [], None, trade_date="2026-12-29", mode="intraday")
+    assert len(llm_calls) == 2
+    assert r3["conclusion"] == r1["conclusion"]
 
 
 def test_v3_8_ai_screen_sql_lexer_blocks_all_bypasses():
@@ -908,5 +912,356 @@ def test_v3_14_and_18_premarket_non_trading_skip_and_ext_core_min3():
         "available_count": 37,
         "missing_symbols": ["nasdaq", "sp500", "dow", "kospi"],  # 3 core present (nikkei, hang_seng, taiwan)
     }) == 0
+
+
+def test_v4_sql_lexer_blocks_backtick_and_window_aliases_and_supports_offset():
+    """v4 #4, #10, #17: block backtick/window alias comma-join bypasses, @@var/DATABASE(), allow EXTRACT/REPLACE/LIMIT OFFSET."""
+    import pytest
+    from server.api.routers.hot_data import _validate_ai_screen_sql
+
+    for bad_sql in (
+        "SELECT * FROM sm_stock_kline window, st_strategy_center_config",
+        "SELECT * FROM sm_stock_kline `where`, st_strategy_center_config",
+        "SELECT * FROM sm_stock_kline `limit`, other_db.secrets",
+        "SELECT * FROM sm_stock_kline AS where, st_strategy_center_config",
+        "SELECT @@version FROM sm_stock_kline",
+        "SELECT DATABASE() FROM sm_stock_kline",
+        "SELECT CURRENT_USER FROM sm_stock_kline",
+    ):
+        with pytest.raises(ValueError):
+            _validate_ai_screen_sql(bad_sql)
+
+    q_offset = _validate_ai_screen_sql(
+        "SELECT stock_code, REPLACE(stock_code, '0', 'x'), EXTRACT(MONTH FROM trade_date) "
+        "FROM `sm_stock_kline` WHERE trade_date='2026-12-29' LIMIT 10 OFFSET 0",
+        max_limit=20,
+    )
+    assert q_offset.endswith("LIMIT 10 OFFSET 0")
+    q_clamped = _validate_ai_screen_sql(
+        "SELECT stock_code FROM sm_stock_kline LIMIT 100 OFFSET 5",
+        max_limit=20,
+    )
+    assert q_clamped.endswith("LIMIT 20 OFFSET 5")
+
+
+def test_v4_announcement_resource_block_triggers_cninfo_fallback():
+    """v4 #5: BigQmtResourceBlocked / QMT_HISTORY_RESOURCE_PRESSURE triggers clean CNInfo fallback."""
+    from integrations.bigqmt.spool import BigQmtResourceBlocked
+    from server.common.qmt_announcement_pit import (
+        ANNOUNCEMENT_FALLBACK_REASON_CODES,
+        _explicit_qmt_unavailability_reason,
+    )
+    from tools.qmt_announcement_task_contract import QMT_ANNOUNCEMENT_FALLBACK_REASON_CODES
+
+    exc = BigQmtResourceBlocked('Big QMT announcement blocked: QMT_HISTORY_RESOURCE_PRESSURE: {"blocked_reasons":["AVAILABLE_PHYSICAL"]}')
+    reason = _explicit_qmt_unavailability_reason(exc)
+    assert reason == "QMT_ANNOUNCEMENT_RESOURCE_BLOCKED"
+    assert reason in ANNOUNCEMENT_FALLBACK_REASON_CODES
+    assert ANNOUNCEMENT_FALLBACK_REASON_CODES == QMT_ANNOUNCEMENT_FALLBACK_REASON_CODES
+
+
+def test_v4_colocated_lease_retries_across_authorized_window_and_startup(monkeypatch):
+    """v4 #6: co-located transient activation outage retries beyond MAX_ATTEMPTS while authorized_until holds, and start() retries."""
+    import threading
+    import time
+    from server.api import scheduler_runtime as sr
+
+    class _DoneStub:
+        def __init__(self, max_waits=20):
+            self.calls = 0
+            self.max_waits = max_waits
+
+        def wait(self, timeout=None):
+            self.calls += 1
+            return self.calls > self.max_waits
+
+        def is_set(self):
+            return False
+
+    shutdowns = []
+    monkeypatch.setenv("PROBIGA_CO_LOCATED_WINDOWS_QMT", "1")
+    monkeypatch.setattr(sr, "begin_scheduler_shutdown", lambda: shutdowns.append(True))
+    lease = object.__new__(sr._WindowsSchedulerLease)
+    lease.done = _DoneStub(20)
+    lease.stop_event = threading.Event()
+    lease.lost = threading.Event()
+    lease.verified = threading.Event()
+    lease.verified.set()
+    lease.interval_seconds = 0.001
+    lease.cycle_seconds = 30.0
+    lease.authorized_until = time.monotonic() + 60.0
+    lease._last_cycle_evidence_json = "{}"
+    transient = sr.SchedulerOwnerLeaseLost("scheduler_lease_activation_unavailable:linux_active_lease_unavailable")
+    outcomes = [transient] * 6 + [True]
+    calls = []
+
+    def _cycle():
+        calls.append(len(calls) + 1)
+        r = outcomes.pop(0) if outcomes else True
+        if isinstance(r, BaseException):
+            raise r
+        return True
+
+    lease._cycle = _cycle
+    lease._run()
+    assert len(calls) >= 7
+    assert shutdowns == []
+    assert not lease.lost.is_set()
+
+
+def test_v4_pit_coverage_replay_after_interleaved_writer_is_idempotent():
+    """v4 live incident root cause: replaying an earlier batch after #136 interleaved never duplicates or corrupts known_at chain."""
+    from datetime import datetime
+    from sqlalchemy import create_engine, text
+    from server.common.pit_facts import (
+        EVENT_FALLBACK_REASON_CODES,
+        PIT_AVAILABLE,
+        QMT_EVENT_SOURCE,
+        append_source_coverage,
+        canonical_hash,
+        ensure_pit_fact_schema,
+        load_event_facts,
+    )
+
+    assert "QMT_ANNOUNCEMENT_RESOURCE_BLOCKED" in EVENT_FALLBACK_REASON_CODES
+    eng = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    ensure_pit_fact_schema(eng)
+    empty_resp_hash = canonical_hash({"schema": "probiga.pit-event-source-response.v1", "rows": []})
+
+    def _ev(cutoff: datetime, known: datetime, batch_tag: str) -> dict:
+        return {
+            "schema": "probiga.qmt-announcement-batch.v1",
+            "provider": QMT_EVENT_SOURCE,
+            "period": "announcement",
+            "catalog_batch_id": "cat-20261229",
+            "catalog_member_count": 1,
+            "fact_cutoff_at": cutoff.isoformat(timespec="microseconds"),
+            "received_at": known.isoformat(timespec="microseconds"),
+            "decision_at": known.isoformat(timespec="microseconds"),
+            "query_end_time": cutoff.strftime("%Y%m%d%H%M%S"),
+            "source_response_hash": empty_resp_hash,
+            "global_batch_root_hash": canonical_hash({"batch": batch_tag}),
+            "catalog_manifest_hash": canonical_hash({"manifest": "m1"}),
+            "catalog_member_set_hash": canonical_hash({"members": ["002507"]}),
+        }
+
+    t1_cut = datetime(2026, 12, 29, 20, 58, 49)
+    t1_known = datetime(2026, 12, 29, 22, 4, 51)
+    r1 = append_source_coverage(
+        eng,
+        fact_kind="event",
+        stock_code="002507",
+        window_start="2026-11-29",
+        window_end="2026-12-29",
+        known_at=t1_known,
+        received_at=t1_known,
+        covered_through_at=t1_cut,
+        watermark_kind="QUERY_CUTOFF",
+        watermark_evidence=_ev(t1_cut, t1_known, "b1"),
+        source_rows=[],
+        fact_bindings=[],
+        source=QMT_EVENT_SOURCE,
+        batch_id="qmt-ann-20261229T205849-test",
+    )
+    assert r1.idempotent is False
+    # Interleaved later writer appends rev 2 with newer known_at
+    t2_cut = datetime(2026, 12, 29, 22, 18, 54)
+    t2_known = datetime(2026, 12, 29, 22, 18, 56)
+    r2 = append_source_coverage(
+        eng,
+        fact_kind="event",
+        stock_code="002507",
+        window_start="2026-12-26",
+        window_end="2026-12-29",
+        known_at=t2_known,
+        received_at=t2_known,
+        covered_through_at=t2_cut,
+        watermark_kind="QUERY_CUTOFF",
+        watermark_evidence=_ev(t2_cut, t2_known, "exposure1"),
+        source_rows=[],
+        fact_bindings=[],
+        source=QMT_EVENT_SOURCE,
+        batch_id="exposure-risk-test1",
+    )
+    assert r2.revision_no == 2
+    # Replay of b1 must recognize existing committed row without inserting rev 3
+    r1_again = append_source_coverage(
+        eng,
+        fact_kind="event",
+        stock_code="002507",
+        window_start="2026-11-29",
+        window_end="2026-12-29",
+        known_at=t1_known,
+        received_at=t1_known,
+        covered_through_at=t1_cut,
+        watermark_kind="QUERY_CUTOFF",
+        watermark_evidence=_ev(t1_cut, t1_known, "b1"),
+        source_rows=[],
+        fact_bindings=[],
+        source=QMT_EVENT_SOURCE,
+        batch_id="qmt-ann-20261229T205849-test",
+    )
+    assert r1_again.idempotent is True
+    assert r1_again.coverage_id == r1.coverage_id
+    with eng.connect() as conn:
+        cnt = conn.execute(text("SELECT COUNT(*) FROM st_pit_source_coverage WHERE stock_code='002507'")).scalar()
+    assert cnt == 2
+    rb = load_event_facts(
+        eng,
+        codes=["002507"],
+        decision_at=datetime(2026, 12, 29, 22, 20, 0),
+        fact_cutoff_at=datetime(2026, 12, 29, 22, 18, 54),
+        start_date="2026-12-26",
+        end_date="2026-12-29",
+        require_qmt_complete_batch=False,
+    )
+    assert rb.status_for("002507") == PIT_AVAILABLE
+
+
+def test_v4_release_evidence_rejects_intraday_manual_run_before_ready_cutoff():
+    """v4 #14 & #16: target_trade_date fallback rejects pre-cutoff runs; closeout tasks in NON_TRADING_DAY_SKIP_TYPES."""
+    import hashlib
+    import json
+    from server.api import scheduler_runtime as sr
+
+    assert "daily_data_closeout_verify" in sr.NON_TRADING_DAY_SKIP_TYPES
+    assert "daily_data_closeout_repair" in sr.NON_TRADING_DAY_SKIP_TYPES
+
+    sha = "a" * 40
+    run_uid = "b" * 32
+    replay = "{}"
+    replay_sha = hashlib.sha256(replay.encode("utf-8")).hexdigest()
+
+    def _make_row(started_at: str):
+        core = {
+            "schema": sr._HISTORY_EVIDENCE_SCHEMA,
+            "run_uid": run_uid,
+            "task_id": 115,
+            "task_type": "target_turnover_snapshot",
+            "status": "success",
+            "exit_code": 0,
+            "build_sha": sha,
+            "validation_checked": True,
+            "validation_ok": True,
+            "target_trade_date": "2026-12-29",
+            "started_at": started_at,
+            "machine_output_sha256": replay_sha,
+            "replay_output": replay,
+            "replay_output_sha256": replay_sha,
+        }
+        ev = {**core, "evidence_sha256": hashlib.sha256(json.dumps(core, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()}
+        return {
+            "id": 115,
+            "task_type": "target_turnover_snapshot",
+            "_release_terminal_run_uid": run_uid,
+            "_release_terminal_exit_code": 0,
+            "_release_terminal_status": "success",
+            "_release_terminal_build_sha": sha,
+            "_release_terminal_output": json.dumps(ev, sort_keys=True),
+            "_release_expected_target_required": True,
+            "_release_expected_target_available": True,
+            "_release_expected_target_date": "2026-12-29",
+        }
+
+    # 10:30 manual run precedes target_turnover_snapshot 15:50 ready cutoff -> rejected
+    assert sr._release_history_evidence_valid(_make_row("2026-12-29 10:30:00"), sha) is False
+    # 15:55 post-close run meets 15:50 ready cutoff -> accepted
+    assert sr._release_history_evidence_valid(_make_row("2026-12-29 15:55:00"), sha) is True
+
+
+def test_v4_arena_and_paper_ledger_reject_out_of_order_review():
+    """v4 #12 & #17: out-of-order D-1 review never overwrites D curve in arena or unified paper ledger."""
+    from sqlalchemy import text
+    from server.engine import arena_evolution, solo_risk_guard
+    from server.engine.gj_live_broker import _kv_get
+
+    eng = _mem_db()
+    with eng.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO sm_stock_kline "
+            "(stock_code, trade_date, k_type, adjust_type, open, high, low, close, volume, change_pct) VALUES "
+            "('600152','2026-12-28',1,0,7.0,7.2,6.9,7.1,1000,1.4),"
+            "('600152','2026-12-29',1,0,7.1,7.3,7.0,7.2,1000,1.4)"
+        ))
+    arena_evolution.sync_arena_challengers(eng, mode="review", trade_date="2026-12-29")
+    arena_evolution.sync_arena_challengers(eng, mode="review", trade_date="2026-12-28")
+    with eng.connect() as conn:
+        doc = _kv_get(conn, arena_evolution.KEY_ARENA_LEDGER, {})
+    for bk in doc["books"].values():
+        assert bk["last_review_date"] == "2026-12-29"
+        assert [e["trade_date"] for e in bk["equity_curve"]] == ["2026-12-29"]
+
+    truth_d = {"trade_date": "2026-12-29", "no_trade_gate": {"no_trade": True}, "metrics": {"return_median_pct": 0.0}}
+    truth_prev = {"trade_date": "2026-12-28", "no_trade_gate": {"no_trade": True}, "metrics": {"return_median_pct": -1.0}}
+    caps = {"effective_position_cap_pct": 0, "effective_single_cap_pct": 0}
+    solo_risk_guard.sync_unified_paper_ledger(eng, market_truth=truth_d, action_pool={"trade_date": "2026-12-29", "flat_items": []}, effective_caps=caps, mode="review")
+    solo_risk_guard.sync_unified_paper_ledger(eng, market_truth=truth_prev, action_pool={"trade_date": "2026-12-28", "flat_items": []}, effective_caps=caps, mode="review")
+    with eng.connect() as conn:
+        st = _kv_get(conn, solo_risk_guard.KEY_UNIFIED_PAPER_LEDGER, {})
+    assert st["last_review_date"] == "2026-12-29"
+    assert [e["trade_date"] for e in st["equity_curve"]] == ["2026-12-29"]
+
+
+def test_v4_p0_1_2_3_and_p1_11_wecom_idem_cockpit_and_minute_open_fallback():
+    """v4 #1/#2/#3/#11: WeCom idem_key matches content_sha256; cockpit reads market_open_up_pct & clears D-1 open; post-09:30 minute fallback."""
+    from datetime import datetime
+    from pathlib import Path
+    from sqlalchemy import text
+    from integrations.wecom import delivery as wecom_del
+    from server.engine import solo_cockpit, strategy_four_lanes
+
+    repo_root = Path(__file__).resolve().parents[1]
+    # 1. Verify battle_chain_delivery no longer passes static truth_hash as idem_key
+    src = (repo_root / "server" / "common" / "battle_chain_delivery.py").read_text(encoding="utf-8")
+    assert "battle-chain:{window}:{truth['trade_date']}:{rendered['content_sha256']}" in src
+    assert "battle-chain:intraday:{slot}:{rendered['content_sha256']}" in src
+
+    # 2. Verify solo_cockpit uses pool['market_open_up_pct'] and resets D-1 snap_open
+    cockpit_src = (repo_root / "server" / "engine" / "solo_cockpit.py").read_text(encoding="utf-8")
+    assert 'pool.get("market_open_up_pct")' in cockpit_src
+    assert 'base_sn["snap_open"] = None' in cockpit_src
+
+    # 3. Post-09:30 confirm_auction_pool falls back to earliest sm_stock_minute open when snapshot is D-1
+    from sqlalchemy import create_engine
+    eng = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    with eng.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE sm_stock_snapshot (stock_code TEXT, open REAL, price REAL, pre_close REAL, change_pct REAL, trade_date TEXT)"
+        ))
+        conn.execute(text(
+            "INSERT INTO sm_stock_snapshot (stock_code, open, price, pre_close, change_pct, trade_date) "
+            "VALUES ('600152', 7.00, 7.10, 6.95, 2.15, '2026-12-29')"
+        ))
+        conn.execute(text(
+            "CREATE TABLE sm_stock_minute (stock_code TEXT, trade_date TEXT, trade_time TEXT, open REAL)"
+        ))
+        conn.execute(text(
+            "INSERT INTO sm_stock_minute VALUES "
+            "('600152', '2026-12-30', '2026-12-30 09:31:00', 7.25),"
+            "('600152', '2026-12-30', '2026-12-30 09:32:00', 7.40)"
+        ))
+    pool = {
+        "trade_date": "2026-12-29",
+        "execution_date": "2026-12-30",
+        "flat_items": [{
+            "stock_code": "600152",
+            "stock_name": "维科技术",
+            "close": 7.10,
+            "strategy_key": "domestic_mainline",
+            "verified_plan": {"strategy_key": "domestic_mainline", "requires_market_open_up_pct": 50.0},
+        }],
+    }
+    import unittest.mock as mock
+    with mock.patch.object(strategy_four_lanes, "_now_shanghai", return_value=datetime(2026, 12, 30, 9, 35, 0)):
+        out = strategy_four_lanes.confirm_auction_pool(
+            eng, pool, market_open_up_pct=62.0, persist=False
+        )
+    it = out["flat_items"][0]
+    assert it["auction_open"] == 7.25
+    assert it["auction_status"] == "EXECUTABLE"
+    assert out["market_open_up_pct"] == 62.0
+    assert wecom_del is not None
+
+
 
 

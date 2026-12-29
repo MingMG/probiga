@@ -188,6 +188,7 @@ def refresh_premarket_recommend_pool(
 
     # Load morning overseas quotes; on live execution morning attempt one bounded fallback capture before 09:15 auction
     overseas = load_premarket_overseas(engine, exec_d, cutoff_str)
+    effective_cutoff = cutoff_str
     if (
         overseas.get("status") != "READY"
         and is_live_morning
@@ -197,9 +198,15 @@ def refresh_premarket_recommend_pool(
         try:
             from tools.refresh_external_market_context import capture_current_observation
             capture_current_observation(engine)
-            overseas = load_premarket_overseas(engine, exec_d, _now_shanghai().strftime("%Y-%m-%d %H:%M:%S"))
+            now_cap = _now_shanghai().strftime("%Y-%m-%d %H:%M:%S")
+            overseas = load_premarket_overseas(engine, exec_d, now_cap)
+            effective_cutoff = str(overseas.get("captured_at") or now_cap)[:19]
         except Exception as exc:
             _LOG.warning("premarket fallback overseas capture failed: %s", exc)
+    elif overseas.get("captured_at"):
+        cap_s = str(overseas.get("captured_at") or "")[:19]
+        if cap_s > effective_cutoff:
+            effective_cutoff = cap_s
 
     bull_inds, bear_inds = overseas_industry_signals(overseas)
     plan = dict(base_pool.get("verified_plan_context") or {})
@@ -207,10 +214,10 @@ def refresh_premarket_recommend_pool(
     if overseas.get("status") == "READY":
         try:
             with engine.connect() as conn:
-                ext_gate = evaluate_external_market_gate(conn, as_of_cutoff=cutoff_str) or {}
+                ext_gate = evaluate_external_market_gate(conn, as_of_cutoff=effective_cutoff) or {}
         except Exception as exc:
             _LOG.warning("premarket external_gate read failed: %s", exc)
-    global_panorama = build_global_macro_panorama(engine, cutoff_at=cutoff_str)
+    global_panorama = build_global_macro_panorama(engine, cutoff_at=effective_cutoff)
 
     # 1. Re-evaluate post-close verified picks against pre-08:30 critical notices & overseas bearish block
     base_items = [json.loads(json.dumps(x, ensure_ascii=False, default=str)) for x in (base_pool.get("flat_items") or [])]

@@ -533,16 +533,32 @@ def _read_signed_announcement_completion(
                         current_contract_build_sha=consumer_release_id,
                     )
             except RuntimeError:
-                # Co-located Windows primary (non-production env) or explicit co-located QMT opt-in shares the same release SHA
-                is_colocated_win = os.name == "nt" and (
-                    str(os.environ.get("PROBIGA_CO_LOCATED_WINDOWS_QMT") or "").strip() == "1"
-                    or str(os.environ.get("PROBIGA_DEPLOYMENT_MODE") or "").strip().lower() != "production"
+                # Co-located Windows QMT mode requires explicit opt-in, exact release SHA,
+                # and active primary scheduler verification (matches _validated_completed_stage_checkpoint).
+                is_colocated_win = (
+                    os.name == "nt"
+                    and str(os.environ.get("PROBIGA_CO_LOCATED_WINDOWS_QMT") or "").strip() == "1"
                 )
-                if not (
+                same_sha = (
                     is_colocated_win
                     and str(checkpoint.get("build_sha") or "").strip().lower() == str(consumer_release_id).strip().lower()
                     and str(attempt.get("release_id") or "").strip().lower() == str(consumer_release_id).strip().lower()
-                ):
+                )
+                if not same_sha:
+                    continue
+                try:
+                    from server.api.scheduler_runtime import _verified_linux_activation_build
+                    from server.common.config import get_scheduler_runtime_config
+
+                    with (nullcontext(engine) if hasattr(engine, "execute") else engine.connect()) as connection:
+                        linux_sha, _reason = _verified_linux_activation_build(
+                            connection,
+                            build_sha=str(consumer_release_id).strip().lower(),
+                            expected_poll_seconds=int(get_scheduler_runtime_config()["poll_seconds"]),
+                        )
+                    if linux_sha != str(consumer_release_id).strip().lower():
+                        continue
+                except Exception:
                     continue
         binding = {
             "schema": FROZEN_INITIAL_ANNOUNCEMENT_SCHEMA, "task_type": stage,

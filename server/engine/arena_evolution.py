@@ -154,22 +154,24 @@ def _summarize_book(book: Mapping[str, Any], *, is_champion: bool = False) -> di
     }
 
 
-def _load_bars(engine: Engine, codes: Sequence[str], td: str) -> dict[str, dict[str, float]]:
+def _load_bars(conn_or_engine: Any, codes: Sequence[str], td: str) -> dict[str, dict[str, float]]:
     if not codes or not td:
         return {}
     clean = sorted({str(c).zfill(6) for c in codes if c})
     ph = ",".join(f":c{i}" for i in range(len(clean)))
     s_hist = (datetime.strptime(td, "%Y-%m-%d").date() - timedelta(days=35)).isoformat()
-    with engine.connect() as conn:
-        rows = conn.execute(
-            text(
-                f"SELECT stock_code, trade_date, open, high, low, close, volume, change_pct "
-                f"FROM sm_stock_kline "
-                f"WHERE k_type = 1 AND adjust_type = 0 AND trade_date BETWEEN :s AND :d AND stock_code IN ({ph}) "
-                f"ORDER BY stock_code, trade_date ASC"
-            ),
-            {"s": s_hist, "d": td, **{f"c{i}": c for i, c in enumerate(clean)}},
-        ).mappings().all()
+    stmt = text(
+        f"SELECT stock_code, trade_date, open, high, low, close, volume, change_pct "
+        f"FROM sm_stock_kline "
+        f"WHERE k_type = 1 AND adjust_type = 0 AND trade_date BETWEEN :s AND :d AND stock_code IN ({ph}) "
+        f"ORDER BY stock_code, trade_date ASC"
+    )
+    params = {"s": s_hist, "d": td, **{f"c{i}": c for i, c in enumerate(clean)}}
+    if hasattr(conn_or_engine, "execute"):
+        rows = conn_or_engine.execute(stmt, params).mappings().all()
+    else:
+        with conn_or_engine.connect() as conn:
+            rows = conn.execute(stmt, params).mappings().all()
     hist: dict[str, list[dict[str, Any]]] = {}
     for r in rows:
         hist.setdefault(str(r["stock_code"]).zfill(6), []).append(dict(r))
@@ -463,24 +465,30 @@ def sync_arena_challengers(
                         mutated = True
 
         elif mode == "review" and td:
-            all_codes = [
-                str(p.get("stock_code") or "").zfill(6)
-                for b in books.values()
-                for p in (b.get("open_positions") or [])
-                if p.get("stock_code")
+            # Skip already-reviewed or out-of-order earlier review dates to keep equity_curve monotonic.
+            pending_books = [
+                k for k in CHALLENGER_SPECS
+                if str(books[k].get("last_review_date") or "")[:10] < td
             ]
-            # Verify td is an actual trading day with kline data before advancing equity_curve / days_tracked
-            has_td_bars = bool(
-                conn.execute(
-                    text("SELECT 1 FROM sm_stock_kline WHERE k_type=1 AND adjust_type=0 AND trade_date=:d LIMIT 1"),
-                    {"d": td},
-                ).scalar()
-            )
-            if has_td_bars:
-                bars = _load_bars(engine, all_codes, td)
-                for k, spec in CHALLENGER_SPECS.items():
-                    _mark_and_settle_book(books[k], bars, td=td, spec=spec)
-                mutated = True
+            if pending_books:
+                all_codes = [
+                    str(p.get("stock_code") or "").zfill(6)
+                    for k in pending_books
+                    for p in (books[k].get("open_positions") or [])
+                    if p.get("stock_code")
+                ]
+                # Verify td is an actual trading day with kline data before advancing equity_curve / days_tracked
+                has_td_bars = bool(
+                    conn.execute(
+                        text("SELECT 1 FROM sm_stock_kline WHERE k_type=1 AND adjust_type=0 AND trade_date=:d LIMIT 1"),
+                        {"d": td},
+                    ).scalar()
+                )
+                if has_td_bars:
+                    bars = _load_bars(conn, all_codes, td)
+                    for k in pending_books:
+                        _mark_and_settle_book(books[k], bars, td=td, spec=CHALLENGER_SPECS[k])
+                    mutated = True
 
         if mutated or not raw_doc:
             out_doc = {

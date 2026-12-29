@@ -32,10 +32,8 @@ _DEFAULT_ACCEPTANCE_DIR = (
     else "/var/lib/probiga/data-acceptance"
 )
 DEFAULT_OUTPUT_ROOT = Path(
-    os.environ.get(
-        "PROBIGA_DATA_ACCEPTANCE_ROOT",
-        _DEFAULT_ACCEPTANCE_DIR,
-    )
+    os.environ.get("PROBIGA_DATA_ACCEPTANCE_ROOT", "").strip()
+    or _DEFAULT_ACCEPTANCE_DIR
 )
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 PASS = "PASS"
