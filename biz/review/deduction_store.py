@@ -29,6 +29,7 @@ CHINA_TZ = timezone(timedelta(hours=8))
 ROOT_DIR = Path(__file__).resolve().parents[2]
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _UPLOAD_ID_RE = re.compile(r"^[0-9a-f]{16,64}$")
+ACTIVE_HTML_RE = re.compile(r"(?i)<script\b|javascript\s*:|\bon[a-z]+\s*=")
 CHUNK_SCHEMA = "probiga.deduction-artifact-chunk.v1"
 COMMIT_SCHEMA = "probiga.deduction-artifact-commit.v1"
 DEFAULT_UPLOAD_CHUNK_BYTES = 3 * 1024 * 1024  # ~4.1 MB base64 JSON, well under nginx 10m limit
@@ -315,7 +316,7 @@ def commit_deduction_artifact(payload: Mapping[str, Any]) -> dict[str, Any]:
 
     day_dir = deduction_day_dir(trade_date, create=True)
     if html_text.strip():
-        if re.search(r"(?i)<script\b|javascript\s*:|\bon[a-z]+\s*=", html_text):
+        if ACTIVE_HTML_RE.search(html_text):
             raise DeductionStoreError("html_text contains active script content and is rejected")
         _atomic_write_text(day_dir / f"deduction_{trade_date}.html", html_text)
     if srt_text.strip():
@@ -403,7 +404,7 @@ def upload_deduction_artifacts(
                 content=json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8"),
                 headers=headers,
             )
-            if resp.status_code >= 400:
+            if resp.status_code != 200:
                 raise DeductionStoreError(f"chunk {idx} upload HTTP {resp.status_code}: {resp.text[:300]}")
             verify_signed_response(secret, resp.json())
 
@@ -430,7 +431,7 @@ def upload_deduction_artifacts(
             ).encode("utf-8"),
             headers=commit_headers,
         )
-        if commit_resp.status_code >= 400:
+        if commit_resp.status_code != 200:
             raise DeductionStoreError(
                 f"commit upload HTTP {commit_resp.status_code}: {commit_resp.text[:300]}"
             )

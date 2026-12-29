@@ -2,7 +2,7 @@
 param(
     [string]$RegisteredRoot = "",
     [string]$Date = "",
-    [string]$UploadUrl = "http://47.113.123.190",
+    [string]$UploadUrl = "",
     [int]$WaitForReviewSec = 180,
     [switch]$Force,
     [switch]$NoUpload
@@ -70,14 +70,32 @@ try {
         $PyArgs += "--force"
     }
     if (-not $NoUpload) {
-        $PyArgs += @("--upload", "--upload-url", $UploadUrl)
+        $EffectiveUploadUrl = if ($UploadUrl) {
+            $UploadUrl
+        } elseif ($env:PROBIGA_DEDUCTION_UPLOAD_URL) {
+            $env:PROBIGA_DEDUCTION_UPLOAD_URL
+        } else {
+            "http://127.0.0.1:18000"
+        }
+        $PyArgs += @("--upload", "--upload-url", $EffectiveUploadUrl)
     }
 
     Write-RunLog "START root=$ResolvedRoot python=$PythonExe args=$($PyArgs -join ' ')"
-    $Output = & $PythonExe @PyArgs 2>&1
-    $ExitCode = $LASTEXITCODE
-    foreach ($Line in $Output) {
-        Write-RunLog ([string]$Line)
+    # Keep full Python stderr tracebacks in the log instead of aborting on line 1.
+    $Output = @()
+    $ExitCode = 1
+    $PrevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $Output = & $PythonExe @PyArgs 2>&1
+        $ExitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $PrevEap
+    }
+    foreach ($Line in @($Output)) {
+        if ($null -ne $Line) {
+            Write-RunLog ([string]$Line)
+        }
     }
     if ($ExitCode -ne 0) {
         throw "deduction_studio exited with code $ExitCode"
