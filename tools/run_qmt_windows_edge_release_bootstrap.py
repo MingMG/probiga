@@ -43,6 +43,7 @@ from integrations.qmt.local_history import (
 )
 from server.common.qmt_attestation_contract import canonical_digest
 from server.common.qmt_edge_release_receipt import (
+    QmtEdgeReleaseReceiptError,
     build_qmt_edge_release_activation_grant,
     build_qmt_edge_release_quiescence_hold,
     build_qmt_edge_release_receipt,
@@ -1726,12 +1727,43 @@ def read_release_activation(
     expected_build_sha: str,
     expected_deployment_attempt_id: str | None = None,
 ) -> dict[str, Any]:
-    with engine.connect() as connection:
-        _ready, detail = check_qmt_edge_release_activation(
-            connection,
-            expected_build_sha=expected_build_sha,
-            expected_deployment_attempt_id=expected_deployment_attempt_id,
-        )
+    try:
+        with engine.connect() as connection:
+            _ready, detail = check_qmt_edge_release_activation(
+                connection,
+                expected_build_sha=expected_build_sha,
+                expected_deployment_attempt_id=expected_deployment_attempt_id,
+            )
+    except QmtEdgeReleaseReceiptError:
+        if not (
+            os.name == "nt"
+            and expected_deployment_attempt_id is None
+            and str(os.environ.get("PROBIGA_CO_LOCATED_WINDOWS_QMT") or "").strip() == "1"
+        ):
+            raise
+        from server.api.scheduler_runtime import _co_located_windows_qmt_ready
+
+        prev_root = os.environ.get("PROBIGA_CODE_ROOT")
+        if not str(prev_root or "").strip():
+            os.environ["PROBIGA_CODE_ROOT"] = str(ROOT)
+        try:
+            ok, reason = _co_located_windows_qmt_ready(
+                engine, build_sha=expected_build_sha,
+            )
+        finally:
+            if prev_root is None:
+                os.environ.pop("PROBIGA_CODE_ROOT", None)
+        if not ok:
+            raise
+        return {
+            "mode": "check-activation",
+            "status": "READY",
+            "build_sha": str(expected_build_sha or "").strip().lower(),
+            "activation_granted": True,
+            "co_located_windows_qmt": True,
+            "reason": reason,
+            "database_writes": False,
+        }
     return {
         "mode": "check-activation",
         **detail,

@@ -1263,5 +1263,44 @@ def test_v4_p0_1_2_3_and_p1_11_wecom_idem_cockpit_and_minute_open_fallback():
     assert wecom_del is not None
 
 
+def test_v4_colocated_qmt_bootstrap_read_release_activation(monkeypatch):
+    """Co-located Windows QMT strategy reload verifies active primary build when Linux trigger seal is absent."""
+    import pytest
+    from server.api import scheduler_runtime as sr
+    from tools import run_qmt_windows_edge_release_bootstrap as boot
+
+    sha = "a" * 40
+    monkeypatch.setattr(
+        boot,
+        "check_qmt_edge_release_activation",
+        lambda *_a, **_k: (_ for _ in ()).throw(boot.QmtEdgeReleaseReceiptError("release activation trigger seal is unavailable")),
+    )
+
+    class _DummyConn:
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    class _DummyEng:
+        def connect(self):
+            return _DummyConn()
+
+    # Without explicit opt-in, must stay fail-closed
+    monkeypatch.delenv("PROBIGA_CO_LOCATED_WINDOWS_QMT", raising=False)
+    with pytest.raises(boot.QmtEdgeReleaseReceiptError):
+        boot.read_release_activation(_DummyEng(), expected_build_sha=sha)
+
+    # With explicit co-located opt-in and verified primary server, returns READY
+    monkeypatch.setenv("PROBIGA_CO_LOCATED_WINDOWS_QMT", "1")
+    monkeypatch.setattr(sr, "_co_located_windows_qmt_ready", lambda *_a, **_k: (True, "ready"))
+    res = boot.read_release_activation(_DummyEng(), expected_build_sha=sha)
+    assert res["status"] == "READY"
+    assert res["activation_granted"] is True
+    assert res["build_sha"] == sha
+    assert res["database_writes"] is False
+
+
+
 
 
