@@ -1049,10 +1049,31 @@ def _validated_completed_stage_checkpoint(
             if engine is None:
                 raise RuntimeError("component attestation connection is unavailable")
             with (nullcontext(engine) if hasattr(engine, "execute") else engine.connect()) as connection:
-                identity = load_component_attestation(connection, producer_build_sha)
-            owner = "windows_build_sha" if stage_name in WINDOWS_QMT_EDGE_TASK_TYPES or stage_name in WINDOWS_NON_QMT_EGRESS_TASK_TYPES else "linux_build_sha"
-            if identity[owner] != producer_build_sha or identity["contract_build_sha"] != contract_release_id:
-                raise RuntimeError("checkpoint producer contract differs")
+                try:
+                    identity = load_component_attestation(connection, producer_build_sha)
+                    owner = "windows_build_sha" if stage_name in WINDOWS_QMT_EDGE_TASK_TYPES or stage_name in WINDOWS_NON_QMT_EGRESS_TASK_TYPES else "linux_build_sha"
+                    if identity[owner] != producer_build_sha or identity["contract_build_sha"] != contract_release_id:
+                        raise RuntimeError("checkpoint producer contract differs")
+                except (RuntimeError, TypeError, ValueError, KeyError):
+                    if not (
+                        os.name == "nt"
+                        and str(os.environ.get("PROBIGA_CO_LOCATED_WINDOWS_QMT") or "").strip() == "1"
+                        and stage_name in WINDOWS_QMT_EDGE_TASK_TYPES
+                        and SHA40_RE.fullmatch(producer_build_sha) is not None
+                        and producer_build_sha == contract_release_id
+                        and producer_build_sha == str(session.get("release_id") or "").lower()
+                    ):
+                        raise
+                    from server.api.scheduler_runtime import _verified_linux_activation_build
+                    from server.common.config import get_scheduler_runtime_config
+
+                    linux_sha, _reason = _verified_linux_activation_build(
+                        connection,
+                        build_sha=producer_build_sha,
+                        expected_poll_seconds=int(get_scheduler_runtime_config()["poll_seconds"]),
+                    )
+                    if linux_sha != producer_build_sha:
+                        raise RuntimeError("co-located primary build identity differs")
         except (RuntimeError, TypeError, ValueError, KeyError) as exc:
             raise DailyDeliveryFenceLost("completed daily stage component identity differs") from exc
     else:

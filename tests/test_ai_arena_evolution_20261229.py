@@ -359,3 +359,61 @@ def test_co_located_windows_qmt_ready_strict_checks(monkeypatch, tmp_path):
         },
     )
     assert ok is True and reason == "ready"
+
+
+def test_validated_completed_stage_checkpoint_colocated_windows_qmt(monkeypatch):
+    import hashlib
+    import json
+    import pytest
+    from server.common import daily_delivery_control as ddc
+    from server.api import scheduler_runtime
+
+    sha = "c" * 40
+    run_uid = "d" * 32
+    replay = '{"status":"PASS"}'
+    input_root = hashlib.sha256(replay.encode("utf-8")).hexdigest()
+    core = {
+        "schema": ddc.SCHEDULER_VALIDATION_EVIDENCE_SCHEMA,
+        "run_uid": run_uid,
+        "task_type": "qmt_stock_daily_canonical",
+        "build_sha": sha,
+        "contract_release_id": sha,
+        "target_trade_date": "2026-12-29",
+        "status": "success",
+        "exit_code": 0,
+        "validation_checked": True,
+        "validation_ok": True,
+        "replay_output": replay,
+        "replay_output_sha256": input_root,
+        "input_receipt_root_sha256": input_root,
+    }
+    checkpoint = {**core, "evidence_sha256": ddc.canonical_sha256(core)}
+    attempt = {
+        "scheduler_run_uid": run_uid,
+        "status": "SUCCESS",
+        "input_root_sha256": input_root,
+        "checkpoint_json": json.dumps(checkpoint, sort_keys=True, separators=(",", ":")),
+    }
+    session = {"release_id": sha, "trade_date": "2026-12-29"}
+    eng = create_engine("sqlite+pysqlite:///:memory:")
+
+    monkeypatch.setenv("PROBIGA_DEPLOYMENT_MODE", "production")
+    monkeypatch.setattr(ddc, "load_component_attestation", lambda conn, s: (_ for _ in ()).throw(RuntimeError("no linux manifest")))
+    monkeypatch.setattr(ddc.os, "name", "nt")
+
+    # Without opt-in env, strictly raises DailyDeliveryFenceLost
+    monkeypatch.delenv("PROBIGA_CO_LOCATED_WINDOWS_QMT", raising=False)
+    with pytest.raises(ddc.DailyDeliveryFenceLost):
+        ddc._validated_completed_stage_checkpoint(attempt, session=session, stage_name="qmt_stock_daily_canonical", engine=eng)
+
+    # With co-located opt-in AND matching verified primary build, passes!
+    monkeypatch.setenv("PROBIGA_CO_LOCATED_WINDOWS_QMT", "1")
+    monkeypatch.setattr(
+        scheduler_runtime,
+        "_verified_linux_activation_build",
+        lambda conn, *, build_sha, expected_poll_seconds: (build_sha, "ready"),
+    )
+    verified = ddc._validated_completed_stage_checkpoint(
+        attempt, session=session, stage_name="qmt_stock_daily_canonical", engine=eng,
+    )
+    assert verified["build_sha"] == sha
