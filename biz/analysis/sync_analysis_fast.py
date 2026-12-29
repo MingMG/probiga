@@ -4713,8 +4713,8 @@ def build_recommendation_rows(
             "event_score": round(float(row.get("event_score") or 55.0), 1),
             "ultra_short_score": round(float(row.get("ultra_short_score") or cand.get("short_term_score") or 50.0), 1),
             "swing_score": round(float(row.get("swing_score") or cat_score), 1),
-            "primary_strategy": lane_key,
-            "strategy_profile": str(cand.get("sub_strategy") or lane_key),
+            "primary_strategy": str(lane_key)[:20],
+            "strategy_profile": str(cand.get("sub_strategy") or lane_key)[:20],
             "suitable_strategies": json.dumps([lane_key], ensure_ascii=False),
             "signal_status": signal_status,
             "signal_reason": f"{cand.get('entry_rule', '')} | {cand.get('invalidation_condition', '')}"[:500],
@@ -5167,6 +5167,8 @@ def save_outputs(
             or row.get("ordinary_buy_eligible") == 1
         ) else 0
         row.update({
+            "primary_strategy": str(row.get("primary_strategy") or "")[:20],
+            "strategy_profile": str(row.get("strategy_profile") or "")[:20],
             "candidate_recommend_status": candidate_status,
             "candidate_ordinary_buy_eligible": candidate_ordinary,
             "publisher_run_uid": run_uid if publish else "",
