@@ -298,13 +298,36 @@ def generate_text(
     timeout_seconds: int | None = None,
     client: Any | None = None,
 ) -> dict[str, Any]:
-    """Generate a text response using the Gemini Interactions API (`v1`)."""
+    """Generate a text response using local Antigravity CLI or the Gemini Interactions API (`v1`)."""
     text_in = str(prompt or "").strip()
     if not text_in:
         raise ValueError("prompt cannot be blank")
 
     cfg = get_gemini_config()
     resolved_model = (model or "").strip() or str(cfg["model"] or DEFAULT_TEXT_MODEL)
+
+    # Prefer local Antigravity CLI (`agy --print`) when Gemini feature is enabled in env
+    # and no explicit SDK client / interaction thread is required
+    if client is None and not previous_interaction_id and bool(cfg.get("enabled")):
+        try:
+            from server.engine.ai_copilot import generate_local_llm_text, is_local_agy_available
+
+            if is_local_agy_available():
+                agy_txt, agy_src, agy_mdl = generate_local_llm_text(
+                    text_in,
+                    system_instruction=system_instruction or "",
+                    timeout_sec=int(timeout_seconds or 40),
+                )
+                if agy_src == "antigravity" and agy_txt:
+                    record_gemini_usage(model=agy_mdl, feature="text", ok=True)
+                    return {
+                        "text": agy_txt,
+                        "interaction_id": None,
+                        "model": agy_mdl,
+                    }
+        except Exception:
+            pass
+
     sdk_client = client or _build_client(timeout_seconds=timeout_seconds)
 
     kwargs: dict[str, Any] = {

@@ -135,3 +135,55 @@ def test_windows_primary_scheduler_default_poll_seconds_is_60():
 
     src = Path("tools/run_primary_scheduler_windows.py").read_text(encoding="utf-8")
     assert 'os.environ.setdefault("API_SCHEDULER_POLL_SECONDS", "60")' in src
+
+
+def test_site_wide_gemini_api_stock_diagnosis_and_wecom_use_local_agy(monkeypatch):
+    from server.common import gemini_api
+    from server.common.battle_chain_delivery import render_battle_chain_markdown
+    from server.engine.solo_cockpit import diagnose_single_stock
+
+    monkeypatch.delenv("PROBIGA_DISABLE_LOCAL_AGY", raising=False)
+    monkeypatch.setattr(ai_copilot, "is_local_agy_available", lambda: True)
+    monkeypatch.setattr(
+        ai_copilot,
+        "generate_local_llm_text",
+        lambda prompt, **kw: ("【走势定性】放量上攻。\n【操作】沿5日线拿。\n【红线】破MA20止损。", "antigravity", "Gemini Hydrogen (Low)"),
+    )
+    # 1. gemini_api.generate_text seamlessly serves /ai-stock, /ai-general, ai-float & knowledge_base via local agy when enabled!
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-enabled")
+    from server.common.config import get_settings
+    get_settings.cache_clear()
+    try:
+        assert gemini_api.is_gemini_configured() is True
+        g_res = gemini_api.generate_text("分析一下三六零")
+        assert g_res["model"] == "Gemini Hydrogen (Low)"
+        assert "放量上攻" in g_res["text"]
+    finally:
+        get_settings.cache_clear()
+
+    # 2. diagnose_single_stock(..., with_ai=True) attaches grounded AI verdict
+    eng = _mem_db()
+    with eng.begin() as conn:
+        conn.execute(text("ALTER TABLE sm_stock_snapshot ADD COLUMN turnover_ratio REAL DEFAULT 3.0"))
+        conn.execute(text("ALTER TABLE sm_stock_snapshot ADD COLUMN main_net_inflow REAL DEFAULT 50000000"))
+        conn.execute(text("ALTER TABLE sm_stock_snapshot ADD COLUMN market_cap REAL DEFAULT 1e10"))
+        conn.execute(text("INSERT INTO sm_stock_snapshot (stock_code, short_name, industry) VALUES ('601360', '三六零', '计算机')"))
+        for i, d in enumerate(["2026-12-23", "2026-12-24", "2026-12-25", "2026-12-28", "2026-12-29"]):
+            conn.execute(text("INSERT INTO sm_stock_kline VALUES ('601360', :d, 1, 0, 10, 10.6, 9.9, :c, 10, 3.0, 100000, 3e8)"), {"d": d, "c": 10.0 + i * 0.2})
+    diag = diagnose_single_stock(eng, "601360", requested_date="2026-12-29", with_ai=True)
+    assert diag["status"] == "ok"
+    assert diag["ai_verdict"]["source"] == "antigravity"
+    assert "放量上攻" in diag["ai_verdict"]["text"]
+
+    # 3. WeCom review markdown embeds AI Daily Self-Review & Arena standings
+    md = render_battle_chain_markdown(
+        "review",
+        market_truth={"trade_date": "2026-12-29", "applicable_trade_date": "2026-12-30", "metrics": {}, "no_trade_gate": {}, "sentiment": {}},
+        self_review={
+            "ai_model": "Gemini Hydrogen (Low)",
+            "ai_diagnosis": "【今日打脸复盘】无明显偏差。",
+            "arena_standings": [{"name": "🏆 擂主 · 自适应", "nav": 1.012, "cum_ret_pct": 1.2}],
+        },
+    )["markdown"]
+    assert "AI 每日打脸自我复盘" in md
+    assert "1.0120" in md

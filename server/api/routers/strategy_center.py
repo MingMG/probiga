@@ -2411,11 +2411,12 @@ def strategy_center_ai_copilot_refresh(
 def strategy_center_stock_diagnosis(
     stock_code: str = Path(..., min_length=6, max_length=6),
     trade_date: str | None = Query(default=None),
+    with_ai: bool = Query(default=False),
 ):
     try:
         from server.engine.solo_cockpit import diagnose_single_stock
 
-        return diagnose_single_stock(get_engine(), stock_code, requested_date=trade_date)
+        return diagnose_single_stock(get_engine(), stock_code, requested_date=trade_date, with_ai=with_ai)
     except Exception as exc:
         return _safe_read_degraded(
             exc,

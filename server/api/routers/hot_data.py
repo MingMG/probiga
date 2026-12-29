@@ -3814,9 +3814,11 @@ def ai_screen(
     if not query.strip():
         return {"data": [], "total": 0, "error": "请输入选股描述"}
 
+    from server.engine.ai_copilot import generate_local_llm_text, is_local_agy_available
+
     api_key = (os.environ.get("DEEPSEEK_API_KEY", "").strip() or _read_dotenv_key())
-    if not api_key:
-        return {"data": [], "total": 0, "error": "未配置DeepSeek API Key"}
+    if not api_key and not is_local_agy_available():
+        return {"data": [], "total": 0, "error": "未配置本地 AI 或 DeepSeek API Key"}
 
     td = _latest_date_inline("sm_stock_kline")
     TOP = top
@@ -3873,16 +3875,30 @@ k.stock_code REGEXP '^(0|60)' AND k.short_name NOT LIKE '%ST%'
 当前最新交易日: {td}"""
 
     def _call_deepseek(messages):
-        resp = httpx.post(
-            "https://api.deepseek.com/v1/chat/completions",
-            json={"model": "deepseek-chat", "messages": messages,
-                  "temperature": 0.3, "max_tokens": 4096},
-            headers={"Authorization": f"Bearer {api_key}"},
-            timeout=120,
-        )
-        if resp.status_code != 200:
-            return None, f"AI调用失败: {resp.status_code}"
-        content = resp.json()["choices"][0]["message"]["content"]
+        content = ""
+        try:
+            sys_txt = "\n".join(m["content"] for m in messages if m.get("role") == "system")
+            usr_txt = "\n\n".join(
+                f"[{m.get('role','')}]\n{m.get('content','')}" for m in messages if m.get("role") != "system"
+            )
+            content, _src, _mdl = generate_local_llm_text(
+                usr_txt,
+                system_instruction=sys_txt,
+                timeout_sec=45,
+            )
+        except Exception as local_exc:
+            if not api_key:
+                return None, f"AI调用失败: {local_exc}"
+            resp = httpx.post(
+                "https://api.deepseek.com/v1/chat/completions",
+                json={"model": "deepseek-chat", "messages": messages,
+                      "temperature": 0.3, "max_tokens": 4096},
+                headers={"Authorization": f"Bearer {api_key}"},
+                timeout=120,
+            )
+            if resp.status_code != 200:
+                return None, f"AI调用失败: {resp.status_code}"
+            content = resp.json()["choices"][0]["message"]["content"]
         content = content.strip()
         if content.startswith("```"):
             content = content.split("```")[1]
@@ -5983,11 +5999,13 @@ def _generate_ai_analysis(
     analysis_snapshot: dict | None = None,
     prefer_snapshot: bool = False,
 ):
-    """调用 DeepSeek 生成 AI 投资分析"""
+    """调用本机 Antigravity (Gemini Hydrogen) / DeepSeek 生成 AI 投资分析"""
     try:
         import httpx
+        from server.engine.ai_copilot import generate_local_llm_text, is_local_agy_available
+
         api_key = (os.getenv("DEEPSEEK_API_KEY", "").strip() or _read_dotenv_key())
-        if not api_key:
+        if not api_key and not is_local_agy_available():
             return _build_snapshot_ai_analysis(
                 code,
                 name,
@@ -5996,7 +6014,7 @@ def _generate_ai_analysis(
                 holding=holding,
                 trade_date=trade_date,
                 analysis_snapshot=analysis_snapshot,
-                fallback_reason="未配置 DEEPSEEK_API_KEY，当前改用分析快照回退结果。",
+                fallback_reason="未配置本地 AI 或 DEEPSEEK_API_KEY，当前改用分析快照回退结果。",
             )
         if prefer_snapshot and analysis_snapshot:
             return _build_snapshot_ai_analysis(
@@ -6101,19 +6119,27 @@ def _generate_ai_analysis(
 ### 风险提示
 [列出2-3个具体风险点，要具体不要泛泛而谈]"""
 
-        resp = httpx.post(
-            "https://api.deepseek.com/chat/completions",
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            json={"model": "deepseek-chat", "messages": [{"role": "user", "content": prompt}], "temperature": 0.3},
-            timeout=30,
-        )
-        content = resp.json()["choices"][0]["message"]["content"].strip()
+        content = ""
+        ai_src = "antigravity"
+        try:
+            content, ai_src, _mdl = generate_local_llm_text(prompt, timeout_sec=40)
+        except Exception:
+            if not api_key:
+                raise
+            resp = httpx.post(
+                "https://api.deepseek.com/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                json={"model": "deepseek-chat", "messages": [{"role": "user", "content": prompt}], "temperature": 0.3},
+                timeout=30,
+            )
+            content = resp.json()["choices"][0]["message"]["content"].strip()
+            ai_src = "deepseek"
         # 清理可能的代码块标记
         if "```" in content:
             content = content.split("```")[1] if content.startswith("```") else content
             content = content.split("```")[0]
         return _merge_ai_analysis_with_snapshot(
-            {"conclusion": content.strip(), "source": "deepseek"},
+            {"conclusion": content.strip(), "source": ai_src},
             code,
             name,
             market,

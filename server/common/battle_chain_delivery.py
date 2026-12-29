@@ -686,6 +686,29 @@ def build_daily_playbook_and_postmortem(
     )
 
     llm_note = ""
+    if allow_llm:
+        try:
+            from server.engine.ai_copilot import generate_local_llm_text
+
+            note_ctx = {
+                "trade_date": td,
+                "cycle": sent.get("cycle"),
+                "pos_cap_pct": pos_cap,
+                "mainlines": ml_names[:3],
+                "holdings": [
+                    {"code": h.get("stock_code"), "name": h.get("stock_name"), "pnl_pct": h.get("pnl_pct"), "rule": h.get("rule")}
+                    for h in holdings_diagnosis[:4]
+                ],
+                "postmortem": postmortem.get("summary") or "",
+            }
+            llm_note, _src, _mdl = generate_local_llm_text(
+                "根据以下复盘摘要，用 2 句大白话写一条最关键的明日交易纪律（总字数≤90字，严禁编造数字）：\n"
+                + json.dumps(note_ctx, ensure_ascii=False),
+                system_instruction="你是 A 股风控官，语言犀利简短。",
+                timeout_sec=25,
+            )
+        except Exception:
+            llm_note = ""
     cash_strategy = build_cash_strategy(
         engine, market_truth, action_pool, effective_caps=effective_caps, cool_off_guard=cool_off_guard
     )
@@ -704,7 +727,7 @@ def build_daily_playbook_and_postmortem(
         "schema": PLAYBOOK_SCHEMA,
         "trade_date": td,
         "updated_at": _now_shanghai().strftime("%Y-%m-%d %H:%M:%S"),
-        "source": "deepseek_enhanced" if llm_note else "deterministic_facts",
+        "source": "ai_enhanced" if llm_note else "deterministic_facts",
         "cycle": sent.get("cycle"),
         "active_styles": active_styles,
         "expected_mainlines": ml_names,
@@ -1088,6 +1111,7 @@ def render_battle_chain_markdown(
     handoffs: Sequence[Mapping[str, Any]] = (),
     daily_playbook: Mapping[str, Any] | None = None,
     live_ledger: Mapping[str, Any] | None = None,
+    self_review: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Render deterministic Markdown + content hash shared by Web and WeCom."""
     if window not in VALID_WINDOWS:
@@ -1280,6 +1304,23 @@ def render_battle_chain_markdown(
                 lines.append(f"- **实盘持仓浮盈**：`{le['floating_pnl_pct']:+.2f}%`（活跃持仓 `{le.get('active_positions_count', 0)}` 只）")
         lines.extend(_fmt_mainlines(mainlines, str(market_truth.get("mainline_summary") or "")))
 
+    if window == "review" and isinstance(self_review, Mapping) and self_review.get("ai_diagnosis"):
+        lines.append("")
+        lines.append(f"### 🪞 AI 每日打脸自我复盘 & 擂台战报（{self_review.get('ai_model') or 'AI'}）")
+        for ln in str(self_review.get("ai_diagnosis") or "").splitlines():
+            s_ln = ln.strip()
+            if s_ln:
+                lines.append(f"- {s_ln}")
+        standings = list(self_review.get("arena_standings") or [])
+        if standings:
+            lines.append(
+                "- **模拟擂台**："
+                + " ｜ ".join(
+                    f"{r.get('name','').split('·')[0].strip()} `{float(r.get('nav') or 1.0):.4f}`({float(r.get('cum_ret_pct') or 0):+.2f}%)"
+                    for r in standings[:4]
+                )
+            )
+
     markdown = "\n".join(lines).strip()
     digest = hashlib.sha256(markdown.encode("utf-8")).hexdigest()[:16]
     return {
@@ -1396,6 +1437,7 @@ def dispatch_battle_chain(
         truth["no_trade_gate"]["single_stock_cap_pct"] = float(eff_caps_live["effective_single_cap_pct"])
     if isinstance(pool, dict):
         _sync_pool_effective_caps(pool, eff_caps_live)
+    self_review_doc = None
     if window in {"auction", "review"}:
         # Automatic simulation-only unified paper trading loop + parallel Challenger Arena (zero real orders)
         try:
@@ -1421,7 +1463,7 @@ def dispatch_battle_chain(
                 market_truth=truth,
             )
             if window == "review":
-                run_daily_self_review(engine, trade_date=str(truth.get("trade_date") or ""), allow_llm=True, force=True)
+                self_review_doc = run_daily_self_review(engine, trade_date=str(truth.get("trade_date") or ""), allow_llm=True, force=True)
         except Exception as exc:
             import logging
             logging.getLogger(__name__).warning("dispatch_battle_chain arena_evolution failed (%s): %s", window, exc)
@@ -1446,6 +1488,7 @@ def dispatch_battle_chain(
         handoffs=handoffs,
         daily_playbook=daily_playbook,
         live_ledger=live_ledger,
+        self_review=self_review_doc,
     )
     if window == "premarket" and isinstance(pool, dict) and pool.get("premarket_warning") and isinstance(rendered, dict):
         warn_banner = f"> **{pool['premarket_warning']}**\n\n"
