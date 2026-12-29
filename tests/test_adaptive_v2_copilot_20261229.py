@@ -279,8 +279,59 @@ def test_ai_trading_copilot_live_cache_and_graceful_fallback(monkeypatch):
     assert r2["source"] == "gemini"
     assert calls["n"] == 1
 
-    # 3. Gemini failure gracefully degrades to grounded deterministic brief (never raises 500)
+    # 3. Gemini failure falls back to DeepSeek when configured; if both fail -> grounded deterministic brief
     monkeypatch.setattr("server.common.gemini_api.generate_text", lambda *a, **kw: (_ for _ in ()).throw(TimeoutError("network")))
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-ds")
+    monkeypatch.setattr(ai_copilot, "_call_deepseek_chat", lambda prompt, timeout_sec=12.0: ("【当下定性】DeepSeek补位解读。", "deepseek-chat"))
+    r3_ds = ai_copilot.get_ai_trading_copilot(eng, cockpit, force_refresh=True)
+    assert r3_ds["source"] == "deepseek"
+    assert r3_ds["model"] == "deepseek-chat"
+    assert "DeepSeek" in r3_ds["text"]
+
+    monkeypatch.setattr(ai_copilot, "_call_deepseek_chat", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("HTTP402")))
     r3 = ai_copilot.get_ai_trading_copilot(eng, cockpit, force_refresh=True)
     assert r3["source"] == "deterministic_fallback"
     assert "【当下定性】" in r3["text"] and "三六零" in r3["text"] and "上工申贝" in r3["text"]
+
+
+def test_load_action_pool_ignores_stale_premarket_from_old_strategy_version():
+    from server.engine.market_truth import _kv_write
+    from server.engine.strategy_four_lanes import ACTION_POOL_KEY, load_action_pool
+
+    eng = _mem_db()
+    _kv_write(
+        eng,
+        ACTION_POOL_KEY,
+        {
+            "schema": POOL_SCHEMA,
+            "by_date": {
+                "2026-12-28": {
+                    "status": "READY",
+                    "trade_date": "2026-12-28",
+                    "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
+                    "editions": {
+                        "post_close": {
+                            "status": "READY",
+                            "edition": "post_close",
+                            "trade_date": "2026-12-28",
+                            "truth_hash": "same_hash",
+                            "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
+                            "flat_items": [{"stock_code": "601360"}],
+                        },
+                        "premarket": {
+                            "status": "READY",
+                            "edition": "premarket",
+                            "trade_date": "2026-12-28",
+                            "truth_hash": "same_hash",
+                            "verified_strategy_version": "dual-wallet-v1-20261227",
+                            "flat_items": [],
+                        },
+                    },
+                }
+            },
+        },
+        updated_by="test",
+    )
+    loaded = load_action_pool(eng, trade_date="2026-12-28", edition="auto")
+    assert loaded["verified_strategy_version"] == VERIFIED_STRATEGY_VERSION
+    assert loaded["flat_items"] == [{"stock_code": "601360"}]

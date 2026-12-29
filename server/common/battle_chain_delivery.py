@@ -1507,8 +1507,11 @@ def load_unified_battle_bundle(engine: Engine, trade_date: str | None = None) ->
             waiting_stale = (not obs_s) or (_now_shanghai().replace(tzinfo=None) - datetime.fromisoformat(obs_s)).total_seconds() >= 300
         except Exception:
             waiting_stale = True
+    from server.engine.verified_strategy import VERIFIED_STRATEGY_VERSION
+
     if (
         pool.get("status") not in {"READY", "WAITING_DATA"}
+        or pool.get("verified_strategy_version") != VERIFIED_STRATEGY_VERSION
         or (truth.get("truth_hash") and pool.get("truth_hash") and pool.get("truth_hash") != truth.get("truth_hash"))
         or waiting_stale
     ):

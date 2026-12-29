@@ -22,6 +22,7 @@ _CN_TZ = timezone(timedelta(hours=8))
 _COPILOT_KV_KEY = "_ai_trading_copilot_v1"
 _MEM_CACHE: dict[str, dict[str, Any]] = {}
 _INFLIGHT: set[str] = set()
+_BG_FAIL_UNTIL: float = 0.0
 _LOCK = threading.Lock()
 _INTRADAY_TTL_SEC = 20 * 60.0
 _EOD_TTL_SEC = 12 * 3600.0
@@ -189,14 +190,81 @@ def _deterministic_brief(ctx: Mapping[str, Any]) -> str:
     return "\n".join((line1, line2, line3, line4))
 
 
+def _call_deepseek_chat(prompt: str, *, timeout_sec: float = 12.0) -> tuple[str, str]:
+    import os
+    import urllib.request
+
+    api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("DEEPSEEK_API_KEY not configured")
+    payload = json.dumps(
+        {
+            "model": os.environ.get("DEEPSEEK_MODEL", "deepseek-chat").strip() or "deepseek-chat",
+            "messages": [
+                {"role": "system", "content": _SYSTEM_PROMPT},
+                {"role": "user", "content": prompt},
+            ],
+            "max_tokens": 420,
+            "temperature": 0.25,
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.deepseek.com/chat/completions",
+        method="POST",
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        data=payload,
+    )
+    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    txt = str(((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+    if not txt:
+        raise RuntimeError("empty deepseek copilot response")
+    return txt, str(data.get("model") or "deepseek-chat")
+
+
 def _call_gemini_and_persist(engine: Engine, ctx: dict[str, Any], sig: str, is_live: bool) -> dict[str, Any]:
+    import os
     from server.common.gemini_api import generate_text, is_gemini_configured
     from server.engine.market_truth import _kv_write
 
     now_str = _now_cn().strftime("%Y-%m-%d %H:%M:%S")
     td = str(ctx.get("trade_date") or "")
-    if not is_gemini_configured():
-        doc = {
+    prompt = "以下是 ProBigA 当前已核验的真实盘面与账户数据 JSON，请给出 4 行实战交易参谋意见：\n" + json.dumps(
+        ctx, ensure_ascii=False
+    )
+    errors: list[str] = []
+    txt = ""
+    source = ""
+    model = ""
+
+    if is_gemini_configured():
+        try:
+            res = generate_text(
+                prompt,
+                system_instruction=_SYSTEM_PROMPT,
+                store=False,
+                timeout_seconds=12,
+            )
+            txt = str(res.get("text") or "").strip()
+            if txt:
+                source = "gemini"
+                model = str(res.get("model") or "gemini-4-hydrogen")
+        except Exception as exc:
+            errors.append(f"Gemini:{type(exc).__name__}")
+
+    if not txt and os.environ.get("DEEPSEEK_API_KEY", "").strip():
+        try:
+            txt, model = _call_deepseek_chat(prompt, timeout_sec=12.0)
+            source = "deepseek"
+        except Exception as exc:
+            code = getattr(exc, "code", None)
+            errors.append(f"DeepSeek:HTTP{code}" if code else f"DeepSeek:{type(exc).__name__}")
+
+    if not txt:
+        if errors:
+            raise RuntimeError(" / ".join(errors))
+        return {
             "status": "READY",
             "source": "deterministic",
             "model": "rule-synthesis",
@@ -207,24 +275,11 @@ def _call_gemini_and_persist(engine: Engine, ctx: dict[str, Any], sig: str, is_l
             "ts": time.time(),
             "text": _deterministic_brief(ctx),
         }
-        return doc
 
-    prompt = "以下是 ProBigA 当前已核验的真实盘面与账户数据 JSON，请给出 4 行实战交易参谋意见：\n" + json.dumps(
-        ctx, ensure_ascii=False
-    )
-    res = generate_text(
-        prompt,
-        system_instruction=_SYSTEM_PROMPT,
-        store=False,
-        timeout_seconds=22,
-    )
-    txt = str(res.get("text") or "").strip()
-    if not txt:
-        raise RuntimeError("empty gemini copilot response")
     doc = {
         "status": "READY",
-        "source": "gemini",
-        "model": str(res.get("model") or "gemini-4-hydrogen"),
+        "source": source,
+        "model": model,
         "trade_date": td,
         "sig": sig,
         "is_live": is_live,
@@ -261,7 +316,8 @@ def get_ai_trading_copilot(
         try:
             return _call_gemini_and_persist(engine, ctx, sig, is_live)
         except Exception as exc:
-            _LOG.warning("ai_copilot live refresh fallback: %s", type(exc).__name__)
+            err_msg = str(exc) or type(exc).__name__
+            _LOG.warning("ai_copilot live refresh fallback: %s", err_msg)
             return {
                 "status": "READY",
                 "source": "deterministic_fallback",
@@ -272,7 +328,7 @@ def get_ai_trading_copilot(
                 "generated_at": _now_cn().strftime("%Y-%m-%d %H:%M:%S"),
                 "ts": now_ts,
                 "text": _deterministic_brief(ctx),
-                "note": f"AI 模型暂忙({type(exc).__name__})，已切换实时数据速判",
+                "note": f"远程大模型暂不可用({err_msg})，已自动切实时数据速判",
             }
 
     # 1. Check in-memory cache
@@ -297,8 +353,12 @@ def get_ai_trading_copilot(
     except Exception:
         pass
 
-    # 3. Return instant deterministic synthesis immediately + trigger non-blocking Gemini refresh in background
-    if allow_async_llm and is_gemini_configured():
+    # 3. Return instant deterministic synthesis immediately + trigger non-blocking LLM refresh in background
+    import os
+    global _BG_FAIL_UNTIL
+    has_llm = is_gemini_configured() or bool(os.environ.get("DEEPSEEK_API_KEY", "").strip())
+    can_bg = bool(allow_async_llm and has_llm and now_ts >= _BG_FAIL_UNTIL)
+    if can_bg:
         inflight_key = f"{td}:{sig}"
         should_spawn = False
         with _LOCK:
@@ -307,16 +367,18 @@ def get_ai_trading_copilot(
                 should_spawn = True
         if should_spawn:
             def _bg():
+                global _BG_FAIL_UNTIL
                 try:
                     _call_gemini_and_persist(engine, ctx, sig, is_live)
                 except Exception as exc:
+                    _BG_FAIL_UNTIL = time.time() + 300.0
                     _LOG.debug("ai_copilot background refresh skipped: %s", type(exc).__name__)
                 finally:
                     with _LOCK:
                         _INFLIGHT.discard(inflight_key)
             threading.Thread(target=_bg, daemon=True).start()
 
-    # If an older Gemini brief for today exists (different sig), keep deterministic fresh text + note updating
+    # If an older brief for today exists (different sig), keep deterministic fresh text + note updating
     return {
         "status": "READY",
         "source": "deterministic",
@@ -327,5 +389,5 @@ def get_ai_trading_copilot(
         "generated_at": _now_cn().strftime("%Y-%m-%d %H:%M:%S"),
         "ts": now_ts,
         "text": _deterministic_brief(ctx),
-        "refreshing_llm": bool(allow_async_llm and is_gemini_configured()),
+        "refreshing_llm": can_bg,
     }
