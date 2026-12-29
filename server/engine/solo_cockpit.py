@@ -1227,7 +1227,13 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
     return _with_live_quotes(engine, payload)
 
 
-def diagnose_single_stock(engine, stock_code: str, requested_date: str | None = None) -> dict[str, Any]:
+def diagnose_single_stock(
+    engine,
+    stock_code: str,
+    requested_date: str | None = None,
+    *,
+    with_ai: bool = False,
+) -> dict[str, Any]:
     """Instant (<300ms) actionable stock diagnosis for '明天怎么走'."""
     code = str(stock_code or "").strip()[:6]
     if not code.isdigit() or len(code) != 6:
@@ -1320,7 +1326,7 @@ def diagnose_single_stock(engine, stock_code: str, requested_date: str | None = 
         f"弱剧本（破位/高开低走防守）：若高开低走或放量有效跌破 {hard_stop:.2f}，按纪律果断减仓/止损，绝不死扛摊平。",
     ]
 
-    return {
+    result_doc: dict[str, Any] = {
         "status": "ok",
         "trade_date": str(latest["trade_date"])[:10],
         "stock_code": code,
@@ -1350,3 +1356,29 @@ def diagnose_single_stock(engine, stock_code: str, requested_date: str | None = 
         "scenarios": scenarios,
         "real_order_authority": False,
     }
+    if with_ai:
+        try:
+            import json as _json
+            from server.engine.ai_copilot import generate_local_llm_text
+
+            ai_txt, ai_src, ai_mdl = generate_local_llm_text(
+                "以下是该股最新真实量化数据，请用 3 句极简大白话给出【走势定性】【买点/持仓处理】【硬止损红线】，总字数 150 字以内，严禁编造数据：\n"
+                + _json.dumps(
+                    {
+                        "code": code,
+                        "name": result_doc["stock_name"],
+                        "industry": result_doc["industry"],
+                        "trade_date": result_doc["trade_date"],
+                        "metrics": result_doc["metrics"],
+                        "diagnosis": diag,
+                        "landmines": landmine_alerts,
+                    },
+                    ensure_ascii=False,
+                ),
+                system_instruction="你是 A 股实战交易参谋，直接讲人话、给清晰价格纪律，不写废话。",
+                timeout_sec=30,
+            )
+            result_doc["ai_verdict"] = {"text": ai_txt, "source": ai_src, "model": ai_mdl}
+        except Exception as exc:
+            result_doc["ai_verdict"] = {"text": "", "source": "unavailable", "note": str(exc)[:80]}
+    return result_doc

@@ -343,7 +343,37 @@
                 '<div style="font-size:12px;color:#0f172a;margin-bottom:6px"><b>核心结论：</b>' + esc(diag.action || '') + '</div>' +
                 '<ul style="margin:0;padding-left:18px;font-size:12px;color:#334155;line-height:1.6">' +
                 scs.map(function (s) { return '<li>' + esc(s) + '</li>'; }).join('') +
-                '</ul></div>';
+                '</ul>' +
+                '<div style="margin-top:8px;padding-top:8px;border-top:1px dashed #cbd5e1">' +
+                '<button type="button" id="scDiagAiBtn" style="padding:4px 10px;border:1px solid #c4b5fd;border-radius:6px;background:#faf5ff;color:#6d28d9;font-weight:700;cursor:pointer;font-size:12px">🧠 AI 深度诊股（Gemini Hydrogen）</button>' +
+                '<div id="scDiagAiOut" style="margin-top:6px;font-size:12px;line-height:1.6;color:#1e293b"></div>' +
+                '</div></div>';
+            var aiBtn = out.querySelector('#scDiagAiBtn');
+            if (aiBtn) {
+                aiBtn.addEventListener('click', function () {
+                    aiBtn.disabled = true;
+                    aiBtn.textContent = '⏳ AI 深度研判中…';
+                    var aiOut = out.querySelector('#scDiagAiOut');
+                    var aiUrl = '/api/strategy-center/stock-diagnosis/' + encodeURIComponent(clean) + '?with_ai=true' +
+                        (currentTradeDate ? '&trade_date=' + encodeURIComponent(currentTradeDate) : '');
+                    fetch(aiUrl, { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (ad) {
+                        aiBtn.disabled = false;
+                        aiBtn.textContent = '🧠 刷新 AI 深度诊股';
+                        var av = ad && ad.ai_verdict;
+                        if (aiOut) {
+                            aiOut.innerHTML = (av && av.text)
+                                ? ('<div style="background:#faf5ff;border:1px solid #e9d5ff;border-radius:8px;padding:8px 10px">' +
+                                    '<div style="font-size:11px;color:#6d28d9;font-weight:700;margin-bottom:3px">🧠 ' + esc(av.model || 'AI') + ' 实战点评</div>' +
+                                    String(av.text).split(/\n+/).filter(function (l) { return l.trim(); }).map(function (ln) { return '<div>' + esc(ln) + '</div>'; }).join('') +
+                                    '</div>')
+                                : ('<div style="color:#b91c1c">AI 诊股暂不可用：' + esc((av && av.note) || '请稍后重试') + '</div>');
+                        }
+                    }).catch(function () {
+                        aiBtn.disabled = false;
+                        aiBtn.textContent = '❌ 重试 AI 深度诊股';
+                    });
+                });
+            }
         }).catch(function () {
             out.innerHTML = '<div style="color:#b91c1c;font-size:13px">网络请求失败，请稍后重试</div>';
         });
