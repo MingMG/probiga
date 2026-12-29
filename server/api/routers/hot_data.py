@@ -3746,21 +3746,80 @@ _AI_SCREEN_ALLOWED_TABLES = frozenset({
     "st_news_flash",
     "si_all_code",
 })
-_AI_SCREEN_FORBIDDEN_SQL_RE = re.compile(
-    r"(?:--|/\*|\*/|;|#|\b(?:insert|update|delete|drop|alter|create|replace|truncate|"
-    r"grant|revoke|call|set|show|describe|desc\s+table|explain|load|load_file|outfile|dumpfile|straight_join|"
-    r"into\s+outfile|into\s+dumpfile|sleep|benchmark|get_lock|release_lock|lock|"
-    r"information_schema|mysql|performance_schema|sys|union\s+all\s+select\s+.*from\s+information_schema)\b)",
-    re.IGNORECASE,
-)
-_AI_SCREEN_TABLE_REF_RE = re.compile(
-    r"\b(?:FROM|JOIN)\s+`?([A-Za-z0-9_]+)`?(?:\.`?([A-Za-z0-9_]+)`?)?",
-    re.IGNORECASE,
-)
-_AI_SCREEN_COMMA_JOIN_RE = re.compile(
-    r"\bFROM\s+`?[A-Za-z0-9_]+`?(?:\s+(?:AS\s+)?`?[A-Za-z0-9_]+`?)?\s*,",
-    re.IGNORECASE,
-)
+_AI_SCREEN_FORBIDDEN_WORDS = frozenset({
+    "insert", "update", "delete", "drop", "alter", "create", "replace", "truncate",
+    "grant", "revoke", "call", "set", "show", "describe", "explain", "load",
+    "load_file", "outfile", "dumpfile", "straight_join", "sleep", "benchmark",
+    "get_lock", "release_lock", "lock", "information_schema", "mysql",
+    "performance_schema", "sys", "union", "into",
+})
+
+
+def _tokenize_ai_screen_sql(sql: str) -> list[tuple[str, str]]:
+    """Strict MySQL lexer handling \\\\ escapes, doubled quotes, and rejecting comments/multi-statements."""
+    tokens: list[tuple[str, str]] = []
+    n = len(sql)
+    i = 0
+    while i < n:
+        ch = sql[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == ";" or ch == "#":
+            raise ValueError("SQL 包含禁止的关键字、注释或多语句")
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            raise ValueError("SQL 包含禁止的关键字、注释或多语句")
+        if (ch == "/" and i + 1 < n and sql[i + 1] == "*") or (ch == "*" and i + 1 < n and sql[i + 1] == "/"):
+            raise ValueError("SQL 包含禁止的关键字、注释或多语句")
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            closed = False
+            while i < n:
+                c = sql[i]
+                if c == "\\":
+                    i += 2
+                    continue
+                if c == quote:
+                    if i + 1 < n and sql[i + 1] == quote:
+                        i += 2
+                        continue
+                    i += 1
+                    closed = True
+                    break
+                i += 1
+            if not closed:
+                raise ValueError("SQL 存在未闭合的字符串字面量")
+            tokens.append(("QUOTED", ""))
+            continue
+        if ch == "`":
+            i += 1
+            start = i
+            while i < n and sql[i] != "`":
+                i += 1
+            if i >= n:
+                raise ValueError("SQL 存在未闭合的反引号标识符")
+            ident = sql[start:i]
+            i += 1
+            if not re.fullmatch(r"[A-Za-z0-9_]+", ident):
+                raise ValueError(f"非法的表或列标识符: {ident}")
+            tokens.append(("IDENT", ident.lower()))
+            continue
+        if ch.isalpha() or ch == "_":
+            start = i
+            while i < n and (sql[i].isalnum() or sql[i] == "_"):
+                i += 1
+            tokens.append(("IDENT", sql[start:i].lower()))
+            continue
+        if ch.isdigit():
+            start = i
+            while i < n and (sql[i].isdigit() or sql[i] == "."):
+                i += 1
+            tokens.append(("NUM", sql[start:i]))
+            continue
+        tokens.append(("OP", ch))
+        i += 1
+    return tokens
 
 
 def _validate_ai_screen_sql(raw_sql: str, *, max_limit: int = 50) -> str:
@@ -3770,36 +3829,83 @@ def _validate_ai_screen_sql(raw_sql: str, *, max_limit: int = 50) -> str:
         raise ValueError("AI 未生成有效 SQL")
     if len(sql) > 6000:
         raise ValueError("AI 生成的 SQL 过长")
-    if not re.match(r"^SELECT\b", sql, re.IGNORECASE):
+    tokens = _tokenize_ai_screen_sql(sql)
+    if not tokens or tokens[0] != ("IDENT", "select"):
         raise ValueError("仅允许执行只读 SELECT 查询")
-    # Strip single- and double-quoted literals before checking keywords and table references.
-    scrubbed = re.sub(r"'(?:''|\\'|[^'])*'", "''", sql)
-    scrubbed = re.sub(r'"(?:""|\\"|[^"])*"', '""', scrubbed)
-    if _AI_SCREEN_FORBIDDEN_SQL_RE.search(scrubbed):
-        raise ValueError("SQL 包含禁止的关键字、注释或多语句")
-    if _AI_SCREEN_COMMA_JOIN_RE.search(scrubbed):
-        raise ValueError("禁止使用逗号联表（请使用显式 JOIN 白名单表）")
-    referenced = set()
-    for match in _AI_SCREEN_TABLE_REF_RE.finditer(scrubbed):
-        first = (match.group(1) or "").lower()
-        second = (match.group(2) or "").lower()
-        if second:
-            raise ValueError(f"禁止跨库表引用: {first}.{second}")
-        if first in {"(", "select"}:
+    for idx, (kind, val) in enumerate(tokens):
+        if kind == "IDENT":
+            if val in _AI_SCREEN_FORBIDDEN_WORDS:
+                raise ValueError("SQL 包含禁止的关键字、注释或多语句")
+            if val == "desc" and idx + 1 < len(tokens) and tokens[idx + 1] == ("IDENT", "table"):
+                raise ValueError("SQL 包含禁止的关键字、注释或多语句")
+
+    referenced: set[str] = set()
+    in_from_by_depth: dict[int, bool] = {}
+    depth = 0
+    clause_terminators = frozenset({"where", "group", "having", "order", "limit", "window"})
+    i = 0
+    total = len(tokens)
+    while i < total:
+        kind, val = tokens[i]
+        if kind == "OP" and val == "(":
+            depth += 1
+            i += 1
             continue
-        referenced.add(first)
+        if kind == "OP" and val == ")":
+            in_from_by_depth.pop(depth, None)
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if kind == "IDENT" and val in clause_terminators:
+            in_from_by_depth[depth] = False
+            i += 1
+            continue
+        if kind == "OP" and val == "," and in_from_by_depth.get(depth):
+            raise ValueError("禁止使用逗号联表（请使用显式 JOIN 白名单表）")
+        if kind == "IDENT" and val in {"from", "join"}:
+            in_from_by_depth[depth] = True
+            if i + 1 >= total:
+                raise ValueError("SQL 语法不完整")
+            nk, nv = tokens[i + 1]
+            if nk == "OP" and nv == "(":
+                # Only allow derived subqueries `(SELECT ...)`; reject parenthesized table factors like `JOIN (users)`
+                if i + 2 >= total or tokens[i + 2] != ("IDENT", "select"):
+                    raise ValueError("禁止括号包裹非子查询表因子")
+                i += 1
+                continue
+            if nk != "IDENT":
+                raise ValueError("FROM/JOIN 后必须是合法白名单表名")
+            if i + 2 < total and tokens[i + 2] == ("OP", "."):
+                sec = tokens[i + 3][1] if i + 3 < total else ""
+                raise ValueError(f"禁止跨库表引用: {nv}.{sec}")
+            referenced.add(nv)
+        i += 1
+
     if not referenced:
         raise ValueError("SQL 必须查询允许的行情表")
     disallowed = referenced - _AI_SCREEN_ALLOWED_TABLES
     if disallowed:
         raise ValueError(f"SQL 引用了未授权表: {', '.join(sorted(disallowed))}")
     bounded_limit = max(1, min(int(max_limit or 20), 50))
-    limit_match = re.search(r"\bLIMIT\s+(\d+)(?:\s*,\s*(\d+))?\s*$", scrubbed, re.IGNORECASE)
-    if limit_match:
-        actual = int(limit_match.group(2) or limit_match.group(1))
+    # Enforce outer LIMIT <= bounded_limit using verified tail tokens
+    has_outer_limit = False
+    if len(tokens) >= 2 and tokens[-2] == ("IDENT", "limit") and tokens[-1][0] == "NUM":
+        has_outer_limit = True
+        actual = int(float(tokens[-1][1]))
         if actual > bounded_limit:
-            sql = re.sub(r"\bLIMIT\s+\d+(?:\s*,\s*\d+)?\s*$", f"LIMIT {bounded_limit}", sql, flags=re.IGNORECASE)
-    else:
+            sql = re.sub(r"\bLIMIT\s+\d+\s*$", f"LIMIT {bounded_limit}", sql, flags=re.IGNORECASE)
+    elif (
+        len(tokens) >= 4
+        and tokens[-4] == ("IDENT", "limit")
+        and tokens[-3][0] == "NUM"
+        and tokens[-2] == ("OP", ",")
+        and tokens[-1][0] == "NUM"
+    ):
+        has_outer_limit = True
+        actual = int(float(tokens[-1][1]))
+        if actual > bounded_limit:
+            sql = re.sub(r"\bLIMIT\s+\d+\s*,\s*\d+\s*$", f"LIMIT {bounded_limit}", sql, flags=re.IGNORECASE)
+    if not has_outer_limit:
         sql = f"{sql} LIMIT {bounded_limit}"
     return re.sub(r"^SELECT\b", "SELECT /*+ MAX_EXECUTION_TIME(10000) */", sql, count=1, flags=re.IGNORECASE)
 
@@ -3893,16 +3999,22 @@ k.stock_code REGEXP '^(0|60)' AND k.short_name NOT LIKE '%ST%'
         except Exception as local_exc:
             if not api_key:
                 return None, f"AI调用失败: {local_exc}"
-            resp = httpx.post(
-                "https://api.deepseek.com/v1/chat/completions",
-                json={"model": "deepseek-chat", "messages": messages,
-                      "temperature": 0.3, "max_tokens": 4096},
-                headers={"Authorization": f"Bearer {api_key}"},
-                timeout=120,
-            )
-            if resp.status_code != 200:
-                return None, f"AI调用失败: {resp.status_code}"
-            content = resp.json()["choices"][0]["message"]["content"]
+            try:
+                resp = httpx.post(
+                    "https://api.deepseek.com/v1/chat/completions",
+                    json={"model": "deepseek-chat", "messages": messages,
+                          "temperature": 0.3, "max_tokens": 2048},
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    timeout=30,
+                )
+                if resp.status_code != 200:
+                    return None, f"AI调用失败: {resp.status_code}"
+                choices = (resp.json() or {}).get("choices") or []
+                content = str(((choices[0] or {}).get("message") or {}).get("content") or "") if choices else ""
+                if not content.strip():
+                    return None, "AI返回空内容"
+            except Exception as ds_exc:
+                return None, f"DeepSeek调用失败: {type(ds_exc).__name__}"
         content = content.strip()
         if content.startswith("```"):
             content = content.split("```")[1]
@@ -6165,6 +6277,20 @@ def _generate_ai_analysis(
                 fallback_reason="已命中当日新鲜 AI 分析快照，秒级返回。",
             )
 
+        # Dedicated AI-analysis cache decouples live 12s quote refreshes from 25-40s LLM calls (prevents semaphore exhaustion).
+        hold_sig = (
+            f"{int(holding.get('shares') or 0)}@{round(float(holding.get('cost_price') or 0), 2)}"
+            if (holding and int(holding.get("shares") or 0) > 0)
+            else "0"
+        )
+        ai_cache_key = f"stock_detail_ai:{str(code).zfill(6)}:{str(trade_date or '')[:10]}:{hold_sig}"
+        cached_ai = _cache_get(
+            ai_cache_key,
+            ttl_seconds=_trading_live_ttl_seconds(43200, intraday_seconds=1500),
+        )
+        if isinstance(cached_ai, dict) and str(cached_ai.get("conclusion") or "").strip():
+            return dict(cached_ai)
+
         # 构建摘要给AI
         summary_parts = []
         summary_parts.append(f"股票：{name}({code})，行业：{industry}，概念：{', '.join(concepts[:5]) if concepts else '无'}")
@@ -6275,7 +6401,7 @@ def _generate_ai_analysis(
         if "```" in content:
             content = content.split("```")[1] if content.startswith("```") else content
             content = content.split("```")[0]
-        return _merge_ai_analysis_with_snapshot(
+        merged_ai = _merge_ai_analysis_with_snapshot(
             {
                 "conclusion": content.strip(),
                 "source": ai_src,
@@ -6289,6 +6415,9 @@ def _generate_ai_analysis(
             trade_date=trade_date,
             analysis_snapshot=analysis_snapshot,
         )
+        if isinstance(merged_ai, dict) and str(merged_ai.get("conclusion") or "").strip():
+            _cache_set(ai_cache_key, merged_ai)
+        return merged_ai
     except Exception as e:
         return _build_snapshot_ai_analysis(
             code,
@@ -10626,9 +10755,9 @@ def _portfolio_last_trade_date(on_or_before: date | None = None) -> str:
 
 def _portfolio_market_mode(now=None) -> str:
     """intraday=盘中用现价；post_close=盘后用收盘价"""
-    from datetime import datetime as _dt, time as _time
+    from datetime import datetime as _dt, time as _time, timedelta as _td, timezone as _tz
 
-    now = now or _dt.now()
+    now = now or _dt.now(_tz(_td(hours=8))).replace(tzinfo=None)
     d = now.date()
     t = now.time()
     if not _portfolio_is_trading_day(d):
@@ -10640,9 +10769,9 @@ def _portfolio_market_mode(now=None) -> str:
 
 def _portfolio_close_trade_date(now=None) -> str:
     """盘后分析应对齐的交易日（收盘 bar 的 trade_date）。"""
-    from datetime import datetime as _dt, time as _time, timedelta as _td
+    from datetime import datetime as _dt, time as _time, timedelta as _td, timezone as _tz
 
-    now = now or _dt.now()
+    now = now or _dt.now(_tz(_td(hours=8))).replace(tzinfo=None)
     d = now.date()
     t = now.time()
     if _portfolio_is_trading_day(d) and t >= _time(15, 0):

@@ -142,7 +142,7 @@ def _observation_exit_code(report: dict) -> int:
     if status == "PARTIAL":
         avail = int(report.get("available_count") or 0)
         missing = {str(s) for s in (report.get("missing_symbols") or [])}
-        core_present = bool(_CORE_OBSERVATION_SYMBOLS - missing)
+        core_present = len(_CORE_OBSERVATION_SYMBOLS - missing) >= 3
         if avail >= 35 and core_present:
             return 0
     return 3

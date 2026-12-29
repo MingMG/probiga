@@ -324,6 +324,7 @@ def generate_text(
                     text_in,
                     system_instruction=system_instruction or "",
                     timeout_sec=int(timeout_seconds or 40),
+                    allow_remote_fallback=False,
                 )
                 if agy_src == "antigravity" and agy_txt:
                     record_gemini_usage(model=agy_mdl, feature="text", ok=True)

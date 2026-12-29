@@ -1915,8 +1915,8 @@ def confirm_auction_pool(
         if exec_td:
             if d != exec_td:
                 return False
-            # Reject pre-09:25 cancelable virtual auction prices when a timestamp is present
-            if len(ts) >= 16 and ts[11:16] < "09:25":
+            # Strictly accept 09:25..09:30 official auction window (reject pre-09:25 virtual and post-09:30 continuous prices)
+            if len(ts) >= 16 and not ("09:25" <= ts[11:16] <= "09:30"):
                 return False
             return True
         if td:
@@ -1944,7 +1944,7 @@ def confirm_auction_pool(
                     for sc, op, px, pre, pct, rdt in rows:
                         if not _quote_is_fresh(rdt):
                             continue
-                        op_f = float(op or px or 0)
+                        op_f = float(op or 0)
                         if op_f <= 0:
                             continue
                         qmap[str(sc).zfill(6)] = {
@@ -1983,10 +1983,9 @@ def confirm_auction_pool(
                     _LOG.warning("confirm_auction_pool sm_stock_current read failed: %s", exc)
 
             # After 09:30 continuous trading starts, sm_stock_current.price is no longer the auction open;
-            # prefer sm_stock_snapshot.open when fresh, otherwise use >=09:25 live sm_stock_current first.
+            # never contaminate auction_open with intraday continuous prices.
             if prefer_snapshot_open:
                 _load_snapshot_open(all_codes)
-                _load_current_quotes([c for c in all_codes if c not in qmap])
             else:
                 _load_current_quotes(all_codes)
                 _load_snapshot_open([c for c in all_codes if c not in qmap])
@@ -2000,26 +1999,41 @@ def confirm_auction_pool(
         if not it.get("watch_only")
     )
     if resolved_open_up is None and needs_mkt_open and exec_td:
+        now_hhmm_b = _now_shanghai().strftime("%H:%M")
         try:
             with engine.connect() as conn:
-                b_row = conn.execute(
-                    text(
-                        "SELECT COUNT(*) AS n, SUM(CASE WHEN change_pct > 0 THEN 1 ELSE 0 END) AS up_n "
-                        "FROM sm_stock_current "
-                        "WHERE price > 0 AND LEFT(CAST(snapshot_at AS CHAR), 10) = :d "
-                        "AND SUBSTR(CAST(snapshot_at AS CHAR), 12, 5) >= '09:25' "
-                        "AND (stock_code LIKE '00%' OR stock_code LIKE '30%' "
-                        "     OR stock_code LIKE '60%' OR stock_code LIKE '68%')"
-                    ),
-                    {"d": exec_td},
-                ).fetchone()
-                if b_row and int(b_row[0] or 0) >= 1000:
-                    resolved_open_up = round(float(b_row[1] or 0) / float(b_row[0]) * 100.0, 2)
-                else:
+                if now_hhmm_b <= "09:30":
+                    b_row = conn.execute(
+                        text(
+                            "SELECT COUNT(*) AS n, SUM(CASE WHEN change_pct > 0 THEN 1 ELSE 0 END) AS up_n "
+                            "FROM sm_stock_current "
+                            "WHERE price > 0 AND LEFT(CAST(snapshot_at AS CHAR), 10) = :d "
+                            "AND SUBSTR(CAST(snapshot_at AS CHAR), 12, 5) BETWEEN '09:25' AND '09:30' "
+                            "AND (stock_code LIKE '00%' OR stock_code LIKE '30%' "
+                            "     OR stock_code LIKE '60%' OR stock_code LIKE '68%')"
+                        ),
+                        {"d": exec_td},
+                    ).fetchone()
+                    if b_row and int(b_row[0] or 0) >= 1000:
+                        resolved_open_up = round(float(b_row[1] or 0) / float(b_row[0]) * 100.0, 2)
+                if resolved_open_up is None:
+                    s_row = conn.execute(
+                        text(
+                            "SELECT COUNT(*) AS n, SUM(CASE WHEN open > pre_close THEN 1 ELSE 0 END) AS up_n "
+                            "FROM sm_stock_snapshot "
+                            "WHERE trade_date = :d AND open > 0 AND pre_close > 0 "
+                            "AND (stock_code LIKE '00%' OR stock_code LIKE '30%' "
+                            "     OR stock_code LIKE '60%' OR stock_code LIKE '68%')"
+                        ),
+                        {"d": exec_td},
+                    ).fetchone()
+                    if s_row and int(s_row[0] or 0) >= 1000:
+                        resolved_open_up = round(float(s_row[1] or 0) / float(s_row[0]) * 100.0, 2)
+                if resolved_open_up is None:
                     obs_up = conn.execute(
                         text(
                             "SELECT positive_breadth_pct FROM sm_intraday_alert_observation "
-                            "WHERE trade_date = :d ORDER BY session_minute ASC LIMIT 1"
+                            "WHERE trade_date = :d AND session_minute <= 1 ORDER BY session_minute ASC LIMIT 1"
                         ),
                         {"d": exec_td},
                     ).scalar()

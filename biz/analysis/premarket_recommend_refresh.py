@@ -204,11 +204,12 @@ def refresh_premarket_recommend_pool(
     bull_inds, bear_inds = overseas_industry_signals(overseas)
     plan = dict(base_pool.get("verified_plan_context") or {})
     ext_gate: dict[str, Any] = {}
-    try:
-        with engine.connect() as conn:
-            ext_gate = evaluate_external_market_gate(conn) or {}
-    except Exception as exc:
-        _LOG.warning("premarket external_gate read failed: %s", exc)
+    if overseas.get("status") == "READY":
+        try:
+            with engine.connect() as conn:
+                ext_gate = evaluate_external_market_gate(conn, as_of_cutoff=cutoff_str) or {}
+        except Exception as exc:
+            _LOG.warning("premarket external_gate read failed: %s", exc)
     global_panorama = build_global_macro_panorama(engine, cutoff_at=cutoff_str)
 
     # 1. Re-evaluate post-close verified picks against pre-08:30 critical notices & overseas bearish block

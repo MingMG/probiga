@@ -441,9 +441,24 @@ def build_live_intraday_pulse(
                     leader_codes.append(str(ld["stock_code"]).zfill(6))
 
     watch_candidates: list[dict[str, Any]] = []
-    if include_watch_candidates and ignited_industries and close_td:
+    broad_reversal_live = bool(
+        up_pct >= 58.0
+        and med_pct >= 0.35
+        and (
+            (session_min >= 30 and rebound_from_low_pct >= 15.0)
+            or (amt_vs_prev_pct is not None and amt_vs_prev_pct >= 8.0)
+        )
+    )
+    watch_industries = list(ignited_industries)
+    if not watch_industries and broad_reversal_live:
+        watch_industries = [
+            s["name"]
+            for s in formatted_secs[:2]
+            if s.get("name") and float(s.get("return_pct") or 0.0) >= 1.0
+        ]
+    if include_watch_candidates and watch_industries and close_td:
         watch_candidates = _load_flow_backed_mainboard_candidates(
-            engine, close_td, ignited_industries, limit=5
+            engine, close_td, watch_industries, limit=5
         )
         leader_codes.extend(c["stock_code"] for c in watch_candidates)
 

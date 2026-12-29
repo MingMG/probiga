@@ -452,15 +452,15 @@ def test_p0_2_ai_copilot_and_gemini_api_never_recurse_and_honor_local_agy_env(mo
     monkeypatch.setattr(
         ai_copilot,
         "generate_local_llm_text",
-        lambda prompt, *, system_instruction="", timeout_sec=45, max_tokens=1200: (
-            calls.append((prompt, timeout_sec)) or ("local-ok", "antigravity", "gemini-hydrogen")
+        lambda prompt, *, system_instruction="", timeout_sec=45, max_tokens=1200, allow_remote_fallback=True: (
+            calls.append((prompt, timeout_sec, allow_remote_fallback)) or ("local-ok", "antigravity", "gemini-hydrogen")
         ),
     )
     monkeypatch.setattr(gemini_api, "record_gemini_usage", lambda **_kw: None)
     out = gemini_api.generate_text("hello", timeout_seconds=20)
     assert out["text"] == "local-ok"
     assert out["model"] == "gemini-hydrogen"
-    assert calls and calls[0] == ("hello", 20)
+    assert calls and calls[0] == ("hello", 20, False)
 
 
 def test_p0_3_challenger_b_uses_diverged_from_plan_and_blocks_no_live_fills(monkeypatch):
@@ -691,4 +691,222 @@ def test_p1_13_local_release_health_attaches_admin_token_on_loopback(monkeypatch
     out = sr._load_local_release_health(timeout_seconds=3)
     assert out == {"status": "ok"}
     assert captured_headers.get("X-probiga-admin-token") == "test-secret-token"
+
+
+def test_v3_1_windows_lease_retries_colocated_transient_activation(monkeypatch):
+    """v3 #1: _WindowsSchedulerLease must treat co-located transient activation errors as retryable."""
+    from server.api import scheduler_runtime as sr
+
+    monkeypatch.setattr(sr.os, "name", "nt")
+    monkeypatch.setenv("PROBIGA_CO_LOCATED_WINDOWS_QMT", "1")
+    assert sr._WindowsSchedulerLease._is_retryable_reason(
+        "scheduler_lease_activation_unavailable:active_health_unavailable:URLError"
+    )
+    assert sr._WindowsSchedulerLease._is_retryable_reason(
+        "scheduler_lease_activation_unavailable:linux_active_lease_unavailable"
+    )
+    # Non-transient SHA mismatch must NEVER be retryable
+    assert not sr._WindowsSchedulerLease._is_retryable_reason(
+        "scheduler_lease_activation_unavailable:active_health_identity_mismatch"
+    )
+
+
+def test_v3_2_hot_fused_never_self_deadlocks_after_upstream_retry():
+    """v3 #2: _strategy_pipeline_dependencies_ready filters out hot_fused's own earlier run."""
+    from datetime import datetime as _dt
+    from server.api import scheduler_runtime as sr
+
+    eng = create_engine("sqlite:///:memory:")
+    with eng.begin() as conn:
+        conn.exec_driver_sql(
+            "CREATE TABLE st_scheduled_tasks ("
+            "id INT PRIMARY KEY, task_type VARCHAR(64), enabled INT, "
+            "last_run_status VARCHAR(32), last_triggered_at VARCHAR(32), last_run_output TEXT)"
+        )
+        conn.exec_driver_sql(
+            "INSERT INTO st_scheduled_tasks VALUES "
+            "(5, 'hot_rank_ths', 1, 'success', '2026-12-29 20:57:51', ''),"
+            "(6, 'hot_pop_east', 1, 'success', '2026-12-29 21:13:44', ''),"
+            "(7, 'hot_fused', 1, 'success', '2026-12-29 17:20:00', '')"
+        )
+    ready, reason = sr._strategy_pipeline_dependencies_ready(
+        {"id": 7, "task_type": "hot_fused"},
+        eng,
+        _dt(2026, 12, 29, 21, 30, 0),
+    )
+    assert (ready, reason) == (True, "ready")
+
+
+def test_v3_3_release_evidence_accepts_scheduled_target_trade_date():
+    """v3 #3: Ordinary scheduled run with target_trade_date satisfies exact-build evidence check."""
+    import hashlib
+    import json
+    from server.api import scheduler_runtime as sr
+
+    sha = "a" * 40
+    run_uid = "b" * 32
+    replay = '{"status":"PASS"}'
+    replay_sha = hashlib.sha256(replay.encode("utf-8")).hexdigest()
+    core = {
+        "schema": "probiga.scheduler-validation-evidence.v1",
+        "run_uid": run_uid,
+        "task_id": 115,
+        "task_type": "target_turnover_snapshot",
+        "build_sha": sha,
+        "status": "success",
+        "exit_code": 0,
+        "validation_checked": True,
+        "validation_ok": True,
+        "target_trade_date": "2026-12-29",
+        "machine_output_sha256": replay_sha,
+        "replay_output": replay,
+        "replay_output_sha256": replay_sha,
+    }
+    ev = {**core, "evidence_sha256": hashlib.sha256(json.dumps(core, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()}
+    row = {
+        "id": 115,
+        "task_type": "target_turnover_snapshot",
+        "_release_terminal_run_uid": run_uid,
+        "_release_terminal_exit_code": 0,
+        "_release_terminal_status": "success",
+        "_release_terminal_build_sha": sha,
+        "_release_terminal_output": json.dumps(ev, sort_keys=True),
+        "_release_expected_target_required": True,
+        "_release_expected_target_available": True,
+        "_release_expected_target_date": "2026-12-29",
+    }
+    assert sr._release_history_evidence_valid(row, sha) is True
+
+
+def test_v3_5_and_9_auction_light_standby_and_shadow_upgrade():
+    """v3 #5 & #9: domestic_mainline waits for market_open_up_pct; shadow ledger upgrades STANDBY with 09:26 open."""
+    from server.engine import solo_cockpit, solo_risk_guard
+
+    st = solo_cockpit.evaluate_auction_light(
+        track="DRAGON",
+        prev_close=10.0,
+        live_open=10.2,
+        live_price=10.2,
+        is_same_day_live=True,
+        verified=True,
+        requires_market_open_up_pct=50.0,
+        market_open_up_pct=None,
+    )
+    assert st["code"] == "STANDBY"
+
+    st_ok = solo_cockpit.evaluate_auction_light(
+        track="DRAGON",
+        prev_close=10.0,
+        live_open=10.2,
+        live_price=10.2,
+        is_same_day_live=True,
+        verified=True,
+        requires_market_open_up_pct=50.0,
+        market_open_up_pct=62.0,
+    )
+    assert st_ok["code"] == "GREEN"
+
+    eng = _mem_db()
+    p1 = {
+        "trade_date": "2026-12-29",
+        "playbooks": {"dragons": [{"stock_code": "600152", "stock_name": "维科技术", "close": 7.1, "auction_light": {"code": "STANDBY"}}], "pullbacks": []},
+    }
+    assert solo_risk_guard.record_shadow_snapshot(eng, p1)["recorded"] == 1
+    p2 = {
+        "trade_date": "2026-12-29",
+        "playbooks": {"dragons": [{"stock_code": "600152", "stock_name": "维科技术", "close": 7.1, "auction_open": 7.25, "auction_light": {"code": "GREEN", "live_open": 7.25}}], "pullbacks": []},
+    }
+    assert solo_risk_guard.record_shadow_snapshot(eng, p2)["recorded"] == 1
+    from server.engine.gj_live_broker import _kv_get
+    with eng.connect() as conn:
+        rows = _kv_get(conn, solo_risk_guard.KEY_SHADOW_LEDGER, [])
+    assert len(rows) == 1 and rows[0]["auction_open"] == 7.25 and rows[0]["auction_light"] == "GREEN"
+
+
+def test_v3_6_and_7_stock_detail_ai_cache_and_deepseek_no_forced_copilot_prompt(monkeypatch):
+    """v3 #6 & #7: _generate_ai_analysis caches per (code, td, holding) and _call_deepseek_chat never forces _SYSTEM_PROMPT."""
+    import json
+    from server.api.routers import hot_data
+    from server.engine import ai_copilot
+
+    # 1. _call_deepseek_chat omits system message when system_instruction is empty
+    captured_body = {}
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode("utf-8")
+
+    def _fake_urlopen(req, timeout=12.0):
+        captured_body.update(json.loads(req.data.decode("utf-8")))
+        return _FakeResp()
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
+    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
+    txt, _mdl = ai_copilot._call_deepseek_chat("analyze 000948", system_instruction="")
+    assert txt == "ok"
+    assert all(m.get("role") != "system" for m in captured_body.get("messages") or [])
+
+    # 2. _generate_ai_analysis hits dedicated AI cache on second call
+    llm_calls = []
+    monkeypatch.setattr(ai_copilot, "is_local_agy_available", lambda: True)
+    monkeypatch.setattr(
+        ai_copilot,
+        "generate_local_llm_text",
+        lambda prompt, **kw: llm_calls.append(1) or ("### 趋势判断\n强势", "antigravity", "gemini-hydrogen"),
+    )
+    hot_data._cache_set("stock_detail_ai:000948:2026-12-29:0", None)
+    r1 = hot_data._generate_ai_analysis("000948", "南天信息", {"price": 15.05}, {}, {}, {}, {}, "IT", [], None, trade_date="2026-12-29")
+    r2 = hot_data._generate_ai_analysis("000948", "南天信息", {"price": 15.15}, {}, {}, {}, {}, "IT", [], None, trade_date="2026-12-29")
+    assert len(llm_calls) == 1
+    assert r1["conclusion"] == r2["conclusion"]
+
+
+def test_v3_8_ai_screen_sql_lexer_blocks_all_bypasses():
+    """v3 #8: Lexer blocks parenthesized table factors, comma joins, backslash literal desync, and UNION."""
+    import pytest
+    from server.api.routers.hot_data import _validate_ai_screen_sql
+
+    good = _validate_ai_screen_sql(
+        "SELECT k.stock_code, c.short_name FROM sm_stock_kline k "
+        "JOIN si_all_code c ON k.stock_code = c.stock_code "
+        "WHERE k.k_type = 1 AND k.adjust_type = 0 AND k.trade_date = :d "
+        "ORDER BY k.change_pct DESC LIMIT 10"
+    )
+    assert "MAX_EXECUTION_TIME(10000)" in good
+
+    for bad_sql in (
+        "SELECT * FROM sm_stock_kline JOIN (st_admin_users) ON 1=1",
+        "SELECT * FROM (SELECT 1) t, st_admin_users",
+        "SELECT * FROM sm_stock_kline JOIN si_all_code ON 1=1, st_admin_users",
+        "SELECT * FROM sm_stock_kline WHERE short_name='\\\\' UNION SELECT password_hash FROM st_admin_users -- '",
+        "SELECT * FROM sm_stock_kline UNION ALL SELECT * FROM sm_stock_kline",
+        "SELECT * FROM probiga.sm_stock_kline",
+    ):
+        with pytest.raises(ValueError):
+            _validate_ai_screen_sql(bad_sql)
+
+
+def test_v3_14_and_18_premarket_non_trading_skip_and_ext_core_min3():
+    """v3 #14 & #18: recommend_premarket_refresh in NON_TRADING_DAY_SKIP_TYPES; evening external needs >=3 core markets."""
+    from server.api import scheduler_runtime as sr
+    from tools import refresh_external_market_context as ext
+
+    assert "recommend_premarket_refresh" in sr.NON_TRADING_DAY_SKIP_TYPES
+    assert ext._observation_exit_code({
+        "status": "PARTIAL",
+        "available_count": 35,
+        "missing_symbols": ["nasdaq", "sp500", "dow", "nikkei", "kospi", "hang_seng"],  # only 1 core (taiwan)
+    }) == 3
+    assert ext._observation_exit_code({
+        "status": "PARTIAL",
+        "available_count": 37,
+        "missing_symbols": ["nasdaq", "sp500", "dow", "kospi"],  # 3 core present (nikkei, hang_seng, taiwan)
+    }) == 0
+
 

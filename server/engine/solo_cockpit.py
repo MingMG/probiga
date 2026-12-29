@@ -310,15 +310,24 @@ def evaluate_auction_light(
     live_price: float | None,
     is_same_day_live: bool,
     verified: bool = False,
+    requires_market_open_up_pct: float | None = None,
+    market_open_up_pct: float | None = None,
 ) -> dict[str, str]:
     """Compute 09:26 auction / intraday traffic light for a candidate."""
     if not is_same_day_live or not live_open or prev_close <= 0:
         return {"code": "STANDBY", "label": "⚪ 待次日09:26竞价", "tone": "neutral"}
     gap = (live_open / prev_close - 1.0) * 100.0
     if verified:
+        if requires_market_open_up_pct and market_open_up_pct is None:
+            return {"code": "STANDBY", "label": "⚪ 待09:26全市场红开确认", "tone": "neutral"}
         from server.engine.verified_strategy import auction_gate as verified_auction_gate
 
-        st, note = verified_auction_gate(gap, at_limit=gap >= 9.7)
+        st, note = verified_auction_gate(
+            gap,
+            at_limit=gap >= 9.7,
+            requires_market_open_up_pct=requires_market_open_up_pct,
+            market_open_up_pct=market_open_up_pct,
+        )
         if st == "EXECUTABLE":
             return {"code": "GREEN", "label": note, "tone": "safe"}
         return {"code": "RED", "label": f"🔴 {note}", "tone": "danger"}
@@ -627,7 +636,9 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
                     if cdt > td and (len(ts) < 16 or ts[11:16] >= "09:25") and float(cr.get("cur_price") or 0) > 0:
                         base_sn = dict(cand_snap_map.get(cc) or {"stock_code": cc})
                         base_sn["snap_date"] = cdt
-                        base_sn["snap_open"] = cr.get("cur_price")
+                        # Only treat sm_stock_current.price as auction open during 09:25..09:30 when snapshot open is unset
+                        if (len(ts) >= 16 and "09:25" <= ts[11:16] <= "09:30") and not float(base_sn.get("snap_open") or 0):
+                            base_sn["snap_open"] = cr.get("cur_price")
                         base_sn["snap_price"] = cr.get("cur_price")
                         cand_snap_map[cc] = base_sn
             except Exception as exc:
@@ -950,10 +961,16 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
             return {"code": "YELLOW", "label": f"🟡 {anote or '仅观察不买入'}", "tone": "warning", "live_open": aop}
         snap_same = str(sn.get("snap_date") or "")[:10] > td
         lo = _safe_float(sn.get("snap_open"))
+        vp_it = item.get("verified_plan") if isinstance(item.get("verified_plan"), dict) else {}
+        req_open_up = _safe_float(vp_it.get("requires_market_open_up_pct"))
+        if req_open_up is None and str(vp_it.get("strategy_key") or item.get("strategy_key") or "") == "domestic_mainline":
+            req_open_up = 50.0
         lt = evaluate_auction_light(
             track=track, prev_close=cls,
             live_open=lo, live_price=_safe_float(sn.get("snap_price")),
             is_same_day_live=snap_same, verified=ver_mode,
+            requires_market_open_up_pct=req_open_up,
+            market_open_up_pct=_safe_float(pool.get("auction_market_open_up_pct")),
         )
         if snap_same and lo:
             lt = {**lt, "live_open": lo}
@@ -1170,10 +1187,11 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
                 {
                     **(dict(mt.get("market_trend_20d") or {})),
                     "above_ma20": bool(((pool.get("verified_plan_context") or {}).get("market") or {}).get("ew_above_ma20")),
+                    "bear_gate_active": not bool(((pool.get("verified_plan_context") or {}).get("market") or {}).get("ew_above_ma20")),
                     "label": (
-                        "📈 全市场等权指数站上20日线 · 手感仓开放"
+                        "全市场等权指数站上20日线 · 主仓进攻窗口"
                         if ((pool.get("verified_plan_context") or {}).get("market") or {}).get("ew_above_ma20")
-                        else "📉 全市场等权指数在20日线下方 · 手感仓关闭"
+                        else "全市场等权指数在20日线下方 · 防守控仓"
                     ),
                 }
                 if (ver_mode and isinstance(((pool.get("verified_plan_context") or {}).get("market")), dict) and "ew_above_ma20" in ((pool.get("verified_plan_context") or {}).get("market") or {}))

@@ -26,10 +26,15 @@ if str(ROOT) not in sys.path:
 
 
 ACCEPTANCE_SCHEMA = "probiga.daily-data-acceptance.v1"
+_DEFAULT_ACCEPTANCE_DIR = (
+    str(Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "ProBigA" / "server-runtime" / "data-acceptance")
+    if os.name == "nt"
+    else "/var/lib/probiga/data-acceptance"
+)
 DEFAULT_OUTPUT_ROOT = Path(
     os.environ.get(
         "PROBIGA_DATA_ACCEPTANCE_ROOT",
-        "/var/lib/probiga/data-acceptance",
+        _DEFAULT_ACCEPTANCE_DIR,
     )
 )
 SHANGHAI = ZoneInfo("Asia/Shanghai")

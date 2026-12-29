@@ -333,7 +333,7 @@ def _mark_and_settle_book(book: dict[str, Any], bars: Mapping[str, Mapping[str, 
             shares = int(pos.get("shares") or 0)
             proceeds = round(shares * exit_px * (1.0 - half_fee), 2)
             cost_amt = float(pos.get("cost_amount") or shares * entry_px * (1.0 + half_fee))
-            net_ret = round(((exit_px / entry_px) - 1.0) * 100.0 - ARENA_FRICTION_PCT, 2)
+            net_ret = round((((exit_px / entry_px) - 1.0) * 100.0 if entry_px > 0 else 0.0) - ARENA_FRICTION_PCT, 2)
             cash = round(cash + proceeds, 2)
             closed.insert(0, {
                 "stock_code": code,
@@ -389,99 +389,107 @@ def sync_arena_challengers(
     now_cn: datetime | None = None,
 ) -> dict[str, Any]:
     """Advance all 3 parallel shadow challenger paper books (never touches real orders)."""
-    doc = _kv_read(engine, KEY_ARENA_LEDGER) or {"schema": "probiga.arena-challenger.v1", "books": {}}
-    books: dict[str, dict[str, Any]] = {}
-    for k in CHALLENGER_SPECS:
-        raw_b = (doc.get("books") or {}).get(k)
-        books[k] = dict(raw_b) if isinstance(raw_b, dict) else _default_book(k)
+    from server.engine.gj_live_broker import _kv_get, _kv_set
 
     td = str(trade_date or "")[:10]
     exec_td = str(execution_date or td)[:10]
 
-    if mode == "auction" and isinstance(action_pool, Mapping):
-        exec_items = [
-            it for it in (action_pool.get("flat_items") or [])
-            if isinstance(it, Mapping) and str(it.get("auction_status") or "").upper() == "EXECUTABLE"
-        ]
-        if exec_items:
-            _open_entries(books["challenger_fast_t2"], exec_items, exec_td=exec_td, spec=CHALLENGER_SPECS["challenger_fast_t2"])
-        # Challenger C: fail-closed low-volatility <= 3.5% (missing/zero vol20 excluded) & equal-weight >= MA20
-        ew_ok = bool(((market_truth or {}).get("market_trend_20d") or {}).get("above_ma20"))
-        low_vol = [
-            it for it in exec_items
-            if it.get("vol20") is not None and 0.0 < float(it.get("vol20") or 0.0) <= 3.5
-        ]
-        if ew_ok and low_vol:
-            _open_entries(books["challenger_steady_defense"], low_vol, exec_td=exec_td, spec=CHALLENGER_SPECS["challenger_steady_defense"])
-
-    elif mode == "intraday" and isinstance(intraday_pulse, Mapping) and intraday_pulse.get("active"):
-        # Strictly enforce real live trading hours (09:35-14:45 Mon-Fri) so post-close reads never fake intraday fills
-        if not _is_intraday_entry_window(now_cn):
+    # Fast-path exit before acquiring DB lock when intraday pulse is outside live trading hours
+    if mode == "intraday":
+        if not (isinstance(intraday_pulse, Mapping) and intraday_pulse.get("active") and _is_intraday_entry_window(now_cn)):
             return build_arena_leaderboard(engine)
-        m = intraday_pulse.get("metrics") or {}
-        reb = float(m.get("rebound_from_low_pct") or 0.0)
-        up_pct = float(m.get("up_pct") or 0.0)
-        regime_code = str(intraday_pulse.get("regime_code") or "").upper()
-        is_rev = (
-            bool(intraday_pulse.get("diverged_from_plan"))
-            or bool(intraday_pulse.get("contradicts_eod_cash"))
-            or regime_code in {"INTRADAY_REVERSAL", "RADAR_IGNITION"}
-            or (reb >= 12.0 and up_pct >= 50.0)
-        )
-        if is_rev:
-            watch = [
-                {
-                    "stock_code": w.get("stock_code"),
-                    "stock_name": w.get("stock_name"),
-                    "industry": w.get("industry"),
-                    "entry_px": w.get("live_price"),
-                    "entry_reason": f"盘中反转({up_pct:.0f}%红/反弹+{reb:.0f}%)·{w.get('industry','')}",
-                }
-                for w in (intraday_pulse.get("watch_candidates") or [])
-                if isinstance(w, Mapping)
-                and (not w.get("watch_status") or str(w.get("watch_status")) == "WATCH_READY")
-                and w.get("live_change_pct") is not None
-                and float(w.get("live_price") or 0.0) > 0
-                and 0.0 <= float(w.get("live_change_pct")) < 6.5
-            ]
-            if watch:
-                _open_entries(
-                    books["challenger_intraday_rev"],
-                    watch,
-                    exec_td=str(intraday_pulse.get("trade_date") or exec_td)[:10],
-                    spec=CHALLENGER_SPECS["challenger_intraday_rev"],
-                )
 
-    elif mode == "review" and td:
-        all_codes = [
-            str(p.get("stock_code") or "").zfill(6)
-            for b in books.values()
-            for p in (b.get("open_positions") or [])
-            if p.get("stock_code")
-        ]
-        # Verify td is an actual trading day with kline data before advancing equity_curve / days_tracked
-        with engine.connect() as _tc:
+    with engine.begin() as conn:
+        raw_doc = _kv_get(conn, KEY_ARENA_LEDGER, None, for_update=True)
+        doc = dict(raw_doc) if isinstance(raw_doc, Mapping) else {"schema": "probiga.arena-challenger.v1", "books": {}}
+        books: dict[str, dict[str, Any]] = {}
+        for k in CHALLENGER_SPECS:
+            raw_b = (doc.get("books") or {}).get(k)
+            books[k] = dict(raw_b) if isinstance(raw_b, dict) else _default_book(k)
+
+        mutated = False
+        if mode == "auction" and isinstance(action_pool, Mapping):
+            exec_items = [
+                it for it in (action_pool.get("flat_items") or [])
+                if isinstance(it, Mapping) and str(it.get("auction_status") or "").upper() == "EXECUTABLE"
+            ]
+            if exec_items:
+                if _open_entries(books["challenger_fast_t2"], exec_items, exec_td=exec_td, spec=CHALLENGER_SPECS["challenger_fast_t2"]) > 0:
+                    mutated = True
+            # Challenger C: fail-closed low-volatility <= 3.5% (missing/zero vol20 excluded) & equal-weight >= MA20
+            ew_ok = bool(((market_truth or {}).get("market_trend_20d") or {}).get("above_ma20"))
+            low_vol = [
+                it for it in exec_items
+                if it.get("vol20") is not None and 0.0 < float(it.get("vol20") or 0.0) <= 3.5
+            ]
+            if ew_ok and low_vol:
+                if _open_entries(books["challenger_steady_defense"], low_vol, exec_td=exec_td, spec=CHALLENGER_SPECS["challenger_steady_defense"]) > 0:
+                    mutated = True
+
+        elif mode == "intraday" and isinstance(intraday_pulse, Mapping) and intraday_pulse.get("active"):
+            m = intraday_pulse.get("metrics") or {}
+            reb = float(m.get("rebound_from_low_pct") or 0.0)
+            up_pct = float(m.get("up_pct") or 0.0)
+            regime_code = str(intraday_pulse.get("regime_code") or "").upper()
+            is_rev = (
+                bool(intraday_pulse.get("diverged_from_plan"))
+                or bool(intraday_pulse.get("contradicts_eod_cash"))
+                or regime_code in {"INTRADAY_REVERSAL", "RADAR_IGNITION"}
+                or (reb >= 12.0 and up_pct >= 50.0)
+            )
+            if is_rev:
+                watch = [
+                    {
+                        "stock_code": w.get("stock_code"),
+                        "stock_name": w.get("stock_name"),
+                        "industry": w.get("industry"),
+                        "entry_px": w.get("live_price"),
+                        "entry_reason": f"盘中反转({up_pct:.0f}%红/反弹+{reb:.0f}%)·{w.get('industry','')}",
+                    }
+                    for w in (intraday_pulse.get("watch_candidates") or [])
+                    if isinstance(w, Mapping)
+                    and (not w.get("watch_status") or str(w.get("watch_status")) == "WATCH_READY")
+                    and w.get("live_change_pct") is not None
+                    and float(w.get("live_price") or 0.0) > 0
+                    and 0.0 <= float(w.get("live_change_pct")) < 6.5
+                ]
+                if watch:
+                    if _open_entries(
+                        books["challenger_intraday_rev"],
+                        watch,
+                        exec_td=str(intraday_pulse.get("trade_date") or exec_td)[:10],
+                        spec=CHALLENGER_SPECS["challenger_intraday_rev"],
+                    ) > 0:
+                        mutated = True
+
+        elif mode == "review" and td:
+            all_codes = [
+                str(p.get("stock_code") or "").zfill(6)
+                for b in books.values()
+                for p in (b.get("open_positions") or [])
+                if p.get("stock_code")
+            ]
+            # Verify td is an actual trading day with kline data before advancing equity_curve / days_tracked
             has_td_bars = bool(
-                _tc.execute(
+                conn.execute(
                     text("SELECT 1 FROM sm_stock_kline WHERE k_type=1 AND adjust_type=0 AND trade_date=:d LIMIT 1"),
                     {"d": td},
                 ).scalar()
             )
-        if has_td_bars:
-            bars = _load_bars(engine, all_codes, td)
-            for k, spec in CHALLENGER_SPECS.items():
-                _mark_and_settle_book(books[k], bars, td=td, spec=spec)
+            if has_td_bars:
+                bars = _load_bars(engine, all_codes, td)
+                for k, spec in CHALLENGER_SPECS.items():
+                    _mark_and_settle_book(books[k], bars, td=td, spec=spec)
+                mutated = True
 
-    out_doc = {
-        "schema": "probiga.arena-challenger.v1",
-        "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
-        "updated_at": _now_str(),
-        "books": books,
-    }
-    try:
-        _kv_write(engine, KEY_ARENA_LEDGER, out_doc, updated_by="arena_evolution")
-    except Exception as exc:
-        _LOG.debug("arena ledger kv write skipped: %s", type(exc).__name__)
+        if mutated or not raw_doc:
+            out_doc = {
+                "schema": "probiga.arena-challenger.v1",
+                "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
+                "updated_at": _now_str(),
+                "books": books,
+            }
+            _kv_set(conn, KEY_ARENA_LEDGER, out_doc, updated_by="arena_evolution")
     return build_arena_leaderboard(engine)
 
 
