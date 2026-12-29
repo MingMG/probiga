@@ -1048,6 +1048,61 @@ def _existing_live_batch_inventory(
         ) from None
 
 
+def _deduplicate_identical_batch_envelope(
+    connection, *, source: str, batch_id: str,
+) -> tuple[int, int, int] | None:
+    """Return (extra_rows, extra_events, extra_empty) iff every duplicate stock row is bit-identical."""
+    from sqlalchemy import bindparam
+    from server.common.pit_facts import (
+        _coverage_payload_columns,
+        _coverage_payload_row,
+        _coverage_rows_bit_identical,
+    )
+    from server.common.pit_source_coverage_index import PIT_SOURCE_COVERAGE_BATCH_INDEX_NAME
+
+    mysql = connection.dialect.name == "mysql"
+    index_hint = f" FORCE INDEX (`{PIT_SOURCE_COVERAGE_BATCH_INDEX_NAME}`)" if mysql else ""
+    dup_codes = [
+        str(row[0]).zfill(6)
+        for row in connection.execute(text(
+            f"SELECT stock_code FROM st_pit_source_coverage{index_hint} "
+            "WHERE fact_kind='event' AND source=:source AND batch_id=:batch_id "
+            "GROUP BY stock_code HAVING COUNT(*) > 1"
+        ), {"source": source, "batch_id": batch_id}).all()
+    ]
+    if not dup_codes:
+        return None
+    pk_hint = f" FORCE INDEX (`{PIT_SOURCE_COVERAGE_BATCH_INDEX_NAME}`)" if mysql else ""
+    stmt = text(
+        f"SELECT {_coverage_payload_columns(mysql)} "
+        f"FROM st_pit_source_coverage{pk_hint} "
+        "WHERE fact_kind='event' AND source=:source AND batch_id=:batch_id "
+        "AND stock_code IN :codes"
+    ).bindparams(bindparam("codes", expanding=True))
+    grouped: dict[str, list[dict]] = {}
+    for raw in connection.execute(
+        stmt, {"source": source, "batch_id": batch_id, "codes": dup_codes}
+    ).mappings():
+        row = _coverage_payload_row(dict(raw), mysql=mysql, stage="announcement_replay_envelope")
+        grouped.setdefault(str(row["stock_code"]).zfill(6), []).append(row)
+    if set(grouped) != set(dup_codes):
+        return None
+    extra_rows = 0
+    extra_events = 0
+    extra_empty = 0
+    for code in dup_codes:
+        copies = grouped[code]
+        if not _coverage_rows_bit_identical(copies):
+            return None
+        extra = len(copies) - 1
+        rc = int(copies[0].get("result_count") or 0)
+        extra_rows += extra
+        extra_events += extra * rc
+        if rc == 0:
+            extra_empty += extra
+    return extra_rows, extra_events, extra_empty
+
+
 def _reuse_signed_historical_reconstruction(
     connection, *, catalog: AnnouncementCatalog, target: date,
     window_start: date, decision_at: datetime, consumer_release_id: str,
@@ -1619,6 +1674,15 @@ def validate_existing_complete_qmt_announcement_batch(
         empty_stock_count = _nonnegative_integer(
             latest.get("empty_stock_count"), field="empty_stock_count"
         )
+        if coverage_count > distinct_count and batch_id:
+            dedup = _deduplicate_identical_batch_envelope(
+                connection, source=selected_source, batch_id=batch_id,
+            )
+            if dedup is not None:
+                extra_rows, extra_events, extra_empty = dedup
+                coverage_count -= extra_rows
+                event_count -= extra_events
+                empty_stock_count -= extra_empty
         uniform_envelope = (
             bool(batch_id)
             and bool(str(latest.get("sample_stock_code") or ""))
