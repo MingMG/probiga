@@ -634,6 +634,43 @@
             (uplClosed.length ? '<div style="font-size:11.5px;color:#475569">最近平仓：' + uplClosed.slice(0, 4).map(function (c) { return esc(c.stock_code + ' ' + c.stock_name) + '(' + esc(c.exit_reason) + ' ' + fmtPct(c.net_ret_pct) + ')'; }).join(' · ') + '</div>' : '') +
             '</section>';
 
+        // Champion vs 3 Shadow Challengers Arena + Daily AI Self-Review
+        var arena = data.arena_leaderboard || {};
+        var arenaRows = arena.rows || [];
+        var sr = data.self_review || {};
+        var defects = sr.health_defects || [];
+        var missed = sr.missed_opportunities || [];
+        var earlySold = sr.sold_too_early || [];
+        if (arenaRows.length || sr.ai_diagnosis) {
+            html += '<section style="' + cardStyle + ';border-left:4px solid #7c3aed;background:linear-gradient(180deg,#faf5ff 0%,#fff 40%)">' +
+                '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">' +
+                '<div><div style="font-size:11px;color:#6d28d9;font-weight:700">🏆 自我进化闭环 · 擂主 vs 3 挑战者并行模拟打擂台 &amp; 每日 AI 打脸复盘</div>' +
+                '<h3 style="margin:2px 0 0;font-size:15.5px;color:#0f172a">' + esc(arena.verdict || '并行实盘模拟打擂中') + '</h3></div>' +
+                '<button type="button" id="scRefreshSelfReviewBtn" style="padding:5px 11px;border:1px solid #c4b5fd;border-radius:8px;background:#fff;color:#6d28d9;font-weight:700;cursor:pointer;font-size:12px">🧠 立即 AI 自我复盘</button></div>' +
+                (arenaRows.length ? '<div style="overflow-x:auto;margin-bottom:10px"><table style="width:100%;border-collapse:collapse"><thead><tr>' +
+                    '<th style="' + thStyle + '">参赛策略</th><th style="' + thStyle + '">模拟净值 / 收益</th><th style="' + thStyle + '">最大回撤</th><th style="' + thStyle + '">持仓 / 已平</th><th style="' + thStyle + '">对比擂主</th><th style="' + thStyle + '">擂台状态</th>' +
+                    '</tr></thead><tbody>' +
+                    arenaRows.map(function (r) {
+                        var bg = r.is_champion ? 'background:#f5f3ff;' : '';
+                        return '<tr style="' + bg + '"><td style="' + tdStyle + '"><b>' + esc(r.name) + '</b><div style="font-size:11px;color:#64748b">' + esc(r.role || '') + '</div></td>' +
+                            '<td style="' + tdStyle + '"><b>' + fmtNum(r.nav, 4) + '</b> (' + fmtPct(r.cum_return_pct) + ')</td>' +
+                            '<td style="' + tdStyle + ';color:#b91c1c">' + fmtNum(r.max_drawdown_pct, 2) + '%</td>' +
+                            '<td style="' + tdStyle + '">' + esc(r.open_count || 0) + ' / ' + esc(r.closed_count || 0) + ' 笔</td>' +
+                            '<td style="' + tdStyle + '">' + (r.is_champion ? '<span style="color:#64748b">基准</span>' : fmtPct(r.vs_champion_pct || 0)) + '</td>' +
+                            '<td style="' + tdStyle + '">' + badge(r.arena_badge || '打擂中', r.arena_status === 'PROMOTION_CANDIDATE' ? 'safe' : (r.arena_status === 'RETIRE_CANDIDATE' ? 'danger' : 'neutral')) + '</td></tr>';
+                    }).join('') + '</tbody></table></div>' : '') +
+                '<div style="background:#fff;border:1px solid #e9d5ff;border-radius:10px;padding:10px 12px">' +
+                '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;margin-bottom:5px">' +
+                '<span style="font-size:12px;font-weight:700;color:#5b21b6">🪞 每日 AI 自动打脸复盘（' + esc(sr.trade_date || currentTradeDate || '') + ' · ' + esc(sr.ai_model || 'rule-synthesis') + '）</span>' +
+                '<span style="font-size:11px;color:#64748b">' + (defects.length ? ('🚨 发现 ' + defects.length + ' 项暗病') : '✅ 今日数据链路体检正常') + (missed.length ? ' · ⚠️ 踏空样本' : '') + (earlySold.length ? (' · 卖飞 ' + earlySold.length + ' 笔') : '') + '</span></div>' +
+                '<div id="scSelfReviewBody" style="font-size:12.5px;line-height:1.68;color:#1e293b">' +
+                String(sr.ai_diagnosis || '点击右上角立即触发今日 AI 深度自我复盘').split(/\n+/).filter(function (l) { return l.trim(); }).map(function (ln) {
+                    return '<div style="margin-bottom:2px">' + esc(ln) + '</div>';
+                }).join('') + '</div>' +
+                (defects.length ? '<div style="margin-top:6px;padding:6px 8px;border-radius:6px;background:#fef2f2;border:1px solid #fecaca;font-size:11.5px;color:#991b1b">🚨 系统暗病清单：' + defects.map(function (df) { return esc(df.area + '：' + df.detail); }).join(' ｜ ') + '</div>' : '') +
+                '</div></section>';
+        }
+
         // Clean Collapsible Ops & Broker Drawer (keeps main screen 100% clutter-free!)
         var opsH = data.system_ops_health || {};
         var cog = data.cool_off_guard || {};
@@ -688,6 +725,30 @@
                 }).catch(function () {
                     cpBtn.disabled = false;
                     cpBtn.textContent = '❌ 重试 AI 研判';
+                });
+            });
+        }
+
+        // Bind AI Daily Self-Review button
+        var srBtn = container.querySelector('#scRefreshSelfReviewBtn');
+        if (srBtn) {
+            srBtn.addEventListener('click', function () {
+                srBtn.disabled = true;
+                srBtn.textContent = '⏳ AI 自我复盘中…';
+                var u = '/api/strategy-center/self-review/refresh' + (currentTradeDate ? '?trade_date=' + encodeURIComponent(currentTradeDate) : '');
+                fetch(u, { method: 'POST' }).then(function (r) { return r.json(); }).then(function (d) {
+                    srBtn.disabled = false;
+                    srBtn.textContent = '🧠 立即 AI 自我复盘';
+                    var srDoc = d && d.self_review;
+                    var body = container.querySelector('#scSelfReviewBody');
+                    if (body && srDoc && srDoc.ai_diagnosis) {
+                        body.innerHTML = String(srDoc.ai_diagnosis).split(/\n+/).filter(function (l) { return l.trim(); }).map(function (ln) {
+                            return '<div style="margin-bottom:2px">' + esc(ln) + '</div>';
+                        }).join('');
+                    }
+                }).catch(function () {
+                    srBtn.disabled = false;
+                    srBtn.textContent = '❌ 重试自我复盘';
                 });
             });
         }

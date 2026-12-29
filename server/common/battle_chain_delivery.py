@@ -1397,7 +1397,7 @@ def dispatch_battle_chain(
     if isinstance(pool, dict):
         _sync_pool_effective_caps(pool, eff_caps_live)
     if window in {"auction", "review"}:
-        # Automatic simulation-only unified four-lane paper trading loop (zero real orders)
+        # Automatic simulation-only unified paper trading loop + parallel Challenger Arena (zero real orders)
         try:
             from server.engine.solo_risk_guard import sync_unified_paper_ledger
             sync_unified_paper_ledger(
@@ -1410,6 +1410,21 @@ def dispatch_battle_chain(
         except Exception as exc:
             import logging
             logging.getLogger(__name__).warning("dispatch_battle_chain sync_unified_paper_ledger failed (%s): %s", window, exc)
+        try:
+            from server.engine.arena_evolution import run_daily_self_review, sync_arena_challengers
+            sync_arena_challengers(
+                engine,
+                mode="auction" if window == "auction" else "review",
+                trade_date=str(truth.get("trade_date") or ""),
+                execution_date=str((pool or {}).get("execution_date") or truth.get("applicable_trade_date") or ""),
+                action_pool=pool,
+                market_truth=truth,
+            )
+            if window == "review":
+                run_daily_self_review(engine, trade_date=str(truth.get("trade_date") or ""), allow_llm=True, force=True)
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).warning("dispatch_battle_chain arena_evolution failed (%s): %s", window, exc)
     if window in {"review", "premarket"}:
         # Precompute solo-cockpit persistent cache after close/premarket so web reads stay <300ms.
         try:

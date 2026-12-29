@@ -26,6 +26,113 @@ _BG_FAIL_UNTIL: float = 0.0
 _LOCK = threading.Lock()
 _INTRADAY_TTL_SEC = 20 * 60.0
 _EOD_TTL_SEC = 12 * 3600.0
+_DEFAULT_AGY_MODEL = "Gemini Hydrogen (Low)"
+
+
+def _resolve_agy_binary() -> str | None:
+    import os
+    import shutil
+    from pathlib import Path
+
+    env_bin = os.environ.get("PROBIGA_AGY_BIN", "").strip()
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    found = shutil.which("agy")
+    if found:
+        return found
+    local_app = os.environ.get("LOCALAPPDATA") or ""
+    if local_app:
+        cand = Path(local_app) / "agy" / "bin" / "agy.exe"
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def is_local_agy_available() -> bool:
+    import os
+
+    if os.environ.get("PROBIGA_DISABLE_LOCAL_AGY", "").strip().lower() in {"1", "true", "yes"}:
+        return False
+    return _resolve_agy_binary() is not None
+
+
+def generate_local_llm_text(
+    prompt: str,
+    *,
+    system_instruction: str = "",
+    model: str | None = None,
+    timeout_sec: int = 35,
+) -> tuple[str, str, str]:
+    """Call local Antigravity CLI (`agy --print`) -> Gemini API -> DeepSeek; returns `(text, source, model)`."""
+    import os
+    import subprocess
+    from server.common.gemini_api import generate_text, is_gemini_configured
+
+    errors: list[str] = []
+    full_prompt = (
+        "重要约束：禁止调用任何文件/终端/网络工具，直接基于以下给定信息作答。\n"
+        + (f"{system_instruction.strip()}\n\n" if system_instruction.strip() else "")
+        + prompt.strip()
+    )
+
+    # 1. Local Antigravity CLI (`agy.exe --print` — zero extra API cost, uses existing Antigravity auth)
+    agy_bin = None if os.environ.get("PROBIGA_DISABLE_LOCAL_AGY", "").strip().lower() in {"1", "true", "yes"} else _resolve_agy_binary()
+    if agy_bin:
+        agy_model = (model or os.environ.get("PROBIGA_AGY_COPILOT_MODEL") or _DEFAULT_AGY_MODEL).strip()
+        try:
+            cp = subprocess.run(
+                [
+                    agy_bin,
+                    "--print",
+                    full_prompt,
+                    "--model",
+                    agy_model,
+                    "--disable-slash-commands",
+                    "--output-format",
+                    "text",
+                    "--print-timeout",
+                    f"{max(15, int(timeout_sec))}s",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=max(20, int(timeout_sec) + 8),
+                check=False,
+            )
+            out_txt = str(cp.stdout or "").strip()
+            if cp.returncode == 0 and out_txt:
+                return out_txt, "antigravity", agy_model
+            err_snip = (str(cp.stderr or "").strip() or f"exit={cp.returncode}")[:80]
+            errors.append(f"AGY:{err_snip}")
+        except Exception as exc:
+            errors.append(f"AGY:{type(exc).__name__}")
+
+    # 2. Direct Gemini API SDK (when configured & reachable)
+    if is_gemini_configured():
+        try:
+            res = generate_text(
+                prompt,
+                system_instruction=system_instruction or None,
+                store=False,
+                timeout_seconds=12,
+            )
+            txt = str(res.get("text") or "").strip()
+            if txt:
+                return txt, "gemini", str(res.get("model") or "gemini-4-hydrogen")
+        except Exception as exc:
+            errors.append(f"Gemini:{type(exc).__name__}")
+
+    # 3. DeepSeek OpenAI-compatible API
+    if os.environ.get("DEEPSEEK_API_KEY", "").strip():
+        try:
+            txt, ds_model = _call_deepseek_chat(prompt, system_instruction=system_instruction, timeout_sec=12.0)
+            return txt, "deepseek", ds_model
+        except Exception as exc:
+            code = getattr(exc, "code", None)
+            errors.append(f"DeepSeek:HTTP{code}" if code else f"DeepSeek:{type(exc).__name__}")
+
+    raise RuntimeError(" / ".join(errors) if errors else "no_llm_provider")
 
 _SYSTEM_PROMPT = (
     "你是 ProBigA 的 A 股实战交易参谋。只基于提供的真实盘面、主线资金、候选池、快讯与实盘持仓数据作答，"
@@ -190,7 +297,7 @@ def _deterministic_brief(ctx: Mapping[str, Any]) -> str:
     return "\n".join((line1, line2, line3, line4))
 
 
-def _call_deepseek_chat(prompt: str, *, timeout_sec: float = 12.0) -> tuple[str, str]:
+def _call_deepseek_chat(prompt: str, *, system_instruction: str = "", timeout_sec: float = 12.0) -> tuple[str, str]:
     import os
     import urllib.request
 
@@ -201,7 +308,7 @@ def _call_deepseek_chat(prompt: str, *, timeout_sec: float = 12.0) -> tuple[str,
         {
             "model": os.environ.get("DEEPSEEK_MODEL", "deepseek-chat").strip() or "deepseek-chat",
             "messages": [
-                {"role": "system", "content": _SYSTEM_PROMPT},
+                {"role": "system", "content": system_instruction or _SYSTEM_PROMPT},
                 {"role": "user", "content": prompt},
             ],
             "max_tokens": 420,
@@ -224,8 +331,6 @@ def _call_deepseek_chat(prompt: str, *, timeout_sec: float = 12.0) -> tuple[str,
 
 
 def _call_gemini_and_persist(engine: Engine, ctx: dict[str, Any], sig: str, is_live: bool) -> dict[str, Any]:
-    import os
-    from server.common.gemini_api import generate_text, is_gemini_configured
     from server.engine.market_truth import _kv_write
 
     now_str = _now_cn().strftime("%Y-%m-%d %H:%M:%S")
@@ -233,49 +338,11 @@ def _call_gemini_and_persist(engine: Engine, ctx: dict[str, Any], sig: str, is_l
     prompt = "以下是 ProBigA 当前已核验的真实盘面与账户数据 JSON，请给出 4 行实战交易参谋意见：\n" + json.dumps(
         ctx, ensure_ascii=False
     )
-    errors: list[str] = []
-    txt = ""
-    source = ""
-    model = ""
-
-    if is_gemini_configured():
-        try:
-            res = generate_text(
-                prompt,
-                system_instruction=_SYSTEM_PROMPT,
-                store=False,
-                timeout_seconds=12,
-            )
-            txt = str(res.get("text") or "").strip()
-            if txt:
-                source = "gemini"
-                model = str(res.get("model") or "gemini-4-hydrogen")
-        except Exception as exc:
-            errors.append(f"Gemini:{type(exc).__name__}")
-
-    if not txt and os.environ.get("DEEPSEEK_API_KEY", "").strip():
-        try:
-            txt, model = _call_deepseek_chat(prompt, timeout_sec=12.0)
-            source = "deepseek"
-        except Exception as exc:
-            code = getattr(exc, "code", None)
-            errors.append(f"DeepSeek:HTTP{code}" if code else f"DeepSeek:{type(exc).__name__}")
-
-    if not txt:
-        if errors:
-            raise RuntimeError(" / ".join(errors))
-        return {
-            "status": "READY",
-            "source": "deterministic",
-            "model": "rule-synthesis",
-            "trade_date": td,
-            "sig": sig,
-            "is_live": is_live,
-            "generated_at": now_str,
-            "ts": time.time(),
-            "text": _deterministic_brief(ctx),
-        }
-
+    txt, source, model = generate_local_llm_text(
+        prompt,
+        system_instruction=_SYSTEM_PROMPT,
+        timeout_sec=32,
+    )
     doc = {
         "status": "READY",
         "source": source,
@@ -356,7 +423,7 @@ def get_ai_trading_copilot(
     # 3. Return instant deterministic synthesis immediately + trigger non-blocking LLM refresh in background
     import os
     global _BG_FAIL_UNTIL
-    has_llm = is_gemini_configured() or bool(os.environ.get("DEEPSEEK_API_KEY", "").strip())
+    has_llm = is_local_agy_available() or is_gemini_configured() or bool(os.environ.get("DEEPSEEK_API_KEY", "").strip())
     can_bg = bool(allow_async_llm and has_llm and now_ts >= _BG_FAIL_UNTIL)
     if can_bg:
         inflight_key = f"{td}:{sig}"
