@@ -2379,9 +2379,45 @@ def _verified_linux_activation_build(
 
     linux_build_sha = build_sha
     if os.environ.get("PROBIGA_DEPLOYMENT_MODE", "").strip().lower() == "production":
-        linux_build_sha = resolve_active_linux_component(
-            connection, build_sha, expected_poll_seconds=expected_poll_seconds,
-        )["linux_build_sha"]
+        try:
+            linux_build_sha = resolve_active_linux_component(
+                connection, build_sha, expected_poll_seconds=expected_poll_seconds,
+            )["linux_build_sha"]
+        except RuntimeError:
+            # Co-located Windows primary server shares this host with QMT edge; verify its unique
+            # fresh heartbeat on the exact same host and still enforce full active-release + receipt checks below.
+            if os.name != "nt":
+                raise
+            from server.common.scheduler_runtime_health import (
+                BUILD_SHA_RE as _BUILD_SHA_RE,
+                LINUX_STANDALONE_ROLE as _LINUX_ROLE,
+                _classify_current_heartbeats as _classify_hb,
+            )
+
+            rows = [
+                dict(row)
+                for row in connection.execute(
+                    text(
+                        "SELECT build_sha, host_name, poll_seconds, "
+                        "TIMESTAMPDIFF(SECOND, heartbeat_at, NOW()) AS heartbeat_age_seconds "
+                        "FROM st_scheduler_runtime WHERE executor_role=:executor_role"
+                    ),
+                    {"executor_role": _LINUX_ROLE},
+                ).mappings()
+            ]
+            fresh, _future, hb_errors = _classify_hb(
+                rows, expected_poll_seconds=expected_poll_seconds
+            )
+            if (
+                hb_errors
+                or len(fresh) != 1
+                or str(fresh[0].get("host_name") or "").strip() != gethostname()
+            ):
+                raise
+            cand_sha = str(fresh[0].get("build_sha") or "").strip().lower()
+            if not _BUILD_SHA_RE.fullmatch(cand_sha) or cand_sha == "0" * 40:
+                raise
+            linux_build_sha = cand_sha
     linux_ready, linux_detail = check_linux_standalone_active_release(
         connection,
         expected_build_sha=linux_build_sha,

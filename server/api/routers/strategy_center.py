@@ -2596,6 +2596,20 @@ def strategy_center_evolution_log(trade_date: str | None = Query(default=None)):
         return _safe_read_degraded(exc, operation="evolution_log", trade_date=trade_date or "")
 
 
+@router.post("/strategy-center/self-review/refresh")
+def strategy_center_self_review_refresh(trade_date: str | None = Query(default=None)):
+    """Run fresh deterministic slap-face post-mortem + health audit + local Antigravity AI self-review."""
+    try:
+        from server.engine.arena_evolution import build_arena_leaderboard, run_daily_self_review
+
+        eng = get_engine()
+        review = run_daily_self_review(eng, trade_date=trade_date, allow_llm=True, force=True)
+        arena = build_arena_leaderboard(eng)
+        return {"status": "ok", "self_review": review, "arena_leaderboard": arena}
+    except Exception as exc:
+        return _safe_read_degraded(exc, operation="self_review_refresh", trade_date=trade_date or "")
+
+
 @router.post("/strategy-center/evolution/rollback")
 def strategy_center_evolution_rollback(payload: dict | None = Body(default=None)):
     """One-click rollback of adaptive lane weights to 1.00x baseline."""

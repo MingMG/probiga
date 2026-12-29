@@ -470,6 +470,18 @@ def _with_live_quotes(engine, payload: dict[str, Any]) -> dict[str, Any]:
             out["live_intraday_pulse"] = pulse
             if pulse.get("active"):
                 out["mainline_radar"] = apply_live_quotes_to_radar(out.get("mainline_radar"), pulse)
+                try:
+                    from server.engine.arena_evolution import sync_arena_challengers
+
+                    sync_arena_challengers(
+                        engine,
+                        mode="intraday",
+                        trade_date=close_td,
+                        execution_date=str(pulse.get("trade_date") or ""),
+                        intraday_pulse=pulse,
+                    )
+                except Exception:
+                    pass
         except Exception:
             out.setdefault("live_intraday_pulse", {"active": False})
         try:
@@ -478,6 +490,14 @@ def _with_live_quotes(engine, payload: dict[str, Any]) -> dict[str, Any]:
             out["ai_copilot"] = get_ai_trading_copilot(engine, out, force_refresh=False, allow_async_llm=True)
         except Exception:
             out.setdefault("ai_copilot", {"status": "UNAVAILABLE", "text": ""})
+        try:
+            from server.engine.arena_evolution import build_arena_leaderboard, load_daily_self_review
+
+            out["arena_leaderboard"] = build_arena_leaderboard(engine, champion_ledger=out.get("unified_paper_ledger"))
+            out["self_review"] = load_daily_self_review(engine)
+        except Exception:
+            out.setdefault("arena_leaderboard", {"rows": []})
+            out.setdefault("self_review", {})
         return out
     except Exception:
         return payload

@@ -7978,6 +7978,31 @@
             }
             h += '</section>';
 
+            var arena = data.arena_leaderboard || {};
+            var aRows = Array.isArray(arena.rows) ? arena.rows : [];
+            var sr = data.self_review || {};
+            if (aRows.length || sr.ai_diagnosis) {
+                h += '<section style="' + card + ';border-left:4px solid #7c3aed">' +
+                    '<h3 style="margin:0 0 8px;font-size:15.5px;color:#0f172a">🏆 擂主 vs 3 挑战者并行模拟打擂台（自动优胜劣汰）</h3>' +
+                    '<div style="font-size:12px;color:#6d28d9;margin-bottom:8px">' + escHtml(arena.verdict || '') + '</div>' +
+                    (aRows.length ? '<div style="overflow-x:auto;margin-bottom:10px"><table style="width:100%;border-collapse:collapse"><thead><tr>' +
+                        '<th style="' + th + '">策略</th><th style="' + th + '">模拟净值 / 收益</th><th style="' + th + '">最大回撤</th><th style="' + th + '">持仓 / 已平</th><th style="' + th + '">对比擂主</th><th style="' + th + '">状态</th>' +
+                        '</tr></thead><tbody>' +
+                        aRows.map(function (r) {
+                            return '<tr><td style="' + tdS + '"><b>' + escHtml(r.name) + '</b><div style="font-size:11px;color:#64748b">' + escHtml(r.role || '') + '</div></td>' +
+                                '<td style="' + tdS + '"><b>' + fmtN(r.nav, 4) + '</b> (' + fmtP(r.cum_return_pct) + ')</td>' +
+                                '<td style="' + tdS + ';color:#b91c1c">' + fmtN(r.max_drawdown_pct, 2) + '%</td>' +
+                                '<td style="' + tdS + '">' + escHtml(r.open_count || 0) + ' / ' + escHtml(r.closed_count || 0) + ' 笔</td>' +
+                                '<td style="' + tdS + '">' + (r.is_champion ? '基准' : fmtP(r.vs_champion_pct || 0)) + '</td>' +
+                                '<td style="' + tdS + '">' + escHtml(r.arena_badge || '打擂中') + '</td></tr>';
+                        }).join('') + '</tbody></table></div>' : '') +
+                    (sr.ai_diagnosis ? '<div style="background:#faf5ff;border:1px solid #e9d5ff;border-radius:8px;padding:10px 12px;font-size:12.5px;line-height:1.68;color:#1e293b">' +
+                        '<div style="font-weight:700;color:#5b21b6;margin-bottom:4px">🪞 AI 每日打脸自我复盘（' + escHtml(sr.trade_date || '') + ' · ' + escHtml(sr.ai_model || '') + '）</div>' +
+                        String(sr.ai_diagnosis).split(/\n+/).filter(function (l) { return l.trim(); }).map(function (ln) { return '<div>' + escHtml(ln) + '</div>'; }).join('') +
+                        '</div>' : '') +
+                    '</section>';
+            }
+
             h += '<details style="margin-top:14px;padding:8px 12px;border-radius:8px;background:#f8fafc;border:1px dashed #e2e8f0;font-size:11.5px;color:#94a3b8">' +
                 '<summary style="cursor:pointer;color:#64748b;user-select:none">历史归档模拟盘入口（仅后台留档对照，不参与主票池）</summary>' +
                 '<div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:8px;padding-top:6px;border-top:1px solid #e2e8f0">' +

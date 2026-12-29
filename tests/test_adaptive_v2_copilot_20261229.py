@@ -243,6 +243,7 @@ def test_dynamic_structural_exits_limit_up_lock_climax_tp_and_ma5_trail():
 
 
 def test_ai_trading_copilot_live_cache_and_graceful_fallback(monkeypatch):
+    monkeypatch.setenv("PROBIGA_DISABLE_LOCAL_AGY", "1")
     eng = _mem_db()
     ai_copilot._MEM_CACHE.clear()
     cockpit = {
@@ -282,7 +283,7 @@ def test_ai_trading_copilot_live_cache_and_graceful_fallback(monkeypatch):
     # 3. Gemini failure falls back to DeepSeek when configured; if both fail -> grounded deterministic brief
     monkeypatch.setattr("server.common.gemini_api.generate_text", lambda *a, **kw: (_ for _ in ()).throw(TimeoutError("network")))
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-ds")
-    monkeypatch.setattr(ai_copilot, "_call_deepseek_chat", lambda prompt, timeout_sec=12.0: ("【当下定性】DeepSeek补位解读。", "deepseek-chat"))
+    monkeypatch.setattr(ai_copilot, "_call_deepseek_chat", lambda prompt, **kw: ("【当下定性】DeepSeek补位解读。", "deepseek-chat"))
     r3_ds = ai_copilot.get_ai_trading_copilot(eng, cockpit, force_refresh=True)
     assert r3_ds["source"] == "deepseek"
     assert r3_ds["model"] == "deepseek-chat"
