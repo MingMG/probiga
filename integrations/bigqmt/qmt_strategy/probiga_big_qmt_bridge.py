@@ -228,7 +228,14 @@ def _check_native_history_budget(method, phase="before"):
     global _native_resource_state
     try:
         sample = _native_resource_snapshot()
-        reserve = max(1024 ** 3, sample["total_physical"] // 10)
+        # Cap default physical-RAM reserve at 2 GiB on high-RAM desktops so normal
+        # desktop workload (2.3-3.1 GiB free) does not brick ETF/announcement jobs.
+        env_reserve = int(os.environ.get("PROBIGA_QMT_HISTORY_MIN_FREE_BYTES") or 0)
+        reserve = (
+            max(512 * 1024 ** 2, env_reserve)
+            if env_reserve > 0
+            else max(1024 ** 3, min(2 * 1024 ** 3, sample["total_physical"] // 10))
+        )
         # Production dumps were observed around 4.33 GiB.  Stop admission at
         # 3.2 GiB so the owner can checkpoint and rotate the terminal.  A
         # separate 3.5 GiB hard boundary records that no further native call

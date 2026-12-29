@@ -1301,6 +1301,47 @@ def test_v4_colocated_qmt_bootstrap_read_release_activation(monkeypatch):
     assert res["database_writes"] is False
 
 
+def test_v4_bigqmt_desktop_ram_reserve_caps_at_2gib_and_stays_read_only(monkeypatch):
+    """BigQMT history guard caps default reserve at 2 GiB on 32 GiB desktops while blocking <2 GiB and keeping AST read-only."""
+    import importlib.util
+    from pathlib import Path
+    import pytest
+    from tools.run_big_qmt_bridge import validate_read_only_strategy_source
+
+    bridge_path = Path(__file__).resolve().parents[1] / "integrations" / "bigqmt" / "qmt_strategy" / "probiga_big_qmt_bridge.py"
+    validate_read_only_strategy_source(bridge_path.read_bytes())
+
+    spec = importlib.util.spec_from_file_location("probiga_big_qmt_bridge_test", bridge_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    gb = 1024 ** 3
+    monkeypatch.delenv("PROBIGA_QMT_HISTORY_MIN_FREE_BYTES", raising=False)
+    monkeypatch.setattr(mod, "_native_resource_snapshot", lambda: {
+        "total_physical": 32 * gb,
+        "available_physical": int(2.4 * gb),
+        "available_commit": int(4.5 * gb),
+        "private_bytes": int(1.6 * gb),
+        "working_set_bytes": int(1.0 * gb),
+        "handles": 5000,
+    })
+    mod._check_native_history_budget("get_market_data_ex_ori", "before")
+    assert mod._native_resource_state["status"] == "READY"
+    assert mod._native_resource_state["reserve_bytes"] == 2 * gb
+
+    monkeypatch.setattr(mod, "_native_resource_snapshot", lambda: {
+        "total_physical": 32 * gb,
+        "available_physical": int(1.8 * gb),
+        "available_commit": int(4.5 * gb),
+        "private_bytes": int(1.6 * gb),
+        "working_set_bytes": int(1.0 * gb),
+        "handles": 5000,
+    })
+    with pytest.raises(mod._NativeHistoryResourceBlocked, match="AVAILABLE_PHYSICAL"):
+        mod._check_native_history_budget("get_market_data_ex_ori", "before")
+
+
+
 
 
 
