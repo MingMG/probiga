@@ -1769,7 +1769,7 @@ def build_four_lane_pool(
     lanes: dict[str, list[dict[str, Any]]] = {k: [] for k in LANE_ORDER}
     for it in flat:
         lanes.setdefault(str(it.get("lane") or "short_term"), []).append(it)
-    active_styles = [k for k in ("short_term", "swing") if lanes[k]]
+    active_styles = [k for k in ("short_term", "swing", "mainline") if lanes[k]]
     dormant_styles = [k for k in LANE_ORDER if k not in active_styles]
 
     raw_existing_pm = ((existing or {}).get("editions") or {}).get("premarket") if isinstance(existing, dict) else None
@@ -1926,52 +1926,70 @@ def confirm_auction_pool(
     if not qmap and all_codes:
         ph = ",".join(f":q{i}" for i in range(len(all_codes)))
         params = {f"q{i}": c for i, c in enumerate(all_codes)}
+        now_hhmm = _now_shanghai().strftime("%H:%M")
+        prefer_snapshot_open = bool(exec_td and now_hhmm >= "09:30")
         with engine.connect() as conn:
-            # Prefer live >=09:25 auction/intraday quotes from sm_stock_current (real production DDL columns only)
-            try:
-                cur_rows = conn.execute(
-                    text(
-                        f"SELECT stock_code, price, `change`, change_pct, snapshot_at, etl_sync_at "
-                        f"FROM sm_stock_current WHERE stock_code IN ({ph})"
-                    ),
-                    params,
-                ).fetchall()
-                for sc, px, chg, pct, snap_at, sync_at in cur_rows:
-                    if not _current_quote_is_fresh(snap_at, sync_at):
-                        continue
-                    px_f = float(px or 0)
-                    if px_f <= 0:
-                        continue
-                    pre_f = (px_f - float(chg)) if chg is not None else 0.0
-                    qmap[str(sc).zfill(6)] = {
-                        "open": px_f,
-                        "pre_close": pre_f if pre_f > 0 else 0.0,
-                        "change_pct": float(pct or 0),
-                    }
-            except Exception as exc:
-                _LOG.warning("confirm_auction_pool sm_stock_current read failed: %s", exc)
-
-            missing = [c for c in all_codes if c not in qmap]
-            if missing:
-                mph = ",".join(f":m{i}" for i in range(len(missing)))
+            def _load_snapshot_open(codes_subset: list[str]) -> None:
+                if not codes_subset:
+                    return
+                mph = ",".join(f":m{i}" for i in range(len(codes_subset)))
                 try:
                     rows = conn.execute(
                         text(
                             f"SELECT stock_code, open, price, pre_close, change_pct, trade_date "
                             f"FROM sm_stock_snapshot WHERE stock_code IN ({mph})"
                         ),
-                        {f"m{i}": c for i, c in enumerate(missing)},
+                        {f"m{i}": c for i, c in enumerate(codes_subset)},
                     ).fetchall()
                     for sc, op, px, pre, pct, rdt in rows:
                         if not _quote_is_fresh(rdt):
                             continue
+                        op_f = float(op or px or 0)
+                        if op_f <= 0:
+                            continue
                         qmap[str(sc).zfill(6)] = {
-                            "open": float(op or px or 0),
+                            "open": op_f,
                             "pre_close": float(pre or 0),
                             "change_pct": float(pct or 0),
                         }
                 except Exception as exc:
-                    _LOG.warning("confirm_auction_pool sm_stock_snapshot fallback failed: %s", exc)
+                    _LOG.warning("confirm_auction_pool sm_stock_snapshot read failed: %s", exc)
+
+            def _load_current_quotes(codes_subset: list[str]) -> None:
+                if not codes_subset:
+                    return
+                cph = ",".join(f":c{i}" for i in range(len(codes_subset)))
+                try:
+                    cur_rows = conn.execute(
+                        text(
+                            f"SELECT stock_code, price, `change`, change_pct, snapshot_at, etl_sync_at "
+                            f"FROM sm_stock_current WHERE stock_code IN ({cph})"
+                        ),
+                        {f"c{i}": c for i, c in enumerate(codes_subset)},
+                    ).fetchall()
+                    for sc, px, chg, pct, snap_at, sync_at in cur_rows:
+                        if not _current_quote_is_fresh(snap_at, sync_at):
+                            continue
+                        px_f = float(px or 0)
+                        if px_f <= 0:
+                            continue
+                        pre_f = (px_f - float(chg)) if chg is not None else 0.0
+                        qmap[str(sc).zfill(6)] = {
+                            "open": px_f,
+                            "pre_close": pre_f if pre_f > 0 else 0.0,
+                            "change_pct": float(pct or 0),
+                        }
+                except Exception as exc:
+                    _LOG.warning("confirm_auction_pool sm_stock_current read failed: %s", exc)
+
+            # After 09:30 continuous trading starts, sm_stock_current.price is no longer the auction open;
+            # prefer sm_stock_snapshot.open when fresh, otherwise use >=09:25 live sm_stock_current first.
+            if prefer_snapshot_open:
+                _load_snapshot_open(all_codes)
+                _load_current_quotes([c for c in all_codes if c not in qmap])
+            else:
+                _load_current_quotes(all_codes)
+                _load_snapshot_open([c for c in all_codes if c not in qmap])
 
     # Resolve broad-market 09:26 red-open breadth for domestic_mainline confirmation (once per call)
     resolved_open_up = market_open_up_pct

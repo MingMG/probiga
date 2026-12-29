@@ -1615,7 +1615,7 @@ def run_intraday_scan(
             LOGGER.warning("holding risk discipline scan skipped: %s", type(exc).__name__)
         try:
             obs_hhmm = observed_at.hour * 60 + observed_at.minute
-            if 9 * 60 + 35 <= obs_hhmm <= 14 * 60 + 40:
+            if (9 * 60 + 35 <= obs_hhmm <= 11 * 60 + 30) or (13 * 60 <= obs_hhmm <= 14 * 60 + 45):
                 intraday_pulse_alert = scan_intraday_reversal_radar_alert(
                     main_engine,
                     current_engine,

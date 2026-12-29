@@ -297,6 +297,7 @@ def generate_text(
     store: bool = True,
     timeout_seconds: int | None = None,
     client: Any | None = None,
+    _allow_local_agy: bool = True,
 ) -> dict[str, Any]:
     """Generate a text response using local Antigravity CLI or the Gemini Interactions API (`v1`)."""
     text_in = str(prompt or "").strip()
@@ -306,9 +307,15 @@ def generate_text(
     cfg = get_gemini_config()
     resolved_model = (model or "").strip() or str(cfg["model"] or DEFAULT_TEXT_MODEL)
 
-    # Prefer local Antigravity CLI (`agy --print`) when Gemini feature is enabled in env
-    # and no explicit SDK client / interaction thread is required
-    if client is None and not previous_interaction_id and bool(cfg.get("enabled")):
+    # Prefer local Antigravity CLI (`agy --print`) when Gemini or local-agy fallback is enabled
+    # and no explicit SDK client / interaction thread is required; _allow_local_agy=False breaks mutual recursion.
+    allow_agy_env = str(os.environ.get("PROBIGA_LOCAL_AGY_FALLBACK") or "").strip().lower() in {"1", "true", "yes"}
+    if (
+        _allow_local_agy
+        and client is None
+        and not previous_interaction_id
+        and (bool(cfg.get("enabled")) or allow_agy_env)
+    ):
         try:
             from server.engine.ai_copilot import generate_local_llm_text, is_local_agy_available
 

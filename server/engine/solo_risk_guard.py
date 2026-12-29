@@ -773,12 +773,17 @@ def sync_unified_paper_ledger(
                     continue
                 hold_days = max(2, int(pos.get("holding_days") or 1) + (1 if last_mark < td else 0))
                 is_suspended = (bar.get("volume", 1.0) <= 0) or (bar.get("quality_status") == "SUSPENDED")
+                board_limit = 19.5 if code.startswith(("30", "68")) else (29.5 if code.startswith(("8", "4", "92")) else 9.5)
                 is_limit_down_locked = (
                     bar.get("high", 0.0) > 0
                     and abs(bar.get("high", 0.0) - bar.get("low", 0.0)) < 1e-6
-                    and bar.get("change_pct", 0.0) <= -9.5
+                    and bar.get("change_pct", 0.0) <= -board_limit
                 )
-                is_limit_up_sealed = bar.get("change_pct", 0.0) >= 9.5
+                is_limit_up_sealed = (
+                    bar.get("high", 0.0) > 0
+                    and abs(bar.get("close", 0.0) - bar.get("high", 0.0)) < 1e-6
+                    and bar.get("change_pct", 0.0) >= board_limit
+                )
                 ma5_v = float(bar.get("ma5") or 0.0)
                 vr_v = float(bar.get("vol_ratio") or 1.0)
                 hi_v = float(bar.get("high") or bar["close"])

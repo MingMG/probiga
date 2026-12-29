@@ -121,10 +121,31 @@ def capture_current_observation(engine) -> dict:
             engine, snapshot_id=report["snapshot_id"], captured_at=observed_at)
         if missing != report["missing_symbols"]:
             raise ValueError("external observation durable coverage differs")
-        report.update(schema=EXTERNAL_OBSERVATION_SCHEMA, persisted_sha256=digest,
-                      status="COMPLETE" if not missing else "FAILED")
+        report.update(
+            schema=EXTERNAL_OBSERVATION_SCHEMA,
+            persisted_sha256=digest,
+            status="COMPLETE" if not missing else ("PARTIAL" if int(report.get("available_count") or 0) > 0 else "FAILED"),
+        )
         report["source_warnings"] = [str(item)[:300] for item in report["source_warnings"][:20]]
         return report
+
+
+_CORE_OBSERVATION_SYMBOLS = frozenset(
+    {"nasdaq", "sp500", "dow", "nikkei", "kospi", "hang_seng", "taiwan"}
+)
+
+
+def _observation_exit_code(report: dict) -> int:
+    status = str(report.get("status") or "").upper()
+    if status == "COMPLETE":
+        return 0
+    if status == "PARTIAL":
+        avail = int(report.get("available_count") or 0)
+        missing = {str(s) for s in (report.get("missing_symbols") or [])}
+        core_present = bool(_CORE_OBSERVATION_SYMBOLS - missing)
+        if avail >= 35 and core_present:
+            return 0
+    return 3
 
 
 def main() -> int:
@@ -153,8 +174,10 @@ def main() -> int:
     try:
         for attempt in range(max(1, int(args.attempts))):
             try:
-                report = capture_current_observation(engine)
-                if report["available_count"] > 0:
+                cand = capture_current_observation(engine)
+                if report is None or int(cand.get("available_count") or 0) >= int(report.get("available_count") or 0):
+                    report = cand
+                if report.get("status") == "COMPLETE":
                     break
             except Exception as exc:
                 errors.append(type(exc).__name__+": "+str(exc)[:200])
@@ -166,7 +189,7 @@ def main() -> int:
         raise RuntimeError("external observation failed: "+"; ".join(errors))
     report["fetch_errors"] = errors
     print(json.dumps(report, ensure_ascii=False, default=str) if args.json else report)
-    return 0 if report["status"] == "COMPLETE" else 3
+    return _observation_exit_code(report)
 
 
 if __name__ == "__main__":

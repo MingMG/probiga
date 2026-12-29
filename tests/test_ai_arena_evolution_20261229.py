@@ -417,3 +417,278 @@ def test_validated_completed_stage_checkpoint_colocated_windows_qmt(monkeypatch)
         attempt, session=session, stage_name="qmt_stock_daily_canonical", engine=eng,
     )
     assert verified["build_sha"] == sha
+
+
+def test_p0_2_ai_copilot_and_gemini_api_never_recurse_and_honor_local_agy_env(monkeypatch):
+    """P0-2: generate_local_llm_text <-> gemini_api.generate_text must never infinitely recurse,
+    and gemini_api falls back to local agy when PROBIGA_LOCAL_AGY_FALLBACK=1 even without GEMINI_API_KEY."""
+    import pytest
+    import subprocess as _sp
+    from server.common import gemini_api
+    from server.engine import ai_copilot
+
+    # 1. When local agy fails and GEMINI_API_KEY is configured (but SDK fails), must raise cleanly (NOT RecursionError!)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-fake-key")
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.setenv("PROBIGA_LOCAL_AGY_FALLBACK", "1")
+    monkeypatch.setattr(ai_copilot, "_resolve_agy_binary", lambda: "/fake/agy")
+    monkeypatch.setattr(
+        _sp,
+        "run",
+        lambda *_a, **_kw: _sp.CompletedProcess(args=["agy"], returncode=1, stdout="", stderr="agy offline"),
+    )
+    monkeypatch.setattr(
+        gemini_api,
+        "_build_client",
+        lambda **_kw: (_ for _ in ()).throw(RuntimeError("sdk unreachable")),
+    )
+    with pytest.raises(RuntimeError, match="AGY:agy offline / Gemini:RuntimeError"):
+        ai_copilot.generate_local_llm_text("ping", timeout_sec=5, max_tokens=128)
+
+    # 2. When GEMINI_API_KEY is unset and PROBIGA_LOCAL_AGY_FALLBACK=1, gemini_api uses local agy
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    calls = []
+    monkeypatch.setattr(ai_copilot, "is_local_agy_available", lambda: True)
+    monkeypatch.setattr(
+        ai_copilot,
+        "generate_local_llm_text",
+        lambda prompt, *, system_instruction="", timeout_sec=45, max_tokens=1200: (
+            calls.append((prompt, timeout_sec)) or ("local-ok", "antigravity", "gemini-hydrogen")
+        ),
+    )
+    monkeypatch.setattr(gemini_api, "record_gemini_usage", lambda **_kw: None)
+    out = gemini_api.generate_text("hello", timeout_seconds=20)
+    assert out["text"] == "local-ok"
+    assert out["model"] == "gemini-hydrogen"
+    assert calls and calls[0] == ("hello", 20)
+
+
+def test_p0_3_challenger_b_uses_diverged_from_plan_and_blocks_no_live_fills(monkeypatch):
+    """P0-3: Challenger B reads pulse.diverged_from_plan/regime_code and never fills on NO_LIVE/None live_change_pct."""
+    from server.engine import arena_evolution as ae
+
+    eng = _mem_db()
+    with eng.begin() as conn:
+        conn.exec_driver_sql(
+            "INSERT INTO sm_stock_kline (stock_code, trade_date, k_type, adjust_type, open, high, low, close, pre_close, change_pct, volume, amount) "
+            "VALUES ('600152', '2026-12-29', 1, 0, 7.0, 7.30, 6.95, 7.20, 7.02, 2.5, 100000, 72000000)"
+        )
+    monkeypatch.setattr(
+        "server.engine.solo_risk_guard.get_unified_paper_ledger_summary",
+        lambda _c: {"total_equity": 100000.0, "open_positions": [], "closed_trades_count": 0, "recent_closed_trades": []},
+    )
+    from datetime import datetime as _dt
+    live_morning = _dt(2026, 12, 29, 10, 15, tzinfo=ae._CN_TZ)
+
+    # 1. NO_LIVE / live_change_pct=None candidate MUST NOT fill
+    pulse_no_live = {
+        "active": True,
+        "trade_date": "2026-12-29",
+        "diverged_from_plan": True,
+        "regime_code": "INTRADAY_REVERSAL",
+        "metrics": {"up_pct": 62.0, "rebound_from_low_pct": 18.0},
+        "watch_candidates": [
+            {"stock_code": "600152", "stock_name": "维科技术", "industry": "电力设备",
+             "live_price": 7.20, "live_change_pct": None, "watch_status": "NO_LIVE"},
+        ],
+    }
+    ae.sync_arena_challengers(
+        eng,
+        mode="intraday",
+        trade_date="2026-12-29",
+        execution_date="2026-12-29",
+        intraday_pulse=pulse_no_live,
+        now_cn=live_morning,
+    )
+    saved = ae._kv_read(eng, ae.KEY_ARENA_LEDGER)
+    assert saved["books"]["challenger_intraday_rev"]["open_positions"] == []
+
+    # 2. Valid WATCH_READY live candidate under diverged_from_plan=True DOES fill during live trading hours
+    pulse_ready = {
+        **pulse_no_live,
+        "watch_candidates": [
+            {"stock_code": "600152", "stock_name": "维科技术", "industry": "电力设备",
+             "live_price": 7.25, "live_change_pct": 2.8, "watch_status": "WATCH_READY"},
+        ],
+    }
+    ae.sync_arena_challengers(
+        eng,
+        mode="intraday",
+        trade_date="2026-12-29",
+        execution_date="2026-12-29",
+        intraday_pulse=pulse_ready,
+        now_cn=live_morning,
+    )
+    saved2 = ae._kv_read(eng, ae.KEY_ARENA_LEDGER)
+    assert len(saved2["books"]["challenger_intraday_rev"]["open_positions"]) == 1
+    assert saved2["books"]["challenger_intraday_rev"]["open_positions"][0]["stock_code"] == "600152"
+
+
+def test_p0_4_arena_leaderboard_reads_champion_closed_trades_count(monkeypatch):
+    """P0-4: Champion row in build_arena_leaderboard must report closed_trades_count & recent_closed_trades win rate."""
+    from server.engine import arena_evolution as ae
+
+    eng = _mem_db()
+
+    monkeypatch.setattr(
+        "server.engine.solo_risk_guard.get_unified_paper_ledger_summary",
+        lambda _eng: {
+            "total_equity": 108000.0,
+            "total_return_pct": 8.0,
+            "open_count": 1,
+            "closed_trades_count": 3,
+            "recent_closed_trades": [
+                {"stock_code": "600152", "pnl_pct": 5.2},
+                {"stock_code": "600843", "pnl_pct": -1.5},
+                {"stock_code": "600201", "pnl_pct": 3.8},
+            ],
+            "nav_history": [{"trade_date": "2026-12-28", "equity": 100000.0}, {"trade_date": "2026-12-29", "equity": 108000.0}],
+        },
+    )
+    board = ae.build_arena_leaderboard(eng)
+    champ = next(r for r in board["rows"] if r["key"] == "champion_adaptive_v2")
+    assert champ["closed_count"] == 3
+    assert champ["win_rate_pct"] == 66.7
+
+
+def test_p0_5_qmt_announcement_pit_colocated_windows_verification(monkeypatch):
+    """P0-5: Co-located Windows QMT mode verifies schema via exact_hidden + contract hash when triggers are invisible to probiga_runtime."""
+    from server.api import scheduler_runtime
+    from server.common import pit_facts, qmt_announcement_pit as qpit
+
+    sha = "e" * 40
+    eng = create_engine("sqlite+pysqlite:///:memory:")
+    expected_hash = pit_facts.canonical_hash(
+        {
+            "tables": pit_facts.PIT_FACT_TABLE_DDLS,
+            "triggers": pit_facts.PIT_FACT_TRIGGER_STATEMENTS,
+            "required_columns": {k: sorted(v) for k, v in pit_facts._REQUIRED_COLUMNS.items()},
+        }
+    )
+    monkeypatch.setattr(qpit.os, "name", "nt")
+    monkeypatch.setenv("PROBIGA_DEPLOYMENT_MODE", "production")
+    monkeypatch.setenv("PROBIGA_CO_LOCATED_WINDOWS_QMT", "1")
+    monkeypatch.setenv("PROBIGA_BUILD_COMMIT_SHA", sha)
+    monkeypatch.setattr(
+        pit_facts,
+        "pit_fact_schema_health",
+        lambda _conn: {
+            "schema": "probiga.pit-fact-schema-health.v1",
+            "status": "NOT_READY",
+            "valid": False,
+            "table_count": 3,
+            "trigger_count": 0,
+            "missing_tables": [],
+            "missing_columns": {},
+            "missing_triggers": list(pit_facts.PIT_FACT_TRIGGER_STATEMENTS),
+            "contract_hash": expected_hash,
+        },
+    )
+    monkeypatch.setattr(
+        scheduler_runtime,
+        "_verified_linux_activation_build",
+        lambda conn, *, build_sha, expected_poll_seconds: (build_sha, "ready"),
+    )
+    # Must NOT raise QMTAnnouncementBlocked under co-located Windows QMT mode (without needing strategy_governance/PROBIGA_RELEASE_TREE_SHA256)
+    qpit._assert_pit_fact_schema_prepared(eng)
+
+
+def test_p1_6_stock_detail_intraday_live_quote_and_stale_snapshot_merge(monkeypatch):
+    """P1-6: Intraday light mode reads sm_stock_current (not stale close) and stale snapshot never overwrites live AI."""
+    from server.api.routers import hot_data
+
+    # 1. Stale analysis_snapshot must NOT overwrite live AI analysis with old action/scores
+    merged = hot_data._merge_ai_analysis_with_snapshot(
+        {"conclusion": "实时AI分析结论", "source": "antigravity", "analysis_date": "2026-12-29"},
+        "000948",
+        "南天信息",
+        {"price": 15.05},
+        {},
+        trade_date="2026-12-29",
+        analysis_snapshot={
+            "analysis_date": "2026-12-25",
+            "action": "OLD_BUY",
+            "total_score": 88,
+            "recommend_status": "ALLOW",
+        },
+    )
+    assert merged["source"] == "antigravity"
+    assert merged["analysis_date"] == "2026-12-29"
+    assert merged.get("snapshot_stale") is True
+    assert "action" not in merged
+    assert "score" not in merged
+
+    # 2. Intraday light mode uses sm_stock_current when fresh for today, and queries capital flow with stock_code=:c
+    seen_flow_sql = []
+    today_iso = hot_data.datetime.now(hot_data.timezone(hot_data.timedelta(hours=8))).date().isoformat()
+
+    def _fake_read_sql(sql, params=None):
+        if "SELECT MAX(trade_date) AS d FROM sm_stock_capital_flow_daily" in sql:
+            seen_flow_sql.append((sql, params))
+            return [{"d": "2026-12-29"}]
+        if "FROM sm_stock_current" in sql:
+            return [{"price": 15.55, "change": 0.50, "change_pct": 3.32, "volume": 120000, "amount": 186000000, "snapshot_at": f"{today_iso} 10:15:00"}]
+        if "FROM si_all_code" in sql:
+            return [{"stock_code": "000948", "short_name": "南天信息", "exchange": "SZ", "list_date": "1999-10-14"}]
+        return []
+
+    monkeypatch.setattr(hot_data, "_portfolio_close_trade_date", lambda: "2026-12-29")
+    monkeypatch.setattr(hot_data, "_latest_date_not_after", lambda *_a, **_kw: "2026-12-25")
+    monkeypatch.setattr(hot_data, "_read_sql", _fake_read_sql)
+
+    payload = hot_data._load_stock_detail_payload("000948", mode="intraday", light=True)
+    assert payload["quote_source"] == "current"
+    assert payload["quote_status"] == "fresh"
+    assert payload["market"]["price"] == 15.55
+    assert seen_flow_sql and "stock_code = :c" in seen_flow_sql[0][0]
+
+
+def test_p1_10_external_market_evening_partial_exit_and_catchup_lane():
+    """P1-10: Refresh script exits 0 on high-coverage PARTIAL (>=35 + core) and evening task is in catchup + delivery lane."""
+    from server.api import scheduler_runtime as sr
+    from tools import refresh_external_market_context as ext
+
+    assert "strategy_external_market_evening" in sr.CRITICAL_CRON_CATCHUP_TASK_TYPES
+    assert "strategy_external_market_evening" in sr.USER_DELIVERY_LANE_TASK_TYPES
+    assert "strategy_external_market_snapshot" in sr.USER_DELIVERY_LANE_TASK_TYPES
+
+    assert ext._observation_exit_code({"status": "COMPLETE", "available_count": 41, "missing_symbols": []}) == 0
+    assert ext._observation_exit_code({"status": "PARTIAL", "available_count": 39, "missing_symbols": ["taiwan_semiconductor", "brent"]}) == 0
+    assert ext._observation_exit_code({"status": "PARTIAL", "available_count": 20, "missing_symbols": ["nasdaq"]}) == 3
+    assert ext._observation_exit_code({
+        "status": "PARTIAL",
+        "available_count": 35,
+        "missing_symbols": ["nasdaq", "sp500", "dow", "nikkei", "kospi", "hang_seng", "taiwan"],
+    }) == 3
+
+
+def test_p1_13_local_release_health_attaches_admin_token_on_loopback(monkeypatch):
+    """P1-13: _load_local_release_health attaches X-ProBigA-Admin-Token on loopback when configured."""
+    from server.api import scheduler_runtime as sr
+
+    captured_headers = {}
+
+    class _FakeResp:
+        headers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self, _n=-1):
+            return b'{"status":"ok"}'
+
+    def _fake_urlopen(req, timeout=5):
+        captured_headers.update(dict(req.header_items()))
+        return _FakeResp()
+
+    monkeypatch.setenv("PROBIGA_LOCAL_HEALTH_URL", "http://127.0.0.1:18000/api/health")
+    monkeypatch.setenv("PROBIGA_ADMIN_TOKEN", "test-secret-token")
+    monkeypatch.setattr(sr, "urlopen", _fake_urlopen)
+
+    out = sr._load_local_release_health(timeout_seconds=3)
+    assert out == {"status": "ok"}
+    assert captured_headers.get("X-probiga-admin-token") == "test-secret-token"
+

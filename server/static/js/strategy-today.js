@@ -349,9 +349,11 @@
             + '</div>'
         );
         var cpObj = mk.ai_copilot || {};
+        var cpSrcLow = String(cpObj.source || '').toLowerCase();
+        var cpSrcLbl = cpSrcLow === 'antigravity' ? 'Antigravity AI 实时研判' : (cpSrcLow === 'gemini' ? 'Gemini 4 实时研判' : (cpSrcLow === 'deepseek' ? 'DeepSeek 实时研判' : '数据速判'));
         var aiStripHtml = cpObj && cpObj.text
             ? '<div class="lp-prob-strip" style="background:#f8fbff;border-bottom:1px solid #dbeafe;flex-direction:column;align-items:stretch;gap:2px">'
-              + '<div style="font-size:11.5px;font-weight:700;color:#1d4ed8">🧠 AI 交易参谋（' + esc(cpObj.source === 'gemini' ? 'Gemini 4 实时研判' : '数据速判') + ' · ' + esc(String(cpObj.generated_at || '').slice(11, 16)) + '）</div>'
+              + '<div style="font-size:11.5px;font-weight:700;color:#1d4ed8">🧠 AI 交易参谋（' + esc(cpSrcLbl) + ' · ' + esc(String(cpObj.generated_at || '').slice(11, 16)) + '）</div>'
               + '<div style="font-size:12px;color:#1e293b;line-height:1.55">' + String(cpObj.text).split(/\n+/).filter(function (l) { return l.trim(); }).map(function (ln) { return '<div>' + esc(ln) + '</div>'; }).join('') + '</div>'
               + '</div>'
             : '';

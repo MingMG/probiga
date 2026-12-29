@@ -77,12 +77,12 @@ def _now_str() -> str:
 
 
 def _is_intraday_entry_window(now_cn: datetime | None = None) -> bool:
-    """Strictly allow Challenger B intraday paper entries only during live trading hours (09:35-14:45 Mon-Fri)."""
+    """Strictly allow Challenger B intraday paper entries only during live A-share trading hours (09:35-11:30, 13:00-14:45 Mon-Fri)."""
     dt = now_cn if isinstance(now_cn, datetime) else datetime.now(_CN_TZ)
     if dt.weekday() >= 5:
         return False
     hhmm = dt.strftime("%H:%M")
-    return "09:35" <= hhmm <= "14:45"
+    return ("09:35" <= hhmm <= "11:30") or ("13:00" <= hhmm <= "14:45")
 
 
 def _default_book(key: str) -> dict[str, Any]:
@@ -107,7 +107,8 @@ def _default_book(key: str) -> dict[str, Any]:
 
 def _summarize_book(book: Mapping[str, Any], *, is_champion: bool = False) -> dict[str, Any]:
     open_pos = list(book.get("open_positions") or [])
-    closed = list(book.get("closed_trades") or [])
+    closed = list(book.get("closed_trades") or book.get("recent_closed_trades") or [])
+    closed_count = int(book.get("closed_trades_count") if book.get("closed_trades_count") is not None else len(closed))
     init_cap = float(book.get("initial_capital") or ARENA_INIT_CASH)
     cash = float(book.get("cash") if book.get("cash") is not None else init_cap)
     mv = sum(float(p.get("shares") or 0) * float(p.get("latest_price") or p.get("entry_price") or 0.0) for p in open_pos)
@@ -116,9 +117,20 @@ def _summarize_book(book: Mapping[str, Any], *, is_champion: bool = False) -> di
     peak = max(float(book.get("peak_nav") or 1.0), nav)
     dd = round(max(0.0, (1.0 - nav / peak) * 100.0), 2) if peak > 0 else 0.0
     max_dd = round(max(float(book.get("max_drawdown_pct") or 0.0), dd), 2)
-    wins = sum(1 for t in closed if float(t.get("net_ret_pct") or 0.0) > 0)
-    win_rate = round(wins / len(closed) * 100.0, 1) if closed else None
-    avg_ret = round(sum(float(t.get("net_ret_pct") or 0.0) for t in closed) / len(closed), 2) if closed else None
+    if is_champion and book.get("win_rate_pct") is not None and closed_count > len(closed):
+        win_rate = book.get("win_rate_pct")
+        avg_ret = book.get("avg_trade_ret_pct")
+    elif closed:
+        rets = [
+            float(t.get("net_ret_pct") if t.get("net_ret_pct") is not None else (t.get("pnl_pct") or 0.0))
+            for t in closed
+        ]
+        wins = sum(1 for r in rets if r > 0)
+        win_rate = round(wins / len(rets) * 100.0, 1)
+        avg_ret = round(sum(rets) / len(rets), 2)
+    else:
+        win_rate = book.get("win_rate_pct")
+        avg_ret = book.get("avg_trade_ret_pct")
     curve = list(book.get("equity_curve") or [])
     days_tracked = len({str(e.get("trade_date") or "")[:10] for e in curve if e.get("trade_date")})
     return {
@@ -132,7 +144,7 @@ def _summarize_book(book: Mapping[str, Any], *, is_champion: bool = False) -> di
         "total_equity": eq,
         "cash": round(cash, 2),
         "open_count": len(open_pos),
-        "closed_count": len(closed),
+        "closed_count": closed_count,
         "win_rate_pct": win_rate,
         "avg_trade_ret_pct": avg_ret,
         "days_tracked": days_tracked,
@@ -280,6 +292,10 @@ def _mark_and_settle_book(book: dict[str, Any], bars: Mapping[str, Mapping[str, 
         vr_v = float(bar.get("vol_ratio") or 1.0)
         cls_pnl = ((cl_v / entry_px) - 1.0) * 100.0 if entry_px > 0 else 0.0
 
+        if last_m and td < last_m:
+            remaining.append(pos)
+            continue
+
         if entry_d == td:
             pos.update({"latest_price": round(cl_v, 4), "last_mark_date": td, "holding_days": 1, "unrealized_pnl_pct": round(cls_pnl, 2)})
             remaining.append(pos)
@@ -287,8 +303,9 @@ def _mark_and_settle_book(book: dict[str, Any], bars: Mapping[str, Mapping[str, 
 
         hold_days = max(2, int(pos.get("holding_days") or 1) + (1 if last_m < td else 0))
         suspended = float(bar.get("volume") or 0.0) <= 0
-        limit_down = hi_v > 0 and abs(hi_v - lo_v) < 1e-6 and chg_v <= -9.5
-        limit_up = chg_v >= 9.5
+        board_limit = 19.5 if code.startswith(("30", "68")) else (29.5 if code.startswith(("8", "4", "92")) else 9.5)
+        limit_down = hi_v > 0 and abs(hi_v - lo_v) < 1e-6 and chg_v <= -board_limit
+        limit_up = hi_v > 0 and abs(cl_v - hi_v) < 1e-6 and chg_v >= board_limit
         exit_reason = ""
         exit_px = cl_v
 
@@ -404,7 +421,13 @@ def sync_arena_challengers(
         m = intraday_pulse.get("metrics") or {}
         reb = float(m.get("rebound_from_low_pct") or 0.0)
         up_pct = float(m.get("up_pct") or 0.0)
-        is_rev = bool(intraday_pulse.get("contradicts_eod_cash")) or (reb >= 12.0 and up_pct >= 50.0)
+        regime_code = str(intraday_pulse.get("regime_code") or "").upper()
+        is_rev = (
+            bool(intraday_pulse.get("diverged_from_plan"))
+            or bool(intraday_pulse.get("contradicts_eod_cash"))
+            or regime_code in {"INTRADAY_REVERSAL", "RADAR_IGNITION"}
+            or (reb >= 12.0 and up_pct >= 50.0)
+        )
         if is_rev:
             watch = [
                 {
@@ -416,8 +439,10 @@ def sync_arena_challengers(
                 }
                 for w in (intraday_pulse.get("watch_candidates") or [])
                 if isinstance(w, Mapping)
+                and (not w.get("watch_status") or str(w.get("watch_status")) == "WATCH_READY")
+                and w.get("live_change_pct") is not None
                 and float(w.get("live_price") or 0.0) > 0
-                and 0.0 <= float(w.get("live_change_pct") or 0.0) < 6.5
+                and 0.0 <= float(w.get("live_change_pct")) < 6.5
             ]
             if watch:
                 _open_entries(
@@ -434,9 +459,18 @@ def sync_arena_challengers(
             for p in (b.get("open_positions") or [])
             if p.get("stock_code")
         ]
-        bars = _load_bars(engine, all_codes, td)
-        for k, spec in CHALLENGER_SPECS.items():
-            _mark_and_settle_book(books[k], bars, td=td, spec=spec)
+        # Verify td is an actual trading day with kline data before advancing equity_curve / days_tracked
+        with engine.connect() as _tc:
+            has_td_bars = bool(
+                _tc.execute(
+                    text("SELECT 1 FROM sm_stock_kline WHERE k_type=1 AND adjust_type=0 AND trade_date=:d LIMIT 1"),
+                    {"d": td},
+                ).scalar()
+            )
+        if has_td_bars:
+            bars = _load_bars(engine, all_codes, td)
+            for k, spec in CHALLENGER_SPECS.items():
+                _mark_and_settle_book(books[k], bars, td=td, spec=spec)
 
     out_doc = {
         "schema": "probiga.arena-challenger.v1",

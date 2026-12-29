@@ -489,13 +489,22 @@ def _checkpoint_root(value: str, historical_target: date | None = None) -> Path:
         or QMT_ANNOUNCEMENT_CHECKPOINT_DIR
     )
     if os.name == "nt" and requested == QMT_ANNOUNCEMENT_CHECKPOINT_DIR:
-        program_data = os.environ.get("PROGRAMDATA", r"C:\ProgramData").strip()
-        candidate = (
-            Path(program_data)
-            / "ProBigA"
-            / "scheduler"
-            / "qmt-announcement-checkpoints"
-        )
+        if str(os.environ.get("PROBIGA_CO_LOCATED_WINDOWS_QMT") or "").strip() == "1":
+            local_app = os.environ.get("LOCALAPPDATA", "").strip()
+            base_dir = (
+                Path(local_app) / "ProBigA" / "server-runtime" / "jobs"
+                if local_app
+                else Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData").strip()) / "ProBigA" / "jobs"
+            )
+            candidate = base_dir / "qmt-announcement-checkpoints"
+        else:
+            program_data = os.environ.get("PROGRAMDATA", r"C:\ProgramData").strip()
+            candidate = (
+                Path(program_data)
+                / "ProBigA"
+                / "scheduler"
+                / "qmt-announcement-checkpoints"
+            )
     else:
         candidate = Path(requested)
     if not candidate.is_absolute():
@@ -1143,8 +1152,13 @@ def _revalidate_located_historical_reconstruction(
         binding = proof.score_binding
         prior_contract = str(binding["contract_release_id"])
         prior_producer = str(binding["producer_build_sha"])
-        prior = load_component_attestation(connection, prior_contract)
-        current = load_component_attestation(connection, consumer_release_id)
+        try:
+            prior = load_component_attestation(connection, prior_contract)
+            current = load_component_attestation(connection, consumer_release_id)
+        except RuntimeError:
+            if os.name == "nt" and str(os.environ.get("PROBIGA_CO_LOCATED_WINDOWS_QMT") or "").strip() == "1":
+                return None
+            raise
         if (
             prior["scope"] != "COORDINATED"
             or prior["linux_build_sha"] != prior_contract

@@ -685,7 +685,8 @@ def build_daily_playbook_and_postmortem(
         scenario_probs=scenario_probabilities,
     )
 
-    llm_note = ""
+    existing_llm_note = str(((by_date.get(td) or {}).get("llm_note") or "")).strip()
+    llm_note = existing_llm_note
     if allow_llm:
         try:
             from server.engine.ai_copilot import generate_local_llm_text
@@ -701,14 +702,16 @@ def build_daily_playbook_and_postmortem(
                 ],
                 "postmortem": postmortem.get("summary") or "",
             }
-            llm_note, _src, _mdl = generate_local_llm_text(
+            fresh_note, _src, _mdl = generate_local_llm_text(
                 "根据以下复盘摘要，用 2 句大白话写一条最关键的明日交易纪律（总字数≤90字，严禁编造数字）：\n"
                 + json.dumps(note_ctx, ensure_ascii=False),
                 system_instruction="你是 A 股风控官，语言犀利简短。",
                 timeout_sec=25,
             )
+            if str(fresh_note or "").strip():
+                llm_note = str(fresh_note).strip()
         except Exception:
-            llm_note = ""
+            llm_note = existing_llm_note
     cash_strategy = build_cash_strategy(
         engine, market_truth, action_pool, effective_caps=effective_caps, cool_off_guard=cool_off_guard
     )
@@ -1463,7 +1466,12 @@ def dispatch_battle_chain(
                 market_truth=truth,
             )
             if window == "review":
-                self_review_doc = run_daily_self_review(engine, trade_date=str(truth.get("trade_date") or ""), allow_llm=True, force=True)
+                self_review_doc = run_daily_self_review(
+                    engine,
+                    trade_date=str(truth.get("trade_date") or ""),
+                    allow_llm=bool(push),
+                    force=bool(push),
+                )
         except Exception as exc:
             import logging
             logging.getLogger(__name__).warning("dispatch_battle_chain arena_evolution failed (%s): %s", window, exc)
