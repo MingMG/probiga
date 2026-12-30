@@ -810,7 +810,7 @@ def _build_playbook_scenarios(
             "role_tag": roles.get("A") or "",
             "calibration_label": cal_lbl,
             "sample_count": sample_cnt,
-            "match_0926": f"09:26 竞价红盘 ≥50%、涨停溢价为正，且{'/'.join(ml_names) if ml_names else '备选核心'}高开 +0.8%~+3.5% 承接放量",
+            "match_0926": f"09:26 竞价红盘 50%~85%（防≥85%高潮低走）、涨停溢价为正，且{'/'.join(ml_names) if ml_names else '备选核心'}高开 +0.8%~+3.5% 承接放量",
             "action": a_action,
             "watch_targets": list(top_watch[:3]) or ["当前活水池无达标标的，等待09:26新信号"],
         },
@@ -982,10 +982,10 @@ def _fmt_four_lanes(
     flow_cov = pool.get("flow_coverage")
 
     if ver:
-        lines = [f"### 已验证三钱包操作名单（{ed_lbl} · 版本 `{ver}` · 70%股票 + 30%趋势ETF）"]
+        lines = [f"### Plan B 5万纯股极简操作名单（{ed_lbl} · 版本 `{ver}` · 最多2只 · 零ETF）"]
         if decision.get("headline"):
             lines.append(f"- **今日股票结论**：{decision['headline']}")
-        lines.append("- **5万资金分配**：S4小亏大赚股票主仓 `3.5万`（最多3只·-5%紧止损/+7.5%卖一半提保本/T+3<+2%早切/MA5→MA10拿主升）＋ 稳健趋势ETF底仓 `1.5万`（全天候风险平价·月度调仓）")
+        lines.append("- **5万资金分配**：最多同时拿 `2` 只纯股（零ETF）｜S4主力优先（单只≤50%=`2.5万`·主线09:26红开50%~85%·-5%硬止损/+7.5%卖一半提保本/MA5→MA10）＋ 驯化强龙头补1槽（仅S4不足2只时用·强市≤30%=`1.5万`/弱市自动缩12%=`6千`·跌停≥50熔断·+4.5%快盈/封板锁仓/T+3清）")
         data_parts: list[str] = []
         if flow_cov is not None:
             data_parts.append(f"资金流覆盖 `{flow_cov}` 只")
@@ -1714,6 +1714,14 @@ def load_unified_battle_bundle(engine: Engine, trade_date: str | None = None) ->
         daily_playbook["effective_caps"] = effective_caps
         daily_playbook["cash_strategy"] = cash_strategy
         daily_playbook["cool_off_guard"] = cool_off_guard
+    self_review_doc = None
+    try:
+        from server.engine.arena_evolution import KEY_DAILY_SELF_REVIEW
+        sr_raw = _kv_read(engine, KEY_DAILY_SELF_REVIEW)
+        if isinstance(sr_raw, dict) and str(sr_raw.get("trade_date") or "")[:10] == td:
+            self_review_doc = sr_raw
+    except Exception:
+        pass
     rendered = render_battle_chain_markdown(
         "review",
         market_truth=truth,
@@ -1722,6 +1730,7 @@ def load_unified_battle_bundle(engine: Engine, trade_date: str | None = None) ->
         scorecard=scorecard,
         daily_playbook=daily_playbook,
         live_ledger=live_ledger,
+        self_review=self_review_doc,
     )
     return {
         "status": "READY",

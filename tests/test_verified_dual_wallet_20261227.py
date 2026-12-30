@@ -306,7 +306,7 @@ def test_premarket_waiting_rebuild_overseas_missing_and_bearish_filter(monkeypat
     assert res_miss["status"] == "OK"
     assert res_miss["overseas_status"] == "MISSING"
     assert "外盘" in res_miss["overseas_note"] and "不可用" in res_miss["overseas_note"]
-    assert len(res_miss["items"]) == 3  # Rebuilt from completed capital flow!
+    assert len(res_miss["items"]) == 2  # Plan B max 2 picks per S4 track rebuilt from completed flow!
 
     # Case B: Overseas semiconductor plunge (-3.2%) -> excludes 电子 picks with 外盘大跌避雷
     with eng.begin() as conn:
@@ -323,7 +323,6 @@ def test_premarket_waiting_rebuild_overseas_missing_and_bearish_filter(monkeypat
     assert res_bear["overseas_status"] == "READY"
     kept_inds = {x["industry"] for x in res_bear["items"]}
     assert "电子" not in kept_inds
-    assert "医药生物" in kept_inds
     assert any("外盘大跌避雷" in " ".join(r.get("premarket_reasons") or []) for r in res_bear["removed_items"])
 
 
@@ -381,15 +380,14 @@ def test_isolated_dual_wallet_paper_ledger_2day_exit_and_validation_gate():
         "execution_date": "2026-12-24",
         "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
         "flat_items": [
-            # 3 main-wallet picks in 电子 -> MAX_PER_INDUSTRY=2 must skip 600103
+            # Plan B max-2 slots (50% each on 50k): 600101 + 600102 fill both slots, 600103 & 002201 wait!
             {"stock_code": "600101", "stock_name": "主战A", "industry": "电子", "lane": "short_term", "wallet": "main", "strategy_key": "icepoint", "close": 10.0, "auction_open": 10.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "main", "strategy_key": "icepoint", "stop_price": 9.50}},
             {"stock_code": "600102", "stock_name": "主战B", "industry": "电子", "lane": "short_term", "wallet": "main", "strategy_key": "icepoint", "close": 10.0, "auction_open": 10.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "main", "strategy_key": "icepoint", "stop_price": 9.50}},
             {"stock_code": "600103", "stock_name": "主战C同业拦截", "industry": "电子", "lane": "short_term", "wallet": "main", "strategy_key": "icepoint", "close": 10.0, "auction_open": 10.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "main", "strategy_key": "icepoint", "stop_price": 9.50}},
-            # 1 main-wallet pick in 医药生物 -> takes slot 3 of 3 (23.33% each on 50k)
-            {"stock_code": "002201", "stock_name": "主线A", "industry": "医药生物", "lane": "mainline", "wallet": "main", "strategy_key": "domestic_mainline", "close": 10.0, "auction_open": 10.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "main", "strategy_key": "domestic_mainline", "stop_price": 9.50}},
+            {"stock_code": "002201", "stock_name": "主线A满槽顺延", "industry": "医药生物", "lane": "mainline", "wallet": "main", "strategy_key": "domestic_mainline", "close": 10.0, "auction_open": 10.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "main", "strategy_key": "domestic_mainline", "stop_price": 9.50}},
         ],
     }
-    caps_ver = {"effective_position_cap_pct": 70, "effective_single_cap_pct": 23.33}
+    caps_ver = {"effective_position_cap_pct": 100, "effective_single_cap_pct": 50.0}
     s_auc = sync_unified_paper_ledger(
         eng,
         market_truth={"trade_date": "2026-12-23", "applicable_trade_date": "2026-12-24"},
@@ -398,10 +396,10 @@ def test_isolated_dual_wallet_paper_ledger_2day_exit_and_validation_gate():
         mode="auction",
     )
     open_codes = {p["stock_code"] for p in s_auc["open_positions"]}
-    assert open_codes == {"600101", "600102", "002201"}
-    assert "600103" not in open_codes  # Industry cap <= 2 enforced!
-    assert sum(1 for p in s_auc["open_positions"] if p.get("wallet") == "main") == 3
-    assert 60.0 <= s_auc["wallet_usage"]["main_pct"] <= 70.5
+    assert open_codes == {"600101", "600102"}
+    assert "600103" not in open_codes and "002201" not in open_codes  # Max 2 slots enforced!
+    assert sum(1 for p in s_auc["open_positions"] if p.get("wallet") == "main") == 2
+    assert 90.0 <= s_auc["wallet_usage"]["main_pct"] <= 100.5
     assert s_auc["verified_validation_target_days"] == 20
 
     # Day 1 18:15 review: T+1 hold, MUST NOT close any position
@@ -412,11 +410,11 @@ def test_isolated_dual_wallet_paper_ledger_2day_exit_and_validation_gate():
         effective_caps=caps_ver,
         mode="review",
     )
-    assert s_d1["open_positions_count"] == 3
+    assert s_d1["open_positions_count"] == 2
     assert s_d1["closed_trades_count"] == 0
     assert s_d1["verified_validation_days"] == 1
 
-    # Day 2 18:15 review: 600101 hits HARD_STOP; 600102 & 002201 stay open
+    # Day 2 18:15 review: 600101 hits HARD_STOP; 600102 stays open
     s_d2 = sync_unified_paper_ledger(
         eng,
         market_truth={"trade_date": "2026-12-25", "applicable_trade_date": "2026-12-28"},
@@ -424,13 +422,13 @@ def test_isolated_dual_wallet_paper_ledger_2day_exit_and_validation_gate():
         effective_caps=caps_ver,
         mode="review",
     )
-    assert s_d2["open_positions_count"] == 2
+    assert s_d2["open_positions_count"] == 1
     assert s_d2["closed_trades_count"] == 1
     assert s_d2["recent_closed_trades"][0]["stock_code"] == "600101"
     assert s_d2["recent_closed_trades"][0]["exit_reason"] == "HARD_STOP"
     assert s_d2["verified_validation_days"] == 2
 
-    # Day 3 18:15 review: 002201 (<+2% no partial) hits TIME_CUT; 600102 (+8%) takes 50% partial & raises stop to BE!
+    # Day 3 18:15 review: 600102 (+8%) takes 50% partial & raises stop to BE!
     s_d3 = sync_unified_paper_ledger(
         eng,
         market_truth={"trade_date": "2026-12-28", "applicable_trade_date": "2026-12-29"},
@@ -443,7 +441,6 @@ def test_isolated_dual_wallet_paper_ledger_2day_exit_and_validation_gate():
     assert s_d3["open_positions"][0]["partial_taken"] is True
     reasons = {t["stock_code"]: t["exit_reason"] for t in s_d3["recent_closed_trades"]}
     assert reasons["600101"] == "HARD_STOP"
-    assert reasons["002201"] == "TIME_CUT"
     assert s_d3["verified_validation_days"] == 3
 
 
@@ -572,7 +569,7 @@ def test_cross_surface_consistency_regime_living_pool_holdings_wecom_and_legacy_
 
     # 1. decision_summary emits aligned regime_label across every branch
     d_cash = decision_summary(status="READY", counts={"icepoint": 0, "domestic_mainline": 0, "resonance": 0}, plan_reasons=[])
-    assert d_cash["regime_label"] == "震荡空仓防守" and "ICE" not in d_cash["regime_label"]
+    assert d_cash["regime_label"] == "纯股空仓防守" and "ICE" not in d_cash["regime_label"]
     d_ice = decision_summary(status="READY", counts={"icepoint": 2, "domestic_mainline": 0, "resonance": 0}, plan_reasons=[])
     assert d_ice["regime_label"] == "冰点承接开放"
     d_ml = decision_summary(status="READY", counts={"icepoint": 0, "domestic_mainline": 2, "resonance": 0}, plan_reasons=[])
@@ -653,7 +650,7 @@ def test_cross_surface_consistency_regime_living_pool_holdings_wecom_and_legacy_
     monkeypatch.setattr("server.engine.solo_cockpit.build_solo_cockpit", lambda *a, **kw: fake_cockpit)
     monkeypatch.setattr(se, "evaluate_and_evolve_daily", lambda *a, **kw: {"pitfall_tags": {}})
     lp = se.build_living_pool(eng, requested_date="2026-12-25")
-    assert lp["market_summary"]["cycle"] == "震荡空仓防守"
+    assert lp["market_summary"]["cycle"] == "纯股空仓防守"
     assert [x["stock_code"] for x in lp["items"] if x["stage"] == "track"] == []  # 002232 filtered out!
     by_code = {x["stock_code"]: x for x in lp["items"]}
     assert by_code["600152"]["action_label"] == "主升加速 · 锁仓"
@@ -755,10 +752,12 @@ def test_etf_trend_wallet_and_hotspot_cluster_news_radar():
             {"t": "未来泄漏新闻：量子突发大消息", "c": "详情", "pt": "2099-01-01 10:00:00"},
         )
 
-    # Verify 30% Risk-Parity ETF wallet math (15k default for 50k account + 30k custom budget)
-    etf_w = compute_etf_trend_wallet(eng, td)
+    # Default Plan B pure-stock mode disables ETF wallet (0 budget), while explicit budget still computes Risk-Parity
+    etf_default = compute_etf_trend_wallet(eng, td)
+    assert etf_default["status"] == "DISABLED_PURE_STOCK" and etf_default["budget_yuan"] == 0.0
+    etf_w = compute_etf_trend_wallet(eng, td, budget_yuan=15_000.0)
     assert etf_w["status"] == "READY"
-    assert etf_w["budget_yuan"] == ETF_TREND_BUDGET_YUAN
+    assert etf_w["budget_yuan"] == 15_000.0
     assert len(etf_w["items"]) == 4
     by_etf = {x["etf_code"]: x for x in etf_w["items"]}
     # Bond cap <= 55% prevents single-asset domination & leaves meaningful budget for 红利/黄金/纳指
@@ -767,7 +766,7 @@ def test_etf_trend_wallet_and_hotspot_cluster_news_radar():
     # At 15k budget, 511010 (1 lot ~14k > 8.25k target) cleanly holds cash ballast while 3 affordable ETFs buy exact lots
     assert by_etf["511010"]["shares"] == 0 and "暂留底仓现金" in by_etf["511010"]["instruction"]
     assert all(by_etf[c]["shares"] % 100 == 0 and by_etf[c]["shares"] > 0 for c in ("512890", "518880", "513100"))
-    assert etf_w["est_total_yuan"] <= ETF_TREND_BUDGET_YUAN
+    assert etf_w["est_total_yuan"] <= 15_000.0
     # At 30k custom budget, all 4 ETFs including 511010 buy integer lots
     etf_w30 = compute_etf_trend_wallet(eng, td, budget_yuan=30_000.0)
     assert all(x["shares"] % 100 == 0 and x["shares"] > 0 for x in etf_w30["items"])

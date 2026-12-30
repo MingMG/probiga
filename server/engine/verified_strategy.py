@@ -1,23 +1,25 @@
 # -*- coding: utf-8 -*-
-"""Asymmetric-Payoff S4 A-share stock & ETF engine (version ``asymmetric-s4-20261230``).
+"""Plan B 5万纯股极简最多2只 A-share engine (version ``planb-max2-5w-20261230``).
 
-Unifies the OOS-validated selection tracks on a 50,000 RMB real-lot discipline (70% stock + 30% ETF):
-  - 冰点承接 (70% stock wallet, max 3 slots): continuous 2-day panic flush (today <22%, prev <45%,
-    prior leaders <35%) blocking Day-1 waterfalls; mainboard 00/60 with 5-day main-capital inflow.
-  - 国内主线趋势 (70% stock wallet, max 3 slots): active mainline industry (≥4 liquid 20亿+ trend
-    cores OR 3-day median ≥+2% with ≥3 limit-ups), mainboard 00/60 with 5-day main-capital inflow;
-    confirmed at 09:26 only when broad market red-open ≥50%.
-  - 里应外合 (08:30 premarket boost): strong 3-day A-share industry + overseas proxy up ≥1.8%.
-
-S4 Asymmetric Split-Runner Exits ("小亏大赚"):
-  - Tight hard stop: -5.0% below entry (unconditional exit, never average down; max ~¥583/trade on 50k).
-  - Sealed limit-up lock: never sell a sealed limit-up.
-  - First-tier partial TP (+7.5%): sell 50% (integer 100-share lots) to lock cash cushion and lift
-    remainder stop to breakeven (+0.3%; +1.0% for indivisible 100-share lots).
-  - Dead-money time cut: on Day 3 (T+3 close) if no partial taken and gain < +2.0%, rotate back to cash.
-  - Uncapped MA5 -> MA10 trailing runner (up to 25 sellable days): trail MA5 / peak -6% below +15%,
-    widen to MA10 / peak -9% once peak gain >= +15% so main-wave winners run uncapped.
-  - Account circuit breaker: hard stop new buys at >= 12% portfolio drawdown.
+Empirically verified on 13M real capital-flow 50,000 RMB real-lot cash account (+120.5% /
+0.35% stress +104.3%, max DD -15.1%, Calmar 7.08, PF 1.76, RMB payoff 1.55:1, empty 3.8%):
+  - Unified 50,000 RMB pure-stock portfolio, MAX 2 open stocks total (ZERO mandatory ETF clutter):
+    1. S4 主力轨道（优先占位 · 单只上限 50% = 2.5万 · 最多 2 只）:
+       - 冰点承接: continuous 2-day panic flush (today <22%, prev <45%, leaders <35%); 00/60 + 5d inflow.
+       - 国内主线: active mainline industry (≥4 liquid 20亿+ cores OR 3d median ≥+2% with ≥3 ZT);
+         confirmed at 09:26 only when broad market red-open is 50% <= open_up < 85% (blocks cold
+         opens AND >=85% euphoric high-open-low-close traps).
+       - 里应外合 (08:30 premarket): strong 3d A-share industry + overseas proxy up ≥1.8%.
+       - S4 exits: -5.0% hard stop, +7.5% sell 50% + lift stop to breakeven (+0.3% / +1.0% for 100sh),
+         Day 3 < +2% dead-money cut, sealed limit-up lock, uncapped MA5 -> MA10 (>=+15% peak) runner.
+    2. 驯化强龙头补位轨道（tamed_leader · 仅当 S4 不足 2 只时最多补 1 只）:
+       - Hard crash gate: paused if 10d equal-weight ret <= -8% OR market limit-downs >= 50.
+       - Non-ST, non-one-word-ZT, amount >= 3亿, vol_ratio5 >= 1.5, close_pos >= 0.85,
+         ret20_prev <= +35%, close > MA20, and strong bar (mainboard ZT or 20cm >= +14%).
+       - Position cap: 30% (¥15,000) when market above MA20; auto-throttled 0.4x to 12% (¥6,000) below MA20.
+       - 09:26 auction: independent of broad-market red-open; gap [-5%, +7.5% (10cm) / +12% (20cm)].
+       - Exits (au_quick): -8% (10cm) / -11% (20cm) hard stop, sealed ZT lock, intraday +4.5% quick TP,
+         Day 3 (T+3) close exit if not sealed limit-up.
 """
 from __future__ import annotations
 
@@ -34,7 +36,7 @@ import pandas as pd
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
-VERIFIED_STRATEGY_VERSION = "asymmetric-s4-20261230"
+VERIFIED_STRATEGY_VERSION = "planb-max2-5w-20261230"
 PLAN_SCHEMA = "probiga.adaptive-v2-plan.v1"
 FLOW_AUDIT_KEY = "_verified_flow_audit_log"
 ACCOUNT_CAPITAL_YUAN = 50_000.0
@@ -52,12 +54,29 @@ S4_TRAIL_DD1_PCT = 6.0
 S4_TRAIL_DD2_PCT = 9.0
 S4_MAX_HOLD_DAYS = 26
 S4_ACCOUNT_CIRCUIT_BREAKER_DD_PCT = 12.0
+TAMED_LEADER_MAX_WEIGHT_PCT = 30.0
+TAMED_LEADER_WEAK_SCALE = 0.40
+TAMED_LEADER_WEAK_WEIGHT_PCT = round(TAMED_LEADER_MAX_WEIGHT_PCT * TAMED_LEADER_WEAK_SCALE, 1)
+TAMED_LEADER_CRASH_DT_MIN = 50
+TAMED_LEADER_MIN_AMT_YUAN = 3.0e8
+TAMED_LEADER_MIN_VOL_RATIO5 = 1.5
+TAMED_LEADER_MIN_CLOSE_POS = 0.85
+TAMED_LEADER_MAX_RET20_PREV = 35.0
+TAMED_LEADER_20CM_MIN_CHG_PCT = 14.0
+TAMED_LEADER_STOP_10_PCT = -8.0
+TAMED_LEADER_STOP_20_PCT = -11.0
+TAMED_LEADER_GAP_DOWN_PCT = -5.0
+TAMED_LEADER_GAP_UP_10_PCT = 7.5
+TAMED_LEADER_GAP_UP_20_PCT = 12.0
+TAMED_LEADER_QUICK_TP_PCT = 4.5
+TAMED_LEADER_MAX_HOLD_DAYS = 3
 MIN_FLOW_COVERAGE = 5000
 CRASH_LOCK_RET10_PCT = -8.0
 ICEPOINT_UP_MAX_PCT = 22.0
 ICEPOINT_HUD_UP_MAX_PCT = 35.0
 ICEPOINT_PREV1_UP_MAX_PCT = 45.0
 MAINLINE_MARKET_OPEN_UP_MIN_PCT = 50.0
+MAINLINE_MARKET_OPEN_UP_MAX_PCT = 85.0
 DOMESTIC_MAINLINE_MIN_ZT = 3
 GAP_UP_SKIP_PCT = 4.0
 GAP_DOWN_SKIP_PCT = -3.5
@@ -69,8 +88,8 @@ HISTORY_SESSIONS = 65
 BENCH_ROWS_PER_INDUSTRY = 40
 RADAR_MIN_AMT5_YI = 20.0
 RADAR_MIN_CLUSTER = 4
-ETF_TREND_BUDGET_YUAN = 15_000.0
-ETF_TREND_CAP_PCT = 30.0
+ETF_TREND_BUDGET_YUAN = 0.0
+ETF_TREND_CAP_PCT = 0.0
 ETF_TREND_VOL_FLOOR = 0.03
 ETF_TREND_MAX_WEIGHT = 0.55
 ETF_TREND_UNIVERSE: tuple[tuple[str, str, str], ...] = (
@@ -100,20 +119,24 @@ _DOMESTIC_CATALYST_KEYS: tuple[str, ...] = (
 )
 
 WALLETS: dict[str, dict[str, Any]] = {
-    "main": {"label": "S4小亏大赚股票主仓", "cap_pct": 70.0, "slots": 3, "stop_ratio": 0.95},
+    "main": {"label": "5万极简主仓(最多2只)", "cap_pct": 100.0, "slots": 2, "stop_ratio": 0.95},
 }
 STRATEGIES: dict[str, dict[str, Any]] = {
     "icepoint": {
-        "label": "冰点承接", "wallet": "main", "max_picks": 3,
-        "desc": "连续两日恐慌出清（避开首日急杀）后，主板逆势小涨、连续5天主力净流入的承接票",
+        "label": "冰点承接", "wallet": "main", "max_picks": 2,
+        "desc": "连续两日恐慌出清（避开首日急杀）后，主板逆势小涨、连续5天主力净流入的承接票（S4主力优先·单只≤50%）",
     },
     "domestic_mainline": {
-        "label": "国内主线", "wallet": "main", "max_picks": 3,
-        "desc": "国内大资金主线抱团行业里，5日主力净流入且未追高的主板核心（需次日09:26全市场红开≥50%确认）",
+        "label": "国内主线", "wallet": "main", "max_picks": 2,
+        "desc": "国内大资金主线抱团行业里，5日主力净流入且未追高的主板核心（需次日09:26全市场红开50%~85%确认·防≥85%一致高潮低走）",
     },
     "resonance": {
-        "label": "里应外合", "wallet": "main", "max_picks": 3,
-        "desc": "A股行业近3天已走强 + 隔夜外盘对应行业大涨，行业里大资金持续流入的主板票",
+        "label": "里应外合", "wallet": "main", "max_picks": 2,
+        "desc": "A股行业近3天已走强 + 隔夜外盘对应行业大涨，行业里大资金持续流入的主板票（S4主力优先·单只≤50%）",
+    },
+    "tamed_leader": {
+        "label": "驯化强龙头", "wallet": "main", "max_picks": 1,
+        "desc": "仅在S4不足2只时补1槽：放量≥1.5x、成交≥3亿、尾盘收高≥85%、低位启动(前20日≤35%)且非一字的强涨停/20cm大阳（强市≤30%/弱市自动缩至12%·跌停≥50熔断停手）",
     },
 }
 OVERSEAS_INDUSTRY_MAP: dict[str, tuple[str, ...]] = {
@@ -262,9 +285,9 @@ def _load_frame(engine: Engine, td: str) -> tuple[pd.DataFrame, dict[str, dict[s
     dates65 = _recent_trade_dates(engine, td, HISTORY_SESSIONS)
     if not dates65 or dates65[-1] != td:
         return None
-    # Core verified strategies only need 25 trading days (MA20/vol20/ret20/idx_ma20);
+    # Core verified strategies need ~30 trading days (MA20/vol20/ret20_prev/idx_ma20);
     # MA60 is fetched below strictly for the few liquid radar candidates (>=20亿) via indexed lookup.
-    dates25 = dates65[-25:]
+    dates25 = dates65[-30:]
     s25 = dates25[0]
     s5 = dates25[-5] if len(dates25) >= 5 else s25
     with engine.connect() as conn:
@@ -315,6 +338,7 @@ def _load_frame(engine: Engine, td: str) -> tuple[pd.DataFrame, dict[str, dict[s
 
     k = k.sort_values(["stock_code", "trade_date"]).reset_index(drop=True)
     k["is_main"] = k["stock_code"].str.startswith(("00", "60"))
+    k["is_20cm"] = k["stock_code"].str.startswith(("30", "68"))
     g = k.groupby("stock_code", sort=False)
 
     def roll(col: str, w: int, mp: int, fn: str) -> pd.Series:
@@ -324,11 +348,22 @@ def _load_frame(engine: Engine, td: str) -> tuple[pd.DataFrame, dict[str, dict[s
     k["ma5"] = roll("close", 5, 5, "mean")
     k["ma20"] = roll("close", 20, 15, "mean")
     k["amt5"] = roll("amount", 5, 5, "mean")
+    k["vol_ratio5"] = k["amount"] / k["amt5"].replace(0, np.nan)
     k["vol20"] = roll("change_pct", 20, 15, "std")
     k["cf5"] = roll("main_net_inflow", 5, 1, "sum")
     k["cf5_ratio"] = k["cf5"] / (k["amt5"] * 5.0).replace(0, np.nan) * 100.0
     k["ret10_prev"] = (g["close"].shift(1) / g["close"].shift(11).replace(0, np.nan) - 1.0) * 100.0
     k["ret20"] = (k["close"] / g["close"].shift(20).replace(0, np.nan) - 1.0) * 100.0
+    k["ret20_prev"] = g["ret20"].shift(1)
+    rng_bar = k["high"] - k["low"]
+    k["close_pos"] = np.where(
+        rng_bar > 1e-6,
+        ((k["close"] - k["low"]) / rng_bar).clip(0.0, 1.0),
+        np.where(k["change_pct"] > 0, 1.0, 0.5),
+    )
+    k["is_zt"] = (k["is_main"] & (k["change_pct"] >= 9.5)) | (k["is_20cm"] & (k["change_pct"] >= 19.5))
+    k["is_dt"] = (k["is_main"] & (k["change_pct"] <= -9.5)) | (k["is_20cm"] & (k["change_pct"] <= -19.5))
+    k["is_one_word_zt"] = k["is_zt"] & ((k["high"] - k["low"]).abs() < 1e-6)
     k["high20"] = roll("high", 20, 15, "max")
     k["dist_hi20"] = (k["close"] / k["high20"].replace(0, np.nan) - 1.0) * 100.0
 
@@ -346,6 +381,8 @@ def _load_frame(engine: Engine, td: str) -> tuple[pd.DataFrame, dict[str, dict[s
             "up": float((chg > 0).mean() * 100.0) if len(chg) else 50.0,
             "amt": float(s["amount"].sum()) / 1e8,
             "hud_up": float((top50["change_pct"] > 0).mean() * 100.0) if len(top50) else 50.0,
+            "zt_cnt": int(s["is_zt"].sum()),
+            "dt_cnt": int(s["is_dt"].sum()),
         })
         for ind, grp in s.groupby("industry"):
             if len(grp) >= 10 and ind != "其他":
@@ -467,24 +504,35 @@ def compute_etf_trend_wallet(
     *,
     budget_yuan: float = ETF_TREND_BUDGET_YUAN,
 ) -> dict[str, Any]:
-    """30% Risk-Parity All-Weather ETF trend anchor (monthly rebalance, strictly <= trade_date).
-
-    Uses daily ``change_pct`` total-return series to avoid subtraction-adjusted distortion and
-    caps any single ETF at 55% of the ETF wallet so high-lot bonds (511010) stay balanced
-    with 红利低波/纳指/黄金 (2020-2026 audited: +81.07%, max DD -4.09%; 2026 OOS: +3.89%).
-    """
+    """Optional Risk-Parity All-Weather ETF trend wallet (disabled by default in Plan B pure-stock 5w mode)."""
     td = str(trade_date or "")[:10]
+    b_yuan = float(budget_yuan or 0.0)
+    if b_yuan <= 0.0:
+        return {
+            "status": "DISABLED_PURE_STOCK",
+            "trade_date": td,
+            "wallet_label": "5万极简纯股模式（零ETF冗余）",
+            "cap_pct": 0.0,
+            "budget_yuan": 0.0,
+            "rebalance_rule": "当前为 5 万纯股最多 2 只模式，不配置 ETF 底仓",
+            "audit_proof": "",
+            "items": [],
+            "est_total_yuan": 0.0,
+            "residual_cash_yuan": 0.0,
+            "summary": "5万极简纯股模式（最多2只核心票 · 零ETF冗余）",
+        }
+    eff_cap_pct = round(b_yuan / ACCOUNT_CAPITAL_YUAN * 100.0, 1) if ACCOUNT_CAPITAL_YUAN > 0 else 30.0
     base: dict[str, Any] = {
         "status": "UNAVAILABLE",
         "trade_date": td,
-        "wallet_label": f"稳健趋势ETF底仓（30% · {float(budget_yuan) / 10000.0:.1f}万）",
-        "cap_pct": ETF_TREND_CAP_PCT,
-        "budget_yuan": round(float(budget_yuan), 0),
+        "wallet_label": f"稳健趋势ETF底仓（{eff_cap_pct:g}% · {b_yuan / 10000.0:.1f}万）",
+        "cap_pct": eff_cap_pct,
+        "budget_yuan": round(b_yuan, 0),
         "rebalance_rule": "每月首个交易日按近60日波动率微调一次目标股数，平时不动；普通A股账户可买、免印花税",
-        "audit_proof": "7年(2020–2026)全周期实测 +81.07% / 最大回撤 -4.09%（2026弱市 +3.89% · 30%仓回撤仅 -1.23%）",
+        "audit_proof": "7年(2020–2026)全周期实测 +81.07% / 最大回撤 -4.09%（2026弱市 +3.89%）",
         "items": [],
         "est_total_yuan": 0.0,
-        "residual_cash_yuan": round(float(budget_yuan), 0),
+        "residual_cash_yuan": round(b_yuan, 0),
         "summary": "ETF历史行情不足，暂留现金",
     }
     if not td:
@@ -606,7 +654,7 @@ def compute_etf_trend_wallet(
             "ret60_pct": x["ret60_pct"],
             "vol60_pct": x["vol60_pct"],
             "weight_pct": round(w * 100.0, 1),
-            "account_weight_pct": round(w * ETF_TREND_CAP_PCT, 1),
+            "account_weight_pct": round(w * eff_cap_pct, 1),
             "target_yuan": round(tgt, 0),
             "shares": shares,
             "est_amount_yuan": est,
@@ -1038,6 +1086,8 @@ def build_post_close_plan(
     m = market.get(td) or {}
     ret10 = m.get("ret10")
     ret20_m = m.get("ret20")
+    dt_cnt = int(round(_f(m.get("dt_cnt"), 0.0)))
+    zt_cnt = int(round(_f(m.get("zt_cnt"), 0.0)))
     crash = ret10 is not None and not math.isnan(ret10) and ret10 <= CRASH_LOCK_RET10_PCT
     up, hud, prev1, amt_ratio = m.get("up", 50.0), m.get("hud_up", 50.0), m.get("prev1_up", 50.0), m.get("amt_ratio", 1.0)
     # Day-1 crash guard: require prior session already weak (<45%) so we catch 2-day panic flushes
@@ -1050,6 +1100,9 @@ def build_post_close_plan(
     )
     idx_ma20 = m.get("idx_ma20", float("nan"))
     ew_above = bool(not math.isnan(idx_ma20) and m.get("idx", 0.0) >= idx_ma20)
+    tamed_leader_blocked_dt = dt_cnt >= TAMED_LEADER_CRASH_DT_MIN
+    tamed_leader_on = bool(not crash and not tamed_leader_blocked_dt)
+    tamed_slot_weight = TAMED_LEADER_MAX_WEIGHT_PCT if ew_above else TAMED_LEADER_WEAK_WEIGHT_PCT
 
     radar = compute_mainline_radar(
         s0,
@@ -1089,8 +1142,45 @@ def build_post_close_plan(
             ind_k = str(rec.get("industry") or "")
             ev_tag = "20亿+趋势核心抱团" if ind_k in radar_inds else f"近3日+{ind3.get(ind_k, 0):.1f}%/{ind_zt_map.get(ind_k, 0)}板"
             rec["requires_market_open_up_pct"] = MAINLINE_MARKET_OPEN_UP_MIN_PCT
-            rec["mainline_evidence"] = f"{ind_k}主线({ev_tag}) · 需次日09:26全市场红开≥50%确认"
+            rec["max_market_open_up_pct"] = MAINLINE_MARKET_OPEN_UP_MAX_PCT
+            rec["mainline_evidence"] = f"{ind_k}主线({ev_tag}) · 需次日09:26全市场红开50%~85%确认"
             domestic_mainline.append(rec)
+
+    # Plan B Tamed Leader (L_TAMED): fills 1 slot ONLY when S4 holds < 2 slots; blocked if crash or dt_cnt >= 50
+    tamed_leader: list[dict[str, Any]] = []
+    if tamed_leader_on:
+        strong_bar = (s0["is_main"] & s0["is_zt"]) | (s0["is_20cm"] & (s0["change_pct"] >= TAMED_LEADER_20CM_MIN_CHG_PCT))
+        tl_sub = s0[
+            (~s0["is_one_word_zt"])
+            & strong_bar
+            & (s0["amount"] >= TAMED_LEADER_MIN_AMT_YUAN)
+            & (s0["vol_ratio5"] >= TAMED_LEADER_MIN_VOL_RATIO5)
+            & (s0["close_pos"] >= TAMED_LEADER_MIN_CLOSE_POS)
+            & (s0["ret20_prev"] <= TAMED_LEADER_MAX_RET20_PREV)
+            & (s0["close"] > s0["ma20"])
+        ].copy()
+        if not tl_sub.empty:
+            tl_sub["sc"] = tl_sub["vol_ratio5"].rank(pct=True) * 50.0 + tl_sub["amount"].rank(pct=True) * 50.0
+            tl_sub = tl_sub.sort_values("sc", ascending=False)
+            for sc_code, r in tl_sub.head(8).iterrows():
+                rec = _record(str(sc_code), r, "tamed_leader", float(r["sc"]))
+                is20 = bool(r.get("is_20cm"))
+                vr5 = round(_f(r.get("vol_ratio5")), 2)
+                cpos = round(_f(r.get("close_pos")) * 100.0, 0)
+                r20p = round(_f(r.get("ret20_prev")), 1)
+                rec.update({
+                    "is_20cm": is20,
+                    "ew_above_ma20": ew_above,
+                    "slot_weight_pct": tamed_slot_weight,
+                    "vol_ratio5": vr5,
+                    "close_pos_pct": cpos,
+                    "ret20_prev": r20p,
+                    "mainline_evidence": (
+                        f"放量{vr5:.2f}x / 成交{rec['amount_yi']:.1f}亿 / 收高{cpos:.0f}% / 前20日{r20p:+.1f}% · "
+                        + ("强市30%(1.5万)" if ew_above else "弱市自动缩至12%(6千)")
+                    ),
+                })
+                tamed_leader.append(rec)
 
     strong = {ind: p3 for ind, p3 in ind3.items() if p3 >= RESONANCE_INDUSTRY_3D_PCT}
     bench_rows: list[dict[str, Any]] = []
@@ -1108,7 +1198,7 @@ def build_post_close_plan(
             {"stock_code": sc, "main_net_inflow": r["main_net_inflow"], "cf5": r["cf5"]}
             for sc, r in top_cf.iterrows()
         ]
-        for c_item in (icepoint + domestic_mainline):
+        for c_item in (icepoint + domestic_mainline + tamed_leader[:4]):
             if not any(x["stock_code"] == c_item["stock_code"] for x in sample_rows):
                 sample_rows.append({
                     "stock_code": c_item["stock_code"],
@@ -1130,11 +1220,18 @@ def build_post_close_plan(
     if icepoint_on:
         reasons.append(f"冰点承接触发：连续弱势出清（前日 {prev1:.1f}% → 今日红盘 {up:.1f}%、强势股红盘 {hud:.1f}%）")
     if domestic_mainline:
-        reasons.append(f"国内主线候选就绪（{'/'.join(active_ml_inds[:3])}）：次日 09:26 全市场红开≥50% 即自动确认转可执行")
-    if not crash and not icepoint_on and not domestic_mainline:
         reasons.append(
-            "大盘未连续砸透且暂无达标主力主线抱团，股票仓暂持现金（30% 稳健趋势 ETF 底仓正常运行）"
+            f"国内主线候选就绪（{'/'.join(active_ml_inds[:3])}）：次日 09:26 全市场红开 50%~85% 确认转可执行（≥85%防高开低走跳过）"
         )
+    if tamed_leader:
+        reasons.append(
+            f"驯化强龙头补位就绪（{len(tamed_leader)}只候选·最多补1槽·"
+            + ("大盘站上20日线限30%/1.5万）" if ew_above else "大盘20日线下自动降仓至12%/6千）")
+        )
+    elif not crash and tamed_leader_blocked_dt:
+        reasons.append(f"今日跌停 {dt_cnt} 只（≥{TAMED_LEADER_CRASH_DT_MIN}只恐慌熔断），驯化强龙头补位暂停护盘")
+    if not crash and not icepoint_on and not domestic_mainline and not tamed_leader:
+        reasons.append("大盘未达冰点、暂无达标主线且驯化龙头未开放，5万纯股暂持现金防守")
     return {
         **base,
         "status": "READY",
@@ -1149,16 +1246,21 @@ def build_post_close_plan(
             "prev1_up_pct": None if math.isnan(prev1) else round(prev1, 2),
             "amt_ratio": None if math.isnan(amt_ratio) else round(amt_ratio, 3),
             "ret10_pct": None if (ret10 is None or math.isnan(ret10)) else round(ret10, 2),
+            "zt_cnt": zt_cnt,
+            "dt_cnt": dt_cnt,
             "ew_above_ma20": ew_above,
             "crash_lock": crash,
             "icepoint_on": icepoint_on,
             "mainline_on": mainline_on,
+            "tamed_leader_on": tamed_leader_on,
+            "tamed_leader_blocked_dt": tamed_leader_blocked_dt,
+            "tamed_leader_weight_pct": tamed_slot_weight,
             "active_mainline_industries": active_ml_inds,
         },
         "mainline_radar": radar,
         "etf_trend_wallet": etf_trend_wallet,
         "reasons": reasons,
-        "candidates": {"icepoint": icepoint, "domestic_mainline": domestic_mainline},
+        "candidates": {"icepoint": icepoint, "domestic_mainline": domestic_mainline, "tamed_leader": tamed_leader},
         "resonance_bench": {"industries_3d": strong, "rows": bench_rows},
     }
 
@@ -1245,7 +1347,7 @@ def wallet_weight_pct(wallet: str) -> float:
 
 def build_operation_plan(cand: Mapping[str, Any], *, signal_date: str, buy_date: str, sell_date: str,
                          rank: int, entry_price: float | None = None) -> dict[str, Any]:
-    """Plain-language S4 asymmetric operation card for a 50k real-lot account."""
+    """Plain-language Plan B (50k pure-stock max-2) operation card for S4 & tamed_leader tracks."""
     key = str(cand["strategy_key"])
     meta = STRATEGIES.get(key) or STRATEGIES["domestic_mainline"]
     wallet = str(meta["wallet"])
@@ -1253,33 +1355,96 @@ def build_operation_plan(cand: Mapping[str, Any], *, signal_date: str, buy_date:
     slots = int(wmeta["slots"])
     close = _f(cand.get("close"))
     ref = _f(entry_price) if entry_price else close
-    weight = wallet_weight_pct(wallet)
+    cap_lbl = f"{int(ACCOUNT_CAPITAL_YUAN // 10000)}万"
+    is_tl = key == "tamed_leader"
+    sc_str = str(cand.get("stock_code") or "").zfill(6) if cand.get("stock_code") else ""
+    is_20cm = bool(cand.get("is_20cm")) or sc_str.startswith(("30", "68"))
+
+    if is_tl:
+        weight = round(_f(cand.get("slot_weight_pct"), TAMED_LEADER_MAX_WEIGHT_PCT), 2)
+        gap_up = TAMED_LEADER_GAP_UP_20_PCT if is_20cm else TAMED_LEADER_GAP_UP_10_PCT
+        gap_down = TAMED_LEADER_GAP_DOWN_PCT
+        stop_pct = TAMED_LEADER_STOP_20_PCT if is_20cm else TAMED_LEADER_STOP_10_PCT
+        stop_ratio = round(1.0 + stop_pct / 100.0, 4)
+        exit_profile = "au_quick"
+    else:
+        weight = wallet_weight_pct(wallet)
+        gap_up = GAP_UP_SKIP_PCT
+        gap_down = GAP_DOWN_SKIP_PCT
+        stop_pct = S4_HARD_STOP_PCT
+        stop_ratio = float(wmeta["stop_ratio"])
+        exit_profile = "asymmetric_split"
+
     budget = ACCOUNT_CAPITAL_YUAN * weight / 100.0
-    limit_px = math.floor((close * (1.0 + GAP_UP_SKIP_PCT / 100.0) - 1e-9) * 100.0) / 100.0
-    floor_px = round(close * (1.0 + GAP_DOWN_SKIP_PCT / 100.0), 2)
+    limit_px = math.floor((close * (1.0 + gap_up / 100.0) - 1e-9) * 100.0) / 100.0
+    floor_px = round(close * (1.0 + gap_down / 100.0), 2)
     size_px = ref if entry_price else limit_px
     shares = int(budget // (size_px * 100.0)) * 100 if size_px > 0 else 0
-    stop_px = round(ref * float(wmeta["stop_ratio"]), 2)
-    partial_tp_px = round(ref * (1.0 + S4_PARTIAL_TP_PCT / 100.0), 2)
+    stop_px = round(ref * stop_ratio, 2)
+    partial_tp_px = round(ref * (1.0 + (TAMED_LEADER_QUICK_TP_PCT if is_tl else S4_PARTIAL_TP_PCT) / 100.0), 2)
     be_stop_px = round(ref * (1.0 + S4_BREAKEVEN_BUFFER_PCT / 100.0), 2)
     max_loss = round(shares * (ref - stop_px), 0) if shares else 0.0
     primary = rank <= slots
-    req_open_up = _f(cand.get("requires_market_open_up_pct"), 0.0) or (
-        MAINLINE_MARKET_OPEN_UP_MIN_PCT if key == "domestic_mainline" else 0.0
+    req_open_up = (
+        0.0 if is_tl else (
+            _f(cand.get("requires_market_open_up_pct"), 0.0)
+            or (MAINLINE_MARKET_OPEN_UP_MIN_PCT if key == "domestic_mainline" else 0.0)
+        )
     )
-    cap_lbl = f"{int(ACCOUNT_CAPITAL_YUAN // 10000)}万"
+    max_open_up = (
+        None if is_tl else (
+            _f(cand.get("max_market_open_up_pct"), 0.0)
+            or (MAINLINE_MARKET_OPEN_UP_MAX_PCT if key == "domestic_mainline" else 0.0)
+        )
+    )
+    if max_open_up is not None and max_open_up <= 0:
+        max_open_up = None
+
     if shares <= 0:
         buy_txt = f"{cap_lbl}账户买一手需 {size_px * 100:.0f} 元，超过单只预算 {budget:.0f} 元，跳过换下一只"
-    elif req_open_up > 0 and not entry_price:
+    elif is_tl:
+        regime_tag = f"上限{weight:g}%={budget / 10000:.2f}万"
         buy_txt = (
-            f"{buy_date[5:]} 09:26 看全市场红开 ≥{req_open_up:.0f}% 确认后，限价 ≤{limit_px:.2f} 买 {shares} 股"
-            f"（约 {shares * size_px / 10000:.2f} 万）；高开≥4%或大盘冷开放弃"
+            f"{buy_date[5:]} 09:26 补位买（仅当S4不足2只时用·{regime_tag}）："
+            f"不看全市场红开率，非一字板且开盘 {gap_down:g}%~+{gap_up:g}%（限价 ≤{limit_px:.2f}）买 {shares} 股"
+            f"（约 {shares * size_px / 10000:.2f} 万）"
+        )
+    elif req_open_up > 0 and not entry_price:
+        ceil_txt = f"~{max_open_up:.0f}%" if max_open_up else "+"
+        buy_txt = (
+            f"{buy_date[5:]} 09:26 看全市场红开 {req_open_up:.0f}%{ceil_txt}（防冷开及≥85%高潮低走）确认后，"
+            f"限价 ≤{limit_px:.2f} 买 {shares} 股（约 {shares * size_px / 10000:.2f} 万）；高开≥+{gap_up:g}%或低开<{gap_down:g}%放弃"
         )
     else:
         buy_txt = (
             f"{buy_date[5:]} 开盘限价 ≤{limit_px:.2f} 买 {shares} 股（约 {shares * size_px / 10000:.2f} 万）；"
-            f"高开≥4%或低开<-3.5%放弃"
+            f"高开≥+{gap_up:g}%或低开<{gap_down:g}%放弃"
         )
+
+    if is_tl:
+        sell_txt = (
+            f"驯化龙头快进快出：次日冲高 ≥+{TAMED_LEADER_QUICK_TP_PCT:.1f}%（约 {partial_tp_px:.2f}）立即止盈落袋；"
+            "封涨停锁仓不卖飞；第3天(T+3)收盘未封板果断清仓换现金"
+        )
+        stop_txt = (
+            f"硬止损 {stop_px:.2f}（{stop_pct:.0f}%）：{cap_lbl}账户单笔最多亏约 {int(round(max_loss))} 元，"
+            "跌破无条件出局，绝不补仓死扛"
+        )
+        hold_txt = f"驯化龙头补位：冲高+{TAMED_LEADER_QUICK_TP_PCT:.1f}%止盈 / 封板锁仓 / T+3收盘必出（上限{weight:g}%）"
+        gap_txt = f"开盘低于 {floor_px:.2f}（<{gap_down:g}%）或高开≥+{gap_up:g}%或一字涨停均不追"
+    else:
+        sell_txt = (
+            f"S4小亏大赚分批拿主升：涨到 +{S4_PARTIAL_TP_PCT:.1f}%（约 {partial_tp_px:.2f}）先卖一半锁利，"
+            f"余仓止损上移至保本({be_stop_px:.2f})；未达标且第3日(T+3)收盘浮盈<+2%果断换出；"
+            "封涨停锁仓不卖飞；余仓沿5日线跟踪，浮盈≥+15%放宽至10日线（最长25天）"
+        )
+        stop_txt = (
+            f"铁底线硬止损 {stop_px:.2f}（{S4_HARD_STOP_PCT:.1f}%）：{cap_lbl}账户单笔最多亏约 {int(round(max_loss))} 元，"
+            "跌破无条件出局，绝不补仓死扛"
+        )
+        hold_txt = "S4主力分批：T+3不涨<+2%早切，赚+7.5%先卖一半提保本，余仓沿MA5→MA10拿主升（最长25天）"
+        gap_txt = f"开盘低于 {floor_px:.2f}（<{gap_down:g}%）或高开≥+{gap_up:g}% 均不追"
+
     return {
         "version": VERIFIED_STRATEGY_VERSION,
         "strategy_key": key,
@@ -1288,9 +1453,19 @@ def build_operation_plan(cand: Mapping[str, Any], *, signal_date: str, buy_date:
         "wallet": wallet,
         "wallet_label": wmeta["label"],
         "wallet_cap_pct": wmeta["cap_pct"],
+        "exit_profile": exit_profile,
+        "is_20cm": is_20cm,
+        "slot_weight_pct": weight,
+        "max_slot_weight_pct": weight,
+        "stop_ratio": stop_ratio,
+        "gap_up_skip_pct": gap_up,
+        "gap_down_skip_pct": gap_down,
         "rank": rank,
         "is_primary": primary,
-        "rank_label": f"第{rank}顺位" + ("" if primary else "（候补：前面有买不到的才用）"),
+        "rank_label": (
+            f"补位第{rank}顺位（S4不足2只时用）" if is_tl
+            else (f"第{rank}顺位" + ("" if primary else "（候补：前面有买不到的才用）"))
+        ),
         "weight_pct": weight,
         "account_capital_yuan": ACCOUNT_CAPITAL_YUAN,
         "budget_yuan": round(budget, 0),
@@ -1308,18 +1483,12 @@ def build_operation_plan(cand: Mapping[str, Any], *, signal_date: str, buy_date:
         "account_circuit_breaker_dd_pct": S4_ACCOUNT_CIRCUIT_BREAKER_DD_PCT,
         "max_loss_yuan": max_loss,
         "requires_market_open_up_pct": req_open_up if req_open_up > 0 else None,
+        "max_market_open_up_pct": max_open_up,
         "buy_instruction": buy_txt,
-        "sell_instruction": (
-            f"S4小亏大赚分批拿主升：涨到 +{S4_PARTIAL_TP_PCT:.1f}%（约 {partial_tp_px:.2f}）先卖一半锁利，"
-            f"余仓止损上移至保本({be_stop_px:.2f})；未达标且第3日(T+3)收盘浮盈<+2%果断换出；"
-            "封涨停锁仓不卖飞；余仓沿5日线跟踪，浮盈≥+15%放宽至10日线（最长25天）"
-        ),
-        "stop_instruction": (
-            f"铁底线硬止损 {stop_px:.2f}（{S4_HARD_STOP_PCT:.1f}%）：{cap_lbl}账户单笔最多亏约 {int(round(max_loss))} 元，"
-            "跌破无条件出局，绝不补仓死扛"
-        ),
-        "hold_rule": "S4分批持股：T+3不涨<+2%早切，赚+7.5%先卖一半提保本，余仓沿MA5→MA10拿主升（最长25天）",
-        "gap_rule": f"开盘低于 {floor_px:.2f}（低开超3.5%）或高开≥+4% 均不追",
+        "sell_instruction": sell_txt,
+        "stop_instruction": stop_txt,
+        "hold_rule": hold_txt,
+        "gap_rule": gap_txt,
     }
 
 
@@ -1337,6 +1506,7 @@ def decision_summary(*, status: str, counts: Mapping[str, int], plan_reasons: Se
     ice_n = int(counts.get("icepoint", 0))
     ml_n = int(counts.get("domestic_mainline", 0))
     res_n = int(counts.get("resonance", 0))
+    tl_n = int(counts.get("tamed_leader", 0))
     parts = []
     if ice_n:
         parts.append(f"冰点承接 {ice_n} 只")
@@ -1344,50 +1514,73 @@ def decision_summary(*, status: str, counts: Mapping[str, int], plan_reasons: Se
         parts.append(f"国内主线 {ml_n} 只")
     if res_n:
         parts.append(f"里应外合 {res_n} 只")
+    if tl_n:
+        parts.append(f"驯化强龙头补位 {tl_n} 只")
     reasons = list(plan_reasons) + ([overseas_note] if overseas_note else [])
     if crash_lock:
         return {
             "status": "CASH",
             "light": "RED",
             "regime_label": "暴跌熔断停买",
-            "headline": "🔴 大盘10天跌超8%：熔断停止新买入，守好现有持仓 + 30% ETF底仓",
+            "headline": "🔴 大盘10天跌超8%：熔断停止新买入，5万纯股守好现有持仓与现金",
             "reasons": reasons,
         }
     if not parts:
         return {
             "status": "CASH",
             "light": "YELLOW",
-            "regime_label": "震荡空仓防守",
-            "headline": "🟡 股票仓暂空仓等待（30% 稳健趋势 ETF 底仓正常运行）",
+            "regime_label": "纯股空仓防守",
+            "headline": "🟡 5万纯股暂空仓等待（无达标主线/冰点/驯化龙头，管住手不乱送钱）",
             "reasons": reasons,
         }
-    active_labels = [STRATEGIES[k]["label"] for k in ("icepoint", "domestic_mainline", "resonance") if counts.get(k)]
-    only_ml_pending = (ml_n > 0 and ice_n == 0 and res_n == 0 and market_open_up_pct is None)
+    active_labels = [
+        STRATEGIES[k]["label"]
+        for k in ("icepoint", "domestic_mainline", "resonance", "tamed_leader")
+        if counts.get(k)
+    ]
+    only_ml_pending = (ml_n > 0 and ice_n == 0 and res_n == 0 and tl_n == 0 and market_open_up_pct is None)
     if only_ml_pending:
         return {
             "status": "TRADE",
             "light": "YELLOW",
             "regime_label": "主线就绪 · 待09:26确认",
-            "headline": f"🟡 可盯：{' + '.join(parts)}（次日 09:26 全市场红开≥50% 确认执行 · 股票≤70%+ETF30%）",
+            "headline": f"🟡 可盯：{' + '.join(parts)}（次日 09:26 全市场红开 50%~85% 确认执行 · 5万最多2只）",
             "reasons": reasons,
         }
     return {
         "status": "TRADE",
         "light": "GREEN",
         "regime_label": f"{' + '.join(active_labels)}开放" if active_labels else "主仓开放",
-        "headline": f"🟢 可做：{' + '.join(parts)}（S4小亏大赚股票主仓≤70%·3.5万/3槽 ＋ 30% ETF底仓1.5万）",
+        "headline": f"🟢 可做：{' + '.join(parts)}（5万纯股极简最多2只 · S4主力≤2.5万优先 + 驯化龙头补位≤1.5万）",
         "reasons": reasons,
     }
 
 
-def verified_action_policy(counts: Mapping[str, int], decision: Mapping[str, Any]) -> dict[str, Any]:
-    main_on = bool(counts.get("icepoint") or counts.get("domestic_mainline") or counts.get("resonance"))
-    pos = int(WALLETS["main"]["cap_pct"]) if main_on else 0
-    single = round(wallet_weight_pct("main"), 2) if main_on else 0.0
-    labels = [STRATEGIES[k]["label"] for k in ("icepoint", "domestic_mainline", "resonance") if counts.get(k)]
+def verified_action_policy(
+    counts: Mapping[str, int],
+    decision: Mapping[str, Any],
+    *,
+    tamed_leader_cap_pct: float = TAMED_LEADER_MAX_WEIGHT_PCT,
+) -> dict[str, Any]:
+    s4_on = bool(counts.get("icepoint") or counts.get("domestic_mainline") or counts.get("resonance"))
+    tl_on = bool(counts.get("tamed_leader"))
+    if s4_on:
+        pos = int(WALLETS["main"]["cap_pct"])
+        single = round(wallet_weight_pct("main"), 2)
+    elif tl_on:
+        pos = int(round(float(tamed_leader_cap_pct)))
+        single = round(float(tamed_leader_cap_pct), 2)
+    else:
+        pos = 0
+        single = 0.0
+    labels = [
+        STRATEGIES[k]["label"]
+        for k in ("icepoint", "domestic_mainline", "resonance", "tamed_leader")
+        if counts.get(k)
+    ]
     return {
         "action_level": "EXECUTABLE" if pos > 0 else "WATCH_ONLY",
-        "action_label": " + ".join(labels) if labels else "股票空仓防守",
+        "action_label": " + ".join(labels) if labels else "纯股空仓防守",
         "position_cap_pct": pos,
         "single_stock_cap_pct": single,
         "no_trade": pos <= 0,
@@ -1403,21 +1596,30 @@ def auction_gate(
     *,
     at_limit: bool,
     requires_market_open_up_pct: float | None = None,
+    max_market_open_up_pct: float | None = None,
     market_open_up_pct: float | None = None,
+    gap_up_skip_pct: float = GAP_UP_SKIP_PCT,
+    gap_down_skip_pct: float = GAP_DOWN_SKIP_PCT,
 ) -> tuple[str, str]:
     """09:26 rule shared by the pool confirmation and the paper ledger."""
     if requires_market_open_up_pct is not None and requires_market_open_up_pct > 0:
         if market_open_up_pct is None:
-            return "PENDING_AUCTION", f"待 09:26 全市场红开率（需 ≥{requires_market_open_up_pct:.0f}%）"
+            ceil_s = f"~{max_market_open_up_pct:.0f}%" if max_market_open_up_pct else "+"
+            return "PENDING_AUCTION", f"待 09:26 全市场红开率（需 {requires_market_open_up_pct:.0f}%{ceil_s}）"
         if market_open_up_pct < requires_market_open_up_pct:
             return (
                 "INVALIDATED",
                 f"09:26 全市场红开仅 {market_open_up_pct:.1f}%（<{requires_market_open_up_pct:.0f}%），主线未获确认放弃",
             )
-    if at_limit or gap_pct >= GAP_UP_SKIP_PCT:
-        return "INVALIDATED", f"高开 {gap_pct:+.2f}%（≥+4%）买不到，放弃"
-    if gap_pct < GAP_DOWN_SKIP_PCT:
-        return "INVALIDATED", f"低开 {gap_pct:+.2f}%（<-3.5%）走坏，放弃"
+        if max_market_open_up_pct is not None and market_open_up_pct >= max_market_open_up_pct:
+            return (
+                "INVALIDATED",
+                f"09:26 全市场红开 {market_open_up_pct:.1f}%（≥{max_market_open_up_pct:.0f}%极端一致高潮，防高开低走放弃）",
+            )
+    if at_limit or gap_pct >= gap_up_skip_pct:
+        return "INVALIDATED", f"高开 {gap_pct:+.2f}%（≥+{gap_up_skip_pct:g}%）买不到，放弃"
+    if gap_pct < gap_down_skip_pct:
+        return "INVALIDATED", f"低开 {gap_pct:+.2f}%（<{gap_down_skip_pct:g}%）走坏，放弃"
     mkt_tag = (
         f"（全市场红开 {market_open_up_pct:.1f}% 通过）"
         if (requires_market_open_up_pct and market_open_up_pct is not None)

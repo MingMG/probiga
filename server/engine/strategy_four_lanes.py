@@ -1577,7 +1577,7 @@ def verified_pool_item(
         "hold_rule": vp["hold_rule"],
         "exit_rule": vp["sell_instruction"],
         "stop_price": vp["stop_price"],
-        "no_chase_pct": VERIFIED_GAP_UP_SKIP_PCT,
+        "no_chase_pct": float(vp.get("gap_up_skip_pct") or VERIFIED_GAP_UP_SKIP_PCT),
         "no_chase_price": vp["limit_price"],
         "entry_reason": reason,
         "cf5_yi": cand.get("cf5_yi"),
@@ -1726,7 +1726,7 @@ def build_four_lane_pool(
 
     cand_codes = [
         str(c["stock_code"])
-        for key in ("icepoint", "domestic_mainline")
+        for key in ("icepoint", "domestic_mainline", "tamed_leader")
         for c in ((plan.get("candidates") or {}).get(key) or [])
     ]
     critical, flaw_map = load_stock_risk_flags(engine, td, stock_codes=cand_codes)
@@ -1735,10 +1735,13 @@ def build_four_lane_pool(
     picked: list[tuple[dict[str, Any], dict[str, Any]]] = []
     vetoed: list[dict[str, str]] = []
     seen_pick_codes: set[str] = set()
-    from server.engine.verified_strategy import STRATEGIES as _VER_STRATS
+    from server.engine.verified_strategy import (
+        STRATEGIES as _VER_STRATS,
+        TAMED_LEADER_MAX_WEIGHT_PCT as _TL_MAX_W,
+    )
     overall_rank = 0
-    for key in ("icepoint", "domestic_mainline"):
-        max_picks = int((_VER_STRATS.get(key) or {}).get("max_picks") or 4)
+    for key in ("icepoint", "domestic_mainline", "tamed_leader"):
+        max_picks = int((_VER_STRATS.get(key) or {}).get("max_picks") or 2)
         key_cnt = 0
         for cand in (plan.get("candidates") or {}).get(key) or []:
             if key_cnt >= max_picks:
@@ -1764,7 +1767,8 @@ def build_four_lane_pool(
         plan_reasons=plan.get("reasons") or [],
         crash_lock=bool((plan.get("market") or {}).get("crash_lock")),
     )
-    policy = verified_action_policy(counts, decision)
+    tl_cap = float((plan.get("market") or {}).get("tamed_leader_weight_pct") or _TL_MAX_W)
+    policy = verified_action_policy(counts, decision, tamed_leader_cap_pct=tl_cap)
     flat = [verified_pool_item(c, vp, policy, flaw=flaw_map.get(c["stock_code"])) for c, vp in picked]
     lanes: dict[str, list[dict[str, Any]]] = {k: [] for k in LANE_ORDER}
     for it in flat:
@@ -1806,10 +1810,10 @@ def build_four_lane_pool(
         "sector_concentration_cap_pct": SECTOR_CONCENTRATION_CAP_PCT,
         "intraday_time_windows": [],
         "lane_notes": {
-            "short_term": f"S4小亏大赚股票主仓（70%·3.5万 · 最多3只 · {VERIFIED_STRATEGY_VERSION}）",
-            "swing": "已合并至S4小亏大赚主仓（+7.5%卖一半提保本 · MA5→MA10拿主升）",
-            "main_wave": "已合并至S4小亏大赚主仓",
-            "mainline": "已合并至S4小亏大赚主仓（国内主线 09:26 红开≥50% 确认）",
+            "short_term": f"5万极简纯股主仓（最多2只 · S4主力≤2.5万 + 驯化强龙头补位≤1.5万弱缩6千 · {VERIFIED_STRATEGY_VERSION}）",
+            "swing": "已合并至5万极简纯股主仓（S4 -5%紧止损/+7.5%半仓提保本/MA5→MA10拿主升）",
+            "main_wave": "已合并至5万极简纯股主仓",
+            "mainline": "已合并至5万极简纯股主仓（国内主线 09:26 红开 50%~85% 确认，防≥85%一致高潮低走）",
         },
         "lanes": lanes,
         "flat_items": flat,
@@ -2097,14 +2101,23 @@ def confirm_auction_pool(
         pre = float(q.get("pre_close") or vp.get("signal_close") or item.get("close") or 0)
         gap_pct = ((op / pre - 1.0) * 100.0) if pre > 0 else float(q.get("change_pct") or 0)
         lim = _limit_ratio(sc, item.get("stock_name", ""), trade_date=td or None)
+        strat_k = str(vp.get("strategy_key") or item.get("strategy_key") or "")
         req_open_up = vp.get("requires_market_open_up_pct")
-        if req_open_up is None and str(vp.get("strategy_key") or item.get("strategy_key") or "") == "domestic_mainline":
+        max_open_up = vp.get("max_market_open_up_pct")
+        if req_open_up is None and strat_k == "domestic_mainline":
             req_open_up = 50.0
+        if max_open_up is None and strat_k == "domestic_mainline":
+            max_open_up = 85.0
+        gap_up_cap = float(vp.get("gap_up_skip_pct") or VERIFIED_GAP_UP_SKIP_PCT)
+        gap_dn_cap = float(vp.get("gap_down_skip_pct") if vp.get("gap_down_skip_pct") is not None else -3.5)
         status, note = verified_auction_gate(
             gap_pct,
             at_limit=bool(pre > 0 and op >= pre * lim * 0.997),
             requires_market_open_up_pct=float(req_open_up) if req_open_up else None,
+            max_market_open_up_pct=float(max_open_up) if max_open_up else None,
             market_open_up_pct=resolved_open_up,
+            gap_up_skip_pct=gap_up_cap,
+            gap_down_skip_pct=gap_dn_cap,
         )
         item["auction_open"] = round(op, 2)
         item["auction_gap_pct"] = round(gap_pct, 2)
@@ -2117,9 +2130,13 @@ def confirm_auction_pool(
             if vp.get("strategy_key"):
                 item["verified_plan"] = build_operation_plan(
                     {
+                        "stock_code": sc,
                         "strategy_key": vp["strategy_key"],
                         "close": vp.get("signal_close") or pre,
                         "requires_market_open_up_pct": req_open_up,
+                        "max_market_open_up_pct": max_open_up,
+                        "slot_weight_pct": vp.get("slot_weight_pct") or vp.get("weight_pct"),
+                        "is_20cm": vp.get("is_20cm"),
                     },
                     signal_date=str(vp.get("signal_date") or td),
                     buy_date=str(vp.get("buy_date") or ""),

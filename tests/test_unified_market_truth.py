@@ -103,7 +103,7 @@ def _sqlite_market_db():
                          {"d": ds, "p": c_pct, "cl": 1000.0 + idx_d * 5.0})
             # 000001: dragon limit-up leader; 000002: swing pullback; 000003: breakout main_wave; 000004: second limit-up
             for code, name, base_p, last_pct, vol_scale in [
-                ("000001", "龙头科技", 10.0, 10.0, 1.5),
+                ("000001", "龙头科技", 10.0, 10.0, 2.0),
                 ("000002", "波段承接", 20.0, -0.8, 0.7),
                 ("000003", "主升中军", 30.0, 3.2, 1.6),
                 ("000004", "算力二板", 15.0, 10.0, 1.4),
@@ -118,6 +118,7 @@ def _sqlite_market_db():
                     hi = max(op, cl)
                     lo = min(op, cl)
                     vol = 1000000 * vol_scale
+                    amt = 600000000 * vol_scale
                 else:
                     pct = 0.5 if idx_d < 25 else 2.5
                     cl = prev * (1.0 + pct / 100.0)
@@ -125,9 +126,10 @@ def _sqlite_market_db():
                     hi = cl * 1.01
                     lo = op * 0.995
                     vol = 1000000
+                    amt = 600000000
                 conn.execute(
-                    text("INSERT INTO sm_stock_kline VALUES (:c,:d,1,0,:op,:hi,:lo,:cl,:pre,:pct,:vol,600000000)"),
-                    {"c": code, "d": ds, "op": op, "hi": hi, "lo": lo, "cl": cl, "pre": prev, "pct": pct, "vol": vol},
+                    text("INSERT INTO sm_stock_kline VALUES (:c,:d,1,0,:op,:hi,:lo,:cl,:pre,:pct,:vol,:amt)"),
+                    {"c": code, "d": ds, "op": op, "hi": hi, "lo": lo, "cl": cl, "pre": prev, "pct": pct, "vol": vol, "amt": amt},
                 )
                 conn.execute(
                     text("INSERT INTO sm_stock_capital_flow_daily VALUES (:c,:d,120000000)"),
@@ -610,6 +612,10 @@ def test_structured_event_classification_and_digestion():
 
 
 def test_four_lanes_auction_handoffs_and_battle_chain_delivery(monkeypatch):
+    monkeypatch.setenv("PROBIGA_DISABLE_LOCAL_AGY", "1")
+    monkeypatch.setattr("server.engine.ai_copilot.generate_local_llm_text", lambda *a, **k: (None, "disabled"))
+    monkeypatch.setattr("server.common.gemini_api.is_gemini_configured", lambda: False)
+    monkeypatch.setattr("server.engine.ai_copilot._resolve_deepseek_creds", lambda: ("", ""))
     engine, days = _sqlite_market_db()
     target_d = days[25].isoformat()
 

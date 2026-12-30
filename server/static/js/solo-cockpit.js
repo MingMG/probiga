@@ -450,10 +450,11 @@
             var bHead = verDec ? verDec.headline : (mtGate.headline || mk.headline || '市场研判已同步');
             var bRegime = verDec ? (verDec.regime_label || mk.cycle || '待机') : (mk.cycle || '—');
             var bReasons = verDec ? (verDec.reasons || []) : (mtGate.reasons || []);
+            var etfHdrTag = (etfWallet && etfWallet.status === 'READY') ? ' + ETF底仓 <b>' + esc(etfWallet.cap_pct || 30) + '%</b>' : ' · <b>5万纯股最多2只</b>';
             html += '<section style="border-radius:12px;padding:14px 18px;margin-bottom:12px;' + bannerBg + '">' +
                 '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">' +
                 '<div style="font-size:17px;font-weight:800">' + esc(bHead) + '</div>' +
-                '<div style="font-size:11.5px;opacity:.92">' + esc(dateSpanText) + ' · 状态 <b>' + esc(bRegime) + '</b> · 股票上限 <b>≤' + esc(effCapPct) + '%</b> + ETF底仓 <b>30%</b> · <code>' + esc(verVer || 'asymmetric-s4') + '</code></div>' +
+                '<div style="font-size:11.5px;opacity:.92">' + esc(dateSpanText) + ' · 状态 <b>' + esc(bRegime) + '</b> · 股票上限 <b>≤' + esc(effCapPct) + '%</b>' + etfHdrTag + ' · <code>' + esc(verVer || 'planb-max2-5w') + '</code></div>' +
                 '</div>' +
                 '<div style="display:flex;flex-wrap:wrap;gap:14px;font-size:12px;margin-top:7px;opacity:.95">' +
                 '<span>成交额 <b>' + fmtNum(mk.total_amount_yi, 0) + '亿</b></span>' +
@@ -536,7 +537,7 @@
         var liveRadarWatches = (pulse && pulse.active && Array.isArray(pulse.watch_candidates)) ? pulse.watch_candidates : [];
         html += '<section style="' + cardStyle + '">' +
             '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">' +
-            '<div><div style="font-size:11px;color:#64748b;font-weight:600">② 唯一可执行选股池 · S4小亏大赚股票主仓（≤70%·3.5万 · 最多 3 只 · 冰点承接 / 国内主线 / 里应外合 · -5%紧止损 / +7.5%半仓提保本 / MA5→MA10拿主升）</div>' +
+            '<div><div style="font-size:11px;color:#64748b;font-weight:600">② 唯一可执行选股池 · Plan B 5万纯股极简（最多 2 只 · S4主力≤2.5万优先[主线09:26红开50%~85%] + 驯化强龙头补1槽≤1.5万/弱缩6千 · 零ETF）</div>' +
             '<h3 style="margin:2px 0 0;font-size:16px">当前主池 ' + esc(unifiedPicks.length) + ' 只' + (liveRadarWatches.length ? ' · 盘中雷达点火观察 ' + esc(liveRadarWatches.length) + ' 只' : '') + '</h3></div>' +
             '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
             (lmBlocked.length ? badge('⚠️ 公告提醒 ' + lmBlocked.length + ' 只', 'warning') : badge('🟢 公告 0 踩雷', 'safe')) +
@@ -547,7 +548,7 @@
             (lmBlocked.length ? '<div style="background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:7px 10px;font-size:12px;color:#92400e;margin-bottom:10px"><b>⚠️ 公告/资金面提醒：</b>' +
                 lmBlocked.map(function (b) { return esc(b.stock_code + ' ' + b.stock_name) + '（' + esc((b.reasons || []).join('；')) + '）'; }).join(' ｜ ') + '</div>' : '') +
             '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse"><thead><tr>' +
-            '<th style="' + thStyle + '">股票 / 轨道 / 行业</th><th style="' + thStyle + '">现价 / 涨跌 / 成交</th><th style="' + thStyle + '">主力资金（5档）</th><th style="' + thStyle + '">5万建议仓位</th><th style="' + thStyle + '">09:26 确认灯</th><th style="' + thStyle + '">买点触发与S4分批卖点（-5%止损/+7.5%半仓）</th>' +
+            '<th style="' + thStyle + '">股票 / 轨道 / 行业</th><th style="' + thStyle + '">现价 / 涨跌 / 成交</th><th style="' + thStyle + '">主力资金（5档）</th><th style="' + thStyle + '">5万建议仓位</th><th style="' + thStyle + '">09:26 确认灯</th><th style="' + thStyle + '">买点触发与止盈止损（S4主力 / 驯化龙头补位）</th>' +
             '</tr></thead><tbody>' +
             (unifiedPicks.length ? unifiedPicks.map(function (x) {
                 var lt = x.auction_light || {}, vp = x.verified_plan || {};
@@ -555,8 +556,8 @@
                 var dChg = x.live_change_pct != null ? x.live_change_pct : x.change_pct;
                 var dTag = x.quote_is_live ? ('实时 ' + String(x.live_snapshot_at || '').slice(11, 16)) : '选股日收';
                 var trkLbl = vp.strategy_label || x.role || '主仓';
-                var trkTone = vp.strategy_key === 'icepoint' ? 'warning' : (vp.strategy_key === 'domestic_mainline' ? 'danger' : 'safe');
-                var posTxt = vp.shares ? ('<b>' + esc(vp.shares) + '股</b><br><span style="font-size:11px;color:#64748b">限价≤' + fmtNum(vp.limit_price, 2) + '</span>') : ('≤' + fmtNum((x.atr_sizing || {}).rec_pos_pct || 17.5, 1) + '%');
+                var trkTone = vp.strategy_key === 'icepoint' ? 'warning' : (vp.strategy_key === 'domestic_mainline' ? 'danger' : (vp.strategy_key === 'tamed_leader' ? 'warning' : 'safe'));
+                var posTxt = vp.shares ? ('<b>' + esc(vp.shares) + '股</b><br><span style="font-size:11px;color:#64748b">上限' + esc(vp.weight_pct || 50) + '% · ≤' + fmtNum(vp.limit_price, 2) + '</span>') : ('≤' + fmtNum((x.atr_sizing || {}).rec_pos_pct || 25, 1) + '%');
                 return '<tr><td style="' + tdStyle + '">' + stockLink(x.stock_code, x.stock_name) + ' ' + badge(trkLbl, trkTone) + '<br><span style="font-size:11px;color:#64748b">' + esc(x.industry) + (vp.rank_label ? ' · ' + esc(vp.rank_label) : '') + '</span></td>' +
                     '<td style="' + tdStyle + '"><b>' + fmtNum(dPx) + '</b> (' + fmtPct(dChg) + ') <span style="font-size:10px;color:' + (x.quote_is_live ? '#2563eb' : '#94a3b8') + '">' + esc(dTag) + '</span><br><span style="color:#64748b">' + fmtNum(x.amount_yi, 1) + '亿</span></td>' +
                     '<td style="' + tdStyle + '">' + fmtCapitalFlowBlock(x.capital_flow_breakdown) + '</td>' +
@@ -564,7 +565,7 @@
                     '<td style="' + tdStyle + '">' + badge(lt.label || '待09:26确认', lt.tone || 'neutral') + '</td>' +
                     '<td style="' + tdStyle + '">' + esc(vp.buy_instruction || x.trigger || '') + '<br><span style="color:#0f766e;font-size:11.5px">' + esc(vp.sell_instruction || '') + '</span><br><span style="color:#b91c1c;font-size:11.5px">' + esc(vp.stop_instruction || x.stop_rule || '') + '</span>' +
                     ' <button type="button" data-sc-order-side="BUY" data-sc-order-code="' + esc(x.stock_code) + '" data-sc-order-name="' + esc(x.stock_name) + '" data-sc-order-px="' + fmtNum(vp.limit_price || x.close, 2) + '" data-sc-order-shares="' + esc(vp.shares || '') + '" data-sc-order-track="TRACK_A" style="margin-top:3px;padding:1px 6px;border:1px solid #dc2626;border-radius:4px;background:#fef2f2;color:#b91c1c;cursor:pointer;font-size:10.5px">实盘买</button></td></tr>';
-            }).join('') : '<tr><td colspan="6" style="' + tdStyle + ';color:#64748b;background:#f8fafc">当前股票主池暂空（等待连续冰点出清或国内主线抱团信号；30% 稳健趋势 ETF 底仓继续运行）。</td></tr>') +
+            }).join('') : '<tr><td colspan="6" style="' + tdStyle + ';color:#64748b;background:#f8fafc">当前股票主池暂空（等待连续冰点、国内主线或跌停&lt;50时的驯化强龙头信号；5万纯股先守现金不乱送钱）。</td></tr>') +
             '</tbody></table></div>';
         if (liveRadarWatches.length) {
             html += '<div style="margin-top:10px;padding:8px 10px;border-radius:8px;background:#fff7ed;border:1px solid #fed7aa;font-size:12px">' +
@@ -636,7 +637,7 @@
         var uplClosed = upl.recent_closed_trades || [];
         html += '<section style="' + cardStyle + ';border-left:4px solid #0f766e">' +
             '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">' +
-            '<div><div style="font-size:11px;color:#0f766e;font-weight:700">🧪 唯一主模拟盘（5万 S4小亏大赚 · 09:26 竞价确认建仓 · -5%紧止损 / +7.5%先卖一半提保本 / T+3&lt;+2%早切 / MA5→MA10拿主升）</div>' +
+            '<div><div style="font-size:11px;color:#0f766e;font-weight:700">🧪 唯一主模拟盘（Plan B 5万纯股最多2只 · 09:26 竞价确认建仓 · S4主力≤50%[-5%止损/+7.5%半仓提保本/MA5→MA10] + 驯化强龙头补1槽≤30%/弱12%[+4.5%快盈/T+3清]）</div>' +
             '<h3 style="margin:2px 0 0;font-size:16px">模拟净值 <b>' + fmtNum(upl.nav || 1, 4) + '</b>（累计 ' + fmtPct(upl.cum_return_pct || 0) + '）· 最大回撤 ' + fmtNum(upl.max_drawdown_pct || 0, 2) + '% · 胜率 ' + (upl.win_rate_pct != null ? esc(upl.win_rate_pct) + '%' : '累积中') +
             (upl.verified_validation_target_days ? ' · 验证 ' + esc(upl.verified_validation_days || 0) + '/' + esc(upl.verified_validation_target_days) + '天' : '') + '</h3></div>' +
             '<div>' + badge('SIMULATION_ONLY · ' + (upl.active ? ('盯市至 ' + esc(upl.last_trade_date)) : '待09:26建仓'), upl.active ? 'safe' : 'neutral') + '</div></div>' +
