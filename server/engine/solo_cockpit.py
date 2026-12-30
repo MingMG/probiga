@@ -27,7 +27,11 @@ from server.engine.solo_risk_guard import (
     get_shadow_and_deviation_summary,
     screen_landmines,
 )
-from server.engine.verified_strategy import VERIFIED_STRATEGY_VERSION
+from server.engine.verified_strategy import (
+    S4_HARD_STOP_PCT,
+    S4_PARTIAL_TP_PCT,
+    VERIFIED_STRATEGY_VERSION,
+)
 
 _CACHE_TTL = 1800.0
 _DB_CACHE_KEY = "_solo_cockpit_cache"
@@ -87,24 +91,24 @@ def invalidate_solo_cockpit_cache(engine=None) -> None:
             _LOG.debug("solo_cockpit db cache invalidate skipped: %s", exc)
 
 
-# Verified Adaptive-V2 Scorecard (strict T+1 open buy, unfillable filtered, 0.15% cost)
+# Verified S4 Asymmetric-Payoff 50k Scorecard (strict T+1 open real-lot buy, 0.20% cost, 1m audited)
 BACKTEST_SCORECARD_2Y: dict[str, Any] = {
-    "period": "2025-12-01 ~ 2026-12-28",
-    "trading_days": 265,
-    "cost_model": "严格 T+1 开盘买入（高开≥4%或低开<-3.5%放弃；国内主线需09:26红开≥50%）· 动态结构离场（-6.5%硬止损/封板锁仓/MA5追踪）· 双边扣 0.15% 费用",
+    "period": "2025-12-01 ~ 2026-12-29",
+    "trading_days": 266,
+    "cost_model": "5万账户严格 T+1 开盘实盘整手买入（3槽·高开≥4%或低开<-3.5%放弃；国内主线需09:26红开≥50%）· S4小亏大赚离场（-5%硬止损 / +7.5%卖一半提保本 / T+3<+2%早切 / MA5→MA10拿主升）· 双边扣 0.20% 费用",
     "rows": [
         {
-            "key": "adaptive_v2_verified",
-            "name": "自适应多模型引擎（70%股票主仓：冰点承接+国内主线+里应外合 · 30%稳健ETF底仓）",
-            "win_rate": "55.0%+（双半期正收益）",
-            "avg_ret": "动态结构离场",
-            "is_2025": "上半期 +14.3%",
-            "oos_2026": "下半期 +11.1%",
-            "cum_2y": "13月 +27.1%（股70+ETF30）",
-            "max_dd": "回撤严控 <5%",
+            "key": "asymmetric_s4_verified",
+            "name": "S4 稳健小亏大赚引擎（5万口径 · 70%股票3槽3.5万 + 30%稳健ETF底仓1.5万）",
+            "win_rate": "53.1% · 盈亏比 1.69:1",
+            "avg_ret": "盈利因子 2.03 · 单笔亏损≤-5%",
+            "is_2025": "7年(20-26) 4.10x",
+            "oos_2026": "5万13月 +42.4%",
+            "cum_2y": "卡玛 5.03（单票大亏率2.7%）",
+            "max_dd": "-7.64%（总账户-12%熔断）",
             "status": f"当前唯一实盘规则 · {VERIFIED_STRATEGY_VERSION}",
             "tone": "safe",
-            "note": "含首日暴杀防护、09:26红开确认、同行业≤2只、10日暴跌>8%熔断，彻底砍掉负收益盲买手感仓",
+            "note": "含1分钟真实K线实证复核、首日暴杀防护、09:26红开确认、同行业≤2只、-5%紧止损与+7.5%卖一半提保本",
         },
         {
             "key": "retired_raw_pb",
@@ -805,13 +809,13 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
                     ma5=ma5, ma20=ma20, vol_ratio_5d=vr5, turnover_ratio=None,
                 )
                 verdict = "HOLD"
-                if pnl_pct is not None and pnl_pct <= -8.0:
+                if pnl_pct is not None and pnl_pct <= S4_HARD_STOP_PCT:
                     verdict = "EXIT_STOP"
                     diag = {
                         **diag,
                         "severity": "danger",
                         "label": f"🔴 硬止损红线 ({pnl_pct:+.2f}%)",
-                        "action": f"单票深亏 {pnl_pct:+.2f}% 已破 -8% 硬红线（EXIT_STOP），严禁补仓死扛，反抽减仓/果断止损。",
+                        "action": f"单票浮亏 {pnl_pct:+.2f}% 已破 {S4_HARD_STOP_PCT:.0f}% 硬红线（EXIT_STOP），严禁补仓死扛，反抽减仓/果断止损。",
                     }
                 elif ma10 and cls > 0 and cls < ma10 * 0.985 and (pnl_pct or 0) < 0:
                     verdict = "EXIT_STOP"
@@ -822,6 +826,14 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
                             "label": "🔴 破10日线止损警示",
                             "action": f"收盘低于 MA10({ma10}) 且浮亏 {pnl_pct:+.2f}%，反抽减仓/止损控回撤。",
                         }
+                elif pnl_pct is not None and pnl_pct >= S4_PARTIAL_TP_PCT and pct < 9.5 and diag.get("severity") != "danger":
+                    be_px = round(cost * 1.003, 2) if cost else cls
+                    diag = {
+                        **diag,
+                        "severity": "safe",
+                        "label": f"🟢 达+{S4_PARTIAL_TP_PCT:.1f}%先卖一半提保本 ({pnl_pct:+.2f}%)",
+                        "action": f"浮盈 {pnl_pct:+.2f}% 已达 S4 首档兑现位：先卖 50% 锁安全垫，余仓止损上移保本({be_px:.2f})，沿 MA5/MA10 拿主升。",
+                    }
                 holdings_diag.append({
                     "stock_code": code,
                     "stock_name": hm["short_name"],

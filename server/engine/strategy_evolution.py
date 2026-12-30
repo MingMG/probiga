@@ -1246,7 +1246,7 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
                 act_lbl = f"{vp_plan.get('wallet_label') or '主战'} · {vp_plan.get('rank_label') or '按计划买'}"
                 act_text = f"{vp_plan.get('buy_instruction') or ''}；{vp_plan.get('sell_instruction') or ''}"
             max_l = vp_plan.get("max_loss_yuan")
-            stop_lbl = f"{stop_p:.2f}（10万账户最多亏约 {int(round(float(max_l)))} 元 · {vp_plan.get('sell_date', '')[5:]} 14:57卖）" if (stop_p and max_l is not None) else (f"{stop_p:.2f}（止损参考）" if stop_p else "按计划止损")
+            stop_lbl = f"{stop_p:.2f}（5万账户最多亏约 {int(round(float(max_l)))} 元 · -5%硬止损/+7.5%卖一半提保本）" if (stop_p and max_l is not None) else (f"{stop_p:.2f}（止损参考）" if stop_p else "按计划止损")
         else:
             reason_parts = [
                 str(it.get("role") or it.get("engine_label") or ""),

@@ -985,7 +985,7 @@ def _fmt_four_lanes(
         lines = [f"### 已验证三钱包操作名单（{ed_lbl} · 版本 `{ver}` · 70%股票 + 30%趋势ETF）"]
         if decision.get("headline"):
             lines.append(f"- **今日股票结论**：{decision['headline']}")
-        lines.append("- **10万资金分配**：自适应股票主仓 `7万`（最多4只·动态5日线追踪/-6.5%硬止损）＋ 稳健趋势ETF底仓 `3万`（全天候风险平价·月度调仓）")
+        lines.append("- **5万资金分配**：S4小亏大赚股票主仓 `3.5万`（最多3只·-5%紧止损/+7.5%卖一半提保本/T+3<+2%早切/MA5→MA10拿主升）＋ 稳健趋势ETF底仓 `1.5万`（全天候风险平价·月度调仓）")
         data_parts: list[str] = []
         if flow_cov is not None:
             data_parts.append(f"资金流覆盖 `{flow_cov}` 只")
@@ -1039,7 +1039,7 @@ def _fmt_four_lanes(
             ]
             reb_tag = f"｜{ew_view['rebalance_status_label']}" if ew_view.get("rebalance_status_label") else ""
             lines.append(
-                f"- **稳健趋势ETF底仓（30% · 3万 · 月初调仓）**：{' ＋ '.join(diff_parts) or ew_view.get('summary') or ''}"
+                f"- **稳健趋势ETF底仓（30% · 1.5万 · 月初调仓）**：{' ＋ '.join(diff_parts) or ew_view.get('summary') or ''}"
                 f"（余现金约 `{int(round(float(ew_view.get('residual_cash_yuan') or 0)))}` 元{reb_tag}）"
             )
         if radar.get("label"):

@@ -293,14 +293,14 @@ def test_reaudit_fixes_notices_dual_wallet_suspension_auth_broker_calendar_and_q
     crit = _pre_cutoff_critical_notices(eng, ["600501", "600502"], prev_td="2026-12-25", cutoff_str="2026-12-28 08:30:00")
     assert "600501" in crit and "600502" in crit
 
-    # 2. Adaptive unified main wallet (70%/4 slots) + icepoint override of legacy market_truth.no_trade + suspended/limit-down exit deferral
+    # 2. S4 unified main wallet (70%/3 slots on 50k) + icepoint override of legacy market_truth.no_trade + suspended/limit-down exit deferral
     from server.engine.solo_risk_guard import sync_unified_paper_ledger
     vp_m = build_operation_plan({"strategy_key": "icepoint", "close": 10.0}, signal_date="2026-12-25", buy_date="2026-12-28", sell_date="2026-12-29", rank=1)
     vp_ml = build_operation_plan({"strategy_key": "domestic_mainline", "close": 10.0}, signal_date="2026-12-28", buy_date="2026-12-29", sell_date="2026-12-30", rank=1)
-    pol_m = {"action_level": "EXECUTABLE", "action_label": "冰点承接", "position_cap_pct": 70, "single_stock_cap_pct": 17.5}
+    pol_m = {"action_level": "EXECUTABLE", "action_label": "冰点承接", "position_cap_pct": 70, "single_stock_cap_pct": 23.33}
     # Day 1: Legacy market_truth says no_trade=True, but verified icepoint decision says TRADE -> MUST BUY!
     main_items = []
-    for idx, sc in enumerate(("600201", "600202", "600203"), start=1):
+    for idx, sc in enumerate(("600201", "600202"), start=1):
         it = verified_pool_item({"stock_code": sc, "stock_name": f"冰点{idx}", "industry": f"行业{idx}", "close": 10.0}, vp_m, pol_m)
         it["auction_status"] = "EXECUTABLE"
         it["auction_open"] = 10.0
@@ -309,14 +309,14 @@ def test_reaudit_fixes_notices_dual_wallet_suspension_auth_broker_calendar_and_q
         eng,
         market_truth={"trade_date": "2026-12-25", "no_trade_gate": {"no_trade": True, "light": "RED"}, "metrics": {"return_median_pct": -3.8}},
         action_pool={"trade_date": "2026-12-25", "execution_date": "2026-12-28", "verified_strategy_version": VERIFIED_STRATEGY_VERSION, "decision": {"status": "TRADE", "light": "GREEN"}, "flat_items": main_items},
-        effective_caps={"effective_position_cap_pct": 70, "effective_single_cap_pct": 17.5, "binding_source": "action_policy"},
+        effective_caps={"effective_position_cap_pct": 70, "effective_single_cap_pct": 23.33, "binding_source": "action_policy"},
         mode="auction",
     )
-    assert len(st1["open_positions"]) == 3
+    assert len(st1["open_positions"]) == 2
     assert st1["last_review_date"] == ""  # 09:26 auction must NOT mark 18:15 review green!
 
-    # Day 2: Main wallet holds 3 slots (~52.5%); 4th slot takes confirmed domestic_mainline pick cleanly
-    pol_ml = {"action_level": "EXECUTABLE", "action_label": "国内主线", "position_cap_pct": 70, "single_stock_cap_pct": 17.5}
+    # Day 2: Main wallet holds 2 slots (~46.7%); 3rd slot takes confirmed domestic_mainline pick cleanly
+    pol_ml = {"action_level": "EXECUTABLE", "action_label": "国内主线", "position_cap_pct": 70, "single_stock_cap_pct": 23.33}
     ml_item = verified_pool_item({"stock_code": "600301", "stock_name": "主线1", "industry": "行业9", "close": 10.0}, vp_ml, pol_ml)
     ml_item["auction_status"] = "EXECUTABLE"
     ml_item["auction_open"] = 10.0
@@ -324,26 +324,36 @@ def test_reaudit_fixes_notices_dual_wallet_suspension_auth_broker_calendar_and_q
         eng,
         market_truth={"trade_date": "2026-12-28", "no_trade_gate": {"no_trade": False}, "metrics": {}},
         action_pool={"trade_date": "2026-12-28", "execution_date": "2026-12-29", "verified_strategy_version": VERIFIED_STRATEGY_VERSION, "decision": {"status": "TRADE", "light": "GREEN"}, "flat_items": [ml_item]},
-        effective_caps={"effective_position_cap_pct": 70, "effective_single_cap_pct": 17.5, "binding_source": "action_policy"},
+        effective_caps={"effective_position_cap_pct": 70, "effective_single_cap_pct": 23.33, "binding_source": "action_policy"},
         mode="auction",
     )
     assert any(p["stock_code"] == "600301" and p["wallet"] == "main" for p in st2["open_positions"])
 
-    # Day 2 close review: 600201 suspended (vol=0), 600202 one-word limit-down, 600203 weak (+1% < +3%) -> ONLY 600203 sells!
+    # Day 2/3 review: 600201 suspended (vol=0), 600202 one-word limit-down (both MUST stay open), 600301 hits -5% HARD_STOP on Day 3 -> ONLY 600301 sells!
     with eng.begin() as conn:
         conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600201', '2026-12-29', 1, 0, 0, 0, 0, 10.0, 0, 0.0, 'SUSPENDED')"))
         conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600202', '2026-12-29', 1, 0, 9.0, 9.0, 9.0, 9.0, 1000, -10.0, 'VALIDATED')"))
-        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600203', '2026-12-29', 1, 0, 10.0, 10.2, 9.95, 10.1, 50000, 1.0, 'VALIDATED')"))
-    st3 = sync_unified_paper_ledger(
+        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600301', '2026-12-29', 1, 0, 10.0, 10.2, 9.95, 10.1, 50000, 1.0, 'VALIDATED')"))
+        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600201', '2026-12-30', 1, 0, 0, 0, 0, 10.0, 0, 0.0, 'SUSPENDED')"))
+        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600202', '2026-12-30', 1, 0, 8.1, 8.1, 8.1, 8.1, 1000, -10.0, 'VALIDATED')"))
+        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600301', '2026-12-30', 1, 0, 9.8, 9.9, 9.40, 9.45, 80000, -6.4, 'VALIDATED')"))
+    sync_unified_paper_ledger(
         eng,
         market_truth={"trade_date": "2026-12-29", "no_trade_gate": {"no_trade": False}, "metrics": {}},
         action_pool={"trade_date": "2026-12-29", "verified_strategy_version": VERIFIED_STRATEGY_VERSION, "decision": {"status": "CASH"}, "flat_items": []},
         effective_caps={"effective_position_cap_pct": 0, "effective_single_cap_pct": 0, "binding_source": "action_policy"},
         mode="review",
     )
+    st3 = sync_unified_paper_ledger(
+        eng,
+        market_truth={"trade_date": "2026-12-30", "no_trade_gate": {"no_trade": False}, "metrics": {}},
+        action_pool={"trade_date": "2026-12-30", "verified_strategy_version": VERIFIED_STRATEGY_VERSION, "decision": {"status": "CASH"}, "flat_items": []},
+        effective_caps={"effective_position_cap_pct": 0, "effective_single_cap_pct": 0, "binding_source": "action_policy"},
+        mode="review",
+    )
     still_open = {p["stock_code"] for p in st3["open_positions"]}
-    assert "600201" in still_open and "600202" in still_open and "600203" not in still_open
-    assert st3["last_review_date"] == "2026-12-29"
+    assert "600201" in still_open and "600202" in still_open and "600301" not in still_open
+    assert st3["last_review_date"] == "2026-12-30"
 
     # 3. load_action_pool(..., edition='premarket') fails closed when premarket edition is absent
     from server.engine.strategy_four_lanes import ACTION_POOL_KEY, load_action_pool

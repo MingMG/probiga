@@ -198,8 +198,10 @@ def test_premarket_refresh_zero_lookahead_and_dual_editions(monkeypatch):
         {"lane": "swing", "lane_name": "波段", "stock_code": "600002", "stock_name": "标的2", "score": 82.0, "close": 20.0, "change_pct": 0.5, "amount_yi": 6.0, "net_inflow_yi": 0.4, "role": "波段", "entry_rule": "回踩", "hold_rule": "3-10日", "exit_rule": "止损", "no_chase_price": 21.4, "hard_stop_price": 19.0, "stop_loss_price": 19.0, "risk_reward_ratio": 2.2, "action_level": "LIGHT_TRIAL", "action_label": "轻仓试错（防守）", "position_cap_pct": 15, "single_stock_cap_pct": 5, "watch_only": False},
         {"lane": "main_wave", "lane_name": "主升浪", "stock_code": "600003", "stock_name": "标的3", "score": 80.0, "close": 30.0, "change_pct": 2.0, "amount_yi": 8.0, "net_inflow_yi": 0.8, "role": "主升", "entry_rule": "突破", "hold_rule": "5-20日", "exit_rule": "止损", "no_chase_price": 32.1, "hard_stop_price": 28.0, "stop_loss_price": 28.0, "risk_reward_ratio": 2.5, "action_level": "LIGHT_TRIAL", "action_label": "轻仓试错（防守）", "position_cap_pct": 15, "single_stock_cap_pct": 5, "watch_only": False},
     ]
+    from server.engine.verified_strategy import VERIFIED_STRATEGY_VERSION
     post_close = {
         "schema": POOL_SCHEMA, "status": "READY", "edition": "post_close",
+        "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
         "trade_date": prev_d, "data_cutoff_at": f"{prev_d} 15:00:00",
         "action_policy": {"action_level": "LIGHT_TRIAL", "action_label": "轻仓试错（防守）", "position_cap_pct": 15, "single_stock_cap_pct": 5},
         "lanes": {"short_term": [items[0]], "swing": [items[1]], "main_wave": [items[2]], "mainline": []},
@@ -789,8 +791,10 @@ def test_bug_a_single_effective_position_cap_across_all_surfaces(monkeypatch):
         "position_cap_pct": 15, "single_stock_cap_pct": 5,
         "execution_plan": {"buy_order_style": "限价区间挂单", "stop_order_style": "对手价", "probe_tranche_pct": 7.5, "add_tranche_pct": 7.5},
     }
+    from server.engine.verified_strategy import VERIFIED_STRATEGY_VERSION
     pool_doc = {
         "schema": POOL_SCHEMA, "status": "READY", "edition": "post_close", "stage": "PRE_AUCTION_WATCH",
+        "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
         "trade_date": "2026-12-18", "data_cutoff_at": "2026-12-18 15:00:00",
         "action_policy": dict(raw_pol), "position_cap_pct": 15, "single_stock_cap_pct": 5,
         "flat_items": [dict(item0)], "lanes": {"short_term": [], "swing": [dict(item0)], "main_wave": [], "mainline": []},

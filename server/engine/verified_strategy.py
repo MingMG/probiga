@@ -1,20 +1,23 @@
 # -*- coding: utf-8 -*-
-"""Adaptive multi-track A-share stock & ETF engine (version ``adaptive-v2-20261229``).
+"""Asymmetric-Payoff S4 A-share stock & ETF engine (version ``asymmetric-s4-20261230``).
 
-Unifies the ONLY OOS-validated selection tracks (zero freeloaders; 70% stock + 30% ETF base):
-  - 冰点承接 (70% stock wallet, max 4 slots): continuous 2-day panic flush (today <22%, prev <45%,
+Unifies the OOS-validated selection tracks on a 50,000 RMB real-lot discipline (70% stock + 30% ETF):
+  - 冰点承接 (70% stock wallet, max 3 slots): continuous 2-day panic flush (today <22%, prev <45%,
     prior leaders <35%) blocking Day-1 waterfalls; mainboard 00/60 with 5-day main-capital inflow.
-  - 国内主线趋势 (70% stock wallet, max 4 slots): active mainline industry (≥4 liquid 20亿+ trend
+  - 国内主线趋势 (70% stock wallet, max 3 slots): active mainline industry (≥4 liquid 20亿+ trend
     cores OR 3-day median ≥+2% with ≥3 limit-ups), mainboard 00/60 with 5-day main-capital inflow;
     confirmed at 09:26 only when broad market red-open ≥50%.
   - 里应外合 (08:30 premarket boost): strong 3-day A-share industry + overseas proxy up ≥1.8%.
 
-Dynamic structural exits (replaces rigid T+2 forced exit):
-  - Iron hard stop: -6.5% below entry (unconditional exit, never average down).
-  - Limit-up lock: never sell a sealed limit-up.
-  - Climax take-profit: up ≥6% intraday then ≥4.5% pullback on ≥1.8x volume -> lock profit.
-  - Day 2 split: weak (<+3% or below MA5) rotates back to cash; strong (≥+3% & above MA5) trails
-    MA5 up to 6 sessions so trend winners run while losers are cut fast.
+S4 Asymmetric Split-Runner Exits ("小亏大赚"):
+  - Tight hard stop: -5.0% below entry (unconditional exit, never average down; max ~¥583/trade on 50k).
+  - Sealed limit-up lock: never sell a sealed limit-up.
+  - First-tier partial TP (+7.5%): sell 50% (integer 100-share lots) to lock cash cushion and lift
+    remainder stop to breakeven (+0.3%; +1.0% for indivisible 100-share lots).
+  - Dead-money time cut: on Day 3 (T+3 close) if no partial taken and gain < +2.0%, rotate back to cash.
+  - Uncapped MA5 -> MA10 trailing runner (up to 25 sellable days): trail MA5 / peak -6% below +15%,
+    widen to MA10 / peak -9% once peak gain >= +15% so main-wave winners run uncapped.
+  - Account circuit breaker: hard stop new buys at >= 12% portfolio drawdown.
 """
 from __future__ import annotations
 
@@ -31,10 +34,24 @@ import pandas as pd
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
-VERIFIED_STRATEGY_VERSION = "adaptive-v2-20261229"
+VERIFIED_STRATEGY_VERSION = "asymmetric-s4-20261230"
 PLAN_SCHEMA = "probiga.adaptive-v2-plan.v1"
 FLOW_AUDIT_KEY = "_verified_flow_audit_log"
-ACCOUNT_CAPITAL_YUAN = 100_000.0
+ACCOUNT_CAPITAL_YUAN = 50_000.0
+S4_HARD_STOP_PCT = -5.0
+S4_PARTIAL_TP_PCT = 7.5
+S4_BREAKEVEN_BUFFER_PCT = 0.3
+S4_INDIVISIBLE_LOT_BE_PCT = 1.0
+S4_CLIMAX_HIGH_PCT = 7.0
+S4_CLIMAX_PULLBACK_PCT = -4.5
+S4_CLIMAX_VOL_RATIO = 1.8
+S4_TIME_CUT_HOLD_DAY = 3
+S4_TIME_CUT_MIN_GAIN_PCT = 2.0
+S4_WIDE_TRAIL_PEAK_PCT = 15.0
+S4_TRAIL_DD1_PCT = 6.0
+S4_TRAIL_DD2_PCT = 9.0
+S4_MAX_HOLD_DAYS = 26
+S4_ACCOUNT_CIRCUIT_BREAKER_DD_PCT = 12.0
 MIN_FLOW_COVERAGE = 5000
 CRASH_LOCK_RET10_PCT = -8.0
 ICEPOINT_UP_MAX_PCT = 22.0
@@ -52,7 +69,7 @@ HISTORY_SESSIONS = 65
 BENCH_ROWS_PER_INDUSTRY = 40
 RADAR_MIN_AMT5_YI = 20.0
 RADAR_MIN_CLUSTER = 4
-ETF_TREND_BUDGET_YUAN = 30_000.0
+ETF_TREND_BUDGET_YUAN = 15_000.0
 ETF_TREND_CAP_PCT = 30.0
 ETF_TREND_VOL_FLOOR = 0.03
 ETF_TREND_MAX_WEIGHT = 0.55
@@ -83,15 +100,15 @@ _DOMESTIC_CATALYST_KEYS: tuple[str, ...] = (
 )
 
 WALLETS: dict[str, dict[str, Any]] = {
-    "main": {"label": "自适应股票主仓", "cap_pct": 70.0, "slots": 4, "stop_ratio": 0.935},
+    "main": {"label": "S4小亏大赚股票主仓", "cap_pct": 70.0, "slots": 3, "stop_ratio": 0.95},
 }
 STRATEGIES: dict[str, dict[str, Any]] = {
     "icepoint": {
-        "label": "冰点承接", "wallet": "main", "max_picks": 4,
+        "label": "冰点承接", "wallet": "main", "max_picks": 3,
         "desc": "连续两日恐慌出清（避开首日急杀）后，主板逆势小涨、连续5天主力净流入的承接票",
     },
     "domestic_mainline": {
-        "label": "国内主线", "wallet": "main", "max_picks": 4,
+        "label": "国内主线", "wallet": "main", "max_picks": 3,
         "desc": "国内大资金主线抱团行业里，5日主力净流入且未追高的主板核心（需次日09:26全市场红开≥50%确认）",
     },
     "resonance": {
@@ -460,7 +477,7 @@ def compute_etf_trend_wallet(
     base: dict[str, Any] = {
         "status": "UNAVAILABLE",
         "trade_date": td,
-        "wallet_label": "稳健趋势ETF底仓（30% · 3万）",
+        "wallet_label": f"稳健趋势ETF底仓（30% · {float(budget_yuan) / 10000.0:.1f}万）",
         "cap_pct": ETF_TREND_CAP_PCT,
         "budget_yuan": round(float(budget_yuan), 0),
         "rebalance_rule": "每月首个交易日按近60日波动率微调一次目标股数，平时不动；普通A股账户可买、免印花税",
@@ -693,7 +710,8 @@ def attach_etf_real_holdings_diff(
 
     est_total = float(out.get("est_total_yuan") or 0.0)
     if held_total <= 0:
-        reb_label = "🆕 尚未建仓（3万ETF底仓当前0持仓，可随时按目标股数买入）"
+        b_wan = float(out.get("budget_yuan") or ETF_TREND_BUDGET_YUAN) / 10000.0
+        reb_label = f"🆕 尚未建仓（{b_wan:.1f}万ETF底仓当前0持仓，可随时按目标股数买入）"
         reb_active = True
     elif is_month_start:
         reb_label = (
@@ -1227,7 +1245,7 @@ def wallet_weight_pct(wallet: str) -> float:
 
 def build_operation_plan(cand: Mapping[str, Any], *, signal_date: str, buy_date: str, sell_date: str,
                          rank: int, entry_price: float | None = None) -> dict[str, Any]:
-    """Plain-language operation card for a 100k account with dynamic structural exit rules."""
+    """Plain-language S4 asymmetric operation card for a 50k real-lot account."""
     key = str(cand["strategy_key"])
     meta = STRATEGIES.get(key) or STRATEGIES["domestic_mainline"]
     wallet = str(meta["wallet"])
@@ -1242,13 +1260,16 @@ def build_operation_plan(cand: Mapping[str, Any], *, signal_date: str, buy_date:
     size_px = ref if entry_price else limit_px
     shares = int(budget // (size_px * 100.0)) * 100 if size_px > 0 else 0
     stop_px = round(ref * float(wmeta["stop_ratio"]), 2)
+    partial_tp_px = round(ref * (1.0 + S4_PARTIAL_TP_PCT / 100.0), 2)
+    be_stop_px = round(ref * (1.0 + S4_BREAKEVEN_BUFFER_PCT / 100.0), 2)
     max_loss = round(shares * (ref - stop_px), 0) if shares else 0.0
     primary = rank <= slots
     req_open_up = _f(cand.get("requires_market_open_up_pct"), 0.0) or (
         MAINLINE_MARKET_OPEN_UP_MIN_PCT if key == "domestic_mainline" else 0.0
     )
+    cap_lbl = f"{int(ACCOUNT_CAPITAL_YUAN // 10000)}万"
     if shares <= 0:
-        buy_txt = f"10万账户买一手需 {size_px * 100:.0f} 元，超过单只预算 {budget:.0f} 元，跳过换下一只"
+        buy_txt = f"{cap_lbl}账户买一手需 {size_px * 100:.0f} 元，超过单只预算 {budget:.0f} 元，跳过换下一只"
     elif req_open_up > 0 and not entry_price:
         buy_txt = (
             f"{buy_date[5:]} 09:26 看全市场红开 ≥{req_open_up:.0f}% 确认后，限价 ≤{limit_px:.2f} 买 {shares} 股"
@@ -1282,17 +1303,22 @@ def build_operation_plan(cand: Mapping[str, Any], *, signal_date: str, buy_date:
         "gap_down_floor_price": floor_px,
         "shares": shares,
         "stop_price": stop_px,
+        "partial_tp_price": partial_tp_px,
+        "breakeven_stop_price": be_stop_px,
+        "account_circuit_breaker_dd_pct": S4_ACCOUNT_CIRCUIT_BREAKER_DD_PCT,
         "max_loss_yuan": max_loss,
         "requires_market_open_up_pct": req_open_up if req_open_up > 0 else None,
         "buy_instruction": buy_txt,
         "sell_instruction": (
-            "动态结构止盈：T+2 收盘盈利≥+3%且站稳5日线（或封涨停）→ 沿5日线锁仓拿主升（最长6日，高位放量冲高回落提前兑现）；"
-            "T+2 若未走强直接换回现金"
+            f"S4小亏大赚分批拿主升：涨到 +{S4_PARTIAL_TP_PCT:.1f}%（约 {partial_tp_px:.2f}）先卖一半锁利，"
+            f"余仓止损上移至保本({be_stop_px:.2f})；未达标且第3日(T+3)收盘浮盈<+2%果断换出；"
+            "封涨停锁仓不卖飞；余仓沿5日线跟踪，浮盈≥+15%放宽至10日线（最长25天）"
         ),
         "stop_instruction": (
-            f"铁底线硬止损 {stop_px:.2f}（-6.5%）：跌破无条件出局，绝不补仓死扛"
+            f"铁底线硬止损 {stop_px:.2f}（{S4_HARD_STOP_PCT:.1f}%）：{cap_lbl}账户单笔最多亏约 {int(round(max_loss))} 元，"
+            "跌破无条件出局，绝不补仓死扛"
         ),
-        "hold_rule": "动态持股 2–6 天：强趋势沿5日线拿大肉，弱势 T+2 果断换出",
+        "hold_rule": "S4分批持股：T+3不涨<+2%早切，赚+7.5%先卖一半提保本，余仓沿MA5→MA10拿主升（最长25天）",
         "gap_rule": f"开盘低于 {floor_px:.2f}（低开超3.5%）或高开≥+4% 均不追",
     }
 
@@ -1349,7 +1375,7 @@ def decision_summary(*, status: str, counts: Mapping[str, int], plan_reasons: Se
         "status": "TRADE",
         "light": "GREEN",
         "regime_label": f"{' + '.join(active_labels)}开放" if active_labels else "主仓开放",
-        "headline": f"🟢 可做：{' + '.join(parts)}（自适应股票主仓≤70% · 另配30% ETF底仓）",
+        "headline": f"🟢 可做：{' + '.join(parts)}（S4小亏大赚股票主仓≤70%·3.5万/3槽 ＋ 30% ETF底仓1.5万）",
         "reasons": reasons,
     }
 

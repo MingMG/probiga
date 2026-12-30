@@ -74,11 +74,26 @@ def test_ths_member_sync_returns_hashed_partial_when_deadline_exceeded(monkeypat
 
 
 def test_holding_risk_discipline_rules_and_daily_dedup(monkeypatch):
-    # Pure rule checks
+    # Pure rule checks (S4: -5.0% tight hard stop + +7.5% partial TP unsealed)
     hard = evaluate_holding_risk_discipline_rules(
         stock_code="300115", stock_name="长盈精密", price=25.70, cost_price=28.08, change_pct=-2.1, ma10=26.9,
     )
     assert [h["rule"] for h in hard] == ["HARD_STOP"]
+
+    hard_5 = evaluate_holding_risk_discipline_rules(
+        stock_code="300996", stock_name="普联软件", price=10.96, cost_price=11.56, change_pct=-2.5, ma10=11.2,
+    )
+    assert [h["rule"] for h in hard_5] == ["HARD_STOP"]
+
+    partial_tp = evaluate_holding_risk_discipline_rules(
+        stock_code="600843", stock_name="上工申贝", price=7.74, cost_price=7.16, change_pct=3.5, high=7.80, ma5=7.30,
+    )
+    assert [h["rule"] for h in partial_tp] == ["PARTIAL_TP_75"]
+
+    sealed_zt = evaluate_holding_risk_discipline_rules(
+        stock_code="600843", stock_name="上工申贝", price=7.88, cost_price=7.16, change_pct=10.0, high=7.88, ma5=7.30,
+    )
+    assert all(h["rule"] != "PARTIAL_TP_75" for h in sealed_zt)
 
     stall = evaluate_holding_risk_discipline_rules(
         stock_code="600843", stock_name="上工申贝", price=7.60, cost_price=7.16, change_pct=1.6, vol_ratio=2.6,
@@ -207,8 +222,8 @@ def test_etf_real_holdings_diff_and_non_breaking_tri_wallet_nav():
         {"trade_date": "2026-12-25", "nav": 1.02, "strategy_version": VERIFIED_STRATEGY_VERSION},
         {"trade_date": "2026-12-28", "nav": 1.02, "strategy_version": VERIFIED_STRATEGY_VERSION},
     ]
-    state["cash"] = 102000.0
-    state["etf_paper_track"] = {"initial_capital": 30000.0, "total_equity": 30300.0, "nav": 1.01, "last_trade_date": "2026-12-28"}
+    state["cash"] = 51000.0
+    state["etf_paper_track"] = {"initial_capital": 15000.0, "total_equity": 15150.0, "nav": 1.01, "last_trade_date": "2026-12-28"}
     summary = _summarize_unified_paper_state(state)
     assert summary["verified_validation_days"] == 2
     assert summary["nav"] == 1.02

@@ -319,21 +319,25 @@ def _deterministic_brief(ctx: Mapping[str, Any]) -> str:
 
     if cands:
         names = "、".join(f"{c.get('name')}({c.get('ind') or ''})" for c in cands[:4])
-        line2 = f"【机会与节奏】主候选池已锁定 {names}；遵循“不追高开≥4%或日内≥7%、强趋势沿5日线拿、弱势 T+2 换出”节奏。"
+        line2 = f"【机会与节奏】主候选池已锁定 {names}；遵循“5万3槽、不追高开≥4%或日内≥7%、赚+7.5%卖一半提保本、T+3<+2%早切”节奏。"
     else:
-        line2 = "【机会与节奏】当前无达标高胜率开仓标的，管住手保留现金等待冰点或主线 09:26 放量确认，30% ETF 底仓继续稳健运行。"
+        line2 = "【机会与节奏】当前无达标高胜率开仓标的，管住手保留现金等待冰点或主线 09:26 放量确认，30% ETF 底仓（1.5万）继续稳健运行。"
 
     if holds:
         h_parts = []
         for h in holds[:3]:
             pnl = float(h.get("pnl") or 0.0)
-            act = "破红线优先减仓止损、绝不补仓" if pnl <= -6.5 else ("浮盈守5日线锁仓" if pnl >= 2.0 else "紧盯5/10日线承接")
+            act = (
+                "破-5%红线优先减仓止损、绝不补仓"
+                if pnl <= -5.0
+                else ("达+7.5%先卖一半提保本、余仓沿MA5/MA10拿主升" if pnl >= 7.5 else ("浮盈守5日线锁仓" if pnl >= 2.0 else "紧盯5/10日线承接"))
+            )
             h_parts.append(f"{h.get('name')}({pnl:+.1f}%，{act})")
         line3 = "【持仓处理】" + "；".join(h_parts) + "。"
     else:
         line3 = "【持仓处理】当前无实盘个股持仓，轻装等待确定性买点即可。"
 
-    line4 = "【风控红线】单票硬止损 -6.5% 绝不手软、严禁浮亏补仓摊平，且不追已经涨停或日内大涨 ≥7% 的情绪高潮票。"
+    line4 = "【风控红线】单票硬止损 -5.0% 绝不手软（总账户回撤≥12%硬熔断停手）、严禁浮亏补仓摊平，且不追已经涨停或日内大涨 ≥7% 的情绪高潮票。"
     return "\n".join((line1, line2, line3, line4))
 
 
