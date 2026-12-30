@@ -631,6 +631,20 @@ def test_current_request_does_not_use_legacy_cache_or_trigger_collection(market_
     assert error.value.status_code == 503
 
 
+def test_post_close_non_posix_board_reads_historical_db_directly(monkeypatch):
+    class PostCloseClock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return cls(2026, 11, 6, 16, 0, tzinfo=tz)
+
+    monkeypatch.setattr(market_home, "datetime", PostCloseClock)
+    monkeypatch.setattr(market_home.os, "name", "nt")
+    monkeypatch.setattr(market_home.dashboard_store, "board", lambda *_, **__: None)
+    monkeypatch.setattr(market_home, "_historical_board", lambda d: {"date": d, "status": "available"})
+    monkeypatch.setattr(market_home, "_attach_limit_ladder_members", lambda *_, **__: None)
+    assert market_home.market_board(DAY_TEXT) == {"date": DAY_TEXT, "status": "available"}
+
+
 def test_live_snapshot_that_expires_during_reads_is_withheld(market_db, monkeypatch):
     elapsed = 0
 

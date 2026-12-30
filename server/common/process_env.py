@@ -98,6 +98,8 @@ def build_child_env(
 
     env.setdefault("PYTHONIOENCODING", "utf-8")
     env.setdefault("PYTHONUTF8", "1")
+    # Never write __pycache__/*.pyc into pinned release checkouts (triggers health 503 shadow guard).
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
 
     # The exact-main Windows QMT edge is a provider runtime, not an adata
     # consumer, and cannot access the Linux-only sealed adata release path.
