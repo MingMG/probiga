@@ -54,7 +54,7 @@ def test_auction_light_rules():
 def test_backtest_scorecard_2y_contains_verified_and_retired():
     rows = BACKTEST_SCORECARD_2Y["rows"]
     keys = {r["key"] for r in rows}
-    assert {"asymmetric_s4_verified", "retired_raw_pb", "benchmark_eq_a"} <= keys
+    assert {"planb_max2_5w_verified", "retired_raw_pb", "benchmark_eq_a"} <= keys
     assert BACKTEST_SCORECARD_2Y["trading_days"] >= 240
 
 

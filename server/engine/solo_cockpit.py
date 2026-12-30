@@ -91,24 +91,24 @@ def invalidate_solo_cockpit_cache(engine=None) -> None:
             _LOG.debug("solo_cockpit db cache invalidate skipped: %s", exc)
 
 
-# Verified S4 Asymmetric-Payoff 50k Scorecard (strict T+1 open real-lot buy, 0.20% cost, 1m audited)
+# Verified Plan B 50k Pure-Stock Max-2 Scorecard (strict T+1 open real-lot buy, 0.20% base / 0.35% stress)
 BACKTEST_SCORECARD_2Y: dict[str, Any] = {
     "period": "2025-12-01 ~ 2026-12-29",
     "trading_days": 266,
-    "cost_model": "5万账户严格 T+1 开盘实盘整手买入（3槽·高开≥4%或低开<-3.5%放弃；国内主线需09:26红开≥50%）· S4小亏大赚离场（-5%硬止损 / +7.5%卖一半提保本 / T+3<+2%早切 / MA5→MA10拿主升）· 双边扣 0.20% 费用",
+    "cost_model": "5万纯股极简最多2只（零ETF冗余）：S4主力优先（≤50%·2.5万·主线09:26红开50%~85%防高潮低走·-5%硬止损/+7.5%卖一半提保本/MA5→MA10）+ 驯化强龙头补1槽（强市≤30%/弱市12%·跌停≥50熔断·+4.5%快盈/封板锁仓/T+3清）· 双边扣0.20%（0.35%压测仍+104.3%）",
     "rows": [
         {
-            "key": "asymmetric_s4_verified",
-            "name": "S4 稳健小亏大赚引擎（5万口径 · 70%股票3槽3.5万 + 30%稳健ETF底仓1.5万）",
-            "win_rate": "53.1% · 盈亏比 1.69:1",
-            "avg_ret": "盈利因子 2.03 · 单笔亏损≤-5%",
-            "is_2025": "7年(20-26) 4.10x",
-            "oos_2026": "5万13月 +42.4%",
-            "cum_2y": "卡玛 5.03（单票大亏率2.7%）",
-            "max_dd": "-7.64%（总账户-12%熔断）",
+            "key": "planb_max2_5w_verified",
+            "name": "Plan B 5万纯股极简最多2只（S4主力≤50%优先 + 驯化强龙头补1槽≤30%/弱12% · 零ETF）",
+            "win_rate": "53.1% · 金额盈亏比 1.55:1",
+            "avg_ret": "盈利因子 1.76 · 空仓率 3.8%(最长5天)",
+            "is_2025": "H1 +30.0% / H2 +63.0%",
+            "oos_2026": "5万13月 +120.5%",
+            "cum_2y": "卡玛 7.08（0.35%压测+104.3%）",
+            "max_dd": "-15.1%（总账户-12%熔断）",
             "status": f"当前唯一实盘规则 · {VERIFIED_STRATEGY_VERSION}",
             "tone": "safe",
-            "note": "含1分钟真实K线实证复核、首日暴杀防护、09:26红开确认、同行业≤2只、-5%紧止损与+7.5%卖一半提保本",
+            "note": "5万真实整手实盘账本实测：不买多余ETF、同时最多只盯2只票，兼顾高频参与感与小亏大赚盈亏比",
         },
         {
             "key": "retired_raw_pb",
@@ -315,7 +315,11 @@ def evaluate_auction_light(
     is_same_day_live: bool,
     verified: bool = False,
     requires_market_open_up_pct: float | None = None,
+    max_market_open_up_pct: float | None = None,
     market_open_up_pct: float | None = None,
+    gap_up_skip_pct: float | None = None,
+    gap_down_skip_pct: float | None = None,
+    is_20cm: bool = False,
 ) -> dict[str, str]:
     """Compute 09:26 auction / intraday traffic light for a candidate."""
     if not is_same_day_live or not live_open or prev_close <= 0:
@@ -324,13 +328,21 @@ def evaluate_auction_light(
     if verified:
         if requires_market_open_up_pct and market_open_up_pct is None:
             return {"code": "STANDBY", "label": "⚪ 待09:26全市场红开确认", "tone": "neutral"}
-        from server.engine.verified_strategy import auction_gate as verified_auction_gate
+        from server.engine.verified_strategy import (
+            GAP_DOWN_SKIP_PCT,
+            GAP_UP_SKIP_PCT,
+            auction_gate as verified_auction_gate,
+        )
 
+        lim_gap = 19.7 if is_20cm else 9.7
         st, note = verified_auction_gate(
             gap,
-            at_limit=gap >= 9.7,
+            at_limit=gap >= lim_gap,
             requires_market_open_up_pct=requires_market_open_up_pct,
+            max_market_open_up_pct=max_market_open_up_pct,
             market_open_up_pct=market_open_up_pct,
+            gap_up_skip_pct=float(gap_up_skip_pct) if gap_up_skip_pct is not None else GAP_UP_SKIP_PCT,
+            gap_down_skip_pct=float(gap_down_skip_pct) if gap_down_skip_pct is not None else GAP_DOWN_SKIP_PCT,
         )
         if st == "EXECUTABLE":
             return {"code": "GREEN", "label": note, "tone": "safe"}
@@ -1004,20 +1016,29 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
         snap_same = str(sn.get("snap_date") or "")[:10] > td
         lo = _safe_float(sn.get("snap_open"))
         vp_it = item.get("verified_plan") if isinstance(item.get("verified_plan"), dict) else {}
+        sk_it = str(vp_it.get("strategy_key") or item.get("strategy_key") or "")
         req_open_up = _safe_float(vp_it.get("requires_market_open_up_pct"))
-        if req_open_up is None and str(vp_it.get("strategy_key") or item.get("strategy_key") or "") == "domestic_mainline":
+        max_open_up = _safe_float(vp_it.get("max_market_open_up_pct"))
+        if req_open_up is None and sk_it == "domestic_mainline":
             req_open_up = 50.0
+        if max_open_up is None and sk_it == "domestic_mainline":
+            max_open_up = 85.0
         mkt_open_up = pool.get("market_open_up_pct")
         if mkt_open_up is None and isinstance(pool.get("auction_summary"), dict):
             mkt_open_up = (pool.get("auction_summary") or {}).get("market_open_up_pct")
         if mkt_open_up is None:
             mkt_open_up = pool.get("auction_market_open_up_pct")
+        sc_it = str(item.get("stock_code") or "").zfill(6)
         lt = evaluate_auction_light(
             track=track, prev_close=cls,
             live_open=lo, live_price=_safe_float(sn.get("snap_price")),
             is_same_day_live=snap_same, verified=ver_mode,
             requires_market_open_up_pct=req_open_up,
+            max_market_open_up_pct=max_open_up,
             market_open_up_pct=_safe_float(mkt_open_up),
+            gap_up_skip_pct=_safe_float(vp_it.get("gap_up_skip_pct")),
+            gap_down_skip_pct=_safe_float(vp_it.get("gap_down_skip_pct")),
+            is_20cm=bool(vp_it.get("is_20cm")) or sc_it.startswith(("30", "68")),
         )
         if snap_same and lo:
             lt = {**lt, "live_open": lo}

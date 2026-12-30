@@ -287,11 +287,12 @@ def refresh_premarket_recommend_pool(
         existing_codes.add(sc)
         added_cands.append(c)
 
-    # 3. Recompute final per-strategy counts, decision summary, and 100k operation plans
+    # 3. Recompute final per-strategy counts, decision summary, and 50k Plan B operation plans
     counts = {
         "icepoint": sum(1 for x in kept_raw if x.get("strategy_key") == "icepoint"),
         "domestic_mainline": sum(1 for x in kept_raw if x.get("strategy_key") == "domestic_mainline"),
         "resonance": len(added_cands),
+        "tamed_leader": sum(1 for x in kept_raw if x.get("strategy_key") == "tamed_leader"),
     }
     decision = decision_summary(
         status="READY",
@@ -300,37 +301,49 @@ def refresh_premarket_recommend_pool(
         overseas_note=str(overseas.get("note") or ""),
         crash_lock=bool((plan.get("market") or {}).get("crash_lock")),
     )
-    policy = verified_action_policy(counts, decision)
+    from server.engine.verified_strategy import TAMED_LEADER_MAX_WEIGHT_PCT as _TL_MAX_W
+    tl_cap_pm = float((plan.get("market") or {}).get("tamed_leader_weight_pct") or _TL_MAX_W)
+    policy = verified_action_policy(counts, decision, tamed_leader_cap_pct=tl_cap_pm)
 
-    # Re-rank kept items cleanly per wallet so primary/backup ranks stay contiguous after exclusions
+    # Re-rank kept S4 items -> added resonance -> kept tamed_leader so S4 always gets slot priority
+    kept_s4 = [x for x in kept_raw if x.get("strategy_key") != "tamed_leader"]
+    kept_tl = [x for x in kept_raw if x.get("strategy_key") == "tamed_leader"]
     final_items: list[dict[str, Any]] = []
     wallet_rank = {"main": 0}
-    for item in kept_raw:
-        vp0 = dict(item.get("verified_plan") or {})
-        w_key = str(vp0.get("wallet") or item.get("wallet") or "main")
-        wallet_rank[w_key] = wallet_rank.get(w_key, 0) + 1
-        if vp0.get("strategy_key"):
-            new_vp = build_operation_plan(
-                {
-                    "strategy_key": vp0["strategy_key"],
-                    "close": vp0.get("signal_close") or item.get("close"),
-                    "requires_market_open_up_pct": vp0.get("requires_market_open_up_pct"),
-                },
-                signal_date=prev_td,
-                buy_date=buy_d,
-                sell_date=sell_d,
-                rank=wallet_rank[w_key],
-            )
-            item["verified_plan"] = new_vp
-            item["stop_price"] = new_vp["stop_price"]
-            item["stop_loss_price"] = new_vp["stop_price"]
-            item["hard_stop_price"] = new_vp["stop_price"]
-            item["entry_rule"] = new_vp["buy_instruction"]
-        item["action_level"] = policy["action_level"]
-        item["action_label"] = policy["action_label"]
-        item["position_cap_pct"] = policy["position_cap_pct"]
-        item["single_stock_cap_pct"] = policy["single_stock_cap_pct"]
-        final_items.append(item)
+
+    def _rerank_kept(item_list: list[dict[str, Any]]) -> None:
+        for item in item_list:
+            vp0 = dict(item.get("verified_plan") or {})
+            w_key = str(vp0.get("wallet") or item.get("wallet") or "main")
+            wallet_rank[w_key] = wallet_rank.get(w_key, 0) + 1
+            if vp0.get("strategy_key"):
+                new_vp = build_operation_plan(
+                    {
+                        "stock_code": item.get("stock_code"),
+                        "strategy_key": vp0["strategy_key"],
+                        "close": vp0.get("signal_close") or item.get("close"),
+                        "requires_market_open_up_pct": vp0.get("requires_market_open_up_pct"),
+                        "max_market_open_up_pct": vp0.get("max_market_open_up_pct"),
+                        "slot_weight_pct": vp0.get("slot_weight_pct") or vp0.get("weight_pct"),
+                        "is_20cm": vp0.get("is_20cm"),
+                    },
+                    signal_date=prev_td,
+                    buy_date=buy_d,
+                    sell_date=sell_d,
+                    rank=wallet_rank[w_key],
+                )
+                item["verified_plan"] = new_vp
+                item["stop_price"] = new_vp["stop_price"]
+                item["stop_loss_price"] = new_vp["stop_price"]
+                item["hard_stop_price"] = new_vp["stop_price"]
+                item["entry_rule"] = new_vp["buy_instruction"]
+            item["action_level"] = policy["action_level"]
+            item["action_label"] = policy["action_label"]
+            item["position_cap_pct"] = policy["position_cap_pct"]
+            item["single_stock_cap_pct"] = policy["single_stock_cap_pct"]
+            final_items.append(item)
+
+    _rerank_kept(kept_s4)
 
     added_items: list[dict[str, Any]] = []
     for c in added_cands:
@@ -341,6 +354,8 @@ def refresh_premarket_recommend_pool(
         it["premarket_reasons"] = [str(c.get("resonance_evidence") or "08:30 里应外合共振")]
         final_items.append(it)
         added_items.append(it)
+
+    _rerank_kept(kept_tl)
 
     lanes_out: dict[str, list[dict[str, Any]]] = {k: [] for k in LANE_ORDER}
     for it in final_items:

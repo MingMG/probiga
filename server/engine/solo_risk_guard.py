@@ -451,7 +451,7 @@ def _default_unified_paper_state() -> dict[str, Any]:
         "schema": "probiga.unified-four-lane-paper-ledger.v1",
         "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
         "mode": "SIMULATION_ONLY",
-        "label": f"S4小亏大赚5万自动模拟盘（SIMULATION_ONLY · {VERIFIED_STRATEGY_VERSION}）",
+        "label": f"Plan B 5万纯股最多2只自动模拟盘（SIMULATION_ONLY · {VERIFIED_STRATEGY_VERSION}）",
         "automatic_real_order_submission": False,
         "real_order_authority": False,
         "initial_capital": UNIFIED_PAPER_INITIAL_CASH,
@@ -511,26 +511,40 @@ def _summarize_unified_paper_state(state: dict[str, Any]) -> dict[str, Any]:
     etf_nav = float(etf_track.get("nav") or 1.0)
     etf_ret = round((etf_nav - 1.0) * 100.0, 2)
     etf_eq = float(etf_track.get("total_equity") or round(etf_init * etf_nav, 2))
-    comb_nav = round(0.7 * nav + 0.3 * etf_nav, 4)
-    comb_ret = round((comb_nav - 1.0) * 100.0, 2)
+    etf_enabled = bool(etf_init > 0.0 and etf_track.get("last_trade_date"))
+    if etf_enabled:
+        etf_w_pct = int(round(etf_init / ACCOUNT_CAPITAL_YUAN * 100.0)) if ACCOUNT_CAPITAL_YUAN > 0 else 30
+        stk_w_pct = max(0, 100 - etf_w_pct)
+        comb_nav = round((stk_w_pct / 100.0) * nav + (etf_w_pct / 100.0) * etf_nav, 4)
+        comb_ret = round((comb_nav - 1.0) * 100.0, 2)
+        tri_label = (
+            f"5万股{stk_w_pct}+ETF{etf_w_pct} 合成净值 {comb_nav:.4f} ({comb_ret:+.2f}%)｜"
+            f"股票 {nav:.4f} ＋ 稳健ETF {etf_nav:.4f}"
+        )
+    else:
+        stk_w_pct = 100
+        etf_w_pct = 0
+        comb_nav = nav
+        comb_ret = round((nav - 1.0) * 100.0, 2)
+        tri_label = (
+            f"5万纯股极简最多2只 净值 {comb_nav:.4f} ({comb_ret:+.2f}%)｜"
+            f"S4主力≤50%优先 + 驯化强龙头补位≤30%(弱12%)"
+        )
     tri_wallet_summary = {
-        "stock_weight_pct": 70,
-        "etf_weight_pct": 30,
+        "stock_weight_pct": stk_w_pct,
+        "etf_weight_pct": etf_w_pct,
         "stock_nav": nav,
         "stock_cum_return_pct": round((nav - 1.0) * 100.0, 2),
         "etf_nav": round(etf_nav, 4),
         "etf_cum_return_pct": etf_ret,
         "etf_total_equity": round(etf_eq, 2),
         "etf_last_rebalance_month": str(etf_track.get("last_rebalance_month") or ""),
-        "etf_active": bool(etf_track.get("last_trade_date")),
+        "etf_active": etf_enabled,
         "combined_nav": comb_nav,
         "combined_cum_return_pct": comb_ret,
         "combined_equity_yuan": round(ACCOUNT_CAPITAL_YUAN * comb_nav, 2),
         "combined_equity_5w": round(ACCOUNT_CAPITAL_YUAN * comb_nav, 2),
-        "label": (
-            f"5万股70+ETF30 合成净值 {comb_nav:.4f} ({comb_ret:+.2f}%)｜"
-            f"70%S4股票 {nav:.4f} ＋ 30%稳健ETF {etf_nav:.4f}"
-        ),
+        "label": tri_label,
     }
     return {
         "schema": str(state.get("schema") or "probiga.unified-four-lane-paper-ledger.v1"),
@@ -539,8 +553,8 @@ def _summarize_unified_paper_state(state: dict[str, Any]) -> dict[str, Any]:
         "verified_validation_target_days": 20,
         "verified_validation_label": f"模拟盘实盘前检验进度：{v_days}/20 个交易日（版本 {VERIFIED_STRATEGY_VERSION}）",
         "mode": "SIMULATION_ONLY",
-        "label": f"S4小亏大赚5万自动模拟盘（SIMULATION_ONLY · {VERIFIED_STRATEGY_VERSION}）",
-        "entry_timing_rule": "09:26 开盘价买入（5万3槽·高开≥4%或低开<-3.5%跳过；国内主线需红开≥50%）· S4小亏大赚离场（-5%硬止损 / +7.5%卖一半提保本 / T+3<+2%早切 / 封板锁仓 / MA5→MA10拿主升）",
+        "label": f"Plan B 5万纯股最多2只自动模拟盘（SIMULATION_ONLY · {VERIFIED_STRATEGY_VERSION}）",
+        "entry_timing_rule": "09:26 开盘价买入（5万最多2只 · S4主力≤50%优先，主线需红开50%~85%；驯化强龙头补1槽≤30%/弱市12%）· S4(-5%止损/+7.5%半仓提保本/MA5→MA10) / 龙头(-8~-11%止损/+4.5%快盈/封板锁仓/T+3收盘清)",
         "automatic_real_order_submission": False,
         "real_order_authority": False,
         "active": bool(state.get("last_trade_date")),
@@ -661,6 +675,9 @@ def sync_unified_paper_ledger(
             S4_TRAIL_DD1_PCT,
             S4_TRAIL_DD2_PCT,
             S4_WIDE_TRAIL_PEAK_PCT,
+            TAMED_LEADER_MAX_HOLD_DAYS,
+            TAMED_LEADER_MAX_WEIGHT_PCT,
+            TAMED_LEADER_QUICK_TP_PCT,
             VERIFIED_STRATEGY_VERSION,
             WALLETS,
         )
@@ -801,10 +818,13 @@ def sync_unified_paper_ledger(
             shares = int(pos.get("shares") or 0)
             cls_pnl = ((bar["close"] / entry_px) - 1.0) * 100.0 if entry_px > 0 else 0.0
             if is_verified_pos:
-                # S4 Asymmetric Split-Runner Exit (asymmetric-s4-20261230):
-                # Day 1 T+1 lock; Day 2+ tight -5% hard stop (or BE stop after partial), sealed ZT lock,
-                # +7.5% sell-half + raise stop to breakeven (+0.3%; +1% for 100sh), climax blowoff exit,
-                # Day 3 dead-money time cut (<+2%), uncapped MA5 -> MA10 (>=+15% peak) trail up to 25 sellable days.
+                # Plan B dual-profile verified exit:
+                #  - au_quick (tamed_leader): -8%/-11% stop, sealed ZT lock, intraday +4.5% QUICK_TP, Day 3 close exit.
+                #  - asymmetric_split (S4): -5% hard stop, sealed ZT lock, +7.5% sell-half + BE, Day 3 <+2% cut, MA5->MA10.
+                is_au_quick = (
+                    str(pos.get("exit_profile") or "") == "au_quick"
+                    or str(pos.get("strategy_key") or "") == "tamed_leader"
+                )
                 half_fee = UNIFIED_PAPER_FRICTION_PCT / 2.0 / 100.0
                 init_shares = int(pos.get("initial_shares") or shares)
                 init_cost = float(
@@ -828,7 +848,10 @@ def sync_unified_paper_ledger(
                     pos["peak_price"] = round(peak_px, 4)
                     pos["peak_pnl_pct"] = round(peak_pnl, 2)
                     pos["unrealized_pnl_pct"] = round(cls_pnl, 2)
-                    pos["last_diagnosis"] = f"买入第1天(T+1锁仓) · 硬止损 {stop_px:.2f} (-5%) · 达+7.5%卖一半提保本"
+                    if is_au_quick:
+                        pos["last_diagnosis"] = f"驯化龙头第1天(T+1锁仓) · 硬止损 {stop_px:.2f} · 次日冲+{TAMED_LEADER_QUICK_TP_PCT:.1f}%落袋/封板锁仓"
+                    else:
+                        pos["last_diagnosis"] = f"买入第1天(T+1锁仓) · 硬止损 {stop_px:.2f} (-5%) · 达+7.5%卖一半提保本"
                     remaining_open.append(pos)
                     continue
                 hold_days = max(2, int(pos.get("holding_days") or 1) + (1 if last_mark < td else 0))
@@ -860,6 +883,15 @@ def sync_unified_paper_ledger(
                         exit_px = min(op_v, stop_px) if (lo_v <= stop_px and op_v > 0) else cl_v
                     elif is_limit_up_sealed:
                         exit_reason = ""  # Sealed limit-up: lock & ride main wave!
+                    elif is_au_quick:
+                        # Tamed Leader au_quick exit: intraday +4.5% quick TP or Day 3 (T+3) close time exit
+                        qtp_px = round(entry_px * (1.0 + TAMED_LEADER_QUICK_TP_PCT / 100.0), 4) if entry_px > 0 else 0.0
+                        if qtp_px > 0 and hi_v >= qtp_px:
+                            exit_reason = "QUICK_TP"
+                            exit_px = max(op_v, qtp_px) if op_v > 0 else qtp_px
+                        elif hold_days >= TAMED_LEADER_MAX_HOLD_DAYS:
+                            exit_reason = "QUICK_TIME_EXIT"
+                            exit_px = cl_v
                     else:
                         # 2. Climax blowoff (high >= +7%, pullback <= -4.5%, vol >= 1.8x)
                         is_climax = (
@@ -982,6 +1014,8 @@ def sync_unified_paper_ledger(
                     pos["last_diagnosis"] = "今日一字跌停无法卖出 · 顺延至次日"
                 elif is_limit_up_sealed:
                     pos["last_diagnosis"] = f"涨停封板锁仓({cls_pnl:+.1f}%) · 绝不卖飞，次日看承接"
+                elif is_au_quick:
+                    pos["last_diagnosis"] = f"驯化龙头持仓({cls_pnl:+.1f}%) · 硬止损 {stop_px:.2f} · 冲+{TAMED_LEADER_QUICK_TP_PCT:.1f}%落袋/T+3收盘清(第{hold_days}天)"
                 elif partial_taken:
                     trail_tag = f"10日线({ma10_v:.2f})" if peak_pnl >= S4_WIDE_TRAIL_PEAK_PCT else f"5日线({ma5_v:.2f})"
                     pos["last_diagnosis"] = f"已半仓锁利(+7.5%) · 止损已提保本({stop_px:.2f}) · 余仓沿{trail_tag}拿主升(第{hold_days}天)"
@@ -1120,10 +1154,22 @@ def sync_unified_paper_ledger(
                         if str((it.get("verified_plan") or {}).get("wallet") or it.get("wallet") or "") == w_key
                         and str(it.get("auction_status") or "").upper() == "EXECUTABLE"
                     ]
-                    slot_budget = total_eq_now * (float(w_meta["cap_pct"]) / w_slots / 100.0)
+                    # Plan B priority: S4 tracks (icepoint/domestic_mainline/resonance) always fill first;
+                    # tamed_leader fills AT MOST 1 slot ONLY if total open slots < 2.
+                    w_cands.sort(key=lambda x: (1 if str((x.get("verified_plan") or {}).get("strategy_key") or x.get("strategy_key") or "") == "tamed_leader" else 0))
+                    tl_open_cnt = sum(
+                        1 for p in w_open
+                        if str(p.get("strategy_key") or "") == "tamed_leader" or str(p.get("exit_profile") or "") == "au_quick"
+                    )
+                    default_slot_weight_pct = float(w_meta["cap_pct"]) / max(1, w_slots)
                     for it in w_cands:
                         if w_cnt >= w_slots:
                             break
+                        vp = dict(it.get("verified_plan") or {})
+                        strat_k = str(vp.get("strategy_key") or it.get("strategy_key") or "")
+                        is_tl = strat_k == "tamed_leader" or str(vp.get("exit_profile") or "") == "au_quick"
+                        if is_tl and tl_open_cnt >= 1:
+                            continue
                         code = str(it.get("stock_code") or "").zfill(6)
                         ind = str(it.get("industry") or "")
                         if not code or code in held_set:
@@ -1133,6 +1179,13 @@ def sync_unified_paper_ledger(
                         px = float(it.get("auction_open") or it.get("live_price") or 0.0)
                         if px <= 0:
                             continue
+                        item_weight_pct = float(
+                            vp.get("max_slot_weight_pct")
+                            or vp.get("slot_weight_pct")
+                            or vp.get("weight_pct")
+                            or (TAMED_LEADER_MAX_WEIGHT_PCT if is_tl else default_slot_weight_pct)
+                        )
+                        slot_budget = total_eq_now * (item_weight_pct / 100.0)
                         avail_w = min(cash / (1.0 + half_fee), max(0.0, w_cap_yuan - w_used_yuan))
                         if ext_brake_active:
                             avail_total = max(0.0, max_invested_yuan - cur_invested_yuan)
@@ -1146,12 +1199,15 @@ def sync_unified_paper_ledger(
                         cost_with_fee = round(gross_cost * (1.0 + half_fee), 2)
                         if cost_with_fee > cash:
                             continue
-                        vp = dict(it.get("verified_plan") or {})
-                        stop_px = round(px * float(w_meta["stop_ratio"]), 4)
+                        stop_ratio_i = float(vp.get("stop_ratio") or float(w_meta["stop_ratio"]))
+                        stop_px = round(px * stop_ratio_i, 4)
+                        tp_pct_i = TAMED_LEADER_QUICK_TP_PCT if is_tl else S4_PARTIAL_TP_PCT
                         cash = round(cash - cost_with_fee, 2)
                         w_used_yuan += gross_cost
                         cur_invested_yuan += gross_cost
                         w_cnt += 1
+                        if is_tl:
+                            tl_open_cnt += 1
                         if ind:
                             w_ind_used[ind] = w_ind_used.get(ind, 0) + 1
                         held_set.add(code)
@@ -1163,8 +1219,9 @@ def sync_unified_paper_ledger(
                             "lane_name": str(vp.get("strategy_label") or it.get("strategy_label") or w_meta["label"]),
                             "wallet": w_key,
                             "wallet_label": str(w_meta["label"]),
-                            "strategy_key": str(vp.get("strategy_key") or it.get("strategy_key") or ""),
+                            "strategy_key": strat_k,
                             "strategy_label": str(vp.get("strategy_label") or it.get("strategy_label") or ""),
+                            "exit_profile": "au_quick" if is_tl else "asymmetric_split",
                             "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
                             "style_bucket": "ELASTIC" if w_key == "main" else "STEADY",
                             "style_bucket_label": str(w_meta["label"]),
@@ -1184,7 +1241,7 @@ def sync_unified_paper_ledger(
                             "weight_pct": round(gross_cost / total_eq_now * 100.0, 1) if total_eq_now > 0 else 0.0,
                             "hard_stop": stop_px,
                             "stop_price": stop_px,
-                            "take_profit_1": round(px * (1.0 + S4_PARTIAL_TP_PCT / 100.0), 4),
+                            "take_profit_1": round(px * (1.0 + tp_pct_i / 100.0), 4),
                             "peak_price": round(px, 4),
                             "peak_pnl_pct": 0.0,
                             "holding_days": 1,
@@ -1372,7 +1429,7 @@ def sync_unified_paper_ledger(
             "schema": "probiga.unified-four-lane-paper-ledger.v1",
             "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
             "mode": "SIMULATION_ONLY",
-            "label": f"S4小亏大赚5万自动模拟盘（SIMULATION_ONLY · {VERIFIED_STRATEGY_VERSION}）",
+            "label": f"Plan B 5万纯股最多2只自动模拟盘（SIMULATION_ONLY · {VERIFIED_STRATEGY_VERSION}）",
             "automatic_real_order_submission": False,
             "real_order_authority": False,
             "initial_capital": init_cap,

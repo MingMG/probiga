@@ -344,7 +344,7 @@
         var walletStripHtml = (pulseObj && pulseObj.active) ? '' : (
             '<div class="lp-prob-strip" style="background:' + (mk.pool_status === 'WAITING_DATA' ? '#fffbeb' : '#f8fafc') + '">'
             + '<span style="font-weight:700;color:#0f172a">' + esc(decObj.headline || mk.headline || '自适应双核策略待更新') + '</span>'
-            + '<span style="font-size:11.5px;color:#475569">5万分配：S4小亏大赚股票主仓3.5万（最多3只·-5%紧止损/+7.5%卖一半提保本/MA5→MA10拿主升）＋ 稳健趋势ETF底仓1.5万</span>'
+            + '<span style="font-size:11.5px;color:#475569">5万纯股极简（最多2只·零ETF）：S4主力≤2.5万优先(主线09:26红开50%~85%·-5%止损/+7.5%半仓提保本) ＋ 驯化强龙头补1槽≤1.5万/弱缩6千(+4.5%快盈/T+3清)</span>'
             + (dataBarParts.length ? '<span style="font-size:11.5px;color:#475569;margin-left:auto">' + dataBarParts.join(' · ') + '</span>' : '')
             + '</div>'
         );
