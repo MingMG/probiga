@@ -2417,8 +2417,14 @@ def compute_eastmoney_mainlines(
         top15_amt_codes = {x[0] for x in amt_ranked[:top15_n]}
         total_concept_amt = sum(x[3] for x in today_list) or 1.0
 
-        # Pre-filter candidate concepts (top 35 by change_pct with positive return)
-        cand_codes = [x[0] for x in pct_ranked[:35] if x[2] > 0.5]
+        # Pre-filter candidate concepts: on weak days (median <= 0.5%), allow flat/slightly negative concepts
+        # that carry strong limit-up ladders (e.g. 网络安全 6ZT / 锂电 5ZT) instead of dropping everything to 0 mainlines.
+        weak_concept_day = bool(pct_ranked and pct_ranked[min(10, len(pct_ranked) - 1)][2] <= 0.5)
+        min_chg_thr = -0.8 if weak_concept_day else 0.5
+        cand_codes = list(dict.fromkeys(
+            [x[0] for x in pct_ranked[:35] if x[2] > min_chg_thr]
+            + ([x[0] for x in amt_ranked[:15] if x[2] > -1.0] if weak_concept_day else [])
+        ))
         if not cand_codes:
             return [], "今日无明确主线（电风扇轮动）"
 
@@ -2500,10 +2506,14 @@ def compute_eastmoney_mainlines(
         # Hard mainline criteria:
         # 1) Fund strength: top15% amount OR positive main inflow
         fund_ok = (code in top15_amt_codes) or (net_flow > 0)
-        # 2) Money-making effect: top15% gain AND (>=2 limit-ups OR >=3 strong trend stocks)
-        effect_ok = (code in top15_pct_codes) and (zt_cnt >= 2 or len(strong_members) >= 3)
-        # 3) Persistence: >=2 days in top 20% over 5d OR fresh P0/P1 catalyst OR strong ignition (>=4 ZT)
-        persist_ok = (persist_5d >= 2) or has_catalyst or (zt_cnt >= 4)
+        # 2) Money-making effect: top15% gain AND (>=2 limit-ups OR >=3 strong trend stocks),
+        #    OR on weak days a strong >=3 limit-up ladder with top15% amount/gain concentration.
+        effect_ok = (
+            ((code in top15_pct_codes) and (zt_cnt >= 2 or len(strong_members) >= 3))
+            or (weak_concept_day and zt_cnt >= 3 and (code in top15_pct_codes or code in top15_amt_codes))
+        )
+        # 3) Persistence: >=2 days in top 20% over 5d OR fresh P0/P1 catalyst OR strong ignition (>=3 ZT)
+        persist_ok = (persist_5d >= 2) or has_catalyst or (zt_cnt >= 3)
 
         if not (fund_ok and effect_ok and persist_ok):
             continue
@@ -2555,7 +2565,7 @@ def compute_eastmoney_mainlines(
         )
         confirmation_status = "CONFIRMED" if mainline_confirmed else "TENTATIVE"
         confirmation_label = "主线确立" if mainline_confirmed else "试探题材"
-        if rotation_chaos and not mainline_confirmed:
+        if rotation_chaos and not mainline_confirmed and zt_cnt < 4:
             continue
 
         amt_share = amt * 100.0 / total_concept_amt
@@ -2864,7 +2874,23 @@ def build_market_truth_snapshot(
         and td in by_date
         and by_date[td].get("schema") == SCHEMA
     ):
-        return by_date[td]
+        cached_entry = by_date[td]
+        stale_concept_msg = str(cached_entry.get("mainline_summary") or "")
+        need_concept_refresh = False
+        if not (cached_entry.get("mainlines") or []) and (
+            "当日概念数据未更新" in stale_concept_msg or "概念行情暂缺" in stale_concept_msg
+        ):
+            try:
+                with engine.connect() as conn:
+                    has_ck = conn.execute(
+                        text("SELECT 1 FROM sm_concept_east_kline WHERE trade_date = :d AND k_type = 1 LIMIT 1"),
+                        {"d": td},
+                    ).first()
+                    need_concept_refresh = bool(has_ck)
+            except Exception:
+                need_concept_refresh = False
+        if not need_concept_refresh:
+            return cached_entry
 
     prior_dates = [d for d in sorted(by_date) if d < td]
     previous_truth = by_date[prior_dates[-1]] if prior_dates else None

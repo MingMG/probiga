@@ -840,4 +840,108 @@ def test_living_pool_modal_does_not_swallow_delegated_button_clicks():
     assert 'if (btn.classList.contains(\'lp-mask\') && e.target !== btn) return;' in js
 
 
+def test_unified_market_view_and_champion_selection_coherence():
+    """Regression: market view, caps, overseas warnings, and verified Plan B selection stay 100% coherent."""
+    from server.engine.verified_strategy import (
+        TAMED_LEADER_CRASH_DT_MIN,
+        TAMED_LEADER_MIN_FLOW_RATIO_PCT,
+        VERIFIED_STRATEGY_VERSION,
+        decision_summary,
+        verified_action_policy,
+    )
+    from server.common.battle_chain_delivery import (
+        _align_truth_with_verified_pool,
+        _attach_overseas_warnings_to_pool,
+        build_cash_strategy,
+        render_battle_chain_markdown,
+    )
+
+    assert TAMED_LEADER_CRASH_DT_MIN == 45
+    assert TAMED_LEADER_MIN_FLOW_RATIO_PCT == 3.0
+
+    # 1. Single S4 mainline candidate on weak market -> YELLOW conditional light, exact 50% cap (not 100%)
+    dec = decision_summary(
+        status="READY",
+        counts={"icepoint": 0, "domestic_mainline": 1, "resonance": 0, "tamed_leader": 0},
+        plan_reasons=[
+            "国内主线候选就绪（计算机）：次日 09:26 全市场红开 50%~85% 确认转可执行",
+            "今日跌停 48 只（≥45只恐慌熔断），驯化强龙头补位暂停护盘",
+        ],
+        tamed_leader_cap_pct=12.0,
+        ew_above_ma20=False,
+    )
+    assert dec["light"] == "YELLOW"
+    assert "大盘20日线下弱市" in dec["headline"]
+    pol = verified_action_policy({"domestic_mainline": 1}, dec, tamed_leader_cap_pct=12.0)
+    assert pol["position_cap_pct"] == 50
+    assert pol["single_stock_cap_pct"] == 50.0
+
+    # Dynamic weak-market TL headline shows 6千(12%), never hardcoded 1.5万
+    dec_weak_tl = decision_summary(
+        status="READY",
+        counts={"icepoint": 0, "domestic_mainline": 1, "resonance": 0, "tamed_leader": 1},
+        plan_reasons=[],
+        tamed_leader_cap_pct=12.0,
+        ew_above_ma20=False,
+    )
+    assert "6千(12%)" in dec_weak_tl["headline"]
+    assert "1.5万" not in dec_weak_tl["headline"]
+
+    # 2. _align_truth_with_verified_pool replaces legacy bear <=10%/ETF reasons & frozen mainline
+    truth = {
+        "trade_date": "2026-12-30",
+        "applicable_trade_date": "2026-12-31",
+        "mainlines": [],
+        "mainline_summary": "今日无明确主线（当日概念数据未更新）",
+        "metrics": {"up_coverage_pct": 25.0, "return_median_pct": -1.79, "non_st_limit_up_count": 42, "non_st_limit_down_count": 48, "limit_up_count": 57, "limit_down_count": 92, "max_boards": 3, "prev_zt_avg_chg_pct": -0.76, "total_amount_yi": 12483.3},
+        "style_switch_facts": {"rotation_chaos": True, "rotation_label": "电风扇轮动 · 当前无主线"},
+        "no_trade_gate": {
+            "light": "RED",
+            "reasons": ["大盘处于20日线下方，个股仓位压至 ≤10%，主仓建议切防御ETF/现金"],
+            "frozen_lanes": ["mainline"],
+        },
+        "action_policy": {"action_level": "WATCH_ONLY", "position_cap_pct": 10},
+    }
+    pool = {
+        "status": "READY",
+        "edition": "post_close",
+        "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
+        "decision": dec,
+        "action_policy": pol,
+        "active_styles": ["mainline"],
+        "dormant_styles": ["short_term", "swing", "main_wave"],
+        "mainline_radar": {"sectors": [{"industry": "计算机", "core_count": 5}], "hot_clusters": [{"concept_name": "钠离子电池", "zt_count": 5}]},
+        "dropped_followers": [{"stock_code": "000948", "stock_name": "南天信息", "drive_label": "🟡 跟风涨"}],
+        "flat_items": [{"stock_code": "000938", "stock_name": "紫光股份", "industry": "计算机", "close": 25.36, "change_pct": 4.5, "verified_plan": {"strategy_label": "国内主线", "slot_weight_pct": 50}}],
+        "lanes": {"mainline": [], "short_term": [], "swing": [], "main_wave": []},
+    }
+    caps = {"effective_position_cap_pct": 50, "effective_single_cap_pct": 50, "binding_source": "action_policy", "binding_label": "国内主线"}
+    _align_truth_with_verified_pool(truth, pool, caps)
+    assert all("防御ETF" not in r for r in truth["no_trade_gate"]["reasons"])
+    assert "mainline" in truth["no_trade_gate"]["allowed_lanes"]
+    assert "计算机" in truth["mainline_summary"]
+    assert "当前无主线" not in truth["style_switch_facts"]["rotation_label"]
+
+    # 3. Overseas warnings map accurately (AI算力 -> 计算机, NOT 新能源车 -> 计算机)
+    glob_pan = {
+        "signals": [
+            {"name": "美股半导体ETF", "change_pct": -1.85, "direction": "BEARISH", "a_share_sectors": ["半导体", "AI算力"]},
+            {"name": "美股汽车ETF", "change_pct": -1.52, "direction": "BEARISH", "a_share_sectors": ["新能源车", "智能驾驶"]},
+        ]
+    }
+    _attach_overseas_warnings_to_pool(pool, glob_pan)
+    warn = pool["flat_items"][0].get("overseas_warning") or ""
+    assert "美股半导体ETF" in warn
+    assert "美股汽车ETF" not in warn
+
+    # 4. Rendered markdown shows no duplicate yellow emoji, exact 50% conditional cap, dropped follower, and overseas warning
+    md = render_battle_chain_markdown("review", market_truth=truth, action_pool=pool)["markdown"]
+    assert "🟡 **🟡" not in md
+    assert "条件预备（09:26达标才执行≤50%/单票≤50%" in md
+    assert "非ST涨/跌停 `42/48`" in md
+    assert "000948南天信息" in md
+    assert "美股半导体ETF" in md
+
+
+
 
