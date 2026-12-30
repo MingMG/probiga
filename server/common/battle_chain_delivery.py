@@ -1010,13 +1010,15 @@ def _fmt_four_lanes(
         else:
             for it in items:
                 vp = it.get("verified_plan") or {}
+                dn = it.get("drive_nature") if isinstance(it.get("drive_nature"), Mapping) else None
+                dn_txt = f"｜`{dn['label']}`({dn.get('reason', '')})" if (dn and dn.get("label")) else ""
                 auc = ""
                 if include_auction and it.get("auction_status"):
                     auc = f"｜09:26：`{it['auction_status']}` {it.get('auction_note', '')}"
                 lines.append(
                     f"  - `{it['stock_code']} {it['stock_name']}`（{it.get('industry') or '—'}）"
                     f"**【{vp.get('strategy_label') or it.get('strategy_label') or '主战'} · {vp.get('wallet_label') or ''} · {vp.get('rank_label') or ''}】**"
-                    f" 收 `{it.get('close')}` ({float(it.get('change_pct') or 0):+.1f}%)"
+                    f" 收 `{it.get('close')}` ({float(it.get('change_pct') or 0):+.1f}%){dn_txt}"
                     f"｜{vp.get('buy_instruction') or it.get('entry_rule') or ''}"
                     f"｜止损参考 `{vp.get('stop_price') or it.get('stop_price')}`（最多亏约 `{int(round(float(vp.get('max_loss_yuan') or 0)))}` 元）"
                     f"｜{vp.get('sell_instruction') or ''}{auc}"

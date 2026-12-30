@@ -506,7 +506,9 @@
                 holdings.map(function (h) {
                     var srcLabel = h.source === 'USER_MAIN_PORTFOLIO' ? '💼 主账户' : (h.source === 'GUOJIN_REAL' ? '🏦 国金实盘' : '真实持仓');
                     var mvTxt = h.market_value ? (' · ¥' + fmtNum(h.market_value, 0)) : '';
-                    return '<tr><td style="' + tdStyle + '">' + stockLink(h.stock_code, h.stock_name) + '<br><span style="font-size:11px;color:#64748b">' + esc(srcLabel) + (h.qty ? ' · ' + h.qty + '股' : '') + mvTxt + '</span>' +
+                    var dnH = h.drive_nature || null;
+                    var dnBadgeH = (dnH && dnH.label) ? (' <span title="' + esc(dnH.reason || '') + '">' + badge(dnH.label, dnH.tone || 'neutral') + '</span>') : '';
+                    return '<tr><td style="' + tdStyle + '">' + stockLink(h.stock_code, h.stock_name) + dnBadgeH + '<br><span style="font-size:11px;color:#64748b">' + esc(srcLabel) + (h.qty ? ' · ' + h.qty + '股' : '') + mvTxt + '</span>' +
                         ' <button type="button" data-sc-order-side="SELL" data-sc-order-code="' + esc(h.stock_code) + '" data-sc-order-name="' + esc(h.stock_name) + '" data-sc-order-px="' + fmtNum(h.close, 2) + '" data-sc-order-track="HOLDING_SELL" style="margin-left:4px;padding:1px 6px;border:1px solid #16a34a;border-radius:4px;background:#f0fdf4;color:#15803d;cursor:pointer;font-size:10.5px">实盘卖</button></td>' +
                         '<td style="' + tdStyle + '"><b>' + fmtNum(h.close, h.close && h.close < 5 ? 3 : 2) + '</b><br>' + fmtPct(h.change_pct) + '</td>' +
                         '<td style="' + tdStyle + '">' + (h.cost_price ? fmtNum(h.cost_price, h.cost_price < 5 ? 3 : 2) + '<br>' + fmtPct(h.pnl_pct) : '—') + '</td>' +
@@ -557,8 +559,11 @@
                 var dTag = x.quote_is_live ? ('实时 ' + String(x.live_snapshot_at || '').slice(11, 16)) : '选股日收';
                 var trkLbl = vp.strategy_label || x.role || '主仓';
                 var trkTone = vp.strategy_key === 'icepoint' ? 'warning' : (vp.strategy_key === 'domestic_mainline' ? 'danger' : (vp.strategy_key === 'tamed_leader' ? 'warning' : 'safe'));
+                var dnC = x.drive_nature || null;
+                var dnBadgeC = (dnC && dnC.label) ? (' <span title="' + esc(dnC.reason || '') + '">' + badge(dnC.label, dnC.tone || 'neutral') + '</span>') : '';
+                var dnSubC = (dnC && dnC.reason) ? ('<br><span style="font-size:10.5px;color:#475569">' + esc(dnC.reason) + '</span>') : '';
                 var posTxt = vp.shares ? ('<b>' + esc(vp.shares) + '股</b><br><span style="font-size:11px;color:#64748b">上限' + esc(vp.weight_pct || 50) + '% · ≤' + fmtNum(vp.limit_price, 2) + '</span>') : ('≤' + fmtNum((x.atr_sizing || {}).rec_pos_pct || 25, 1) + '%');
-                return '<tr><td style="' + tdStyle + '">' + stockLink(x.stock_code, x.stock_name) + ' ' + badge(trkLbl, trkTone) + '<br><span style="font-size:11px;color:#64748b">' + esc(x.industry) + (vp.rank_label ? ' · ' + esc(vp.rank_label) : '') + '</span></td>' +
+                return '<tr><td style="' + tdStyle + '">' + stockLink(x.stock_code, x.stock_name) + ' ' + badge(trkLbl, trkTone) + dnBadgeC + '<br><span style="font-size:11px;color:#64748b">' + esc(x.industry) + (vp.rank_label ? ' · ' + esc(vp.rank_label) : '') + '</span>' + dnSubC + '</td>' +
                     '<td style="' + tdStyle + '"><b>' + fmtNum(dPx) + '</b> (' + fmtPct(dChg) + ') <span style="font-size:10px;color:' + (x.quote_is_live ? '#2563eb' : '#94a3b8') + '">' + esc(dTag) + '</span><br><span style="color:#64748b">' + fmtNum(x.amount_yi, 1) + '亿</span></td>' +
                     '<td style="' + tdStyle + '">' + fmtCapitalFlowBlock(x.capital_flow_breakdown) + '</td>' +
                     '<td style="' + tdStyle + ';white-space:nowrap">' + posTxt + '</td>' +

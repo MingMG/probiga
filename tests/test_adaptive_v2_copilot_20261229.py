@@ -566,3 +566,55 @@ def test_load_action_pool_ignores_stale_premarket_from_old_strategy_version():
     loaded = load_action_pool(eng, trade_date="2026-12-28", edition="auto")
     assert loaded["verified_strategy_version"] == VERIFIED_STRATEGY_VERSION
     assert loaded["flat_items"] == [{"stock_code": "601360"}]
+
+
+def test_drive_nature_active_follower_passive_and_daily_fallback():
+    """Verify 6-class Active/Follower/Passive classification using 1m tape and daily fallback."""
+    from server.engine.verified_strategy import classify_drive_nature
+
+    eng = _mem_db()
+    with eng.begin() as conn:
+        conn.execute(text("CREATE TABLE sm_stock_minute (stock_code VARCHAR(16), trade_date VARCHAR(10), trade_time VARCHAR(20), price REAL)"))
+        # Weak market day: market median = -1.8%, sector median = -2.0%
+        # 1) 000938 Active Leader: 09:45 +2.9%, 11:30 +2.8%, close +4.5%
+        for tt, px in (("2026-12-30 09:35:00", 10.25), ("2026-12-30 09:45:00", 10.29), ("2026-12-30 11:30:00", 10.28), ("2026-12-30 15:00:00", 10.45)):
+            conn.execute(text("INSERT INTO sm_stock_minute VALUES ('000938', '2026-12-30', :tt, :px)"), {"tt": tt, "px": px})
+        # 2) 000948 Follower Up: 09:45 -0.1%, 11:30 -0.7%, spikes late to +1.7%
+        for tt, px in (("2026-12-30 09:35:00", 9.97), ("2026-12-30 09:45:00", 9.99), ("2026-12-30 11:30:00", 9.93), ("2026-12-30 15:00:00", 10.17)):
+            conn.execute(text("INSERT INTO sm_stock_minute VALUES ('000948', '2026-12-30', :tt, :px)"), {"tt": tt, "px": px})
+        # 3) 002812 Early Leader ZT: 09:32 +5%, 10:05 ZT
+        for tt, px in (("2026-12-30 09:35:00", 10.65), ("2026-12-30 09:45:00", 10.70), ("2026-12-30 10:05:00", 11.00), ("2026-12-30 11:30:00", 11.00)):
+            conn.execute(text("INSERT INTO sm_stock_minute VALUES ('002812', '2026-12-30', :tt, :px)"), {"tt": tt, "px": px})
+
+    kmap = {
+        "000938": {"open": 10.1, "high": 10.6, "low": 10.05, "close": 10.45, "pre_close": 10.0, "change_pct": 4.5, "main_net_inflow": 4.3e8, "industry": "计算机"},
+        "000948": {"open": 10.0, "high": 10.36, "low": 9.90, "close": 10.17, "pre_close": 10.0, "change_pct": 1.7, "main_net_inflow": 0.5e8, "industry": "计算机"},
+        "002812": {"open": 10.0, "high": 11.0, "low": 10.0, "close": 11.0, "pre_close": 10.0, "change_pct": 10.0, "main_net_inflow": 6.2e8, "industry": "电力设备"},
+        "300115": {"open": 9.82, "high": 9.96, "low": 9.58, "close": 9.59, "pre_close": 10.0, "change_pct": -4.1, "main_net_inflow": -0.7e8, "industry": "电子"},
+        "600999": {"open": 9.95, "high": 10.05, "low": 9.85, "close": 9.92, "pre_close": 10.0, "change_pct": -0.8, "main_net_inflow": 0.1e8, "industry": "电子"},
+    }
+    res = classify_drive_nature(
+        eng,
+        "2026-12-30",
+        list(kmap.keys()),
+        kline_map=kmap,
+        market_median_pct=-1.8,
+        industry_medians={"计算机": -2.1, "电力设备": -1.5, "电子": -2.5},
+    )
+    assert res["000938"]["code"] == "ACTIVE_LEAD" and res["000938"]["tier"] == 2 and res["000938"]["has_minute"] is True
+    assert res["000948"]["code"] == "FOLLOWER_UP" and res["000948"]["tier"] == 0 and res["000948"]["has_minute"] is True
+    assert res["002812"]["code"] == "ACTIVE_LEAD" and res["002812"]["first_zt_time"] == "10:05"
+    assert res["300115"]["code"] == "ACTIVE_DOWN" and res["300115"]["tier"] == -1
+    assert res["600999"]["code"] == "PASSIVE_DOWN" and res["600999"]["tier"] == 1
+    assert res["000938"]["tier"] > res["000948"]["tier"]
+
+    # Broad rally passive-up detection (market +2.0%, stock +0.6% with outflow)
+    res_bull = classify_drive_nature(
+        None,
+        "2026-12-31",
+        ["600500"],
+        kline_map={"600500": {"open": 10.0, "high": 10.1, "low": 9.95, "close": 10.06, "pre_close": 10.0, "change_pct": 0.6, "main_net_inflow": -0.5e8, "industry": "银行"}},
+        market_median_pct=2.0,
+        industry_medians={"银行": 1.8},
+    )
+    assert res_bull["600500"]["code"] == "PASSIVE_UP" and res_bull["600500"]["has_minute"] is False

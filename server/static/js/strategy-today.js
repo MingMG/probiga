@@ -556,6 +556,7 @@
                 + '</div></div></td>'
                 + '<td><div><button type="button" class="lp-stock-btn" data-lp-stock="' + esc(s.stock_code) + '">' + esc(s.stock_name) + ' <span class="lp-code">' + esc(s.stock_code) + '</span> 📈</button><span style="font-size:11.5px;color:#6b7280"> · ' + esc(s.sector || '—') + '</span></div>'
                 + '<div class="lp-tags">' + stageTag + '<span class="lp-tag lp-tag-style">' + esc(s.lane_label || '') + '</span>'
+                + (s.drive_nature && s.drive_nature.label ? '<span class="lp-tag ' + (s.drive_nature.tone === 'danger' ? 'lp-act-warn' : (s.drive_nature.tone === 'warning' ? 'lp-act-trim' : 'lp-act-hold')) + '" title="' + esc(s.drive_nature.reason || '') + '">' + esc(s.drive_nature.label) + '</span>' : '')
                 + (s.news_alert_badge ? '<span class="lp-tag lp-act-warn">' + esc(s.news_alert_badge) + '</span>' : '')
                 + (s.pitfall_warning ? '<span class="lp-tag lp-act-trim">' + esc(s.pitfall_warning) + '</span>' : '')
                 + '</div></td>'
