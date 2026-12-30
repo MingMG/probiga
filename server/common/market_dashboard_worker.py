@@ -205,7 +205,7 @@ def _supervise_once():
                 _stop.wait(min(5, (store.stamp(due)-store.clock()).total_seconds()))
                 continue
             started = monotonic()
-            command = [sys.executable, "-m", "server.common.market_dashboard_worker", "--capture", token]
+            command = [sys.executable, "-B", "-m", "server.common.market_dashboard_worker", "--capture", token]
             if _external_role:
                 command.append("--external")
             stage = "spawn"
@@ -335,7 +335,7 @@ def _supervise_external_process():
         attempt = 0
         while not _stop.is_set():
             started = monotonic()
-            child = subprocess.Popen([sys.executable, "-m", "server.common.market_dashboard_worker", "--external-supervisor"],
+            child = subprocess.Popen([sys.executable, "-B", "-m", "server.common.market_dashboard_worker", "--external-supervisor"],
                 cwd=str(Path(__file__).resolve().parents[2]), env=environment,
                 stdin=subprocess.DEVNULL, start_new_session=True)
             while child.poll() is None and not _stop.wait(2):

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import re
 import sqlite3
 from collections import OrderedDict, defaultdict
@@ -1089,6 +1090,13 @@ def _attach_limit_ladder_members(selected: date, ladder: dict | None, *, now: da
         ladder["streak_members"] = by_streak
 
 
+def _can_read_closed_board_direct(selected: date, now: datetime) -> bool:
+    """Allow DB-backed close reads for prior dates, or post-close today on non-POSIX hosts without dashboard_worker."""
+    return selected < now.date() or (
+        os.name != "posix" and selected == now.date() and now.time() >= time(15, 30)
+    )
+
+
 @router.get("/monitor/board")
 def market_board(requested: str = Query(alias="date", pattern=r"^\d{4}-\d{2}-\d{2}$")) -> dict:
     selected = _selected_day(requested)
@@ -1097,7 +1105,7 @@ def market_board(requested: str = Query(alias="date", pattern=r"^\d{4}-\d{2}-\d{
     if stored is not None:
         _attach_limit_ladder_members(selected, stored.get("limit_ladder"), now=now)
         return stored
-    if selected < now.date():
+    if _can_read_closed_board_direct(selected, now):
         result = _historical_board(requested)
         _attach_limit_ladder_members(selected, result.get("limit_ladder"), now=now)
         return result
@@ -1642,7 +1650,7 @@ def sector_heatmap(requested: str = Query(alias="date", pattern=r"^\d{4}-\d{2}-\
     if stored is not None:
         _backfill_stored_heatmap_series(stored, requested, now=now)
         return stored
-    if selected_day < now.date():
+    if _can_read_closed_board_direct(selected_day, now):
         return build_sector_heatmap(selected_day, now=now)
     raise HTTPException(status_code=503, detail="dashboard sector snapshot not published")
 

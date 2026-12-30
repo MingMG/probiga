@@ -113,6 +113,59 @@ def _load_env(role: str = "linux_standalone") -> str:
     return sha
 
 
+def _read_clean_git_head(root: Path) -> tuple[str, bool]:
+    """Return (40-char lowercase HEAD sha, worktree_clean) for a checkout."""
+    cp = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "HEAD"],
+        capture_output=True, text=True, timeout=10, check=False,
+    )
+    if cp.returncode != 0:
+        return "", False
+    head = cp.stdout.strip().lower()
+    if len(head) != 40 or any(ch not in "0123456789abcdef" for ch in head):
+        return "", False
+    st = subprocess.run(
+        ["git", "-C", str(root), "status", "--porcelain"],
+        capture_output=True, text=True, timeout=10, check=False,
+    )
+    return head, (st.returncode == 0 and not st.stdout.strip())
+
+
+def _watch_git_head_drift(
+    root: Path,
+    startup_sha: str,
+    stop_event: threading.Event,
+    on_drift,
+    *,
+    interval_seconds: float = 10.0,
+    head_reader=_read_clean_git_head,
+) -> None:
+    """Gracefully drain and exit when a clean production fast-forward advances HEAD.
+
+    Prevents co-located Windows schedulers from staying on an old startup SHA
+    and failing scheduled tasks with SCHEDULER_SCRIPT_BLOCKED.
+    """
+    expected = str(startup_sha or "").strip().lower()
+    if len(expected) != 40:
+        return
+    while not stop_event.wait(interval_seconds):
+        try:
+            current_sha, clean = head_reader(root)
+        except Exception:
+            continue
+        if clean and current_sha and current_sha != expected:
+            print(
+                f"ProBigA scheduler detected clean HEAD advance "
+                f"({expected[:8]} -> {current_sha[:8]}); draining for supervisor reload",
+                flush=True,
+            )
+            try:
+                on_drift()
+            finally:
+                stop_event.set()
+            return
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run ProBigA co-located Windows scheduler.")
     parser.add_argument(
@@ -167,8 +220,22 @@ def main(argv: list[str] | None = None) -> int:
             f"poll={info['scheduler_poll_seconds']}s)",
             flush=True,
         )
+        drift_detected = threading.Event()
+
+        def _on_head_drift() -> None:
+            drift_detected.set()
+            begin_scheduler_shutdown()
+
+        if sha:
+            threading.Thread(
+                target=_watch_git_head_drift,
+                args=(ROOT, sha, stop_event, _on_head_drift),
+                name="scheduler-git-head-watch",
+                daemon=True,
+            ).start()
         run_scheduler_forever(stop_event=stop_event)
-        return 0
+        # Non-zero exit (10) signals supervisor to use the short 10s restart delay on reload.
+        return 10 if drift_detected.is_set() else 0
     finally:
         try:
             from server.api.scheduler_runtime import wait_for_owned_scheduler_tasks
