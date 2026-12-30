@@ -342,15 +342,16 @@ def build_cash_strategy(
     eff_single = int(caps.get("effective_single_cap_pct") or 0)
     rec_cash = int(caps.get("recommended_cash_pct") if caps.get("recommended_cash_pct") is not None else max(0, 100 - eff_pos))
 
-    active = bool(len(items) == 0 or eff_pos == 0 or act_lvl == "WATCH_ONLY" or hud_col or (rot_chaos and is_def))
+    is_cond_yellow = bool(str(pol.get("light") or "") == "YELLOW" and eff_pos > 0 and len(items) > 0)
+    active = bool(len(items) == 0 or eff_pos == 0 or (act_lvl == "WATCH_ONLY" and not is_cond_yellow) or hud_col or (rot_chaos and is_def))
     reasons: list[str] = []
     if len(items) == 0:
         reasons.append("今日全市场无通过硬及格线的标的（宁缺毋滥）")
-    if act_lvl == "WATCH_ONLY":
+    if act_lvl == "WATCH_ONLY" and not is_cond_yellow:
         reasons.append("触发连续极端弱市只观察门禁（仓位上限 0%）")
     if cog.get("triggered"):
         reasons.append(f"冷静期刹车生效（生效总仓 ≤{eff_pos}% / 建议现金 ≥{rec_cash}%）")
-    if rot_chaos:
+    if rot_chaos and active:
         reasons.append("电风扇轮动无主线，追高大概率负溢价")
     if hud_col:
         reasons.append("旧抱团瓦解补跌，防接飞刀")
@@ -376,7 +377,10 @@ def build_cash_strategy(
 
     return {
         "active": active,
-        "label": "空仓休息（一级策略）" if active else "按纪律轻仓/正常执行",
+        "label": (
+            "空仓休息（一级策略）" if active
+            else ("条件预备（09:26达标才买，不达标自动0%空仓）" if is_cond_yellow else "按纪律轻仓/正常执行")
+        ),
         "recommended_cash_pct": rec_cash,
         "effective_position_cap_pct": eff_pos,
         "effective_single_cap_pct": eff_single,
@@ -539,6 +543,8 @@ def build_daily_playbook_and_postmortem(
     sent = dict(market_truth.get("sentiment") or {})
     pol, ext_gate_eff = _authoritative_policy_and_ext(market_truth, action_pool)
     mainlines = list(market_truth.get("mainlines") or [])
+    unified_ml_init = _unified_mainline_names(market_truth, action_pool)
+    eff_ml_count = len(unified_ml_init) if unified_ml_init else len(mainlines)
     pool_items = list(action_pool.get("flat_items") or [])
 
     hist_doc = _kv_read(engine, PLAYBOOK_HISTORY_KEY) or {"schema": PLAYBOOK_SCHEMA, "by_date": {}}
@@ -567,17 +573,20 @@ def build_daily_playbook_and_postmortem(
             match_reason = f"走入剧本 B（风格切换/抱团瓦解：红盘 {up_pct:.1f}%，旧抱团核心破5日线 {facts.get('huddle_break_ma5_ratio_pct')}%）"
         elif rot_chaos or up_pct < 38.0 or med_pct < -0.5:
             matched_sc = "C"
-            match_reason = f"走入剧本 C（电风扇/缩量偏弱：红盘 {up_pct:.1f}%、中位 {med_pct:+.2f}%、主线 {len(mainlines)} 条）"
+            match_reason = f"走入剧本 C（电风扇/缩量偏弱：红盘 {up_pct:.1f}%、中位 {med_pct:+.2f}%、核心主线 {eff_ml_count} 条）"
         else:
             matched_sc = "A"
-            match_reason = f"走入剧本 A（顺势承接/修复：红盘 {up_pct:.1f}%、中位 {med_pct:+.2f}%、主线 {len(mainlines)} 条）"
+            match_reason = f"走入剧本 A（顺势承接/修复：红盘 {up_pct:.1f}%、中位 {med_pct:+.2f}%、核心主线 {eff_ml_count} 条）"
 
         slaps: list[str] = []
         prev_mls = [str(m) for m in (prev_pb.get("expected_mainlines") or [])]
-        today_mls = {str(m.get("name") or "") for m in mainlines}
-        if prev_mls and rot_chaos:
+        today_mls = {str(m.get("name") or "") for m in mainlines} | set(unified_ml_init)
+        if prev_mls and rot_chaos and eff_ml_count == 0:
             slaps.append(f"昨日预期主线({'/'.join(prev_mls[:2])})今日退化为电风扇轮动，未延续")
-        elif prev_mls and not any(m in today_mls for m in prev_mls):
+        elif prev_mls and not any(
+            any(tok in t for tok in (m, "计算机" if ("网络" in m or "VPN" in m) else m))
+            for m in prev_mls for t in today_mls
+        ):
             slaps.append(f"昨日主线({'/'.join(prev_mls[:2])})今日掉出前3，板块切换偏快")
         if hud_col:
             slaps.append("旧抱团在大盘反弹日集体补跌，需严防接飞刀")
@@ -668,12 +677,15 @@ def build_daily_playbook_and_postmortem(
     dom_evs = list(ev_doc.get("domestic_events") or [e for e in all_evs if e.get("region") != "GLOBAL"])[:4]
     glob_evs = list(ev_doc.get("global_events") or [e for e in all_evs if e.get("region") == "GLOBAL"])[:4]
     glob_pan = dict(ev_doc.get("global_macro_panorama") or build_global_macro_panorama(engine))
+    _attach_overseas_warnings_to_pool(action_pool, glob_pan)
+    unified_ml_names = _unified_mainline_names(market_truth, action_pool)
+    ml_names = unified_ml_names[:3] or ml_names
 
     scenario_probabilities = compute_scenario_probabilities(
         cycle=str(sent.get("cycle") or ""),
         metrics=metrics,
         facts=facts,
-        mainlines_count=len(mainlines),
+        mainlines_count=len(unified_ml_names) or len(mainlines),
         history_by_date=by_date,
         global_macro_tilt=str(glob_pan.get("tilt") or "NEUTRAL"),
     )
@@ -692,11 +704,23 @@ def build_daily_playbook_and_postmortem(
         try:
             from server.engine.ai_copilot import generate_local_llm_text
 
+            vdec_ctx = action_pool.get("decision") if isinstance(action_pool, Mapping) else None
+            ov_warns = [
+                f"{x.get('stock_name')}:{x.get('overseas_warning')}"
+                for x in (action_pool.get("flat_items") or [])
+                if isinstance(x, Mapping) and x.get("overseas_warning")
+            ][:3]
             note_ctx = {
                 "trade_date": td,
                 "cycle": sent.get("cycle"),
+                "non_st_zt_dt": f"{metrics.get('non_st_limit_up_count', '-')}/{metrics.get('non_st_limit_down_count', '-')}",
+                "up_ratio_pct": metrics.get("up_coverage_pct"),
+                "decision_light": (vdec_ctx or {}).get("light") or gate.get("light"),
+                "decision_headline": (vdec_ctx or {}).get("headline") or gate.get("headline"),
+                "decision_reasons": list((vdec_ctx or {}).get("reasons") or [])[:2],
                 "pos_cap_pct": pos_cap,
                 "mainlines": ml_names[:3],
+                "overseas_warnings": ov_warns,
                 "holdings": [
                     {"code": h.get("stock_code"), "name": h.get("stock_name"), "pnl_pct": h.get("pnl_pct"), "rule": h.get("rule")}
                     for h in holdings_diagnosis[:4]
@@ -704,9 +728,9 @@ def build_daily_playbook_and_postmortem(
                 "postmortem": postmortem.get("summary") or "",
             }
             fresh_note, _src, _mdl = generate_local_llm_text(
-                "根据以下复盘摘要，用 2 句大白话写一条最关键的明日交易纪律（总字数≤90字，严禁编造数字）：\n"
+                "根据以下统一的看盘与选股决策摘要，用 2 句大白话写明日最关键的执行纪律（严格与 decision_light/decision_headline 一致，不得自相矛盾，总字数≤95字，严禁编造数字）：\n"
                 + json.dumps(note_ctx, ensure_ascii=False),
-                system_instruction="你是 A 股风控官，语言犀利简短。",
+                system_instruction="你是 A 股首席风控与交易官，语言犀利、看盘与选股必须严丝合缝。",
                 timeout_sec=25,
             )
             if str(fresh_note or "").strip():
@@ -798,8 +822,8 @@ def _build_playbook_scenarios(
         else f"旧抱团只卖不买严防接飞刀；仅轻仓切入 08:30 催化增补或低位首启承接标的（单票 ≤{single_cap}%，总仓 ≤{pos_cap}%）"
     )
     c_action = (
-        "管住手不开新仓（总仓 0%），优先按纪律处理现有持仓止损与兑现，绝不硬凑单"
-        if def_cap <= 0
+        "管住手不开新仓（所有条件预备池自动作废，总仓 0%），优先按纪律处理现有持仓止损与兑现，绝不硬凑单"
+        if def_cap <= 0 or str((scenario_probs or {}).get("primary_id") or "") == "C"
         else f"管住手不开新仓（或极轻试错总仓 ≤{def_cap}% 仅观察），优先按纪律处理现有持仓止损与兑现，绝不硬凑单"
     )
     return [
@@ -839,6 +863,125 @@ def _build_playbook_scenarios(
     ]
 
 
+_OVERSEAS_INDUSTRY_LINKS: dict[str, tuple[str, ...]] = {
+    "半导体": ("电子", "计算机", "通信"),
+    "AI算力": ("计算机", "通信", "电子"),
+    "光模块": ("通信", "电子", "计算机"),
+    "新能源车": ("汽车", "电力设备", "基础化工"),
+    "智能驾驶": ("汽车", "电子"),
+    "锂电": ("电力设备", "基础化工", "有色金属"),
+    "黄金": ("有色金属",),
+    "贵金属": ("有色金属",),
+    "油气开采": ("石油石化", "基础化工"),
+    "医药": ("医药生物",),
+}
+
+
+def _attach_overseas_warnings_to_pool(pool: Mapping[str, Any] | None, glob_pan: Mapping[str, Any] | None) -> None:
+    """Link global bearish macro mappings directly onto matching candidate cards so market view & picks stay coherent."""
+    if not isinstance(pool, dict) or not isinstance(glob_pan, Mapping):
+        return
+    bear_signals = [
+        s for s in (glob_pan.get("signals") or [])
+        if isinstance(s, Mapping) and str(s.get("direction") or "").upper() == "BEARISH"
+    ]
+    if not bear_signals:
+        return
+
+    def _warn_for(it: dict[str, Any]) -> None:
+        ind = str(it.get("industry") or "").strip()
+        if not ind:
+            return
+        hits: list[str] = []
+        for sig in bear_signals:
+            mapped = list(sig.get("a_share_sectors") or [])
+            matched = False
+            for ms in mapped:
+                if ind in ms or ms in ind or ind in _OVERSEAS_INDUSTRY_LINKS.get(ms, ()):
+                    matched = True
+                    break
+            if matched:
+                hits.append(f"{sig.get('name', '外盘')} {float(sig.get('change_pct') or 0):+.2f}%")
+        if hits:
+            it["overseas_warning"] = f"⚠️ 外盘承压({' / '.join(hits[:2])})：明早防低开破位，仅认 09:26 承接转强"
+
+    for it in (pool.get("flat_items") or []):
+        if isinstance(it, dict):
+            _warn_for(it)
+    for lane_items in (pool.get("lanes") or {}).values():
+        for it in (lane_items or []):
+            if isinstance(it, dict):
+                _warn_for(it)
+
+
+def _unified_mainline_names(market_truth: Mapping[str, Any] | None, action_pool: Mapping[str, Any] | None) -> list[str]:
+    """Merge concept mainlines + verified 20d core sectors + ZT hot clusters into one consistent mainline list."""
+    names: list[str] = []
+    for m in ((market_truth or {}).get("mainlines") or []):
+        nm = str(m.get("name") or "").strip()
+        if nm and nm not in names:
+            names.append(nm)
+    radar = ((action_pool or {}).get("mainline_radar") or {}) if isinstance(action_pool, Mapping) else {}
+    for s in (radar.get("sectors") or []):
+        nm = str(s.get("industry") or "").strip()
+        if nm and nm not in names:
+            names.append(nm)
+    for hc in (radar.get("hot_clusters") or [])[:2]:
+        nm = str(hc.get("concept_name") or "").strip()
+        if nm and nm not in names:
+            names.append(nm)
+    return names
+
+
+def _align_truth_with_verified_pool(
+    truth: dict[str, Any],
+    pool: Mapping[str, Any] | None,
+    effective_caps: Mapping[str, Any],
+) -> None:
+    """Enforce single-source-of-truth across market_truth and verified Plan B pool (eliminates split-brain banners/reasons)."""
+    if not isinstance(truth, dict):
+        return
+    truth["action_policy"] = apply_effective_caps_to_policy(truth.get("action_policy"), effective_caps)
+    if isinstance(pool, Mapping) and pool.get("verified_strategy_version") and isinstance(pool.get("decision"), Mapping):
+        vdec = pool["decision"]
+        vpol = pool.get("action_policy") or {}
+        v_no_trade = (str(vdec.get("status") or "").upper() != "TRADE") or int(effective_caps["effective_position_cap_pct"]) <= 0
+        v_light = str(vdec.get("light") or ("GREEN" if not v_no_trade else "YELLOW"))
+        v_headline = str(vdec.get("headline") or "")
+        v_label = str(vpol.get("action_label") or vdec.get("regime_label") or ("空仓等待" if v_no_trade else "5万纯股主仓"))
+        v_reasons = [str(r) for r in (vdec.get("reasons") or []) if str(r).strip()]
+        active_lanes = list(pool.get("active_styles") or [])
+        dormant_lanes = list(pool.get("dormant_styles") or [])
+        if isinstance(truth.get("action_policy"), dict):
+            truth["action_policy"]["action_level"] = "WATCH_ONLY" if (v_no_trade or v_light == "YELLOW") else "EXECUTABLE"
+            truth["action_policy"]["action_label"] = v_label
+            truth["action_policy"]["no_trade"] = v_no_trade
+            truth["action_policy"]["light"] = v_light
+            if v_reasons:
+                truth["action_policy"]["reasons"] = v_reasons
+        if isinstance(truth.get("no_trade_gate"), dict):
+            truth["no_trade_gate"]["no_trade"] = v_no_trade
+            truth["no_trade_gate"]["light"] = v_light
+            if v_headline:
+                truth["no_trade_gate"]["headline"] = v_headline
+            truth["no_trade_gate"]["action_label"] = v_label
+            if v_reasons:
+                truth["no_trade_gate"]["reasons"] = v_reasons
+            truth["no_trade_gate"]["allowed_lanes"] = active_lanes
+            truth["no_trade_gate"]["frozen_lanes"] = dormant_lanes
+            if v_headline:
+                truth["no_trade_gate"]["style_mix_label"] = v_headline
+        # Sync unified mainline summary and rotation label when concept mainlines were empty but verified radar found active themes
+        u_names = _unified_mainline_names(truth, pool)
+        if not (truth.get("mainlines") or []) and u_names:
+            truth["mainline_summary"] = "、".join(u_names[:3]) + "（盘面核心主线/涨停梯队共振）"
+        if u_names and isinstance(truth.get("style_switch_facts"), dict) and truth["style_switch_facts"].get("rotation_chaos"):
+            truth["style_switch_facts"]["rotation_label"] = "电风扇轮动 · 仅局部主线抱团（切忌追后排杂毛）"
+    if isinstance(truth.get("no_trade_gate"), dict):
+        truth["no_trade_gate"]["position_cap_pct"] = int(effective_caps["effective_position_cap_pct"])
+        truth["no_trade_gate"]["single_stock_cap_pct"] = float(effective_caps["effective_single_cap_pct"])
+
+
 def _sync_pool_effective_caps(pool: dict[str, Any], effective_caps: Mapping[str, Any]) -> None:
     """Propagate single authoritative effective_caps to pool header, lanes, and every candidate execution_plan."""
     eff_pos = int(effective_caps.get("effective_position_cap_pct") or 0)
@@ -853,10 +996,13 @@ def _sync_pool_effective_caps(pool: dict[str, Any], effective_caps: Mapping[str,
     pool["effective_caps"] = dict(effective_caps)
 
     def _sync_item(it: dict[str, Any]) -> None:
+        vp = it.get("verified_plan") if isinstance(it.get("verified_plan"), Mapping) else {}
+        slot_w = int(round(float(vp.get("slot_weight_pct") or it.get("slot_weight_pct") or eff_single)))
+        item_single = min(eff_single, slot_w) if eff_single > 0 else 0
         it["position_cap_pct"] = eff_pos
-        it["single_stock_cap_pct"] = eff_single
+        it["single_stock_cap_pct"] = item_single
         it["effective_position_cap_pct"] = eff_pos
-        it["effective_single_cap_pct"] = eff_single
+        it["effective_single_cap_pct"] = item_single
         if isinstance(it.get("execution_plan"), Mapping):
             it["execution_plan"] = apply_effective_caps_to_execution_plan(it.get("execution_plan"), effective_caps)
 
@@ -985,7 +1131,7 @@ def _fmt_four_lanes(
         lines = [f"### Plan B 5万纯股极简操作名单（{ed_lbl} · 版本 `{ver}` · 最多2只 · 零ETF）"]
         if decision.get("headline"):
             lines.append(f"- **今日股票结论**：{decision['headline']}")
-        lines.append("- **5万资金分配**：最多同时拿 `2` 只纯股（零ETF）｜S4主力优先（单只≤50%=`2.5万`·主线09:26红开50%~85%·-5%硬止损/+7.5%卖一半提保本/MA5→MA10）＋ 驯化强龙头补1槽（仅S4不足2只时用·强市≤30%=`1.5万`/弱市自动缩12%=`6千`·跌停≥50熔断·+4.5%快盈/封板锁仓/T+3清）")
+        lines.append("- **5万资金分配**：最多同时拿 `2` 只纯股（零ETF）｜S4主力优先（单只≤50%=`2.5万`·剔除跟风杂毛·主线09:26红开50%~85%·-5%硬止损/+7.5%卖一半提保本/MA5→MA10）＋ 驯化强龙头补1槽（仅S4不足2只时用·需主力净流入≥3%·强市≤30%=`1.5万`/弱市自动缩12%=`6千`·非ST跌停≥45熔断·+4.5%快盈/封板锁仓/T+3清）")
         data_parts: list[str] = []
         if flow_cov is not None:
             data_parts.append(f"资金流覆盖 `{flow_cov}` 只")
@@ -1012,17 +1158,22 @@ def _fmt_four_lanes(
                 vp = it.get("verified_plan") or {}
                 dn = it.get("drive_nature") if isinstance(it.get("drive_nature"), Mapping) else None
                 dn_txt = f"｜`{dn['label']}`({dn.get('reason', '')})" if (dn and dn.get("label")) else ""
+                ov_txt = f"｜{it['overseas_warning']}" if it.get("overseas_warning") else ""
                 auc = ""
                 if include_auction and it.get("auction_status"):
                     auc = f"｜09:26：`{it['auction_status']}` {it.get('auction_note', '')}"
                 lines.append(
                     f"  - `{it['stock_code']} {it['stock_name']}`（{it.get('industry') or '—'}）"
                     f"**【{vp.get('strategy_label') or it.get('strategy_label') or '主战'} · {vp.get('wallet_label') or ''} · {vp.get('rank_label') or ''}】**"
-                    f" 收 `{it.get('close')}` ({float(it.get('change_pct') or 0):+.1f}%){dn_txt}"
+                    f" 收 `{it.get('close')}` ({float(it.get('change_pct') or 0):+.1f}%){dn_txt}{ov_txt}"
                     f"｜{vp.get('buy_instruction') or it.get('entry_rule') or ''}"
                     f"｜止损参考 `{vp.get('stop_price') or it.get('stop_price')}`（最多亏约 `{int(round(float(vp.get('max_loss_yuan') or 0)))}` 元）"
                     f"｜{vp.get('sell_instruction') or ''}{auc}"
                 )
+        dropped_fl = list(pool.get("dropped_followers") or [])
+        if dropped_fl:
+            df_txt = "、".join(f"{x['stock_code']}{x['stock_name']}({x.get('drive_label', '跟风')})" for x in dropped_fl[:5])
+            lines.append(f"- **已硬剔除早盘弱势跟风杂毛**：{df_txt}（只留主动核心，不拿后排跟风凑数）")
         removed_items = list(pool.get("removed_items") or [])
         if removed_items:
             rm_txt = "、".join(f"{x['stock_code']}{x['stock_name']}" for x in removed_items[:5])
@@ -1157,16 +1308,35 @@ def render_battle_chain_markdown(
 
     # Prominent No-Trade Banner on every decision window (align to verified dual-wallet decision when active)
     ver_mode = bool(pool.get("verified_strategy_version") and isinstance(pool.get("decision"), Mapping) and pool.get("decision"))
+    nst_zt = metrics.get("non_st_limit_up_count")
+    nst_dt = metrics.get("non_st_limit_down_count")
+    zt_dt_txt = (
+        f"非ST涨/跌停 `{nst_zt}/{nst_dt}`(含ST `{metrics.get('limit_up_count', 0)}/{metrics.get('limit_down_count', 0)}`)"
+        if (nst_zt is not None and nst_dt is not None)
+        else f"涨停/跌停 `{metrics.get('limit_up_count', 0)}/{metrics.get('limit_down_count', 0)}`"
+    )
+    prem_v = metrics.get("prev_zt_avg_chg_pct")
+    extra_mood = (
+        (f"｜最高 `{metrics['max_boards']}板`" if metrics.get("max_boards") else "")
+        + (f"｜昨板今溢价 `{float(prem_v):+.2f}%`" if prem_v is not None else "")
+    )
     if ver_mode:
         ver_dec = dict(pool.get("decision") or {})
         v_icon = {"RED": "🔴", "YELLOW": "🟡", "GREEN": "🟢"}.get(str(ver_dec.get("light") or "YELLOW"), "🟡")
-        v_regime = str(ver_dec.get("regime_label") or ("空仓等待" if ver_dec.get("status") != "TRADE" else "双钱包开放"))
-        lines.append(f"> {v_icon} **{ver_dec.get('headline') or gate.get('headline') or '状态待更新'}**")
+        v_regime = str(ver_dec.get("regime_label") or ("空仓等待" if ver_dec.get("status") != "TRADE" else "5万纯股主仓"))
+        cap_desc = (
+            f"条件预备（09:26达标才执行≤{eff_pos}%/单票≤{eff_single}%，不达标0%空仓）"
+            if str(ver_dec.get("light") or "") == "YELLOW" and eff_pos > 0
+            else f"生效总仓上限 `≤{eff_pos}%` / 单票 `≤{eff_single}%`{bind_tag}"
+        )
+        raw_hl = str(ver_dec.get("headline") or gate.get("headline") or "状态待更新").strip()
+        banner_hl = raw_hl if raw_hl.startswith(("🔴", "🟡", "🟢", "⚪", "⏳")) else f"{v_icon} {raw_hl}"
+        lines.append(f"> **{banner_hl}**")
         lines.append(
             f"- **策略状态**：`{v_regime}`（版本 `{pool['verified_strategy_version']}`）｜"
-            f"生效总仓上限 `≤{eff_pos}%` / 单票 `≤{eff_single}%`{bind_tag}｜"
+            f"{cap_desc}｜"
             f"红盘 `{metrics.get('up_coverage_pct', '-')}%`｜中位 `{metrics.get('return_median_pct', '-')}%`｜"
-            f"涨停/跌停 `{metrics.get('limit_up_count', 0)}/{metrics.get('limit_down_count', 0)}`｜成交 `{metrics.get('total_amount_yi', '-')}亿`"
+            f"{zt_dt_txt}{extra_mood}｜成交 `{metrics.get('total_amount_yi', '-')}亿`"
         )
     else:
         lines.append(f"> {light_icon} **{gate.get('headline') or '状态待更新'}**")
@@ -1401,6 +1571,19 @@ def dispatch_battle_chain(
             pass
     scorecard = compute_four_lane_scorecard(engine, as_of_date=truth["trade_date"], persist=True) if window in {"review", "weekly"} else load_scorecard(engine)
     handoffs = evaluate_holding_handoffs(holdings, truth) if holdings else []
+    live_ledger = build_live_vs_pool_ledger(engine, scorecard) if window == "weekly" else None
+    cool_off_live = build_cool_off_guard(engine, live_ledger, trade_date=truth["trade_date"])
+    base_policy_live, ext_gate_live = _authoritative_policy_and_ext(truth, pool)
+    eff_caps_live = resolve_effective_position_caps(
+        base_policy_live,
+        external_gate=ext_gate_live,
+        cool_off_guard=cool_off_live,
+        has_candidates=bool(pool.get("flat_items")),
+    )
+    _align_truth_with_verified_pool(truth, pool, eff_caps_live)
+    _attach_overseas_warnings_to_pool(pool, (events or {}).get("global_macro_panorama"))
+    if isinstance(pool, dict):
+        _sync_pool_effective_caps(pool, eff_caps_live)
     daily_playbook = (
         build_daily_playbook_and_postmortem(
             engine,
@@ -1415,39 +1598,6 @@ def dispatch_battle_chain(
         if window in {"review", "premarket"}
         else None
     )
-    live_ledger = build_live_vs_pool_ledger(engine, scorecard) if window == "weekly" else None
-    cool_off_live = build_cool_off_guard(engine, live_ledger, trade_date=truth["trade_date"])
-    base_policy_live, ext_gate_live = _authoritative_policy_and_ext(truth, pool)
-    eff_caps_live = resolve_effective_position_caps(
-        base_policy_live,
-        external_gate=ext_gate_live,
-        cool_off_guard=cool_off_live,
-        has_candidates=bool(pool.get("flat_items")),
-    )
-    truth["action_policy"] = apply_effective_caps_to_policy(truth.get("action_policy"), eff_caps_live)
-    if isinstance(pool, dict) and pool.get("verified_strategy_version") and isinstance(pool.get("decision"), dict):
-        vdec = pool["decision"]
-        vpol = pool.get("action_policy") or {}
-        v_no_trade = (str(vdec.get("status") or "").upper() != "TRADE") or int(eff_caps_live["effective_position_cap_pct"]) <= 0
-        v_light = str(vdec.get("light") or ("GREEN" if not v_no_trade else "YELLOW"))
-        v_headline = str(vdec.get("headline") or "")
-        v_label = str(vpol.get("action_label") or vdec.get("regime_label") or ("空仓等待" if v_no_trade else "双钱包开放"))
-        if isinstance(truth.get("action_policy"), dict):
-            truth["action_policy"]["action_level"] = "WATCH_ONLY" if v_no_trade else "EXECUTABLE"
-            truth["action_policy"]["action_label"] = v_label
-            truth["action_policy"]["no_trade"] = v_no_trade
-            truth["action_policy"]["light"] = v_light
-        if isinstance(truth.get("no_trade_gate"), dict):
-            truth["no_trade_gate"]["no_trade"] = v_no_trade
-            truth["no_trade_gate"]["light"] = v_light
-            if v_headline:
-                truth["no_trade_gate"]["headline"] = v_headline
-            truth["no_trade_gate"]["action_label"] = v_label
-    if isinstance(truth.get("no_trade_gate"), dict):
-        truth["no_trade_gate"]["position_cap_pct"] = int(eff_caps_live["effective_position_cap_pct"])
-        truth["no_trade_gate"]["single_stock_cap_pct"] = float(eff_caps_live["effective_single_cap_pct"])
-    if isinstance(pool, dict):
-        _sync_pool_effective_caps(pool, eff_caps_live)
     self_review_doc = None
     if window in {"auction", "review"}:
         # Automatic simulation-only unified paper trading loop + parallel Challenger Arena (zero real orders)
@@ -1613,28 +1763,8 @@ def load_unified_battle_bundle(engine: Engine, trade_date: str | None = None) ->
         cool_off_guard=cool_off_guard,
         has_candidates=bool(pool.get("flat_items")),
     )
-    truth["action_policy"] = apply_effective_caps_to_policy(truth.get("action_policy"), effective_caps)
-    if isinstance(pool, dict) and pool.get("verified_strategy_version") and isinstance(pool.get("decision"), dict):
-        vdec = pool["decision"]
-        vpol = pool.get("action_policy") or {}
-        v_no_trade = (str(vdec.get("status") or "").upper() != "TRADE") or int(effective_caps["effective_position_cap_pct"]) <= 0
-        v_light = str(vdec.get("light") or ("GREEN" if not v_no_trade else "YELLOW"))
-        v_headline = str(vdec.get("headline") or "")
-        v_label = str(vpol.get("action_label") or vdec.get("regime_label") or ("空仓等待" if v_no_trade else "双钱包开放"))
-        if isinstance(truth.get("action_policy"), dict):
-            truth["action_policy"]["action_level"] = "WATCH_ONLY" if v_no_trade else "EXECUTABLE"
-            truth["action_policy"]["action_label"] = v_label
-            truth["action_policy"]["no_trade"] = v_no_trade
-            truth["action_policy"]["light"] = v_light
-        if isinstance(truth.get("no_trade_gate"), dict):
-            truth["no_trade_gate"]["no_trade"] = v_no_trade
-            truth["no_trade_gate"]["light"] = v_light
-            if v_headline:
-                truth["no_trade_gate"]["headline"] = v_headline
-            truth["no_trade_gate"]["action_label"] = v_label
-    if isinstance(truth.get("no_trade_gate"), dict):
-        truth["no_trade_gate"]["position_cap_pct"] = int(effective_caps["effective_position_cap_pct"])
-        truth["no_trade_gate"]["single_stock_cap_pct"] = float(effective_caps["effective_single_cap_pct"])
+    _align_truth_with_verified_pool(truth, pool, effective_caps)
+    _attach_overseas_warnings_to_pool(pool, (events or {}).get("global_macro_panorama"))
     if isinstance(pool, dict):
         _sync_pool_effective_caps(pool, effective_caps)
     cash_strategy = build_cash_strategy(

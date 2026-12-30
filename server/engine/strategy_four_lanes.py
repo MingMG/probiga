@@ -1765,13 +1765,16 @@ def build_four_lane_pool(
             seen_pick_codes.add(sc_k)
             picked.append((cand, vp_try))
         counts[key] = key_cnt
+    tl_cap = float((plan.get("market") or {}).get("tamed_leader_weight_pct") or _TL_MAX_W)
+    ew_above = bool((plan.get("market") or {}).get("ew_above_ma20", True))
     decision = decision_summary(
         status="READY",
         counts=counts,
         plan_reasons=plan.get("reasons") or [],
         crash_lock=bool((plan.get("market") or {}).get("crash_lock")),
+        tamed_leader_cap_pct=tl_cap,
+        ew_above_ma20=ew_above,
     )
-    tl_cap = float((plan.get("market") or {}).get("tamed_leader_weight_pct") or _TL_MAX_W)
     policy = verified_action_policy(counts, decision, tamed_leader_cap_pct=tl_cap)
     flat = [verified_pool_item(c, vp, policy, flaw=flaw_map.get(c["stock_code"])) for c, vp in picked]
     lanes: dict[str, list[dict[str, Any]]] = {k: [] for k in LANE_ORDER}
@@ -1797,6 +1800,7 @@ def build_four_lane_pool(
         "etf_trend_wallet": plan.get("etf_trend_wallet") or {},
         "flow_audit": plan.get("flow_audit") or {},
         "verified_plan_context": plan,
+        "dropped_followers": list(plan.get("dropped_followers") or []),
         "risk_vetoed": vetoed,
         "action_policy": policy,
         "active_styles": active_styles,
