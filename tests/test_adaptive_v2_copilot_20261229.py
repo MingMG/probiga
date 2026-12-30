@@ -7,10 +7,15 @@ from datetime import date, timedelta
 from sqlalchemy import create_engine, text
 
 from server.engine import ai_copilot
-from server.engine.solo_risk_guard import sync_unified_paper_ledger
+from server.engine.solo_risk_guard import (
+    evaluate_account_drawdown_governor,
+    sync_unified_paper_ledger,
+)
 from server.engine.strategy_four_lanes import POOL_SCHEMA, confirm_auction_pool
 from server.engine.verified_strategy import (
+    ACCOUNT_CAPITAL_YUAN,
     VERIFIED_STRATEGY_VERSION,
+    WALLETS,
     build_operation_plan,
     build_post_close_plan,
 )
@@ -180,11 +185,15 @@ def test_domestic_mainline_selection_and_0926_market_open_red_gate():
 
 def test_dynamic_structural_exits_limit_up_lock_climax_tp_and_ma5_trail():
     eng = _mem_db()
-    # 3 stocks bought at 10.0 on 2026-12-22:
-    # 600001: Day 2 climax (+8% high, pullback -5.5% to 10.20, 2.2x vol) -> CLIMAX_TAKE_PROFIT
-    # 600002: Day 2 sealed limit-up (+10%) -> holds! Day 3 breaks MA5 -> MA5_TRAIL_EXIT
-    # 600003: Holds strong above MA5 all the way to Day 6 -> TREND_CYCLE_EXIT
-    base_days = ["2026-12-16", "2026-12-17", "2026-12-18", "2026-12-21", "2026-12-22"]
+    # 3 stocks bought at 10.0 on 2026-12-22 (50k / 3 slots = 1,100 shares each):
+    # 600001: Day 2 climax blowoff (high=10.80 >= +7%, pullback -5.56%, red close 10.20 < open 10.50, 2.5x vol) -> CLIMAX_TAKE_PROFIT
+    # 600002: Day 2 sealed limit-up (+10%) -> stays locked! Day 3 breaks MA5 -> MA5_TRAIL_EXIT
+    # 600003: Day 2 hits +7.5% partial TP (10.85) -> sells 500sh & raises stop to BE 10.03; Day 3 hits +18% -> wide MA10 trail;
+    #         Day 4 dips below MA5 while staying above MA10 -> holds; Day 5 breaks MA10 -> WIDE_TRAIL_TP with full campaign PnL!
+    base_days = [
+        "2026-12-09", "2026-12-10", "2026-12-11", "2026-12-14", "2026-12-15",
+        "2026-12-16", "2026-12-17", "2026-12-18", "2026-12-21", "2026-12-22",
+    ]
     with eng.begin() as conn:
         for sc in ("600001", "600002", "600003"):
             for d in base_days:
@@ -193,22 +202,20 @@ def test_dynamic_structural_exits_limit_up_lock_climax_tp_and_ma5_trail():
                     {"c": sc, "d": d},
                 )
         # Day 2 (2026-12-23)
-        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600001','2026-12-23',1,0,10.2,10.80,10.15,10.20,10.0,2.0,250000,2.5e8)"))
-        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600002','2026-12-23',1,0,10.5,11.00,10.40,11.00,10.0,10.0,150000,1.6e8)"))
-        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600003','2026-12-23',1,0,10.2,10.60,10.15,10.50,10.0,5.0,120000,1.2e8)"))
-        # Day 3 (2026-12-24): 600002 breaks below MA5 (~10.25) to 10.05; 600003 keeps rising (10.80)
-        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600002','2026-12-24',1,0,10.8,10.90,10.00,10.05,11.0,-8.6,180000,1.8e8)"))
-        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600003','2026-12-24',1,0,10.5,10.90,10.45,10.80,10.5,2.9,110000,1.2e8)"))
-        # Day 4..6 for 600003 (keeps rising above MA5 until Day 6 cycle cap)
-        for d, cl in [("2026-12-25", 11.00), ("2026-12-28", 11.20), ("2026-12-29", 11.40)]:
-            conn.execute(
-                text("INSERT INTO sm_stock_kline VALUES ('600003',:d,1,0,:cl,:cl,:cl,:cl,:cl,1.8,100000,1.1e8)"),
-                {"d": d, "cl": cl},
-            )
+        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600001','2026-12-23',1,0,10.50,10.80,10.15,10.20,10.0,2.0,250000,2.5e8)"))
+        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600002','2026-12-23',1,0,10.50,11.00,10.40,11.00,10.0,10.0,150000,1.6e8)"))
+        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600003','2026-12-23',1,0,10.20,10.85,10.15,10.65,10.0,6.5,120000,1.2e8)"))
+        # Day 3 (2026-12-24): 600002 breaks below MA5 (~10.21) to 10.05; 600003 surges to 11.80 (+18% -> wide MA10 trail!)
+        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600002','2026-12-24',1,0,10.80,10.90,10.00,10.05,11.0,-8.6,180000,1.8e8)"))
+        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600003','2026-12-24',1,0,10.75,11.80,10.70,11.60,10.65,8.9,140000,1.6e8)"))
+        # Day 4 (2026-12-25): 600003 pulls back to 11.20 (above MA10 ~10.35 and above peak*0.91=10.74, even if near MA5) -> holds!
+        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600003','2026-12-25',1,0,11.50,11.60,11.10,11.20,11.60,-3.4,110000,1.2e8)"))
+        # Day 5 (2026-12-28): 600003 drops to 10.30 (< peak*0.91=10.74 and < MA10 ~10.38) -> WIDE_TRAIL_TP
+        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600003','2026-12-28',1,0,11.00,11.10,10.25,10.30,11.20,-8.0,130000,1.3e8)"))
 
-    caps = {"effective_position_cap_pct": 70, "effective_single_cap_pct": 17.5, "binding_source": "action_policy"}
+    caps = {"effective_position_cap_pct": 70, "effective_single_cap_pct": 23.33, "binding_source": "action_policy"}
     items = [
-        {"stock_code": sc, "stock_name": f"票{i}", "industry": f"行{i}", "lane": "short_term", "wallet": "main", "strategy_key": "icepoint", "close": 10.0, "auction_open": 10.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "main", "strategy_key": "icepoint", "stop_price": 9.35}}
+        {"stock_code": sc, "stock_name": f"票{i}", "industry": f"行{i}", "lane": "short_term", "wallet": "main", "strategy_key": "icepoint", "close": 10.0, "auction_open": 10.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "main", "strategy_key": "icepoint", "stop_price": 9.50}}
         for i, sc in enumerate(("600001", "600002", "600003"), start=1)
     ]
     sync_unified_paper_ledger(
@@ -221,25 +228,97 @@ def test_dynamic_structural_exits_limit_up_lock_climax_tp_and_ma5_trail():
     empty_pool = lambda d: {"trade_date": d, "verified_strategy_version": VERIFIED_STRATEGY_VERSION, "flat_items": []}
     s_d1 = sync_unified_paper_ledger(eng, market_truth={"trade_date": "2026-12-22"}, action_pool=empty_pool("2026-12-22"), effective_caps=caps, mode="review")
     assert s_d1["open_positions_count"] == 3
+    assert s_d1["initial_capital"] == 50000.0
 
-    # Day 2: 600001 exits CLIMAX_TAKE_PROFIT; 600002 sealed limit-up stays; 600003 strong (+5%) stays
+    # Day 2: 600001 exits CLIMAX_TAKE_PROFIT; 600002 sealed limit-up stays full; 600003 takes 50% partial at +7.5% & raises stop to BE
     s_d2 = sync_unified_paper_ledger(eng, market_truth={"trade_date": "2026-12-23"}, action_pool=empty_pool("2026-12-23"), effective_caps=caps, mode="review")
-    assert {p["stock_code"] for p in s_d2["open_positions"]} == {"600002", "600003"}
+    open_d2 = {p["stock_code"]: p for p in s_d2["open_positions"]}
+    assert set(open_d2) == {"600002", "600003"}
     assert s_d2["recent_closed_trades"][0]["stock_code"] == "600001"
     assert s_d2["recent_closed_trades"][0]["exit_reason"] == "CLIMAX_TAKE_PROFIT"
+    assert open_d2["600003"]["partial_taken"] is True
+    assert open_d2["600003"]["shares"] < open_d2["600003"]["initial_shares"]
+    assert open_d2["600003"]["hard_stop"] >= 10.03
 
-    # Day 3: 600002 breaks MA5 -> MA5_TRAIL_EXIT; 600003 stays
+    # Day 3: 600002 breaks MA5 -> MA5_TRAIL_EXIT; 600003 hits +18% -> wide MA10 trail active
     s_d3 = sync_unified_paper_ledger(eng, market_truth={"trade_date": "2026-12-24"}, action_pool=empty_pool("2026-12-24"), effective_caps=caps, mode="review")
     assert {p["stock_code"] for p in s_d3["open_positions"]} == {"600003"}
     assert s_d3["recent_closed_trades"][0]["exit_reason"] == "MA5_TRAIL_EXIT"
+    assert s_d3["open_positions"][0]["peak_pnl_pct"] >= 15.0
 
-    # Day 4..6: 600003 rides trend and exits on Day 6 TREND_CYCLE_EXIT
-    sync_unified_paper_ledger(eng, market_truth={"trade_date": "2026-12-25"}, action_pool=empty_pool("2026-12-25"), effective_caps=caps, mode="review")
-    sync_unified_paper_ledger(eng, market_truth={"trade_date": "2026-12-28"}, action_pool=empty_pool("2026-12-28"), effective_caps=caps, mode="review")
-    s_d6 = sync_unified_paper_ledger(eng, market_truth={"trade_date": "2026-12-29"}, action_pool=empty_pool("2026-12-29"), effective_caps=caps, mode="review")
-    assert s_d6["open_positions_count"] == 0
-    assert s_d6["recent_closed_trades"][0]["stock_code"] == "600003"
-    assert s_d6["recent_closed_trades"][0]["exit_reason"] == "TREND_CYCLE_EXIT"
+    # Day 4: 600003 survives mild pullback under wide MA10 trail
+    s_d4 = sync_unified_paper_ledger(eng, market_truth={"trade_date": "2026-12-25"}, action_pool=empty_pool("2026-12-25"), effective_caps=caps, mode="review")
+    assert {p["stock_code"] for p in s_d4["open_positions"]} == {"600003"}
+
+    # Day 5: 600003 breaks wide trail -> WIDE_TRAIL_TP with combined partial + runner positive PnL
+    s_d5 = sync_unified_paper_ledger(eng, market_truth={"trade_date": "2026-12-28"}, action_pool=empty_pool("2026-12-28"), effective_caps=caps, mode="review")
+    assert s_d5["open_positions_count"] == 0
+    tr = s_d5["recent_closed_trades"][0]
+    assert tr["stock_code"] == "600003"
+    assert tr["exit_reason"] == "WIDE_TRAIL_TP"
+    assert tr["partial_taken"] is True
+    assert tr["pnl_yuan"] > 400.0 and tr["net_ret_pct"] > 4.0
+
+
+def test_s4_50k_sizing_time_cut_indivisible_lot_and_drawdown_circuit_breaker():
+    assert ACCOUNT_CAPITAL_YUAN == 50_000.0
+    assert WALLETS["main"]["slots"] == 3
+    assert WALLETS["main"]["stop_ratio"] == 0.95
+
+    vp = build_operation_plan({"strategy_key": "icepoint", "close": 20.0}, signal_date="2026-12-22", buy_date="2026-12-23", sell_date="2026-12-24", rank=1)
+    assert vp["account_capital_yuan"] == 50_000.0
+    assert vp["stop_price"] == 19.0
+    assert vp["partial_tp_price"] == 21.5
+    assert vp["breakeven_stop_price"] == 20.06
+    assert vp["account_circuit_breaker_dd_pct"] == 12.0
+
+    # Paper ledger: Day-3 TIME_CUT (<+2% no partial) + indivisible 100-share lot BE_STOP
+    eng = _mem_db()
+    with eng.begin() as conn:
+        conn.execute(text("CREATE TABLE st_equity_daily_v2 (account_id VARCHAR(64), trade_date VARCHAR(10), total_equity REAL, peak_equity REAL, drawdown REAL)"))
+        for d in ["2026-12-17", "2026-12-18", "2026-12-21", "2026-12-22"]:
+            conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600011',:d,1,0,10.0,10.1,9.9,10.0,10.0,0.0,100000,1e8)"), {"d": d})
+            conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600012',:d,1,0,80.0,81.0,79.0,80.0,80.0,0.0,100000,2e8)"), {"d": d})
+        # Day 2 (12-23): 600011 sluggish (+1.0% -> stays through Day 2); 600012 (100sh @ 80) surges to 87.0 (+8.75% -> indivisible lot raises stop to 80.80)
+        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600011','2026-12-23',1,0,10.05,10.20,9.95,10.10,10.0,1.0,100000,1e8)"))
+        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600012','2026-12-23',1,0,80.50,87.00,80.20,85.00,80.0,6.25,110000,2e8)"))
+        # Day 3 (12-24): 600011 still <+2% (10.12) -> TIME_CUT; 600012 dips to 80.50 (<= raised BE stop 80.80) -> BE_STOP
+        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600011','2026-12-24',1,0,10.10,10.18,10.02,10.12,10.10,0.2,100000,1e8)"))
+        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600012','2026-12-24',1,0,84.00,84.50,80.50,81.20,85.0,-4.5,120000,2e8)"))
+
+    caps = {"effective_position_cap_pct": 70, "effective_single_cap_pct": 23.33, "binding_source": "action_policy"}
+    items = [
+        {"stock_code": "600011", "stock_name": "滞涨股", "industry": "电子", "lane": "short_term", "wallet": "main", "strategy_key": "icepoint", "close": 10.0, "auction_open": 10.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "main", "strategy_key": "icepoint", "stop_price": 9.50}},
+        {"stock_code": "600012", "stock_name": "高价一手股", "industry": "计算机", "lane": "short_term", "wallet": "main", "strategy_key": "icepoint", "close": 80.0, "auction_open": 80.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "main", "strategy_key": "icepoint", "stop_price": 76.0}},
+    ]
+    sync_unified_paper_ledger(
+        eng,
+        market_truth={"trade_date": "2026-12-21"},
+        action_pool={"trade_date": "2026-12-21", "execution_date": "2026-12-22", "verified_strategy_version": VERIFIED_STRATEGY_VERSION, "decision": {"status": "TRADE"}, "flat_items": items},
+        effective_caps=caps,
+        mode="auction",
+    )
+    empty_pool = lambda d: {"trade_date": d, "verified_strategy_version": VERIFIED_STRATEGY_VERSION, "flat_items": []}
+    sync_unified_paper_ledger(eng, market_truth={"trade_date": "2026-12-22"}, action_pool=empty_pool("2026-12-22"), effective_caps=caps, mode="review")
+    s_d2 = sync_unified_paper_ledger(eng, market_truth={"trade_date": "2026-12-23"}, action_pool=empty_pool("2026-12-23"), effective_caps=caps, mode="review")
+    by_p2 = {p["stock_code"]: p for p in s_d2["open_positions"]}
+    assert set(by_p2) == {"600011", "600012"}
+    assert by_p2["600012"]["shares"] == 100 and by_p2["600012"]["partial_taken"] is True
+    assert by_p2["600012"]["hard_stop"] == 80.8
+
+    s_d3 = sync_unified_paper_ledger(eng, market_truth={"trade_date": "2026-12-24"}, action_pool=empty_pool("2026-12-24"), effective_caps=caps, mode="review")
+    assert s_d3["open_positions_count"] == 0
+    exits = {t["stock_code"]: t["exit_reason"] for t in s_d3["recent_closed_trades"]}
+    assert exits == {"600011": "TIME_CUT", "600012": "BE_STOP"}
+
+    # Drawdown governor: >= 12% triggers hard circuit breaker (0% cap)
+    with eng.begin() as conn:
+        conn.execute(text("INSERT INTO st_equity_daily_v2 VALUES ('paper-main-v2', '2026-12-29', 43500.0, 50000.0, 0.13)"))
+    with eng.connect() as conn:
+        gov = evaluate_account_drawdown_governor(conn, "paper-main-v2")
+    assert gov["state"] == "CIRCUIT_BREAKER_12"
+    assert gov["cap_override_pct"] == 0
+    assert gov["position_scale"] == 0.0
 
 
 def test_ai_trading_copilot_live_cache_and_graceful_fallback(monkeypatch):

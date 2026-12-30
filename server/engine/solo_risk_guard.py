@@ -137,7 +137,9 @@ def evaluate_external_market_gate(conn, *, as_of_cutoff: str | None = None) -> d
 
 
 def evaluate_account_drawdown_governor(conn, account_id: str = "paper-main-v2") -> dict[str, Any]:
-    """Equity-curve drawdown governor: >5% DD halves cap; >8% DD locks to 10% trial mode."""
+    """Equity-curve drawdown governor: >=5% halves cap; >=8% locks to 10% trial; >=12% hard circuit breaker."""
+    from server.engine.verified_strategy import S4_ACCOUNT_CIRCUIT_BREAKER_DD_PCT
+
     try:
         row = conn.execute(
             text(
@@ -172,7 +174,10 @@ def evaluate_account_drawdown_governor(conn, account_id: str = "paper-main-v2") 
     dd_raw = float(row["drawdown"] or 0)
     dd_pct = round(max(dd_raw * 100.0 if dd_raw <= 1.0 else dd_raw, max(0.0, (1.0 - eq / pk) * 100.0) if pk > 0 else 0.0), 2)
 
-    if dd_pct >= 8.0:
+    if dd_pct >= S4_ACCOUNT_CIRCUIT_BREAKER_DD_PCT:
+        state, tone, scale, cap_ov = "CIRCUIT_BREAKER_12", "danger", 0.0, 0
+        label = f"🔴 回撤 {dd_pct:.1f}% ≥ {S4_ACCOUNT_CIRCUIT_BREAKER_DD_PCT:.0f}% · 触发总账户硬熔断（清仓停手）"
+    elif dd_pct >= 8.0:
         state, tone, scale, cap_ov = "TRIAL_LOCK", "danger", 0.25, 10
         label = f"🔴 回撤 {dd_pct:.1f}% ≥ 8% · 强锁 10% 试错仓"
     elif dd_pct >= 5.0:
@@ -435,7 +440,7 @@ def evaluate_premarket_health(conn, td: str) -> dict[str, Any]:
 
 KEY_SHADOW_LEDGER = "_solo_shadow_ledger"
 KEY_UNIFIED_PAPER_LEDGER = "_unified_four_lane_paper_ledger"
-UNIFIED_PAPER_INITIAL_CASH = 100000.0
+UNIFIED_PAPER_INITIAL_CASH = 50000.0
 UNIFIED_PAPER_FRICTION_PCT = 0.15
 
 
@@ -446,7 +451,7 @@ def _default_unified_paper_state() -> dict[str, Any]:
         "schema": "probiga.unified-four-lane-paper-ledger.v1",
         "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
         "mode": "SIMULATION_ONLY",
-        "label": f"已验证双钱包自动模拟盘（SIMULATION_ONLY · {VERIFIED_STRATEGY_VERSION}）",
+        "label": f"S4小亏大赚5万自动模拟盘（SIMULATION_ONLY · {VERIFIED_STRATEGY_VERSION}）",
         "automatic_real_order_submission": False,
         "real_order_authority": False,
         "initial_capital": UNIFIED_PAPER_INITIAL_CASH,
@@ -466,7 +471,12 @@ def _default_unified_paper_state() -> dict[str, Any]:
 
 
 def _summarize_unified_paper_state(state: dict[str, Any]) -> dict[str, Any]:
-    from server.engine.verified_strategy import VERIFIED_STRATEGY_VERSION, WALLETS
+    from server.engine.verified_strategy import (
+        ACCOUNT_CAPITAL_YUAN,
+        ETF_TREND_BUDGET_YUAN,
+        VERIFIED_STRATEGY_VERSION,
+        WALLETS,
+    )
 
     open_pos = list(state.get("open_positions") or [])
     closed = list(state.get("closed_trades") or [])
@@ -497,7 +507,7 @@ def _summarize_unified_paper_state(state: dict[str, Any]) -> dict[str, Any]:
         for p in open_pos if p.get("wallet") == "routine"
     )
     etf_track = state.get("etf_paper_track") if isinstance(state.get("etf_paper_track"), Mapping) else {}
-    etf_init = float(etf_track.get("initial_capital") or 30000.0)
+    etf_init = float(etf_track.get("initial_capital") or ETF_TREND_BUDGET_YUAN)
     etf_nav = float(etf_track.get("nav") or 1.0)
     etf_ret = round((etf_nav - 1.0) * 100.0, 2)
     etf_eq = float(etf_track.get("total_equity") or round(etf_init * etf_nav, 2))
@@ -515,10 +525,11 @@ def _summarize_unified_paper_state(state: dict[str, Any]) -> dict[str, Any]:
         "etf_active": bool(etf_track.get("last_trade_date")),
         "combined_nav": comb_nav,
         "combined_cum_return_pct": comb_ret,
-        "combined_equity_10w": round(100000.0 * comb_nav, 2),
+        "combined_equity_yuan": round(ACCOUNT_CAPITAL_YUAN * comb_nav, 2),
+        "combined_equity_5w": round(ACCOUNT_CAPITAL_YUAN * comb_nav, 2),
         "label": (
-            f"股70+ETF30 合成净值 {comb_nav:.4f} ({comb_ret:+.2f}%)｜"
-            f"70%自适应股票 {nav:.4f} ＋ 30%稳健ETF {etf_nav:.4f}"
+            f"5万股70+ETF30 合成净值 {comb_nav:.4f} ({comb_ret:+.2f}%)｜"
+            f"70%S4股票 {nav:.4f} ＋ 30%稳健ETF {etf_nav:.4f}"
         ),
     }
     return {
@@ -528,8 +539,8 @@ def _summarize_unified_paper_state(state: dict[str, Any]) -> dict[str, Any]:
         "verified_validation_target_days": 20,
         "verified_validation_label": f"模拟盘实盘前检验进度：{v_days}/20 个交易日（版本 {VERIFIED_STRATEGY_VERSION}）",
         "mode": "SIMULATION_ONLY",
-        "label": f"已验证自适应多模型模拟盘（SIMULATION_ONLY · {VERIFIED_STRATEGY_VERSION}）",
-        "entry_timing_rule": "09:26 开盘价买入（高开≥4%或低开<-3.5%跳过；国内主线需红开≥50%）· 动态结构离场（-6.5%硬止损 / 封板锁仓 / 冲高放量回落止盈 / 第2日弱切强留MA5追踪）",
+        "label": f"S4小亏大赚5万自动模拟盘（SIMULATION_ONLY · {VERIFIED_STRATEGY_VERSION}）",
+        "entry_timing_rule": "09:26 开盘价买入（5万3槽·高开≥4%或低开<-3.5%跳过；国内主线需红开≥50%）· S4小亏大赚离场（-5%硬止损 / +7.5%卖一半提保本 / T+3<+2%早切 / 封板锁仓 / MA5→MA10拿主升）",
         "automatic_real_order_submission": False,
         "real_order_authority": False,
         "active": bool(state.get("last_trade_date")),
@@ -545,9 +556,9 @@ def _summarize_unified_paper_state(state: dict[str, Any]) -> dict[str, Any]:
             "routine_cap_pct": 0.0,
         },
         "etf_paper_track": dict(etf_track) if etf_track else {
-            "initial_capital": 30000.0,
-            "cash": 30000.0,
-            "total_equity": 30000.0,
+            "initial_capital": ETF_TREND_BUDGET_YUAN,
+            "cash": ETF_TREND_BUDGET_YUAN,
+            "total_equity": ETF_TREND_BUDGET_YUAN,
             "nav": 1.0,
             "cum_return_pct": 0.0,
             "last_trade_date": "",
@@ -635,7 +646,24 @@ def sync_unified_paper_ledger(
         closed_trades: list[dict[str, Any]] = [dict(t) for t in (state.get("closed_trades") or [])]
         equity_curve: list[dict[str, Any]] = [dict(e) for e in (state.get("equity_curve") or [])]
 
-        from server.engine.verified_strategy import MAX_PER_INDUSTRY, VERIFIED_STRATEGY_VERSION, WALLETS
+        from server.engine.verified_strategy import (
+            ETF_TREND_BUDGET_YUAN,
+            MAX_PER_INDUSTRY,
+            S4_BREAKEVEN_BUFFER_PCT,
+            S4_CLIMAX_HIGH_PCT,
+            S4_CLIMAX_PULLBACK_PCT,
+            S4_CLIMAX_VOL_RATIO,
+            S4_INDIVISIBLE_LOT_BE_PCT,
+            S4_MAX_HOLD_DAYS,
+            S4_PARTIAL_TP_PCT,
+            S4_TIME_CUT_HOLD_DAY,
+            S4_TIME_CUT_MIN_GAIN_PCT,
+            S4_TRAIL_DD1_PCT,
+            S4_TRAIL_DD2_PCT,
+            S4_WIDE_TRAIL_PEAK_PCT,
+            VERIFIED_STRATEGY_VERSION,
+            WALLETS,
+        )
 
         is_verified_pool = bool(
             action_pool.get("verified_strategy_version")
@@ -653,25 +681,30 @@ def sync_unified_paper_ledger(
                 no_trade = True
         legacy_archived_positions: list[dict[str, Any]] = list(state.get("legacy_archived_positions") or [])
         legacy_pre_verified_snapshot = state.get("legacy_pre_verified_snapshot")
+        migrated_version = False
         if is_verified_pool:
+            prev_ver = str(state.get("verified_strategy_version") or "")
             legacy_open = [
                 p for p in open_positions
-                if not (p.get("verified_strategy_version") == VERIFIED_STRATEGY_VERSION or p.get("wallet") in WALLETS)
+                if p.get("verified_strategy_version") != VERIFIED_STRATEGY_VERSION
             ]
             verified_open = [
                 p for p in open_positions
-                if (p.get("verified_strategy_version") == VERIFIED_STRATEGY_VERSION or p.get("wallet") in WALLETS)
+                if p.get("verified_strategy_version") == VERIFIED_STRATEGY_VERSION
             ]
-            if legacy_open:
-                if legacy_pre_verified_snapshot is None:
-                    legacy_pre_verified_snapshot = {
-                        "archived_at": now_str,
-                        "reason": f"策略升级至 {VERIFIED_STRATEGY_VERSION}，旧模拟仓可逆归档，新策略独立从初始资金起算",
-                        "nav": float(state.get("nav") or 1.0),
-                        "cash": round(cash, 2),
-                        "closed_trades_count": len(closed_trades),
-                        "closed_trades": list(closed_trades[:120]),
-                    }
+            version_switched = bool(prev_ver and prev_ver != VERIFIED_STRATEGY_VERSION)
+            if legacy_open or (version_switched and not verified_open):
+                migrated_version = True
+                legacy_pre_verified_snapshot = {
+                    "archived_at": now_str,
+                    "previous_version": prev_ver or "legacy",
+                    "reason": f"策略升级至 {VERIFIED_STRATEGY_VERSION}，旧模拟仓可逆归档，新策略独立从5万初始资金起算",
+                    "initial_capital": round(init_cap, 2),
+                    "nav": float(state.get("nav") or 1.0),
+                    "cash": round(cash, 2),
+                    "closed_trades_count": len(closed_trades),
+                    "closed_trades": list(closed_trades[:120]),
+                }
                 for lp in legacy_open:
                     legacy_archived_positions.append({
                         **lp,
@@ -680,6 +713,7 @@ def sync_unified_paper_ledger(
                     })
                 open_positions = verified_open
                 if not verified_open:
+                    init_cap = UNIFIED_PAPER_INITIAL_CASH
                     cash = init_cap
                     closed_trades = [t for t in closed_trades if t.get("verified_strategy_version") == VERIFIED_STRATEGY_VERSION]
                     state["peak_nav"] = 1.0
@@ -722,6 +756,7 @@ def sync_unified_paper_ledger(
                 closes = [float(x["close"] or 0.0) for x in seq if float(x["close"] or 0.0) > 0]
                 vols = [float(x["volume"] or 0.0) for x in seq]
                 ma5_v = sum(closes[-5:]) / 5.0 if len(closes) >= 5 else 0.0
+                ma10_v = sum(closes[-10:]) / 10.0 if len(closes) >= 10 else 0.0
                 ma20_v = sum(closes[-20:]) / 20.0 if len(closes) >= 20 else 0.0
                 prev_vols = [v for v in vols[:-1][-5:] if v > 0]
                 cur_vol = float(cur_b.get("volume") or 0.0)
@@ -736,6 +771,7 @@ def sync_unified_paper_ledger(
                     "quality_status": str(cur_b.get("quality_status") or "").upper(),
                     "change_pct": chg_v,
                     "ma5": ma5_v,
+                    "ma10": ma10_v,
                     "ma20": ma20_v,
                     "vol_ratio": vol_ratio,
                 }
@@ -749,7 +785,7 @@ def sync_unified_paper_ledger(
             entry_px = float(pos.get("entry_price") or 0.0)
             is_verified_pos = bool(pos.get("verified_strategy_version") or pos.get("wallet") in WALLETS)
             w_key = str(pos.get("wallet") or "main")
-            def_stop_ratio = float((WALLETS.get(w_key) or {}).get("stop_ratio") or 0.93) if is_verified_pos else 0.94
+            def_stop_ratio = float((WALLETS.get(w_key) or {}).get("stop_ratio") or 0.95) if is_verified_pos else 0.94
             stop_px = float(pos.get("hard_stop") or pos.get("stop_price") or (round(entry_px * def_stop_ratio, 4) if entry_px > 0 else 0.0))
             if stop_px > 0:
                 pos["hard_stop"] = round(stop_px, 4)
@@ -765,14 +801,34 @@ def sync_unified_paper_ledger(
             shares = int(pos.get("shares") or 0)
             cls_pnl = ((bar["close"] / entry_px) - 1.0) * 100.0 if entry_px > 0 else 0.0
             if is_verified_pos:
-                # Dynamic structural exit (adaptive-v2): Day 1 T+1 lock; Day 2+ hard stop (-6.5%),
-                # limit-up lock, climax pullback take-profit, Day-2 weak cut vs Day 3..6 MA5 trend trail.
+                # S4 Asymmetric Split-Runner Exit (asymmetric-s4-20261230):
+                # Day 1 T+1 lock; Day 2+ tight -5% hard stop (or BE stop after partial), sealed ZT lock,
+                # +7.5% sell-half + raise stop to breakeven (+0.3%; +1% for 100sh), climax blowoff exit,
+                # Day 3 dead-money time cut (<+2%), uncapped MA5 -> MA10 (>=+15% peak) trail up to 25 sellable days.
+                half_fee = UNIFIED_PAPER_FRICTION_PCT / 2.0 / 100.0
+                init_shares = int(pos.get("initial_shares") or shares)
+                init_cost = float(
+                    pos.get("initial_cost_amount")
+                    or pos.get("cost_amount")
+                    or (init_shares * entry_px * (1.0 + half_fee))
+                )
+                realized_proc = float(pos.get("realized_proceeds_yuan") or 0.0)
+                partial_taken = bool(pos.get("partial_taken"))
+                prev_peak_px = float(pos.get("peak_price") or entry_px or bar["close"])
+                hi_v = float(bar.get("high") or bar["close"])
+                lo_v = float(bar.get("low") or bar["close"])
+                op_v = float(bar.get("open") or bar["close"])
+                cl_v = float(bar["close"])
                 if entry_date == td:
-                    pos["latest_price"] = round(bar["close"], 4)
+                    peak_px = max(prev_peak_px, hi_v)
+                    peak_pnl = ((peak_px / entry_px - 1.0) * 100.0) if entry_px > 0 else 0.0
+                    pos["latest_price"] = round(cl_v, 4)
                     pos["last_mark_date"] = td
                     pos["holding_days"] = 1
+                    pos["peak_price"] = round(peak_px, 4)
+                    pos["peak_pnl_pct"] = round(peak_pnl, 2)
                     pos["unrealized_pnl_pct"] = round(cls_pnl, 2)
-                    pos["last_diagnosis"] = f"买入第1天(T+1锁仓) · 硬止损 {stop_px:.2f} · 动态跟踪"
+                    pos["last_diagnosis"] = f"买入第1天(T+1锁仓) · 硬止损 {stop_px:.2f} (-5%) · 达+7.5%卖一半提保本"
                     remaining_open.append(pos)
                     continue
                 hold_days = max(2, int(pos.get("holding_days") or 1) + (1 if last_mark < td else 0))
@@ -789,48 +845,114 @@ def sync_unified_paper_ledger(
                     and bar.get("change_pct", 0.0) >= board_limit
                 )
                 ma5_v = float(bar.get("ma5") or 0.0)
+                ma10_v = float(bar.get("ma10") or 0.0)
                 vr_v = float(bar.get("vol_ratio") or 1.0)
-                hi_v = float(bar.get("high") or bar["close"])
-                lo_v = float(bar.get("low") or bar["close"])
-                op_v = float(bar.get("open") or bar["close"])
-                cl_v = float(bar["close"])
                 pullback_from_hi = ((cl_v / hi_v - 1.0) * 100.0) if hi_v > 0 else 0.0
+                peak_px = max(prev_peak_px, hi_v)
+                peak_pnl = ((peak_px / entry_px - 1.0) * 100.0) if entry_px > 0 else 0.0
 
                 exit_reason = ""
                 exit_px = cl_v
                 if not is_suspended and not is_limit_down_locked:
+                    # 1. Conservative hard/breakeven stop check before upside actions
                     if stop_px > 0 and (lo_v <= stop_px or cl_v <= stop_px):
-                        exit_reason = "HARD_STOP"
+                        exit_reason = "BE_STOP" if (partial_taken and entry_px > 0 and stop_px >= entry_px) else "HARD_STOP"
                         exit_px = min(op_v, stop_px) if (lo_v <= stop_px and op_v > 0) else cl_v
                     elif is_limit_up_sealed:
-                        exit_reason = ""  # Sealed limit-up: lock & ride trend!
-                    elif hi_v >= entry_px * 1.06 and pullback_from_hi <= -4.5 and vr_v >= 1.8:
-                        exit_reason = "CLIMAX_TAKE_PROFIT"
-                        exit_px = cl_v
-                    elif hold_days == 2 and (cls_pnl < 3.0 or (ma5_v > 0 and cl_v < ma5_v)):
-                        exit_reason = "T2_WEAK_ROTATE"
-                        exit_px = cl_v
-                    elif hold_days >= 3 and ((ma5_v > 0 and cl_v < ma5_v) or cl_v < entry_px):
-                        exit_reason = "MA5_TRAIL_EXIT"
-                        exit_px = cl_v
-                    elif hold_days >= 6:
-                        exit_reason = "TREND_CYCLE_EXIT"
-                        exit_px = cl_v
+                        exit_reason = ""  # Sealed limit-up: lock & ride main wave!
+                    else:
+                        # 2. Climax blowoff (high >= +7%, pullback <= -4.5%, vol >= 1.8x)
+                        is_climax = (
+                            entry_px > 0
+                            and hi_v >= entry_px * (1.0 + S4_CLIMAX_HIGH_PCT / 100.0)
+                            and pullback_from_hi <= S4_CLIMAX_PULLBACK_PCT
+                            and vr_v >= S4_CLIMAX_VOL_RATIO
+                        )
+                        if is_climax:
+                            if not partial_taken and shares >= 200 and cl_v >= op_v:
+                                sell_sh = (shares // 200) * 100
+                                part_proc = round(sell_sh * cl_v * (1.0 - half_fee), 2)
+                                cash = round(cash + part_proc, 2)
+                                realized_proc = round(realized_proc + part_proc, 2)
+                                shares -= sell_sh
+                                partial_taken = True
+                                stop_px = max(stop_px, round(entry_px * (1.0 + S4_BREAKEVEN_BUFFER_PCT / 100.0), 4))
+                                pos["shares"] = shares
+                                pos["realized_proceeds_yuan"] = realized_proc
+                                pos["partial_taken"] = True
+                                pos["partial_exit_date"] = td
+                                pos["partial_exit_price"] = round(cl_v, 4)
+                                pos["hard_stop"] = round(stop_px, 4)
+                                pos["stop_price"] = round(stop_px, 4)
+                            else:
+                                exit_reason = "CLIMAX_TAKE_PROFIT"
+                                exit_px = cl_v
+
+                        # 3. First-tier +7.5% partial take-profit + breakeven stop promotion
+                        if (
+                            not exit_reason
+                            and not partial_taken
+                            and entry_px > 0
+                            and hi_v >= entry_px * (1.0 + S4_PARTIAL_TP_PCT / 100.0)
+                        ):
+                            tp_px = round(entry_px * (1.0 + S4_PARTIAL_TP_PCT / 100.0), 4)
+                            fill_tp = max(op_v, tp_px) if op_v > 0 else tp_px
+                            if shares >= 200:
+                                sell_sh = (shares // 200) * 100
+                                part_proc = round(sell_sh * fill_tp * (1.0 - half_fee), 2)
+                                cash = round(cash + part_proc, 2)
+                                realized_proc = round(realized_proc + part_proc, 2)
+                                shares -= sell_sh
+                                partial_taken = True
+                                stop_px = max(stop_px, round(entry_px * (1.0 + S4_BREAKEVEN_BUFFER_PCT / 100.0), 4))
+                                pos["shares"] = shares
+                                pos["realized_proceeds_yuan"] = realized_proc
+                                pos["partial_taken"] = True
+                                pos["partial_exit_date"] = td
+                                pos["partial_exit_price"] = round(fill_tp, 4)
+                                pos["hard_stop"] = round(stop_px, 4)
+                                pos["stop_price"] = round(stop_px, 4)
+                            else:
+                                # Indivisible 100-share lot: hold full lot and tighten stop above entry (+1.0%)
+                                partial_taken = True
+                                stop_px = max(stop_px, round(entry_px * (1.0 + S4_INDIVISIBLE_LOT_BE_PCT / 100.0), 4))
+                                pos["partial_taken"] = True
+                                pos["hard_stop"] = round(stop_px, 4)
+                                pos["stop_price"] = round(stop_px, 4)
+
+                        # 4. Day-3 dead-money time cut & Day 3+ uncapped MA5 -> MA10 trailing runner
+                        if not exit_reason:
+                            if hold_days == S4_TIME_CUT_HOLD_DAY and not partial_taken and cls_pnl < S4_TIME_CUT_MIN_GAIN_PCT:
+                                exit_reason = "TIME_CUT"
+                                exit_px = cl_v
+                            elif hold_days >= S4_TIME_CUT_HOLD_DAY:
+                                if peak_pnl >= S4_WIDE_TRAIL_PEAK_PCT:
+                                    wide_dd_px = peak_px * (1.0 - S4_TRAIL_DD2_PCT / 100.0)
+                                    if (ma10_v > 0 and cl_v < ma10_v) or cl_v < wide_dd_px:
+                                        exit_reason = "WIDE_TRAIL_TP"
+                                        exit_px = cl_v
+                                else:
+                                    trail_dd_px = peak_px * (1.0 - S4_TRAIL_DD1_PCT / 100.0)
+                                    if (ma5_v > 0 and cl_v < ma5_v) or cl_v < trail_dd_px:
+                                        exit_reason = "MA5_TRAIL_EXIT"
+                                        exit_px = cl_v
+                        if not exit_reason and hold_days >= S4_MAX_HOLD_DAYS:
+                            exit_reason = "MAX_HOLD_EXIT"
+                            exit_px = cl_v
 
                 if exit_reason:
-                    gross_ret_pct = ((exit_px / entry_px - 1.0) * 100.0) if entry_px > 0 else 0.0
-                    net_ret_pct = round(gross_ret_pct - UNIFIED_PAPER_FRICTION_PCT, 2)
-                    half_fee = UNIFIED_PAPER_FRICTION_PCT / 2.0 / 100.0
-                    proceeds = round(shares * exit_px * (1.0 - half_fee), 2)
-                    pnl_yuan = round(proceeds - float(pos.get("cost_amount") or shares * entry_px * (1.0 + half_fee)), 2)
-                    cash = round(cash + proceeds, 2)
+                    final_proc = round(shares * exit_px * (1.0 - half_fee), 2)
+                    cash = round(cash + final_proc, 2)
+                    total_proc = round(realized_proc + final_proc, 2)
+                    pnl_yuan = round(total_proc - init_cost, 2)
+                    net_ret_pct = round((total_proc / init_cost - 1.0) * 100.0, 2) if init_cost > 0 else 0.0
                     closed_trades.insert(
                         0,
                         {
                             "stock_code": code,
                             "stock_name": str(pos.get("stock_name") or code),
                             "lane": str(pos.get("lane") or "short_term"),
-                            "lane_name": str(pos.get("strategy_label") or pos.get("lane_name") or "自适应主仓"),
+                            "lane_name": str(pos.get("strategy_label") or pos.get("lane_name") or "S4小亏大赚主仓"),
                             "wallet": w_key,
                             "strategy_key": str(pos.get("strategy_key") or ""),
                             "verified_strategy_version": str(pos.get("verified_strategy_version") or VERIFIED_STRATEGY_VERSION),
@@ -838,7 +960,9 @@ def sync_unified_paper_ledger(
                             "exit_date": td,
                             "entry_price": round(entry_px, 4),
                             "exit_price": round(exit_px, 4),
-                            "shares": shares,
+                            "shares": init_shares,
+                            "exit_shares": shares,
+                            "partial_taken": partial_taken,
                             "holding_days": hold_days,
                             "exit_reason": exit_reason,
                             "net_ret_pct": net_ret_pct,
@@ -850,15 +974,19 @@ def sync_unified_paper_ledger(
                 pos["last_mark_date"] = td
                 pos["holding_days"] = hold_days
                 pos["unrealized_pnl_pct"] = round(cls_pnl, 2)
-                pos["peak_pnl_pct"] = round(max(float(pos.get("peak_pnl_pct") or 0.0), cls_pnl), 2)
+                pos["peak_price"] = round(peak_px, 4)
+                pos["peak_pnl_pct"] = round(peak_pnl, 2)
                 if is_suspended:
                     pos["last_diagnosis"] = "今日停牌无法成交卖出 · 顺延至复牌日"
                 elif is_limit_down_locked:
                     pos["last_diagnosis"] = "今日一字跌停无法卖出 · 顺延至次日"
                 elif is_limit_up_sealed:
                     pos["last_diagnosis"] = f"涨停封板锁仓({cls_pnl:+.1f}%) · 绝不卖飞，次日看承接"
+                elif partial_taken:
+                    trail_tag = f"10日线({ma10_v:.2f})" if peak_pnl >= S4_WIDE_TRAIL_PEAK_PCT else f"5日线({ma5_v:.2f})"
+                    pos["last_diagnosis"] = f"已半仓锁利(+7.5%) · 止损已提保本({stop_px:.2f}) · 余仓沿{trail_tag}拿主升(第{hold_days}天)"
                 else:
-                    pos["last_diagnosis"] = f"趋势走强({cls_pnl:+.1f}%) · 沿5日线({ma5_v:.2f})锁仓拿主升(第{hold_days}/6天)"
+                    pos["last_diagnosis"] = f"趋势持仓({cls_pnl:+.1f}%) · 硬止损 {stop_px:.2f} · 达+7.5%先卖一半提保本(第{hold_days}天)"
                 remaining_open.append(pos)
                 continue
 
@@ -1046,11 +1174,18 @@ def sync_unified_paper_ledger(
                             "entry_price": round(px, 4),
                             "latest_price": round(px, 4),
                             "shares": shares,
+                            "initial_shares": shares,
                             "cost_amount": cost_with_fee,
+                            "initial_cost_amount": cost_with_fee,
+                            "realized_proceeds_yuan": 0.0,
+                            "partial_taken": False,
+                            "partial_exit_date": "",
+                            "partial_exit_price": None,
                             "weight_pct": round(gross_cost / total_eq_now * 100.0, 1) if total_eq_now > 0 else 0.0,
                             "hard_stop": stop_px,
                             "stop_price": stop_px,
-                            "take_profit_1": 0.0,
+                            "take_profit_1": round(px * (1.0 + S4_PARTIAL_TP_PCT / 100.0), 4),
+                            "peak_price": round(px, 4),
                             "peak_pnl_pct": 0.0,
                             "holding_days": 1,
                             "unrealized_pnl_pct": 0.0,
@@ -1163,11 +1298,11 @@ def sync_unified_paper_ledger(
         new_curve = [prev_curve_by_d[k] for k in sorted(prev_curve_by_d)[-90:]]
 
         # Non-breaking 30% ETF Risk-Parity paper track (marked on review, monthly rebalance, never resets 20d stock counter)
-        etf_track_raw = state.get("etf_paper_track")
+        etf_track_raw = None if migrated_version else state.get("etf_paper_track")
         etf_track: dict[str, Any] = dict(etf_track_raw) if isinstance(etf_track_raw, Mapping) else {
-            "initial_capital": 30000.0,
-            "cash": 30000.0,
-            "total_equity": 30000.0,
+            "initial_capital": ETF_TREND_BUDGET_YUAN,
+            "cash": ETF_TREND_BUDGET_YUAN,
+            "total_equity": ETF_TREND_BUDGET_YUAN,
             "nav": 1.0,
             "cum_return_pct": 0.0,
             "last_trade_date": "",
@@ -1182,8 +1317,8 @@ def sync_unified_paper_ledger(
                 for x in etf_items if float(x.get("close") or 0.0) > 0
             }
             cur_etf_pos = [dict(p) for p in (etf_track.get("positions") or []) if int(p.get("shares") or 0) > 0]
-            etf_cash = float(etf_track.get("cash") if etf_track.get("cash") is not None else 30000.0)
-            etf_init_cap = float(etf_track.get("initial_capital") or 30000.0)
+            etf_cash = float(etf_track.get("cash") if etf_track.get("cash") is not None else ETF_TREND_BUDGET_YUAN)
+            etf_init_cap = float(etf_track.get("initial_capital") or ETF_TREND_BUDGET_YUAN)
             cur_month = td[:7]
             if not cur_etf_pos or str(etf_track.get("last_rebalance_month") or "") != cur_month:
                 # Mark old holdings to close before monthly rebalance
@@ -1191,7 +1326,7 @@ def sync_unified_paper_ledger(
                     int(p["shares"]) * px_by_etf.get(str(p["etf_code"]).zfill(6), float(p.get("latest_price") or p.get("cost_price") or 0.0))
                     for p in cur_etf_pos
                 )
-                scale = (eq_before / float(etf_wallet_doc.get("budget_yuan") or 30000.0)) if eq_before > 0 else 1.0
+                scale = (eq_before / float(etf_wallet_doc.get("budget_yuan") or ETF_TREND_BUDGET_YUAN)) if eq_before > 0 else 1.0
                 new_pos: list[dict[str, Any]] = []
                 spent = 0.0
                 for it in etf_items:
@@ -1237,7 +1372,7 @@ def sync_unified_paper_ledger(
             "schema": "probiga.unified-four-lane-paper-ledger.v1",
             "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
             "mode": "SIMULATION_ONLY",
-            "label": f"已验证双钱包自动模拟盘（SIMULATION_ONLY · {VERIFIED_STRATEGY_VERSION}）",
+            "label": f"S4小亏大赚5万自动模拟盘（SIMULATION_ONLY · {VERIFIED_STRATEGY_VERSION}）",
             "automatic_real_order_submission": False,
             "real_order_authority": False,
             "initial_capital": init_cap,

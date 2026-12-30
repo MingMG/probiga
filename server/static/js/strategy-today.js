@@ -344,7 +344,7 @@
         var walletStripHtml = (pulseObj && pulseObj.active) ? '' : (
             '<div class="lp-prob-strip" style="background:' + (mk.pool_status === 'WAITING_DATA' ? '#fffbeb' : '#f8fafc') + '">'
             + '<span style="font-weight:700;color:#0f172a">' + esc(decObj.headline || mk.headline || '自适应双核策略待更新') + '</span>'
-            + '<span style="font-size:11.5px;color:#475569">10万分配：自适应股票主仓7万（最多4只·动态5日线止盈/-6.5%止损）＋ 稳健趋势ETF底仓3万</span>'
+            + '<span style="font-size:11.5px;color:#475569">5万分配：S4小亏大赚股票主仓3.5万（最多3只·-5%紧止损/+7.5%卖一半提保本/MA5→MA10拿主升）＋ 稳健趋势ETF底仓1.5万</span>'
             + (dataBarParts.length ? '<span style="font-size:11.5px;color:#475569;margin-left:auto">' + dataBarParts.join(' · ') + '</span>' : '')
             + '</div>'
         );
@@ -362,7 +362,7 @@
         var etfWalletHtml = '';
         if (etfWalletObj && etfWalletObj.status === 'READY' && Array.isArray(etfWalletObj.items) && etfWalletObj.items.length) {
             etfWalletHtml = '<div class="lp-prob-strip" style="background:#f0fdf4;border-bottom:1px solid #bbf7d0;flex-wrap:wrap;gap:8px">'
-                + '<span style="font-weight:700;color:#166534">🛡️ 稳健趋势ETF底仓（30%·3万）：</span>'
+                + '<span style="font-weight:700;color:#166534">🛡️ 稳健趋势ETF底仓（30%·1.5万）：</span>'
                 + (etfWalletObj.rebalance_status_label ? '<span style="font-size:11.5px;font-weight:600;color:' + (etfWalletObj.rebalance_action_due ? '#0369a1' : '#166534') + '">' + esc(etfWalletObj.rebalance_status_label) + '</span>' : '')
                 + etfWalletObj.items.map(function (it) {
                     var pctStr = (it.ret20_pct >= 0 ? '+' : '') + Number(it.ret20_pct || 0).toFixed(1) + '%';
@@ -659,7 +659,7 @@
             var vpCardHtml = '';
             if (s.verified_plan) {
                 var vp = s.verified_plan;
-                vpCardHtml = '<div class="lp-sec" style="background:#eff6ff;border-color:#bfdbfe"><h4>📋 10万账户操作卡片（' + esc(vp.wallet_label || '') + ' · ' + esc(vp.strategy_label || '') + ' · ' + esc(vp.rank_label || '') + '）</h4>'
+                vpCardHtml = '<div class="lp-sec" style="background:#eff6ff;border-color:#bfdbfe"><h4>📋 5万账户操作卡片（' + esc(vp.wallet_label || '') + ' · ' + esc(vp.strategy_label || '') + ' · ' + esc(vp.rank_label || '') + '）</h4>'
                     + '<div><b>买入挂单：</b>' + esc(vp.buy_instruction || '—') + '</div>'
                     + '<div style="margin-top:4px"><b>卖出时间：</b>' + esc(vp.sell_instruction || '—') + '</div>'
                     + '<div style="margin-top:4px"><b>止损参考：</b>' + esc(vp.stop_instruction || '—') + '（最多亏约 <b>' + esc(Math.round(Number(vp.max_loss_yuan || 0))) + ' 元</b>）</div>'
@@ -923,7 +923,7 @@
             var html = '<div class="lp-wrap">'
                 + '<div class="lp-card" style="padding:16px 18px">'
                 + '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px">'
-                + '<div><h3 style="margin:0;font-size:16px">🧬 每日自检成绩单（规则版本 ' + esc(d.verified_strategy_version || 'adaptive-v2') + '）</h3>'
+                + '<div><h3 style="margin:0;font-size:16px">🧬 每日自检成绩单（规则版本 ' + esc(d.verified_strategy_version || 'asymmetric-s4') + '）</h3>'
                 + '<div style="font-size:12px;color:#6b7280;margin-top:2px">'
                 + (d.auto_weight_evolution_frozen ? '🔒 规则权重已固定（1.00x，禁止自动漂移；仅做每日复盘与模拟盘对照）' : '快慢双层自适应权重（严格锁在 0.70x~1.30x）')
                 + ' · 数据日 ' + esc(d.trade_date || '—') + '</div></div>'

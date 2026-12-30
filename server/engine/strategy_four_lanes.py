@@ -1751,7 +1751,7 @@ def build_four_lane_pool(
                 continue
             vp_try = build_operation_plan(cand, signal_date=td, buy_date=buy_d, sell_date=sell_d, rank=overall_rank + 1)
             if int(vp_try.get("shares") or 0) <= 0:
-                vetoed.append({"stock_code": sc_k, "stock_name": cand["stock_name"], "reason": "10万账户单只预算不足买1手，自动顺延下一只"})
+                vetoed.append({"stock_code": sc_k, "stock_name": cand["stock_name"], "reason": "5万账户单只预算不足买1手，自动顺延下一只"})
                 continue
             overall_rank += 1
             key_cnt += 1
@@ -1806,10 +1806,10 @@ def build_four_lane_pool(
         "sector_concentration_cap_pct": SECTOR_CONCENTRATION_CAP_PCT,
         "intraday_time_windows": [],
         "lane_notes": {
-            "short_term": f"自适应股票主仓（70% · 最多4只 · {VERIFIED_STRATEGY_VERSION}）",
-            "swing": "已合并至自适应主仓（动态5日线移动止盈）",
-            "main_wave": "已合并至自适应主仓",
-            "mainline": "已合并至自适应主仓（国内主线 09:26 红开≥50% 确认）",
+            "short_term": f"S4小亏大赚股票主仓（70%·3.5万 · 最多3只 · {VERIFIED_STRATEGY_VERSION}）",
+            "swing": "已合并至S4小亏大赚主仓（+7.5%卖一半提保本 · MA5→MA10拿主升）",
+            "main_wave": "已合并至S4小亏大赚主仓",
+            "mainline": "已合并至S4小亏大赚主仓（国内主线 09:26 红开≥50% 确认）",
         },
         "lanes": lanes,
         "flat_items": flat,
@@ -1882,7 +1882,7 @@ def confirm_auction_pool(
     market_open_up_pct: float | None = None,
     persist: bool = True,
 ) -> dict[str, Any]:
-    """09:26 gate for adaptive-v2 picks: open gap in [-3.5%, +4%) (+ broad red-open ≥50% for domestic mainline)."""
+    """09:26 gate for S4 asymmetric picks: open gap in [-3.5%, +4%) (+ broad red-open ≥50% for domestic mainline)."""
     updated = json.loads(json.dumps(pool_doc, ensure_ascii=False, default=str))
     items = [dict(x) for x in (updated.get("flat_items") or []) if isinstance(x, dict)]
     if not items and isinstance(updated.get("lanes"), Mapping):

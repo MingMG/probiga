@@ -2597,12 +2597,14 @@ def evaluate_holding_risk_discipline_rules(
             "qty": qty,
         })
 
-    if pnl_pct is not None and pnl_pct <= -8.0:
+    from server.engine.verified_strategy import S4_HARD_STOP_PCT, S4_PARTIAL_TP_PCT
+
+    if pnl_pct is not None and pnl_pct <= S4_HARD_STOP_PCT:
         _hit(
             "HARD_STOP",
             3,
             f"🔴 硬止损红线 ({pnl_pct:+.2f}%)",
-            f"浮亏 {pnl_pct:+.2f}% 已破 -8% 硬红线（现价 {price:.2f} / 成本 {cost_price:.2f}），严禁补仓死扛，反抽减仓/果断止损。",
+            f"浮亏 {pnl_pct:+.2f}% 已破 {S4_HARD_STOP_PCT:.0f}% 硬红线（现价 {price:.2f} / 成本 {cost_price:.2f}），严禁补仓死扛，反抽减仓/果断止损。",
         )
     elif pnl_pct is not None and pnl_pct < 0 and ma10 and price < ma10 * 0.985:
         _hit(
@@ -2630,6 +2632,16 @@ def evaluate_holding_risk_discipline_rules(
             f"浮盈 {pnl_pct:+.2f}% 但自日内高点回落 {pullback_pct:+.1f}%（现价 {price:.2f}"
             + (f" / MA5 {ma5:.2f}" if ma5 else "")
             + "），逢反抽锁利不坐过山车。",
+        )
+
+    if pnl_pct is not None and pnl_pct >= S4_PARTIAL_TP_PCT and chg < 9.5:
+        be_px = round(cost_price * 1.003, 2) if cost_price else price
+        _hit(
+            "PARTIAL_TP_75",
+            2,
+            f"🟢 达+{S4_PARTIAL_TP_PCT:.1f}%先卖一半提保本 ({pnl_pct:+.2f}%)",
+            f"浮盈 {pnl_pct:+.2f}% 已触达 S4 首档兑现位（现价 {price:.2f} / 成本 {cost_price:.2f}），"
+            f"按纪律先卖出 50% 锁定安全垫，余仓止损上移至保本({be_px:.2f})，沿 MA5/MA10 拿主升。",
         )
     return hits
 
