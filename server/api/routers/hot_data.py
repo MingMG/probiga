@@ -13489,7 +13489,7 @@ def monitor_data(date: str = Query(default_factory=lambda: datetime.now(timezone
         index_data_time = trade_date if csi1000_price is not None else None
         index_source = "sm_index_kline" if csi1000_price is not None else None
         index_status = "close" if csi1000_price is not None else "unavailable"
-        if current_overview and (trade_date == observed_at.date().isoformat() or csi1000_price is None):
+        if current_overview and (trade_date == today_text or csi1000_price is None):
             try:
                 current_index_rows = _read_sql(
                     "SELECT price, change_pct, snapshot_at FROM sm_index_current WHERE index_code = '000852' LIMIT 1"
