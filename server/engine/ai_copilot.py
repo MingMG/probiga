@@ -203,11 +203,13 @@ def _compact_context(cockpit: Mapping[str, Any]) -> tuple[dict[str, Any], str, b
     for x in (pb.get("dragons") or []) + (pb.get("pullbacks") or []):
         if isinstance(x, Mapping):
             vp = x.get("verified_plan") if isinstance(x.get("verified_plan"), Mapping) else {}
+            dn = x.get("drive_nature") if isinstance(x.get("drive_nature"), Mapping) else {}
             cands.append({
                 "code": x.get("stock_code"),
                 "name": x.get("stock_name"),
                 "ind": x.get("industry"),
                 "track": vp.get("strategy_label") or x.get("role"),
+                "drive": f"{dn.get('label', '')}({dn.get('reason', '')})" if dn.get("label") else "",
                 "px": x.get("live_price") if x.get("live_price") is not None else x.get("close"),
                 "chg": x.get("live_change_pct") if x.get("live_change_pct") is not None else x.get("change_pct"),
                 "auction": x.get("auction_status") or "待确认",
@@ -230,6 +232,7 @@ def _compact_context(cockpit: Mapping[str, Any]) -> tuple[dict[str, Any], str, b
     holdings = []
     for h in (hg.get("items") or []):
         if isinstance(h, Mapping) and h.get("source") != "PAPER_V2":
+            dn_h = h.get("drive_nature") if isinstance(h.get("drive_nature"), Mapping) else {}
             holdings.append({
                 "code": h.get("stock_code"),
                 "name": h.get("stock_name"),
@@ -239,6 +242,7 @@ def _compact_context(cockpit: Mapping[str, Any]) -> tuple[dict[str, Any], str, b
                 "pnl": h.get("pnl_pct"),
                 "ma5": h.get("ma5"),
                 "ma10": h.get("ma10"),
+                "drive": f"{dn_h.get('label', '')}({dn_h.get('reason', '')})" if dn_h.get("label") else "",
                 "label": h.get("label"),
             })
 

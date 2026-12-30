@@ -1531,8 +1531,11 @@ def verified_pool_item(
     """Wrap one verified candidate + its operation card into the shared pool-item contract."""
     key = str(vp["strategy_key"])
     flaw_o = _flaw_obj(flaw)
+    dn = cand.get("drive_nature") if isinstance(cand.get("drive_nature"), Mapping) else None
+    dn_tag = f"｜{dn['label']}（{dn.get('reason', '')}）" if (dn and dn.get("label")) else ""
     reason = (
         f"{vp['strategy_label']}（{vp['wallet_label']}·{vp['rank_label']}）：{VERIFIED_STRATEGIES[key]['desc']}"
+        f"{dn_tag}"
         f"｜5日主力净流入 {float(cand.get('cf5_yi') or 0.0):+.2f}亿（占成交 {float(cand.get('cf5_ratio_pct') or 0.0):.2f}%）"
         f"｜当日主力 {float(cand.get('net_inflow_yi') or 0.0):+.2f}亿"
         + (f"｜{cand['resonance_evidence']}" if cand.get("resonance_evidence") else "")
@@ -1584,6 +1587,7 @@ def verified_pool_item(
         "cf5_ratio_pct": cand.get("cf5_ratio_pct"),
         "vol20": cand.get("vol20"),
         "mainline_evidence": cand.get("mainline_evidence"),
+        "drive_nature": dict(dn) if dn else None,
         "execution_plan": {
             "buy_order_style": vp["buy_instruction"],
             "stop_order_style": vp["stop_instruction"],

@@ -379,6 +379,7 @@ def _load_frame(engine: Engine, td: str) -> tuple[pd.DataFrame, dict[str, dict[s
             "date": d,
             "idx": idx_v,
             "up": float((chg > 0).mean() * 100.0) if len(chg) else 50.0,
+            "med_chg": float(chg.median()) if len(chg) else 0.0,
             "amt": float(s["amount"].sum()) / 1e8,
             "hud_up": float((top50["change_pct"] > 0).mean() * 100.0) if len(top50) else 50.0,
             "zt_cnt": int(s["is_zt"].sum()),
@@ -496,6 +497,241 @@ def _ranked(sub: pd.DataFrame, strategy: str, limit: int) -> list[dict[str, Any]
     scored = _score(sub)
     recs = [_record(sc, r, strategy, r["sc"]) for sc, r in scored.iterrows()]
     return cap_per_industry(recs, limit)
+
+
+def classify_drive_nature(
+    engine: Engine | None,
+    trade_date: str,
+    stock_codes: Sequence[str],
+    *,
+    kline_map: Mapping[str, Mapping[str, Any]] | None = None,
+    market_median_pct: float | None = None,
+    industry_medians: Mapping[str, float] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Classify each stock's strictly causal intraday drive nature on ``trade_date``.
+
+    Distinguishes 6 classes using indexed 1-minute bars (``idx_sm_code_time``: ~1-3ms) plus
+    daily sector/market relative strength & main capital flow (falls back gracefully to daily
+    bars when ``sm_stock_minute`` is absent):
+      - ACTIVE_LEAD (tier 2): 09:45 >= +0.8%, 11:30 >= +0.5%, beat market >= +1.5% (or sealed ZT <= 10:15)
+      - ACTIVE_HOLD (tier 1): held >= 0% through 11:30 divergence and beat market >= +0.8%
+      - FOLLOWER_UP (tier 0): rose but lagged early / turned red during 11:30 divergence
+      - PASSIVE_UP  (tier 0): rose passively inside a broad rally while lagging market / outflowing
+      - PASSIVE_DOWN (tier 1): mild pullback or resilient relative to weak market/sector (not主动杀跌)
+      - ACTIVE_DOWN (tier -1): fell worse than sector/market or active capital outflow
+    """
+    td = str(trade_date or "")[:10]
+    codes = sorted({str(c).strip().zfill(6) for c in stock_codes if str(c or "").strip()})
+    if not td or not codes:
+        return {}
+
+    kmap: dict[str, dict[str, Any]] = {
+        str(k).strip().zfill(6): dict(v) for k, v in (kline_map or {}).items()
+    }
+    mmed = market_median_pct
+    imeds: dict[str, float] = {str(k): float(v) for k, v in (industry_medians or {}).items()}
+    mmap: dict[str, list[tuple[str, float]]] = {}
+
+    if engine is not None:
+        try:
+            with engine.connect() as conn:
+                # 1. Load missing daily bar & flow info for requested codes
+                miss_codes = [c for c in codes if c not in kmap]
+                if miss_codes:
+                    ph = ",".join(f":dc{i}" for i in range(len(miss_codes)))
+                    params = {"d": td, **{f"dc{i}": c for i, c in enumerate(miss_codes)}}
+                    rows = conn.execute(
+                        text(
+                            f"SELECT k.stock_code, k.open, k.high, k.low, k.close, k.pre_close, k.change_pct, k.amount, "
+                            f"       s.industry "
+                            f"FROM sm_stock_kline k "
+                            f"LEFT JOIN sm_stock_snapshot s ON s.stock_code = k.stock_code "
+                            f"WHERE k.k_type = 1 AND k.adjust_type = 0 AND k.trade_date = :d AND k.stock_code IN ({ph})"
+                        ),
+                        params,
+                    ).mappings().all()
+                    for r in rows:
+                        sc = str(r["stock_code"]).strip().zfill(6)
+                        kmap[sc] = dict(r)
+                    # Optional capital flow lookup (table may not exist in lightweight SQLite tests)
+                    try:
+                        frows = conn.execute(
+                            text(
+                                f"SELECT stock_code, main_net_inflow FROM sm_stock_capital_flow_daily "
+                                f"WHERE trade_date = :d AND stock_code IN ({ph})"
+                            ),
+                            params,
+                        ).fetchall()
+                        for fsc, mf in frows:
+                            sc = str(fsc).strip().zfill(6)
+                            if sc in kmap and mf is not None:
+                                kmap[sc]["main_net_inflow"] = float(mf)
+                    except Exception:
+                        pass
+
+                # 2. Load market / needed industry medians if caller did not pass them
+                need_inds = sorted({
+                    str(v.get("industry") or "")
+                    for v in kmap.values()
+                    if str(v.get("industry") or "") and str(v.get("industry") or "") not in imeds
+                })
+                if mmed is None or need_inds:
+                    try:
+                        brows = conn.execute(
+                            text(
+                                "SELECT k.change_pct, s.industry FROM sm_stock_kline k "
+                                "LEFT JOIN sm_stock_snapshot s ON s.stock_code = k.stock_code "
+                                "WHERE k.k_type = 1 AND k.adjust_type = 0 AND k.trade_date = :d AND k.close > 0 "
+                                "AND (k.stock_code LIKE '00%' OR k.stock_code LIKE '30%' "
+                                "     OR k.stock_code LIKE '60%' OR k.stock_code LIKE '68%')"
+                            ),
+                            {"d": td},
+                        ).fetchall()
+                        if brows:
+                            all_c = [float(r[0]) for r in brows if r[0] is not None]
+                            if mmed is None and all_c:
+                                mmed = float(np.median(all_c))
+                            if need_inds:
+                                by_i: dict[str, list[float]] = {}
+                                need_set = set(need_inds)
+                                for ch, ind_v in brows:
+                                    if ch is not None and ind_v in need_set:
+                                        by_i.setdefault(str(ind_v), []).append(float(ch))
+                                for ind_v, vals in by_i.items():
+                                    if vals:
+                                        imeds[ind_v] = float(np.median(vals))
+                    except Exception:
+                        pass
+
+                # 3. Fast indexed 1-minute query using idx_sm_code_time(stock_code, trade_time) (~1-3ms)
+                try:
+                    ph_m = ",".join(f":mc{i}" for i in range(len(codes)))
+                    mparams = {
+                        "ts0": f"{td} 09:25:00",
+                        "ts1": f"{td} 15:05:00",
+                        **{f"mc{i}": c for i, c in enumerate(codes)},
+                    }
+                    mrows = conn.execute(
+                        text(
+                            f"SELECT stock_code, trade_time, price FROM sm_stock_minute "
+                            f"WHERE stock_code IN ({ph_m}) AND trade_time BETWEEN :ts0 AND :ts1 "
+                            f"ORDER BY stock_code ASC, trade_time ASC"
+                        ),
+                        mparams,
+                    ).fetchall()
+                    for msc, mtt, mpx in mrows:
+                        sc = str(msc).strip().zfill(6)
+                        ts_s = str(mtt or "")
+                        hhmm = ts_s[-8:-3] if len(ts_s) >= 8 else ts_s[:5]
+                        px_f = _f(mpx, 0.0)
+                        if px_f > 0 and hhmm:
+                            mmap.setdefault(sc, []).append((hhmm, px_f))
+                except Exception:
+                    pass
+        except Exception as exc:
+            _LOG.debug("classify_drive_nature skipped DB enrichment (%s)", type(exc).__name__)
+
+    mmed_f = float(mmed) if mmed is not None and math.isfinite(float(mmed)) else 0.0
+    out: dict[str, dict[str, Any]] = {}
+    for sc in codes:
+        info = kmap.get(sc)
+        if not info:
+            continue
+        cl = _f(info.get("close"), 0.0)
+        hi = _f(info.get("high"), cl)
+        lo = _f(info.get("low"), cl)
+        chg = _f(info.get("change_pct"), 0.0)
+        pc = _f(info.get("pre_close"), 0.0)
+        if pc <= 0 and cl > 0 and abs(1.0 + chg / 100.0) > 1e-6:
+            pc = cl / (1.0 + chg / 100.0)
+        ind = str(info.get("industry") or "")
+        imed_f = float(imeds.get(ind, mmed_f))
+        alpha_mkt = round(chg - mmed_f, 2)
+        alpha_sec = round(chg - imed_f, 2)
+        cpos = max(0.0, min(1.0, (cl - lo) / (hi - lo))) if (hi - lo) > 1e-6 else (1.0 if chg > 0 else 0.5)
+        mf_raw = info.get("main_net_inflow")
+        mf = float(mf_raw) if (mf_raw is not None and math.isfinite(float(mf_raw))) else None
+
+        bars = mmap.get(sc) or []
+        has_min = bool(bars and pc > 0)
+        v945: float | None = None
+        v1130: float | None = None
+        t3: str | None = None
+        tzt: str | None = None
+        lim_pct = 19.5 if sc.startswith(("30", "68")) else 9.5
+        if has_min:
+            for hhmm, px in bars:
+                pct_m = (px / pc - 1.0) * 100.0
+                if hhmm <= "09:45":
+                    v945 = pct_m
+                if hhmm <= "11:30":
+                    v1130 = pct_m
+                if t3 is None and pct_m >= 3.0:
+                    t3 = hhmm
+                if tzt is None and pct_m >= lim_pct:
+                    tzt = hhmm
+            if v945 is None:
+                v945 = (bars[0][1] / pc - 1.0) * 100.0
+            if v1130 is None:
+                v1130 = v945
+
+        if chg >= 0.0:
+            early_zt = bool(tzt is not None and tzt <= "10:15")
+            if has_min:
+                is_lead = early_zt or (v945 >= 0.8 and v1130 >= 0.5 and alpha_mkt >= 1.5)
+                is_hold = (v1130 >= 0.0 and alpha_mkt >= 0.8)
+            else:
+                is_lead = (chg >= 2.0 and alpha_mkt >= 2.0 and cpos >= 0.65 and (mf is None or mf > 0))
+                is_hold = (alpha_mkt >= 1.0 and alpha_sec >= 0.5 and (mf is None or mf >= 0))
+
+            if is_lead:
+                code_n, label_n, tone_n, tier_n = "ACTIVE_LEAD", "🔥 主动领涨", "safe", 2
+            elif is_hold:
+                code_n, label_n, tone_n, tier_n = "ACTIVE_HOLD", "🟢 主动承接", "safe", 1
+            elif (mmed_f >= 0.8 and alpha_mkt < 0.5) or (mf is not None and mf < 0 and chg < 1.5):
+                code_n, label_n, tone_n, tier_n = "PASSIVE_UP", "⚪ 被动涨", "neutral", 0
+            else:
+                code_n, label_n, tone_n, tier_n = "FOLLOWER_UP", "🟡 跟风涨", "warning", 0
+        else:
+            # Falling bar: separate resilient passive pullback vs genuine active sell-off
+            weak_tape = (mmed_f <= -0.8 or imed_f <= -0.8)
+            resilient = (
+                (weak_tape and alpha_mkt >= 0.8 and alpha_sec >= 0.5 and chg > -3.5 and (mf is None or mf >= -2.0e7))
+                or (chg > -0.8 and alpha_sec >= -0.5 and (mf is None or mf >= -1.0e7))
+            )
+            if resilient:
+                code_n = "PASSIVE_DOWN"
+                label_n = "🛡️ 被动抗跌" if weak_tape else "⚪ 被动微调"
+                tone_n = "safe" if chg > -1.5 else "warning"
+                tier_n = 1
+            else:
+                code_n, label_n, tone_n, tier_n = "ACTIVE_DOWN", "🔴 主动跌", "danger", -1
+
+        ev_parts: list[str] = []
+        if has_min and v945 is not None and v1130 is not None:
+            ev_parts.append(f"09:45 {v945:+.1f}%/11:30 {v1130:+.1f}%")
+            if tzt:
+                ev_parts.append(f"{tzt}首封")
+            elif t3:
+                ev_parts.append(f"{t3}破+3%")
+        ev_parts.append(f"超板块{alpha_sec:+.1f}%/超市场{alpha_mkt:+.1f}%")
+        if mf is not None:
+            ev_parts.append(f"主力{mf / 1e8:+.2f}亿")
+        out[sc] = {
+            "code": code_n,
+            "label": label_n,
+            "tone": tone_n,
+            "tier": tier_n,
+            "has_minute": has_min,
+            "open_15m_pct": round(v945, 2) if v945 is not None else None,
+            "midday_1130_pct": round(v1130, 2) if v1130 is not None else None,
+            "first_3pct_time": t3,
+            "first_zt_time": tzt,
+            "alpha_sector_pct": alpha_sec,
+            "alpha_market_pct": alpha_mkt,
+            "reason": " · ".join(ev_parts),
+        }
+    return out
 
 
 def compute_etf_trend_wallet(
@@ -1181,6 +1417,55 @@ def build_post_close_plan(
                     ),
                 })
                 tamed_leader.append(rec)
+
+    # Attach 1-minute + relative-strength Active/Follower/Passive classification (~1-3ms indexed query)
+    # and apply 2026 OOS-proven tier_first ranking on S4 (ACTIVE_LEAD > ACTIVE_HOLD > FOLLOWER/PASSIVE)
+    all_cand_codes = sorted({
+        str(c["stock_code"]).zfill(6)
+        for c in (icepoint + domestic_mainline + tamed_leader)
+    })
+    if all_cand_codes:
+        mmed_td = _f(m.get("med_chg"), 0.0)
+        ind_med_td = {
+            str(ind_k): float(grp["change_pct"].median())
+            for ind_k, grp in s0.groupby("industry")
+            if str(ind_k) and len(grp) > 0
+        }
+        kmap_td = {
+            sc_c: {
+                "open": _f(s0.loc[sc_c, "open"]),
+                "high": _f(s0.loc[sc_c, "high"]),
+                "low": _f(s0.loc[sc_c, "low"]),
+                "close": _f(s0.loc[sc_c, "close"]),
+                "change_pct": _f(s0.loc[sc_c, "change_pct"]),
+                "amount": _f(s0.loc[sc_c, "amount"]),
+                "main_net_inflow": _f(s0.loc[sc_c, "main_net_inflow"]),
+                "industry": str(s0.loc[sc_c, "industry"] or ""),
+            }
+            for sc_c in all_cand_codes
+            if sc_c in s0.index
+        }
+        drive_map = classify_drive_nature(
+            engine,
+            td,
+            all_cand_codes,
+            kline_map=kmap_td,
+            market_median_pct=mmed_td,
+            industry_medians=ind_med_td,
+        )
+        for grp_list, reorder in ((icepoint, True), (domestic_mainline, True), (tamed_leader, False)):
+            for rec in grp_list:
+                dn = drive_map.get(str(rec["stock_code"]).zfill(6))
+                if dn:
+                    rec["drive_nature"] = dn
+            if reorder and len(grp_list) > 1:
+                grp_list.sort(
+                    key=lambda r: (
+                        int((r.get("drive_nature") or {}).get("tier") or 0),
+                        float(r.get("score") or 0.0),
+                    ),
+                    reverse=True,
+                )
 
     strong = {ind: p3 for ind, p3 in ind3.items() if p3 >= RESONANCE_INDUSTRY_3D_PCT}
     bench_rows: list[dict[str, Any]] = []

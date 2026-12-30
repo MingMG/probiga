@@ -1054,6 +1054,7 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
         risk_clearance: str = "无 ST / 无立案处罚黑历史 / 量能承接正常",
         verified_plan: Mapping[str, Any] | None = None,
         holding_source: str | None = None,
+        drive_nature: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         q = quotes_map.get(code) or {}
         px = _safe_float(q.get("price"))
@@ -1094,6 +1095,7 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
             "risk_clearance": risk_clearance,
             "pitfall_warning": pit.get("label") if pit else "",
             "news_alert_badge": news_badge,
+            "drive_nature": dict(drive_nature) if isinstance(drive_nature, Mapping) else None,
             "action_type": act_type,
             "action_label": act_label,
             "action_text": act_text,
@@ -1175,6 +1177,7 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
             act_text=act_text,
             stop_label=stop_lbl,
             holding_source=str(rh.get("holding_source") or "USER_MAIN_PORTFOLIO"),
+            drive_nature=hg.get("drive_nature") if isinstance(hg.get("drive_nature"), Mapping) else None,
             timeline=tl,
         ))
 
@@ -1305,6 +1308,7 @@ def build_living_pool(engine: Engine, *, requested_date: str | None = None) -> d
             vp_tag=vp_tag,
             news_badge=str(it.get("news_alert_badge") or ""),
             verified_plan=vp_plan,
+            drive_nature=it.get("drive_nature") if isinstance(it.get("drive_nature"), Mapping) else None,
         ))
 
     # 4. Yesterday's pool items NOT in today's pool: keep strong ones in 🔁 连续跟踪, move broken-stop ones to 📦 已移出!

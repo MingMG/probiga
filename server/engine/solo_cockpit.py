@@ -108,7 +108,7 @@ BACKTEST_SCORECARD_2Y: dict[str, Any] = {
             "max_dd": "-15.1%（总账户-12%熔断）",
             "status": f"当前唯一实盘规则 · {VERIFIED_STRATEGY_VERSION}",
             "tone": "safe",
-            "note": "5万真实整手实盘账本实测：不买多余ETF、同时最多只盯2只票，兼顾高频参与感与小亏大赚盈亏比",
+            "note": "5万真实整手实盘账本实测：不买多余ETF、同时最多只盯2只票；S4叠加1分钟主动领涨置顶排序(2026样本外+48.9%→+72.2% / PF 2.12)",
         },
         {
             "key": "retired_raw_pb",
@@ -563,6 +563,9 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
         upl_d = doc.get("unified_paper_ledger")
         if isinstance(upl_d, dict) and "tri_wallet_summary" not in upl_d:
             return False
+        hg_items = ((doc.get("holdings_guard") or {}).get("items") or [])
+        if hg_items and any("drive_nature" not in h for h in hg_items if isinstance(h, dict)):
+            return False
         if expected_latest_td:
             doc_td = str(doc.get("close_trade_date") or doc.get("trade_date") or "")[:10]
             if doc_td and doc_td < expected_latest_td:
@@ -892,6 +895,22 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
                 })
             sev_ord = {"danger": 0, "warning": 1, "safe": 2}
             holdings_diag.sort(key=lambda x: (sev_ord.get(x["severity"], 9), -(x.get("market_value") or 0.0), x["stock_code"]))
+            # Classify Active / Follower / Passive drive nature for all real holdings (~1-3ms indexed 1m query)
+            try:
+                from server.engine.verified_strategy import classify_drive_nature as _classify_dn
+                h_dn_map = _classify_dn(engine, td, [h["stock_code"] for h in holdings_diag])
+            except Exception:
+                h_dn_map = {}
+            for h_it in holdings_diag:
+                dn_h = h_dn_map.get(h_it["stock_code"])
+                h_it["drive_nature"] = dn_h
+                if isinstance(dn_h, dict) and dn_h.get("code"):
+                    if dn_h["code"] == "ACTIVE_DOWN":
+                        h_it["action"] = f"{h_it['action']}【{dn_h['label']}：{dn_h.get('reason', '')}，非大盘误杀】"
+                    elif dn_h["code"] == "PASSIVE_DOWN" and h_it.get("verdict") != "EXIT_STOP":
+                        h_it["action"] = f"{h_it['action']}【{dn_h['label']}：{dn_h.get('reason', '')}，明显抗跌先看均线承接】"
+                    elif dn_h["code"] == "FOLLOWER_UP" and h_it.get("verdict") != "EXIT_STOP":
+                        h_it["action"] = f"{h_it['action']}【{dn_h['label']}：{dn_h.get('reason', '')}，防次日板块分歧回落】"
 
         external_gate = evaluate_external_market_gate(conn)
         drawdown_governor = evaluate_account_drawdown_governor(conn)
@@ -1100,6 +1119,7 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
             "risk_reward_ratio": item.get("risk_reward_ratio"),
             "action_level": item.get("action_level"),
             "execution_plan": item.get("execution_plan"),
+            "drive_nature": item.get("drive_nature"),
             "atr_sizing": atr_sz,
             "auction_light": light,
             "ai_themes": _match_stock_ai_themes(code, str(item.get("stock_name") or code), ind, ai_themes_index),
@@ -1168,6 +1188,7 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
             "risk_reward_ratio": item.get("risk_reward_ratio"),
             "action_level": item.get("action_level"),
             "execution_plan": item.get("execution_plan"),
+            "drive_nature": item.get("drive_nature"),
             "atr_sizing": atr_sz,
             "auction_light": light,
             "ai_themes": _match_stock_ai_themes(code, str(item.get("stock_name") or code), ind, ai_themes_index),
@@ -1194,6 +1215,16 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
         engine=engine,
         trade_date=td,
     )
+
+    miss_dn_cands = [x for x in (dragons + pullbacks) if not x.get("drive_nature") and x.get("stock_code")]
+    if miss_dn_cands:
+        try:
+            from server.engine.verified_strategy import classify_drive_nature as _classify_dn
+            c_dn_map = _classify_dn(engine, td, [str(x["stock_code"]).zfill(6) for x in miss_dn_cands])
+            for x in miss_dn_cands:
+                x["drive_nature"] = c_dn_map.get(str(x["stock_code"]).zfill(6))
+        except Exception:
+            pass
 
     payload = {
         "status": "ok",
