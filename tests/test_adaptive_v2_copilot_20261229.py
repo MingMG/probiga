@@ -321,6 +321,56 @@ def test_s4_50k_sizing_time_cut_indivisible_lot_and_drawdown_circuit_breaker():
     assert gov["position_scale"] == 0.0
 
 
+def test_with_live_quotes_recomputes_s4_holding_stop_and_partial_tp(monkeypatch):
+    from server.engine.solo_cockpit import _with_live_quotes
+
+    eng = _mem_db()
+    with eng.begin() as conn:
+        conn.execute(text("CREATE TABLE sm_stock_current (stock_code VARCHAR(16), price REAL, change_pct REAL, snapshot_at VARCHAR(32))"))
+        conn.execute(text("INSERT INTO sm_stock_current VALUES ('600571', 11.82, -4.5, '2026-12-30 14:50:00')"))
+        conn.execute(text("INSERT INTO sm_stock_current VALUES ('600843', 7.75, 4.2, '2026-12-30 14:50:00')"))
+
+    monkeypatch.setattr("server.engine.market_truth.enrich_candidates_live_news_and_badges", lambda *a, **k: None)
+    monkeypatch.setattr("server.engine.market_truth.attach_capital_flow_breakdown", lambda *a, **k: None)
+    monkeypatch.setattr("server.engine.intraday_pulse.build_live_intraday_pulse", lambda *a, **k: {"active": False})
+    monkeypatch.setattr("server.engine.ai_copilot.get_ai_trading_copilot", lambda *a, **k: {"status": "READY", "text": ""})
+    monkeypatch.setattr("server.engine.arena_evolution.build_arena_leaderboard", lambda *a, **k: {"rows": []})
+    monkeypatch.setattr("server.engine.arena_evolution.load_daily_self_review", lambda *a, **k: {})
+
+    def _fake_overlay(_eng, items, **_kw):
+        live = {"600571": (11.82, -4.5), "600843": (7.75, 4.2)}
+        for it in items:
+            c = it.get("stock_code")
+            if c in live:
+                it["live_price"], it["live_change_pct"] = live[c]
+        return {"quote_is_live": True, "live_snapshot_at": "2026-12-30 14:50:00"}
+
+    monkeypatch.setattr("server.engine.market_truth.overlay_live_quotes_on_items", _fake_overlay)
+
+    payload = {
+        "status": "ok",
+        "trade_date": "2026-12-29",
+        "close_trade_date": "2026-12-29",
+        "applicable_trade_date": "2026-12-30",
+        "playbooks": {"dragons": [], "pullbacks": []},
+        "holdings_guard": {
+            "count": 2,
+            "alert_count": 0,
+            "items": [
+                {"stock_code": "600571", "stock_name": "信雅达", "cost_price": 12.60, "close": 12.38, "pnl_pct": -1.75, "severity": "safe", "verdict": "HOLD", "label": "🟢 拿得住（缩量健康）", "action": "继续持有"},
+                {"stock_code": "600843", "stock_name": "上工申贝", "cost_price": 7.16, "close": 7.40, "pnl_pct": 3.35, "severity": "safe", "verdict": "HOLD", "label": "🟢 拿得住", "action": "继续持有"},
+            ],
+        },
+    }
+    res = _with_live_quotes(eng, payload)
+    hg = res["holdings_guard"]
+    by_c = {x["stock_code"]: x for x in hg["items"]}
+    assert hg["alert_count"] == 1
+    assert by_c["600571"]["verdict"] == "EXIT_STOP" and by_c["600571"]["severity"] == "danger"
+    assert "-6.19%" in by_c["600571"]["label"]
+    assert "+7.5%" in by_c["600843"]["label"] and "先卖一半" in by_c["600843"]["label"]
+
+
 def test_ai_trading_copilot_live_cache_and_graceful_fallback(monkeypatch):
     monkeypatch.setenv("PROBIGA_DISABLE_LOCAL_AGY", "1")
     eng = _mem_db()

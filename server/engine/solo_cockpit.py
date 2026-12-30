@@ -468,7 +468,33 @@ def _with_live_quotes(engine, payload: dict[str, Any]) -> dict[str, Any]:
                 if h.get("live_change_pct") is not None:
                     h["change_pct"] = round(float(h["live_change_pct"]), 2)
                 if cpx and cpx > 0:
-                    h["pnl_pct"] = round((lpx / cpx - 1.0) * 100.0, 2)
+                    live_pnl = round((lpx / cpx - 1.0) * 100.0, 2)
+                    h["pnl_pct"] = live_pnl
+                    live_chg = float(h.get("change_pct") or 0.0)
+                    ma10_v = _safe_float(h.get("ma10"))
+                    if live_pnl <= S4_HARD_STOP_PCT:
+                        h["verdict"] = "EXIT_STOP"
+                        h["severity"] = "danger"
+                        h["label"] = f"🔴 硬止损红线 ({live_pnl:+.2f}%)"
+                        h["action"] = (
+                            f"单票浮亏 {live_pnl:+.2f}% 已破 {S4_HARD_STOP_PCT:.0f}% 硬红线（EXIT_STOP），"
+                            "严禁补仓死扛，反抽减仓/果断止损。"
+                        )
+                    elif ma10_v and lpx < ma10_v * 0.985 and live_pnl < 0:
+                        h["verdict"] = "EXIT_STOP"
+                        if h.get("severity") != "danger":
+                            h["severity"] = "danger"
+                            h["label"] = "🔴 破10日线止损警示"
+                            h["action"] = f"现价 {lpx:.2f} 低于 MA10({ma10_v}) 且浮亏 {live_pnl:+.2f}%，反抽减仓/止损控回撤。"
+                    elif live_pnl >= S4_PARTIAL_TP_PCT and live_chg < 9.5 and h.get("severity") != "danger":
+                        be_px = round(cpx * 1.003, 2)
+                        h["severity"] = "safe"
+                        h["label"] = f"🟢 达+{S4_PARTIAL_TP_PCT:.1f}%先卖一半提保本 ({live_pnl:+.2f}%)"
+                        h["action"] = (
+                            f"浮盈 {live_pnl:+.2f}% 已达 S4 首档兑现位：先卖 50% 锁安全垫，"
+                            f"余仓止损上移保本({be_px:.2f})，沿 MA5/MA10 拿主升。"
+                        )
+        hg["alert_count"] = sum(1 for h in hg_items if h.get("severity") == "danger")
         out["quote_is_live"] = bool(lm.get("quote_is_live"))
         out["live_snapshot_at"] = lm.get("live_snapshot_at")
         try:
