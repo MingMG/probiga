@@ -747,9 +747,7 @@ def _without_top3(result, summary, market, dates, signals, rules, coverage, *, b
     cost = .01
     if by_half:
         names = sorted(r["strategy"] for r in summary if r["cost_bps"] == 100
-                       and r["h1_ex_top3_pct"] is not None and r["h2_ex_top3_pct"] is not None
-                       and (min(r["h1_ex_top3_pct"], r["h2_ex_top3_pct"]) > 0
-                            or r["strategy"] in {"CT_GREEN", "CT_TAKE", "C_TIME"}))
+                       and r["h1_ex_top3_pct"] is not None and r["h2_ex_top3_pct"] is not None)
         halves, tag = ("h1", "h2"), "half-top3"
     else:
         names = sorted(r["strategy"] for r in summary if r["cost_bps"] == 100 and r["top3_count"] == 3
@@ -837,6 +835,7 @@ def run(engine, folder, request):
     if expanded:
         windows["without_winner_summary"] = _without_winner(result, summary, market, dates, signals, rules, coverage)
         windows["without_top3_summary"] = _without_top3(result, summary, market, dates, signals, rules, coverage)
+        windows["half_top3_scope"] = "ALL_ELIGIBLE"
         windows["without_half_top3_summary"] = _without_top3(
             result, summary, market, dates, signals, rules, coverage, by_half=True)
         windows.update(close_summary=_history(market, request), inventory=market.inventory, policies=rules)

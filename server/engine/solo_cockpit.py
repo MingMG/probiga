@@ -317,9 +317,12 @@ def _stress_tests(report, summary):
     result["stress_100"] = {name:screen(r, dynamic.get(name)) for name,r in full.items()}
     if "without_half_top3_summary" in report or any("cross_half_position" in r for r in full.values()):
         controls = ("CT_GREEN", "CT_TAKE", "C_TIME")
+        scope = report.get("half_top3_scope")
+        if scope not in (None, "ALL_ELIGIBLE") or (scope is None and "PB_SPACE" in snapshot):
+            raise ValueError("invalid half-year omission scope")
         targets = {(name,100) for name,r in full.items()
                    if r["h1_ex_top3_pct"] is not None and r["h2_ex_top3_pct"] is not None
-                   and (name in controls or min(r["h1_ex_top3_pct"], r["h2_ex_top3_pct"]) > 0)}
+                   and (scope == "ALL_ELIGIBLE" or name in controls or min(r["h1_ex_top3_pct"], r["h2_ex_top3_pct"]) > 0)}
         six = omissions("without_half_top3_summary", targets, 6)
         result["half_stress_100"] = {name:screen(r, six.get(name), halves=True) for name,r in full.items()}
     return result

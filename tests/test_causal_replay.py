@@ -430,6 +430,32 @@ def test_observed_opening_order_timestamp_survives_restart(tmp_path):
     assert blocked["orders"][0]["reason"] == "MISSING_OPEN" and not blocked["trades"]
 
 
+@pytest.mark.parametrize("name", ["PB_COST", "PB_LOCK"])
+def test_profit_protection_uses_observed_closes_and_queues_a_later_sale(name):
+    from server.engine.selection_study import policies
+
+    daily, bars = data(DAYS)
+    pick = dict(signal(weapon=name), reference=10., open_breadth=.75)
+    def run():
+        return replay_costs(DAYS, [pick], daily, bars, strategies=[name],
+                            policies=policies(), slippages=(.01,))[.01][name]
+    if name == "PB_COST":
+        # A nominal gain is still below cost after both sides' charges.
+        change(bars, D1, {"14:50":10.08, "14:51":9.97})
+        expected = ("below_net_cost", D1+" 14:50", D1+" 14:51", 9.97)
+    else:
+        change(bars, D0, {"09:32":10.30, "09:33":10.15})
+        change(bars, D1, {"09:31":9.92})
+        expected = ("profit_lock", D0+" 09:33", D1+" 09:31", 9.92)
+    result = run()
+    assert all(audit_book(result).values())
+    trade, = result["trades"]
+    assert (trade["exit_reason"], trade["decision_at"], trade["exit_at"], trade["exit_price"]) == expected
+    change(bars, D0, {"09:32":10.29})
+    change(bars, D1, {"14:50":10.18})
+    assert not run()["trades"]
+
+
 @pytest.mark.parametrize("name", ["GW_CLOSE","GW_VWAP","GW_CONFIRM"])
 @pytest.mark.parametrize("clock", ["09:26","09:30"])
 def test_weakness_exit_and_confirmation_preserve_next_bar_and_t_plus_one(name, clock):

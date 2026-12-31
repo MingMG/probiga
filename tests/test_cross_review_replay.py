@@ -45,7 +45,9 @@ def test_cross_reviews_exchange_only_validated_categories_and_reuse_receipt(tmp_
     for i, (provider, prompt) in enumerate(calls):
         assert "NEVER_SEND" not in prompt and "do not send" not in prompt
         task = json.loads(prompt)
-        assert task["response_schema"] == review.SCHEMA
+        schema = task["response_schema"]
+        assert schema["properties"]["strategy"]["enum"] == list(review.STRATEGIES)
+        assert schema["required"] == list(review.FIELDS) and schema["additionalProperties"] is False
         if i < 2:
             assert "objection" not in task
         else:
@@ -237,7 +239,9 @@ def test_expanded_dual_review_preserves_aggregate_precision_and_fits_windows(tmp
     for name in ("G_REVERT","C_RESILIENT","C_TIGHT","C_FLUSH","C_TIME","MIX_RISK"):
         if name not in review.IDEAS:
             monkeypatch.setitem(review.IDEAS, name, dict(weight=.4, stop=.05, days=5))
-    names = (*review.STRATEGIES, *review.policies())
+    # This pre-stress diagnostic predates the all-eligible half-year reruns.
+    snapshot = {n:p for n,p in review.policies().items() if n in review._BREADTH_POLICIES}
+    names = (*review.STRATEGIES, *snapshot)
     monkeypatch.setattr(review, "STUDY_NAMES", names)
     monkeypatch.setitem(review.FIELDS["strategy"], "enum", list(names))
     monkeypatch.setattr(review, "find_agy_executable", lambda: r"C:\Program Files\AGY\agy.exe")
@@ -248,7 +252,7 @@ def test_expanded_dual_review_preserves_aggregate_precision_and_fits_windows(tmp
             for name in names for cost in reversed(review.COSTS)]
     rows[0].update(missing=1, open_positions=1, ex_best_pct=None, best_pnl_cny=None)
     data = replay()
-    data.update(request={"history_from": 2024}, policies=review.policies(), summary=rows,
+    data.update(request={"history_from": 2024}, policies=snapshot, summary=rows,
                 first40_summary=rows, middle40_summary=rows, recent_summary=rows,
                 close_summary={str(y): [r for r in rows if r["strategy"] in review.IDEAS]
                                for y in range(2024, 2027)})
@@ -301,11 +305,12 @@ def test_single_winner_roster_remains_readable():
     assert all("top3_count" not in row for row in evidence["summary"])
 
 
-@pytest.mark.parametrize("size", [45, 61, 81])
+@pytest.mark.parametrize("size", [45, 61, 81, 93])
 def test_full_stress_review_redacts_orders_and_fits_windows(tmp_path, monkeypatch, size):
     monkeypatch.setattr(review, "find_agy_executable", lambda: r"C:\Program Files\AGY\agy.exe")
     halves = size >= 61
-    roster = {45:review._THREE_WINNER_POLICIES, 61:review._HALF_WINNER_POLICIES, 81:review.policies().keys()}[size]
+    roster = {45:review._THREE_WINNER_POLICIES, 61:review._HALF_WINNER_POLICIES,
+              81:review._BREADTH_POLICIES, 93:review._PULLBACK_POLICIES}[size]
     snapshot = {n:p for n,p in review.policies().items() if n in roster}
     assert len(snapshot) + len(review.STRATEGIES) == size
     h1, h2 = 40.12346, 43.144214
@@ -337,6 +342,12 @@ def test_full_stress_review_redacts_orders_and_fits_windows(tmp_path, monkeypatc
         data["without_half_top3_summary"] = [
             dict(r, omitted_count=5, omitted_entries=["NEVER_SEND"]*6, omission_reasons=["NEVER_SEND"]*6)
             for r in data["without_top3_summary"]]
+    if size == 93:
+        data["half_top3_scope"] = "ALL_ELIGIBLE"
+        data["request"]["auction_digest"] = "NEVER_SEND"
+        # Non-control with a failing static H1 still gets its own full-path counterfactual.
+        first = next(r for r in rows if r["strategy"] == "PB_FIRST" and r["cost_bps"] == 100)
+        first.update(h1_top3_pnl_cny=21000., h1_ex_top3_pct=round(h1-42, 6))
     source = tmp_path / "replay.json"
     source.write_text(json.dumps(data))
     prompts = []
@@ -352,10 +363,21 @@ def test_full_stress_review_redacts_orders_and_fits_windows(tmp_path, monkeypatc
         task = json.loads(prompt)
         public = task["evidence"]
         assert "NEVER_SEND" not in prompt and "09:32" in task["rules"]
+        assert set(task["response_schema"]["properties"]["strategy"]["enum"]) == set(review.STRATEGIES) | roster
+        if size == 93:
+            assert public["half_top3_scope"] == "ALL_ELIGIBLE"
+            assert all(k in task["rules"] for k in (*review._PULLBACK_NAMES, "CG_TILT", "09:30", "14:50",
+                                                   "净分红", "1.5%", "MA10>MA20"))
+            assert "09:26" not in task["rules"]
+            first_group = public["half_stress_100"]["PB_FIRST"]
+            assert first_group[8] == "FAIL" and first_group[9][-1] < 0 and first_group[12][1] > 0
+        else:
+            assert "half_top3_scope" not in public and "PB_FIRST" not in prompt
         if halves:
+            assert task["response_schema"]["properties"]["cost_bps"]["enum"] == [50,100]
             assert len(public["half_stress_100"]) == size >= 61
             assert public["half_stress_100"].keys() == set(review.STRATEGIES) | set(snapshot)
-            if size == 81:
+            if size >= 81:
                 assert all(name in task["rules"] for name in ("GW_CONFIRM","GW_CLOSE","GW_VWAP","15:00","10:30"))
                 assert len(prompt.encode("utf-16-le")) // 2 >= 32767
                 assert public["half_stress_100"]["GW_CONFIRM"] == public["half_stress_100"]["CT_GREEN"]
@@ -375,6 +397,13 @@ def test_full_stress_review_redacts_orders_and_fits_windows(tmp_path, monkeypatc
         assert [r[0] for r in public["omit_max"]["C_TIME"]] == [50,100]
         assert "CT_CONFIRM" in public["minute_order"] and "CT_CONFIRM" not in public["close_order"]
     _check_windows(prompts)
+    if size == 93:
+        data["without_half_top3_summary"] = [
+            r for r in data["without_half_top3_summary"] if r["strategy"] != "PB_FIRST"]
+        source.write_text(json.dumps(data))
+        with pytest.raises(ValueError, match="incomplete scenario grid"):
+            review.review(source, tmp_path / "incomplete")
+        assert len(prompts) == 4
 
 
 def test_historical_half_roster_rejects_missing_or_replaced_groups():
@@ -388,3 +417,33 @@ def test_historical_half_roster_rejects_missing_or_replaced_groups():
         with pytest.raises(ValueError, match="policy roster"):
             review._freeze(data)
         policies.pop(extra, None)
+
+
+@pytest.mark.parametrize("roster, bad, replacement", [
+    (review._BREADTH_POLICIES, "GW_HIGH", "PB_TIME"),
+    (review._PULLBACK_POLICIES, "PB_SPACE", "PB_OTHER"),
+])
+def test_reject_mixed_breadth_and_pullback_rosters(roster, bad, replacement):
+    data = replay()
+    data.update(request={"history_from": 2025}, policies=dict.fromkeys(roster))
+    data["policies"].pop(bad)
+    data["policies"][replacement] = {}
+    with pytest.raises(ValueError, match="policy roster"):
+        review._freeze(data)
+
+
+def test_half_top3_scope_is_bound_to_policy_roster():
+    data = replay()
+    data.update(request={"history_from": 2025}, policies=dict.fromkeys(review._PULLBACK_POLICIES))
+    with pytest.raises(ValueError, match="all-eligible"):
+        review._freeze(data)
+    data.update(without_half_top3_summary=[], half_top3_scope="PRIVATE")
+    with pytest.raises(ValueError, match="all-eligible"):
+        review._freeze(data)
+    data.update(half_top3_scope="ALL_ELIGIBLE", policies=dict.fromkeys(review._BREADTH_POLICIES))
+    with pytest.raises(ValueError, match="archived replay"):
+        review._freeze(data)
+    data.pop("half_top3_scope")
+    data["summary"][0]["strategy"] = "PB_LOCK"
+    with pytest.raises(ValueError, match="unknown or duplicate scenario"):
+        review._freeze(data)

@@ -60,9 +60,14 @@ def test_pullback_controls_do_not_change_rank_or_use_future_bars():
     assert not {"CG_COLD","CG_EDGE","CG_LOW","CG_TILT"} & original
     sized = {"CG_TILT","GW_BODY","GW_REL","GW_REL40","GW_REL60","GW_MILD","GW_MA","GW_VOL",
              "GW_RANK","GW_SELECT","GW_CONFIRM","GW_CLOSE","GW_VWAP","GW_TAKE"}
+    sized.update({"PB_FIRST", "PB_GAP", "PB_TREND", "PB_STABLE", "PB_LIQ", "PB_SPACE",
+                  "PB_TIME", "PB_COST", "PB_LOCK", "PB_BRAKE", "PB_CAP", "PB_HALF"})
     assert names(ratio=1/3)-original == sized | {"CG_COLD","CG_EDGE","CG_EDGE_GAP"}
     assert names(ratio=2/3)-original == sized | {"CG_EDGE","CG_EDGE_GAP"}
     assert names(ratio=.5)-original == sized
+    data["open"][-1] = 11.15
+    assert "CG_TILT" in names(ratio=.5) and "PB_GAP" not in names(ratio=.5)
+    data["open"][-1] = 11.01
     for ratio in (np.nextafter(2/3, 0.), np.nextafter(1/3, 1.)):
         assert names(ratio=ratio)-original == sized
     assert names(ratio=float("nan")) == original
@@ -101,6 +106,37 @@ def test_cg_allocation_and_trailing_prices():
     pos = dict(entry_price=10., policy=IDEAS["CG_TRAIL"], weapon="CG_TRAIL")
     assert _trigger(pos, 1, "10:31", 10.5, None, 11.) is None
     assert _trigger(pos, 1, "10:32", 10.23, None, 11.) == "trailing_stop"
+    for name, cap in (("PB_CAP", .20), ("PB_HALF", .125)):
+        assert entry_policy(policies()[name], dict(open_breadth=.5))["weight"] == cap/3
+    pos = dict(entry_price=30., policy=policies()["PB_LOCK"], weapon="PB_LOCK")
+    assert _trigger(pos, 1, "10:31", 30.90, None, 33.) is None
+    assert _trigger(pos, 1, "10:32", 30.45, None, 33.) == "profit_lock"
+
+
+def test_pullback_first_rank_and_signal_spacing_do_not_depend_on_fills():
+    daily, _ = example()
+    days = pd.bdate_range("2026-01-05", periods=71).strftime("%Y-%m-%d").tolist()
+    daily.codes = {A:0, "600002":1}
+    d = daily.data
+    for k, v in d.items():
+        d[k] = np.repeat(np.concatenate([v, v[-6:]], axis=0), 2, axis=1)
+    c = np.r_[np.linspace(8.5, 10.4, 44), np.full(6,10.4), np.linspace(11.05, 11.2, 10),
+              11.24, 11.25, 10.96, 11., 11.14, 11.18, 11.04, 11.06, 10.96, 11.02, 11.]
+    d["close"][:] = c[:, None]
+    d["pre_close"][1:] = c[:-1, None]
+    d["open"][:] = c[:, None]-.02
+    d["high"][:] = c[:, None]+.04
+    d["low"][:] = c[:, None]-.06
+    d["amount"][:] = 2e8
+    d["amount"][[63,67,69]] = 1.2e8
+    d["open"][64, 0] = 11.50
+    picks, _ = choose(daily, days, days[64], days[-2], opening_filter=True,
+                      auctions={day:dict(red_open=.5) for day in days})
+    def selected(name):
+        return [(p["date"],p["code"]) for p in picks if p["weapon"] == name]
+    assert selected("CG_TILT") == [(days[64],"600002"), (days[68],A), (days[70],A)]
+    assert selected("PB_FIRST") == [(days[68],A), (days[70],A)]
+    assert selected("PB_SPACE") == [(days[64],"600002"), (days[70],A)]
 
 
 def test_relative_open_uses_eligible_auction_only_and_respects_strict_gap():
