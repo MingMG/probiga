@@ -2148,40 +2148,51 @@ def _capital_flow_daily_time(trade_date: str) -> str:
     return f"{trade_date} 15:00:00"
 
 
+_FLOW_REFRESH_MINUTES = 15
+
+
 def _capital_flow_intraday_min_rows(
     trade_date: str,
     sort: str,
     top: int,
     stock_code: str = "",
 ) -> tuple[list[dict], str]:
-    """Read the latest intraday minute capital-flow snapshot persisted by the fast collector."""
+    """Rank one common fresh minute. A symbol lookup uses its own last completed bar."""
+    from bisect import bisect_right
+    from tools.crawl_minute_kline import MINUTE_GRID, SOURCE_DELAY_BUDGET_SECONDS
+
     order = "DESC" if sort != "asc" else "ASC"
-    day_start = f"{trade_date} 09:00:00"
-    day_end = f"{trade_date} 15:30:00"
-    latest_rows = _read_sql(
-        """
-        SELECT MAX(t) AS latest_time FROM (
-            SELECT MAX(trade_time) AS t FROM sm_stock_capital_flow_min
-            WHERE stock_code = '000001' AND trade_time BETWEEN :s AND :e
-            UNION ALL
-            SELECT MAX(trade_time) AS t FROM sm_stock_capital_flow_min
-            WHERE stock_code = '600519' AND trade_time BETWEEN :s AND :e
-            UNION ALL
-            SELECT MAX(trade_time) AS t FROM sm_stock_capital_flow_min
-            WHERE stock_code = '300750' AND trade_time BETWEEN :s AND :e
-        ) m
-        """,
-        {"s": day_start, "e": day_end},
-    )
+    now = _now_shanghai_naive()
+    code_kw = stock_code.strip()
+    today = trade_date == now.date().isoformat()
+    upper = min(f"{trade_date} 15:00:00", now.strftime("%Y-%m-%d %H:%M:00"))
+    params = {"d": trade_date, "e": upper}
+    filters = "trade_date = :d"
+    if code_kw:
+        exact = len(code_kw) == 6 and code_kw.isdigit()
+        params["c"] = code_kw if exact else f"%{code_kw}%"
+        filters += " AND stock_code = :c" if exact else " AND stock_code LIKE :c"
+    where = filters + " AND trade_time <= :e"
+    if today and not code_kw:
+        # A full sweep finishes at different times per stock. Prefer the widest
+        # contemporaneous sample inside the same freshness bound as the UI.
+        due = bisect_right(MINUTE_GRID, (now-timedelta(seconds=SOURCE_DELAY_BUDGET_SECONDS)).strftime("%H:%M"))
+        first = MINUTE_GRID[max(0, due-_FLOW_REFRESH_MINUTES-1)]
+        latest_rows = _read_sql(f"""
+            SELECT trade_time AS latest_time FROM sm_stock_capital_flow_min
+            WHERE {where} AND trade_time >= :first GROUP BY trade_time
+            ORDER BY COUNT(DISTINCT stock_code) DESC, trade_time DESC LIMIT 1
+        """, {**params, "first": f"{trade_date} {first}:00"})
+    else:
+        latest_rows = []
+    if not latest_rows:
+        latest_rows = _read_sql(
+            f"SELECT MAX(trade_time) AS latest_time FROM sm_stock_capital_flow_min WHERE {where}", params)
     latest_time = str((latest_rows[0] if latest_rows else {}).get("latest_time") or "")[:19]
     if not latest_time:
         return [], ""
-    params: dict[str, Any] = {"d": trade_date, "t": latest_time}
-    where = "trade_date = :d AND trade_time = :t"
-    code_kw = stock_code.strip()
-    if code_kw:
-        where += " AND stock_code LIKE :c"
-        params["c"] = f"%{code_kw}%"
+    params["e"] = latest_time
+    where = filters + " AND trade_time = :e"
     limit_sql = f" LIMIT {int(top)}" if top > 0 else ""
     rows = _read_sql(
         f"""
@@ -2225,7 +2236,7 @@ def _capital_flow_snapshot_status(stamp: str, now: datetime) -> dict:
     from bisect import bisect_right
     from tools.crawl_minute_kline import MINUTE_GRID, SOURCE_DELAY_BUDGET_SECONDS
 
-    refresh_minutes = 15  # intraday_minute_flow scheduler cadence
+    refresh_minutes = _FLOW_REFRESH_MINUTES
     clock = stamp[11:16]
     if (stamp[:10] != now.date().isoformat() or clock not in MINUTE_GRID
             or stamp != f"{stamp[:10]} {clock}:00" or stamp > now.strftime("%Y-%m-%d %H:%M:%S")):
