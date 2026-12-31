@@ -100,6 +100,9 @@ _PAYMENTS = {
     "5208ccdfe6170d5726b4749ad2141ae73617bb1fe4339c197706ca01fa64f45c": _Notice(
         "600919", "2025-12-31", "2026-07-09", "2026-07-10", "2026-07-10", "0.2332",
         "AN202607031826699359", "https://static.cninfo.com.cn/finalpage/2026-07-04/1225409009.PDF#page=1"),
+    "a6babc6650b1bb90dff3a942cea3a51f72e1e34f4a756da112f3379e08dd3e7e": _Notice(
+        "603068", "2025-12-31", "2026-07-09", "2026-07-10", "2026-07-10", "0.01",
+        "AN202607011826632826", "https://vip.stock.finance.sina.com.cn/corp/view/vCB_AllBulletinDetail.php?id=12425841&stockid=603068"),
     "ea0ea81b4d03e9a133984ded9ae8a6cb4a279a6e0695b646e214d39db72b5b3f": _Notice(
         "601838", "2025-12-31", "2026-07-10", "2026-07-13", "2026-07-13", "0.921",
         "AN202607061826749681", "https://static.cninfo.com.cn/finalpage/2026-07-07/1225411908.PDF#page=1"),

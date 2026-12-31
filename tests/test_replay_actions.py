@@ -45,6 +45,7 @@ def _mock(rows, notices):
 @pytest.mark.parametrize("code,gross,adjustment", [
     ("002823", .244276, .2436283),
     ("301092", .26, .2591728),
+    ("603068", .01, .01),
 ])
 def test_exact_payment_scope_separate_exchange_price_and_gross_cash(code, gross, adjustment):
     row, notice, proof = _rows(code)
