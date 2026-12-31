@@ -107,7 +107,9 @@ def test_challenger_arena_parallel_entries_t2_vs_intraday_and_self_review(monkey
         market_truth={"market_trend_20d": {"above_ma20": True}},
     )
     first = {r["key"]: r for r in pending["rows"]}["challenger_fast_t2"]
-    assert len(first["pending_orders"]) == 2 and not first["open_count"] and first["cash"] == 100000
+    assert len(first["pending_orders"]) == 2 and not first["open_count"] and first["cash"] == 50000
+    assert sum(order["budget_yuan"] for order in first["pending_orders"]) <= first["cash"] * .70
+    assert not pending["real_order_authority"] and not pending["automatic_real_order_submission"]
 
     # 2a. After-hours (18:08) intraday pulse MUST BE BLOCKED (zero look-ahead after 14:45!)
     lb_after = arena_evolution.sync_arena_challengers(
@@ -161,7 +163,16 @@ def test_challenger_arena_parallel_entries_t2_vs_intraday_and_self_review(monkey
     trade = fast["recent_closed"][0]
     assert trade["exit_reason"] == "T2_FAST_EXIT" and trade["exit_price"] == 10.52
     assert trade["exit_signal_at"] == "2026-12-29 15:00:00" and trade["exit_at"] == "2026-12-30 09:31:00"
-    assert fast["cash"] == round(100000 + sum(t["pnl_yuan"] for t in fast["recent_closed"]), 2)
+    from server.common.research_execution_math import _execution_fee
+    from server.engine.causal_replay import ACCOUNT
+    assert fast["cash"] == round(50000 + sum(t["pnl_yuan"] for t in fast["recent_closed"]), 2)
+    assert fast["cost_model"] == ACCOUNT and ACCOUNT["default_slippage_rate"] == .005
+    for item in fast["recent_closed"]:
+        buy = round(item["shares"] * item["entry_price"], 2)
+        sell = round(item["shares"] * item["exit_price"], 2)
+        assert item["entry_fee"] == round(_execution_fee(buy, account=ACCOUNT, sell=False), 2)
+        assert item["exit_fee"] == round(_execution_fee(sell, account=ACCOUNT, sell=True), 2)
+        assert item["pnl_yuan"] == round(sell - buy - item["entry_fee"] - item["exit_fee"], 2)
 
     # 4. The following session's close is for attribution only.
     monkeypatch.setattr(
@@ -176,6 +187,21 @@ def test_challenger_arena_parallel_entries_t2_vs_intraday_and_self_review(monkey
     sr29 = arena_evolution.run_daily_self_review(eng, trade_date="2026-12-29", allow_llm=True, force=True)
     assert sr29["missed_opportunities"]  # Caught 12-28 empty -> 12-29 +5% rally!
     assert any("111" in d["area"] for d in sr29["health_defects"])
+
+
+def test_arena_order_budgets_preserve_each_strategy_without_replenishing_cash():
+    candidates = [{"stock_code": str(600100 + i), "industry": str(i), "auction_open": 10} for i in range(5)]
+    for key, slots, cap in (("challenger_fast_t2", 4, 35000), ("challenger_intraday_rev", 2, 17500),
+                            ("challenger_steady_defense", 2, 20000)):
+        for cash in (50000, 3500):
+            book = arena_evolution._default_book(key)
+            book["cash"] = cash
+            arena_evolution._freeze_entries(book, candidates, "2026-12-28 10:00:00",
+                                             arena_evolution.CHALLENGER_SPECS[key])
+            assert book["cash"] == cash
+            if cash == 50000:
+                assert len(book["pending_orders"]) == slots
+            assert sum(o["budget_yuan"] for o in book["pending_orders"]) <= cash * cap / 50000
 
 
 def test_arena_hard_stop_persists_across_t1_and_locked_down_session():
@@ -206,7 +232,7 @@ def test_arena_hard_stop_persists_across_t1_and_locked_down_session():
     assert closed["exit_at"] == "2026-12-30 09:32:00" and closed["exit_price"] == 8.2
 
 
-def test_arena_legacy_position_keeps_cash_and_original_snapshot_separate():
+def test_arena_preserves_entire_100k_book_and_starts_fresh_50k_accounts():
     from datetime import datetime
     from tests.test_unified_paper_causality import seed_paper_minutes
 
@@ -219,13 +245,17 @@ def test_arena_legacy_position_keeps_cash_and_original_snapshot_separate():
         "open_positions": [{"stock_code": "600100", "entry_date": "2026-12-28", "shares": 8000,
                             "entry_price": 9.8, "latest_price": 10, "hard_stop": 9, "cost_amount": 78458.8}],
     }
-    _kv_write(eng, arena_evolution.KEY_ARENA_LEDGER, {"books": {key: previous}}, updated_by="test")
+    previous["pending_orders"] = [{"stock_code": "600100", "shares": 200}]
+    old = {"schema": "probiga.arena-challenger.v1", "books": {key: previous}, "updated_at": "2026-12-28"}
+    _kv_write(eng, "_arena_challenger_ledger_v1", old, updated_by="test")
     arena_evolution.sync_arena_challengers(
         eng, mode="review", trade_date="2026-12-29", now_cn=datetime(2026, 12, 29, 18))
-    state = arena_evolution._kv_read(eng, arena_evolution.KEY_ARENA_LEDGER)["books"][key]
-    assert state["legacy_snapshot"] == previous
-    assert state["initial_capital"] == 80000 and state["cash"] == 0
-    assert not state["closed_trades"] and state["open_positions"][0]["inherited"]
+    assert arena_evolution._kv_read(eng, "_arena_challenger_ledger_v1") == old
+    current = arena_evolution._kv_read(eng, arena_evolution.KEY_ARENA_LEDGER)
+    assert len(current["books"]) == 3
+    for state in current["books"].values():
+        assert state["initial_capital"] == state["cash"] == 50000
+        assert not state["closed_trades"] and not state["open_positions"] and not state["pending_orders"]
 
 
 def test_windows_primary_scheduler_default_poll_seconds_is_60():
@@ -492,18 +522,22 @@ def test_validated_completed_stage_checkpoint_colocated_windows_qmt(monkeypatch)
     assert verified["build_sha"] == sha
 
 
-def test_p0_2_ai_copilot_and_gemini_api_never_recurse_and_honor_local_agy_env(monkeypatch):
+def test_p0_2_ai_copilot_and_gemini_api_never_recurse_and_honor_local_agy_env(monkeypatch, request):
     """P0-2: generate_local_llm_text <-> gemini_api.generate_text must never infinitely recurse,
     and gemini_api falls back to local agy when PROBIGA_LOCAL_AGY_FALLBACK=1 even without GEMINI_API_KEY."""
     import pytest
     import subprocess as _sp
     from server.common import gemini_api
+    from server.common.config import get_settings
     from server.engine import ai_copilot
+    # Each leg changes credentials in-process. Reload the same settings a new CLI process sees.
+    request.addfinalizer(get_settings.cache_clear)
 
     # 1. When local agy fails and GEMINI_API_KEY is configured (but SDK fails), must raise cleanly (NOT RecursionError!)
     monkeypatch.setenv("GEMINI_API_KEY", "test-fake-key")
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     monkeypatch.setenv("PROBIGA_LOCAL_AGY_FALLBACK", "1")
+    get_settings.cache_clear()
     monkeypatch.setattr(ai_copilot, "_resolve_agy_binary", lambda: "/fake/agy")
     monkeypatch.setattr(
         _sp,
@@ -520,6 +554,7 @@ def test_p0_2_ai_copilot_and_gemini_api_never_recurse_and_honor_local_agy_env(mo
 
     # 2. When GEMINI_API_KEY is unset and PROBIGA_LOCAL_AGY_FALLBACK=1, gemini_api uses local agy
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    get_settings.cache_clear()
     calls = []
     monkeypatch.setattr(ai_copilot, "is_local_agy_available", lambda: True)
     monkeypatch.setattr(

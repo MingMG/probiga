@@ -2,7 +2,7 @@
 """Parallel Champion-vs-Challenger Paper Arena & AI Daily Self-Review Engine.
 
 Runs 3 shadow challenger paper portfolios alongside the live champion (`unified_paper_ledger`)
-using verified QMT minutes, their own 0.15% round-trip friction, and zero real-order authority:
+using verified QMT minutes, the main simulation's fee model and zero real-order authority:
   - champion_adaptive_v2       : live main paper ledger (icepoint + domestic mainline + dynamic MA5 exit)
   - challenger_fast_t2         : second close triggers a subsequent executable exit
   - challenger_intraday_rev    : intraday volume-reversal leader entry (solves overnight-cash miss)
@@ -22,18 +22,19 @@ from typing import Any, Mapping, Sequence
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
+from server.common.research_execution_math import _execution_fee
+from server.engine.causal_replay import ACCOUNT, entry_quantity, fill_reason
 from server.engine.market_truth import _kv_read, _kv_write
+from server.engine.solo_risk_guard import UNIFIED_PAPER_INITIAL_CASH
 from server.engine.verified_strategy import MAX_PER_INDUSTRY, VERIFIED_STRATEGY_VERSION
 
 _LOG = logging.getLogger(__name__)
 _CN_TZ = timezone(timedelta(hours=8))
 
-KEY_ARENA_LEDGER = "_arena_challenger_ledger_v1"
+# The complete 100k accounts remain untouched at _arena_challenger_ledger_v1.
+KEY_ARENA_LEDGER = "_arena_challenger_ledger_v2"
 KEY_DAILY_SELF_REVIEW = "_daily_self_review_v1"
-ARENA_INIT_CASH = 100_000.0
-ARENA_FRICTION_PCT = 0.15
-_ARENA_ACCOUNT = {"minimum_commission_cny": 0, "commission_rate": 0, "transfer_fee_rate": 0,
-                  "sell_stamp_duty_rate": 0, "default_slippage_rate": ARENA_FRICTION_PCT / 200}
+ARENA_INIT_CASH = UNIFIED_PAPER_INITIAL_CASH
 PROMOTION_MIN_DAYS = 15
 
 CHALLENGER_SPECS: dict[str, dict[str, Any]] = {
@@ -94,6 +95,7 @@ def _default_book(key: str) -> dict[str, Any]:
         "name": spec["name"],
         "role": spec["role"],
         "initial_capital": ARENA_INIT_CASH,
+        "cost_model": dict(ACCOUNT),
         "cash": ARENA_INIT_CASH,
         "nav": 1.0,
         "peak_nav": 1.0,
@@ -111,18 +113,11 @@ def _default_book(key: str) -> dict[str, Any]:
 
 
 def _causal_book(key, raw):
-    book = _default_book(key)
-    if not raw:
-        return book
-    if "pending_orders" in raw:
-        return dict(raw)
-    # Preserve the old ledger and actual exposure. Do not rank returns from the old fill model.
-    held = [dict(p, inherited=True) for p in raw["open_positions"]]
-    cash = float(raw["cash"])
-    basis = cash + sum(p["shares"] * (p.get("latest_price") or p["entry_price"]) for p in held)
-    book.update(legacy_snapshot=raw, initial_capital=round(basis, 2), cash=cash, open_positions=held,
-                last_review_date=raw.get("last_review_date", ""), last_trade_date=raw.get("last_trade_date", ""))
-    return book
+    if raw is None:
+        return _default_book(key)
+    if raw.get("initial_capital") != ARENA_INIT_CASH or raw.get("cost_model") != ACCOUNT:
+        raise ValueError("arena ledger capital or cost model mismatch")
+    return dict(raw)
 
 
 def _summarize_book(book: Mapping[str, Any], *, is_champion: bool = False) -> dict[str, Any]:
@@ -159,14 +154,15 @@ def _summarize_book(book: Mapping[str, Any], *, is_champion: bool = False) -> di
         "role": str(book.get("role") or ("冰点+国内主线+里应外合 · 动态5日线追踪" if is_champion else "")),
         "is_champion": is_champion,
         "initial_capital": init_cap,
-        "original_capital": (book.get("legacy_snapshot") or {}).get("initial_capital", init_cap),
+        "original_capital": book.get("original_capital", init_cap),
+        "cost_model": book.get("cost_model"),
         "review_status": book.get("review_status", "NOT_STARTED"),
         "blocked_date": book.get("blocked_date"),
         "missing_quotes": book.get("missing_quotes", []),
         "pending_orders": book.get("pending_orders", []),
         "unfilled_orders": (book.get("unfilled_orders") or [])[:12],
         "pending_exits": sum(bool(p.get("pending_exit")) for p in open_pos),
-        "legacy_snapshot_preserved": bool(book.get("legacy_snapshot") or book.get("legacy_snapshot_preserved")),
+        "legacy_snapshot_preserved": bool(book.get("legacy_snapshot_preserved")),
         "inherited_closed_trades": (book.get("inherited_closed_trades") or [])[:6],
         "nav": nav,
         "cum_return_pct": round((nav - 1.0) * 100.0, 2),
@@ -229,8 +225,6 @@ def _load_bars(conn_or_engine: Any, codes: Sequence[str], td: str) -> dict[str, 
 
 
 def _freeze_entries(book, candidates, now, spec):
-    from server.engine.causal_replay import entry_quantity
-
     day = now[:10]
     if (book.get("pending_orders") or book.get("blocked_date") or day <= book["last_review_date"]
             or day <= book.get("last_entry_signal_date", "") or day < book["last_trade_date"]):
@@ -254,7 +248,7 @@ def _freeze_entries(book, candidates, now, spec):
             continue
         reference = float(it.get("entry_px") or it.get("auction_open") or 0)
         budget = round(min(available, cap / spec["slots"]), 2)
-        shares = entry_quantity(code, day, reference, budget, _ARENA_ACCOUNT)
+        shares = entry_quantity(code, day, reference, budget, ACCOUNT)
         if not shares:
             continue
         order = {"stock_code": code, "stock_name": it.get("stock_name") or code, "industry": industry,
@@ -270,8 +264,6 @@ def _freeze_entries(book, candidates, now, spec):
 
 
 def _settle_entry(book, order, bar, day, spec):
-    from server.engine.causal_replay import fill_reason
-
     shares = order["shares"]
     start = order["signal_at"]
     if bar["suspended"]:
@@ -285,13 +277,15 @@ def _settle_entry(book, order, bar, day, spec):
     reason = fill_reason("BUY", price, volume, shares, bar)
     if reason:
         return reason
-    cost = round(price * shares * (1 + ARENA_FRICTION_PCT / 200), 2)
+    gross = round(price * shares, 2)
+    fee = round(_execution_fee(gross, account=ACCOUNT, sell=False), 2)
+    cost = round(gross + fee, 2)
     if cost > min(order["budget_yuan"], book["cash"]):
         return "BUDGET_EXCEEDED"
     book["cash"] = round(book["cash"] - cost, 2)
     book["open_positions"].append({
         **order, "entry_at": order["attempt_at"], "entry_date": day, "entry_price": price,
-        "cost_amount": cost, "entry_fee": round(cost - price * shares, 2),
+        "cost_amount": cost, "entry_fee": fee,
         "hard_stop": round(price * spec["stop_ratio"], 4), "holding_days": 0,
     })
 
@@ -316,8 +310,6 @@ def _close_trigger(pos, bar, spec):
 
 
 def _position_day(book, pos, bar, day, spec):
-    from server.engine.causal_replay import fill_reason
-
     if bar["suspended"]:
         return False
     bought = pos["entry_date"] == day
@@ -332,13 +324,15 @@ def _position_day(book, pos, bar, day, spec):
             if reason:
                 pending.update(last_attempt_at=at, last_reason=reason)
                 continue
-            proceeds = round(price * pos["shares"] * (1 - ARENA_FRICTION_PCT / 200), 2)
+            gross = round(price * pos["shares"], 2)
+            fee = round(_execution_fee(gross, account=ACCOUNT, sell=True), 2)
+            proceeds = round(gross - fee, 2)
             cost = pos["cost_amount"]
             book["cash"] = round(book["cash"] + proceeds, 2)
-            trades = book.setdefault("inherited_closed_trades", []) if pos.get("inherited") else book["closed_trades"]
+            trades = book["closed_trades"]
             trades.insert(0, {
                 **pos, "exit_date": day, "exit_at": at, "exit_price": price, "exit_volume": volume,
-                "exit_fee": round(price * pos["shares"] - proceeds, 2),
+                "exit_fee": fee,
                 "exit_signal_at": pending["signal_at"], "exit_reason": pending["reason"],
                 "net_ret_pct": round((proceeds / cost - 1) * 100, 2), "pnl_yuan": round(proceeds - cost, 2),
             })
@@ -476,7 +470,7 @@ def sync_arena_challengers(
 
     with engine.begin() as conn:
         raw_doc = _kv_get(conn, KEY_ARENA_LEDGER, None, for_update=True)
-        doc = dict(raw_doc) if isinstance(raw_doc, Mapping) else {"schema": "probiga.arena-challenger.v1", "books": {}}
+        doc = dict(raw_doc) if isinstance(raw_doc, Mapping) else {}
         books: dict[str, dict[str, Any]] = {}
         for k in CHALLENGER_SPECS:
             raw_b = (doc.get("books") or {}).get(k)
@@ -533,7 +527,9 @@ def sync_arena_challengers(
 
         if mutated or not raw_doc:
             out_doc = {
-                "schema": "probiga.arena-challenger.v1",
+                "schema": "probiga.arena-challenger.v2",
+                "real_order_authority": False,
+                "automatic_real_order_submission": False,
                 "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
                 "updated_at": _now_str(),
                 "books": books,
@@ -575,6 +571,11 @@ def build_arena_leaderboard(engine: Engine, *, champion_ledger: Mapping[str, Any
             r["arena_status"] = "BLOCKED"
             r["arena_badge"] = "行情证据不足，暂停比较"
             r["vs_champion_pct"] = None
+        elif (champ["initial_capital"] != r["initial_capital"] or champ["cost_model"] != r["cost_model"]
+              or champ["last_trade_date"] != r["last_trade_date"]):
+            r["arena_status"] = "WARMING"
+            r["arena_badge"] = "本金、费用或结算日期未对齐，暂不比较"
+            r["vs_champion_pct"] = None
         elif r["days_tracked"] >= PROMOTION_MIN_DAYS:
             if diff_ret >= 2.0 and r["max_drawdown_pct"] <= champ["max_drawdown_pct"] + 1.5:
                 r["arena_status"] = "PROMOTION_CANDIDATE"
@@ -597,15 +598,18 @@ def build_arena_leaderboard(engine: Engine, *, champion_ledger: Mapping[str, Any
     rows_sorted = [champ] + sorted(rows[1:], key=lambda x: (x["cum_return_pct"], -x["max_drawdown_pct"]), reverse=True)
     return {
         "schema": "probiga.arena-leaderboard.v1",
+        "real_order_authority": False,
+        "automatic_real_order_submission": False,
+        "cost_label": f"单边滑点 {ACCOUNT['default_slippage_rate']:.2%}，另计佣金、过户费及卖出印花税",
         "updated_at": str(doc.get("updated_at") or _now_str()),
         "promotion_min_days": PROMOTION_MIN_DAYS,
         "rows": rows_sorted,
         "promotions": promotions,
         "demotions": demotions,
         "verdict": (
-            f"{promotions[0]['name']} 模拟收益差 {promotions[0]['excess_pct']:+.2f}%，待按相同资金和费率复核"
+            f"{promotions[0]['name']} 模拟收益差 {promotions[0]['excess_pct']:+.2f}%，仅供复核"
             if promotions
-            else "模拟观察 · 挑战者原始本金10万，往返综合摩擦0.15%，与主账本口径不同"
+            else "模拟观察 · 三位挑战者各自以 5 万元起算，原 10 万元账本单独保留"
         ),
     }
 

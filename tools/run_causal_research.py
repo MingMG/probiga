@@ -22,6 +22,8 @@ from server.common.batch_db import create_batch_engine
 from server.common.scheduler_tasks import upsert_scheduler_task
 from server.engine.causal_replay import replay_costs, audit_book
 from server.engine.causal_research import build_signals
+from server.engine.replay_archive import archive_daily, archive_minutes
+from server.common.qmt_history_coverage import minute_time_grid
 from tools.env_config import load_project_env
 
 TASK = "causal_replay_research"
@@ -50,7 +52,8 @@ def request_for(start, end, last_signal):
         raise ValueError("expected closed historical range of at most one year")
     files = [SCRIPT, "server/engine/causal_replay.py", "server/engine/causal_research.py",
              "server/common/research_execution_math.py", "server/engine/strategy_rule_replay.py",
-             "server/engine/strategy_four_lanes.py"]
+             "server/engine/strategy_four_lanes.py", "server/engine/replay_archive.py",
+             "integrations/qmt/datadir.py", "server/common/qmt_history_coverage.py"]
     return dict(start=start, end=end, last_signal=last_signal, capital=50000, costs=list(COSTS),
                 protocol=_hash(b"".join((ROOT / path).read_bytes().replace(b"\r\n", b"\n") for path in files)))
 
@@ -134,7 +137,9 @@ SELECT /*+ MAX_EXECUTION_TIME(16000) */ k.stock_code, k.trade_date, k.open, k.cl
  k.pre_close, k.amount, k.short_name IS NULL OR k.short_name='' OR UPPER(k.short_name) LIKE '%ST%'
  OR k.short_name LIKE '%退%' AS excluded, COALESCE(k.quality_status='SUSPENDED',0) AS suspended,
  f.main_net_inflow AS flow, CAST(DATE_FORMAT(COALESCE(f.received_at,f.etl_sync_at),'%Y%m%d%H%i%s') AS UNSIGNED) AS available,
- k.data_source, k.source_time, k.received_at,k.quality_status,k.permission_status
+ k.data_source, k.source_time, k.received_at,k.quality_status,k.permission_status, k.volume,
+ k.short_name IS NULL OR k.short_name='' AS unknown_name,
+ f.data_source AS flow_source, f.quality_status AS flow_quality, f.permission_status AS flow_permission
 FROM sm_stock_kline k LEFT JOIN sm_stock_capital_flow_daily f
  ON f.stock_code=k.stock_code AND f.trade_date=k.trade_date
 WHERE k.trade_date BETWEEN :a AND :b AND k.k_type=1 AND k.adjust_type=0
@@ -187,6 +192,46 @@ def normalized_minutes(rows):
     return out
 
 
+def archive_matches(row):
+    """Read raw exchange history only when unclassified legacy QMT data agrees."""
+    record = archive_daily(row.stock_code, row.trade_date)
+    return bool(record and all(abs(float(record[k]) - float(getattr(row, k))) < .0001
+                               for k in ("open","high","low","close","pre_close","volume","amount")))
+
+
+_GRID = frozenset(t[:5] for t in minute_time_grid() if t > "09:30:00")
+
+
+def minute_snapshot(rows, codes, day, daily):
+    bars = normalized_minutes(rows)
+    by_code = {}
+    for row in rows:
+        by_code.setdefault(row[0], Counter())[row[-1]] += 1
+    recovery = {}
+    for code in codes:
+        if _GRID.issubset(t for t, *_ in bars.get(code, [])):
+            continue
+        evidence = daily.get((code, day))
+        if not evidence or evidence.get("suspended"):
+            continue
+        raw, error = archive_minutes(code, day, evidence["close"])
+        if error:
+            recovery[code] = error
+            continue
+        block = normalized_minutes(raw).get(code, [])
+        if not _GRID.issubset(t for t, *_ in block):
+            recovery[code] = "INCOMPLETE_ARCHIVE"
+            continue
+        prices = {t: px for t, px, *_ in block}
+        if any(t in prices and abs(prices[t] - px) > .005 for t, px, *_ in bars.get(code, [])):
+            recovery[code] = "PRICE_CONFLICT"
+            continue
+        bars[code] = block
+        by_code[code] = Counter(r[-1] for r in raw)
+        recovery[code] = "VERIFIED_ARCHIVE"
+    return dict(bars=bars, sources=sum(by_code.values(), Counter()), recovery=recovery)
+
+
 class Market:
     def __init__(self, engine, folder, deadline):
         self.engine, self.folder, self.deadline = engine, folder, deadline
@@ -234,17 +279,32 @@ class Market:
             source_day = part.source_time.astype(str).str[:10]
             verified = supported & (source_day.eq(part.trade_date) | (
                 part.source_time.isna() & part.quality_status.eq("SOURCE_VERIFIED")))
+            legacy = (part.data_source.eq("gj_big_qmt_inner") & part.permission_status.isna()
+                      & part.quality_status.isna() & source_day.eq(part.trade_date))
+            verified_local = pd.Series(False, index=part.index)
+            for row in part[legacy].itertuples():
+                verified_local.at[row.Index] = archive_matches(row)
+            verified |= verified_local
+            invalid_flow = ((part.flow_permission.notna() & part.flow_permission.ne("SUPPORTED"))
+                            | (part.flow_quality.notna() & ~part.flow_quality.isin(
+                                ["QMT_ATTESTED", "VERIFIED", "SOURCE_VERIFIED"]))
+                            | part.flow_source.isna())
+            part.loc[invalid_flow, "flow"] = float("nan")
             for d, group in part.groupby("trade_date"):
                 self.daily_counts[d] = dict(rows=len(group), verified=int(verified.loc[group.index].sum()),
+                    archive_matches=int(verified_local.loc[group.index].sum()),
+                    unknown_name=int(group.unknown_name.sum()), flow_rows=int(group.flow.count()),
                     late_archive=int((group.received_at.fillna("unknown").astype(str).str[:10] > d).sum()))
             parts.append(part[verified | part.suspended.eq(1)].drop(
-                columns=["data_source", "source_time", "received_at","quality_status","permission_status"]))
+                columns=["data_source", "source_time", "received_at","quality_status","permission_status",
+                         "unknown_name","volume","flow_source","flow_quality","flow_permission"]))
         self.progress("reference", len(dates), len(dates))
         refs = dict(a=warm, b=request["end"])
         sectors = self.cached("sectors", SECTOR_SQL, refs)
         shares = self.cached("shares", SHARES_SQL, refs)
         signals, daily, coverage = build_signals(pd.concat(parts, ignore_index=True), dates,
                                                 sectors, shares, start, request["last_signal"])
+        self.daily = daily
         return [d for d in dates if d >= start], signals, daily, coverage
 
     def prepare(self, day, codes):
@@ -256,7 +316,7 @@ class Market:
         if not path.exists():
             with self.engine.connect() as conn:
                 rows = conn.execute(MINUTE_SQL, dict(codes=codes, a=day+" 09:30:00", b=day+" 15:00:00")).all()
-            save(path, dict(bars=normalized_minutes(rows), sources=Counter(str(r[-1]) for r in rows)))
+            save(path, minute_snapshot(rows, codes, day, self.daily))
         raw = path.read_bytes()
         digest = _hash(raw)
         if key not in self.hashes:
@@ -274,6 +334,23 @@ class Market:
         return self.data.get(code)
 
 
+def _summary(grouped, coverage):
+    from server.engine.causal_replay import _STRATEGIES
+    rows = []
+    for cost, group in grouped.items():
+        for name, book in group.items():
+            book["checks"] = audit_book(book)
+            lanes = _STRATEGIES[name]
+            dates = sum(all(item[w.removesuffix("_LOCK")] > 0 for w in lanes) for item in coverage)
+            metrics = bool(book["trades"]) and all(book["checks"].values())
+            rows.append(dict(strategy=name, cost_bps=round(cost*10000), trades=len(book["trades"]),
+                             return_pct=book["return_pct"] if metrics else None,
+                             max_drawdown_pct=book["max_drawdown_pct"] if metrics else None,
+                             open_positions=len(book["open_positions"]), missing=len(book["missing"]),
+                             eligible_days=dates, decision_days=len(coverage)))
+    return rows
+
+
 def run(engine, folder, request):
     market = Market(engine, folder, time.monotonic() + 1200)
     dates, signals, daily, coverage = market.inputs(request)
@@ -282,44 +359,37 @@ def run(engine, folder, request):
         market.progress("replay " + day, n, total)
     result = replay_costs(dates, signals, daily, market, slippages=COSTS, progress=progress,
                           checkpoint=folder / "ledger-progress.json")
-    summary, audits = [], []
-    for cost, group in result.items():
-        for name, book in group.items():
-            checks = audit_book(book)
-            audits.append(checks)
-            summary.append(dict(strategy=name, cost_bps=round(cost*10000), trades=len(book["trades"]),
-                                return_pct=book["return_pct"], max_drawdown_pct=book["max_drawdown_pct"],
-                                open_positions=len(book["open_positions"]), missing=len(book["missing"])))
-            book["checks"] = checks
+    summary = _summary(result, coverage)
+    audits = [b["checks"] for group in result.values() for b in group.values()]
     checks = {k: all(r[k] for r in audits) for k in ("cash", "positions", "causality")}
     checks["coverage"] = bool(coverage) and not any(r["missing"] for r in summary) and all(
         d["universe"] == d["W1"] == d["W2"] == d["W3"] == d["W4"] for d in coverage)
     checks["out_of_sample"] = False  # these strategy designs have been selected using this history
     save(folder / "books.json", result)
-    # Predeclared recent window, independent cash and orders. Never concatenate
-    # its equity with a full-history account that failed a data check.
-    if len(dates) > 40:
-        window = dates[-40:]
-        recent = replay_costs(window, [s for s in signals if s["date"] >= window[0]], daily, market,
-                              slippages=COSTS, progress=lambda n,t,d: market.progress("recent " + d, n, t),
-                              checkpoint=folder / "recent-progress.json")
-        for group in recent.values():
-            for book in group.values():
-                book["checks"] = audit_book(book)
-        save(folder / "recent.json", recent)
+    # Independent 40-session diagnostics. Never splice their accounts into
+    # a full-history account, or count overlapping history as out-of-sample.
+    windows = {}
+    for offset, key in ((120, "first40"), (80, "middle40"), (40, "recent")):
+        if len(dates) < offset or len(dates) <= 40:
+            continue
+        window = dates[-offset:][:40]
+        selected = [s for s in signals if window[0] <= s["date"] <= window[-1]]
+        evidence = [c for c in coverage if window[0] <= c["date"] <= window[-1]]
+        snapshot = replay_costs(window, selected, daily, market, slippages=COSTS,
+                                progress=lambda n,t,d: market.progress(key + " " + d, n, t),
+                                checkpoint=folder / (key + "-progress.json"))
+        rows = _summary(snapshot, evidence)
+        path = folder / (key + ".json")
+        save(path, snapshot)
+        windows[key + "_hash"] = _hash(path.read_bytes())
+        windows[key + "_summary"] = rows
     save(folder / "sources.json", dict(hashes=market.hashes, minutes=market.sources, daily=market.daily_counts))
     report = dict(mode="HISTORICAL_REPLAY", request=request, dates=dates, checks=checks, summary=summary,
                   source_hash=_hash((folder / "sources.json").read_bytes()),
                   books_hash=_hash((folder / "books.json").read_bytes()),
                   selection_hash=_hash((folder / "selection.json").read_bytes()),
                   funding_eligible=False, real_order_authority=False)
-    if len(dates) > 40:
-        report["recent_hash"] = _hash((folder / "recent.json").read_bytes())
-        report["recent_summary"] = [
-            dict(strategy=name, cost_bps=round(cost*10000), trades=len(book["trades"]),
-                 return_pct=book["return_pct"], max_drawdown_pct=book["max_drawdown_pct"],
-                 open_positions=len(book["open_positions"]), missing=len(book["missing"]))
-            for cost, group in recent.items() for name, book in group.items()]
+    report.update(windows)
     save(folder / "replay.json", report)
     return _hash((folder / "replay.json").read_bytes())
 
@@ -383,8 +453,9 @@ def submit_and_review(engine, request):
             if _hash(path.read_bytes()) != state.result_ref:
                 raise RuntimeError("replay receipt mismatch")
             report = json.loads(path.read_bytes())
-            if "recent_hash" in report and _hash((folder / "recent.json").read_bytes()) != report["recent_hash"]:
-                raise RuntimeError("recent evidence mismatch")
+            for key in ("first40", "middle40", "recent"):
+                if key + "_hash" in report and _hash((folder / (key + ".json")).read_bytes()) != report[key + "_hash"]:
+                    raise RuntimeError(f"{key} evidence mismatch")
             for key, field in (("books", "books_hash"), ("sources","source_hash"), ("selection","selection_hash")):
                 if _hash((folder / (key + ".json")).read_bytes()) != report[field]:
                     raise RuntimeError(f"evidence mismatch: {key}")

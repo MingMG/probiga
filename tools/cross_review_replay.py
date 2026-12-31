@@ -33,7 +33,8 @@ COSTS = (25, 50, 100)
 CHECKS = ("causality", "cash", "positions", "coverage", "out_of_sample")
 GEMINI = "Gemini Neon (Medium)"
 RULES = """历史模拟研究，5万元现金，最多同时持有两只。cost_bps 为往返滑点合计，另收手续费。
-summary 为全区间，recent_summary 如有则为最后40个交易日另起5万元的诊断，重叠且非独立样本外。
+summary 为全区间。first40_summary、middle40_summary、recent_summary 如有，为末120个交易日依次三段各40日，分别另起5万元诊断，和全区间重叠，非独立样本外。每段期末仍有持仓时不可当作完整退出。
+eligible_days 是各必需分支至少有一只有合格输入的证券的日期数，decision_days 为考察日数。即使二者相等也不代表全市场覆盖。覆盖不全时收益只代表可观察子集，未发生交易不得称为盈利。
 09:26按当时信息定委托股数，09:31成交代理取分钟末价，封板逆向、超过10%成交量、超预算不成交。
 日线使用历史市场事件时间，资金流和行业按可用时间。缺失日期不参加依赖相应特征的选股。
 不得调用工具、读取文件、使用网络、访问既有聊天、建议实盘交易或声称稳定获利。
@@ -79,6 +80,13 @@ def _freeze(data):
         for k in ("return_pct", "max_drawdown_pct"):
             if row[k] is not None and (type(row[k]) not in (int, float) or not math.isfinite(row[k])):
                 raise ValueError("invalid percentage")
+        if "eligible_days" in source or "decision_days" in source:
+            for k in ("eligible_days", "decision_days"):
+                if type(source[k]) is not int or not 0 <= source[k] <= 366:
+                    raise ValueError("invalid coverage")
+                row[k] = source[k]
+            if row["eligible_days"] > row["decision_days"]:
+                raise ValueError("inconsistent coverage")
         ret, dd = row["return_pct"], row["max_drawdown_pct"]
         flags = {
             "accounting": row["open_positions"] > 2 or (dd is not None and abs(dd) > 100)
@@ -165,8 +173,9 @@ def review(source: Path, out: Path, timeout: int = 120):
     raw = source.read_bytes()
     data = json.loads(raw.decode("utf-8-sig"))
     evidence = _freeze(data)
-    if "recent_summary" in data:
-        evidence["recent_summary"] = _freeze(dict(data, summary=data["recent_summary"]))["summary"]
+    for key in ("first40_summary", "middle40_summary", "recent_summary"):
+        if key in data:
+            evidence[key] = _freeze(dict(data, summary=data[key]))["summary"]
     lock = WorkerLock(out / "worker.lock")
     lock.acquire()
     try:

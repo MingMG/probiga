@@ -674,10 +674,11 @@
             html += '<section style="' + cardStyle + ';border-left:4px solid #7c3aed;background:linear-gradient(180deg,#faf5ff 0%,#fff 40%)">' +
                 '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">' +
                 '<div><div style="font-size:11px;color:#6d28d9;font-weight:700">🏆 自我进化闭环 · 擂主 vs 3 挑战者并行模拟打擂台 &amp; 每日 AI 打脸复盘</div>' +
-                '<h3 style="margin:2px 0 0;font-size:15.5px;color:#0f172a">' + esc(arena.verdict || '并行实盘模拟打擂中') + '</h3></div>' +
+                '<h3 style="margin:2px 0 0;font-size:15.5px;color:#0f172a">' + esc(arena.verdict || '并行模拟观察') + '</h3>' +
+                '<div style="font-size:12px;color:#475569">' + esc(arena.cost_label || '') + '。挑战者 A 最多 4 只，B、C 各最多 2 只。仅模拟，不发实盘委托。</div></div>' +
                 '<button type="button" id="scRefreshSelfReviewBtn" style="padding:5px 11px;border:1px solid #c4b5fd;border-radius:8px;background:#fff;color:#6d28d9;font-weight:700;cursor:pointer;font-size:12px">🧠 立即 AI 自我复盘</button></div>' +
                 (arenaRows.length ? '<div style="overflow-x:auto;margin-bottom:10px"><table style="width:100%;border-collapse:collapse"><thead><tr>' +
-                    '<th style="' + thStyle + '">参赛策略</th><th style="' + thStyle + '">模拟净值 / 收益</th><th style="' + thStyle + '">最大回撤</th><th style="' + thStyle + '">持仓 / 已平</th><th style="' + thStyle + '">对比擂主</th><th style="' + thStyle + '">擂台状态</th>' +
+                    '<th style="' + thStyle + '">参赛策略</th><th style="' + thStyle + '">模拟净值 / 收益</th><th style="' + thStyle + '">收盘最大回撤</th><th style="' + thStyle + '">持仓 / 已平</th><th style="' + thStyle + '">对比擂主</th><th style="' + thStyle + '">擂台状态</th>' +
                     '</tr></thead><tbody>' +
                     arenaRows.map(function (r) {
                         var bg = r.is_champion ? 'background:#f5f3ff;' : '';
@@ -731,7 +732,7 @@
             '<button type="button" id="scWecomWinBtn" style="padding:5px 10px;border:1px solid #2563eb;border-radius:8px;background:#eff6ff;color:#1d4ed8;font-weight:600;cursor:pointer;font-size:12px">📲 推送选定时间窗</button>' +
             '</div></div></div></details>';
 
-        html += '</div>';
+        html += renderBacktestCardHtml(data.backtest_scorecard) + '</div>';
         container.innerHTML = html;
         loadLiveBrokerCard(container);
 
@@ -902,31 +903,36 @@
     }
 
     function renderBacktestCardHtml(bt) {
-        var btRows = (bt && bt.rows) || [];
-        if (!btRows.length) return '';
-        var cardStyle = 'background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:16px;margin-bottom:14px;box-shadow:0 1px 2px rgba(15,23,42,.04)';
-        var thStyle = 'text-align:left;padding:8px 6px;border-bottom:1px solid #e2e8f0;font-size:12px;color:#475569;white-space:nowrap';
-        var tdStyle = 'padding:8px 6px;border-bottom:1px solid #f1f5f9;font-size:12.5px;vertical-align:top';
-        return '<section id="sc2yBacktestCard" style="' + cardStyle + '">' +
-            '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">' +
-            '<div><div style="font-size:11px;color:#64748b;font-weight:600">📊 2 年全市场实证回测绩效对比（' + esc(bt.period || '2024-12-20 ~ 2026-12-18') + ' · ' + esc(bt.trading_days || 484) + ' 交易日）</div>' +
-            '<h3 style="margin:2px 0 0;font-size:16px">不拍脑袋选股：只保留 2 年样本内外双正的赚钱引擎</h3></div>' +
-            '<span style="font-size:11.5px;color:#64748b">' + esc(bt.cost_model || '') + '</span>' +
-            '</div>' +
-            '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse"><thead><tr>' +
-            '<th style="' + thStyle + '">策略 / 轨道</th><th style="' + thStyle + '">胜率 / 盈亏比</th><th style="' + thStyle + '">IS (2025)</th><th style="' + thStyle + '">OOS (2026)</th><th style="' + thStyle + '">2年累计收益</th><th style="' + thStyle + '">最大回撤</th><th style="' + thStyle + '">实盘状态与纪律</th>' +
-            '</tr></thead><tbody>' +
-            btRows.map(function (b) {
-                var dim = b.tone === 'danger' ? 'opacity:0.72;background:#fef2f2' : '';
-                return '<tr style="' + dim + '"><td style="' + tdStyle + '"><b>' + esc(b.name) + '</b><br><span style="font-size:11px;color:#64748b">' + esc(b.note || '') + '</span></td>' +
-                    '<td style="' + tdStyle + ';white-space:nowrap">' + esc(b.win_rate) + '<br><span style="color:#64748b;font-size:11px">' + esc(b.avg_ret) + '</span></td>' +
-                    '<td style="' + tdStyle + ';white-space:nowrap"><b>' + esc(b.is_2025) + '</b></td>' +
-                    '<td style="' + tdStyle + ';white-space:nowrap"><b>' + esc(b.oos_2026) + '</b></td>' +
-                    '<td style="' + tdStyle + ';white-space:nowrap"><b>' + esc(b.cum_2y) + '</b></td>' +
-                    '<td style="' + tdStyle + ';white-space:nowrap;color:#b91c1c"><b>' + esc(b.max_dd) + '</b></td>' +
-                    '<td style="' + tdStyle + ';white-space:nowrap">' + badge(b.status, b.tone) + '</td></tr>';
-            }).join('') + '</tbody></table></div></section>';
+        var heading = '<section id="sc2yBacktestCard" style="background:white;border:1px solid #e2e8f0;border-radius:12px;padding:16px;margin-bottom:14px;font-size:13px;line-height:1.8">' +
+            '<h3 style="margin:0;font-size:16px">5 万元历史回放 · W1–W4 与研究组合</h3>' +
+            '<div>研究策略与线上 Plan B 分开核算。以下数据仅用于诊断，不代表实盘收益或资金授权。</div>';
+        if (!bt || bt.status !== 'COMPLETE' || !bt.summary) {
+            return heading + (bt && bt.status === 'NOT_STARTED' ? '截至所选日期暂无已完成报告。' : '报告不可用或校验失败，收益与风险未知。') + '</section>';
+        }
+        var labels = {cash: '现金', positions: '持仓', causality: '时序', coverage: '数据覆盖', out_of_sample: '样本外验证'};
+        var failed = Object.keys(labels).filter(function (key) { return bt.checks[key] !== true; });
+        var review = {NOT_STARTED: '暂无回执', RUNNING: '进行中', FAILED: '失败', BLOCKED: '受阻或回执不匹配', COMPLETE: '已完成'};
+        function table(title, period, rows) {
+            if (!rows || !rows.length) return '';
+            return '<details style="margin-top:8px"><summary style="cursor:pointer;font-weight:600">' + esc(title) + ' · ' + esc(period) +
+                '</summary><div style="overflow-x:auto"><table class="sc-table" style="width:100%;text-align:right;white-space:nowrap">' +
+                '<thead><tr><th>研究策略</th><th>往返滑点</th><th>交易笔数</th><th>区间收益</th><th>最大回撤</th><th>期末持仓</th><th>缺失记录</th><th>证据范围</th></tr></thead><tbody>' +
+                rows.slice().sort(function (a, b) { return b.cost_bps - a.cost_bps; }).map(function (row) {
+                    var unknown = row.missing || !row.trades || row.return_pct == null || row.max_drawdown_pct == null;
+                    var note = row.missing ? '缺证 · 未知' : !row.trades ? '无成交 · 未知' : unknown ? '未知' : '仅限该样本';
+                    return '<tr><td>' + esc(row.strategy) + '</td><td>' + fmtNum(row.cost_bps / 100) + '%</td><td>' + esc(row.trades) +
+                        '</td><td>' + (unknown ? '—' : fmtPct(row.return_pct)) + '</td><td>' + (unknown ? '—' : fmtNum(row.max_drawdown_pct) + '%') +
+                        '</td><td>' + esc(row.open_positions) + '</td><td>' + esc(row.missing) + '</td><td>' + note + '</td></tr>';
+                }).join('') + '</tbody></table></div></details>';
+        }
+        return heading +
+            (failed.length ? badge('全区间未通过 · ' + failed.map(function (key) { return labels[key]; }).join('、'), 'danger') : '') +
+            '<div>稳定性与风险结论未知。Codex × Gemini CLI 交叉审查' + esc(review[bt.review_status] || '状态未知') + '，审查完成不代表策略通过。</div>' +
+            '<div style="color:#475569">每组初始 5 万元，最多两只。滑点按买卖合计，另计税费。近 40 日重新起算，与全区间重叠，不可拼接或充当样本外验证。</div>' +
+            table('全区间 · ' + bt.trading_days + ' 个交易日', bt.period, bt.summary) +
+            table('近 40 个交易日 · 独立账户', bt.recent_period, bt.recent_summary) + '</section>';
     }
+
 
     function openEastmoneyImportModal(onSuccess) {
         var old = document.getElementById('emImportOverlay');
@@ -1043,15 +1049,17 @@
             if (!container) return;
             var old = container.querySelector('#sc2yBacktestCard');
             if (old) old.remove();
-            fetch('/api/strategy-center/solo-cockpit', { cache: 'no-store' })
+            var day = String(global._strategyCenterDate || '');
+            var query = day ? '?trade_date=' + encodeURIComponent(day) : '';
+            return fetch('/api/strategy-center/solo-cockpit' + query, { cache: 'no-store' })
                 .then(function (r) { return r.json(); })
+                .catch(function () { return {}; })
                 .then(function (d) {
-                    if (!d || !d.backtest_scorecard) return;
-                    if (container.querySelector('#sc2yBacktestCard')) return;
+                    if (String(global._strategyCenterDate || '') !== day || container.querySelector('#sc2yBacktestCard')) return;
                     var wrap = document.createElement('div');
-                    wrap.innerHTML = renderBacktestCardHtml(d.backtest_scorecard);
+                    wrap.innerHTML = renderBacktestCardHtml(d && d.backtest_scorecard);
                     if (wrap.firstChild) container.insertBefore(wrap.firstChild, container.firstChild);
-                }).catch(function () {});
+                });
         },
         load: function (dateStr, container, opts) {
             if (!container) return;

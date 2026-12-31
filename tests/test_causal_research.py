@@ -91,3 +91,49 @@ def test_recent_window_starts_from_independent_cash(tmp_path, monkeypatch):
     recent = task.json.loads((tmp_path / "recent.json").read_bytes())
     assert len(recent["0.005"]["W1"]["equity_curve"]) == 40
     assert recent["0.005"]["W1"]["initial_cash"] == 50_000
+
+
+def test_unknown_name_blocks_auction_without_erasing_older_prices():
+    frame, dates, empty = inputs()
+    prev = dates[-12]
+    frame.loc[frame.trade_date == prev, "excluded"] = True
+    shares = pd.DataFrame([("000001",dates[0],dates[0],2e8)], columns=empty.columns)
+    sectors = pd.DataFrame([("000001",dates[-2],dates[-2],"银行")], columns=empty.columns)
+    def counts():
+        _, _, cov = build_signals(frame, dates, sectors, shares, dates[-1], dates[-2])
+        return cov[0]["W1"], cov[0]["W2"]
+    assert counts() == (1, 1)
+    frame.loc[frame.trade_date == prev, "close"] = float("nan")
+    assert counts() == (0, 0)
+    frame.loc[frame.trade_date == prev, "close"] = 10.
+    frame.loc[frame.trade_date == dates[-1], "excluded"] = True
+    assert counts() == (0, 0)
+
+
+def test_archive_cannot_override_conflicting_minutes(monkeypatch):
+    day, code = "2026-11-30", "002144"
+    def row(t, px):
+        return (code, datetime.fromisoformat(day+" "+t), px, 1000, px*1000, "archive")
+    raw = [row(t, 10.) for t in sorted(task._GRID)]
+    monkeypatch.setattr(task,"archive_minutes",lambda *a: (raw, None))
+    daily = {(code,day): {"close":10.}}
+    assert task.minute_snapshot([], [code], day, daily)["sources"] == {"archive":240}
+    blocked = task.minute_snapshot([row("09:31", 10.5)], [code], day, daily)
+    assert blocked["recovery"][code] == "PRICE_CONFLICT"
+    assert len(blocked["bars"][code]) == 1
+
+
+def test_three_disjoint_slices_reconcile_without_combining_cash(tmp_path, monkeypatch):
+    days = pd.bdate_range("2026-01-05", periods=120).strftime("%Y-%m-%d").tolist()
+    monkeypatch.setattr(task.Market, "inputs", lambda self,req: (days, [], {}, []))
+    task.run(None,tmp_path,{})
+    full = task.json.loads((tmp_path/"replay.json").read_bytes())
+    dates = []
+    for name in ("first40","middle40","recent"):
+        value = (tmp_path/(name+".json")).read_bytes()
+        assert task._hash(value) == full[name+"_hash"]
+        assert all(r["return_pct"] is None for r in full[name+"_summary"])
+        daily = task.json.loads(value)["0.005"]["COMBO4"]["equity_curve"]
+        assert len(daily) == 40 and daily[0]["cash"] == 50000
+        dates.extend(row["date"] for row in daily)
+    assert dates == days
