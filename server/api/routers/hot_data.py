@@ -10385,7 +10385,7 @@ def _import_fills(book, old, fills):
     last = book.read("""
         SELECT trans_date,trans_time,source FROM st_trade_flow WHERE stock_code=:c
           AND (source='watchlist' OR (source='broker_import' AND reason LIKE '%[balance:%'))
-        ORDER BY trans_date DESC,trans_time DESC,id DESC LIMIT 1
+        ORDER BY trans_date DESC,COALESCE(NULLIF(trans_time,''),'23:59:59') DESC,id DESC LIMIT 1
     """, params)
     manual_cutoff = str(snapshot or "")[:19]
     watermark = manual_cutoff
@@ -10396,10 +10396,11 @@ def _import_fills(book, old, fills):
             manual_cutoff = watermark
     current = []
     for r in fills:
-        if watermark and r["trans_date"] == watermark[:10] and not r["trans_time_full"]:
+        unknown_prior = last and str(last[0]["trans_date"])[:10] == r["trans_date"] and not last[0]["trans_time"]
+        if unknown_prior or (watermark and r["trans_date"] == watermark[:10] and not r["trans_time_full"]):
             raise ValueError(f"{code} 缺少成交时间，不能确定与现有余额的先后关系")
         stamp = f"{r['trans_date']} {r['trans_time_full']}"
-        if stamp == manual_cutoff:
+        if stamp == manual_cutoff == watermark:
             raise ValueError(f"{code} 成交与手工记录或持仓快照在同一秒，请核对先后关系")
         if stamp >= watermark:
             current.append(r)

@@ -346,14 +346,15 @@ def test_mini_empty_query_skips_poll_without_claim(monkeypatch, once):
     assert waits == ([] if once else [10, 10])
 
 
-def test_readonly_reload_cannot_rearm_from_old_marker(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode,stamp", [("READONLY_SYNC", 1999), ("LIVE_ARMED", 1900), ("LIVE_ARMED", None)])
+def test_readonly_reload_cannot_rearm_from_old_marker(tmp_path, monkeypatch, mode, stamp):
     import os
     flag = tmp_path / "ARM_LIVE.flag"
     flag.write_text("ARM_LIVE=1", encoding="utf8")
     os.utime(flag, (1000, 1000))
     for key, value in dict(
         ARM_FLAG_PATH=str(flag), _READONLY_THROUGH=0, _load_account_id=lambda: "fixture",
-        _load_handled_uids=lambda: [], _read_json=lambda _: {"bridge_mode": "READONLY_SYNC"},
+        _load_handled_uids=lambda: [], _read_json=lambda _: {"bridge_mode": mode, "ts": stamp, "account_ref": qmt.account_reference("fixture")},
         sync_live_broker=lambda _: None, _ORDER_ACKS={}, _HANDLED_UIDS=set(), _HANDLED_UID_LIST=[],
         ACCOUNT_ID="", SOURCE_SHA256="", BRIDGE_INSTANCE="", IPC_DIR=str(tmp_path),
         time=SimpleNamespace(time=lambda: 2000),

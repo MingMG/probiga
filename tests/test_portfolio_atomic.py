@@ -171,3 +171,13 @@ def test_same_second_as_snapshot_requires_reconciliation(db):
     assert result["status"] == "error" and "同一秒" in result["error"]
     assert not api._read_sql("SELECT * FROM st_trade_flow")
     assert trade(1)["shares"] == 400
+
+
+def test_newer_verified_balance_supersedes_older_snapshot_tie(db):
+    save(300)
+    with db.begin() as conn:
+        conn.exec_driver_sql("UPDATE st_portfolio_trans_log SET created_at='2026-10-12 09:52:01'")
+    body = HEADER.replace("合同编号", "股份余额") + FILL.replace("09:", "14:").replace("A", "400")
+    assert statement(body)["imported"] == 1
+    assert statement(HEADER + FILL)["history_only"] == 1
+    assert trade(1)["shares"] == 500

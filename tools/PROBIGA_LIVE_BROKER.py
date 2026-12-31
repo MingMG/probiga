@@ -319,8 +319,11 @@ def init(ContextInfo):
     previous = _read_json(STATE_OUT_PATH)
     # A stale file must not turn a running read-only instance into an armed one on reload.
     same_account = previous.get("account_ref") == account_reference(ACCOUNT_ID)
-    if not same_account or previous.get("bridge_mode") != "LIVE_ARMED":
-        _READONLY_THROUGH = time.time()
+    now = time.time()
+    stamp = previous.get("ts")
+    fresh = isinstance(stamp, (int, float)) and 0 <= now - stamp <= 45
+    if not fresh or not same_account or previous.get("bridge_mode") != "LIVE_ARMED":
+        _READONLY_THROUGH = now
     else:
         _READONLY_THROUGH = 0.0
     if same_account:
