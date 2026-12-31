@@ -30,6 +30,10 @@ IDEAS = {
     "CT_GUARD": dict(_TIME, take=.08, days=8, risk_buffer=.01),
     "CT_PLUS": dict(_TIME, take=.08, days=8, risk_buffer=.01),
     "CG_SMOOTH": dict(_TIME),
+    "SM_RANGE": dict(_TIME),
+    "SM_DD": dict(_TIME),
+    "SM_FLOOR": dict(_TIME),
+    "SM_MARKET": dict(_TIME),
     "CG_RECLAIM": dict(_TIME),
     "CG_TURN": dict(_TIME),
     "CG_FAST": dict(_TIME, days=3),
@@ -85,6 +89,17 @@ _MORNING = {
     "PB_CAP": dict(_TILT, weight=.20),
     "PB_HALF": dict(_TILT, weight=.125),
     "PB_BRAKE": dict(_TILT, loss_brake=True),
+    "SM_FIRST": dict(_TIME, leaders=1),
+    "SM_LOW": dict(_TIME, below_close=True),
+    "SM_CONFIRM": dict(_TIME, confirm_open=True),
+    "SM_SPACE": dict(_TIME, cooldown=5),
+    "SM_UNCAP": dict(_TIME, take=None),
+    "SM_LONG": dict(_TIME, days=10),
+    "SM_WEAK": dict(_TIME, weak_close=True),
+    "SM_TRAIL": dict(_TRAIL),
+    "SM_15": dict(_TIME, weight=.15),
+    "SM_TILT": dict(_TILT),
+    "SM_BRAKE": dict(_TIME, loss_brake=True),
 }
 
 CONFIRM_OPEN = frozenset(k for k,v in _MORNING.items() if v.get("confirm_open"))
@@ -224,6 +239,11 @@ def choose(daily, days, start, last_signal, *, opening_filter, auctions=None):
                        & (price > op[i]) & (price >= (op[i-1]+c[i-1])/2)
                        & (l[i] <= ma20) & (multiple <= 1) & (span > 0))
             path = np.abs(np.diff(c[i-20:i+1], axis=0)).sum(axis=0)
+            smooth = (price-c[i-20])/path
+            history = c[i-19:i+1]
+            drawdown = (1-history/np.maximum.accumulate(history, axis=0)).max(axis=0)
+            # The comparison universe is frozen at the signal close, before auction filtering.
+            majority = 2*np.count_nonzero(eligible & (price > ma20)) > np.count_nonzero(eligible)
             ranks = {"G_TREND": (trend, (price/c[i-59]-1)/volatility),
                      "C_PULLBACK": (dip, mom/volatility),
                      "C_REPAIR": (turn, (mom + yesterday)/volatility),
@@ -244,7 +264,11 @@ def choose(daily, days, start, last_signal, *, opening_filter, auctions=None):
                      "GW_GAIN": (green & (pct > .005+1e-10), mom/volatility),
                      "CG_TURN": (green & improving & (price > c[i-4:i+1].mean(axis=0)), mom/volatility),
                      "CG_RECLAIM": (reclaim, wick),
-                     "CG_SMOOTH": (green, (price-c[i-20])/path),
+                     "CG_SMOOTH": (green, smooth),
+                     "SM_RANGE": (green, (price-c[i-20])/tr[i-19:i+1].sum(axis=0)),
+                     "SM_DD": (green, -drawdown),
+                     "SM_FLOOR": (green & (l[i] >= l[i-1]), smooth),
+                     "SM_MARKET": (green & majority, smooth),
                      "G_BOX": (box, mom/volatility),
                      "C_STEADY": (steady, mom/volatility),
                      "C_SHAKE": (shake, wick),
@@ -256,6 +280,8 @@ def choose(daily, days, start, last_signal, *, opening_filter, auctions=None):
         for name in rules:
             if name.startswith(("CG_", "GW_", "PB_")):
                 ranks.setdefault(name, ranks["CT_GREEN"])
+            if name.startswith("SM_"):
+                ranks.setdefault(name, ranks["CG_SMOOTH"])
         ranks["CG_GEM"] = ranks["CG_TURN"]
         ranks["CT_GUARD"], ranks["CT_PLUS"] = ranks["CT_ATR"], ranks["CT_GREEN"]
         votes = np.zeros(len(stocks))

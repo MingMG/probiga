@@ -57,6 +57,10 @@ _PULLBACK_NAMES = frozenset((
     "PB_FIRST", "PB_GAP", "PB_LIQ", "PB_STABLE", "PB_TREND", "PB_SPACE", "PB_COST", "PB_LOCK",
     "PB_TIME", "PB_CAP", "PB_HALF", "PB_BRAKE"))
 _PULLBACK_POLICIES = _BREADTH_POLICIES | _PULLBACK_NAMES
+_SMOOTH_NAMES = frozenset((
+    "SM_RANGE", "SM_DD", "SM_FLOOR", "SM_MARKET", "SM_FIRST", "SM_LOW", "SM_CONFIRM", "SM_SPACE",
+    "SM_UNCAP", "SM_LONG", "SM_WEAK", "SM_TRAIL", "SM_15", "SM_TILT", "SM_BRAKE"))
+_SMOOTH_POLICIES = _PULLBACK_POLICIES | _SMOOTH_NAMES
 COSTS = (25, 50, 100)
 CHECKS = ("causality", "cash", "positions", "coverage", "out_of_sample")
 GEMINI = "Gemini Neon (Medium)"
@@ -81,6 +85,12 @@ ALL_ELIGIBLE 是六单重算范围。100bps原账两个半年各自静扣前三�
 PB_FIRST只选前收第1名不递补。PB_GAP开盘相对昨收限±1%。PB_LIQ按前20日平均成交额降序。PB_STABLE按20日ATR占收价比例升序。PB_TREND另需MA10>MA20。PB_SPACE发出合格信号后5个交易日不发信号，不看成交或跳单。
 PB_COST在T+1日14:50按当分钟收价计入净分红、扣精确双边费用仍未盈利则排队卖。PB_LOCK分钟收价峰值达买价+3%后回到买价+1.5%及以下排队卖，保留5%止盈。触发后最早下一可交易分钟模拟成交，须受T+1约束。
 PB_TIME持有期缩至3个交易日。PB_CAP、PB_HALF权重上限分别为20%、12.5%，市场宽度在中间区间时取上限的三分之一。PB_BRAKE已结算净亏后预算减半，连续两亏及以上降至四分之一，盈利后恢复。"""
+SMOOTH_RULES = """
+本轮重点为CG_SMOOTH与15个单变量变体。基准按20日收价净变化除以逐日收价变化绝对值之和排序。两轮均须在相同窗口按100bps核验上、下半年，原账、各半静扣前三笔和跳六单重算的半年收益都须>0，原账和重算全期最大回撤各≤10%。仅动态通过的组要单独列出，不得计入全部通过。多轮试验使用同一批历史，不能当独立样本外。
+SM_RANGE改按20日收价净变化除以20日真实波幅之和排序。SM_DD优先近20个收盘价最大回撤低者。SM_FLOOR要求当日低点不低于昨日低点。SM_MARKET要求当日有连续数据的可选股中，收盘高于MA20者占比超过一半。
+其余保留平滑排序。SM_FIRST只看第1名。SM_LOW要求开盘低于昨收。SM_CONFIRM须09:31有量且分钟收价高于开盘和昨收，最早09:32模拟成交。SM_SPACE发出合格信号后5个交易日不发信号，不看成交或跳单。
+SM_UNCAP取消固定止盈。SM_LONG持有期限10个交易日。SM_WEAK买入日收盘低于买价则次日排队卖出。SM_TRAIL改用跟踪止盈，峰值达买价上方3%后从峰值回落2.5%触发。禁止按触发当分钟回填卖价。
+SM_15权重上限15%。SM_TILT在市场宽度介于三分之一和三分之二之间时将权重降为原来的三分之一。SM_BRAKE已结算净亏后预算减半，连续两亏及以上降至四分之一，盈利后恢复。"""
 FIELDS = {
     "reply": {"type": "string", "enum": ["BLIND", "SUPPORTED", "REFUTED", "UNRESOLVED"]},
     "strategy": {"type": "string", "enum": list(STUDY_NAMES)},
@@ -135,8 +145,12 @@ def _freeze(data):
         recorded = data.get("policies")
         if not isinstance(recorded, dict) or recorded.keys() not in (
                 _ARCHIVED_POLICIES, _SINGLE_WINNER_POLICIES, _THREE_WINNER_POLICIES,
-                _HALF_WINNER_POLICIES, _BREADTH_POLICIES, _PULLBACK_POLICIES):
+                _HALF_WINNER_POLICIES, _BREADTH_POLICIES, _PULLBACK_POLICIES, _SMOOTH_POLICIES):
             raise ValueError("unknown policy roster")
+        if recorded.keys() == _SMOOTH_POLICIES:
+            current = policies()
+            if _research_json(recorded) != _research_json({k: current[k] for k in recorded}):
+                raise ValueError("smooth policy snapshot mismatch")
         expected.update(recorded)
     if _PULLBACK_NAMES <= expected:
         if data.get("half_top3_scope") != "ALL_ELIGIBLE" or not isinstance(data.get("without_half_top3_summary"), list):
@@ -179,6 +193,8 @@ def _freeze(data):
     if not rows:
         raise ValueError("empty summary")
     if len(seen) != len(expected) * len(COSTS):
+        if _PULLBACK_NAMES <= expected:
+            raise ValueError("incomplete scenario grid")
         failures.append("incomplete_grid")
     return {"summary": rows, "checks": checks, "observations": failures}
 
@@ -496,6 +512,8 @@ def review(source: Path, out: Path, timeout: int = 120):
     if "half_top3_scope" in data:
         if "half_stress_100" not in stress:
             raise ValueError("missing validated half-year stress tests")
+        if any(row["strategy"] not in data["policies"] for rows in data["close_summary"].values() for row in rows):
+            raise ValueError("daily scenario outside policy roster")
         evidence["half_top3_scope"] = "ALL_ELIGIBLE"
     public = _compact_study(evidence, data["close_summary"]) if "close_summary" in data else evidence
     if "half_stress_100" not in evidence and data.get("excluded_buy_prefixes") == ["688"] and "close_summary" in data:
@@ -523,6 +541,8 @@ def review(source: Path, out: Path, timeout: int = 120):
     if "half_top3_scope" in evidence:
         public["half_top3_scope"] = evidence["half_top3_scope"]
         rules += PULLBACK_RULES
+        if data["policies"].keys() == _SMOOTH_POLICIES:
+            rules += SMOOTH_RULES
     return _review_rounds(raw, out, timeout, evidence, public, rules)
 
 

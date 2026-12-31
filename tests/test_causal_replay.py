@@ -471,7 +471,7 @@ def test_lock_suffix_does_not_erase_pullback_decision_days():
     assert [(rows[n]["eligible_days"], rows[n]["decision_days"]) for n in ("PB_LOCK", "W4_LOCK")] == [(1, 2), (3, 3)]
 
 
-@pytest.mark.parametrize("name", ["GW_CLOSE","GW_VWAP","GW_CONFIRM"])
+@pytest.mark.parametrize("name", ["GW_CLOSE","GW_VWAP","GW_CONFIRM","SM_WEAK","SM_CONFIRM"])
 @pytest.mark.parametrize("clock", ["09:26","09:30"])
 def test_weakness_exit_and_confirmation_preserve_next_bar_and_t_plus_one(name, clock):
     from server.engine.selection_study import policies
@@ -490,11 +490,11 @@ def test_weakness_exit_and_confirmation_preserve_next_bar_and_t_plus_one(name, c
     result = book()
     assert all(audit_book(result).values())
     trade, = result["trades"]
-    if name == "GW_CONFIRM":
+    if name in ("GW_CONFIRM","SM_CONFIRM"):
         assert trade["entry_at"] == D0+" 09:32"
         result["orders"][0]["confirmation_price"] = 10.
         assert not audit_book(result)["causality"]
-    elif name == "GW_CLOSE":
+    elif name in ("GW_CLOSE","SM_WEAK"):
         assert (trade["decision_at"], trade["exit_at"]) == (D0+" 15:00", D1+" 09:31")
         for day in DAYS[1:]:
             daily[A,day].update(open=9., close=9., limit_down=9.)
