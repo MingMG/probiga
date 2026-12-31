@@ -86,7 +86,9 @@ def test_changed_payload_never_creates_cash_even_if_hash_valid(field, value):
     ("601998", "2026-06-09", "2026-06-10", "AN202606021823164068", 7.65, 7.46, .193, .193),
     ("002057", "2026-06-22", "2026-06-23", "AN202606111823456541", 13.40, 13.34, .058, .058),
     ("300488", "2026-06-29", "2026-06-30", "AN202606231823778595", 45.66, 45.46, .20, .1968622),
+    ("300041", "2026-06-29", "2026-06-30", "AN202606231823771919", 14.84, 14.69, .15, .15),
     ("601988", "2026-07-09", "2026-07-10", "AN202607051826728109", 5.83, 5.71, .1169, .1169),
+    ("603099", "2026-07-09", "2026-07-10", "AN202607021826665486", 34.11, 33.97, .145, .145),
     ("601375", "2026-08-13", "2026-08-14", "AN202608051827670048", 4.15, 4.13, .022, .022),
     ("301381", "2026-09-09", "2026-09-10", "AN202609021828931291", 22.88, 22.63, .25, .25),
     ("600233", "2026-09-15", "2026-09-16", "AN202609091829172494", 17.17, 17.05, .12, .12),
@@ -109,13 +111,20 @@ def test_frozen_ex_date_close_gap_matches_issuer_cash(code, record, day, article
     assert credit["gross_per_share"] == gross
     assert credit["net"] == round(gross * 1300 * .8, 2)
     assert cash_dividend(bar, close, 1300, record) is None
-    assert cash_dividend(bar, close + .01, 1300, day) is None
+    # At a half-cent tie (34.11 - .145 -> 33.97), +.01 lands on the
+    # opposite inclusive boundary. Check both prices outside the tolerance.
+    if Decimal(str(close)) - Decimal(str(reference)) - Decimal(str(adjustment)) == Decimal("-.005"):
+        assert cash_dividend(bar, round(close - .01, 2), 1300, day) is None
+        assert cash_dividend(bar, round(close + .02, 2), 1300, day) is None
+    else:
+        assert cash_dividend(bar, close + .01, 1300, day) is None
 
 
 @pytest.mark.parametrize("code", [
     "600941", "002275", "000920", "601398", "300057", "300088",
     "002119", "301081", "601998", "002057", "300488", "601988", "601375",
     "301381", "600233", "600926", "000739", "002142", "601328", "601658",
+    "300041", "603099",
 ])
 def test_payment_requires_issuer_specific_implementation_notice(code):
     row, notice, proof = _rows(code)
