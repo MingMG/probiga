@@ -154,6 +154,10 @@ _PAYMENTS = {
     "ae3588a3a5c8608425829f420e30934546c7385ae7f001e434398be0fc1e2d08": _Notice(
         "600763", "2026-09-30", "2026-11-24", "2026-11-25", "2026-11-25", "0.45",
         "AN202611181831830202", "https://static.cninfo.com.cn/finalpage/2026-11-19/1225677691.PDF"),
+    "aa08b83512355334e26815a227b4aa01d8af089c0337aad5674fa9d4bf11a9b2": _Notice(
+        "601009", "2026-06-30", "2026-11-24", "2026-11-25", "2026-11-25", "0.33122",
+        "AN202611171831790734",
+        "https://big5.sse.com.cn/site/cht/www.sse.com.cn/disclosure/listedinfo/announcement/c/new/2026-11-18/601009_20261118_U511.pdf#page=1"),
 }
 
 

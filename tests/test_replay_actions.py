@@ -80,6 +80,7 @@ def test_changed_payload_never_creates_cash_even_if_hash_valid(field, value):
     ("600562", "2026-07-08", "2026-07-09", "AN202607021826661687", 21.13, 20.98, .152, .152),
     ("600739", "2026-08-12", "2026-08-13", "AN202608061827717250", 10.89, 10.74, .15, .15),
     ("600763", "2026-11-24", "2026-11-25", "AN202611181831830202", 34.47, 34.02, .45, .45),
+    ("601009", "2026-11-24", "2026-11-25", "AN202611171831790734", 13.50, 13.17, .33122, .33122),
 ])
 def test_frozen_ex_date_close_gap_matches_issuer_cash(code, record, day, article, close, reference,
                                                       gross, adjustment):
