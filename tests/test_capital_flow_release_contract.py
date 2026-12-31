@@ -23,6 +23,48 @@ LATEST = "2026-08-27"
 BUILD_SHA = "a" * 40
 
 
+@pytest.mark.parametrize("broken", [None, "short", "disconnected", "changed_total"])
+def test_close_batch_survives_disconnected_default_route_without_partial_pages(monkeypatch, broken):
+    import subprocess
+    from urllib.parse import parse_qs, urlsplit
+    import requests
+
+    def disconnected(*args, **kwargs):
+        raise requests.ConnectionError("Remote end closed connection without response")
+
+    pages = []
+    def edge(command, **kwargs):
+        assert "--resolve" in command and "--max-time" in command and "--max-filesize" in command
+        assert 0 < kwargs["timeout"] <= 15
+        url = urlsplit(command[-1])
+        assert url.hostname == "push2delay.eastmoney.com" and url.path == "/api/qt/clist/get"
+        pn = int(parse_qs(url.query)["pn"][0])
+        pages.append(pn)
+        if broken == "disconnected" and pn == 2:
+            return subprocess.CompletedProcess(command, 52, stdout=b"")
+        items = [_item(TARGET, f"{pn:06d}")]
+        if broken == "short":
+            items = []
+        data = {"total": 3 if broken == "changed_total" and pn == 2 else 2, "diff": items}
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps({"rc": 0, "data": data}).encode())
+
+    monkeypatch.setattr(flow.SESSION, "get", disconnected)
+    monkeypatch.setattr(subprocess, "run", edge)
+    monkeypatch.setattr(flow.time, "sleep", lambda *_: None)
+    def batch():
+        return flow.fetch_batch(flow.CAPITAL_FLOW_MARKETS, "f12,f14,f62,f66,f72,f78,f84,f124",
+                                page_size=1, fid="f12", po="0")
+    if broken:
+        with pytest.raises(RuntimeError, match="capital-flow page"):
+            batch()
+        assert len(pages) <= 3
+    else:
+        rows = batch()
+        assert pages == [1, 2]
+        assert [r["f12"] for r in rows] == ["000001", "000002"]
+        assert all(r["f124"] == _timestamp(TARGET) for r in rows)
+
+
 def test_failed_flow_request_cancels_queued_network_work(monkeypatch):
     submitted = threading.Event()
     exiting = threading.Event()
