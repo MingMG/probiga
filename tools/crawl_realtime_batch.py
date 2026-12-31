@@ -1210,6 +1210,37 @@ def _publish_snapshot_and_archive(
     return int(len(frame))
 
 
+def _flow_page(params: dict, *, deadline: float, expected: int | None) -> tuple[list[dict], int]:
+    """Use the same bounded Eastmoney clist transport as the market directory."""
+    from tools.sync_eastmoney_concept_market import DataBlocked, _resolved_curl_json
+
+    page, size = int(params["pn"]), int(params["pz"])
+    stage = f"DATA_BLOCKED: capital-flow page {page}"
+    for attempt in range(2):
+        remaining = int(deadline - time.monotonic()) - 2
+        if remaining < 1:
+            raise RuntimeError(f"{stage} deadline exceeded")
+        try:
+            payload = _resolved_curl_json(
+                BATCH_API, params, host="push2delay.eastmoney.com", timeout=min(10, remaining),
+            )
+            break
+        except DataBlocked as exc:
+            if attempt:
+                raise CapitalFlowSourceUnavailable(f"{stage} unavailable") from exc
+            time.sleep(1)
+    data = payload.get("data")
+    if payload.get("rc") != 0 or not isinstance(data, dict):
+        raise RuntimeError(f"{stage} invalid response")
+    total, rows = data.get("total"), data.get("diff")
+    if (type(total) is not int or not 0 < total <= size * 199
+            or (expected is not None and total != expected)
+            or not isinstance(rows, list) or len(rows) != min(size, total - (page - 1) * size)
+            or not all(isinstance(row, dict) for row in rows)):
+        raise RuntimeError(f"{stage} incomplete or inconsistent pagination")
+    return rows, total
+
+
 def fetch_batch(
     fs: str,
     fields: str,
@@ -1220,6 +1251,7 @@ def fetch_batch(
 ) -> list[dict]:
     """分页获取批量数据"""
     all_items = []
+    deadline, total = time.monotonic() + 180, None
     for pn in range(1, 200):
         params = {
             "fid": fid, "po": po,
@@ -1229,6 +1261,13 @@ def fetch_batch(
             "fs": fs,
             "fields": fields,
         }
+        if fs == CAPITAL_FLOW_MARKETS:
+            diff, total = _flow_page(params, deadline=deadline, expected=total)
+            all_items.extend(diff)
+            if len(all_items) == total:
+                break
+            time.sleep(0.1)
+            continue
         for attempt in range(2):
             try:
                 resp = SESSION.get(BATCH_API, params=params, timeout=15)
