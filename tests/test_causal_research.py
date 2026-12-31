@@ -164,6 +164,21 @@ def test_official_suspension_does_not_invent_bars_or_remove_other_gaps():
     assert daily.get(("300087","2026-01-09")) is None
 
 
+def test_rike_restructuring_halt_preserves_return_auction():
+    frame, old, empty = inputs()
+    dates = pd.bdate_range(end="2026-07-13", periods=len(old)).strftime("%Y-%m-%d").tolist()
+    frame["trade_date"] = frame.trade_date.map(dict(zip(old, dates)))
+    frame.loc[frame.stock_code == "000001", "stock_code"] = "300214"
+    held = frame.stock_code.eq("300214")
+    frame.loc[held & frame.trade_date.eq("2026-07-13"), ["open", "pre_close"]] = [12.30, 10.25]
+    frame = frame[~(held & frame.trade_date.between("2026-06-29", "2026-07-10"))]
+    _, daily, _ = build_signals(frame, dates, empty, empty, dates[-1], dates[-2])
+    for date in dates[-11:-1]:
+        row = daily.get(("300214", date))
+        assert row["suspended"] and "1225419844" in row["notice"] and "close" not in row
+    assert daily.get(("300214", "2026-07-13"))["open"] == 12.30
+
+
 def test_known_halt_with_zero_quote_is_not_a_tradable_bar():
     frame, old, empty = inputs()
     dates = pd.bdate_range(end="2025-09-03", periods=len(old)).strftime("%Y-%m-%d").tolist()
