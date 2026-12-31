@@ -81,6 +81,36 @@ def test_cash_dividend_funds_next_session_only(buy_day):
     assert all(audit_book(book).values())
 
 
+def test_exact_seven_percent_target_sells_on_next_minute():
+    from server.engine.selection_study import policies
+
+    name = "NC_BREAK_PAIR"
+    days = ["2026-03-24", "2026-03-25"]
+    daily, minutes = data(days, price=4.)
+    change(minutes, days[1], {"10:48": 4.27, "10:49": 4.28, "10:50": 4.30, "10:51": 4.27})
+    book = replay_costs(days, [signal(days[0], weapon=name)], daily, minutes,
+                        strategies=[name], policies=policies(), slippages=(.0025, .01))
+    for result in book.values():
+        trade, = result[name]["trades"]
+        assert trade["decision_at"] == days[1] + " 10:49"
+        assert trade["exit_at"] == days[1] + " 10:50"
+        assert trade["exit_reason"] == "target" and trade["exit_price"] == 4.30
+
+
+@pytest.mark.parametrize("buy,peak,drop", [(3.75, 3.90, 3.80), (7.25, 7.60, 7.41)])
+def test_trailing_stop_includes_exact_arm_and_retracement(buy, peak, drop):
+    from server.engine.selection_study import policies
+
+    name = "NC_BREAK_TRAIL"
+    daily, minutes = data(DAYS[:2], price=buy)
+    change(minutes, D1, {"10:48": peak, "10:49": drop + .01, "10:50": drop, "10:51": drop - .01})
+    result = replay_costs(DAYS[:2], [signal(weapon=name)], daily, minutes,
+                          strategies=[name], policies=policies(), slippages=(.01,))
+    trade, = result[.01][name]["trades"]
+    assert trade["decision_at"] == D1 + " 10:50" and trade["exit_reason"] == "trailing_stop"
+    assert trade["exit_at"] == D1 + " 10:51"
+
+
 def test_different_future_closes_leave_morning_exit_identical():
     days = [D0, D1]
     daily, minutes = data(days)
