@@ -172,9 +172,10 @@ def _stats(trades):
 
 
 class _Book:
-    def __init__(self, strategy, capital, slippage, policy=None, omit_entry=None):
+    def __init__(self, strategy, capital, slippage, policy=None, omit_entries=()):
         self.policy = policy
-        self.omit_entry = omit_entry
+        self.confirm_open = bool(policy and policy.get("confirm_open"))
+        self.omit_entries = omit_entries
         self.weapons = (strategy,) if policy else _STRATEGIES[strategy]
         self.account = {**ACCOUNT, "default_slippage_rate": slippage / 2}
         self.capital = self.equity = self.cash = self.peak = capital
@@ -214,10 +215,12 @@ class _Book:
                 order = {"side": "BUY", "code": code, "industry": sector, "weapon": w,
                          "signal_date": pick.get("signal_date"), "decision_at": day + " 09:26",
                          "quantity": 0, "status": "UNFILLED"}
+                if len(self.omit_entries) == 3 and (day, code, w) in self.omit_entries:
+                    order["top3_target"] = True
                 self.orders.append(order)
                 if code in taken:
                     order["reason"] = "DUPLICATE_POSITION"
-                elif len(taken) >= 2:
+                elif len(taken) >= (1 if self.confirm_open else 2):
                     order["reason"] = "SLOTS_FULL"
                 elif taken and (not sector or None in sectors):
                     order["reason"] = "UNKNOWN_INDUSTRY_SINGLE_POSITION"
@@ -247,6 +250,15 @@ class _Book:
                         order["reason"] = "LOT_OR_CASH"
                         continue
                     order.update(quantity=size, reference_price=row["open"], budget=budget)
+                    if self.confirm_open:
+                        last = pick.get("reference")
+                        if (not _positive(last) or not _positive(row.get("pre_close"))
+                                or abs(row["pre_close"] - last) > .005):
+                            order["reason"] = "INVALID_PREVIOUS_CLOSE"
+                            self._gap(code, day, order["reason"], "09:26")
+                            continue
+                        order.update(reserved_at=order["decision_at"], previous_close=last,
+                                     pre_close=row["pre_close"])
                     if not sector:
                         order["constraint"] = "UNKNOWN_INDUSTRY_SINGLE_POSITION"
                     taken.add(code)
@@ -255,23 +267,46 @@ class _Book:
                     orders.append(order)
         return orders
 
-    def _enter(self, day, index, order, row, frame):
+    def _confirm(self, day, order, row, frame):
+        order["decision_at"] = day + " 09:31"
+        quote = frame.get("09:31")
+        if quote is None:
+            reason = "MISSING_0931"
+        else:
+            price, _, volume = quote
+            if not _positive(row.get("limit_up")) or not _positive(row.get("limit_down")):
+                reason = "MISSING_LIMITS"
+            elif not _positive(price) or not row["limit_down"] - 1e-6 <= price <= row["limit_up"] + 1e-6:
+                reason = "INVALID_PRICE"
+            elif volume is None or not isfinite(volume) or volume < 0:
+                reason = "MISSING_VOLUME"
+            else:
+                order.update(confirmation_price=price, confirmation_volume=volume)
+                if volume > 0 and price > max(order["reference_price"], order["previous_close"]):
+                    return True
+                order["reason"] = "OPEN_NOT_CONFIRMED"
+                return False
+        order["reason"] = reason
+        self._gap(order["code"], day, reason, "09:31")
+        return False
+
+    def _enter(self, day, index, order, row, frame, hhmm):
         code, size = order["code"], order["quantity"]
-        if self.omit_entry == (day, code, order["weapon"]):
+        if (day, code, order["weapon"]) in self.omit_entries:
             # A post-hoc stress test cannot free a slot for another 09:26 order.
             order["reason"] = "OMITTED_WINNER_STRESS"
             return
-        quote = frame.get("09:31")
+        quote = frame.get(hhmm)
         if quote is None:
-            self._gap(code, day, "MISSING_0931", "09:31")
-            order["reason"] = "MISSING_0931"
+            order["reason"] = "MISSING_" + hhmm.replace(":", "")
+            self._gap(code, day, order["reason"], hhmm)
             return
         price, _, volume = quote
         reason = fill_reason("BUY", price, volume, size, row)
         if reason:
             order["reason"] = reason
             if reason.startswith(("MISSING", "INVALID")):
-                self._gap(code, day, reason, "09:31")
+                self._gap(code, day, reason, hhmm)
             return
         value = round(price * size, 2)
         fee = round(_execution_fee(value, account=self.account, sell=False), 2)
@@ -280,7 +315,7 @@ class _Book:
             return
         self.cash = round(self.cash - value - fee, 2)
         self.fill_count += 1
-        order.update(status="MODELED_FILL", fill_at=day + " 09:31", price=price, fee=fee,
+        order.update(status="MODELED_FILL", fill_at=day + " " + hhmm, price=price, fee=fee,
                      minute_volume=volume, cash_after=self.cash, fill_sequence=self.fill_count)
         self.held[code] = {"code": code, "industry": order["industry"], "weapon": order["weapon"],
                            "entry_decision_at": order["decision_at"], "signal_date": order["signal_date"],
@@ -398,14 +433,23 @@ class _Book:
         receivable = round(sum(d["net"] for d in dividends), 2)
         if self.held:
             self._mark(receivable)
+        first_bar = "09:31"
         for order in self._reserve(day, picks, daily):
             code = order["code"]
             data = (daily[(code, day)], frame(code))
-            self._enter(day, index, order, *data)
+            if self.confirm_open:
+                # This single-slot account was flat at reservation. Only the
+                # confirmation can consume 09:31, never the new position.
+                if not self._confirm(day, order, *data):
+                    continue
+                first_bar = "09:32"
+            self._enter(day, index, order, *data, first_bar)
             if code in self.held:
                 active[code] = data
         if active:
             for hhmm in _GRID:
+                if hhmm < first_bar:
+                    continue
                 for code in tuple(self.held):
                     if code in active:
                         row, bars = active[code]
@@ -481,7 +525,7 @@ class _Checkpoint:
         self.dates = dates
         self.identity = canonical_json_hash({
             "schema": "causal-ledger-v1", "dates": dates, "signals": signals,
-            "books": [(s, name, b.capital, b.account, b.policy, b.omit_entry)
+            "books": [(s, name, b.capital, b.account, b.policy, b.omit_entries)
                       for s, group in books.items() for name, b in group.items()]})
         self.digests = []
 
@@ -552,9 +596,19 @@ def replay_costs(dates, signals, daily, minutes, *, slippages=(.0025, .005, .01)
     names = tuple(allowed if strategies is None else strategies)
     if not names or set(names) - allowed.keys() or not slippages or any(not 0 <= s < 1 for s in slippages):
         raise ValueError("invalid strategies or round-trip slippage")
-    omitted = omit_entries or {}
-    books = {s: {name: _Book(name, capital, s, policies.get(name), omitted.get((s, name)))
+    omitted = {}
+    for (cost, name), entries in (omit_entries or {}).items():
+        if cost not in slippages or name not in names or not entries:
+            raise ValueError("invalid winner omission scenario")
+        if isinstance(entries[0], str):
+            entries = (entries,)
+        keys = tuple(tuple(entry) for entry in entries)
+        if len(keys) not in (1, 3) or len(set(keys)) != len(keys):
+            raise ValueError("invalid winner omission count")
+        omitted[cost, name] = keys
+    books = {s: {name: _Book(name, capital, s, policies.get(name), omitted.get((s, name), ()))
                  for name in names} for s in slippages}
+    active_weapons = {w for name in names for w in _STRATEGIES.get(name, (name,))}
     picks = defaultdict(lambda: defaultdict(list))
     sessions = set(dates)
     for signal in signals:
@@ -563,7 +617,13 @@ def replay_costs(dates, signals, daily, minutes, *, slippages=(.0025, .005, .01)
             raise ValueError("restricted security in research selection")
         if day not in sessions or (weapon not in _HORIZONS and weapon not in policies) or (signal.get("signal_date") or "") >= day:
             raise ValueError("invalid entry session or non-causal signal")
-        picks[day][weapon].append(signal)
+        if weapon in active_weapons:
+            picks[day][weapon].append(signal)
+    for (cost, name), entries in omitted.items():
+        for day, code, weapon in entries:
+            if (weapon not in books[cost][name].weapons
+                    or sum(s["code"] == code for s in picks[day][weapon]) != 1):
+                raise ValueError("winner omission requires a unique signal")
     archive = _Checkpoint(checkpoint, books, dates, signals) if checkpoint is not None else None
     start = archive.resume() if archive else 0
     for index in range(start, len(dates)):
@@ -625,14 +685,28 @@ def audit_book(report):
             day, hhmm = o["decision_at"].split()
             timing &= day in days and hhmm in ("09:26", *_GRID)
             if side == "BUY":
-                timing &= hhmm == "09:26" and (o.get("signal_date") or "") < day
+                timing &= (o.get("signal_date") or "") < day
+                if o["weapon"] == "CT_CONFIRM" and o.get("reserved_at"):
+                    timing &= o["reserved_at"] == day + " 09:26" and hhmm == "09:31"
+                    timing &= (_positive(o["previous_close"]) and _positive(o["pre_close"])
+                               and abs(o["previous_close"] - o["pre_close"]) <= .005)
+                    if "confirmation_price" in o:
+                        strong = (_positive(o["confirmation_volume"]) and _positive(o["confirmation_price"])
+                                  and o["confirmation_price"] > max(o["reference_price"], o["previous_close"]))
+                        timing &= strong if status == "MODELED_FILL" else strong == (o.get("reason") != "OPEN_NOT_CONFIRMED")
+                    else:
+                        timing &= status == "UNFILLED" and o.get("reason") in {
+                            "MISSING_0931", "INVALID_PRICE", "MISSING_LIMITS", "MISSING_VOLUME"}
+                else:
+                    timing &= hhmm == "09:26" and not o.get("reserved_at")
+                    timing &= o["weapon"] != "CT_CONFIRM" or status == "UNFILLED"
             elif side != "SELL":
                 return failed
             if status == "MODELED_FILL":
                 fills[o["fill_at"][:10]].append(o)
                 timing &= o["fill_at"] > o["decision_at"] and o["fill_at"][11:] in _GRID
                 if side == "BUY":
-                    timing &= o["fill_at"] == day + " 09:31"
+                    timing &= o["fill_at"] == day + (" 09:32" if o["weapon"] == "CT_CONFIRM" else " 09:31")
             elif "fill_at" in o or "fee" in o or "cash_after" in o:
                 return failed
             elif status == "PENDING" and side == "SELL" and code not in pending:
@@ -682,6 +756,8 @@ def audit_book(report):
                 positions &= qty > 0 and order["minute_volume"] >= 10 * qty
                 if not sell:
                     sector = order["industry"]
+                    if order["weapon"] == "CT_CONFIRM":
+                        positions &= not prior and not held
                     cash &= value + fee <= order["budget"]
                     positions &= code not in held and len(held) < 2
                     positions &= all(bool(sector and h["industry"] and sector != h["industry"]) for h in held.values())

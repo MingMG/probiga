@@ -923,6 +923,46 @@
         var labels = {cash: '现金', positions: '持仓', causality: '时序', coverage: '数据覆盖', out_of_sample: '样本外验证'};
         var failed = Object.keys(labels).filter(function (key) { return bt.checks[key] !== true; });
         var review = {NOT_STARTED: '暂无回执', RUNNING: '进行中', FAILED: '失败', BLOCKED: '受阻或回执不匹配', COMPLETE: '已完成'};
+        function stressTable() {
+            if (!bt.stress_100) return '<div>本报告未提供完整的三笔盈利压力测试，结果未知。</div>';
+            var rows = bt.summary.filter(function (row) { return row.cost_bps === 100; });
+            var tests = new Map(bt.without_top3_summary.map(function (row) { return [row.strategy, row]; }));
+            var status = {PASS: '数值达标', FAIL: '未达标', UNKNOWN: '未知'};
+            var totals = {PASS: 0, FAIL: 0, UNKNOWN: 0};
+            rows.forEach(function (row) { totals[bt.stress_100[row.strategy]]++; });
+            function trades(n) {
+                return n == null ? '未知' : esc(n) + ' 笔' + (n > 0 && n < 20 ? ' · 小样本' : '');
+            }
+            function half(row, key) {
+                var n = row[key + '_trades'], value = row[key + '_return_pct'];
+                return (Number.isFinite(value) ? fmtPct(value) : '未知') + (n == null ? '' : ' / ' + esc(n) + ' 笔');
+            }
+            function result(row) {
+                if (!row) return '未重算';
+                if (row.missing || !row.trades || row.open_positions || row.return_pct == null || row.max_drawdown_pct == null)
+                    return '未知 · ' + (row.missing ? '缺证' : row.open_positions ? '余仓' : row.trades ? '待核验' : '无成交');
+                return fmtPct(row.return_pct) + ' / ' + fmtNum(row.max_drawdown_pct) + '%';
+            }
+            return '<div style="margin-top:10px"><strong>单边滑点 0.50% · 往返 100 基点</strong>　' + rows.length +
+                ' 组独立账户，历史数值达标 ' + totals.PASS + ' 组，未达标 ' + totals.FAIL + ' 组，未知 ' + totals.UNKNOWN + ' 组。</div>' +
+                '<div>上、下半年收益均为正，原账户及重算最大回撤均不超过 10%，静态扣除和动态重算后收益均为正才算达标。少于 20 笔标为小样本，覆盖不足时仅代表合格日。</div>' +
+                '<div>静态计算从原账扣除净盈利最多的三笔。动态计算跳过对应买单，重算余额、持仓和后续成交。仅对有三笔盈利且静态扣除后为正的组和有三笔盈利的 C_TIME 对照组重算。事后选出的三笔不能用作买入信号，多组择优存在过拟合风险。</div>' +
+                '<div>任一账户缺证、余仓或因缺口未触及目标买单，初筛均为未知。其余组如已有亏损、回撤超限或半年、静态扣除后收益非正，即使盈利不足三笔也未达标。重算时因持仓或资金限制已受阻的买单单列。</div>' +
+                '<details><summary style="cursor:pointer;font-weight:600">查看逐组压力测试 · ' + esc(bt.period) + '</summary>' +
+                '<div style="overflow:auto;max-height:430px"><table class="sc-table" style="text-align:right;white-space:nowrap">' +
+                '<thead style="position:sticky;top:0;background:white"><tr><th>策略</th><th>初筛</th><th>原账成交</th><th>收益 / 回撤</th><th>上半年</th><th>下半年</th>' +
+                '<th>前三笔合计（元）</th><th>静态扣除后</th><th>主动跳过 / 已受阻 / 未触及</th><th>重算成交</th><th>重算收益 / 回撤</th><th>合格日</th></tr></thead><tbody>' +
+                rows.sort(function (a,b) { return Number(b.strategy === 'C_TIME') - Number(a.strategy === 'C_TIME'); }).map(function (row) {
+                    var rerun = tests.get(row.strategy);
+                    var amount = row.top3_count === 3 ? fmtNum(row.top3_pnl_cny) : row.top3_count == null ? '未知' : '仅 ' + esc(row.top3_count) + ' 笔盈利';
+                    return '<tr><td>' + esc(row.strategy) + '</td><td>' + esc(status[bt.stress_100[row.strategy]]) +
+                        '</td><td>' + trades(row.trades) + '</td><td>' + result(row) + '</td><td>' + half(row, 'h1') +
+                        '</td><td>' + half(row, 'h2') + '</td><td>' + amount + '</td><td>' + (row.ex_top3_pct == null ? '未知' : fmtPct(row.ex_top3_pct)) +
+                        '</td><td>' + (rerun ? esc(rerun.omitted_count) + ' / ' + esc(rerun.blocked_count) + ' / ' + esc(rerun.unreached_count) : '—') +
+                        '</td><td>' + (rerun ? trades(rerun.trades) : '—') + '</td><td>' + result(rerun) +
+                        '</td><td>' + esc(row.eligible_days) + '/' + esc(row.decision_days) + '</td></tr>';
+                }).join('') + '</tbody></table></div></details>';
+        }
         function table(title, period, rows) {
             if (!rows || !rows.length) return '';
             return '<details style="margin-top:8px"><summary style="cursor:pointer;font-weight:600">' + esc(title) + ' · ' + esc(period) +
@@ -951,6 +991,9 @@
             (failed.length ? badge('全区间未通过 · ' + failed.map(function (key) { return labels[key]; }).join('、'), 'danger') : '') +
             '<div>稳定性与风险结论未知。Codex × Gemini CLI 交叉审查' + esc(review[bt.review_status] || '状态未知') + '，审查完成不代表策略通过。</div>' +
             '<div style="color:#475569">每组初始 5 万元，最多两只。滑点按买卖合计，另计税费。近 40 日重新起算，与全区间重叠，不可拼接或充当样本外验证。</div>' +
+            (bt.summary.some(function (r) { return r.strategy === 'CT_CONFIRM'; }) ?
+                '<div>分钟回放于 09:26 冻结股数，通常按 09:31 分钟末价模拟买入。单仓组 CT_CONFIRM 须在 09:31 有成交量且分钟末价高于开盘价和昨收，才按 09:32 分钟末价模拟。各组都受封板、成交量和预算约束。</div>' : '') +
+            stressTable() +
             '<div><strong>单笔盈利反证</strong>　从区间盈亏中扣除盈利最多的一笔，再按初始 5 万元计算收益率，后续仓位保持不变。没有盈利交易时扣除 0 元。缺证、无成交、期末仍有持仓或报告缺少这两项时显示未知。</div>' +
             (bt.summary.some(function (r) {return r.strategy === 'G_TREND';}) ?
                 '<div>G_TREND 为低波趋势，JOINT 沿用选股并按风险限仓，C_PULLBACK 为缩量回踩，C_REPAIR 为市场修复。名称以 _R 结尾的方案与 V3 组均为选股研究变体。合格日只说明有合格输入的股票。</div>' : '') +

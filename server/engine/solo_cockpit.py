@@ -132,6 +132,44 @@ def _review_status(folder, digest, cutoff):
         return "BLOCKED"
 
 
+_TOP3_FIELDS = ("h1_trades", "h1_return_pct", "h2_trades", "h2_return_pct",
+                "top3_count", "top3_pnl_cny", "ex_top3_pct")
+
+
+def _profit_diagnostics(source, row):
+    """Validate only aggregate metrics. Neither orders nor omission reasons leave the job."""
+    if not any(k in source for k in _TOP3_FIELDS):
+        return {}
+    metrics = {k: source[k] for k in _TOP3_FIELDS}
+    for k, value in metrics.items():
+        if value is None:
+            continue
+        if k.endswith(("_trades", "_count")):
+            if type(value) is not int or not 0 <= value <= row["trades"]:
+                raise ValueError("invalid profit diagnostic count")
+        elif type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError("invalid profit diagnostic metric")
+    n1, h1, n2, h2, count, amount, remainder = metrics.values()
+    if ((not row["missing"] and n1 is not None and n2 is not None and n1 + n2 != row["trades"])
+            or (h1 is not None and not n1) or (h2 is not None and not n2)):
+        raise ValueError("invalid half-year trades")
+    if h1 is not None and h2 is not None:
+        # The halves are contiguous parts of one account. Each percentage was rounded once.
+        tolerance = 1e-6 * (2 + abs(h1) / 100 + abs(h2) / 100)
+        if row["return_pct"] is None or abs(h1 + h2 + h1*h2/100 - row["return_pct"]) > tolerance:
+            raise ValueError("inconsistent half-year returns")
+    best = row.get("best_pnl_cny")
+    if count is not None and (count > 3 or best is None or (best > 0) != bool(count)):
+        raise ValueError("invalid top three profit count")
+    if count == 3:
+        if (amount is None or remainder is None or not best < amount <= 3 * best + 1e-6
+                or abs(row["return_pct"] - amount / 500 - remainder) > 1.1e-6):
+            raise ValueError("inconsistent top three profit contribution")
+    elif amount is not None or remainder is not None:
+        raise ValueError("insufficient winning trades")
+    return metrics
+
+
 def _report_rows(rows, expanded=False, *, policy_snapshot=None, expected_pairs=None):
     from server.engine.causal_replay import _STRATEGIES
     allowed = set(_STRATEGIES)
@@ -175,11 +213,70 @@ def _report_rows(rows, expanded=False, *, policy_snapshot=None, expected_pairs=N
         # The two percentage values can each be rounded to six decimal places.
         elif best < 0 or abs(row["return_pct"] - 100 * best / 50_000 - remainder) > 1.1e-6:
             raise ValueError("inconsistent profit contribution")
+        row.update(_profit_diagnostics(source, row))
         result.append(row)
     if expected_pairs is None:
         expected_pairs = {(name,cost) for name in allowed for cost in (25,50,100)}
     if seen != expected_pairs:
         raise ValueError("incomplete scenario grid")
+    return result
+
+
+def _stress_tests(report, summary):
+    """A historical numerical screen only, shared by the cockpit and both reviewers."""
+    if report.get("excluded_buy_prefixes") != ["688"] or "history_from" not in report["request"]:
+        return {}
+    snapshot = report["policies"]
+    names = {r["strategy"] for r in summary if r["cost_bps"] in (50,100) and (r["ex_best_pct"] or 0) > 0}
+    single = _report_rows(report["without_winner_summary"], True, policy_snapshot=snapshot,
+                          expected_pairs={(name,cost) for name in names for cost in (50,100)})
+    result = {"without_winner_summary": [
+        {k:v for k,v in r.items() if k not in ("best_pnl_cny", "ex_best_pct", *_TOP3_FIELDS)} for r in single]}
+    if "without_top3_summary" not in report and not any("top3_count" in r for r in summary):
+        return result  # Archived reports are bound to their original, single-omission test.
+    full = {r["strategy"]:r for r in summary if r["cost_bps"] == 100}
+    if (report["request"]["capital"] != 50_000 or not full
+            or any("top3_count" not in r for r in full.values())):
+        raise ValueError("incomplete stress inputs")
+    targets = {(name,100) for name,r in full.items() if r["top3_count"] == 3
+               and (r["ex_top3_pct"] > 0 or name == "C_TIME")}
+    raw = report["without_top3_summary"]
+    reruns = _report_rows(raw, True, policy_snapshot=snapshot, expected_pairs=targets)
+    dynamic = {}
+    by_name = {r["strategy"]:r for r in raw}
+    for row in reruns:
+        name = row["strategy"]
+        source = by_name[name]
+        counts = {k:source[k] for k in ("omitted_count","blocked_count","unreached_count")}
+        if (any(type(n) is not int or n < 0 for n in counts.values())
+                or not counts["omitted_count"] or sum(counts.values()) != 3
+                or (counts["unreached_count"] and not row["missing"])
+                or any(row[k] != full[name][k] for k in ("eligible_days", "decision_days"))):
+            raise ValueError("invalid omission accounting")
+        row.update(counts)
+        dynamic[name] = row
+
+    def known(row):
+        # Contribution is emitted only for an audited, flat book. The report's
+        # global checks also include unrelated strategies and cost levels.
+        return (row and row["trades"] and not row["open_positions"] and not row["missing"]
+                and row["return_pct"] is not None and row["max_drawdown_pct"] is not None
+                and row["best_pnl_cny"] is not None
+                and 0 <= row["max_drawdown_pct"] <= 100 and row["eligible_days"])
+
+    def screen(row, rerun):
+        if not known(row) or (rerun and (rerun["missing"] or rerun["open_positions"])):
+            return "UNKNOWN"
+        # Missing a third winner cannot erase an observed loss or drawdown.
+        returns = (row["return_pct"], row["h1_return_pct"], row["h2_return_pct"], row["ex_top3_pct"])
+        if row["max_drawdown_pct"] > 10 or any(value is not None and value <= 0 for value in returns):
+            return "FAIL"
+        if None in returns or not known(rerun):
+            return "UNKNOWN"
+        return "PASS" if rerun["return_pct"] > 0 and rerun["max_drawdown_pct"] <= 10 else "FAIL"
+
+    result["stress_100"] = {name:screen(r, dynamic.get(name)) for name,r in full.items()}
+    result["without_top3_summary"] = reruns
     return result
 
 
@@ -229,13 +326,7 @@ def _replay_scorecard(engine, requested_date=None):
                     summary=rows("summary"), review_status=_review_status(folder, job.result_ref, cutoff))
         if report.get("excluded_buy_prefixes") == ["688"]:
             card["excluded_buy_prefixes"] = ["688"]
-            if expanded:
-                names = {r["strategy"] for r in card["summary"]
-                         if r["cost_bps"] in (50,100) and (r["ex_best_pct"] or 0) > 0}
-                stress = _report_rows(report["without_winner_summary"], True, policy_snapshot=snapshot,
-                                      expected_pairs={(name,cost) for name in names for cost in (50,100)})
-                card["without_winner_summary"] = [
-                    {k:v for k,v in r.items() if k not in ("best_pnl_cny", "ex_best_pct")} for r in stress]
+            card.update(_stress_tests(report, card["summary"]))
         if len(dates) > 40:
             card.update(recent_summary=rows("recent_summary"), recent_period=f"{dates[-40]} ~ {dates[-1]}")
         for field in ("first40_summary", "middle40_summary"):

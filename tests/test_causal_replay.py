@@ -303,3 +303,111 @@ def test_checkpoint_resumes_pending_order_after_two_interruptions(tmp_path):
         replay_costs(DAYS, [signal()], daily, {}, checkpoint=checkpoint, slippages=(.005,))
     with pytest.raises(ValueError, match="identity mismatch"):
         replay_costs(DAYS[:2], [signal()], daily, {}, checkpoint=checkpoint, **keys)
+
+
+def test_three_winner_stress_respects_same_auction_and_checkpoint_identity(tmp_path):
+    daily, bars = data(DAYS, (A, B))
+    picks = [signal(), signal(code=B), signal(D1), signal(D2)]
+    entries = [(day, A, "W3") for day in DAYS[:3]]
+    checkpoint = tmp_path / "stress.json"
+
+    def run(targets, **kwargs):
+        return replay_costs(DAYS, picks, daily, bars, strategies=["W3"], slippages=(.01,),
+                            omit_entries={(.01, "W3"): targets}, checkpoint=checkpoint, **kwargs)
+
+    def interrupt(n, total, day):
+        assert (n, total, day) == (1, len(DAYS), D0)
+        raise RuntimeError("interrupted")
+
+    with pytest.raises(RuntimeError, match="interrupted"):
+        run(entries, progress=interrupt)
+    with pytest.raises(ValueError, match="identity mismatch"):
+        run([(D0, B, "W3"), *entries[1:]])
+    progress = []
+    book = run(entries, progress=lambda n, total, day: progress.append(day))[.01]["W3"]
+    assert progress == DAYS[1:]
+    assert [o["reason"] for o in book["orders"]] == [
+        "OMITTED_WINNER_STRESS", "INDUSTRY_OCCUPIED", "OMITTED_WINNER_STRESS", "OMITTED_WINNER_STRESS"]
+    assert not book["trades"] and book["cash"] == 50000 and all(audit_book(book).values())
+    with pytest.raises(ValueError, match="omission count"):
+        run([entries[0]] * 3)
+    with pytest.raises(ValueError, match="unique signal"):
+        run([*entries[:2], (D3, A, "W3")])
+
+
+def test_single_omission_and_scoped_minute_requests():
+    daily, bars = data(DAYS, (A, B))
+    reads = []
+
+    class Minutes(dict):
+        def prepare(self, day, codes):
+            reads.append((day, codes))
+
+    book = replay_costs(DAYS, [signal(), signal(code=B, weapon="W2")], daily, Minutes(bars),
+                        strategies=["W3"], slippages=(.01,),
+                        omit_entries={(.01, "W3"): (D0, A, "W3")})[.01]["W3"]
+    assert reads == [(D0, [A]), (D1, []), (D2, []), (D3, [])]
+    assert book["orders"][0]["reason"] == "OMITTED_WINNER_STRESS"
+
+
+def _confirmed(days, picks, daily, bars, **options):
+    from server.engine.selection_study import policies
+
+    return replay_costs(days, picks, daily, bars, strategies=["CT_CONFIRM"],
+                        policies=policies(), slippages=(.01,), **options)[.01]["CT_CONFIRM"]
+
+
+def test_confirmation_does_not_mark_the_position_before_entry_or_release_a_slot_early():
+    daily, bars = data(DAYS, (A, B))
+    picks = [dict(signal(weapon="CT_CONFIRM"), reference=10.),
+             dict(signal(D1, B, "CT_CONFIRM", "b"), reference=10.)]
+    # Re-reading this 09:31 quote after the 09:32 buy would trigger a spurious take-profit.
+    change(bars, D0, {"09:31": 10.8, "09:32": 10.02})
+    change(bars, D1, {"09:31": 10.71, "09:32": 10.42})
+    book = _confirmed(DAYS, picks, daily, bars)
+    buy, blocked, sell = book["orders"]
+    assert buy["reserved_at"] == D0+" 09:26" and buy["decision_at"] == D0+" 09:31"
+    assert buy["confirmation_price"] == 10.8 and buy["confirmation_volume"] == 100_000
+    assert buy["fill_at"] == D0+" 09:32" and buy["price"] == 10.02
+    assert buy["quantity"] == entry_quantity(A, D0, 10., buy["budget"], book["fees"])
+    assert blocked["reason"] == "SLOTS_FULL"
+    assert sell["decision_at"] == D1+" 09:31" and sell["fill_at"] == D1+" 09:32"
+    assert book["trades"][0]["entry_decision_at"] == buy["decision_at"]
+    assert all(audit_book(book).values())
+    for key, value in (("reserved_at", D0+" 09:27"), ("decision_at", D0+" 09:26"),
+                       ("fill_at", D0+" 09:31"), ("confirmation_price", 10.),
+                       ("previous_close", 10.1), ("confirmation_volume", 0)):
+        bad = deepcopy(book)
+        bad["orders"][0][key] = value
+        assert not audit_book(bad)["causality"]
+    omitted = _confirmed(DAYS, picks[:1], daily, bars,
+                         omit_entries={(.01, "CT_CONFIRM"): (D0, A, "CT_CONFIRM")})
+    assert omitted["orders"][0]["reason"] == "OMITTED_WINNER_STRESS"
+    assert omitted["orders"][0]["decision_at"] == D0+" 09:31" and all(audit_book(omitted).values())
+
+
+@pytest.mark.parametrize("opening,last,confirmation,volume,fill,liquidity,reason", [
+    (10., 10., None, 1, 10., 100_000, "MISSING_0931"),
+    (10., None, 10.1, 1, 10., 100_000, "INVALID_PREVIOUS_CLOSE"),
+    (10., 10.1, 10.2, 1, 10., 100_000, "INVALID_PREVIOUS_CLOSE"),
+    (10.1, 10., 10.1, 1, 10., 100_000, "OPEN_NOT_CONFIRMED"),
+    (9.9, 10., 10., 1, 10., 100_000, "OPEN_NOT_CONFIRMED"),
+    (10., 10., 10.1, 0, 10., 100_000, "OPEN_NOT_CONFIRMED"),
+    (10., 10., 10.1, None, 10., 100_000, "MISSING_VOLUME"),
+    (10., 10., 11.1, 1, 10., 100_000, "INVALID_PRICE"),
+    (10., 10., 10.1, 1, None, 100_000, "MISSING_0932"),
+    (10., 10., 10.1, 1, 10., 1, "INSUFFICIENT_VOLUME"),
+    (10., 10., 10.1, 1, 11., 100_000, "LIMIT_UP"),
+    (10., 10., 10.1, 1, 10.9, 100_000, "OVER_BUDGET"),
+])
+def test_confirmation_failures_never_promote_a_substitute_or_use_a_later_quote(
+        opening, last, confirmation, volume, fill, liquidity, reason):
+    daily, bars = data([D0])
+    daily[A, D0]["open"] = opening
+    bars[A, D0] = [(t, p, 10., v) for t, p, v in (("09:31", confirmation, volume),
+                      ("09:32", fill, liquidity), ("09:33", 10., 100_000)) if p is not None]
+    book = _confirmed([D0], [dict(signal(weapon="CT_CONFIRM"), reference=last)], daily, bars)
+    assert book["orders"][0]["reason"] == reason
+    assert not book["open_positions"] and not book["trades"] and book["cash"] == 50000
+    assert bool(book["missing"]) == reason.startswith(("MISSING", "INVALID"))
+    assert all(audit_book(book).values())

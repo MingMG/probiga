@@ -6,6 +6,8 @@ import numpy as np
 from server.common.research_execution_math import can_buy
 
 _TREND = dict(stop=.07, take=None, arm=.08, trail=.06, floor=.02, days=20, gap=.03)
+_TIME = dict(stop=.04, take=.05, days=5, weight=.25, risk=.01, gap=.02)
+_SWING = dict(stop=.05, take=.09, days=8, weight=.25, risk=.01, risk_buffer=.01, gap=.02)
 IDEAS = {
     "G_TREND": dict(**_TREND, weight=.95),
     "JOINT": dict(**_TREND, weight=.35, risk=.01),
@@ -16,16 +18,29 @@ IDEAS = {
     "C_RESILIENT": dict(stop=.04, take=.08, days=6, weight=.25, risk=.01, gap=.02),
     "C_TIGHT": dict(stop=.04, take=.07, days=7, weight=.25, risk=.01, gap=.02),
     "C_FLUSH": dict(stop=.05, take=.07, days=4, weight=.20, risk=.01, gap=.02),
-    "C_TIME": dict(stop=.04, take=.05, days=5, weight=.25, risk=.01, gap=.02),
+    "C_TIME": _TIME,
     "MIX_RISK": dict(stop=.05, take=.07, days=5, weight=.15, risk=.0075, gap=.02),
+    "CT_ATR": dict(_TIME),
+    "CT_GREEN": dict(_TIME),
+    "CT_TAKE": dict(_TIME, take=.08),
+    "CT_HOLD": dict(_TIME, days=8),
+    "CT_SIZE": dict(_TIME, risk_buffer=.01),
+    "CT_GUARD": dict(_TIME, take=.08, days=8, risk_buffer=.01),
+    "CT_PLUS": dict(_TIME, take=.08, days=8, risk_buffer=.01),
+    "G_BOX": dict(stop=.03, take=.09, days=8, weight=.20, risk=.01, gap=.03, min_gap=-.01),
+    "C_STEADY": dict(_SWING),
+    "C_SHAKE": dict(_SWING),
+    "C_DIP60": dict(_SWING),
 }
+# These decisions need the entry session. Never label a daily proxy as the same test.
+_MORNING = {"CT_UP": dict(_TIME), "CT_CONFIRM": dict(_TIME, confirm_open=True)}
 
 
 def policies():
     from server.engine.paper_research import PAPER_POLICIES
     from server.engine.registry_research import REGISTRY_POLICIES
-    merged = {**IDEAS, **PAPER_POLICIES, **REGISTRY_POLICIES}
-    if len(merged) != len(IDEAS) + len(PAPER_POLICIES) + len(REGISTRY_POLICIES):
+    merged = {**IDEAS, **_MORNING, **PAPER_POLICIES, **REGISTRY_POLICIES}
+    if len(merged) != len(IDEAS) + len(_MORNING) + len(PAPER_POLICIES) + len(REGISTRY_POLICIES):
         raise ValueError("duplicate research strategy")
     for rule in merged.values():
         if not (0 < rule["weight"] <= 1 and 0 < rule["stop"] < 1 and 0 < rule["days"] <= 60):
@@ -65,6 +80,7 @@ def choose(daily, days, start, last_signal, *, opening_filter):
     breadth = np.divide(adv, moves, out=np.full(len(days), np.nan), where=moves > 0)
     tr = np.maximum(h-l, np.maximum(abs(h-pre), abs(l-pre)))
     picks, counts = [], []
+    rules = {**IDEAS, **_MORNING} if opening_filter else IDEAS
     for i in range(59, len(days)-1):
         day, entry = days[i], days[i+1]
         if entry < start or day > last_signal:
@@ -107,17 +123,38 @@ def choose(daily, days, start, last_signal, *, opening_filter):
             tight = rising & (width <= .06) & (price >= top-.25*(top-bottom)) & (multiple <= 1)
             flush = (base & (l[i] <= .97*pre[i]) & (wick >= .45) & (multiple >= 1.5)
                      & (price > ma60) & (abs(pct) < .07-1e-10))
+            upper, lower = h[i-19:i+1].max(axis=0), l[i-19:i+1].min(axis=0)
+            box = (base & (breadth[i-4:i+1].mean() >= .50) & (upper <= 1.18*lower)
+                   & (price >= .98*upper) & (multiple >= 1.5) & (span > 0)
+                   & (price >= h[i]-span/3))
+            ma10 = c[i-9:i+1].mean(axis=0)
+            mom60 = price / c[i-59] - 1
+            steady = (rising & wide & (volatility <= .035) & (mom >= .03)
+                      & (ma10 > ma20) & (l[i] <= ma10) & (price >= ma10)
+                      & (price <= 1.02*ma10) & (multiple <= 1))
+            shake = (base & (ma20 > ma60) & (price > ma60) & (l[i] < ma20)
+                     & (price >= ma20) & (wick >= .5) & (multiple >= 1) & (pct > 0))
+            dip60 = (rising & wide & (mom60 >= .15) & (ma10 > ma20) & (price < c[i-3])
+                     & (abs(price/ma10-1) <= .015) & (multiple <= .85) & (price >= op[i]))
             ranks = {"G_TREND": (trend, (price/c[i-59]-1)/volatility),
                      "C_PULLBACK": (dip, mom/volatility),
                      "C_REPAIR": (turn, (mom + yesterday)/volatility),
                      "G_REVERT": (revert, (ma20/price-1)/volatility*np.log1p(np.minimum(vr, 6))),
                      "C_RESILIENT": (resilient, mom/volatility),
                      "C_TIGHT": (tight, -width),
-                     "C_FLUSH": (flush, wick)}
+                     "C_FLUSH": (flush, wick),
+                     "CT_ATR": (dip & (volatility < _TIME["stop"]), mom/volatility),
+                     "CT_GREEN": (dip & (pct > 0) & (price > op[i]), mom/volatility),
+                     "G_BOX": (box, mom/volatility),
+                     "C_STEADY": (steady, mom/volatility),
+                     "C_SHAKE": (shake, wick),
+                     "C_DIP60": (dip60, mom60/volatility)}
         ranks["JOINT"] = ranks["G_TREND"]
-        ranks["C_TIME"] = ranks["C_PULLBACK"]
+        for name in ("C_TIME", "CT_TAKE", "CT_HOLD", "CT_SIZE", *_MORNING):
+            ranks[name] = ranks["C_PULLBACK"]
+        ranks["CT_GUARD"], ranks["CT_PLUS"] = ranks["CT_ATR"], ranks["CT_GREEN"]
         votes = np.zeros(len(stocks))
-        for name, policy in IDEAS.items():
+        for name, policy in rules.items():
             mask, score = (votes > 0, votes) if name == "MIX_RISK" else ranks[name]
             ok = eligible.copy()
             if not np.isfinite(breadth[i-(1 if name == "C_REPAIR" else 4):i+1]).all():
@@ -128,14 +165,17 @@ def choose(daily, days, start, last_signal, *, opening_filter):
             ranked = np.flatnonzero(mask & np.isfinite(score))
             order = (np.lexsort((-prior_amt[ranked], -score[ranked])) if name == "G_REVERT"
                      else np.argsort(-score[ranked], kind="stable"))
-            leaders = ranked[order[:2]]
+            leaders = ranked[order[:1 if name == "G_BOX" else 2]]
             if name in ("G_REVERT", "C_RESILIENT", "C_TIGHT", "C_FLUSH", "C_TIME"):
                 votes[leaders] += (1., .5)[:len(leaders)]
             for j in leaders[:2 if opening_filter else 1]:
                 if not ok[j]:
                     continue
-                if opening_filter and not .98*price[j] <= op[i+1,j] <= (1+policy["gap"])*price[j]:
-                    continue
+                if opening_filter:
+                    if not (1+policy.get("min_gap", -.02))*price[j] <= op[i+1,j] <= (1+policy["gap"])*price[j]:
+                        continue
+                    if name == "CT_UP" and op[i+1,j] <= price[j]:
+                        continue
                 picks.append(dict(date=entry, signal_date=day, code=stocks[j], weapon=name, industry="",
                                   score=float(score[j]), reference=float(price[j])))
                 if policy.get("atr_exit"):
