@@ -25,6 +25,7 @@ class _Notice:
     article: str
     url: str
     reference_adjustment: str | None = None
+    title: str | None = None
 
 
 # The last amount, where different, is the exchange price adjustment. An
@@ -55,6 +56,61 @@ _PAYMENTS = {
         "601318", "2026-06-30", "2026-09-09", "2026-09-10", "2026-09-10", "0.98",
         "AN202609021828924181",
         "https://www1.hkexnews.hk/listedco/listconews/sehk/2026/0902/2026090201633_c.pdf#page=2"),
+    "b947325f93fd6b73f602ab740ef260e5b6645236725213440601cd9753358e88": _Notice(
+        "002154", "2025-12-31", "2026-05-28", "2026-05-29", "2026-05-29", "0.17",
+        "AN202605201822499083", "https://disc.static.szse.cn/disc/disk03/finalpage/2026-05-21/dfa48b53-a83e-4e0d-baab-bc61df32bd98.PDF#page=2"),
+    "598f05f0b9f033266b6dbd1643877639c5a6d817d9351e786dc5b925080317bd": _Notice(
+        "002892", "2025-12-31", "2026-05-29", "2026-06-01", "2026-06-01", "0.022",
+        "AN202605221822684793", "https://static.cninfo.com.cn/finalpage/2026-05-23/1225325003.PDF#page=2",
+        "0.0219750"),
+    "5cbca65378b1dd13c2aa0615fe78a93770731bd1d64da0c179eee36142cd97b6": _Notice(
+        "600941", "2025-12-31", "2026-06-04", "2026-06-05", "2026-06-05", "2.2012",
+        "AN202605281822951440", "https://static.cninfo.com.cn/finalpage/2026-05-29/1225336294.PDF#page=1",
+        title="中国移动:2025年末期利润分派A股实施公告"),
+    "7fe1d4edcb835055487c7ae60f064aaf09702f0cce236f9a8ee0149a1000bcc1": _Notice(
+        "603823", "2025-12-31", "2026-06-04", "2026-06-05", "2026-06-05", "0.13",
+        "AN202605291823029890", "https://static.cninfo.com.cn/finalpage/2026-05-30/1225340285.PDF#page=1"),
+    "644cda78f74aff12da1e600a4b47629988f1b8eecbe286f05b24061de4346886": _Notice(
+        "601702", "2025-12-31", "2026-06-05", "2026-06-08", "2026-06-08", "0.30",
+        "AN202605281822947139", "https://static.cninfo.com.cn/finalpage/2026-05-29/1225335324.PDF#page=1"),
+    "b0067ffc8784b0a8bf88a209485bd40b2784ab41baf7ee9dd65795c9cfd1a00e": _Notice(
+        "601101", "2025-12-31", "2026-06-10", "2026-06-11", "2026-06-11", "0.25",
+        "AN202606041823249863", "https://stock.stockstar.com/notice/SN2026060400031846.shtml"),
+    "6cfbc5ed154216dd40c6c0bae4e4cc3be09d857214fdc26986a3aab601243904": _Notice(
+        "000920", "2025-12-31", "2026-06-15", "2026-06-16", "2026-06-16", "0.164",
+        "AN202606081823365394", "https://static.cninfo.com.cn/finalpage/2026-06-09/1225358444.PDF#page=2",
+        title="沃顿科技:2025年年度分红派息实施公告"),
+    "4c6a8d778346051ebb4515cd42fc2155516905da35cfddf769ff53db62df0b6a": _Notice(
+        "600008", "2025-12-31", "2026-06-17", "2026-06-18", "2026-06-18", "0.08",
+        "AN202606101823422061", "https://static.cninfo.com.cn/finalpage/2026-06-11/1225362036.PDF#page=1"),
+    "5208ccdfe6170d5726b4749ad2141ae73617bb1fe4339c197706ca01fa64f45c": _Notice(
+        "600919", "2025-12-31", "2026-07-09", "2026-07-10", "2026-07-10", "0.2332",
+        "AN202607031826699359", "https://static.cninfo.com.cn/finalpage/2026-07-04/1225409009.PDF#page=1"),
+    "ea0ea81b4d03e9a133984ded9ae8a6cb4a279a6e0695b646e214d39db72b5b3f": _Notice(
+        "601838", "2025-12-31", "2026-07-10", "2026-07-13", "2026-07-13", "0.921",
+        "AN202607061826749681", "https://static.cninfo.com.cn/finalpage/2026-07-07/1225411908.PDF#page=1"),
+    "0403576d0a92e23b827e4a189bb81d88ff94ef8ccccc25a2205fc54b7130911a": _Notice(
+        "600369", "2025-12-31", "2026-07-16", "2026-07-17", "2026-07-17", "0.076",
+        "AN202607091826844724", "https://wap.stockstar.com/detail/SN2026070900029526"),
+    "b5cc84d3bc562dc728e3cc8f7f3f41f9ee3bcbbf929c4e806906500bd89a462a": _Notice(
+        "600015", "2025-12-31", "2026-07-29", "2026-07-30", "2026-07-30", "0.32",
+        "AN202607221827260039", "https://static.cninfo.com.cn/finalpage/2026-07-23/1225437411.PDF#page=1"),
+    "1dec21b56b9af5361a4cafc72fb66db3ca6852612d072a3ab4f8d858b934b5d7": _Notice(
+        "601377", "2025-12-31", "2026-07-30", "2026-07-31", "2026-07-31", "0.10",
+        "AN202607241827325154", "https://static.cninfo.com.cn/finalpage/2026-07-25/1225441740.PDF#page=1"),
+    "894df3497ae827256d875f67801c58d8cb32836d3922125861bf0f1125b06950": _Notice(
+        "600746", "2025-12-31", "2026-08-18", "2026-08-19", "2026-08-19", "0.04",
+        "AN202608121827905421", "https://stock.stockstar.com/notice/SN2026081200032635.shtml"),
+    "190c30a0c0c715b1a93a9d9a1bdc3db38e902d24d062efee6a0087f1f05af7c2": _Notice(
+        "000001", "2026-06-30", "2026-09-23", "2026-09-24", "2026-09-24", "0.249",
+        "AN202609161829468183", "https://epaper.cs.com.cn/zgzqb/wap/html/2026-09/17/nw.D110000zgzqb_20260917_5-A16.htm"),
+    "15c80ca8191982d632070d6add4d431444980c0cc2671759c8604d77105fc6d6": _Notice(
+        "002275", "2026-09-30", "2026-11-10", "2026-11-11", "2026-11-11", "0.15",
+        "AN202611041831415951", "https://money.finance.sina.com.cn/corp/view/vCB_AllBulletinDetail.php?id=12691916&stockid=002275",
+        title="桂林三金:2026年前三季度分红派息实施公告"),
+    "f8ca0da3fe315414ff89869f634c09a4056751af71a270bfa50a2d5e0d51c0b9": _Notice(
+        "600377", "2026-06-30", "2026-12-04", "2026-12-07", "2026-12-07", "0.25",
+        "AN202611301832215882", "https://static.cninfo.com.cn/finalpage/2026-12-01/1225696521.PDF#page=1"),
 }
 
 
@@ -86,7 +142,8 @@ def _verified(row, notice, proof):
         and row["dividend_plan"] == event.get("IMPL_PLAN_PROFILE")
         and row["dividend_plan"] and not any(word in row["dividend_plan"] for word in ("送", "转", "股配"))
         and row["data_source"] == "eastmoney_stock_dividend" and row["quality_status"] == "COMPLETE"
-        and notice["art_code"] == proof.article and "权益分派实施公告" in notice["title"]
+        and notice["art_code"] == proof.article and notice["title"]
+        and (notice["title"] == proof.title if proof.title else "权益分派实施公告" in notice["title"])
         and str(event.get("NOTICE_DATE"))[:10] == str(notice["notice_date"]) <= proof.record_date
         and disclosed[:10].startswith("20") and disclosed[:10] <= proof.record_date
         and notice["received_at"] and notice["association_validated"] == 1

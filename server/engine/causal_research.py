@@ -11,6 +11,8 @@ from server.engine.causal_replay import daily_limits
 # Post-event matching evidence only. Never feed announcements or resumption
 # dates into the stock selector. Intervals end at the resumption auction.
 HALTS = {
+    "002721": [("2025-06-13", "2025-06-16", "2025-06-13/1223860917")],
+    "603213": [("2025-08-20", "2025-09-03", "2025-09-03/1224635549")],
     "300087": [("2026-01-06", "2026-01-09", "2026-01-09/1224926091")],
     "000973": [("2024-11-01", "2024-11-15", "2024-11-15/1221727075")],
     "300137": [("2024-11-11", "2024-11-12", "2024-11-11/1221663468")],
@@ -56,11 +58,15 @@ class Daily:
         code, day = key
         i, j = self.dates[day], self.codes[code]
         data = self.data
-        if not data["exists"][i, j]:
+        exists = data["exists"][i, j]
+        # QMT may publish a zero-volume, zero-turnover price during a halt.
+        # Only a matching issuer notice can establish the halt.
+        if not exists or ("volume" in data and data["volume"][i, j] == 0 and data["amount"][i, j] == 0):
             for first, resume, notice in HALTS.get(code, ()):
                 if first <= day < resume:
                     return dict(suspended=True, excluded=True,
                                 notice=f"https://static.cninfo.com.cn/finalpage/{notice}.PDF")
+        if not exists:
             return default
         result = {k: float(data[k][i, j]) for k in ("open", "pre_close", "close", "high", "low",
                                                       "amount", "volume") if k in data}
@@ -115,6 +121,11 @@ def build_signals(frame, sessions, sectors, shares, start, last_signal):
     for col in ("exists", "excluded", "suspended"):
         data[col] = np.zeros(shape, dtype=bool)
         data[col][d, s] = True if col == "exists" else frame[col].to_numpy(dtype=bool)
+    # The archive backfilled the current name. ST 金一 continued under the
+    # 2024-049 notice until the 2025-06-16 reopening (CNINFO 1223860917).
+    if "002721" in codes:
+        warning = [("2024-06-12" <= day < "2025-06-16") for day in days]
+        data["excluded"][warning, codes["002721"]] = True
     data["unknown_name"] = np.zeros(shape, dtype=bool)
     if "unknown_name" in frame:
         data["unknown_name"][d, s] = frame.unknown_name.to_numpy(dtype=bool)
