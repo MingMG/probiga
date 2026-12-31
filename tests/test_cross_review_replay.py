@@ -3,6 +3,7 @@ import json
 import subprocess
 import sys
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -94,11 +95,35 @@ def test_gemini_disallows_extra_turns_or_reusing_a_conversation(monkeypatch):
         assert "MYSQL_URL" not in kw["env"]
         assert "--conversation" not in args and "--sandbox" in args and "--disable-slash-commands" in args
         assert not list(kw["cwd"].iterdir()) and kw["timeout"] == 60
-        return SimpleNamespace(returncode=0, stdout=b'{"status":"SUCCESS","num_turns":2,"response":"{}"}')
+        assert "--print" not in args and "synthetic" not in args
+        assert args[args.index("--input-format")+1] == args[args.index("--output-format")+1] == "stream-json"
+        assert json.loads(args[args.index("--json-schema")+1]) == review.SCHEMA
+        assert json.loads(kw["input"]) == {"event":"user","message":{"content":"synthetic"}}
+        return SimpleNamespace(returncode=0, stdout=_events(turns=2))
 
     monkeypatch.setattr(subprocess, "run", command)
     with pytest.raises(RuntimeError, match="extra turns"):
         review._ask("gemini", "synthetic", 60)
+
+
+def _events(*, turns=1, session="test", step=None):
+    updates = [dict(event="step_update", step_update=dict(conversation_id="test", state="DONE", step_type=k))
+               for k in ("user_input", "agent_response", "finish")]
+    updates[1]["step_update"].update(step or {})
+    stream = [dict(event="init", conversation_id="test",
+                   init=dict(model=review.GEMINI, permission_mode="request-review")),
+              *updates, dict(event="result", result=dict(conversation_id=session, status="SUCCESS",
+                                                         num_turns=turns, response='{"answer":"OK"}'))]
+    return b"\n".join(review._research_json(e) for e in stream)
+
+
+def test_gemini_structured_stream_binds_one_isolated_session():
+    assert review._gemini_result(_events()) == ('{"answer":"OK"}', review.GEMINI, "test")
+    for bad in (dict(session="other"), dict(turns=True), dict(step={"tool_info":{}}),
+                dict(step={"step_type":"command"}), dict(step={"conversation_id":"other"}),
+                dict(step={"subagent_info":{}}), dict(step={"state":"ACTIVE"})):
+        with pytest.raises(RuntimeError):
+            review._gemini_result(_events(**bad))
 
 
 @pytest.mark.parametrize("change", [
@@ -173,17 +198,23 @@ def test_expanded_dual_review_preserves_aggregate_precision_and_fits_windows(tmp
 
 
 def _check_windows(prompts):
-    args = review._gemini_command(max(prompts, key=len), 120)
+    prompt = max(prompts, key=len)
+    args = review._gemini_command(120)
+    wire = review._gemini_input(prompt)
+    assert wire.count(b"\n") == 1 and json.loads(wire)["message"]["content"] == prompt
     length = len(subprocess.list2cmdline(args).encode("utf-16-le")) // 2
-    print("Gemini command UTF-16 units", length)
+    print("Gemini command UTF-16 units", length, "stdin bytes", len(wire))
     assert length < 32767
     if sys.platform == "win32":
         # Exercise real CreateProcessW without invoking a model or passing non-synthetic data.
-        proc = subprocess.run([sys.executable, "-c", "import sys;print(len(sys.argv[-1]))", *args],
+        probe = "import sys;print(len(sys.argv[-1]),flush=True);sys.stdout.buffer.write(sys.stdin.buffer.read())"
+        proc = subprocess.run([sys.executable, "-c", probe, *args], input=wire,
                               check=True, capture_output=True, timeout=10)
-        assert int(proc.stdout) == len(args[-1])
-    with pytest.raises(ValueError, match="Windows command limit"):
-        review._gemini_command("😀" * 16_384, 120)
+        count, echoed = proc.stdout.split(b"\n", 1)
+        assert int(count) == len(args[-1]) and echoed == wire
+    with patch.object(review, "find_agy_executable", return_value="😀" * 16_384):
+        with pytest.raises(ValueError, match="Windows command limit"):
+            review._gemini_command(120)
 
 
 def test_single_winner_roster_remains_readable():
@@ -195,15 +226,13 @@ def test_single_winner_roster_remains_readable():
     assert all("top3_count" not in row for row in evidence["summary"])
 
 
-@pytest.mark.parametrize("halves", [False, True])
-def test_full_stress_review_redacts_orders_and_fits_windows(tmp_path, monkeypatch, halves):
+@pytest.mark.parametrize("size", [45, 61, 81])
+def test_full_stress_review_redacts_orders_and_fits_windows(tmp_path, monkeypatch, size):
     monkeypatch.setattr(review, "find_agy_executable", lambda: r"C:\Program Files\AGY\agy.exe")
-    if halves:
-        for i in range(61 - len(review.STUDY_NAMES)):
-            monkeypatch.setitem(review.IDEAS, f"LONG_CONTROL_{i}", dict(weight=.4, stop=.05, days=5))
-        monkeypatch.setattr(review, "STUDY_NAMES", (*review.STRATEGIES, *review.policies()))
-        monkeypatch.setitem(review.FIELDS["strategy"], "enum", list(review.STUDY_NAMES))
-    snapshot = {n:p for n,p in review.policies().items() if halves or n in review._THREE_WINNER_POLICIES}
+    halves = size >= 61
+    roster = {45:review._THREE_WINNER_POLICIES, 61:review._HALF_WINNER_POLICIES, 81:review.policies().keys()}[size]
+    snapshot = {n:p for n,p in review.policies().items() if n in roster}
+    assert len(snapshot) + len(review.STRATEGIES) == size
     h1, h2 = 40.12346, 43.144214
     annual = round(h1 + h2 + h1*h2/100, 6)
     rows = [dict(strategy=name, cost_bps=cost, trades=123, open_positions=0, missing=0,
@@ -249,7 +278,12 @@ def test_full_stress_review_redacts_orders_and_fits_windows(tmp_path, monkeypatc
         public = task["evidence"]
         assert "NEVER_SEND" not in prompt and "09:32" in task["rules"]
         if halves:
-            assert len(public["half_stress_100"]) == len(review.STUDY_NAMES) >= 61
+            assert len(public["half_stress_100"]) == size >= 61
+            assert public["half_stress_100"].keys() == set(review.STRATEGIES) | set(snapshot)
+            if size == 81:
+                assert all(name in task["rules"] for name in ("GW_CONFIRM","GW_CLOSE","GW_VWAP","15:00","10:30"))
+                assert len(prompt.encode("utf-16-le")) // 2 >= 32767
+                assert public["half_stress_100"]["GW_CONFIRM"] == public["half_stress_100"]["CT_GREEN"]
             assert "close_only" not in public and "etf_monthly" not in public
             group = public["half_stress_100"]["CT_GREEN"]
             assert group[7:9] == ["PASS","PASS"]
@@ -266,3 +300,16 @@ def test_full_stress_review_redacts_orders_and_fits_windows(tmp_path, monkeypatc
         assert [r[0] for r in public["omit_max"]["C_TIME"]] == [50,100]
         assert "CT_CONFIRM" in public["minute_order"] and "CT_CONFIRM" not in public["close_order"]
     _check_windows(prompts)
+
+
+def test_historical_half_roster_rejects_missing_or_replaced_groups():
+    data = replay()
+    policies = dict.fromkeys(review._HALF_WINNER_POLICIES)
+    data.update(request={"history_from": 2025}, policies=policies)
+    policies.pop("CG_TILT")
+    for extra in (None, "GW_CONFIRM", "PRIVATE"):
+        if extra:
+            policies[extra] = {}
+        with pytest.raises(ValueError, match="policy roster"):
+            review._freeze(data)
+        policies.pop(extra, None)

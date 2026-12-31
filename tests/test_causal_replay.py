@@ -410,6 +410,65 @@ def _confirmed(days, picks, daily, bars, **options):
                         policies=policies(), slippages=(.01,), **options)[.01]["CT_CONFIRM"]
 
 
+def test_observed_opening_order_timestamp_survives_restart(tmp_path):
+    class Observed(dict):
+        open_time = "09:30"
+    daily, bars = data(DAYS)
+    source = Observed(daily)
+    for row in source.values():
+        row["auction_open"] = row["open"]
+    path = tmp_path/"proof.json"
+    def run():
+        return replay(DAYS, [signal()], source, bars, strategies=["W3"],checkpoint=path)["W3"]
+    before, after = run(), run()
+    assert before == after and all(audit_book(after).values())
+    assert before["orders"][0]["decision_at"] == D0+" 09:30"
+    after["orders"][0]["decision_at"] = D0+" 09:26"
+    assert not audit_book(after)["causality"]
+    source[A,D0]["auction_open"] = float("nan")
+    blocked = replay(DAYS,[signal()],source,bars,strategies=["W3"])["W3"]
+    assert blocked["orders"][0]["reason"] == "MISSING_OPEN" and not blocked["trades"]
+
+
+@pytest.mark.parametrize("name", ["GW_CLOSE","GW_VWAP","GW_CONFIRM"])
+@pytest.mark.parametrize("clock", ["09:26","09:30"])
+def test_weakness_exit_and_confirmation_preserve_next_bar_and_t_plus_one(name, clock):
+    from server.engine.selection_study import policies
+
+    daily, bars = data(DAYS)
+    class Timed(dict):
+        open_time = clock
+    daily = Timed(daily)
+    pick = dict(signal(weapon=name), reference=10., open_breadth=.5)
+    def book():
+        return replay_costs(DAYS, [pick], daily, bars, strategies=[name],
+                            policies=policies(), slippages=(.01,))[.01][name]
+    change(bars, D0, {"09:31":10.01,"15:00":9.9})
+    daily[A,D0]["close"] = daily[A,D1]["pre_close"] = 9.9
+    change(bars, D1, {"09:31":9.9,"10:29":9.85,"10:30":9.9,"10:31":9.95,"10:32":10.6})
+    result = book()
+    assert all(audit_book(result).values())
+    trade, = result["trades"]
+    if name == "GW_CONFIRM":
+        assert trade["entry_at"] == D0+" 09:32"
+        result["orders"][0]["confirmation_price"] = 10.
+        assert not audit_book(result)["causality"]
+    elif name == "GW_CLOSE":
+        assert (trade["decision_at"], trade["exit_at"]) == (D0+" 15:00", D1+" 09:31")
+        for day in DAYS[1:]:
+            daily[A,day].update(open=9., close=9., limit_down=9.)
+            bars[A,day] = [(t,9.,9.,q) for t,p,v,q in bars[A,day]]
+        daily[A,D2]["pre_close"] = daily[A,D3]["pre_close"] = 9.
+        locked = book()
+        assert not locked["trades"] and len(locked["open_positions"]) == 1
+        assert locked["orders"][-1]["status"] == "PENDING"
+        assert locked["orders"][-1]["unfilled"]["LIMIT_DOWN"] == 3*240
+    else:
+        assert (trade["decision_at"], trade["exit_at"]) == (D1+" 10:30", D1+" 10:31")
+        bars[A,D1] = [(t,p,None if t=="10:30" else v,q) for t,p,v,q in bars[A,D1]]
+        assert any(g["reason"]=="MISSING_VWAP" for g in book()["missing"])
+
+
 def test_confirmation_does_not_mark_the_position_before_entry_or_release_a_slot_early():
     daily, bars = data(DAYS, (A, B))
     picks = [dict(signal(weapon="CT_CONFIRM"), reference=10.),

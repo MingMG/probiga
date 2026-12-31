@@ -178,8 +178,9 @@ def paper_signals(engine, daily, sessions, sectors, shares, start, last_signal):
             continue
         i, day = n - 1, days[n - 1]
         known = regular[i] & valid[n - 20:n].all(axis=0) & continuous[n - 20:i].all(axis=0)
-        auction = (op[n] > 0) & (previous[n] > 0) & ~data["excluded"][n] & continuous[i]
-        gap = (np.divide(op[n], previous[n], out=np.full(len(names), np.nan), where=auction) * 100 - 100).round(8)
+        opening = data.get("auction_open", op)[n]
+        auction = (opening > 0) & (previous[n] > 0) & ~data["excluded"][n] & continuous[i]
+        gap = (np.divide(opening, previous[n], out=np.full(len(names), np.nan), where=auction) * 100 - 100).round(8)
         cutoff = int(entry.replace("-", "") + "092600")
         observed = available[n - 5:n]
         flows = np.where((observed >= 10**13) & (observed < cutoff) & np.isfinite(flow[n - 5:n]),
@@ -201,6 +202,10 @@ def paper_signals(engine, daily, sessions, sectors, shares, start, last_signal):
         def count(mask):
             return int((mask & auction).sum())
 
+        breadth_mask = regular[i] & auction
+        if breadth_mask.sum() * 2 <= regular[i].sum():
+            coverage.append(dict(date=entry, **dict.fromkeys(PAPER_POLICIES, 0)))
+            continue
         coverage.append(dict(date=entry, PLANB_ICE_R=count(base & main), PLANB_MAIN_R=count(thematic & main),
                              PLANB_TAMED_R=count(leader), PLANB_BLEND_R=count(mixed), ARENA_A_R=count(mixed),
                              ARENA_B_WATCH_R=count(thematic & main), ARENA_C_R=count(mixed)))
@@ -212,7 +217,6 @@ def paper_signals(engine, daily, sessions, sectors, shares, start, last_signal):
         up, hud = market[i, 1:]
         ice = (up < plan.ICEPOINT_UP_MAX_PCT and hud < plan.ICEPOINT_HUD_UP_MAX_PCT
                and market[i - 1, 1] < plan.ICEPOINT_PREV1_UP_MAX_PCT)
-        breadth_mask = regular[i] & auction
         breadth = float((gap[breadth_mask] > 0).mean() * 100)
         down = int((regular[i] & (change[i] <= -band)).sum())
         selected = np.flatnonzero(known)

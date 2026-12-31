@@ -147,6 +147,40 @@ def test_missing_name_only_resolves_existing_mainboard_exit_after_rule_change(en
     assert ("limit_basis" in bar) == allowed
 
 
+def test_auction_prints_match_exact_session_and_code_without_daily_fallback(tmp_path):
+    import numpy as np
+    path = tmp_path / "auction_0930.npz"
+    frame = pd.DataFrame([dict(stock_code=c, trade_date="2026-07-29", open=p)
+                          for c,p in (("600002", 5.),("600001", 6.),("600003",8.),("600004",8.))])
+    rows = dict(days=["2026-07-29"], codes=["600001","600002","600003"],
+                open=[[6.,5.1,np.nan]], amount=[[600.,510.,np.nan]], volume=[[100.,100.,np.nan]])
+    np.savez(path, **rows)
+    receipt = task._hash(path.read_bytes())
+    hashes = {}
+    task.opening_prints(tmp_path, receipt, frame, rows["days"], hashes)
+    assert frame.auction_open.isna().tolist() == [True,False,True,True]
+    assert frame.auction_open[1] == 6. and hashes[path.name] == receipt
+    with pytest.raises(ValueError,match="axes"):
+        task.opening_prints(tmp_path, receipt, frame, ["2026-07-30"], {})
+    rows["volume"][0][0]=0
+    np.savez(path, **rows)
+    with pytest.raises(ValueError,match="digest"):
+        task.opening_prints(tmp_path, receipt, frame, rows["days"], {})
+    with pytest.raises(ValueError,match="turnover"):
+        task.opening_prints(tmp_path, task._hash(path.read_bytes()), frame, rows["days"], {})
+
+
+def test_yili_actual_close_is_not_ex_date_reference(monkeypatch):
+    part = pd.DataFrame([dict(stock_code=c,trade_date="2025-12-17",pre_close=28.95,
+                              data_source="gj_big_qmt_inner") for c in ("600887","600888")])
+    monkeypatch.setattr(task, "archive_daily", lambda c,d: dict(pre_close=28.95))
+    with pytest.raises(ValueError, match="unverified QMT reference"):
+        task.restore_ex_reference(part)
+    monkeypatch.setattr(task, "archive_daily", lambda c,d: dict(pre_close=28.47))
+    task.restore_ex_reference(part)
+    assert part.pre_close.tolist() == [28.47,28.95]
+
+
 def test_archive_cannot_override_conflicting_minutes(monkeypatch):
     day, code = "2026-11-30", "002144"
     def row(t, px):

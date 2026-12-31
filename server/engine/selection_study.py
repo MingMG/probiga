@@ -8,6 +8,7 @@ from server.common.research_execution_math import can_buy
 _TREND = dict(stop=.07, take=None, arm=.08, trail=.06, floor=.02, days=20, gap=.03)
 _TIME = dict(stop=.04, take=.05, days=5, weight=.25, risk=.01, gap=.02)
 _TRAIL = dict(_TIME, take=None, arm=.03, trail=.025)
+_TILT = dict(_TIME, breadth_size=True)
 _SWING = dict(stop=.05, take=.09, days=8, weight=.25, risk=.01, risk_buffer=.01, gap=.02)
 IDEAS = {
     "G_TREND": dict(**_TREND, weight=.95),
@@ -48,11 +49,33 @@ _MORNING = {
     "CG_COLD": dict(_TIME, cold_max=1/3),
     "CG_EDGE": dict(_TIME, cold_max=1/3, hot_min=2/3),
     "CG_EXTREME": dict(_TIME, cold_max=.25, hot_min=.75),
-    "CG_TILT": dict(_TIME, breadth_size=True),
+    "CG_TILT": _TILT,
     "CG_EDGE_LOW": dict(_TIME, cold_max=1/3, hot_min=2/3, below_close=True),
     "CG_EDGE_GAP": dict(_TIME, cold_max=1/3, hot_min=2/3, gap=.005),
     "CG_GEM": dict(_TRAIL, gap=.005, loss_brake=True),
+    "GW_FIX15": dict(_TIME, weight=.15),
+    "GW_FIX20": dict(_TIME, weight=.20),
+    "GW_MILD": dict(_TILT, middle_weight=.15),
+    "GW_BODY": dict(_TILT, hold_midpoint=True),
+    "GW_REL": dict(_TILT, lag=.005),
+    "GW_REL40": dict(_TILT, lag=.004),
+    "GW_REL60": dict(_TILT, lag=.006),
+    "GW_REL20": dict(_TIME, lag=.005, weight=.20),
+    "GW_HIGH": dict(_TILT),
+    "GW_MA": dict(_TILT),
+    "GW_VOL": dict(_TILT),
+    "GW_RANK": dict(_TILT),
+    "GW_WICK": dict(_TILT),
+    "GW_GAIN": dict(_TILT),
+    "GW_CONFIRM": dict(_TILT, confirm_open=True),
+    "GW_CLOSE": dict(_TILT, weak_close=True),
+    "GW_VWAP": dict(_TILT, weak_vwap=True),
+    "GW_TAKE": dict(_TILT, take=.08),
+    "GW_BALANCE": dict(_TIME, weight=.20),
+    "GW_SELECT": dict(_TILT, lag=.005, middle_weight=.15),
 }
+
+CONFIRM_OPEN = frozenset(k for k,v in _MORNING.items() if v.get("confirm_open"))
 
 
 def policies():
@@ -73,7 +96,7 @@ def entry_policy(policy, pick):
         if not 0 <= ratio <= 1:
             raise ValueError("invalid auction breadth")
         if 1/3 < ratio < 2/3:
-            return dict(policy, weight=policy["weight"]/3)
+            return dict(policy, weight=policy.get("middle_weight", policy["weight"]/3))
     if not policy.get("atr_exit"):
         return policy
     atr = pick["atr_fraction"]
@@ -91,6 +114,18 @@ def budget_fraction(policy, equity, peak):
         if equity <= .95 * peak:
             size *= .5
     return size
+
+
+def minute_selections(daily, days, start, last_signal, auctions):
+    """Reserve every strategy's exit sessions, including the T+1 sale restriction."""
+    picks, coverage = choose(daily, days, start, last_signal, opening_filter=True, auctions=auctions)
+    # Entry at index n, time exit at n + days. A blocked exit remains open.
+    last_entry = {name: days[-1-rule["days"]] for name, rule in {**IDEAS, **_MORNING}.items()}
+    for row in coverage:
+        for name, cutoff in last_entry.items():
+            if row["date"] > cutoff:
+                del row[name]
+    return [p for p in picks if p["date"] <= last_entry[p["weapon"]]], coverage
 
 
 def choose(daily, days, start, last_signal, *, opening_filter, auctions=None):
@@ -114,6 +149,7 @@ def choose(daily, days, start, last_signal, *, opening_filter, auctions=None):
         # Do not rank a stock on an unadjusted discontinuity.
         eligible &= (abs(c[i-59:i] - pre[i-58:i+1]) <= .005).all(axis=0)
         row = dict(date=entry, signal_date=day)
+        opening = data.get("auction_open", op)[i+1] if opening_filter else None
         ratio = auctions[entry]["red_open"] if opening_filter and auctions is not None else None
         with np.errstate(divide="ignore", invalid="ignore"):
             price = c[i]
@@ -163,6 +199,13 @@ def choose(daily, days, start, last_signal, *, opening_filter, auctions=None):
             dip60 = (rising & wide & (mom60 >= .15) & (ma10 > ma20) & (price < c[i-3])
                      & (abs(price/ma10-1) <= .015) & (multiple <= .85) & (price >= op[i]))
             green = dip & (pct > 0) & (price > op[i])
+            median_gap = None
+            if opening_filter:
+                # Use only known opening prices on a continuous reference basis.
+                base_pool = permitted & valid[i] & ~data["excluded"][i+1] & (abs(pre[i+1]-price) <= .005)
+                pool = base_pool & (opening > 0)
+                if 2 * pool.sum() > base_pool.sum():
+                    median_gap = np.median(opening[pool] / price[pool] - 1)
             improving = breadth[i-4:i+1].mean() > breadth[i-9:i-4].mean()
             reclaim = (rising & wide & (yesterday < 0) & (c[i-1] < op[i-1])
                        & (price > op[i]) & (price >= (op[i-1]+c[i-1])/2)
@@ -177,6 +220,12 @@ def choose(daily, days, start, last_signal, *, opening_filter, auctions=None):
                      "C_FLUSH": (flush, wick),
                      "CT_ATR": (dip & (volatility < _TIME["stop"]), mom/volatility),
                      "CT_GREEN": (green, mom/volatility),
+                     "GW_HIGH": (green & (3*(price-l[i]) >= 2*span-1e-8), mom/volatility),
+                     "GW_MA": (green & (price >= ma20-1e-8), mom/volatility),
+                     "GW_VOL": (green & (amount[i] >= .5*amount[i-5:i].mean(axis=0)), mom/volatility),
+                     "GW_RANK": (green, mom/volatility * (price-l[i])/span),
+                     "GW_WICK": (green & (h[i]-price <= price-op[i]+1e-8), mom/volatility),
+                     "GW_GAIN": (green & (pct > .005+1e-10), mom/volatility),
                      "CG_TURN": (green & improving & (price > c[i-4:i+1].mean(axis=0)), mom/volatility),
                      "CG_RECLAIM": (reclaim, wick),
                      "CG_SMOOTH": (green, (price-c[i-20])/path),
@@ -185,10 +234,11 @@ def choose(daily, days, start, last_signal, *, opening_filter, auctions=None):
                      "C_SHAKE": (shake, wick),
                      "C_DIP60": (dip60, mom60/volatility)}
         ranks["JOINT"] = ranks["G_TREND"]
+        ranks["GW_SELECT"], ranks["GW_BALANCE"] = ranks["GW_RANK"], ranks["GW_WICK"]
         for name in ("C_TIME", "CT_TAKE", "CT_HOLD", "CT_SIZE", "CT_UP", "CT_CONFIRM"):
             ranks[name] = ranks["C_PULLBACK"]
         for name in rules:
-            if name.startswith("CG_"):
+            if name.startswith(("CG_", "GW_")):
                 ranks.setdefault(name, ranks["CT_GREEN"])
         ranks["CG_GEM"] = ranks["CG_TURN"]
         ranks["CT_GUARD"], ranks["CT_PLUS"] = ranks["CT_ATR"], ranks["CT_GREEN"]
@@ -199,8 +249,11 @@ def choose(daily, days, start, last_signal, *, opening_filter, auctions=None):
             if not np.isfinite(breadth[i-(1 if name == "C_REPAIR" else 4):i+1]).all():
                 ok[:] = False
             if opening_filter:
-                ok &= (op[i+1] > 0) & ~data["excluded"][i+1] & (abs(pre[i+1]-price) <= .005)
+                ok &= (opening > 0) & ~data["excluded"][i+1] & (abs(pre[i+1]-price) <= .005)
             row[name] = int(ok.sum())
+            if "lag" in policy and median_gap is None:
+                row[name] = 0
+                continue
             edge = policy.get("cold_max")
             if edge or policy.get("breadth_size"):
                 if ratio is None or not 0 <= ratio <= 1:
@@ -218,11 +271,16 @@ def choose(daily, days, start, last_signal, *, opening_filter, auctions=None):
                 if not ok[j]:
                     continue
                 if opening_filter:
-                    if not (1+policy.get("min_gap", -.02))*price[j] <= op[i+1,j] <= (1+policy["gap"])*price[j]:
+                    if not (1+policy.get("min_gap", -.02))*price[j] <= opening[j] <= (1+policy["gap"])*price[j]:
                         continue
-                    if name == "CT_UP" and op[i+1,j] <= price[j]:
+                    if name == "CT_UP" and opening[j] <= price[j]:
                         continue
-                    if policy.get("below_close") and op[i+1,j] >= price[j]:
+                    if policy.get("below_close") and opening[j] >= price[j]:
+                        continue
+                    if policy.get("hold_midpoint") and 2*opening[j] < op[i,j]+price[j]-1e-8:
+                        continue
+                    if ("lag" in policy and opening[j] < price[j]
+                            and opening[j]/price[j]-1 < median_gap-policy["lag"]-1e-10):
                         continue
                 picks.append(dict(date=entry, signal_date=day, code=stocks[j], weapon=name, industry="",
                                   score=float(score[j]), reference=float(price[j])))
@@ -230,6 +288,8 @@ def choose(daily, days, start, last_signal, *, opening_filter, auctions=None):
                     picks[-1]["atr_fraction"] = float(volatility[j])
                 if edge or policy.get("breadth_size"):
                     picks[-1]["open_breadth"] = ratio
+                if "lag" in policy:
+                    picks[-1]["median_open_gap"] = float(median_gap)
                 break
         counts.append(row)
     return picks, counts

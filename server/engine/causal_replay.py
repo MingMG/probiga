@@ -1,4 +1,4 @@
-"""Research only. Frozen 09:26 decisions, minute execution proxies and a cash ledger.
+"""Research only. Time-stamped decisions, minute execution proxies and a cash ledger.
 
 Prices are observations, never evidence of our place in an exchange queue. A
 single order must fit within 10% of that minute's share volume. Slippage is a
@@ -132,6 +132,11 @@ def _trigger(p, age, hhmm, price, avg, upper):
                 return "trailing_stop"
         if policy.get("take") and change >= 100 * policy["take"]:
             return "target"
+        if policy.get("weak_close") and age == 0 and hhmm == "15:00" and change < 0:
+            return "weak_close"
+        if (policy.get("weak_vwap") and age == 1 and hhmm == "10:30" and change < 0
+                and _positive(avg) and price < avg):
+            return "weak_1030"
         return "time_exit" if age >= policy["days"] and hhmm >= "14:50" else None
     if age == 0:
         return None
@@ -172,7 +177,8 @@ def _stats(trades):
 
 
 class _Book:
-    def __init__(self, strategy, capital, slippage, policy=None, omit_entries=()):
+    def __init__(self, strategy, capital, slippage, policy, omit_entries, open_time):
+        self.open_time = open_time
         self.policy = policy
         self.confirm_open = bool(policy and policy.get("confirm_open"))
         self.omit_entries = omit_entries
@@ -201,7 +207,7 @@ class _Book:
         return round(value, 2)
 
     def _reserve(self, day, picks, daily):
-        # Later rejections cannot be used to select a different security at 09:26.
+        # Later rejections cannot be used to select a different opening order.
         orders = []
         taken = set(self.held)
         sectors = {p["industry"] for p in self.held.values()}
@@ -221,8 +227,9 @@ class _Book:
                 if sector in ("其他", "未知"):
                     sector = None
                 row = daily.get((code, day))
+                opening = row.get("auction_open", row.get("open")) if row else None
                 order = {"side": "BUY", "code": code, "industry": sector, "weapon": w,
-                         "signal_date": pick.get("signal_date"), "decision_at": day + " 09:26",
+                         "signal_date": pick.get("signal_date"), "decision_at": day + " " + self.open_time,
                          "quantity": 0, "status": "UNFILLED"}
                 if len(self.omit_entries) in (3, 6) and (day, code, w) in self.omit_entries:
                     order["top3_target"] = True
@@ -239,9 +246,9 @@ class _Book:
                     order["reason"] = "SUSPENDED"
                 elif row and row.get("excluded"):
                     order["reason"] = "EXCLUDED_OR_UNKNOWN_NAME"
-                elif not row or not _positive(row.get("open")):
+                elif not _positive(opening):
                     order["reason"] = "MISSING_OPEN"
-                    self._gap(code, day, order["reason"], "09:26")
+                    self._gap(code, day, order["reason"], self.open_time)
                 else:
                     weight = _WEIGHTS[w] if len(self.weapons) > 1 else .40
                     if self.policy:
@@ -261,17 +268,17 @@ class _Book:
                                                    prior_peak=self.prior_peak)
                         budget = round(budget * factor, 2)
                         order["budget"] = budget
-                    size = entry_quantity(code, day, row["open"], budget, self.account)
+                    size = entry_quantity(code, day, opening, budget, self.account)
                     if not size:
                         order["reason"] = "LOT_OR_CASH"
                         continue
-                    order.update(quantity=size, reference_price=row["open"], budget=budget)
+                    order.update(quantity=size, reference_price=opening, budget=budget)
                     if self.confirm_open:
                         last = pick.get("reference")
                         if (not _positive(last) or not _positive(row.get("pre_close"))
                                 or abs(row["pre_close"] - last) > .005):
                             order["reason"] = "INVALID_PREVIOUS_CLOSE"
-                            self._gap(code, day, order["reason"], "09:26")
+                            self._gap(code, day, order["reason"], self.open_time)
                             continue
                         order.update(reserved_at=order["decision_at"], previous_close=last,
                                      pre_close=row["pre_close"])
@@ -309,7 +316,7 @@ class _Book:
     def _enter(self, day, index, order, row, frame, hhmm):
         code, size = order["code"], order["quantity"]
         if (day, code, order["weapon"]) in self.omit_entries:
-            # A post-hoc stress test cannot free a slot for another 09:26 order.
+            # A post-hoc stress test cannot free a slot for another opening order.
             order["reason"] = "OMITTED_WINNER_STRESS"
             return
         quote = frame.get(hhmm)
@@ -391,7 +398,9 @@ class _Book:
                     self._gap(code, day, "MISSING_VOLUME", hhmm)
                 self._exit(p, stamp, price, volume, row)
             return
-        if age == 1 and p["weapon"] == "W3" and hhmm >= "10:30" and price < p["entry_price"] and not _positive(avg):
+        check_avg = ((p["weapon"] == "W3" and hhmm >= "10:30")
+                     or (p.get("policy", {}).get("weak_vwap") and hhmm == "10:30"))
+        if age == 1 and check_avg and price < p["entry_price"] and not _positive(avg):
             self._gap(code, day, "MISSING_VWAP", hhmm)
         reason = _trigger(p, age, hhmm, price, avg, row["limit_up"])
         if reason:
@@ -413,7 +422,7 @@ class _Book:
             if row and row.get("suspended") and row.get("dividend") is None and not row.get("action"):
                 continue
             if not row or not _positive(row.get("pre_close")):
-                self._gap(code, day, "MISSING_DAILY", "09:26")
+                self._gap(code, day, "MISSING_DAILY", self.open_time)
                 self.unknown_cashflow = True
                 return
             event = row.get("dividend")
@@ -423,7 +432,7 @@ class _Book:
                     or (not credit and abs(row["pre_close"] - p["mark"]) > .005)
                     or (credit and any(d["code"] == code and d["event_id"] == credit["event_id"]
                                        for session in self.curve for d in session.get("dividends", ())))):
-                self._gap(code, day, "UNVERIFIED_CORPORATE_ACTION", "09:26")
+                self._gap(code, day, "UNVERIFIED_CORPORATE_ACTION", self.open_time)
                 self.unknown_cashflow = True
                 return
             if credit:
@@ -431,19 +440,20 @@ class _Book:
                 dividends.append(credit)
                 p.setdefault("dividends", []).append(dict(credit))
             if not _positive(row.get("limit_up")) or not _positive(row.get("limit_down")):
-                self._gap(code, day, "MISSING_LIMITS", "09:26")
+                self._gap(code, day, "MISSING_LIMITS", self.open_time)
                 continue
             if row.get("limit_basis"):
                 limit_evidence[code] = {k: row[k] for k in ("limit_basis","limit_up","limit_down","pre_close")}
-            if _positive(row.get("open")):
-                p["mark"] = row["open"]
-                if not p["pending"] and _hit_stop(p, row["open"]):
-                    self._queue_exit(p, day + " 09:26", row["open"], "gap_stop")
+            opening = row.get("auction_open", row.get("open"))
+            if _positive(opening):
+                p["mark"] = opening
+                if not p["pending"] and _hit_stop(p, opening):
+                    self._queue_exit(p, day + " " + self.open_time, opening, "gap_stop")
                 elif (not p["pending"] and p.get("policy", {}).get("atr_exit")
-                      and row["open"] >= p["entry_price"] * (1+p["policy"]["take"]) - 1e-8):
-                    self._queue_exit(p, day + " 09:26", row["open"], "target")
+                      and opening >= p["entry_price"] * (1+p["policy"]["take"]) - 1e-8):
+                    self._queue_exit(p, day + " " + self.open_time, opening, "target")
             else:
-                self._gap(code, day, "MISSING_OPEN", "09:26")
+                self._gap(code, day, "MISSING_OPEN", self.open_time)
             active[code] = (row, frame(code))
         # An entitlement is part of NAV at ex-open. It cannot finance any order this session.
         receivable = round(sum(d["net"] for d in dividends), 2)
@@ -515,7 +525,7 @@ class _Book:
         ret = round((self.equity / self.capital - 1) * 100, 6)
         dd = round(self.drawdown, 6)
         return {"status": "BLOCKED" if self.gaps else "COMPLETE",
-                "mode": "MODELED_MINUTE_REPLAY", "initial_cash": self.capital,
+                "mode": "MODELED_MINUTE_REPLAY", "initial_cash": self.capital, "open_time": self.open_time,
                 "cash": self.cash, "equity": None if self.unknown_cashflow else self.equity,
                 "return_pct": None if self.gaps else ret,
                 "max_drawdown_pct": None if self.gaps else dd,
@@ -542,7 +552,7 @@ class _Checkpoint:
         self.dates = dates
         self.identity = canonical_json_hash({
             "schema": "causal-ledger-v1", "dates": dates, "signals": signals,
-            "books": [(s, name, b.capital, b.account, b.policy, b.omit_entries)
+            "books": [(s, name, b.capital, b.account, b.policy, b.omit_entries, b.open_time)
                       for s, group in books.items() for name, b in group.items()]})
         self.digests = []
 
@@ -623,7 +633,8 @@ def replay_costs(dates, signals, daily, minutes, *, slippages=(.0025, .005, .01)
         if len(keys) not in (1, 3, 6) or len(set(keys)) != len(keys):
             raise ValueError("invalid winner omission count")
         omitted[cost, name] = keys
-    books = {s: {name: _Book(name, capital, s, policies.get(name), omitted.get((s, name), ()))
+    open_time = getattr(daily, "open_time", "09:26")
+    books = {s: {name: _Book(name, capital, s, policies.get(name), omitted.get((s, name), ()), open_time)
                  for name in names} for s in slippages}
     active_weapons = {w for name in names for w in _STRATEGIES.get(name, (name,))}
     picks = defaultdict(lambda: defaultdict(list))
@@ -687,6 +698,7 @@ def audit_book(report):
     This checks ledger timing, not the upstream availability of signal features.
     Unfilled and pending instructions never transfer shares or cash.
     """
+    from server.engine.selection_study import CONFIRM_OPEN
     failed = {"cash": False, "positions": False, "causality": False}
     try:
         if report["equity"] is None or not report["equity_curve"]:
@@ -695,6 +707,8 @@ def audit_book(report):
         cash = positions = timing = True
         held, pending, fills = {}, {}, defaultdict(list)
         brake = report.get("loss_brake_policy")
+        opening_time = report.get("open_time", "09:26")
+        timing &= opening_time in ("09:26", "09:30")
         sized = defaultdict(list)
         curve = report["equity_curve"]
         days = [row["date"] for row in curve]
@@ -702,15 +716,15 @@ def audit_book(report):
         for o in report["orders"]:
             side, code, status = o["side"], o["code"], o["status"]
             day, hhmm = o["decision_at"].split()
-            timing &= day in days and hhmm in ("09:26", *_GRID)
+            timing &= day in days and hhmm in (opening_time, *_GRID)
             if side == "BUY":
                 timing &= (o.get("signal_date") or "") < day
                 if "loss_brake" in o or (brake and "budget" in o):
                     if not brake or not brake["loss_brake"] or "loss_brake" not in o:
                         return failed
                     sized[day].append(o)
-                if o["weapon"] == "CT_CONFIRM" and o.get("reserved_at"):
-                    timing &= o["reserved_at"] == day + " 09:26" and hhmm == "09:31"
+                if o["weapon"] in CONFIRM_OPEN and o.get("reserved_at"):
+                    timing &= o["reserved_at"] == day + " " + opening_time and hhmm == "09:31"
                     timing &= (_positive(o["previous_close"]) and _positive(o["pre_close"])
                                and abs(o["previous_close"] - o["pre_close"]) <= .005)
                     if "confirmation_price" in o:
@@ -721,15 +735,15 @@ def audit_book(report):
                         timing &= status == "UNFILLED" and o.get("reason") in {
                             "MISSING_0931", "INVALID_PRICE", "MISSING_LIMITS", "MISSING_VOLUME"}
                 else:
-                    timing &= hhmm == "09:26" and not o.get("reserved_at")
-                    timing &= o["weapon"] != "CT_CONFIRM" or status == "UNFILLED"
+                    timing &= hhmm == opening_time and not o.get("reserved_at")
+                    timing &= o["weapon"] not in CONFIRM_OPEN or status == "UNFILLED"
             elif side != "SELL":
                 return failed
             if status == "MODELED_FILL":
                 fills[o["fill_at"][:10]].append(o)
                 timing &= o["fill_at"] > o["decision_at"] and o["fill_at"][11:] in _GRID
                 if side == "BUY":
-                    timing &= o["fill_at"] == day + (" 09:32" if o["weapon"] == "CT_CONFIRM" else " 09:31")
+                    timing &= o["fill_at"] == day + (" 09:32" if o["weapon"] in CONFIRM_OPEN else " 09:31")
             elif "fill_at" in o or "fee" in o or "cash_after" in o:
                 return failed
             elif status == "PENDING" and side == "SELL" and code not in pending:
@@ -742,7 +756,7 @@ def audit_book(report):
         prior_equity = prior_peak = balance
         total_income = 0.
         for row in curve:
-            # Rebuild 09:26 reservations before any of today's exits or dividend credits.
+            # Rebuild opening reservations before any of today's exits or dividend credits.
             if row["date"] in sized:
                 from server.engine.selection_study import budget_fraction, entry_policy
                 available = balance
@@ -798,7 +812,7 @@ def audit_book(report):
                 positions &= qty > 0 and order["minute_volume"] >= 10 * qty
                 if not sell:
                     sector = order["industry"]
-                    if order["weapon"] == "CT_CONFIRM":
+                    if order["weapon"] in CONFIRM_OPEN:
                         positions &= not prior and not held
                     cash &= value + fee <= order["budget"]
                     positions &= code not in held and len(held) < 2
