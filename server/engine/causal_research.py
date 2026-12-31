@@ -50,6 +50,7 @@ class Daily:
         result = {k: float(data[k][i, j]) for k in ("open", "pre_close", "close", "high", "low",
                                                       "amount", "volume") if k in data}
         result["suspended"] = bool(data["suspended"][i, j])
+        result["excluded"] = bool(data["excluded"][i, j])
         excluded = bool(data["excluded"][i, j])
         # SSE/SZSE 2026 trading rules, effective 6 July. Regular main-board
         # stocks and risk-warning stocks now have the same 10% band. For an
@@ -111,6 +112,7 @@ def build_signals(frame, sessions, sectors, shares, start, last_signal):
               & ~data["suspended"])
     valid = ~data["excluded"] & prices
     data["regular_history"] = valid
+    data["price_history"] = prices
     # A new listing must have five prior sessions before using normal price limits.
     regular = valid & (valid.cumsum(axis=0) > 5)
     zt = regular & (np.rint(close * 100) == np.floor(pre * (1 + band) * 100 + .5000001))

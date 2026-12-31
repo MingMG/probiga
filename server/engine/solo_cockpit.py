@@ -132,17 +132,26 @@ def _review_status(folder, digest, cutoff):
         return "BLOCKED"
 
 
-def _report_rows(rows):
+def _report_rows(rows, expanded=False):
     from server.engine.causal_replay import _STRATEGIES
+    allowed = set(_STRATEGIES)
+    if expanded:
+        from server.engine.selection_study import policies
+        allowed.update(policies())
 
     result, seen = [], set()
     for source in rows:
         key = (source["strategy"], source["cost_bps"])
-        if (key[0] not in _STRATEGIES or type(key[1]) is not int or key[1] not in (25, 50, 100)
+        if (key[0] not in allowed or type(key[1]) is not int or key[1] not in (25, 50, 100)
                 or key in seen):
             raise ValueError("unknown scenario")
         seen.add(key)
         row = dict(strategy=key[0], cost_bps=key[1])
+        if expanded:
+            n, total = source["eligible_days"], source["decision_days"]
+            if type(n) is not int or type(total) is not int or not 0 <= n <= total <= 366:
+                raise ValueError("invalid coverage days")
+            row.update(eligible_days=n, decision_days=total)
         for k in ("trades", "open_positions", "missing"):
             if type(source[k]) is not int or source[k] < 0:
                 raise ValueError("invalid count")
@@ -153,7 +162,7 @@ def _report_rows(rows):
                 raise ValueError("invalid metric")
             row[k] = None if row["missing"] or not row["trades"] else n
         result.append(row)
-    if len(seen) != len(_STRATEGIES) * 3:
+    if len(seen) != len(allowed) * 3:
         raise ValueError("incomplete scenario grid")
     return result
 
@@ -190,12 +199,13 @@ def _replay_scorecard(engine, requested_date=None):
         checks = {k: report["checks"][k] for k in ("cash", "positions", "causality", "coverage", "out_of_sample")}
         if any(type(v) is not bool for v in checks.values()):
             raise ValueError("bad checks")
+        expanded = "history_from" in request
         card = dict(status="COMPLETE", mode="HISTORICAL_REPLAY", checks=checks, funding_eligible=False,
                     performance_conclusion="UNKNOWN", real_order_authority=False,
                     period=f"{dates[0]} ~ {dates[-1]}", trading_days=len(dates),
-                    summary=_report_rows(report["summary"]), review_status=_review_status(folder, job.result_ref, cutoff))
+                    summary=_report_rows(report["summary"], expanded), review_status=_review_status(folder, job.result_ref, cutoff))
         if len(dates) > 40:
-            card.update(recent_summary=_report_rows(report["recent_summary"]), recent_period=f"{dates[-40]} ~ {dates[-1]}")
+            card.update(recent_summary=_report_rows(report["recent_summary"], expanded), recent_period=f"{dates[-40]} ~ {dates[-1]}")
         return card
     except _REPORT_ERRORS + (SQLAlchemyError,) as exc:
         _LOG.warning("replay scorecard unavailable (%s)", type(exc).__name__)

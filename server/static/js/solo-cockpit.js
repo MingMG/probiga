@@ -904,7 +904,7 @@
 
     function renderBacktestCardHtml(bt) {
         var heading = '<section id="sc2yBacktestCard" style="background:white;border:1px solid #e2e8f0;border-radius:12px;padding:16px;margin-bottom:14px;font-size:13px;line-height:1.8">' +
-            '<h3 style="margin:0;font-size:16px">5 万元历史回放 · W1–W4 与研究组合</h3>' +
+            '<h3 style="margin:0;font-size:16px">5 万元历史回放 · 选股与组合研究</h3>' +
             '<div>研究策略与线上 Plan B 分开核算。以下数据仅用于诊断，不代表实盘收益或资金授权。</div>';
         if (!bt || bt.status !== 'COMPLETE' || !bt.summary) {
             return heading + (bt && bt.status === 'NOT_STARTED' ? '截至所选日期暂无已完成报告。' : '报告不可用或校验失败，收益与风险未知。') + '</section>';
@@ -920,6 +920,7 @@
                 rows.slice().sort(function (a, b) { return b.cost_bps - a.cost_bps; }).map(function (row) {
                     var unknown = row.missing || !row.trades || row.return_pct == null || row.max_drawdown_pct == null;
                     var note = row.missing ? '缺证 · 未知' : !row.trades ? '无成交 · 未知' : unknown ? '未知' : '仅限该样本';
+                    if (row.decision_days != null) note += ' · 合格日 ' + row.eligible_days + '/' + row.decision_days;
                     return '<tr><td>' + esc(row.strategy) + '</td><td>' + fmtNum(row.cost_bps / 100) + '%</td><td>' + esc(row.trades) +
                         '</td><td>' + (unknown ? '—' : fmtPct(row.return_pct)) + '</td><td>' + (unknown ? '—' : fmtNum(row.max_drawdown_pct) + '%') +
                         '</td><td>' + esc(row.open_positions) + '</td><td>' + esc(row.missing) + '</td><td>' + note + '</td></tr>';
@@ -929,6 +930,8 @@
             (failed.length ? badge('全区间未通过 · ' + failed.map(function (key) { return labels[key]; }).join('、'), 'danger') : '') +
             '<div>稳定性与风险结论未知。Codex × Gemini CLI 交叉审查' + esc(review[bt.review_status] || '状态未知') + '，审查完成不代表策略通过。</div>' +
             '<div style="color:#475569">每组初始 5 万元，最多两只。滑点按买卖合计，另计税费。近 40 日重新起算，与全区间重叠，不可拼接或充当样本外验证。</div>' +
+            (bt.summary.some(function (r) {return r.strategy === 'G_TREND';}) ?
+                '<div>G_TREND 为低波趋势，JOINT 沿用选股并按风险限仓，C_PULLBACK 为缩量回踩，C_REPAIR 为市场修复。名称以 _R 结尾的方案与 V3 组均为选股研究变体。合格日只说明有合格输入的股票。</div>' : '') +
             table('全区间 · ' + bt.trading_days + ' 个交易日', bt.period, bt.summary) +
             table('近 40 个交易日 · 独立账户', bt.recent_period, bt.recent_summary) + '</section>';
     }
