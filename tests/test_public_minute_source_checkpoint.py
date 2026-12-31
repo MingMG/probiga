@@ -33,7 +33,7 @@ def harness(monkeypatch, tmp_path):
     monkeypatch.setattr(collector, "_publish_flow_stage", publish)
     monkeypatch.setattr(collector, "_drop_flow_stage", lambda *args: None)
     @contextmanager
-    def fetch(codes, fetcher):
+    def fetch(codes, fetcher, workers):
         state["fetched"].append(list(codes))
         def responses():
             for index, (code, market) in enumerate(codes):

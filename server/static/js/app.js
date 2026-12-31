@@ -12275,8 +12275,14 @@
             }
             var src = res.mode_label || '';
             if (res.live_error) src += ' · 实时源回落';
-            var dataTime = res.data_time || res.snapshot_at || res.date || '-';
-            var info = '数据时间：' + dataTime + (src ? ' · 数据模式：' + src : '') + ' · 共 ' + res.total + ' 条';
+            var warning = res.flow_status === 'stale' || res.flow_status === 'unknown' || res.mode === 'intraday_fallback';
+            var dataTime = res.data_time || res.snapshot_at;
+            var info = dataTime ? '资金流截至 ' + dataTime : '接收于 ' + (res.received_at || '-');
+            if (src) info += ' · ' + src;
+            if (res.delay_trading_minutes != null) info += ' · 延迟 ' + res.delay_trading_minutes + ' 个交易分钟';
+            if (warning) info += ' · 仅供回看，请勿据此交易';
+            info = escHtml(info + ' · 共 ' + res.total + ' 条');
+            if (warning) info = '<strong style="color:#b45309" role="status">' + info + '</strong>';
             var toolbar = '<div class="search-bar paged-table-toolbar">';
             toolbar += '<select id="capSort2"><option value="desc"' + (s === 'desc' ? ' selected' : '') + '>净流入↓</option><option value="asc"' + (s === 'asc' ? ' selected' : '') + '>净流入↑</option></select>';
             toolbar += '<select id="capTop2"><option value="100"' + (t === '100' ? ' selected' : '') + '>前100</option><option value="500"' + (t === '500' ? ' selected' : '') + '>前500</option><option value="0"' + (t === '0' ? ' selected' : '') + '>全部</option></select>';
