@@ -1,6 +1,7 @@
 import importlib
 import json
 import sys
+from datetime import datetime
 from collections import Counter
 from contextlib import contextmanager
 from unittest.mock import patch
@@ -286,6 +287,53 @@ def test_saved_short_directory_requires_matching_dated_proof_and_independent_ran
         members.validate_collection(dict(result, source_trade_date="2027-01-04"))
     with pytest.raises(RuntimeError, match="independent ranking"):
         members.validate_collection(dict(result, source_proofs=result["source_proofs"][1:]))
+
+
+@pytest.mark.parametrize("case", ["live", "short", "bad_quote", "wrong_day", "without_price", "quoted_extra",
+                                  "reverse_changed", "header_rank_short"])
+def test_native_complete_live_members_and_unquoted_identity(member_db, monkeypatch, case):
+    class Clock(datetime):
+        @classmethod
+        def now(cls):
+            return cls(2026, 12, 31, 21)
+    monkeypatch.setattr(members, "datetime", Clock)
+    monkeypatch.setattr(members, "get_kline_engine", lambda: member_db)
+    with member_db.begin() as c:
+        c.execute(text("CREATE TABLE sm_stock_kline (stock_code TEXT,trade_date TEXT,k_type INT,adjust_type INT,"
+                       "quality_status TEXT,permission_status TEXT,pre_close REAL,open REAL,high REAL,low REAL,close REAL)"))
+        c.execute(text("INSERT INTO sm_stock_kline VALUES ('002371','2026-12-31',1,0,'VERIFIED','SUPPORTED',"
+                       "507.68,502,522.33,495.80,518.60)"))
+    def rank(url):
+        order = url.split("/")[-1][0]
+        first = {"5":"002371", "55":"北方华创", "6":"507.68", "7":"502.00", "8":"522.33",
+                 "9":"495.80", "10":"517" if case == "bad_quote" else "518.60"}
+        second = {"5":"301700", "55":"季丰电子", "6":"", "7":"", "8":"", "9":"", "10":""}
+        if case == "quoted_extra":
+            second["8"] = "9"
+        if order == "a" and case == "reverse_changed":
+            second["5"] = "301701"
+        items = [first] if case == "header_rank_short" else [first,second]
+        return f"quotebridge_v2_blockrank_885897_8_{order}15(" + json.dumps(
+            {"block":{"subcodeCount":2}, "items":items}) + ");"
+    html = "<title>中芯国际概念(885897) 最新动态_F10_同花顺金融服务网</title>概念股数量：2家"
+    if case in {"short","reverse_changed","quoted_extra"}:
+        html = _dated_members("885897",2,["002371"],"2026-12-31")
+    if case == "without_price":
+        with member_db.begin() as c:
+            c.execute(text("DELETE FROM sm_stock_kline"))
+    def collect():
+        return members.collect_members("885897", as_of="2026-12-30" if case=="wrong_day" else "2026-12-31",
+                                       fetch=rank, directory_fetch=lambda _:html)
+    if case not in {"live","short"}:
+        with pytest.raises(RuntimeError, match="THS "):
+            collect()
+        return
+    result = collect()
+    members.validate_collection(result)
+    assert result["members"][-1] == {"stock_code":"301700", "short_name":"季丰电子"}
+    assert members.publish_members(member_db, result, concept_code="300007") == 2
+    with pytest.raises(RuntimeError, match="independent native ranking"):
+        members.validate_collection(dict(result, source_proofs=result["source_proofs"][:-1]))
 
 
 @pytest.mark.parametrize("index,expected,duplicated", [

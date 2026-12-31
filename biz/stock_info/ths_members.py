@@ -8,6 +8,7 @@ import sys
 import re
 import time
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 import pandas as pd
@@ -19,6 +20,7 @@ from biz.stock_info.ths_catalog import PublicReader, INDEX_PATTERN, _valid_text,
 from server.common.mysql_lock import mysql_named_lock
 from server.common.authoritative_market_clock import authoritative_closed_trade_date
 from server.common.acquisition_shards import AcquisitionShards
+from server.common.kline_data import get_kline_engine
 
 
 def _source_inventory(records, expected: int, *, source: str):
@@ -39,7 +41,7 @@ def _source_inventory(records, expected: int, *, source: str):
     return rows, {**proof, "raw_inventory_sha256": result_hash(proof)}
 
 
-def parse_rank_page(content: str, index_code: str, order: str, limit: int):
+def parse_rank_page(content: str, index_code: str, order: str, limit: int, *, prices=None):
     callback = f"quotebridge_v2_blockrank_{index_code}_8_{order}{limit}"
     match = re.fullmatch(re.escape(callback) + r"\((\{.*\})\);?\s*", content.strip(), re.S)
     if match is None:
@@ -57,18 +59,24 @@ def parse_rank_page(content: str, index_code: str, order: str, limit: int):
             raise RuntimeError(f"THS native member row invalid: {index_code}")
         code, name = str(item.get("5") or ""), str(item.get("55") or "").strip()
         records.append((code, name))
+        if prices is not None:
+            prices[code] = [item.get(key) for key in ("6", "7", "8", "9", "10")]
     rows, proof = _source_inventory(records, total, source=f"native_rank:{index_code}:8:{order}{limit}")
     return total, rows, proof
 
 
-def parse_full_members(content: str, index_code: str, *, as_of: str):
+def parse_full_members(content: str, index_code: str, *, as_of: str, allow_header=False):
     """Read the native dated directory, including members without quotes."""
     soup = BeautifulSoup(content, "html.parser")
     title = soup.title.get_text() if soup.title else ""
     native_title = re.fullmatch(r"(.+)\((88\d{4})\) 最新动态_F10_同花顺金融服务网", title)
     total = re.search(r"概念股数量[：:]\s*(\d+)家", soup.get_text(" ", strip=True))
     embedded = re.findall(r'''<div\b[^>]*\bid=['"]concept_data['"][^>]*>(.*?)</div>''', content, re.S)
-    if not native_title or native_title.group(2) != index_code or total is None or len(embedded) != 1:
+    if not native_title or native_title.group(2) != index_code or total is None:
+        raise RuntimeError(f"THS native full member identity differs: {index_code}")
+    if allow_header and "concept_data" not in content and 0 < int(total.group(1)) <= 3000:
+        return int(total.group(1)), None, None
+    if len(embedded) != 1:
         raise RuntimeError(f"THS native full member identity differs: {index_code}")
     result = json.loads(embedded[0]).get("result")
     if not isinstance(result, dict) or result.get("report") != as_of:
@@ -87,36 +95,80 @@ def parse_full_members(content: str, index_code: str, *, as_of: str):
     return expected, rows, proof
 
 
+def _confirm_live_close(prices, as_of):
+    """An undated live ranking needs the current closed session's exact price vector."""
+    with get_kline_engine().connect() as conn:
+        rows = conn.execute(text(
+            "SELECT /*+ MAX_EXECUTION_TIME(4000) */ stock_code,pre_close,open,high,low,close "
+            "FROM sm_stock_kline WHERE k_type=1 AND adjust_type=0 AND trade_date=:day "
+            "AND quality_status IN ('VERIFIED','SOURCE_VERIFIED','QMT_ATTESTED') "
+            "AND permission_status='SUPPORTED' AND stock_code IN :codes"
+        ).bindparams(bindparam("codes", expanding=True)), {"day": as_of, "codes": sorted(prices)}).all()
+    try:
+        supplied = {code: tuple(Decimal(str(value)) for value in fields) for code, fields in prices.items()
+                    if fields[1:] != [""] * 4}
+    except InvalidOperation as exc:
+        raise RuntimeError("THS incomplete quote in native live ranking") from exc
+    if (not supplied or len(rows) != len(supplied)
+            or supplied != {row[0]: tuple(Decimal(str(v)) for v in row[1:]) for row in rows}):
+        raise RuntimeError("THS native ranking date lacks exact official daily prices")
+
+
 def collect_members(index_code: str, *, as_of: str, fetch=None, directory_fetch=None) -> dict[str, Any]:
     if not INDEX_PATTERN.fullmatch(index_code):
         raise ValueError("THS member index must be one native six-digit index")
     directory_url = f"https://basic.10jqka.com.cn/48/{index_code}/"
     directory = None
     if directory_fetch is not None:
-        directory = parse_full_members(directory_fetch(directory_url), index_code, as_of=as_of)
+        content = directory_fetch(directory_url)
+        directory = parse_full_members(content, index_code, as_of=as_of, allow_header=True)
         total, full, proof = directory
-        if proof["raw_record_count"] == total and not proof["duplicate_record_count"]:
+        if proof and proof["raw_record_count"] == total and not proof["duplicate_record_count"]:
             return _collection(index_code, as_of, total, full, proof, [proof])
     fetch = fetch or PublicReader()
-    def page(order, limit):
+    prices = {}
+    def page(order, limit, *, capture=False):
         url = f"https://d.10jqka.com.cn/v2/blockrank/{index_code}/8/{order}{limit}.js"
-        return parse_rank_page(fetch(url), index_code, order, limit)
-    expected, initial, primary = page("d", 15)
-    if directory is not None and directory[0] != expected:
-        raise RuntimeError(f"THS native member totals disagree: {index_code}")
-    rows = initial
-    if expected > 15:
-        pages = [("d", min(3000, ((expected + 14) // 15) * 15))]
-        rows = {}
-        for order, limit in pages:
-            total, received, primary = page(order, limit)
-            if total != expected:
-                raise RuntimeError(f"THS native member total changed: {index_code}")
-            for code, row in received.items():
-                if code in rows and rows[code] != row:
-                    raise RuntimeError(f"THS native member changed across pages: {index_code}:{code}")
-                rows[code] = row
+        if capture:
+            prices.clear()
+        return parse_rank_page(fetch(url), index_code, order, limit, prices=prices if capture else None)
+    if directory is None:
+        expected, rows, primary = page("d", 15, capture=True)
+    else:
+        expected = directory[0]
+    if directory is not None or expected > 15:
+        total, rows, primary = page("d", min(3000, ((expected + 14) // 15) * 15), capture=True)
+        if total != expected:
+            raise RuntimeError(f"THS native member total changed: {index_code}")
     proofs = [primary]
+    if directory is not None and directory[1] is None and len(rows) != expected:
+        raise RuntimeError(f"THS undated ranking incomplete: {index_code}")
+    if directory is not None and len(rows) == expected:
+        now = datetime.now()
+        if now.date().isoformat() != as_of or now.hour < 15:
+            raise RuntimeError("THS undated ranking is not historical evidence")
+        full = directory[1]
+        unquoted = {code for code, values in prices.items() if values[1:] == [""] * 4}
+        if full is None:
+            _confirm_live_close(prices, as_of)
+        elif (full and not directory[2]["duplicate_record_count"] and set(full) < set(rows)
+              and set(rows) - set(full) <= unquoted):
+            proofs.append(directory[2])
+        else:
+            raise RuntimeError(f"THS native member unique inventories disagree: {index_code}")
+        if unquoted:
+            limit = min(3000, ((expected + 14) // 15) * 15)
+            total, alternate, proof = page("a", limit)
+            if total != expected or alternate != rows:
+                raise RuntimeError(f"THS native unquoted member identities differ: {index_code}")
+            proofs.append(proof)
+        evidence = {"trade_date": as_of, "header_total": expected, "index_code": index_code,
+                    "directory_sha256": hashlib.sha256(content.encode("utf8", "surrogatepass")).hexdigest(),
+                    "prices": prices, "header_only": full is None, "unquoted": sorted(unquoted)}
+        primary["rank_evidence"] = evidence
+        primary.pop("raw_inventory_sha256")
+        primary["raw_inventory_sha256"] = result_hash(primary)
+        return _collection(index_code, as_of, expected, rows, primary, proofs)
     if directory is not None or primary["raw_record_count"] < expected or primary["duplicate_record_count"]:
         # The native quote ranking excludes members without quotations and
         # caps large lists. The provider's dated F10 directory covers these
@@ -230,6 +282,20 @@ def validate_collection(collection):
         if not isinstance(records, list):
             raise RuntimeError("THS raw member inventory missing")
         rows, observed = _source_inventory(records, proof["expected_raw_record_count"], source=proof["source"])
+        if "rank_evidence" in proof:
+            evidence = proof["rank_evidence"]
+            if (evidence["trade_date"] != collection["source_trade_date"] or evidence["index_code"] != index
+                    or evidence["header_total"] != len(rows) or len(rows) != proof["expected_raw_record_count"]
+                    or not source.startswith(f"native_rank:{index}:8:d")
+                    or not re.fullmatch(r"[a-f0-9]{64}", evidence["directory_sha256"])
+                    or type(evidence["header_only"]) is not bool
+                    or any(not isinstance(v,list) or len(v) != 5 for v in evidence["prices"].values())
+                    or set(evidence["prices"]) != set(rows)
+                    or sorted(k for k,v in evidence["prices"].items() if v[1:] == [""]*4) != evidence["unquoted"]):
+                raise RuntimeError("THS member ranking evidence differs")
+            observed.pop("raw_inventory_sha256")
+            observed["rank_evidence"] = evidence
+            observed["raw_inventory_sha256"] = result_hash(observed)
         if observed != proof:
             raise RuntimeError("THS raw member inventory proof differs")
         verified.append((proof, rows))
@@ -238,6 +304,17 @@ def validate_collection(collection):
     if primary is None:
         raise RuntimeError("THS complete raw member inventory missing")
     proof, rows = primary
+    if evidence := proof.get("rank_evidence"):
+        if evidence["unquoted"] and not any(p["source"].startswith(f"native_rank:{index}:8:a")
+                                            and r == rows for p,r in verified):
+            raise RuntimeError("THS unquoted members lack an independent native ranking")
+        observed = datetime.fromisoformat(str(collection["observed_at"]))
+        if observed.date().isoformat() != evidence["trade_date"] or observed.hour < 15:
+            raise RuntimeError("THS native ranking observed outside its closed session")
+        if not evidence["header_only"] and not any(
+                p["source"] == directory and not p["duplicate_record_count"] and r and set(r) < set(rows)
+                and set(rows) - set(r) <= set(evidence["unquoted"]) for p,r in verified):
+            raise RuntimeError("THS unquoted members lack a dated directory")
     if proof["raw_record_count"] < proof["expected_raw_record_count"]:
         if (not rows or proof["source"] != directory
                 or not any(p["source"].startswith("native_rank:") and set(r) == set(rows)
