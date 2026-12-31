@@ -916,13 +916,20 @@
             if (!rows || !rows.length) return '';
             return '<details style="margin-top:8px"><summary style="cursor:pointer;font-weight:600">' + esc(title) + ' · ' + esc(period) +
                 '</summary><div style="overflow-x:auto"><table class="sc-table" style="width:100%;text-align:right;white-space:nowrap">' +
-                '<thead><tr><th>研究策略</th><th>往返滑点</th><th>交易笔数</th><th>区间收益</th><th>最大回撤</th><th>期末持仓</th><th>缺失记录</th><th>证据范围</th></tr></thead><tbody>' +
+                '<thead><tr><th>研究策略</th><th>往返滑点</th><th>交易笔数</th><th>区间收益</th><th>最大单笔盈利（元）</th><th>扣除后收益</th><th>最大回撤</th><th>期末持仓</th><th>缺失记录</th><th>证据范围</th></tr></thead><tbody>' +
                 rows.slice().sort(function (a, b) { return b.cost_bps - a.cost_bps; }).map(function (row) {
                     var unknown = row.missing || !row.trades || row.return_pct == null || row.max_drawdown_pct == null;
-                    var note = row.missing ? '缺证 · 未知' : !row.trades ? '无成交 · 未知' : unknown ? '未知' : '仅限该样本';
+                    var hasProfitTest = !unknown && row.open_positions === 0 &&
+                        Number.isFinite(row.best_pnl_cny) && Number.isFinite(row.ex_best_pct);
+                    var note = row.missing ? '缺证 · 未知' : !row.trades ? '无成交 · 未知' : unknown ? '未知' :
+                        row.open_positions ? '仍有持仓 · 反证未知' : !hasProfitTest ? '报告未提供反证' :
+                        row.return_pct > 0 && row.ex_best_pct <= 0 ? '扣除后不再盈利' : '仅限该样本';
                     if (row.decision_days != null) note += ' · 合格日 ' + row.eligible_days + '/' + row.decision_days;
                     return '<tr><td>' + esc(row.strategy) + '</td><td>' + fmtNum(row.cost_bps / 100) + '%</td><td>' + esc(row.trades) +
-                        '</td><td>' + (unknown ? '—' : fmtPct(row.return_pct)) + '</td><td>' + (unknown ? '—' : fmtNum(row.max_drawdown_pct) + '%') +
+                        '</td><td>' + (unknown ? '—' : fmtPct(row.return_pct)) +
+                        '</td><td>' + (hasProfitTest ? fmtNum(row.best_pnl_cny) : '未知') +
+                        '</td><td>' + (hasProfitTest ? fmtPct(row.ex_best_pct) : '未知') +
+                        '</td><td>' + (unknown ? '—' : fmtNum(row.max_drawdown_pct) + '%') +
                         '</td><td>' + esc(row.open_positions) + '</td><td>' + esc(row.missing) + '</td><td>' + note + '</td></tr>';
                 }).join('') + '</tbody></table></div></details>';
         }
@@ -930,8 +937,11 @@
             (failed.length ? badge('全区间未通过 · ' + failed.map(function (key) { return labels[key]; }).join('、'), 'danger') : '') +
             '<div>稳定性与风险结论未知。Codex × Gemini CLI 交叉审查' + esc(review[bt.review_status] || '状态未知') + '，审查完成不代表策略通过。</div>' +
             '<div style="color:#475569">每组初始 5 万元，最多两只。滑点按买卖合计，另计税费。近 40 日重新起算，与全区间重叠，不可拼接或充当样本外验证。</div>' +
+            '<div><strong>单笔盈利反证</strong>　从区间盈亏中扣除盈利最多的一笔，再按初始 5 万元计算收益率，后续仓位保持不变。没有盈利交易时扣除 0 元。缺证、无成交、期末仍有持仓或报告缺少这两项时显示未知。</div>' +
             (bt.summary.some(function (r) {return r.strategy === 'G_TREND';}) ?
                 '<div>G_TREND 为低波趋势，JOINT 沿用选股并按风险限仓，C_PULLBACK 为缩量回踩，C_REPAIR 为市场修复。名称以 _R 结尾的方案与 V3 组均为选股研究变体。合格日只说明有合格输入的股票。</div>' : '') +
+            (bt.summary.some(function (r) {return r.strategy === 'G_REVERT';}) ?
+                '<div>G_REVERT 为均值回归，C_RESILIENT 为弱市抗跌，C_TIGHT 为窄幅收敛，C_FLUSH 为放量长下影，C_TIME 为缩量回踩的短持有对照，MIX_RISK 为多信号分散组合。</div>' : '') +
             table('全区间 · ' + bt.trading_days + ' 个交易日', bt.period, bt.summary) +
             table('近 40 个交易日 · 独立账户', bt.recent_period, bt.recent_summary) + '</section>';
     }

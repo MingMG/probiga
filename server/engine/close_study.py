@@ -5,7 +5,7 @@ from math import isfinite
 
 from server.common.research_execution_math import _execution_fee
 from server.engine.causal_replay import ACCOUNT, _trigger, cash_dividend, entry_quantity
-from server.engine.selection_study import IDEAS, budget_fraction, choose
+from server.engine.selection_study import IDEAS, budget_fraction, choose, entry_policy
 
 
 def daily_study(daily, calendar, start, end, costs):
@@ -22,7 +22,6 @@ def daily_study(daily, calendar, start, end, costs):
 
 
 def _account(daily, dates, mapping, name, cost):
-    policy = IDEAS[name]
     account = {**ACCOUNT, "default_slippage_rate": cost/2}
     cash = peak = equity = 50000.
     dd = 0.
@@ -68,6 +67,7 @@ def _account(daily, dates, mapping, name, cost):
                     else:
                         order["status"] = "SELL_LIMIT_DOWN"
         elif pick:  # a position held overnight cannot free a slot or finance the same opening
+            policy = entry_policy(IDEAS[name], pick)
             code, prev = pick["code"], pick["reference"]
             cap = round(prev*(1+policy["gap"]),2)
             budget = round(cash*budget_fraction(policy, equity, peak),2)

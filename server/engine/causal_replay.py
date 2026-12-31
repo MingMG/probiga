@@ -117,6 +117,8 @@ def _hit_stop(p, price):
 def _trigger(p, age, hhmm, price, avg, upper):
     """Use only data through this bar. Sale cannot occur on the triggering bar."""
     w = p["weapon"]
+    if age == 0 and p.get("policy", {}).get("atr_exit"):
+        return None
     change = round((price / p["entry_price"] - 1) * 100, 8)
     if _hit_stop(p, price):
         return "stop"
@@ -230,8 +232,11 @@ class _Book:
                 else:
                     weight = _WEIGHTS[w] if len(self.weapons) > 1 else .40
                     if self.policy:
-                        from server.engine.selection_study import budget_fraction
-                        weight = budget_fraction(self.policy, self.equity, self.prior_peak)
+                        from server.engine.selection_study import budget_fraction, entry_policy
+                        policy = entry_policy(self.policy, pick)
+                        if policy.get("atr_exit"):
+                            order["atr_fraction"] = pick["atr_fraction"]
+                        weight = budget_fraction(policy, self.equity, self.prior_peak)
                         if weight <= 0:
                             order["reason"] = "DRAWDOWN_PAUSE"
                             continue
@@ -278,7 +283,8 @@ class _Book:
                            "quantity": size, "entry_day_index": index, "peak_pct": 0.,
                            "mark": price, "pending": None}
         if self.policy:
-            self.held[code]["policy"] = self.policy
+            from server.engine.selection_study import entry_policy
+            self.held[code]["policy"] = entry_policy(self.policy, order)
 
     def _exit(self, p, stamp, price, volume, row):
         order, size = p["pending"], p["quantity"]
@@ -377,6 +383,9 @@ class _Book:
                 p["mark"] = row["open"]
                 if not p["pending"] and _hit_stop(p, row["open"]):
                     self._queue_exit(p, day + " 09:26", row["open"], "gap_stop")
+                elif (not p["pending"] and p.get("policy", {}).get("atr_exit")
+                      and row["open"] >= p["entry_price"] * (1+p["policy"]["take"]) - 1e-8):
+                    self._queue_exit(p, day + " 09:26", row["open"], "target")
             else:
                 self._gap(code, day, "MISSING_OPEN", "09:26")
             active[code] = (row, frame(code))

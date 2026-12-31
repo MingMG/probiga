@@ -132,12 +132,19 @@ def _review_status(folder, digest, cutoff):
         return "BLOCKED"
 
 
-def _report_rows(rows, expanded=False):
+def _report_rows(rows, expanded=False, *, policy_snapshot=None):
     from server.engine.causal_replay import _STRATEGIES
     allowed = set(_STRATEGIES)
     if expanded:
         from server.engine.selection_study import policies
-        allowed.update(policies())
+        known = policies()
+        snapshot = known if policy_snapshot is None else policy_snapshot
+        if (not isinstance(snapshot, dict) or not snapshot or not snapshot.keys() <= known.keys()
+                or any(not isinstance(rule, dict) for rule in snapshot.values())):
+            raise ValueError("unknown research policy")
+        # A completed report binds the policy set at execution time. New
+        # hypotheses must not create new required rows in older receipts.
+        allowed.update(snapshot)
 
     result, seen = [], set()
     for source in rows:
@@ -156,11 +163,18 @@ def _report_rows(rows, expanded=False):
             if type(source[k]) is not int or source[k] < 0:
                 raise ValueError("invalid count")
             row[k] = source[k]
-        for k in ("return_pct", "max_drawdown_pct"):
-            n = source[k]
+        for k in ("return_pct", "max_drawdown_pct", "best_pnl_cny", "ex_best_pct"):
+            n = source.get(k) if k in ("best_pnl_cny", "ex_best_pct") else source[k]
             if n is not None and (type(n) not in (int, float) or not math.isfinite(n)):
                 raise ValueError("invalid metric")
             row[k] = None if row["missing"] or not row["trades"] else n
+        best, remainder = row["best_pnl_cny"], row["ex_best_pct"]
+        if (row["open_positions"] or row["return_pct"] is None or row["max_drawdown_pct"] is None
+                or best is None or remainder is None):
+            row["best_pnl_cny"] = row["ex_best_pct"] = None
+        # The two percentage values can each be rounded to six decimal places.
+        elif best < 0 or abs(row["return_pct"] - 100 * best / 50_000 - remainder) > 1.1e-6:
+            raise ValueError("inconsistent profit contribution")
         result.append(row)
     if len(seen) != len(allowed) * 3:
         raise ValueError("incomplete scenario grid")
@@ -200,12 +214,22 @@ def _replay_scorecard(engine, requested_date=None):
         if any(type(v) is not bool for v in checks.values()):
             raise ValueError("bad checks")
         expanded = "history_from" in request
+        snapshot = report.get("policies", {})
+        if not isinstance(snapshot, dict) or bool(snapshot) != expanded:
+            raise ValueError("policy snapshot does not match report type")
+
+        def rows(field):
+            return _report_rows(report[field], expanded, policy_snapshot=snapshot)
+
         card = dict(status="COMPLETE", mode="HISTORICAL_REPLAY", checks=checks, funding_eligible=False,
                     performance_conclusion="UNKNOWN", real_order_authority=False,
                     period=f"{dates[0]} ~ {dates[-1]}", trading_days=len(dates),
-                    summary=_report_rows(report["summary"], expanded), review_status=_review_status(folder, job.result_ref, cutoff))
+                    summary=rows("summary"), review_status=_review_status(folder, job.result_ref, cutoff))
         if len(dates) > 40:
-            card.update(recent_summary=_report_rows(report["recent_summary"], expanded), recent_period=f"{dates[-40]} ~ {dates[-1]}")
+            card.update(recent_summary=rows("recent_summary"), recent_period=f"{dates[-40]} ~ {dates[-1]}")
+        for field in ("first40_summary", "middle40_summary"):
+            if field in report:
+                rows(field)
         return card
     except _REPORT_ERRORS + (SQLAlchemyError,) as exc:
         _LOG.warning("replay scorecard unavailable (%s)", type(exc).__name__)

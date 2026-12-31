@@ -51,6 +51,56 @@ def test_same_signal_risk_sizing_and_trailing_stop():
     assert _trigger(pos,1,"09:31",10.33,None,11) == "trailing_stop"
 
 
+def test_reversion_locks_signal_volatility_and_cannot_sell_same_day():
+    from tests.test_causal_replay import change
+    from server.engine.selection_study import entry_policy
+    daily, bars = data(DAYS)
+    pick = dict(signal(weapon="G_REVERT"), atr_fraction=.03)
+    change(bars, DAYS[0], {"09:32": 9.3})
+    change(bars, DAYS[1], {"09:32": 10.56, "09:33": 10.55})
+    rule = entry_policy(IDEAS["G_REVERT"], pick)
+    assert (rule["stop"], rule["take"]) == pytest.approx((.036,.055))
+    assert budget_fraction(rule, 50000, 50000) == pytest.approx(.01/.046)
+    assert IDEAS["G_REVERT"]["stop"] == .055
+    result = replay_costs(DAYS, [pick], daily, bars, slippages=(.005,), policies=IDEAS)[.005]
+    book = result["G_REVERT"]
+    assert all(audit_book(book).values())
+    trade, = book["trades"]
+    assert trade["quantity"] == 1000
+    assert trade["decision_at"] == DAYS[1]+" 09:32"
+    assert trade["exit_at"] == DAYS[1]+" 09:33" and trade["exit_reason"] == "target"
+    assert job.contribution(book) == dict(ex_best_pct=0, best_pnl_cny=trade["pnl"])
+    daily[A, DAYS[1]]["open"] = 10.6
+    result = replay_costs(DAYS, [pick], daily, bars, slippages=(.005,), policies=IDEAS)[.005]
+    trade, = result["G_REVERT"]["trades"]
+    assert trade["decision_at"] == DAYS[1]+" 09:26" and trade["exit_at"] == DAYS[1]+" 09:31"
+    assert trade["exit_price"] == 10.
+    with pytest.raises(ValueError):
+        entry_policy(IDEAS["G_REVERT"], dict(atr_fraction=float("nan")))
+
+
+def test_mix_does_not_reorder_using_entry_day_close():
+    daily, dates = example()
+    d = daily.data
+    d["amount"][-2] = 1.5e8
+    def signals():
+        return choose(daily, dates, dates[-1], dates[-2], opening_filter=True)[0]
+    original = signals()
+    assert {x["weapon"] for x in original} >= {"MIX_RISK","C_TIGHT"}
+    for k in ("close","high","amount","low"):
+        d[k][-1] *= 2
+    assert signals() == original
+
+
+def test_remove_one_net_winner_only_with_complete_book():
+    book = dict(trades=[dict(pnl=x) for x in (600., 600., -700.)],
+                missing=[], return_pct=1., checks={"cash": True})
+    assert job.contribution(book) == dict(ex_best_pct=-.2, best_pnl_cny=600)
+    for issue in (dict(missing=["gap"]), dict(holding={"code":A}), dict(trades=[]),
+                  dict(open_positions=[A]), dict(checks={"cash":False})):
+        assert job.contribution(book | issue) == dict(ex_best_pct=None, best_pnl_cny=None)
+
+
 def test_close_order_does_not_use_future_high_or_reuse_proceeds():
     daily, _ = data(DAYS)
     d0, d1, d2, d3 = DAYS
@@ -106,7 +156,7 @@ def test_expanded_job_with_no_picks_roundtrips(tmp_path, monkeypatch):
     job.run(None,tmp_path,req)
     result=job.json.loads((tmp_path/"replay.json").read_bytes())
     assert len(result["summary"])==3*len(reviewer.STUDY_NAMES)
-    assert len(result["close_summary"]["2024"])==12
+    assert len(result["close_summary"]["2024"])==3*len(IDEAS)
     assert solo_cockpit._report_rows(result["summary"],True)
     ev=reviewer._freeze(result)
     for k in ("first40_summary","middle40_summary","recent_summary"):
