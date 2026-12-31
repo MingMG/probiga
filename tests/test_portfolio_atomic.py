@@ -161,3 +161,13 @@ def test_same_day_manual_snapshot_protects_against_historical_import(db):
     raw = HEADER + FILL.replace("20261012", date.today().isoformat()).replace("09:52:01", "00:00:01")
     assert statement(raw)["history_only"] == 1
     assert trade(1)["shares"] == 400
+
+
+def test_same_second_as_snapshot_requires_reconciliation(db):
+    save(300)
+    with db.begin() as conn:
+        conn.exec_driver_sql("UPDATE st_portfolio_trans_log SET created_at='2026-10-12 09:52:01'")
+    result = statement(HEADER + FILL)
+    assert result["status"] == "error" and "同一秒" in result["error"]
+    assert not api._read_sql("SELECT * FROM st_trade_flow")
+    assert trade(1)["shares"] == 400
