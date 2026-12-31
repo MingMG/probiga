@@ -33,6 +33,20 @@ RULE = dict(schema="probiga.research-selection-rule.v1", holding_days=5, stop_lo
                      dict(field="amount_ratio_20", ascending=False, weight=1)])
 
 
+def test_warning_stock_cannot_take_a_rank_even_if_its_archive_name_looks_safe():
+    frame, days, codes, _ = _bars()
+    # Move into the confirmed 603389 warning and give it a dominant rank.
+    close = frame.trade_date == days[-1]
+    frame.loc[close & frame.stock_code.eq(codes[0]), "amount"] = 1e11
+    frame.loc[frame.stock_code.eq(codes[0]), "stock_code"] = "603389"
+    codes[0] = "603389"
+    panel = rr._panel(frame, days, codes)
+    assert panel["good"][-1,0] and not panel["allowed"][-1,0]
+    rule = dict(RULE, top_n=1, ranking=[dict(field="amount_ratio_20", ascending=False, weight=1)])
+    picks = rr._daily_rules(panel, len(days)-1, codes, {"example":rule}, {})
+    assert len(picks["example"]) == 1 and picks["example"][0][0] != "603389"
+
+
 def _sleeves():
     return {w: dict(strategy_key=k, parameters=dict(horizon_days=rr.REGISTRY_POLICIES[w]["days"],
                         default_risk_weight=1.),

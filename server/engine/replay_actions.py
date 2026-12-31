@@ -31,6 +31,14 @@ class _Notice:
 # The last amount, where different, is the exchange price adjustment. An
 # ordinary investor receives the declared cash rate, not the diluted rate.
 _PAYMENTS = {
+    "01f747231e6a8ebd334cd49494f626cb66686902689e4302ff4b4c2b07297f03": _Notice(
+        "601398", "2025-12-31", "2026-05-12", "2026-05-13", "2026-05-13", "0.1689",
+        "AN202605061821991182", "https://static.cninfo.com.cn/finalpage/2026-05-07/1225279750.PDF#page=1",
+        title="工商银行:工商银行A股2025年年度分红派息实施公告"),
+    "086fa7b0007a73d065ba540400892e553102b95423d540454d1f2eb4aa31234c": _Notice(
+        "301092", "2025-12-31", "2026-06-22", "2026-06-23", "2026-06-23", "0.26",
+        "AN202606121823512883", "https://static.cninfo.com.cn/finalpage/2026-06-12/1225367780.PDF",
+        "0.2591728"),
     "51733c9ca653945499d139cc9b7faa2f85d9ecafea677569fd85422c41f88b1b": _Notice(
         "000811", "2025-12-31", "2026-06-24", "2026-06-25", "2026-06-25", "0.10",
         "AN202606161823603639", "https://static.cninfo.com.cn/finalpage/2026-06-17/1225373097.PDF#page=1"),
