@@ -61,6 +61,9 @@ _SMOOTH_NAMES = frozenset((
     "SM_RANGE", "SM_DD", "SM_FLOOR", "SM_MARKET", "SM_FIRST", "SM_LOW", "SM_CONFIRM", "SM_SPACE",
     "SM_UNCAP", "SM_LONG", "SM_WEAK", "SM_TRAIL", "SM_15", "SM_TILT", "SM_BRAKE"))
 _SMOOTH_POLICIES = _PULLBACK_POLICIES | _SMOOTH_NAMES
+_COHORT_POLICIES = _SMOOTH_POLICIES | {
+    "NC_" + family + variant for family in ("COIL", "WASH", "RS", "BREAK")
+    for variant in ("", "_PAIR", "_TRAIL", "_HALF", "_GAP")}
 COSTS = (25, 50, 100)
 CHECKS = ("causality", "cash", "positions", "coverage", "out_of_sample")
 GEMINI = "Gemini Neon (Medium)"
@@ -145,12 +148,12 @@ def _freeze(data):
         recorded = data.get("policies")
         if not isinstance(recorded, dict) or recorded.keys() not in (
                 _ARCHIVED_POLICIES, _SINGLE_WINNER_POLICIES, _THREE_WINNER_POLICIES,
-                _HALF_WINNER_POLICIES, _BREADTH_POLICIES, _PULLBACK_POLICIES, _SMOOTH_POLICIES):
+                _HALF_WINNER_POLICIES, _BREADTH_POLICIES, _PULLBACK_POLICIES, _SMOOTH_POLICIES, _COHORT_POLICIES):
             raise ValueError("unknown policy roster")
-        if recorded.keys() == _SMOOTH_POLICIES:
+        if recorded.keys() in (_SMOOTH_POLICIES, _COHORT_POLICIES):
             current = policies()
             if _research_json(recorded) != _research_json({k: current[k] for k in recorded}):
-                raise ValueError("smooth policy snapshot mismatch")
+                raise ValueError("research policy snapshot mismatch")
         expected.update(recorded)
     if _PULLBACK_NAMES <= expected:
         if data.get("half_top3_scope") != "ALL_ELIGIBLE" or not isinstance(data.get("without_half_top3_summary"), list):
@@ -341,7 +344,7 @@ def _half_study(evidence, compact):
         "原账[笔数,收益%,回撤%,ex_best_pct,best_pnl_cny,缺口,余仓]。各半年[笔数,收益%,期初元,前三笔数,三笔合计元,静扣后%]。"
         "两种跳过重算均为[笔数,收益%,回撤%,H1笔数,H1收益%,H2笔数,H2收益%,跨半年持仓,主动跳过,已受阻,缺口未触及,缺口,余仓]，"
         "主动跳过、已受阻和因缺口未触及数合计3或6，未重算为null。50bps和三个40日窗口为[笔数,收益%,回撤%,缺口,余仓]。"
-        "缺口、余仓同时为0时省略（跳过重算除外）。仅传分钟研究，答复cost_bps限50/100，重点100。")}
+        "缺口、余仓同时为0时省略（跳过重算除外）。仅[0]表示无平仓、指标未知、无缺口或余仓。仅传分钟研究，答复cost_bps限50/100，重点100。")}
 
 
 def _compact_study(evidence, historical):
@@ -375,7 +378,7 @@ def _compact_study(evidence, historical):
             values.extend(metrics.get(k) for k in _CONTRIBUTION)
             if item["missing"] or item["open_positions"]:
                 values.extend([item["missing"], item["open_positions"]])
-            slots[index] = values
+            slots[index] = [0] if values == [0, None, None, None, None] else values
         return grouped
 
     for key in ("summary","first40_summary","middle40_summary","recent_summary"):
@@ -392,7 +395,7 @@ def _compact_study(evidence, historical):
                         "close_only收盘决策次开盘条件模拟，仅收盘回撤，无竞价量证据，不可替代分钟结果。"
                         "G_REVERT均值回归，C_RESILIENT弱市抗跌，C_TIGHT窄幅收敛，C_FLUSH放量长下影，"
                         "C_TIME缩量回踩短持有对照，MIX_RISK多信号分散。_R和V3开头仅是变体。"
-                        "所有历史均非实盘或独立样本外。")
+                        "只有[0]表示无平仓、其余指标未知、无缺口或余仓。所有历史均非实盘或独立样本外。")
     if "half_stress_100" in evidence:
         return _half_study(evidence, compact)
     if "stress_100" in evidence or len(compact["summary"]) > len(_SINGLE_WINNER_POLICIES) + len(STRATEGIES):
@@ -543,6 +546,14 @@ def review(source: Path, out: Path, timeout: int = 120):
         rules += PULLBACK_RULES
         if data["policies"].keys() == _SMOOTH_POLICIES:
             rules += SMOOTH_RULES
+        elif data["policies"].keys() == _COHORT_POLICIES:
+            rules += """
+本轮首要检查 NC_COIL 波动收敛、NC_WASH 放量收复、NC_RS 弱市相对强势、NC_BREAK 跳空突破。
+各族原名为单只，_PAIR 每次最多两只，_HALF 单票上限10%，_TRAIL 涨4%后回撤2.5%，_GAP 只接受高开0.5%到2.5%。
+每批事前固定，行业已知且不同，20日收益相关不超过0.6。信号后锁五个交易日，提前离场不解锁。通常止损4%、止盈7%、五日到期，单票预算上限15%。
+逐组检查两半静扣、跳六单重算和回撤。检查利润集中与重算变化，无法仅从汇总断言无替补。跨年代理不等于分钟样本外。"""
+            if data["request"].get("industry_digest"):
+                rules += "扩展选股按中上协行业大类整期公告次日可用建模，实际历史接收时间未知。"
     return _review_rounds(raw, out, timeout, evidence, public, rules)
 
 

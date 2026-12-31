@@ -305,12 +305,13 @@ def test_single_winner_roster_remains_readable():
     assert all("top3_count" not in row for row in evidence["summary"])
 
 
-@pytest.mark.parametrize("size", [45, 61, 81, 93, 108])
+@pytest.mark.parametrize("size", [45, 61, 81, 93, 108, 128])
 def test_full_stress_review_redacts_orders_and_fits_windows(tmp_path, monkeypatch, size):
     monkeypatch.setattr(review, "find_agy_executable", lambda: r"C:\Program Files\AGY\agy.exe")
     halves = size >= 61
     roster = {45:review._THREE_WINNER_POLICIES, 61:review._HALF_WINNER_POLICIES,
-              81:review._BREADTH_POLICIES, 93:review._PULLBACK_POLICIES, 108:review._SMOOTH_POLICIES}[size]
+              81:review._BREADTH_POLICIES, 93:review._PULLBACK_POLICIES, 108:review._SMOOTH_POLICIES,
+              128:review._COHORT_POLICIES}[size]
     snapshot = {n:p for n,p in review.policies().items() if n in roster}
     assert len(snapshot) + len(review.STRATEGIES) == size
     h1, h2 = 40.12346, 43.144214
@@ -348,6 +349,8 @@ def test_full_stress_review_redacts_orders_and_fits_windows(tmp_path, monkeypatc
         # Non-control with a failing static H1 still gets its own full-path counterfactual.
         first = next(r for r in rows if r["strategy"] == "PB_FIRST" and r["cost_bps"] == 100)
         first.update(h1_top3_pnl_cny=21000., h1_ex_top3_pct=round(h1-42, 6))
+    if size == 128:
+        data["request"]["industry_digest"] = "NEVER_SEND"
     if size == 108:
         six = {r["strategy"]: r for r in data["without_half_top3_summary"]}
         six["SM_WEAK"]["max_drawdown_pct"] = 10.000001
@@ -372,7 +375,9 @@ def test_full_stress_review_redacts_orders_and_fits_windows(tmp_path, monkeypatc
         public = task["evidence"]
         assert "NEVER_SEND" not in prompt and "09:32" in task["rules"]
         assert set(task["response_schema"]["properties"]["strategy"]["enum"]) == set(review.STRATEGIES) | roster
-        if size == 108:
+        if size == 128:
+            assert all(n in task["rules"] for n in ("NC_BREAK", "NC_RS", "跳六单", "中上协"))
+        elif size == 108:
             assert all(n in task["rules"] for n in (*review._SMOOTH_NAMES, "CG_SMOOTH", "09:31", "09:32", "MA20"))
             assert public["half_stress_100"]["SM_WEAK"][7:9] == ["PASS", "FAIL"]
             assert public["half_stress_100"]["SM_WEAK"][12][2] == 10.000001
@@ -470,7 +475,7 @@ def test_smooth_rules_must_match_the_registered_variant():
     snapshot["SM_LONG"] = dict(snapshot["SM_LONG"], days=5)
     data.update(request={"history_from": 2025}, policies=snapshot,
                 half_top3_scope="ALL_ELIGIBLE", without_half_top3_summary=[])
-    with pytest.raises(ValueError, match="smooth policy snapshot"):
+    with pytest.raises(ValueError, match="research policy snapshot"):
         review._freeze(data)
 
 

@@ -102,7 +102,49 @@ _MORNING = {
     "SM_BRAKE": dict(_TIME, loss_brake=True),
 }
 
+_COHORTS = ("NC_COIL", "NC_WASH", "NC_RS", "NC_BREAK")
+_BATCH = dict(stop=.04, take=.07, days=5, weight=.20, risk=.0075, risk_buffer=.01,
+              gap=.02, cooldown=5, leaders=1)
+for _family in _COHORTS:
+    IDEAS[_family] = _BATCH
+    _pair = dict(_BATCH, leaders=2)
+    _MORNING[_family + "_PAIR"] = _pair
+    _MORNING[_family + "_HALF"] = dict(_pair, weight=.10)
+    _MORNING[_family + "_TRAIL"] = dict(_pair, take=None, arm=.04, trail=.025)
+    _MORNING[_family + "_GAP"] = dict(_pair, min_gap=.005, gap=.025)
+
 CONFIRM_OPEN = frozenset(k for k,v in _MORNING.items() if v.get("confirm_open"))
+
+
+def _industries(daily, stocks, entry, opening_filter):
+    # A full publication replaces all older membership, including deletions.
+    # Never compare classifications from different taxonomies in a book.
+    if daily.industry_publications:
+        for published, members in reversed(daily.industry_publications):
+            if published < entry:
+                return np.array([members.get(c, "") for c in stocks], object), published
+    elif opening_filter and entry in daily.open_industries:
+        return daily.open_industries[entry], None
+    return np.full(len(stocks), "", object), None
+
+
+def _cohort(mask, score, industries, returns):
+    """Fix the pair before any opening filter, fill, position or omission is known."""
+    indices = np.flatnonzero(mask & np.isfinite(score) & (industries != ""))
+    if not len(indices):
+        return ()
+    ranked = indices[np.argsort(-score[indices], kind="stable")]
+    first = ranked[0]
+    others = ranked[industries[ranked] != industries[first]]
+    if len(others):
+        x = returns[:, first] - returns[:, first].mean()
+        y = returns[:, others]
+        y = y - y.mean(axis=0)
+        denom = np.sqrt((x*x).sum() * (y*y).sum(axis=0))
+        eligible = (denom > 0) & ((x[:, None]*y).sum(axis=0) <= .6 * denom)
+        if eligible.any():
+            return first, others[eligible][0]
+    return (first,)
 
 
 def policies():
@@ -177,6 +219,10 @@ def choose(daily, days, start, last_signal, *, opening_filter, auctions=None):
         # Do not rank a stock on an unadjusted discontinuity.
         eligible &= (abs(c[i-59:i] - pre[i-58:i+1]) <= .005).all(axis=0)
         row = dict(date=entry, signal_date=day)
+        industries, published = _industries(daily, stocks, entry, opening_filter)
+        known = ~np.isin(industries, ("", "其他", "未知"))
+        row["selection_classified"] = int((eligible & known).sum())
+        row["selection_pool"] = int(eligible.sum())
         opening = data.get("auction_open", op)[i+1] if opening_filter else None
         ratio = auctions[entry]["red_open"] if opening_filter and auctions is not None else None
         with np.errstate(divide="ignore", invalid="ignore"):
@@ -273,6 +319,29 @@ def choose(daily, days, start, last_signal, *, opening_filter, auctions=None):
                      "C_STEADY": (steady, mom/volatility),
                      "C_SHAKE": (shake, wick),
                      "C_DIP60": (dip60, mom60/volatility)}
+            # All four independent rankings use data through the signal close only.
+            liquid = base & known & (price <= 40) & (amt >= 2e8) & (span > 0)
+            returns = c[i-19:i+1] / c[i-20:i] - 1
+            slow = returns[:-5].std(axis=0)
+            fast = returns[-5:].std(axis=0)
+            volumes = amount[i-4:i+1]
+            location = (price-lower) / (upper-lower)
+            coil = (liquid & (slow > 0) & (fast < .7*slow) & (location >= .2) & (location <= .5)
+                    & (volumes.std(axis=0) <= .3*volumes.mean(axis=0)) & (price >= op[i]))
+            wash = (liquid & (c[i-1] <= .95*c[i-4]) & (l[i] < l[i-1]) & (pct > 0)
+                    & (price-l[i] >= .65*span) & (multiple >= 1.2))
+            relative = (liquid & (breadth[i] < .35) & (pct >= .01) & (pct < .06)
+                        & (price >= h[i]-.2*span) & (amount[i] >= amt))
+            ceiling = h[i-20:i].max(axis=0)
+            breakout = (liquid & (op[i] > ceiling) & (l[i] >= .99*ceiling) & (price > op[i])
+                        & (pct < .08) & (multiple >= 1.5))
+            cohorts = {
+                "NC_COIL": (coil, 1-fast/slow),
+                "NC_WASH": (wash, (price-l[i])/span * np.minimum(multiple, 3)),
+                "NC_RS": (relative, pct/volatility),
+                "NC_BREAK": (breakout, (price/ceiling-1)/volatility),
+            }
+            pairs = {k: _cohort(mask, score, industries, returns) for k,(mask,score) in cohorts.items()}
         ranks["JOINT"] = ranks["G_TREND"]
         ranks["GW_SELECT"], ranks["GW_BALANCE"] = ranks["GW_RANK"], ranks["GW_WICK"]
         for name in ("C_TIME", "CT_TAKE", "CT_HOLD", "CT_SIZE", "CT_UP", "CT_CONFIRM"):
@@ -286,8 +355,14 @@ def choose(daily, days, start, last_signal, *, opening_filter, auctions=None):
         ranks["CT_GUARD"], ranks["CT_PLUS"] = ranks["CT_ATR"], ranks["CT_GREEN"]
         votes = np.zeros(len(stocks))
         for name, policy in rules.items():
-            mask, score = (votes > 0, votes) if name == "MIX_RISK" else ranks[name]
+            family = "_".join(name.split("_")[:2]) if name.startswith("NC_") else None
+            if family:
+                mask, score = cohorts[family]
+            else:
+                mask, score = (votes > 0, votes) if name == "MIX_RISK" else ranks[name]
             ok = eligible.copy()
+            if family:
+                ok &= known
             if not np.isfinite(breadth[i-(1 if name == "C_REPAIR" else 4):i+1]).all():
                 ok[:] = False
             if opening_filter:
@@ -305,10 +380,13 @@ def choose(daily, days, start, last_signal, *, opening_filter, auctions=None):
                     continue
             if i < next_signal.get(name, 0):
                 continue
-            ranked = np.flatnonzero(mask & np.isfinite(score))
-            order = (np.lexsort((-prior_amt[ranked], -score[ranked])) if name == "G_REVERT"
-                     else np.argsort(-score[ranked], kind="stable"))
-            leaders = ranked[order[:1 if name == "G_BOX" else policy.get("leaders", 2)]]
+            if family:
+                leaders = pairs[family][:policy["leaders"]]
+            else:
+                ranked = np.flatnonzero(mask & np.isfinite(score))
+                order = (np.lexsort((-prior_amt[ranked], -score[ranked])) if name == "G_REVERT"
+                         else np.argsort(-score[ranked], kind="stable"))
+                leaders = ranked[order[:1 if name == "G_BOX" else policy.get("leaders", 2)]]
             if name in ("G_REVERT", "C_RESILIENT", "C_TIGHT", "C_FLUSH", "C_TIME"):
                 votes[leaders] += (1., .5)[:len(leaders)]
             for j in leaders[:2 if opening_filter else 1]:
@@ -326,8 +404,11 @@ def choose(daily, days, start, last_signal, *, opening_filter, auctions=None):
                     if ("lag" in policy and opening[j] < price[j]
                             and opening[j]/price[j]-1 < median_gap-policy["lag"]-1e-10):
                         continue
-                picks.append(dict(date=entry, signal_date=day, code=stocks[j], weapon=name, industry="",
+                picks.append(dict(date=entry, signal_date=day, code=stocks[j], weapon=name,
+                                  industry=str(industries[j]) if known[j] else "",
                                   score=float(score[j]), reference=float(price[j])))
+                if published:
+                    picks[-1]["industry_published"] = published
                 if policy.get("atr_exit"):
                     picks[-1]["atr_fraction"] = float(volatility[j])
                 if edge or policy.get("breadth_size"):
@@ -337,6 +418,7 @@ def choose(daily, days, start, last_signal, *, opening_filter, auctions=None):
                 if "cooldown" in policy:
                     # A skipped or rejected buy cannot create another signal.
                     next_signal[name] = i + policy["cooldown"] + 1
-                break
+                if not family:
+                    break
         counts.append(row)
     return picks, counts

@@ -23,6 +23,67 @@ def example():
     return daily, days
 
 
+def test_classification_publication_cutoff_and_whole_vintage_replacement(tmp_path):
+    daily, days = example()
+    path = tmp_path / "industry_evidence.json"
+    doc = dict(schema="probiga.capco-industry.v1", snapshots=[
+        dict(period_end="2025-06-30", published="2025-09-30", members={A:"J66"},
+             received_at="2027-01-01T00:00:01+08:00", sha256="a"*64),
+        dict(period_end="2025-12-31", published=days[-1], members={"000009":"C39"},
+             received_at="2027-01-01T00:00:02+08:00", sha256="b"*64)])
+    def bind():
+        path.write_text(job.json.dumps(doc))
+        digest = job._hash(path.read_bytes())
+        hashes = {}
+        daily.industry_publications = job.industry_publications(tmp_path, digest, hashes)
+        assert hashes == {path.name:digest}
+    def leaders():
+        return [s for s in choose(daily,days,days[-1],days[-2],opening_filter=True)[0]
+                if s["weapon"]=="G_TREND"]
+    daily.open_industries[days[-1]] = np.array(["银行"])
+    assert leaders()[0]["industry"] == "银行"
+    bind()
+    assert leaders()[0]["industry"] == "CAPCO:J66"
+    assert leaders()[0]["industry_published"] == "2025-09-30"
+    doc["snapshots"][1]["published"] = days[-2]
+    bind()
+    assert leaders()[0]["industry"] == ""
+    with pytest.raises(ValueError, match="digest mismatch"):
+        job.industry_publications(tmp_path, "0"*64, {})
+    doc["snapshots"].reverse()
+    with pytest.raises(ValueError, match="chronology"):
+        bind()
+
+
+def test_cohort_respects_prior_industry_and_twenty_return_correlation():
+    from server.engine.selection_study import _cohort
+    x = np.arange(20.)
+    returns = np.column_stack([x, -x, x*2, np.ones(20), -x, -x])
+    mask = np.ones(6, bool)
+    scores = np.arange(6.)[::-1]
+    industry = np.array(["A","A","B","C","","D"])
+    assert _cohort(mask, scores, industry, returns) == (0,5)
+    mask[-1] = False
+    assert _cohort(mask, scores, industry, returns) == (0,)
+
+
+def test_pair_omission_cannot_create_an_opening_substitute():
+    from tests.test_causal_replay import B
+    name = "NC_COIL_PAIR"
+    daily, bars = data(DAYS, (A,B))
+    picks = [signal(code=A, weapon=name, sector="CAPCO:C37"),
+             signal(code=B, weapon=name, sector="CAPCO:J66")]
+    def run(omit=None):
+        book = replay_costs(DAYS,picks,daily,bars,slippages=(.01,),policies={name:policies()[name]},
+                            omit_entries=omit)[.01][name]
+        assert all(audit_book(book).values())
+        return {p["code"] for p in book["open_positions"]}
+    assert run() == {A,B}
+    assert run({(.01,name):(DAYS[0],A,name)}) == {B}
+    picks[1]["industry"] = picks[0]["industry"]
+    assert run() == {A}
+
+
 def test_close_and_morning_are_distinct_information_sets():
     daily, dates = example()
     def picks(opening):
