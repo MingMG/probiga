@@ -31,10 +31,17 @@ from tools.run_codex_web_bridge import (
 
 STRATEGIES = ("W1", "W2", "W3", "W4", "W4_LOCK", "COMBO3", "COMBO4")
 STUDY_NAMES = (*STRATEGIES, *policies())
+_ARCHIVED_POLICIES = frozenset((
+    "G_TREND", "JOINT", "C_PULLBACK", "C_REPAIR", "PLANB_ICE_R", "PLANB_MAIN_R",
+    "PLANB_TAMED_R", "PLANB_BLEND_R", "ARENA_A_R", "ARENA_B_WATCH_R", "ARENA_C_R",
+    "A919", "AB34", "AB7A", "ACD3", "V3R_PRICE", "V3D_SW", "V3I_SW", "V3O_SW",
+))
 COSTS = (25, 50, 100)
 CHECKS = ("causality", "cash", "positions", "coverage", "out_of_sample")
 GEMINI = "Gemini Neon (Medium)"
 RULES = """历史模拟研究，5万元现金，最多同时持有两只。cost_bps 为往返滑点合计，另收手续费。
+首轮与双方交叉轮都必须核对最大回撤，比较往返0.50%和1.00%压力（50/100bps），核实交易笔数，少于20笔标注小样本。
+检查最大单笔正盈利贡献 best_pnl_cny（元）及扣除此笔贡献后的净收益率 ex_best_pct（%），说明是否依赖单笔盈利。只是扣减，并未重新回放。缺字段、缺口、无交易或余仓时这两项未知，禁止反推。核验结果写入 evidence。
 summary 为全区间。first40_summary、middle40_summary、recent_summary 如有，为末120个交易日依次三段各40日，分别另起5万元诊断，和全区间重叠，非独立样本外。每段期末仍有持仓时不可当作完整退出。
 eligible_days 是各必需分支至少有一只有合格输入的证券的日期数，decision_days 为考察日数。即使二者相等也不代表全市场覆盖。覆盖不全时收益只代表可观察子集，未发生交易不得称为盈利。
 09:26按当时信息定委托股数，09:31成交代理取分钟末价，封板逆向、超过10%成交量、超预算不成交。
@@ -58,6 +65,24 @@ FIELDS = {
 }
 SCHEMA = {"type": "object", "properties": FIELDS, "additionalProperties": False, "required": list(FIELDS)}
 PEER_KEYS = ("strategy", "cost_bps", "risk", "test")
+_CONTRIBUTION = ("ex_best_pct", "best_pnl_cny")
+
+
+def _contribution(source):
+    if not any(k in source for k in _CONTRIBUTION):
+        return {}  # Prior reports did not calculate this diagnostic.
+    if not all(k in source for k in _CONTRIBUTION):
+        raise ValueError("incomplete contribution pair")
+    metrics = {k: source[k] for k in _CONTRIBUTION}
+    ex, best = metrics.values()
+    if ex is None and best is None:
+        return metrics
+    if (source["missing"] or source["open_positions"] or not source["trades"]
+            or source["return_pct"] is None
+            or any(type(v) not in (int, float) or not math.isfinite(v) for v in metrics.values())
+            or best < 0 or abs(source["return_pct"] - best / 500 - ex) > .000002):
+        raise ValueError("invalid contribution evidence")
+    return metrics
 
 
 def _freeze(data):
@@ -68,7 +93,12 @@ def _freeze(data):
     if any(type(v) is not bool for v in checks.values()):
         raise ValueError("non-boolean check")
     rows, seen = [], set()
-    expected = STUDY_NAMES if "history_from" in data.get("request", {}) else STRATEGIES
+    expected = set(STRATEGIES)
+    if "history_from" in data.get("request", {}):
+        recorded = data.get("policies")
+        if not isinstance(recorded, dict) or recorded.keys() not in (_ARCHIVED_POLICIES, policies().keys()):
+            raise ValueError("unknown policy roster")
+        expected.update(recorded)
     failures = [k for k, passed in checks.items() if not passed]
     for source in data["summary"]:
         row = {k: source[k] for k in ("strategy", "cost_bps", "trades", "return_pct",
@@ -91,6 +121,7 @@ def _freeze(data):
             if row["eligible_days"] > row["decision_days"]:
                 raise ValueError("inconsistent coverage")
         ret, dd = row["return_pct"], row["max_drawdown_pct"]
+        row.update(_contribution(source))
         flags = {
             "accounting": row["open_positions"] > 2 or (dd is not None and abs(dd) > 100)
             or (ret is not None and ret < -100),
@@ -141,6 +172,16 @@ class _Reviewer(CodexResearchProvider):
         return _cli_environment(CodexResearchProvider.environment())
 
 
+def _gemini_command(prompt, timeout):
+    args = [str(find_agy_executable()), "--mode", "plan", "--sandbox", "--disable-slash-commands",
+            "--model", GEMINI, "--json-schema", _research_json(SCHEMA).decode(),
+            "--output-format", "json", "--print-timeout", f"{timeout - 5}s", "--print", prompt]
+    # CreateProcessW limits the entire escaped command, including the terminating NUL.
+    if len(subprocess.list2cmdline(args).encode("utf-16-le")) // 2 >= 32767:
+        raise ValueError("Gemini review exceeds Windows command limit")
+    return args
+
+
 def _ask(provider, prompt, timeout):
     # The CLIs get an empty workspace, never the research directory or trading configuration.
     with TemporaryDirectory(prefix="replay-audit-") as tmp:
@@ -153,9 +194,7 @@ def _ask(provider, prompt, timeout):
             result = _Reviewer(timeout).ask(payload, directory, threading.Event())
             return result["raw_response"], result["provider_receipt"]
         proc = subprocess.run(
-            [str(find_agy_executable()), "--mode", "plan", "--sandbox", "--disable-slash-commands",
-             "--model", GEMINI, "--json-schema", _research_json(SCHEMA).decode(),
-             "--output-format", "json", "--print-timeout", f"{timeout - 5}s", "--print", prompt],
+            _gemini_command(prompt, timeout),
             cwd=directory, capture_output=True, timeout=timeout, env=_cli_environment(os.environ),
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if proc.returncode or len(proc.stdout) > 100_000:
@@ -171,32 +210,54 @@ def _ask(provider, prompt, timeout):
 
 
 def _compact_study(evidence, historical):
-    # Keep the argument under Windows' process limit. Only allow-listed
-    # identifiers and validated numerical evidence may enter either CLI.
-    fields = ["strategy","cost_bps","trades","return_pct","max_drawdown_pct",
-              "missing","open_positions","eligible_days","decision_days"]
-    compact = {"checks":evidence["checks"],"columns":fields}
+    # Fixed slots preserve the exact cost even when a scenario is absent.
+    fields = ["trades", "return_pct", "max_drawdown_pct", *_CONTRIBUTION, "missing", "open_positions"]
+    compact = {"checks": evidence["checks"], "columns": fields, "cost_bps": list(COSTS)}
+
+    def group(rows, *, close=False):
+        grouped = {}
+        for item in rows:
+            name, cost = item["strategy"], item["cost_bps"]
+            if name not in (IDEAS if close else STUDY_NAMES) or type(cost) is not int or cost not in COSTS:
+                raise ValueError("invalid study scenario")
+            coverage = [] if close else [item["eligible_days"], item["decision_days"]]
+            if any(type(v) is not int or not 0 <= v <= 366 for v in coverage):
+                raise ValueError("invalid study coverage")
+            slots = grouped.setdefault(name, coverage + [None] * len(COSTS))
+            if slots[:len(coverage)] != coverage:
+                raise ValueError("coverage changed across costs")
+            index = len(coverage) + COSTS.index(cost)
+            if slots[index] is not None:
+                raise ValueError("duplicate study scenario")
+            for k in ("trades","missing","open_positions"):
+                if type(item[k]) is not int or not 0 <= item[k] <= 10_000_000:
+                    raise ValueError("invalid study count")
+            values = [item["trades"], item["return_pct"],
+                      item["max_close_drawdown_pct" if close else "max_drawdown_pct"]]
+            if any(v is not None and (type(v) not in (int,float) or not math.isfinite(v)) for v in values):
+                raise ValueError("invalid study value")
+            metrics = _contribution(item)
+            values.extend(metrics.get(k) for k in _CONTRIBUTION)
+            if item["missing"] or item["open_positions"]:
+                values.extend([item["missing"], item["open_positions"]])
+            slots[index] = values
+        return grouped
+
     for key in ("summary","first40_summary","middle40_summary","recent_summary"):
         if key in evidence:
-            compact[key] = [[row[k] for k in fields] for row in evidence[key]]
+            compact[key] = group(evidence[key])
     years = {}
     for year, rows in historical.items():
         if len(year)!=4 or not year.isascii() or not year.isdigit():
             raise ValueError("invalid close study year")
-        values = []
-        for item in rows:
-            if item["strategy"] not in IDEAS or item["cost_bps"] not in COSTS:
-                raise ValueError("invalid daily scenario")
-            vals = [item[k] for k in ("cost_bps","trades","return_pct","max_close_drawdown_pct",
-                                       "missing","open_positions")]
-            if any(v is not None and (type(v) not in (int,float) or not math.isfinite(v)) for v in vals):
-                raise ValueError("invalid daily value")
-            values.append([item["strategy"], *vals])
-        years[year] = values
+        years[year] = group(rows, close=True)
     compact["close_only"] = years
-    compact["notes"] = ("按columns顺序。close_only仅前7列，为收盘决策次开盘条件模拟，仅收盘回撤，无竞价量证据，"
-                        "不可替代分钟结果。优先反证G_TREND低波趋势、JOINT同信号风险限仓、C_PULLBACK回踩、"
-                        "C_REPAIR市场修复，也比较新增选股。_R和V3开头仅是变体。所有历史均非实盘或独立样本外。")
+    compact["notes"] = ("按策略分组。分钟组格式[eligible_days,decision_days,25档,50档,100档]，"
+                        "close_only组格式[25档,50档,100档]。各档按columns顺序，末两列同时省略表示缺口和余仓均为0。"
+                        "close_only收盘决策次开盘条件模拟，仅收盘回撤，无竞价量证据，不可替代分钟结果。"
+                        "G_REVERT均值回归，C_RESILIENT弱市抗跌，C_TIGHT窄幅收敛，C_FLUSH放量长下影，"
+                        "C_TIME缩量回踩短持有对照，MIX_RISK多信号分散。_R和V3开头仅是变体。"
+                        "所有历史均非实盘或独立样本外。")
     return compact
 
 
@@ -238,7 +299,8 @@ def review(source: Path, out: Path, timeout: int = 120):
             for name, peer in (("gemini", "codex"), ("codex", "gemini")):
                 key = f"{phase}_{name}"
                 # Exchange only verified categories. Freeform responses cannot inject peer instructions.
-                task = {"rules": RULES, "round": phase, "evidence": public, "schema": SCHEMA}
+                # Both providers already receive SCHEMA in their structured output argument.
+                task = {"rules": RULES, "round": phase, "evidence": public}
                 if phase == "cross":
                     other = units["blind_" + peer]["answer"]
                     task["objection"] = {k: other[k] for k in PEER_KEYS}

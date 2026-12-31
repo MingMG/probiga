@@ -9,6 +9,13 @@ IDEAS = {
     "JOINT": dict(**_TREND, weight=.35, risk=.01),
     "C_PULLBACK": dict(stop=.05, take=None, arm=.08, trail=.04, days=12, weight=.35, risk=.01, gap=.02),
     "C_REPAIR": dict(stop=.04, take=None, arm=.07, trail=.03, days=8, weight=.35, risk=.01, gap=.02),
+    "G_REVERT": dict(stop=.055, take=.09, days=4, weight=.35, risk=.01, gap=.02,
+                     atr_exit=True, risk_buffer=.01),
+    "C_RESILIENT": dict(stop=.04, take=.08, days=6, weight=.25, risk=.01, gap=.02),
+    "C_TIGHT": dict(stop=.04, take=.07, days=7, weight=.25, risk=.01, gap=.02),
+    "C_FLUSH": dict(stop=.05, take=.07, days=4, weight=.20, risk=.01, gap=.02),
+    "C_TIME": dict(stop=.04, take=.05, days=5, weight=.25, risk=.01, gap=.02),
+    "MIX_RISK": dict(stop=.05, take=.07, days=5, weight=.15, risk=.0075, gap=.02),
 }
 
 
@@ -24,12 +31,21 @@ def policies():
     return merged
 
 
+def entry_policy(policy, pick):
+    if not policy.get("atr_exit"):
+        return policy
+    atr = pick["atr_fraction"]
+    if not .025 <= atr <= .065:
+        raise ValueError("invalid signal ATR")
+    return dict(policy, stop=max(.035, min(.055, 1.2*atr)), take=max(.055, min(.09, 1.8*atr)))
+
+
 def budget_fraction(policy, equity, peak):
     size = policy["weight"]
     if policy.get("risk"):
         if equity <= .90 * peak:
             return 0.
-        size = min(size, policy["risk"] / policy["stop"])
+        size = min(size, policy["risk"] / (policy["stop"] + policy.get("risk_buffer", 0)))
         if equity <= .95 * peak:
             size *= .5
     return size
@@ -71,12 +87,35 @@ def choose(daily, days, start, last_signal, *, opening_filter):
                    & (price >= (h[i]+l[i])*.5))
             turn = (base & (breadth[i-1] <= .30) & (breadth[i] >= .60) & (price > ma20)
                     & (mom > 0) & (pct >= 0) & (pct <= .04+1e-10) & (yesterday > -.03))
+            prior_amt = amount[i-20:i].mean(axis=0)
+            vr = amount[i] / prior_amt
+            span = h[i]-l[i]
+            wick = (np.minimum(op[i], price)-l[i])/span
+            revert = (eligible & (breadth[i] >= .30) & (breadth[i-4:i+1].mean() >= .38)
+                      & (prior_amt >= 2e8) & (price >= 5) & (price <= 25) & (span > 0)
+                      & (pct > -.095+1e-10) & (pct <= -.045+1e-10) & (vr >= 1.8)
+                      & (price <= .95*ma20) & (price-l[i] <= .35*span) & (price >= .88*ma60)
+                      & (volatility >= .025) & (volatility <= .065))
+            rising = base & (price > ma20) & (ma20 > ma60)
+            resilient = (rising & (breadth[i] <= .35) & (pct >= 0) & (pct <= .03+1e-10)
+                         & (price >= .985*h[i]))
+            top, bottom = h[i-4:i+1].max(axis=0), l[i-4:i+1].min(axis=0)
+            width = top/bottom-1
+            tight = rising & (width <= .06) & (price >= top-.25*(top-bottom)) & (multiple <= 1)
+            flush = (base & (l[i] <= .97*pre[i]) & (wick >= .45) & (multiple >= 1.5)
+                     & (price > ma60) & (abs(pct) < .07-1e-10))
             ranks = {"G_TREND": (trend, (price/c[i-59]-1)/volatility),
                      "C_PULLBACK": (dip, mom/volatility),
-                     "C_REPAIR": (turn, (mom + yesterday)/volatility)}
+                     "C_REPAIR": (turn, (mom + yesterday)/volatility),
+                     "G_REVERT": (revert, (ma20/price-1)/volatility*np.log1p(np.minimum(vr, 6))),
+                     "C_RESILIENT": (resilient, mom/volatility),
+                     "C_TIGHT": (tight, -width),
+                     "C_FLUSH": (flush, wick)}
         ranks["JOINT"] = ranks["G_TREND"]
-        for name, (mask, score) in ranks.items():
-            policy = IDEAS[name]
+        ranks["C_TIME"] = ranks["C_PULLBACK"]
+        votes = np.zeros(len(stocks))
+        for name, policy in IDEAS.items():
+            mask, score = (votes > 0, votes) if name == "MIX_RISK" else ranks[name]
             ok = eligible.copy()
             if not np.isfinite(breadth[i-(1 if name == "C_REPAIR" else 4):i+1]).all():
                 ok[:] = False
@@ -84,13 +123,20 @@ def choose(daily, days, start, last_signal, *, opening_filter):
                 ok &= (op[i+1] > 0) & ~data["excluded"][i+1] & (abs(pre[i+1]-price) <= .005)
             row[name] = int(ok.sum())
             ranked = np.flatnonzero(mask & np.isfinite(score))
-            for j in ranked[np.argsort(-score[ranked], kind="stable")[:2 if opening_filter else 1]]:
+            order = (np.lexsort((-prior_amt[ranked], -score[ranked])) if name == "G_REVERT"
+                     else np.argsort(-score[ranked], kind="stable"))
+            leaders = ranked[order[:2]]
+            if name in ("G_REVERT", "C_RESILIENT", "C_TIGHT", "C_FLUSH", "C_TIME"):
+                votes[leaders] += (1., .5)[:len(leaders)]
+            for j in leaders[:2 if opening_filter else 1]:
                 if not ok[j]:
                     continue
                 if opening_filter and not .98*price[j] <= op[i+1,j] <= (1+policy["gap"])*price[j]:
                     continue
                 picks.append(dict(date=entry, signal_date=day, code=stocks[j], weapon=name, industry="",
                                   score=float(score[j]), reference=float(price[j])))
+                if policy.get("atr_exit"):
+                    picks[-1]["atr_fraction"] = float(volatility[j])
                 break
         counts.append(row)
     return picks, counts

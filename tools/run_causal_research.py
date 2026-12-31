@@ -505,6 +505,16 @@ class Market:
         return self.data.get(code)
 
 
+def contribution(book):
+    """Remove one positive net P&L, without changing subsequent executions or sizes."""
+    if (not book["trades"] or book["return_pct"] is None or book["missing"]
+            or book.get("open_positions") or book.get("holding")
+            or not all(book.get("checks", {}).values())):
+        return dict(best_pnl_cny=None, ex_best_pct=None)
+    best = max(0., max(t["pnl"] for t in book["trades"]))
+    return dict(best_pnl_cny=best, ex_best_pct=round(book["return_pct"] - best/500, 6))
+
+
 def _summary(grouped, coverage):
     from server.engine.causal_replay import _STRATEGIES
     rows = []
@@ -519,7 +529,7 @@ def _summary(grouped, coverage):
                              return_pct=book["return_pct"] if metrics else None,
                              max_drawdown_pct=book["max_drawdown_pct"] if metrics else None,
                              open_positions=len(book["open_positions"]), missing=len(book["missing"]),
-                             eligible_days=dates, decision_days=len(applicable)))
+                             eligible_days=dates, decision_days=len(applicable), **contribution(book)))
     return rows
 
 
@@ -552,7 +562,7 @@ def _history(market, request):
         historical[str(year)] = [
             dict(strategy=name,cost_bps=round(float(rate)*10000),trades=len(book["trades"]),
                  return_pct=book["return_pct"],max_close_drawdown_pct=book["max_close_drawdown_pct"],
-                 missing=len(book["missing"]), open_positions=int(bool(book["holding"])))
+                 missing=len(book["missing"]), open_positions=int(bool(book["holding"])), **contribution(book))
             for rate,group in json.loads(raw)["accounts"].items() for name,book in group.items()]
     return historical
 
