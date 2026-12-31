@@ -754,6 +754,7 @@ def test_etf_trend_wallet_and_hotspot_cluster_news_radar():
             sc = f"6009{i:02d}"
             conn.execute(text("INSERT INTO si_concept_constituent_ths VALUES ('index_code', '886001', :c)"), {"c": sc})
             conn.execute(text("INSERT INTO si_concept_constituent_ths VALUES ('index_code', '886002', :c)"), {"c": sc})
+            conn.execute(text("INSERT INTO si_concept_constituent_ths VALUES ('index_code', '886109', :c)"), {"c": sc})
 
         # 3. Seed domestic news flashes: one pre-cutoff (included) and one post-cutoff (MUST NOT leak!)
         conn.execute(
@@ -806,6 +807,7 @@ def test_etf_trend_wallet_and_hotspot_cluster_news_radar():
     assert c0["zt_count"] == 2
     assert c0["strong_count"] == 3
     assert len(c0["related_tags"]) == 1
+    assert {c0["concept_name"], *c0["related_tags"]} == {"量子科技", "数字货币"}
     for forbidden in ("entry_price", "limit_price", "stop_price", "buy_instruction"):
         assert forbidden not in c0
 
