@@ -80,6 +80,10 @@ def _account(daily, dates, mapping, name, cost):
                 order["status"] = "NO_BUDGET"
             elif row and row.get("suspended"):
                 order["status"] = "SUSPENDED"
+            elif row and (row.get("excluded") or row.get("unknown_name")):
+                order["status"] = "EXCLUDED_OR_UNKNOWN_NAME"
+                if row.get("unknown_name"):
+                    gaps.append([day, code, "UNKNOWN_NAME"])
             elif not row or not row.get("limit_up") or not row["limit_down"] <= row["open"] <= row["limit_up"]:
                 order["status"] = "UNKNOWN_OPEN"
                 gaps.append([day,code,"UNKNOWN_OPEN"])

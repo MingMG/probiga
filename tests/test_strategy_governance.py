@@ -2754,6 +2754,37 @@ def test_lifecycle_prefetch_query_count_is_constant_for_750_strategies(
     assert len(queries) == 4
 
 
+@pytest.mark.parametrize("covered", [True, False])
+def test_positive_sleeve_uses_verified_daily_risk_or_keeps_cash(monkeypatch, covered):
+    monkeypatch.setattr(governance_module, "_previous_paper_plan_weights", lambda _day: {})
+    pools = {"tradable": [{
+        "stock_code": "000001", "stock_name": "样本", "industry_name": "银行",
+        "strategies": ["bank_strategy"], "dominant_strategy": "bank_strategy",
+        "entry_price_low": 10, "entry_price_high": 10,
+        "opportunity_score": 90, "execution_score": 90,
+        "evidence": {"candidate_source_hash": "a" * 64},
+    }]}
+    snapshot = _bind_pool_rows_to_exact_industry("2026-08-21", pools["tradable"])
+    metrics = _portfolio_risk_metrics(0, "000001")
+    if not covered:
+        metrics["internal_daily_stock_market_values"].pop()
+    plan = governance_module._build_allocation_backed_paper_plan(
+        "2026-08-21", pools, [{"target_type": "STRATEGY", "target_key": "bank_strategy",
+                              "target_version": "v1", "simulated_weight_pct": 5.0}],
+        [{"strategy_key": "bank_strategy", "metrics": {"60": metrics}}],
+        industry_snapshot=snapshot,
+    )
+    risk = plan["portfolio_risk"]
+    assert risk["valid"] is covered
+    assert plan["invested_bp"] == (500 if covered else 0)
+    assert plan["cash_bp"] == (9500 if covered else 10000)
+    if covered:
+        assert risk["observations"] == 60
+        assert risk["annualized_volatility_pct"] == pytest.approx(math.sqrt(30 / 59 * 252) * .05, abs=1e-6)
+    else:
+        assert not plan["targets"] and "现金" in risk["reason"] and "bank_strategy" in risk["reason"]
+
+
 def test_stock_paper_plan_enforces_positions_turnover_and_cash(monkeypatch):
     monkeypatch.setattr(
         governance_module, "_previous_paper_plan_weights", lambda _day: {}

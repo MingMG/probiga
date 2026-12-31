@@ -60,6 +60,15 @@ def decide_position_transition(
         and entry_date >= trade_date
     )
 
+    if quantity and previous in {"EXIT_PENDING_T1", "EXIT"}:
+        return PositionTransition(
+            stock_code, previous,
+            "EXIT" if sellable else "EXIT_PENDING_T1",
+            "SELL_ALL" if sellable else "WAIT_SELLABLE",
+            0.0, "EXIT_COMMITMENT_RETRY", "原退出决定尚未完成，继续退出剩余持仓",
+            sellable, add_count,
+        )
+
     exit_required = hard_stop_triggered or not trend_valid
     if exit_required:
         reason_code = (

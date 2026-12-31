@@ -1,4 +1,7 @@
+import hashlib
 import json
+import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
@@ -6,6 +9,7 @@ import pytest
 
 from server.common import minute_acquisition_reuse as reuse
 from server.common import scheduler_validation as scheduler
+from server.common.qmt_history_coverage import QMT_MINUTE_GRID_PROFILE, minute_time_grid
 
 DAY = "2026-09-11"
 NOW = datetime(2026, 9, 13, 19)
@@ -95,6 +99,33 @@ def test_missing_stock_and_uncertified_suspension_are_not_complete():
 def test_full_zero_flow_grid_cannot_mask_missing_vip_permission():
     rows = [{**inventory_row(kind="flow", native=True), "has_nonzero": 0}]
     assert reuse.validate_inventory(rows, kind="flow", expected_codes=["000001"], no_trade_codes=[]) is None
+
+
+def test_native_flow_reuse_checks_every_minute_against_large_buckets():
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.row_factory = sqlite3.Row
+        db.create_function("SHA2", 2, lambda value, bits: hashlib.sha256(value.encode()).hexdigest())
+        db.create_function("DATE_FORMAT", 2, lambda value, fmt: value[-8:])
+        db.create_function("MICROSECOND", 1, lambda value: datetime.fromisoformat(value).microsecond)
+        db.execute(f"CREATE TABLE sm_stock_capital_flow_min (stock_code,trade_time,trade_date,"
+                   f"{','.join(reuse.FIELDS['flow'])},data_source,source_time)")
+        # Insert in grid order and translate only the MySQL aggregate syntax.
+        sql = str(reuse._query("flow")).replace(" ORDER BY trade_time SEPARATOR ''", ",''")
+        sql = sql.replace("__[POSTCOMPILE_codes]", "(:code)")
+        params = dict(day=DAY, code="600000", day_start=DAY + " 00:00:00", day_end="2026-09-12 00:00:00")
+        for source, count in reuse.SOURCES["flow"].items():
+            db.execute("DELETE FROM sm_stock_capital_flow_min")
+            for clock in minute_time_grid(QMT_MINUTE_GRID_PROFILE)[-count:]:
+                stamp = f"{DAY} {clock}"
+                db.execute("INSERT INTO sm_stock_capital_flow_min VALUES(?,?,?,?,?,?,?,?,?,?)",
+                           ("600000", stamp, DAY, 3, 1, 2, -2, -1, source, stamp))
+            for amount, label in ((3, source), (9000000, source), (None, source), (3, None)):
+                db.execute("UPDATE sm_stock_capital_flow_min SET main_net_inflow=?,data_source=? WHERE trade_time=?",
+                           (amount, label, DAY + " 15:00:00"))
+                row = dict(db.execute(sql, params).fetchone())
+                proof = reuse.validate_inventory([row], kind="flow", expected_codes=["600000"], no_trade_codes=[])
+                invalid = amount is None or label is None or (source == "gj_qmt_transactioncount1m" and amount != 3)
+                assert (proof is None) == invalid
 
 
 @pytest.mark.parametrize("change", [

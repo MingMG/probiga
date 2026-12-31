@@ -119,14 +119,19 @@ class LiveTokenRequest(BaseModel):
 class WorkerClaim(BaseModel):
     worker_id: str = Field(min_length=1, max_length=120)
 
+    @field_validator("worker_id")
+    @classmethod
+    def regular_worker(cls, value):
+        if value.strip().lower() == "gemini-api-direct":
+            raise ValueError("reserved worker identifier")
+        return value
 
-class WorkerProgress(BaseModel):
-    worker_id: str = Field(min_length=1, max_length=120)
+
+class WorkerProgress(WorkerClaim):
     provider_attempt: Literal["antigravity_agy", "codex_gpt", "deepseek_web", "gemini_api"]
 
 
-class WorkerComplete(BaseModel):
-    worker_id: str = Field(min_length=1, max_length=120)
+class WorkerComplete(WorkerClaim):
     status: Literal["completed", "failed"]
     answer: str | None = Field(default=None, max_length=200000)
     source: Literal["antigravity_agy", "codex_gpt", "deepseek_web", "gemini_api"] | None = None
@@ -152,7 +157,8 @@ def _require_worker_token(supplied: str | None) -> dict[str, object]:
 @router.post("/questions", status_code=202)
 def submit_question(payload: QuestionCreate, request: Request):
     owner_id = _owner_user_id(request)
-    if payload.provider == "gemini_api" and not is_gemini_configured():
+    direct = is_gemini_configured()
+    if (payload.provider == "gemini_api" or payload.model) and not direct:
         raise HTTPException(status_code=503, detail="Gemini API is not configured (set GEMINI_API_KEY)")
     engine = get_engine()
     job = create_job(
@@ -160,13 +166,15 @@ def submit_question(payload: QuestionCreate, request: Request):
         owner_user_id=owner_id,
         channel=payload.channel,
         question=payload.question,
+        direct=direct,
     )
-    if payload.provider == "gemini_api" or (payload.provider == "auto" and is_gemini_configured()):
+    if direct:
         job = answer_job_with_gemini(
             engine,
             owner_user_id=owner_id,
             request_uid=str(job["request_id"]),
             model=payload.model,
+            allow_local=payload.provider == "auto" and not payload.model,
         )
     return {"status": "ok", "job": job}
 

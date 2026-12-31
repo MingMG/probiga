@@ -61,6 +61,50 @@ def test_native_uses_frozen_one_percent_risk_t1_stop_and_real_fees():
     assert report['net_return_pct']<0 and report['real_order_authority'] is False
 
 
+def test_native_missing_entry_close_blocks_buy_before_next_session():
+    days, bars, strategy, signal = fixture()
+    bars[21]["close"] = None
+    late = dict(signal, signal_known_at=days[-1] + " 16:00:00")
+    result = replay_native(strategy, [signal, late], bars, days, evaluation_start=days[20], source_gaps=[])
+    assert not any(row["fills"] for row in result["ledger"])
+    assert [(d["side"], d["status"]) for d in result["dispositions"]] == [
+        ("BUY", "RIGHT_CENSORED"), ("BUY", "DATA_BLOCKED")
+    ]
+
+
+def test_native_exit_above_capacity_waits_without_fees():
+    days, bars, strategy, signal = fixture()
+    bars[21].update(low=9.6)
+    bars[22].update(amount=199_999, volume=20_000)
+    bars[23].update(amount=200_000, volume=20_000)
+    result = replay_native(strategy, [signal], bars, days, evaluation_start=days[20], source_gaps=[])
+    assert result['ledger'][2]['fills'] == []
+    assert result['ledger'][2]['cash_cny'] == result['ledger'][1]['cash_cny']
+    assert result['dispositions'][0]['side'] == 'SELL'
+    assert result['dispositions'][0]['quantity'] == 200
+    assert result['trades'][0]['exit_at'] == days[23] + ' 09:30:00'
+
+
+def test_native_reserves_the_last_slot_before_daily_volume_and_same_open_exits():
+    days, bars, strategy, signal = fixture()
+    strategy['parameters']['shadow_execution_policy']['capacity_policy']['maximum_positions'] = 1
+    strategy['parameters']['max_holding_days'] = 1
+    picks = [signal, dict(signal, stock_code='000002', rank=2),
+             dict(signal, stock_code='000002', signal_known_at=days[21] + ' 16:00:00')]
+    data = bars + [dict(bar, stock_code='000002') for bar in bars]
+    def replay():
+        return replay_native(strategy, picks, data, days, evaluation_start=days[20], source_gaps=[])
+    result = replay()
+    assert [t['stock_code'] for t in result['trades']] == ['000001']
+    assert result['ledger'][2]['fills'][0]['side'] == 'SELL'
+    bars[21].update(amount=100_000, volume=10_000)
+    result = replay()
+    assert result['ledger'][1]['fills'] == []
+    assert result['ledger'][1]['cash_cny'] == result['initial_cash_cny']
+    assert result['trades'][0]['entry_at'] == days[22] + ' 09:30:00'
+    assert next(d for d in result['dispositions'] if d['stock_code'] == '000001')['quantity'] == 200
+
+
 @pytest.mark.parametrize("corrupt_fee", [False, True])
 def test_persisted_replay_requires_cash_positions_and_every_fill_to_reconcile(tmp_path, corrupt_fee):
     from server.common.formal_analysis_store import FormalAnalysisStore
@@ -68,10 +112,12 @@ def test_persisted_replay_requires_cash_positions_and_every_fill_to_reconcile(tm
     from server.engine.native_research_dataset import PreparedDataset
 
     days, bars, strategy, signal = fixture()
-    locked_buy = {**bars[21], "stock_code": "000002", "open": 11., "close": 11., "low": 11., "high": 11.}
+    # Prior liquidity must admit the frozen order before the daily lock is observable.
+    locked_buy = [dict(row, stock_code="000002") for row in bars[:22]]
+    locked_buy[-1].update(open=11., close=11., low=11., high=11.)
     bars[21].update(low=9.6)
     bars[22].update(open=9., close=9., low=9., high=9.)
-    raw = replay_native(strategy, [signal, {**signal, "stock_code": "000002"}], [*bars, locked_buy],
+    raw = replay_native(strategy, [signal, {**signal, "stock_code": "000002"}], [*bars, *locked_buy],
                         days[:23], evaluation_start=days[20], source_gaps=[])
     assert raw["open_position_count"] == 1 and raw["trades"] == []
     assert raw["ledger"][1]["fills"][0]["fee_cny"] > 0
@@ -111,9 +157,11 @@ def test_missing_data_keeps_full_return_unknown_and_nav_gap_blocks_ranking():
     r=replay_native(strategy,[signal],bars,days,evaluation_start=days[20],source_gaps=[{'trade_date':days[0]}])
     assert r['status']=='PARTIAL' and r['net_return_pct'] is None
     assert r['verified_input_subset_return_pct']<0
+    bars[23]['pre_close'] = 9.99
     missing=[r for r in bars if r['trade_date']!=days[22]]
     r=replay_native(strategy,[signal],missing,days,evaluation_start=days[20],source_gaps=[])
     assert r['status']=='BLOCKED' and r['verified_input_subset_return_pct'] is None
+    assert any(d['trade_date'] == days[23] and '公司行动' in d['reason'] for d in r['dispositions'])
 
 
 def test_native_cannot_use_late_reconstructed_scores_as_historical_signals(monkeypatch):
@@ -720,7 +768,8 @@ def test_announcement_batch_read_reason_logs_traceback_on_bare_fallback(caplog):
     )
 
 
-def test_reconcile_native_corporate_action_nav_none_reports_data_blocked_not_reconciliation_failure(tmp_path):
+@pytest.mark.parametrize("adjustment", [.50, .01])
+def test_reconcile_native_corporate_action_nav_none_reports_data_blocked_not_reconciliation_failure(tmp_path, adjustment):
     from server.common.formal_analysis_store import FormalAnalysisStore
     from server.db.formal_analysis_schema import privileged_migrate_formal_analysis_schema
     from server.engine.native_research_dataset import PreparedDataset
@@ -731,7 +780,7 @@ def test_reconcile_native_corporate_action_nav_none_reports_data_blocked_not_rec
     for bar in bars:
         if bar["trade_date"] == ex_div_day and bar["stock_code"] == signal["stock_code"]:
             # Simulate an A-share ex-dividend pre_close jump while holding the stock.
-            bar["pre_close"] = round(float(bar["pre_close"]) - 0.50, 2)
+            bar["pre_close"] = round(float(bar["pre_close"]) - adjustment, 2)
 
     raw = replay_native(strategy, [signal], bars, days[:24], evaluation_start=days[20], source_gaps=[])
     assert raw["status"] == "BLOCKED"

@@ -11,6 +11,7 @@ import argparse
 import os
 import sys
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -22,28 +23,15 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from server.engine.gj_live_broker import (
-    KEY_CONFIG,
-    KEY_ORDERS,
-    KEY_SNAPSHOT,
-    _default_config,
-    _kv_get,
-    _kv_set,
-    evaluate_order_risk_gate,
+    KEY_CONFIG, _default_config, _kv_get, _kv_set, ack_bridge_order,
+    is_live_broker_enabled, sync_from_bigqmt_bridge,
 )
+from tools.PROBIGA_LIVE_BROKER import _to_qmt_code, account_reference, check_broker_account, execution_rejection
 
 
 def _mask_account(acc: str) -> str:
     s = str(acc or "").strip()
     return s if len(s) <= 4 else f"{s[:2]}****{s[-4:]}"
-
-
-def _to_qmt_code(code: str) -> str:
-    c = str(code).strip()[:6]
-    if c.startswith(("6", "9")):
-        return f"{c}.SH"
-    if c.startswith(("4", "8")):
-        return f"{c}.BJ"
-    return f"{c}.SZ"
 
 
 def _load_env() -> dict[str, str]:
@@ -56,6 +44,24 @@ def _load_env() -> dict[str, str]:
     for k, v in os.environ.items():
         merged[k] = v
     return merged
+
+
+def _recheck_order(trader, acc, account_id, order, response, source_at, instance, local_armed):
+    """Query failures before submission are definite non-executions."""
+    try:
+        latest = trader.query_stock_asset(acc)
+        current_positions = trader.query_stock_positions(acc)
+        check_broker_account(account_id, latest, current_positions)
+        holdings = [
+            {"stock_code": p.stock_code.split(".")[0], "qty": p.volume, "can_use_qty": p.can_use_volume}
+            for p in current_positions
+        ]
+        return execution_rejection(
+            order, dict(response, source_at=source_at), account_reference(account_id), instance,
+            local_armed and is_live_broker_enabled(), time.time(), latest.total_asset, latest.cash, holdings,
+        )
+    except Exception:
+        return "报送前账户或持仓复核失败，未下单"
 
 
 def main() -> int:
@@ -108,11 +114,21 @@ def main() -> int:
     sub_res = trader.subscribe(acc)
     print(f"[OK] Connected to Guojin MiniQMT (subscribe={sub_res}). Mode={bridge_mode}")
 
-    peak_asset_cache = 0.0
+    account_ref = account_reference(account_id)
+    instance = uuid.uuid4().hex
     try:
         while True:
-            asset = trader.query_stock_asset(acc)
-            raw_pos = trader.query_stock_positions(acc) or []
+            source_at = time.time()
+            try:
+                asset = trader.query_stock_asset(acc)
+                raw_pos = trader.query_stock_positions(acc)
+                check_broker_account(account_id, asset, raw_pos)
+            except Exception as exc:
+                print(f"[ERROR] MiniQMT账户或持仓查询失败（{type(exc).__name__}），本轮未同步、未领取委托")
+                if args.once:
+                    return 3
+                time.sleep(max(3, int(args.interval)))
+                continue
             total_asset = float(getattr(asset, "total_asset", 0.0) or 0.0)
             cash = float(getattr(asset, "cash", 0.0) or 0.0)
             mkt_val = float(getattr(asset, "market_value", 0.0) or 0.0)
@@ -141,94 +157,31 @@ def main() -> int:
                 })
 
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            today_str = now_str[:10]
-            with eng.begin() as conn:
-                prev_snap = _kv_get(conn, KEY_SNAPSHOT, {}) or {}
-                prev_peak = float(prev_snap.get("peak_asset") or 0.0)
-                peak_asset_cache = max(peak_asset_cache, prev_peak, total_asset)
-                dd_pct = round(max(0.0, (1.0 - total_asset / peak_asset_cache) * 100.0), 2) if peak_asset_cache > 0 else 0.0
-
-                _kv_set(
-                    conn,
-                    KEY_SNAPSHOT,
-                    {
-                        "account_mask": _mask_account(account_id),
-                        "total_asset": round(total_asset, 2),
-                        "cash": round(cash, 2),
-                        "market_value": round(mkt_val, 2),
-                        "frozen_cash": round(frozen, 2),
-                        "peak_asset": round(peak_asset_cache, 2),
-                        "drawdown_pct": dd_pct,
-                        "positions": positions,
-                        "synced_at": now_str,
-                    },
-                    updated_by="win_bridge",
-                )
-
-                cfg = {**_default_config(), **(_kv_get(conn, KEY_CONFIG, {}) or {})}
-                cfg.update({
-                    "account_mask": _mask_account(account_id),
-                    "bridge_status": "CONNECTED",
-                    "bridge_mode": bridge_mode,
-                    "bridge_heartbeat_at": now_str,
-                    "bridge_note": f"已连接国金MiniQMT（持仓 {len(positions)} 只 · 可用 ¥{cash:,.0f}）",
-                })
-                _kv_set(conn, KEY_CONFIG, cfg, updated_by="win_bridge")
-
-                all_orders = list(_kv_get(conn, KEY_ORDERS, []) or [])
-                today_buy = sum(
-                    float(o.get("est_amount") or 0)
-                    for o in all_orders
-                    if str(o.get("created_at") or "").startswith(today_str)
-                    and str(o.get("side") or "").upper() == "BUY"
-                    and str(o.get("status") or "") in ("SUBMITTED", "FILLED")
-                )
-                changed = False
-                for o in reversed(all_orders):
-                    if str(o.get("status")) != "QUEUED":
-                        continue
-                    changed = True
-                    o["updated_at"] = now_str
-                    if not local_armed:
-                        o["status"] = "BLOCKED"
-                        o["broker_msg"] = "本机安全锁未开启(GJ_LIVE_TRADING_ARMED=0)，已拦截"
-                        continue
-                    ok, reasons = evaluate_order_risk_gate(
-                        live_switch_enabled=bool(cfg.get("live_switch_enabled")),
-                        stock_code=str(o.get("stock_code") or ""),
-                        side=str(o.get("side") or ""),
-                        quantity=int(o.get("quantity") or 0),
-                        limit_price=float(o.get("limit_price") or 0),
-                        max_single_order_yuan=float(cfg.get("max_single_order_yuan") or 20000.0),
-                        max_daily_buy_yuan=float(cfg.get("max_daily_buy_yuan") or 50000.0),
-                        today_buy_yuan=today_buy,
-                        max_daily_loss_pct=float(cfg.get("max_daily_loss_pct") or 2.0),
-                        current_drawdown_pct=dd_pct,
-                        has_recent_duplicate=False,
-                    )
-                    if not ok:
-                        o["status"] = "BLOCKED"
-                        o["broker_msg"] = "；".join(reasons)[:250]
-                        continue
-                    qcode = _to_qmt_code(str(o["stock_code"]))
-                    order_type = xtconstant.STOCK_BUY if str(o["side"]).upper() == "BUY" else xtconstant.STOCK_SELL
-                    px_type = xtconstant.LATEST_PRICE if str(o.get("price_type")).upper() == "LATEST" else xtconstant.FIX_PRICE
-                    oid = trader.order_stock(
-                        acc, qcode, order_type, int(o["quantity"]), px_type,
-                        float(o["limit_price"]), "probiga_semi_auto", str(o["order_uid"]),
-                    )
-                    if oid and int(oid) > 0:
-                        if str(o["side"]).upper() == "BUY":
-                            today_buy += float(o.get("est_amount") or 0)
-                        o["status"] = "SUBMITTED"
-                        o["broker_order_id"] = str(oid)
-                        o["broker_msg"] = "已成功报送国金证券MiniQMT"
-                        print(f"[ORDER SUBMITTED] {o['side']} {qcode} qty={o['quantity']} px={o['limit_price']} oid={oid}")
-                    else:
-                        o["status"] = "REJECTED"
-                        o["broker_msg"] = f"国金MiniQMT拒单(返回值={oid})"
-                if changed:
-                    _kv_set(conn, KEY_ORDERS, all_orders[:100], updated_by="win_bridge")
+            response = sync_from_bigqmt_bridge(
+                eng, account_mask=_mask_account(account_id), account_ref=account_ref,
+                bridge_instance=instance, source_at=source_at, total_asset=total_asset, cash=cash,
+                market_value=mkt_val, frozen_cash=frozen, positions=positions, bridge_mode=bridge_mode,
+                bridge_note=f"已连接国金MiniQMT（持仓 {len(positions)} 只 · 可用 ¥{cash:,.0f}）",
+            )
+            for order in response["queued_orders"]:
+                uid = order["order_uid"]
+                reason = _recheck_order(trader, acc, account_id, order, response, source_at, instance, local_armed)
+                status, broker_id = "BLOCKED", ""
+                if not reason:
+                    direction = xtconstant.STOCK_BUY if order["side"] == "BUY" else xtconstant.STOCK_SELL
+                    try:
+                        oid = trader.order_stock(
+                            acc, _to_qmt_code(order["stock_code"]), direction, order["quantity"],
+                            xtconstant.FIX_PRICE, order["limit_price"], "probiga_semi_auto", uid,
+                        )
+                        if oid and int(oid) > 0:
+                            status, broker_id, reason = "SUBMITTED", str(oid), "已报送国金证券MiniQMT"
+                        else:
+                            status, reason = "REJECTED", "MiniQMT拒单"
+                    except Exception:
+                        status, reason = "UNKNOWN", "MiniQMT报送结果未知，须先核对柜台"
+                ack_bridge_order(eng, order_uid=uid, status=status, broker_order_id=broker_id,
+                                 broker_msg=reason, account_ref=account_ref, bridge_instance=instance)
 
             print(f"[{now_str[11:]}] Synced asset=¥{total_asset:,.2f} cash=¥{cash:,.2f} pos={len(positions)} mode={bridge_mode}")
             if args.once:

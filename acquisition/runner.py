@@ -374,6 +374,8 @@ class Runner:
         self.config.require_writes()
         self.errors = []
         results = {}
+        # Non-due calls walk a range, including a configured start or latest end.
+        backfill = not due
         blocked_sources = set()
         deadline = time.monotonic() + min(float(budget_seconds), 1200)
         with process_lock(self.config.state_dir / "daily.lock"):
@@ -398,7 +400,12 @@ class Runner:
                     self.errors.append({"database": database, "error": safe_error(exc)})
             for name in datasets:
                 if time.monotonic() >= deadline:
-                    break
+                    if not backfill:
+                        break
+                    self.errors.append({"dataset": name, "error": "BUDGET_EXHAUSTED",
+                                        "unverified_start": start or self.config.data["start_date"],
+                                        "unverified_end": end or requested})
+                    continue
                 spec = get_spec(name)
                 if source_group(name) in blocked_sources:
                     results[name] = {"status": "source_cooldown"}
@@ -413,14 +420,14 @@ class Runner:
                 try:
                     target = self._target(spec, end or requested)
                     catalog = self.catalog(spec)
-                    states = (None if due
-                              else self.store(spec.database).states(name))
-                    first = start or self.config.data["start_date"]
+                    first = date.fromisoformat(start).isoformat() if start else self.config.data["start_date"]
                     if due and not start:
                         due_floor = (date.fromisoformat(target) - timedelta(days=45)).isoformat()
                         if due_floor > first:
                             first = due_floor
                     if first > target:
+                        if backfill:
+                            raise ValueError("backfill start follows end")
                         continue
                     if spec.event_data and name not in {"alist_daily", "alist_detail"}:
                         days = [(date.fromisoformat(first) + timedelta(days=i)).isoformat()
@@ -491,19 +498,17 @@ class Runner:
                     cutoff = refresh_cutoff(spec, self.clock())
                     completed, failed = 0, 0
                     stop_dataset = False
+                    pending = set(days) if backfill else set()
+                    gaps = {}
+                    budget_exhausted = False
                     for day in reversed(days):
                         if time.monotonic() >= dataset_deadline or stop_dataset:
                             break
                         subset = catalog
-                        day_states = (
-                            self.store(spec.database).states(name, day)
-                            if due else [
-                                state for state in states
-                                if str(state["target_date"])[:10] == day
-                                and (not state.get("source")
-                                     or state["source"] == spec.source)
-                            ]
-                        )
+                        # A full stock-day already holds thousands of receipts.
+                        # Never load the entire historical inventory into memory.
+                        day_states = self.store(spec.database).states(name, day)
+                        attempted = False
                         day_states = [
                             state for state in day_states
                             if not state.get("source")
@@ -560,8 +565,10 @@ class Runner:
                             for offset in range(0, len(selected), size):
                                 remaining = dataset_deadline - time.monotonic()
                                 if remaining < 1 or stop_dataset:
+                                    budget_exhausted |= remaining < 1
                                     break
                                 current_batch = selected[offset:offset + size]
+                                attempted = True
                                 outcome = self.acquire(current_batch, remaining)
                                 if name == "capital_flow_daily" and outcome.get("complete", 0):
                                     staged_this_run = True
@@ -586,14 +593,26 @@ class Runner:
                                      or not flow_health.get(day, False))):
                             self.store(spec.database).publish_capital_flow_day(
                                 spec, day, set(subset), self.clock())
+                        if backfill:
+                            if attempted or name == "capital_flow_daily":
+                                day_states = self.store(spec.database).states(name, day)
+                            coverage = summarize(spec, day, subset, day_states)
+                            pending.remove(day)
+                            if coverage["status"] != "complete" and (coverage["expected"] or not catalog):
+                                gaps[day] = coverage["missing"]
+                    budget_exhausted |= time.monotonic() >= dataset_deadline
                     results[name] = {"completed_units": completed, "failed_units": failed,
-                                     "status": "budget_exhausted" if time.monotonic() >= dataset_deadline else "attempted"}
+                                     "status": "budget_exhausted" if budget_exhausted else "attempted"}
+                    if backfill:
+                        results[name].update(total_days=len(days), complete_days=len(days) - len(gaps) - len(pending),
+                                             missing_by_date=gaps, unverified_dates=sorted(pending))
                 except Exception as exc:
                     self.errors.append({"dataset": name, "error": safe_error(exc)})
                     if spec.source == "guojin_qmt":
                         qmt_ready = False
             report = self.status([n for n in datasets if get_spec(n).period != "tick" and n != "reference"], end or requested)
-            return {"status": "partial" if self.errors or report["status"] != "complete" else "complete",
+            incomplete = any(run.get("missing_by_date") or run.get("unverified_dates") for run in results.values())
+            return {"status": "partial" if self.errors or incomplete or report["status"] != "complete" else "complete",
                     "errors": self.errors, "runs": results, "latest": report}
 
     def reference(self, asset_class, codes, period="instrument", target=None):

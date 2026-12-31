@@ -23631,14 +23631,19 @@ def _paper_plan_portfolio_risk(
     by_key = {
         str(row.get("strategy_key") or ""): row for row in strategies
     }
-    series = {
-        key: (_portfolio_entity_risk_series(by_key.get(key) or {}).get("daily") or {})
-        for key in sleeve_bp
-    }
+    series = {}
+    missing_evidence = []
+    for key in sleeve_bp:
+        evidence = _portfolio_entity_risk_evidence(by_key.get(key) or {})
+        verified = _validated_portfolio_risk_evidence(evidence)
+        if verified is None:
+            missing_evidence.append(key)
+        else:
+            series[key] = verified[0]
     common: set[str] | None = None
     for daily in series.values():
         common = set(daily) if common is None else common & set(daily)
-    days = sorted(common or ())
+    days = [] if missing_evidence else sorted(common or ())
     returns = [
         sum(float(series[key][day]) * bp / 10_000.0
             for key, bp in sleeve_bp.items())
@@ -23653,7 +23658,9 @@ def _paper_plan_portfolio_risk(
             "annualized_volatility_pct": None,
             "expected_shortfall_95_pct": None,
             "risk_multiplier": 0.0,
-            "reason": "全局组合风险样本不足，新增模拟买入保持现金",
+            "reason": ("策略风险证据缺失或校验失败，新增模拟买入保持现金（"
+                       + "、".join(sorted(missing_evidence)) + "）"
+                       if missing_evidence else "全局组合风险样本不足，新增模拟买入保持现金"),
         }
     mean = sum(returns) / len(returns)
     variance = sum((value - mean) ** 2 for value in returns) / max(

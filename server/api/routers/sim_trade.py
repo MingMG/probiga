@@ -25,6 +25,7 @@ from server.engine.sim_trade_engine import (
     fetch_recommended_candidates,
     _ensure_tables,
     _is_trading_time,
+    _portfolio_valuation_view,
 )
 
 logger = logging.getLogger(__name__)
@@ -72,35 +73,6 @@ def _metric_number(value) -> float | None:
     except (TypeError, ValueError):
         return None
     return number if math.isfinite(number) else None
-
-
-def _portfolio_valuation_view(state: dict, missing_codes: list[str]) -> dict:
-    """Expose unknown marks without changing the engine's cash accounting."""
-    state = dict(state)
-    state["accounting_basis"] = "CURRENT_POSITION_LEDGER"
-    missing = {str(code).zfill(6) for code in missing_codes}
-    state["missing_prices"] = sorted(missing)
-    state["valuation_status"] = "MISSING_HOLDING_PRICES" if missing else "AVAILABLE"
-    if not missing:
-        return state
-    for key in (
-        "unrealized_profit", "total_equity", "holding_value", "cash_buffer_amount",
-        "cash_available_after_buffer", "max_total_position_amount",
-        "total_available_for_position", "position_usage_rate",
-    ):
-        state[key] = None
-    unvalued_strategies = set()
-    holdings = []
-    for original in state.get("holdings") or []:
-        row = dict(original)
-        if str(row.get("stock_code") or "").zfill(6) in missing:
-            unvalued_strategies.add(str(row.get("strategy_type") or ""))
-            row.update(cur_price=None, market_value=None, unrealized_profit=None)
-        holdings.append(row)
-    state["holdings"] = holdings
-    state["used_by_stock"] = {code: None if str(code).zfill(6) in missing else value for code, value in (state.get("used_by_stock") or {}).items()}
-    state["used_by_strategy"] = {key: None if key in unvalued_strategies else value for key, value in (state.get("used_by_strategy") or {}).items()}
-    return state
 
 
 def _normalize_trade_mode(trade_mode: str) -> str:
@@ -853,7 +825,7 @@ def sim_trade_dashboard(trade_mode: str = Query(default="live")):
             )
             state = result["portfolio_state"]
             result["summary"]["cash_available"] = state.get("cash_available")
-            if not missing_valuation_codes:
+            if not state.get("missing_prices"):
                 equity = _metric_number(state.get("total_equity"))
                 result["summary"].update({
                     "total_equity": equity,

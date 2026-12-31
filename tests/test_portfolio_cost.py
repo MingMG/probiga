@@ -46,11 +46,11 @@ class PortfolioCostTest(unittest.TestCase):
         self.assertEqual(result["trade_shares"], 50)
         self.assertEqual(result["new_shares"], 50)
 
-    def test_sell_more_than_holding_caps_at_holding(self):
+    def test_sell_more_than_holding_is_rejected(self):
         result = portfolio_calc_next_position("sell", 10, 100, 12, 200)
-        self.assertEqual(result["status"], "ok")
-        self.assertEqual(result["trade_shares"], 100)
-        self.assertEqual(result["new_shares"], 0)
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["available_shares"], 100)
+        self.assertNotIn("trade_shares", result)
 
     def test_sell_without_holding_returns_error(self):
         result = portfolio_calc_next_position("sell", 0, 0, 12, 100)

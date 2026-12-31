@@ -513,12 +513,12 @@ def _manual_hash_patches(rows: list[dict]):
 def test_watchlist_writer_uses_manual_bookkeeping_and_keeps_portfolio_ledger():
     writes = []
     with patch.object(
-        hot_data,
-        "_exec_sql",
+        hot_data._PortfolioBook,
+        "write",
         side_effect=lambda sql, params=None: writes.append((sql, params)),
     ):
         hot_data._watchlist_write_flow(
-            "000101", "SYNTHETIC-A", "buy", 10.0, 100
+            hot_data._PortfolioBook(create_engine("sqlite://")), "000101", "SYNTHETIC-A", "buy", 10.0, 100, "receipt"
         )
 
     assert len(writes) == 1

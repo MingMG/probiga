@@ -402,6 +402,7 @@ def _capital_flow_execution_payload(
     target_kind = str(execution.get("target_kind") or "")
     partition_sha256 = str(payload.get("partition_sha256") or "").lower()
     captured_at = str(payload.get("captured_at") or "")
+    captured_time = _machine_timestamp(captured_at)
     if (
         row_count <= 0
         or min(
@@ -420,7 +421,7 @@ def _capital_flow_execution_payload(
         or execution.get("partition_sha256") != partition_sha256
         or payload.get("execution_mode") != mode
         or execution.get("captured_at") != captured_at
-        or _machine_timestamp(captured_at) is None
+        or captured_time is None
         or execution.get("source_counts") != source_counts
         or not normalized_source_counts
         or set(normalized_source_counts) - _CAPITAL_FLOW_SOURCE_IDS
@@ -462,6 +463,14 @@ def _capital_flow_execution_payload(
             and execution.get("partition_replaced") is False
         )
     elif mode == _CAPITAL_FLOW_EXECUTION_CURRENT_LIVE:
+        if live_count:
+            first = _shanghai_machine_timestamp(execution.get("live_primary_first_at"))
+            last = _shanghai_machine_timestamp(execution.get("live_primary_last_at"))
+            if (first is None or last is None or first.hour < 15
+                    or first.date().isoformat() != payload.get("trade_date")
+                    or last.date() != first.date()
+                    or not first <= last <= captured_time):
+                return None
         valid = (
             target_kind == "current"
             and existing_count == 0
@@ -520,10 +529,16 @@ def _validate_capital_flow_persisted_receipt(
         from tools import crawl_realtime_batch as flow
 
         target = str(payload.get("trade_date") or "")
-        target_codes = flow._read_target_traded_flow_codes(engine, target)
+        target_codes, optional_codes = flow._read_target_flow_codes(engine, target)
         stored = flow._read_existing_flow_partition(engine, target)
-        verified = flow._validate_exact_flow_frame(
+        required, _, optional_count = flow._inspect_reusable_flow_partition(
             stored,
+            trade_date=target,
+            target_codes=target_codes,
+            optional_codes=optional_codes,
+        )
+        verified = flow._validate_exact_flow_frame(
+            required,
             trade_date=target,
             target_codes=target_codes,
         )
@@ -544,7 +559,7 @@ def _validate_capital_flow_persisted_receipt(
         return False, "capital-flow persisted partition identity differs from receipt"
     return True, (
         "capital-flow exact persisted partition verified: "
-        f"date={target} rows={len(verified)} sha256={partition_sha256}"
+        f"date={target} rows={len(verified)} optional={optional_count} sha256={partition_sha256}"
     )
 
 

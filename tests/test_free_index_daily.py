@@ -12,6 +12,12 @@ from biz.stock_market import sync_stock_market
 from tools import sync_free_index_daily as collector
 
 
+class RepairClock(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return datetime(2026, 11, 7, 0, 15, tzinfo=tz)
+
+
 @pytest.fixture
 def index_repair_database():
     engine = create_engine("sqlite+pysqlite:///:memory:")
@@ -44,11 +50,6 @@ def index_repair_database():
 def test_exact_index_repair_preserves_original_rows_and_scope(index_repair_database, monkeypatch):
     from server.common.index_daily_publication import FREE_BAR_RECEIPT_SCHEMA, free_index_bar_hash
 
-    class RepairClock(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return cls(2026, 11, 7, 0, 15, tzinfo=tz)
-
     monkeypatch.setattr(collector, "datetime", RepairClock)
     target = "2026-11-06"
     source_row = dict(index_code="000300", trade_time=f"{target} 15:00:00", trade_date=target,
@@ -80,10 +81,11 @@ def test_exact_index_repair_preserves_original_rows_and_scope(index_repair_datab
         assert collector._repair_publish(connection, target, candidate) == []
 
 
-def test_individual_index_receipt_reads_its_security_without_scanning_history(index_repair_database):
+def test_individual_index_receipt_reads_its_security_without_scanning_history(index_repair_database, monkeypatch):
     from time import monotonic
     from server.common.index_daily_publication import load_verified_index_daily_bars
 
+    monkeypatch.setattr(collector, "datetime", RepairClock)
     engine = index_repair_database
     day = "2026-11-06"
     values = dict(index_code="000300", trade_time=f"{day} 15:00:00", trade_date=day,
@@ -97,6 +99,10 @@ def test_individual_index_receipt_reads_its_security_without_scanning_history(in
               (:code,'2020-01-02 15:00:00','2020-01-02',1,10,11,12,9,100,1000,1,10,'2020-01-02 17:00:00')
         """), [{"code": f"{code:06}"} for code in range(10000, 30000)])
     with engine.connect() as connection:
+        assert not load_verified_index_daily_bars(
+            engine, engine, sessions=[day], codes=["000300"],
+            as_of=datetime(2026, 11, 7, 0, 14, 59), deadline=monotonic() + 5,
+        )
         sqlite = connection.connection.driver_connection
         sqlite.set_progress_handler(lambda: 1, 6000)
         try:
@@ -305,11 +311,6 @@ def test_exact_index_job_checkpoints_partial_october_scope_and_reuses_proof(
     monkeypatch.setattr(collector, "_DATABASE_IDENTITY", text("SELECT 'test-db','test'"))
     target = "2026-10-09"
 
-    class RepairClock(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return datetime(2026, 11, 7, 0, 15, tzinfo=tz)
-
     monkeypatch.setattr(collector, "datetime", RepairClock)
     monkeypatch.setattr(collector, "authoritative_closed_trade_date",
         lambda conn, **kwargs: authoritative_closed_trade_date(
@@ -386,6 +387,8 @@ def test_exact_index_dispatch_uses_existing_manual_task_and_preserves_normal_cro
     ]
     with pytest.raises(ValueError, match="exact manual scope"):
         build_scheduler_task_args({**task, "_trigger_source": "scheduled"}, task["script_path"], target)
+    with pytest.raises(ValueError, match="exact manual scope"):
+        build_scheduler_task_args({**task, "_index_repair_codes": ("000001", "987654")}, task["script_path"], target)
 
     finished = {**FREE_INDEX_DAILY_TASK, "last_triggered_at": "2026-11-06 17:14:00",
                 "last_run_status": "success", "last_run_output": json.dumps({"target_date": target})}
@@ -395,6 +398,83 @@ def test_exact_index_dispatch_uses_existing_manual_task_and_preserves_normal_cro
         "requested_codes": list(collector.PUBLIC_INDEX_DAILY_CODES),
     })}
     assert not _cron_due(scheduled, now=datetime(2026, 11, 6, 17, 30))
+
+    failed = dict(finished, last_run_status="failed", last_triggered_at="2026-11-06 17:29:59")
+    assert not _cron_due(failed, now=datetime(2026, 11, 6, 17, 30))
+    prior = json.dumps({"schema": collector.RESULT_SCHEMA, "target_date": "2026-11-05",
+                        "requested_codes": ["000001"]})
+    for row, due in ((finished, True), (scheduled, False)):
+        history = dict(row, last_run_output=prior + "\n" + row["last_run_output"])
+        assert _cron_due(history, now=datetime(2026, 11, 6, 17, 30)) == due
+
+
+def test_same_day_full_index_result_supersedes_repair_without_merging_receipts(index_repair_database):
+    from server.api.scheduler_runtime import _cron_due, _terminal_update_projection
+    from server.common.scheduler_tasks import claim_scheduler_task_run
+    from server.common.scheduler_validation import scheduler_output_status
+    from tools.qmt_host_ownership_contract import FREE_INDEX_DAILY_TASK
+
+    def receipt(codes):
+        return json.dumps(dict(schema=collector.RESULT_SCHEMA, target_date="2026-11-06", status="COMPLETE",
+                               missing_codes=[], requested_codes=codes, verified_codes=codes,
+                               database_writes=True, qmt_attestation_claimed=False))
+
+    partial, full = receipt(["000001"]), receipt(collector.PUBLIC_INDEX_DAILY_CODES)
+    assert scheduler_output_status(FREE_INDEX_DAILY_TASK, partial + "\n" + full, return_code=0) == "failed"
+    assert scheduler_output_status(FREE_INDEX_DAILY_TASK, full, return_code=0) == "success"
+    stamp = "2026-11-06 17:20:00"
+    identity = dict(task_id=139, task_type="free_index_daily_canonical", run_at=stamp)
+    with index_repair_database.begin() as conn:
+        conn.connection.driver_connection.create_function("NOW", 0, lambda: stamp)
+        conn.execute(text("""CREATE TABLE st_scheduled_tasks (
+            id INTEGER, task_type TEXT, enabled INTEGER, last_run_status TEXT, last_run_duration INTEGER,
+            last_run_output TEXT, last_run_at TEXT, last_triggered_at TEXT, updated_at TEXT)"""))
+        conn.execute(text("""INSERT INTO st_scheduled_tasks VALUES
+            (139,:task_type,1,'success',1,:output,'2026-11-06 17:14:00','2026-11-06 17:14:00',NULL)"""),
+            dict(task_type=identity["task_type"], output=partial))
+        assert claim_scheduler_task_run(conn, 139)
+        _terminal_update_projection(conn, dict(identity=identity, outcome=dict(status="success", duration=10),
+                                               observed_at="2026-11-06 17:20:10"), full)
+        row = dict(conn.execute(text("SELECT * FROM st_scheduled_tasks")).mappings().one())
+    assert row["last_run_output"] == full
+    assert not _cron_due({**FREE_INDEX_DAILY_TASK, **row}, now=datetime(2026, 11, 6, 17, 30))
+
+
+@pytest.mark.parametrize("day,partial,due", [
+    ("2026-10-09", False, True), ("2026-11-06", True, True), ("2026-11-06", False, False),
+])
+def test_index_ordinary_scheduler_poll_after_manual_success(monkeypatch, day, partial, due):
+    from unittest.mock import MagicMock
+    from server.api import scheduler_runtime as runtime
+    from tools.qmt_host_ownership_contract import FREE_INDEX_DAILY_TASK
+
+    row = dict(FREE_INDEX_DAILY_TASK, id=139, last_triggered_at="2026-11-06 17:14:00",
+               last_run_status="success", last_run_output=json.dumps({
+                   "schema": collector.RESULT_SCHEMA, "target_date": day,
+                   "requested_codes": ["000001"] if partial else list(collector.PUBLIC_INDEX_DAILY_CODES),
+               }))
+    engine = MagicMock()
+    result = engine.connect.return_value.__enter__.return_value.execute.return_value
+    result.keys.return_value = tuple(row)
+    result.fetchall.return_value = [tuple(row.values())]
+    monkeypatch.setenv("PROBIGA_SCHEDULER_EXECUTOR_ROLE", "linux_standalone")
+    monkeypatch.setattr(runtime, "get_engine", lambda: engine)
+    monkeypatch.setattr(runtime, "_now_shanghai_naive", lambda: datetime(2026, 11, 6, 17, 30))
+    for name in ("_write_scheduler_heartbeat", "_retry_pending_terminal_writes", "_cleanup_stale_running_tasks",
+                 "_maybe_cleanup_history", "_attach_daily_recovery_targets", "_attach_research_pool_recovery_target",
+                 "_attach_release_analysis_recovery_request"):
+        monkeypatch.setattr(runtime, name, lambda *a, **kw: None)
+    monkeypatch.setattr(runtime, "_standalone_heartbeat_allows_dispatch", lambda *a: (True, {}))
+    monkeypatch.setattr(runtime, "_release_catchup_disabled_for_deferred_database", lambda: True)
+    monkeypatch.setattr(runtime, "_qmt_windows_dispatch_preflight", lambda *a, **kw: (False, "linux_only"))
+    monkeypatch.setattr(runtime, "_should_skip_non_trading_day", lambda *a: False)
+    monkeypatch.setattr(runtime, "_wait_for_scheduler_poll", lambda *a: True)
+    monkeypatch.setattr(runtime, "_scheduler_stopping", False)
+    monkeypatch.setattr(runtime, "_running_task_ids", set())
+    claim = MagicMock(return_value=(False, None))
+    monkeypatch.setattr(runtime, "_claim_task_run_with_audit", claim)
+    runtime._check_and_run_tasks(mode="standalone")
+    assert claim.call_count == int(due)
 
 
 def test_index_api_claims_existing_task_for_exact_closed_scope(index_repair_database, monkeypatch):

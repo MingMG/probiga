@@ -5,6 +5,7 @@ issued in the past. Receipt time and the hypothetical decision clock stay distin
 """
 from __future__ import annotations
 
+from collections import Counter
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 import hashlib
@@ -32,6 +33,8 @@ PRICE_FIELDS = frozenset({"change_pct", "previous_change_pct", "pct_5", "pct_20"
     "close_location_value", "relative_change_pct", "relative_20d_pct", "market_change_pct",
     "market_breadth_pct", "market_return_20d_pct"})
 BAR_COLUMNS = ("stock_code", "trade_date", "open", "high", "low", "close", "pre_close", "volume", "amount")
+SIGNAL_BATCH_SIZE = 16
+MAX_HISTORY_ROWS = 500000
 logger = logging.getLogger(__name__)
 
 
@@ -55,9 +58,11 @@ def supports_price_rule(rule):
 
 def replay_contract():
     from server.common.formal_source_identity import frozen_source_sha256
+    from server.common import research_execution_math
     from server.engine import strategy_rule_replay
     return canonical_sha256({"price_research": frozen_source_sha256(Path(__file__)),
         "execution": hashlib.sha256(Path(strategy_rule_replay.__file__).read_bytes()).hexdigest(),
+        "execution_math": frozen_source_sha256(Path(research_execution_math.__file__)),
         "pandas": pd.__version__, "scope": "RETROSPECTIVE_VERIFIED_INPUTS"})
 
 
@@ -339,12 +344,16 @@ def _validate_bar_day(rows, day, expected, scope, allowed):
         raise ValueError(day + ' 的行情证券集合与冻结证明不一致')
 
 
+def _input_counts(inputs):
+    return {day: n for part in inputs.values() for day, n in part["row_counts"].items()}
+
+
 def _read_bars(connection, days, inputs, cutoff):
     deadline = time.monotonic() + 600
     scopes = _resolved_scopes(connection, inputs, days, cutoff)
     bindings = {d: scopes[d]["catalog"] for d in days}
-    expected = {day: n for part in inputs.values() for day, n in part["row_counts"].items()}
-    if sum(expected[d] for d in days) > 500000:
+    expected = _input_counts(inputs)
+    if sum(expected[d] for d in days) > MAX_HISTORY_ROWS:
         raise ValueError("单步历史行情超过500000行的内存上限")
     proofs = {day: proof for part in inputs.values() for day, proof in part.get('proofs', {}).items()}
     frozen = {day: proofs[day] for day in days if proofs.get(day, {}).get('provider') == 'qmt_datadir'}
@@ -427,7 +436,6 @@ def _read_bars(connection, days, inputs, cutoff):
     seen = {str(r["trade_date"])[:10] for r in rows}
     if seen != set(days):
         raise ValueError("历史行情读取缺少交易日：" + ",".join(sorted(set(days) - seen)))
-    from collections import Counter
     counts = Counter(str(r["trade_date"])[:10] for r in rows)
     if any(counts[day] != expected[day] for day in days):
         raise ValueError("已冻结的回测行情覆盖在读取时发生变化")
@@ -442,6 +450,56 @@ def _read_bars(connection, days, inputs, cutoff):
         if expected_hash is not None and actual_hash != expected_hash:
             raise ValueError(day + " 的行情证券集合与冻结证明不一致")
     return rows
+
+
+def _signal_history(connection, campaign, inputs, signals, days):
+    """Backfill only missing observations from earlier verified partitions."""
+    sessions = campaign["input_sessions"]
+    cutoff = campaign["knowledge_cutoff"]
+    width = campaign["warmup_count"]
+    # Anchor numerical rolling windows to a fixed block even after a mid-block yield.
+    first = campaign["sessions"][campaign["cursor"] // SIGNAL_BATCH_SIZE * SIGNAL_BATCH_SIZE]
+    anchor = sessions.index(first)
+    start = anchor - width
+    if start < 0:
+        raise ValueError("量价回测预热区间不完整")
+    deadline = time.monotonic() + 600
+    raw = _read_bars(connection, sessions[start:sessions.index(days[-1]) + 1], inputs, cutoff)
+    # A 60-bar high includes today. A 20-bar percentage change needs 20 prior closes.
+    prior = max(20, width - 1)
+    counts = Counter(r["stock_code"] for r in raw if str(r["trade_date"])[:10] < first)
+    current = Counter(r["stock_code"] for r in raw if str(r["trade_date"])[:10] >= first)
+    # The last completed block bounds available history, including newly listed stocks.
+    previous = signals.get(sessions[anchor - 1], {}).get("history_counts") if start else counts
+    if previous is None:
+        raise ValueError("量价回测缺少上一批个股有效记录数")
+    missing = {code: min(prior, previous.get(code, 0)) - counts[code] for code in current
+               if counts[code] < min(prior, previous.get(code, 0))}
+    expected = _input_counts(inputs)
+    while missing:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("量价回测有效历史回读超过600秒总时限")
+        if start == 0:
+            raise ValueError("量价回测历史记录数与已完成断点不一致")
+        earlier, room = start, MAX_HISTORY_ROWS - len(raw)
+        while earlier > max(0, start - SIGNAL_BATCH_SIZE) and expected[sessions[earlier - 1]] <= room:
+            earlier -= 1
+            room -= expected[sessions[earlier]]
+        if earlier == start:
+            raise ValueError("单步历史行情超过500000行的内存上限")
+        batch = _read_bars(connection, sessions[earlier:start], inputs, cutoff)
+        for row in reversed(batch):
+            code = row["stock_code"]
+            if code in missing:
+                raw.append(row)
+                missing[code] -= 1
+                if not missing[code]:
+                    del missing[code]
+        start = earlier
+        del batch
+    frame = technical_history(raw)  # Sorts by symbol and date before any rolling operation.
+    frame["history_length"] = frame.groupby("stock_code").cumcount() + 1
+    return frame, dict(Counter(previous) + current)
 
 
 def _identity_rows(connection, day):
@@ -596,15 +654,13 @@ def advance_replay(connection, state, proposals, campaign, *, checkpoint=None):
         if campaign["cursor"] >= len(campaign["groups"]):
             campaign.update(phase="SIGNALS", cursor=0)
     elif phase == "SIGNALS":
-        days = campaign["sessions"][campaign["cursor"]:campaign["cursor"] + 16]
+        cursor = campaign["cursor"]
+        days = campaign["sessions"][cursor:(cursor // SIGNAL_BATCH_SIZE + 1) * SIGNAL_BATCH_SIZE]
         campaign["current_unit"] = "历史量价与选股 " + days[0] + " 至 " + days[-1]
         if checkpoint:
             progress()
             checkpoint(campaign, [], completed=False)
-        end_index = campaign["input_sessions"].index(days[-1])
-        start_index = campaign["input_sessions"].index(days[0]) - campaign["warmup_count"]
-        raw = _read_bars(connection, campaign["input_sessions"][start_index:end_index + 1], inputs, campaign["knowledge_cutoff"])
-        frame = technical_history(raw)
+        frame, history_counts = _signal_history(connection, campaign, inputs, signals, days)
         processed = 0
         for day in days:
             if processed and time.monotonic() >= deadline:
@@ -619,8 +675,13 @@ def advance_replay(connection, state, proposals, campaign, *, checkpoint=None):
                     "industry": r["industry"], "signal_date": day, "signal_known_at": max(day + " 15:35:00", proof.get("captured_at", "")),
                     "clock_basis": "HYPOTHETICAL_DAILY_CLOSE", "rule_proposed_at": state["proposal_generated_at"],
                     "identity_proof": proof, "rank": i + 1, "score": r["research_rule_score"]} for i, r in enumerate(picked)]
-            signals[day] = emit("S", day, {"signals_by_rule": selected, "market": market,
-                "identity_proof": proof, "source_rows": len(rows), "technical_formula": campaign["contract"]})
+            short = {r["stock_code"]: r["history_length"] for r in data
+                     if r["history_length"] < max(21, campaign["warmup_count"])}
+            part = {"signals_by_rule": selected, "market": market, "incomplete_history": short,
+                    "identity_proof": proof, "source_rows": len(rows), "technical_formula": campaign["contract"]}
+            if day == days[-1]:
+                part["history_counts"] = history_counts
+            signals[day] = emit("S", day, part)
             campaign["completed_units"] += 1
             processed += 1
         campaign["cursor"] += processed

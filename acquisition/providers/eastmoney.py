@@ -368,17 +368,18 @@ class EastmoneyProvider:
             if not isinstance(items, list):
                 raise ProviderError("INVALID_RESPONSE", "Notice list is missing")
             for raw in items:
-                if not isinstance(raw, dict) or not isinstance(raw.get("codes"), list):
+                if not isinstance(raw, dict) or not isinstance(raw.get("codes"), list) or not raw["codes"]:
                     raise ProviderError("INVALID_RESPONSE", "Notice security associations are missing")
                 # The all-market feed also carries pre-listing application
                 # identifiers such as A12345. They are outside this A-share
                 # dataset; retain only canonical six-digit associations.
-                associations = {item["stock_code"] for item in raw["codes"]
-                                if isinstance(item, dict)
-                                and isinstance(item.get("stock_code"), str)
-                                and re.fullmatch(r"\d{6}", item["stock_code"])}
-                if not associations:
-                    continue
+                associations = set()
+                for item in raw["codes"]:
+                    code = item.get("stock_code") if isinstance(item, dict) else None
+                    if not isinstance(code, str) or not re.fullmatch(r"(?:[0-9]{6}|A[0-9]{5})", code):
+                        raise ProviderError("INVALID_RESPONSE", "Notice security association is invalid")
+                    if not code.startswith("A"):
+                        associations.add(code)
                 art_code = raw.get("art_code")
                 if not isinstance(art_code, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", art_code) or art_code in seen:
                     raise ProviderError("DUPLICATE_IDENTITY", "Notice article identity is missing or duplicated")
@@ -386,6 +387,8 @@ class EastmoneyProvider:
                 notice_day = _day(raw.get("notice_date"))
                 if not request["start_date"] <= notice_day <= request["end_date"]:
                     raise ProviderError("SOURCE_DATE_MISMATCH", "Notice date is outside the requested range")
+                if not associations:
+                    continue
                 title = raw.get("title") or raw.get("title_ch")
                 if not isinstance(title, str) or not title.strip():
                     raise ProviderError("INVALID_RESPONSE", "Notice title is missing")

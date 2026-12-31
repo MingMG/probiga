@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """Pure portfolio calculations shared by API handlers and tests."""
 
+import math
+
 PORTFOLIO_COMMISSION_RATE = 0.00025
 PORTFOLIO_MIN_COMMISSION = 5.0
 PORTFOLIO_STAMP_DUTY_RATE = 0.0005
@@ -30,6 +32,14 @@ def portfolio_should_preserve_existing_position(
         and float(requested_cost or 0) <= 0
         and int(requested_shares or 0) <= 0
     )
+
+
+def portfolio_day_trades(rows):
+    """A same-day opening snapshot replaces earlier opening estimates."""
+    for i in range(len(rows) - 1, -1, -1):
+        if rows[i].get("source") == "position_add":
+            return rows[i:]
+    return rows
 
 
 def portfolio_cost_profit(shares: int, cur_price: float, cost_price: float) -> float | None:
@@ -66,11 +76,13 @@ def portfolio_calc_next_position(
     px = float(price or 0)
     if t not in ("buy", "sell"):
         return {"status": "error", "error": "交易类型无效"}
-    if px <= 0 or qty <= 0:
+    if not math.isfinite(px) or px <= 0 or qty <= 0:
         return {"status": "error", "error": "请输入有效价格和股数"}
     if t == "sell" and old_sh <= 0:
         return {"status": "error", "error": "当前无持仓，不能卖出"}
-    trade_shares = min(qty, old_sh) if t == "sell" else qty
+    if t == "sell" and qty > old_sh:
+        return {"status": "error", "error": f"减仓数量超出持仓，当前最多可登记 {old_sh} 股", "available_shares": old_sh}
+    trade_shares = qty
     new_shares = (old_sh - trade_shares) if t == "sell" else (old_sh + trade_shares)
     return {
         "status": "ok",
@@ -104,7 +116,7 @@ def portfolio_recalc_cost_from_history(
     # the source column.
     reset_index = None
     for index, row in enumerate(rows):
-        if str(row.get("source") or "").strip().lower() in {"initial", "position_add"}:
+        if str(row.get("source") or "").strip().lower() in {"initial", "position_add", "broker_balance"}:
             reset_index = index
     if reset_index is not None:
         rows = rows[reset_index:]

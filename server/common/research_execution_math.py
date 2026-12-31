@@ -1,9 +1,10 @@
 """Pure research fees and conservative stock rules shared by all replay readers."""
 from __future__ import annotations
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
+from math import isfinite
 from typing import Any
-from server.common.pit_execution_guard import nonlinear_impact_rate
+from server.common.pit_execution_guard import daily_bar_execution_disposition, nonlinear_impact_rate
 from server.trading_v2.config import canonical_json_hash
 RULE_VERSION = "instrument_rules_qmt_v2.0.0"
 
@@ -11,6 +12,40 @@ def can_buy(code: str) -> bool:
     """The 50k paper account cannot buy 688 shares. Keep them in market statistics."""
     symbol = str(code).strip().upper().removeprefix("SH.").removeprefix("SH")
     return not symbol.startswith("688")
+
+
+def continuous_reference(last_close, row, tick_size):
+    """An unverified change of even one tick invalidates holding-period NAV."""
+    try:
+        close = Decimal(str(last_close))
+        reference = Decimal(str(row.get("pre_close")))
+    except InvalidOperation:
+        return False
+    return (close.is_finite() and reference.is_finite() and close > 0 and reference > 0
+            and abs(close - reference) <= tick_size / 2)
+
+
+def opening_price(row):
+    """Only the opening print is known when sizing simultaneous orders."""
+    raw = row.get("open") if row else None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if not isinstance(raw, bool) and isfinite(value) and value > 0 else None
+
+
+def opening_buy_fills(day, orders, prices, dispositions):
+    """Apply daily execution evidence only after freezing every buy."""
+    for code, order in orders.items():
+        result = daily_bar_execution_disposition(prices[day, code], side="BUY")
+        if result["executable"]:
+            if order["entry_value"] <= result["daily_amount_cny"] * .01:
+                yield code, order
+                continue
+            result = {"status": "KNOWN_UNFILLED", "reason": "事后成交容量不足，原订单不按未来成交额缩量重算"}
+        dispositions.append({"stock_code": code, "trade_date": day, "side": "BUY",
+                             "quantity": order["quantity"], **result})
 
 
 def _execution_fee(

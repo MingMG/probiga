@@ -129,6 +129,7 @@ from server.common.scheduler_tasks import (
     update_scheduler_task,
 )
 from server.common.scheduler_task_lease import (
+    LEASE_SECONDS as TASK_OWNER_LEASE_SECONDS,
     TaskOwnerLease,
     encode as encode_task_owner_lease,
     expired as task_owner_lease_expired,
@@ -3584,6 +3585,35 @@ def _frozen_scheduler_window_open(task_type: str, now: datetime) -> bool:
     return start <= now.time() < end
 
 
+def _ordinary_cron_required_after_repair(row: dict, *, now: datetime) -> bool:
+    """A scoped manual repair cannot satisfy the ordinary daily publication."""
+    task_type = str(row.get("task_type") or "").strip()
+    if task_type not in {"market_overview_daily", "free_index_daily_canonical"} or _task_status_is_retryable(row):
+        return False  # The usual backoff still applies to failed attempts.
+    output = row.get("last_run_output")
+    if task_type == "market_overview_daily":
+        from server.common.market_close_ladder import CAPTURE_SCHEMA
+
+        return any(payload.get("schema") == CAPTURE_SCHEMA
+                   for payload in _iter_scheduler_output_payloads(output))
+    if task_type == "free_index_daily_canonical":
+        from server.common.index_daily_publication import FREE_INDEX_RESULT_SCHEMA, PUBLIC_INDEX_DAILY_CODES
+
+        prior_targets = _scheduler_output_target_dates(output)
+        target = _row_recovery_target(row, now=now).isoformat()
+        if prior_targets and max(prior_targets) < target:
+            return True
+        return any(
+            payload.get("schema") == FREE_INDEX_RESULT_SCHEMA
+            and str(payload.get("target_date") or target) == target
+            and isinstance(payload.get("requested_codes"), list)
+            and all(isinstance(code, str) for code in payload["requested_codes"])
+            and set(payload["requested_codes"]) < set(PUBLIC_INDEX_DAILY_CODES)
+            for payload in _iter_scheduler_output_payloads(output)
+        )
+    return False
+
+
 def _critical_cron_catchup_allowed(row: dict, *, now: datetime, cron_time: str) -> bool:
     task_type = str(row.get("task_type") or "").strip()
     if task_type in _FROZEN_SCHEDULED_TASK_TYPES and not _frozen_scheduler_window_open(task_type, now):
@@ -3684,6 +3714,7 @@ def _critical_cron_catchup_allowed(row: dict, *, now: datetime, cron_time: str) 
     if (
         triggered_for_occurrence
         and not early_release_needs_ordinary
+        and not _ordinary_cron_required_after_repair(row, now=now)
         and not _bound_daily_target_has_changed(row)
     ):
         if not _task_status_is_retryable(row):
@@ -3820,28 +3851,8 @@ def _cron_due(row: dict, *, now: datetime) -> bool:
     if not last_triggered or last_triggered.date() < now.date():
         return True
 
-    if task_type == "market_overview_daily":
-        from server.common.market_close_ladder import CAPTURE_SCHEMA
-
-        if any(payload.get("schema") == CAPTURE_SCHEMA
-               for payload in _iter_scheduler_output_payloads(row.get("last_run_output"))):
-            return True
-
-    if task_type == "free_index_daily_canonical":
-        from server.common.index_daily_publication import FREE_INDEX_RESULT_SCHEMA, PUBLIC_INDEX_DAILY_CODES
-
-        prior_targets = _scheduler_output_target_dates(row.get("last_run_output"))
-        if len(prior_targets) == 1 and next(iter(prior_targets)) < target.isoformat():
-            # An explicit repair for an older session does not satisfy today's cron.
-            return True
-        if any(
-            payload.get("schema") == FREE_INDEX_RESULT_SCHEMA
-            and isinstance(payload.get("requested_codes"), list)
-            and all(isinstance(code, str) for code in payload["requested_codes"])
-            and set(payload["requested_codes"]) < set(PUBLIC_INDEX_DAILY_CODES)
-            for payload in _iter_scheduler_output_payloads(row.get("last_run_output"))
-        ):
-            return True
+    if _ordinary_cron_required_after_repair(row, now=now):
+        return True
 
     if (task_type in CROSS_MIDNIGHT_CRITICAL_CRON_TASK_TYPES
             and last_triggered < datetime.combine(
@@ -5936,6 +5947,7 @@ def _cleanup_stale_running_tasks(engine) -> int:
         # instead of inventing a terminal state.
         with _running_lock:
             has_local_process = task_id in _running_procs
+            registered_here = task_id in _running_task_ids or task_id in _running_history_uids
             registered_timeout = _running_timeout_minutes.get(task_id)
         timeout_minutes = (
             int(registered_timeout)
@@ -6003,6 +6015,14 @@ def _cleanup_stale_running_tasks(engine) -> int:
                     task_id,
                     started_at,
                 )
+            continue
+        # A separate API process may have claimed the run after this daemon
+        # started. Only the exact expired lease and a dead owner permit recovery.
+        if not has_local_process and not registered_here:
+            if (now - started_at).total_seconds() > TASK_OWNER_LEASE_SECONDS:
+                cleaned += int(_recover_interrupted_manual_claim(
+                    engine, data, started_at, require_lease=True,
+                ))
             continue
         if (
             timeout_minutes is None
@@ -6456,6 +6476,8 @@ def _recover_interrupted_manual_claim(
     engine,
     row: dict,
     started_at: datetime,
+    *,
+    require_lease: bool = False,
 ) -> bool:
     """Release an expired exact-run lease only after its owner has exited.
 
@@ -6533,7 +6555,10 @@ def _recover_interrupted_manual_claim(
                 ):
                     return False
                 owner_lease = read_task_owner_lease(history)
-                if trigger_source == "manual_ladder" and owner_lease is None:
+                if require_lease and (history.get("task_type") != row.get("task_type")
+                                      or (index == 0 and history_started_at != started_at)):
+                    return False
+                if (require_lease or trigger_source == "manual_ladder") and owner_lease is None:
                     return False
                 owner_evidence = "previous_build"
                 if owner_lease is not None:

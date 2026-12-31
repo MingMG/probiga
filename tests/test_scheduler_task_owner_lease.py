@@ -286,7 +286,12 @@ def test_same_build_manual_orphan_recovery_needs_expired_lease_and_absent_owner(
             c.execute(text("INSERT INTO st_daily_stage_attempt VALUES (:uid,'RUNNING',:until)"),
                 dict(uid=original["run_uid"], until=clock[0] + timedelta(minutes=1)))
     assert not claim_scheduler_task_run(engine, 112)
-    assert runtime._recover_interrupted_manual_claim(engine, {"id": 112}, started) is expected
+    with engine.begin() as c:
+        c.execute(text("ALTER TABLE st_scheduled_tasks ADD COLUMN script_path TEXT"))
+        c.execute(text("ALTER TABLE st_scheduled_tasks ADD COLUMN interval_minutes INTEGER"))
+    monkeypatch.setattr(runtime, "_scheduler_started_at", started - timedelta(hours=4))
+    monkeypatch.setattr(runtime, "_should_skip_task_for_host", lambda row: False)
+    assert runtime._cleanup_stale_running_tasks(engine) == int(expected)
     history = _history(engine)
     assert history["status"] == ("failed" if expected else "running")
     if expected:

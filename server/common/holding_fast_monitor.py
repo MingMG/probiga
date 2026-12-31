@@ -210,7 +210,7 @@ def run_holding_fast_cycle(
                 text(
                     f"SELECT stock_code, trans_type, price, shares, source "
                     f"FROM st_portfolio_trans_log WHERE stock_code IN ({binds}) "
-                    "AND trans_date = :td ORDER BY stock_code, id"
+                    "AND trans_date = :td AND COALESCE(source,'') NOT IN ('initial','broker_balance') ORDER BY stock_code, id"
                 ),
                 {**c_params, "td": trade_date},
             ).mappings().all()
@@ -365,7 +365,7 @@ def run_holding_fast_cycle(
         if chg_pct is None and cur_px > 0 and pre_px:
             chg_pct = round((cur_px / pre_px - 1.0) * 100.0, 2)
 
-        trades = today_trades_map.get(code, [])
+        trades = hot_data.portfolio_day_trades(today_trades_map.get(code, []))
         pos_date = str(h.get("position_date") or "")[:10]
         t1_blocked = bool(pos_date and pos_date >= trade_date)
         trade_state = hot_data._portfolio_today_trade_state(shares, trades)

@@ -147,6 +147,7 @@ def test_trading_v2_intraday_summary_projects_readonly_quotes_when_v2_table_empt
     engine = _sqlite_engine()
     with engine.begin() as conn:
         conn.execute(text("CREATE TABLE st_intraday_market_state_v2 (state_id TEXT, observed_at TEXT, created_at TEXT)"))
+        conn.execute(text("CREATE TABLE sm_stock_kline(trade_date TEXT, k_type INT, adjust_type INT, change_pct REAL)"))
         conn.execute(text("CREATE TABLE sm_stock_current (stock_code TEXT, short_name TEXT, price REAL, change_pct REAL, amount REAL, snapshot_at TEXT, data_source TEXT)"))
         conn.execute(text("CREATE TABLE st_qmt_realtime_sync_receipt_v2 (id INTEGER PRIMARY KEY, expected_count INTEGER, observed_count INTEGER, coverage REAL, source_provider TEXT)"))
         conn.execute(text("CREATE TABLE st_user_portfolio (id INTEGER PRIMARY KEY, stock_code TEXT, short_name TEXT, shares INTEGER, cost_price REAL)"))
@@ -157,7 +158,8 @@ def test_trading_v2_intraday_summary_projects_readonly_quotes_when_v2_table_empt
         conn.execute(text("INSERT INTO st_user_portfolio VALUES (1, '300133', '华策影视', 8300, 9.935)"))
 
     repo = TradingV2ReadRepository(engine)
-    with patch("server.common.current_data.get_current_engine", return_value=engine):
+    with patch("server.common.current_data.get_current_engine", return_value=engine), \
+         patch("server.common.kline_data.get_kline_engine", return_value=engine):
         summary = repo.intraday_summary(account_id="PAPER_V2_DEFAULT", limit=20)
     assert summary["automatic_real_order_submission"] is False
     assert summary["current_realtime_state"]["actionable"] is False
@@ -248,3 +250,46 @@ assert.equal(els.intradayCount.textContent, '1 条');
     assert "ratioPct(row.positive_breadth_pct)" in app_js
     assert "toLowerCase()" in app_js and "市场转折" in app_js and "初步信号" in app_js
     assert "hunter-watch-banner" in app_js and "/hot-data/hunter-watch" in app_js
+
+
+def test_minute_fallback_raw_identity_and_distinct_failure(monkeypatch):
+    from datetime import datetime
+    from types import SimpleNamespace
+    from server.api.routers import hot_data as api
+    monkeypatch.setattr(api, "minute_source_info", lambda: "db")
+    monkeypatch.setattr(api, "get_stock_minute_prices", lambda *a: [])
+    monkeypatch.setattr(api, "_now_shanghai_naive", lambda: datetime(2026, 12, 21, 11))
+    calls = []
+    payload = {"data": {"code": "600001", "market": 1, "trends": ["2026-12-21 10:30,10,11,11,10,3,3300,11"]}}
+    def response(*args, **kw):
+        calls.append(kw["params"]["secid"])
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: payload)
+    monkeypatch.setattr("requests.get", response)
+    def read():
+        return api.stock_minute("600001", "2026-12-21")
+    assert api.stock_minute("600001", "2026-12-18")["total"] == 0 and not calls
+    assert read()["data"][0]["price"] == 11 and calls == ["1.600001"]
+    payload["data"]["code"] = "600002"
+    assert read()["error"]
+    payload["data"]["code"] = "600001"
+    payload["data"]["trends"].append("2026-12-22 10:30,10,11,11,10,3,3300,11")
+    assert read()["error"]
+    payload["data"]["trends"] = []
+    assert read()["total"] == 0 and "error" not in read()
+    monkeypatch.setattr("requests.get", lambda *a, **k: (_ for _ in ()).throw(TimeoutError("source timeout")))
+    assert "source timeout" in read()["error"]
+
+
+def test_minute_fallback_market_clock(monkeypatch):
+    from datetime import datetime
+    from types import SimpleNamespace
+    from server.api.routers import hot_data as api
+    assert api._eastmoney_secid("920000")[0] == "0.920000"
+    monkeypatch.setattr(api, "minute_source_info", lambda: "db")
+    monkeypatch.setattr(api, "get_stock_minute_prices", lambda *a: [])
+    monkeypatch.setattr(api, "_now_shanghai_naive", lambda: datetime(2026, 12, 21, 13))
+    for stamp in ("03:15", "11:45", "14:00"):
+        data = {"code": "600001", "trends": [f"2026-12-21 {stamp},10,11,11,10,3,3300,11"]}
+        monkeypatch.setattr("requests.get", lambda *a, **kw: SimpleNamespace(
+            raise_for_status=lambda: None, json=lambda: {"data": data}))
+        assert api.stock_minute("600001", "2026-12-21")["error"]
