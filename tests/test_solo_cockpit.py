@@ -76,6 +76,8 @@ def test_completed_replay_is_redacted_date_bound_and_refreshed_without_reloading
     recent[0]["trades"] = 0
     raw = json.dumps(dict(mode="HISTORICAL_REPLAY", dates=dates, request=request, checks=checks,
                           summary=rows, recent_summary=recent)).encode()
+    # The 108-strategy report with all stress summaries exceeded 1 MiB.
+    raw = raw.ljust(1_057_664)
     digest = hashlib.sha256(raw).hexdigest()
     (folder / "replay.json").write_bytes(raw)
     with engine.begin() as conn:
@@ -103,9 +105,16 @@ def test_completed_replay_is_redacted_date_bound_and_refreshed_without_reloading
     receipt_path.write_text(json.dumps(receipt))
     assert cockpit._replay_scorecard(engine, "2025-02-11")["review_status"] == "NOT_STARTED"
     assert cockpit.build_solo_cockpit(engine)["backtest_scorecard"]["review_status"] == "COMPLETE"
+    receipt_path.write_bytes(json.dumps(receipt).encode().ljust(2**20 + 1))
+    assert cockpit._replay_scorecard(engine)["review_status"] == "BLOCKED"
     receipt_path.write_text(json.dumps(dict(receipt, input_sha256="unknown")))
     assert cockpit._replay_scorecard(engine)["review_status"] == "BLOCKED"
     (folder / "replay.json").write_bytes(raw + b" ")
+    assert cockpit._replay_scorecard(engine) == {"status": "BLOCKED"}
+    oversized = raw.ljust(2**21 + 1)
+    (folder / "replay.json").write_bytes(oversized)
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE st_job_v2 SET result_ref=:d"), dict(d=hashlib.sha256(oversized).hexdigest()))
     assert cockpit._replay_scorecard(engine) == {"status": "BLOCKED"}
 
 

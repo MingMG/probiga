@@ -101,19 +101,19 @@ def invalidate_solo_cockpit_cache(engine=None) -> None:
 _REPORT_ERRORS = (ValueError, KeyError, TypeError, AttributeError, OSError, RuntimeError, OverflowError)
 
 
-def _report_bytes(path: Path) -> bytes:
+def _report_bytes(path: Path, *, limit: int) -> bytes:
     if path.resolve(strict=True) != path or not path.is_file():
         raise ValueError("invalid report path")
     with path.open("rb") as stream:
-        raw = stream.read(1_048_577)
-    if len(raw) > 1_048_576:
+        raw = stream.read(limit + 1)
+    if len(raw) > limit:
         raise ValueError("report exceeds size limit")
     return raw
 
 
 def _review_status(folder, digest, cutoff):
     try:
-        receipt = json.loads(_report_bytes(folder / "review" / "receipt.json"))
+        receipt = json.loads(_report_bytes(folder / "review" / "receipt.json", limit=1 << 20))
         seen = datetime.fromisoformat(receipt["last_progress_at"])
         if seen > cutoff:
             return "NOT_STARTED"
@@ -346,7 +346,7 @@ def _replay_scorecard(engine, requested_date=None):
         if not root.is_absolute() or not re.fullmatch("[0-9a-f]{32}", job.job_id):
             raise ValueError("bad job location")
         folder = root.resolve(strict=True) / "causal-research" / job.job_id
-        raw = _report_bytes(folder / "replay.json")
+        raw = _report_bytes(folder / "replay.json", limit=2 << 20)
         if hashlib.sha256(raw).hexdigest() != job.result_ref:
             raise ValueError("report digest mismatch")
         report = json.loads(raw)
