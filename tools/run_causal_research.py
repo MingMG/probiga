@@ -46,7 +46,7 @@ def root():
     return Path(os.environ["PROBIGA_JOB_LOG_ROOT"]) / "causal-research"
 
 
-def request_for(start, end, last_signal):
+def request_for(start, end, last_signal, history_from=None, archive_digest=None, flow_digest=None):
     if not (date.fromisoformat(start) < date.fromisoformat(last_signal) < date.fromisoformat(end)
             < date.today() and (date.fromisoformat(end) - date.fromisoformat(start)).days <= 366):
         raise ValueError("expected closed historical range of at most one year")
@@ -54,7 +54,28 @@ def request_for(start, end, last_signal):
              "server/common/research_execution_math.py", "server/engine/strategy_rule_replay.py",
              "server/engine/strategy_four_lanes.py", "server/engine/replay_archive.py",
              "integrations/qmt/datadir.py", "server/common/qmt_history_coverage.py"]
-    return dict(start=start, end=end, last_signal=last_signal, capital=50000, costs=list(COSTS),
+    opts = {}
+    if history_from is not None:
+        year = date.fromisoformat(start).year
+        if not year-4 <= history_from <= year:
+            raise ValueError("daily diagnostics cover at most four prior years")
+        opts.update(history_from=history_from)
+        files.extend(["server/engine/" + module + ".py" for module in (
+            "selection_study","close_study","registry_research","paper_research","verified_strategy",
+            "strategy_rule_language","strategy_price_backtest","etf_research")])
+        files.extend(["tools/backtest_etf_robust.py", "tools/backtest_etf_ensemble.py",
+                      "server/trading_v2/job_worker.py", "server/engine/native_signal_math.py",
+                      "server/trading_v3/engine.py", "server/trading_v3/sleeves.py",
+                      "server/trading_v3/theme_features.py", "strategies/trading_v3.json"])
+    if archive_digest:
+        if len(archive_digest) != 64 or len(bytes.fromhex(archive_digest)) != 32:
+            raise ValueError("expected SHA256 archive evidence")
+        opts["archive_digest"] = archive_digest
+    if flow_digest:
+        if len(flow_digest) != 64 or len(bytes.fromhex(flow_digest)) != 32:
+            raise ValueError("expected SHA256 flow receipt")
+        opts["flow_digest"] = flow_digest
+    return dict(start=start, end=end, last_signal=last_signal, capital=50000, costs=list(COSTS), **opts,
                 protocol=_hash(b"".join((ROOT / path).read_bytes().replace(b"\r\n", b"\n") for path in files)))
 
 
@@ -242,10 +263,58 @@ def minute_snapshot(rows, codes, day, daily):
     return dict(bars=bars, sources=sum(by_code.values(), Counter()), recovery=recovery, conflicts=conflicts)
 
 
+def flow_receipts(folder, digest, dates, hashes):
+    from server.common.capital_flow_source_contract import EASTMONEY_DAILY_FLOW_SOURCES
+    header = (folder / "flow_evidence.json").read_bytes()
+    if _hash(header) != digest:
+        raise ValueError("flow receipt digest mismatch")
+    doc = json.loads(header)
+    path = folder / "flow_receipts.csv.gz"
+    if (doc["schema"] != "probiga.flow-receipts.v1" or doc["file"] != path.name
+            or doc["unit"] != "CNY" or doc["timezone"] != "Asia/Shanghai"
+            or doc["sha256"] != _hash(path.read_bytes())):
+        raise ValueError("invalid flow evidence")
+    data = pd.read_csv(path, dtype={"stock_code":str,"run_id":str})
+    if (len(data) != doc["rows"] or data.duplicated(["trade_date","stock_code"]).any()
+            or not data.source.eq("eastmoney_live").all()
+            or not data.source_api.eq("probiga:push2delay_clist_get").all()
+            or not data.flow_source.isin(EASTMONEY_DAILY_FLOW_SOURCES).all()):
+        raise ValueError("invalid closing flow sample")
+    hashes["flow_evidence.json"], hashes[path.name] = digest, doc["sha256"]
+    batches = {}
+    next_session = dict(zip(dates, dates[1:]))
+    for day, group in data.groupby("trade_date"):
+        info = doc["days"][day]
+        if day not in next_session:
+            continue
+        cutoff = int(next_session[day].replace("-","")+"092600")
+        known = pd.to_datetime(group.available.astype(str), format="%Y%m%d%H%M%S")
+        checked = pd.to_datetime(group.checked_at)
+        snap = pd.to_datetime(group.snapshot_at)
+        if (len(group) != info["accepted"] or not group.run_id.eq(str(info["run_id"])).all()
+                or not ((snap >= pd.Timestamp(day+" 15:00:00")) & (snap <= checked) & (checked <= known)
+                        & (group.available < cutoff) & (group.original_available >= cutoff)).all()):
+            raise ValueError(f"unverified flow time {day}")
+        batches[day] = group
+    return batches
+
+
+def apply_receipts(part, batches):
+    for day in set(part.trade_date) & batches.keys():
+        rows = batches[day]
+        matched = part[part.trade_date.eq(day)].reset_index().merge(
+            rows,on=["stock_code","trade_date","flow_source","flow"], validate="one_to_one",
+            suffixes=("_stored","_receipt"))
+        if len(matched)!=len(rows) or not matched.available_stored.eq(matched.original_available).all():
+            raise ValueError(f"flow value or source mismatch {day}")
+        part.loc[matched["index"],"available"] = matched.available_receipt.to_numpy()
+
+
 class Market:
     def __init__(self, engine, folder, deadline):
         self.engine, self.folder, self.deadline = engine, folder, deadline
         self.sources, self.hashes, self.daily_counts = Counter(), {}, {}
+        self.inventory = []
         for p in sorted(folder.glob("????-??-??-*.json")):
             raw = p.read_bytes()
             self.hashes[p.stem] = _hash(raw)
@@ -269,19 +338,31 @@ class Market:
         self.hashes[name] = _hash(path.read_bytes())
         return pd.read_csv(path, dtype={"stock_code":str}, low_memory=False)
 
-    def inputs(self, request):
+    def inputs(self, request, *, historical_year=None):
         start = request["start"]
+        if request.get("archive_digest"):
+            proof = self.folder / "qmt_verified_replay_days.jsonl"
+            digest = _hash(proof.read_bytes())
+            if digest != request["archive_digest"]:
+                raise ValueError("QMT archive evidence mismatch")
+            self.hashes[proof.name] = digest
         warm = (date.fromisoformat(start) - timedelta(days=120)).isoformat()
         dates = self.cached("calendar", "SELECT trade_date FROM si_trade_calendar WHERE trade_status=1 "
                             "AND trade_date BETWEEN :a AND :b ORDER BY trade_date",
                             dict(a=warm, b=request["end"])).trade_date.tolist()
-        if len([d for d in dates if d < start]) < 65 or not dates or dates[-1] != request["end"]:
+        if (len([d for d in dates if d < start]) < 65 or not dates
+                or (historical_year is None and dates[-1] != request["end"])
+                or (historical_year and (not dates[-1].startswith(f"{historical_year}-12-")
+                                      or sum(d >= start for d in dates) < 200))):
             raise ValueError("insufficient calendar warmup or end is not a session")
+        receipts = (flow_receipts(self.folder, request["flow_digest"], dates, self.hashes)
+                    if request.get("flow_digest") else {})
         parts, batch = [], 10
         for i in range(0, len(dates), batch):
             days = dates[i:i+batch]
             self.progress("daily " + days[0], i, len(dates))
             part = self.cached("daily-" + days[0], DAILY_SQL, dict(a=days[0], b=days[-1]))
+            apply_receipts(part, receipts)
             if set(part.trade_date) != set(days):
                 raise ValueError(f"daily coverage differs from calendar {days[0]}")
             supported = part.permission_status.eq("SUPPORTED") & part.quality_status.isin(
@@ -303,6 +384,7 @@ class Market:
             for d, group in part.groupby("trade_date"):
                 self.daily_counts[d] = dict(rows=len(group), verified=int(verified.loc[group.index].sum()),
                     archive_matches=int(verified_local.loc[group.index].sum()),
+                    reconciled_flows=len(receipts.get(d, ())),
                     unknown_name=int(group.unknown_name.sum()), flow_rows=int(group.flow.count()),
                     late_archive=int((group.received_at.fillna("unknown").astype(str).str[:10] > d).sum()))
             parts.append(part[verified | part.suspended.eq(1)].drop(
@@ -312,9 +394,39 @@ class Market:
         refs = dict(a=warm, b=request["end"])
         sectors = self.cached("sectors", SECTOR_SQL, refs)
         shares = self.cached("shares", SHARES_SQL, refs)
-        signals, daily, coverage = build_signals(pd.concat(parts, ignore_index=True), dates,
-                                                sectors, shares, start, request["last_signal"])
+        frame = pd.concat(parts, ignore_index=True)
+        parts.clear()
+        signals, daily, coverage = build_signals(frame, dates, sectors, shares, start, request["last_signal"])
         self.daily = daily
+        self.calendar = dates
+        if request.get("history_from") is not None:
+            from server.engine.selection_study import choose
+            from server.engine.registry_research import registry_signals
+            from server.engine.paper_research import paper_signals
+            index = {row["date"]:row for row in coverage}
+            def attach(picks, counts):
+                for c in counts:
+                    if c["date"] not in index:
+                        raise ValueError("unexpected research date")
+                    index[c["date"]].update({k:v for k,v in c.items() if k not in ("signal_date","date")})
+                signals.extend(picks)
+            cutoff = min(request["last_signal"],dates[-22])
+            attach(*choose(daily, dates, start, cutoff, opening_filter=True))
+            for fn in (registry_signals, paper_signals):
+                name = fn.__name__
+                self.progress(name, 0, len(index))
+                path = self.folder / (name + ".json")
+                if not path.exists():
+                    kwargs = dict(progress=self.progress) if fn is registry_signals else {}
+                    features = frame if fn is registry_signals else daily
+                    generated = fn(self.engine, features, dates, sectors, shares, start, request["last_signal"], **kwargs)
+                    save(path, generated)
+                raw = path.read_bytes()
+                self.hashes[path.name] = _hash(raw)
+                observed = json.loads(raw)
+                attach(observed["signals"], observed["coverage"])
+                self.inventory.extend(observed["inventory"])
+                self.progress(name, len(index), len(index))
         return [d for d in dates if d >= start], signals, daily, coverage
 
     def prepare(self, day, codes):
@@ -350,25 +462,65 @@ def _summary(grouped, coverage):
     for cost, group in grouped.items():
         for name, book in group.items():
             book["checks"] = audit_book(book)
-            lanes = _STRATEGIES[name]
-            dates = sum(all(item[w.removesuffix("_LOCK")] > 0 for w in lanes) for item in coverage)
+            lanes = _STRATEGIES.get(name,(name,))
+            applicable = [item for item in coverage if all(w.removesuffix("_LOCK") in item for w in lanes)]
+            dates = sum(all(item[w.removesuffix("_LOCK")] > 0 for w in lanes) for item in applicable)
             metrics = bool(book["trades"]) and all(book["checks"].values())
             rows.append(dict(strategy=name, cost_bps=round(cost*10000), trades=len(book["trades"]),
                              return_pct=book["return_pct"] if metrics else None,
                              max_drawdown_pct=book["max_drawdown_pct"] if metrics else None,
                              open_positions=len(book["open_positions"]), missing=len(book["missing"]),
-                             eligible_days=dates, decision_days=len(coverage)))
+                             eligible_days=dates, decision_days=len(applicable)))
     return rows
+
+
+def _history(market, request):
+    """Prior-calendar-year cash accounts, strictly separate from minute evidence."""
+    from server.engine.close_study import daily_study
+    current = int(request["start"][:4])
+    historical = {}
+    for year in range(request["history_from"], current+1):
+        path = market.folder / f"close-{year}.json"
+        if not path.exists():
+            if year == current:
+                source, first = market, request["start"]
+            else:
+                first = f"{year}-01-01"
+                archive = market.folder / str(year)
+                archive.mkdir(exist_ok=True)
+                source = Market(market.engine, archive, market.deadline)
+                source.progress = market.progress
+                source.inputs(dict(start=first, end=f"{year}-12-31", last_signal=f"{year}-12-01"),
+                              historical_year=year)
+            market.progress(f"close study {year}",year-request["history_from"],current-request["history_from"]+1)
+            doc = daily_study(source.daily, source.calendar, first, source.calendar[-1], COSTS)
+            doc["inputs"] = {k:v for k,v in source.hashes.items() if k.startswith("daily-") or k=="calendar"}
+            doc["quality"] = source.daily_counts
+            save(path, doc)
+            del source
+        raw = path.read_bytes()
+        market.hashes[path.name] = _hash(raw)
+        historical[str(year)] = [
+            dict(strategy=name,cost_bps=round(float(rate)*10000),trades=len(book["trades"]),
+                 return_pct=book["return_pct"],max_close_drawdown_pct=book["max_close_drawdown_pct"],
+                 missing=len(book["missing"]), open_positions=int(bool(book["holding"])))
+            for rate,group in json.loads(raw)["accounts"].items() for name,book in group.items()]
+    return historical
 
 
 def run(engine, folder, request):
     market = Market(engine, folder, time.monotonic() + 1200)
     dates, signals, daily, coverage = market.inputs(request)
+    expanded = "history_from" in request
+    rules = {}
+    if expanded:
+        from server.engine.selection_study import policies
+        rules = policies()
     save(folder / "selection.json", dict(signals=signals, coverage=coverage))
     def progress(n, total, day):
         market.progress("replay " + day, n, total)
     result = replay_costs(dates, signals, daily, market, slippages=COSTS, progress=progress,
-                          checkpoint=folder / "ledger-progress.json")
+                          checkpoint=folder / "ledger-progress.json", policies=rules)
     summary = _summary(result, coverage)
     audits = [b["checks"] for group in result.values() for b in group.values()]
     checks = {k: all(r[k] for r in audits) for k in ("cash", "positions", "causality")}
@@ -387,12 +539,30 @@ def run(engine, folder, request):
         evidence = [c for c in coverage if window[0] <= c["date"] <= window[-1]]
         snapshot = replay_costs(window, selected, daily, market, slippages=COSTS,
                                 progress=lambda n,t,d: market.progress(key + " " + d, n, t),
-                                checkpoint=folder / (key + "-progress.json"))
+                                checkpoint=folder / (key + "-progress.json"), policies=rules)
         rows = _summary(snapshot, evidence)
         path = folder / (key + ".json")
         save(path, snapshot)
         windows[key + "_hash"] = _hash(path.read_bytes())
         windows[key + "_summary"] = rows
+    if expanded:
+        windows.update(close_summary=_history(market, request), inventory=market.inventory, policies=rules)
+        if request["end"] >= "2026-07-27":
+            from server.engine.etf_research import etf_study
+            from sqlalchemy.exc import SQLAlchemyError
+            market.progress("ETF", 0, 1)
+            path = folder / "etf.json"
+            try:
+                etf = etf_study(engine, max("2026-07-27", request["start"]), request["end"])
+            except (ValueError, RuntimeError, SQLAlchemyError) as exc:
+                etf = dict(status="BLOCKED", reason=type(exc).__name__,
+                           gaps=[str(exc)[:180]] if isinstance(exc, ValueError) else [])
+            save(path, etf)
+            market.hashes[path.name] = _hash(path.read_bytes())
+            for item in market.inventory:
+                if item["key"] == "etf_trend_risk":
+                    item.update(variant="ETF_MONTHLY", variant_status=etf["status"],
+                                reason="月度目标独立账户，前收冻量，卖款次日可用。详见 etf.json")
     save(folder / "sources.json", dict(hashes=market.hashes, minutes=market.sources, daily=market.daily_counts))
     report = dict(mode="HISTORICAL_REPLAY", request=request, dates=dates, checks=checks, summary=summary,
                   source_hash=_hash((folder / "sources.json").read_bytes()),
@@ -424,7 +594,8 @@ def worker(engine):
                           "WHERE job_id=:id"), dict(uid=uid,id=job.job_id))
     try:
         request = json.loads(job.request_json)
-        if request != request_for(request["start"], request["end"], request["last_signal"]):
+        if request != request_for(request["start"], request["end"], request["last_signal"],
+                                  request.get("history_from"),request.get("archive_digest"),request.get("flow_digest")):
             raise ValueError("research protocol changed after registration")
         folder = root() / job.job_id
         folder.mkdir(parents=True, exist_ok=True)
@@ -470,6 +641,12 @@ def submit_and_review(engine, request):
                 if _hash((folder / (key + ".json")).read_bytes()) != report[field]:
                     raise RuntimeError(f"evidence mismatch: {key}")
             print("Replay recorded", path, flush=True)
+            if "close_summary" in report:
+                hashes = json.loads((folder / "sources.json").read_bytes())["hashes"]
+                for year in report["close_summary"]:
+                    file = f"close-{int(year)}.json"
+                    if _hash((folder / file).read_bytes()) != hashes[file]:
+                        raise RuntimeError("close study digest mismatch")
             verdict = review(path, folder / "review", 150)
             if verdict["status"] != "COMPLETE":
                 raise RuntimeError("cross review incomplete, see review/receipt.json")
@@ -488,12 +665,15 @@ def submit_and_review(engine, request):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--submit", nargs=3, metavar=("FIRST_SESSION", "LAST_SESSION", "LAST_SIGNAL"))
+    parser.add_argument("--history-from",type=int,help="Expand selection studies and test independent close rules from this year")
+    parser.add_argument("--archive-digest",help="SHA-256 of newly reconciled market evidence")
+    parser.add_argument("--flow-digest",help="SHA-256 of staged verified close-flow receipts")
     args = parser.parse_args()
     load_project_env()
     engine = create_batch_engine(pool_timeout=5, connect_args=dict(connect_timeout=5,read_timeout=24,write_timeout=15))
     try:
         if args.submit:
-            submit_and_review(engine, request_for(*args.submit))
+            submit_and_review(engine, request_for(*args.submit, args.history_from, args.archive_digest, args.flow_digest))
         else:
             print(json.dumps(worker(engine)))
     finally:

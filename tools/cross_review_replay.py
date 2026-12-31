@@ -23,12 +23,14 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools.run_agy_stock_bridge import find_agy_executable
+from server.engine.selection_study import IDEAS, policies
 from tools.run_codex_web_bridge import (
     CodexResearchProvider, ResearchTerminationUnconfirmed, WorkerLock, _research_checkpoint,
     _research_json, _sha256, _utc_iso,
 )
 
 STRATEGIES = ("W1", "W2", "W3", "W4", "W4_LOCK", "COMBO3", "COMBO4")
+STUDY_NAMES = (*STRATEGIES, *policies())
 COSTS = (25, 50, 100)
 CHECKS = ("causality", "cash", "positions", "coverage", "out_of_sample")
 GEMINI = "Gemini Neon (Medium)"
@@ -45,7 +47,7 @@ eligible_days 是各必需分支至少有一只有合格输入的证券的日期
 evidence、hypothesis 用中文各不超过180字。"""
 FIELDS = {
     "reply": {"type": "string", "enum": ["BLIND", "SUPPORTED", "REFUTED", "UNRESOLVED"]},
-    "strategy": {"type": "string", "enum": list(STRATEGIES)},
+    "strategy": {"type": "string", "enum": list(STUDY_NAMES)},
     "cost_bps": {"type": "integer", "enum": list(COSTS)},
     "risk": {"type": "string", "enum": ["TIMING", "EXECUTION", "CAPITAL", "COVERAGE",
                                          "SLIPPAGE", "DRAWDOWN", "SAMPLE_SIZE", "OVERFIT"]},
@@ -66,12 +68,13 @@ def _freeze(data):
     if any(type(v) is not bool for v in checks.values()):
         raise ValueError("non-boolean check")
     rows, seen = [], set()
+    expected = STUDY_NAMES if "history_from" in data.get("request", {}) else STRATEGIES
     failures = [k for k, passed in checks.items() if not passed]
     for source in data["summary"]:
         row = {k: source[k] for k in ("strategy", "cost_bps", "trades", "return_pct",
                                       "max_drawdown_pct", "open_positions", "missing")}
         pair = row["strategy"], row["cost_bps"]
-        if (pair[0] not in STRATEGIES or type(pair[1]) is not int or pair[1] not in COSTS or pair in seen):
+        if (pair[0] not in expected or type(pair[1]) is not int or pair[1] not in COSTS or pair in seen):
             raise ValueError("unknown or duplicate scenario")
         seen.add(pair)
         for k in ("trades", "open_positions", "missing"):
@@ -99,7 +102,7 @@ def _freeze(data):
         rows.append(row)
     if not rows:
         raise ValueError("empty summary")
-    if len(seen) != len(STRATEGIES) * len(COSTS):
+    if len(seen) != len(expected) * len(COSTS):
         failures.append("incomplete_grid")
     return {"summary": rows, "checks": checks, "observations": failures}
 
@@ -167,6 +170,36 @@ def _ask(provider, prompt, timeout):
                      "session_id": message.get("conversation_id", "UNKNOWN"), "raw_sha256": _sha256(raw.encode())}
 
 
+def _compact_study(evidence, historical):
+    # Keep the argument under Windows' process limit. Only allow-listed
+    # identifiers and validated numerical evidence may enter either CLI.
+    fields = ["strategy","cost_bps","trades","return_pct","max_drawdown_pct",
+              "missing","open_positions","eligible_days","decision_days"]
+    compact = {"checks":evidence["checks"],"columns":fields}
+    for key in ("summary","first40_summary","middle40_summary","recent_summary"):
+        if key in evidence:
+            compact[key] = [[row[k] for k in fields] for row in evidence[key]]
+    years = {}
+    for year, rows in historical.items():
+        if len(year)!=4 or not year.isascii() or not year.isdigit():
+            raise ValueError("invalid close study year")
+        values = []
+        for item in rows:
+            if item["strategy"] not in IDEAS or item["cost_bps"] not in COSTS:
+                raise ValueError("invalid daily scenario")
+            vals = [item[k] for k in ("cost_bps","trades","return_pct","max_close_drawdown_pct",
+                                       "missing","open_positions")]
+            if any(v is not None and (type(v) not in (int,float) or not math.isfinite(v)) for v in vals):
+                raise ValueError("invalid daily value")
+            values.append([item["strategy"], *vals])
+        years[year] = values
+    compact["close_only"] = years
+    compact["notes"] = ("按columns顺序。close_only仅前7列，为收盘决策次开盘条件模拟，仅收盘回撤，无竞价量证据，"
+                        "不可替代分钟结果。优先反证G_TREND低波趋势、JOINT同信号风险限仓、C_PULLBACK回踩、"
+                        "C_REPAIR市场修复，也比较新增选股。_R和V3开头仅是变体。所有历史均非实盘或独立样本外。")
+    return compact
+
+
 def review(source: Path, out: Path, timeout: int = 120):
     if not 15 <= timeout <= 300:
         raise ValueError("timeout must be 15..300 seconds per call")
@@ -176,6 +209,7 @@ def review(source: Path, out: Path, timeout: int = 120):
     for key in ("first40_summary", "middle40_summary", "recent_summary"):
         if key in data:
             evidence[key] = _freeze(dict(data, summary=data[key]))["summary"]
+    public = _compact_study(evidence, data["close_summary"]) if "close_summary" in data else evidence
     lock = WorkerLock(out / "worker.lock")
     lock.acquire()
     try:
@@ -196,7 +230,7 @@ def review(source: Path, out: Path, timeout: int = 120):
             for name, peer in (("gemini", "codex"), ("codex", "gemini")):
                 key = f"{phase}_{name}"
                 # Exchange only verified categories. Freeform responses cannot inject peer instructions.
-                task = {"rules": RULES, "round": phase, "evidence": evidence, "schema": SCHEMA}
+                task = {"rules": RULES, "round": phase, "evidence": public, "schema": SCHEMA}
                 if phase == "cross":
                     other = units["blind_" + peer]["answer"]
                     task["objection"] = {k: other[k] for k in PEER_KEYS}

@@ -83,7 +83,8 @@ def fill_reason(side, price, volume, quantity, daily):
 
 
 def _hit_stop(p, price):
-    return price <= p["entry_price"] * (.96 if p["weapon"] == "W3" else .95) + 1e-8
+    stop = p["policy"]["stop"] if p.get("policy") else (.04 if p["weapon"] == "W3" else .05)
+    return price <= p["entry_price"] * (1-stop) + 1e-8
 
 
 def _trigger(p, age, hhmm, price, avg, upper):
@@ -92,6 +93,17 @@ def _trigger(p, age, hhmm, price, avg, upper):
     change = round((price / p["entry_price"] - 1) * 100, 8)
     if _hit_stop(p, price):
         return "stop"
+    if policy := p.get("policy"):
+        high = p["high_water"] = max(p.get("high_water", p["entry_price"]), price)
+        if policy.get("arm") and high >= p["entry_price"] * (1+policy["arm"]):
+            line = high * (1-policy["trail"])
+            if policy.get("floor"):
+                line = max(line, p["entry_price"] * (1+policy["floor"]))
+            if price <= line:
+                return "trailing_stop"
+        if policy.get("take") and change >= 100 * policy["take"]:
+            return "target"
+        return "time_exit" if age >= policy["days"] and hhmm >= "14:50" else None
     if age == 0:
         return None
     peak = p["peak_pct"] = max(p["peak_pct"], change)
@@ -131,8 +143,9 @@ def _stats(trades):
 
 
 class _Book:
-    def __init__(self, strategy, capital, slippage):
-        self.weapons = _STRATEGIES[strategy]
+    def __init__(self, strategy, capital, slippage, policy=None):
+        self.policy = policy
+        self.weapons = (strategy,) if policy else _STRATEGIES[strategy]
         self.account = {**ACCOUNT, "default_slippage_rate": slippage / 2}
         self.capital = self.equity = self.cash = self.peak = capital
         self.drawdown = 0.
@@ -182,11 +195,19 @@ class _Book:
                     order["reason"] = "INDUSTRY_OCCUPIED"
                 elif row and row.get("suspended"):
                     order["reason"] = "SUSPENDED"
+                elif row and row.get("excluded"):
+                    order["reason"] = "EXCLUDED_OR_UNKNOWN_NAME"
                 elif not row or not _positive(row.get("open")):
                     order["reason"] = "MISSING_OPEN"
                     self._gap(code, day, order["reason"], "09:26")
                 else:
                     weight = _WEIGHTS[w] if len(self.weapons) > 1 else .40
+                    if self.policy:
+                        from server.engine.selection_study import budget_fraction
+                        weight = budget_fraction(self.policy, self.equity, self.prior_peak)
+                        if weight <= 0:
+                            order["reason"] = "DRAWDOWN_PAUSE"
+                            continue
                     budget = round(min(self.equity * weight, available), 2)
                     size = entry_quantity(code, day, row["open"], budget, self.account)
                     if not size:
@@ -229,6 +250,8 @@ class _Book:
                            "entry_at": order["fill_at"], "entry_price": price, "entry_fee": fee,
                            "quantity": size, "entry_day_index": index, "peak_pct": 0.,
                            "mark": price, "pending": None}
+        if self.policy:
+            self.held[code]["policy"] = self.policy
 
     def _exit(self, p, stamp, price, volume, row):
         order, size = p["pending"], p["quantity"]
@@ -286,6 +309,7 @@ class _Book:
     def session(self, day, index, picks, daily, frame):
         if self.unknown_cashflow:
             return
+        self.prior_peak = self.peak
         key = day[:4] + ("-H1" if day[5:7] <= "06" else "-H2")
         limit_evidence = {}
         self.period = self.periods.setdefault(key, {
@@ -397,7 +421,7 @@ class _Checkpoint:
         self.dates = dates
         self.identity = canonical_json_hash({
             "schema": "causal-ledger-v1", "dates": dates, "signals": signals,
-            "books": [(s, name, b.capital, b.account) for s, group in books.items() for name, b in group.items()]})
+            "books": [(s, name, b.capital, b.account, b.policy) for s, group in books.items() for name, b in group.items()]})
         self.digests = []
 
     def resume(self):
@@ -447,7 +471,7 @@ class _Checkpoint:
 
 
 def replay_costs(dates, signals, daily, minutes, *, slippages=(.0025, .005, .01),
-                 capital=50_000., strategies=None, progress=None, checkpoint=None):
+                 capital=50_000., strategies=None, progress=None, checkpoint=None, policies=None):
     """Replay all cost scenarios together. Each (code, day) frame is read at most once.
 
     Dates are ordered ISO exchange sessions. Signals contain date (entry day),
@@ -460,15 +484,19 @@ def replay_costs(dates, signals, daily, minutes, *, slippages=(.0025, .005, .01)
         raise ValueError("invalid replay dates or initial cash")
     for day in dates:
         date.fromisoformat(day)
-    names = tuple(_STRATEGIES if strategies is None else strategies)
-    if not names or set(names) - _STRATEGIES.keys() or not slippages or any(not 0 <= s < 1 for s in slippages):
+    policies = policies or {}
+    if policies.keys() & _STRATEGIES.keys():
+        raise ValueError("study may not replace an existing strategy")
+    allowed = {**_STRATEGIES, **policies}
+    names = tuple(allowed if strategies is None else strategies)
+    if not names or set(names) - allowed.keys() or not slippages or any(not 0 <= s < 1 for s in slippages):
         raise ValueError("invalid strategies or round-trip slippage")
-    books = {s: {name: _Book(name, capital, s) for name in names} for s in slippages}
+    books = {s: {name: _Book(name, capital, s, policies.get(name)) for name in names} for s in slippages}
     picks = defaultdict(lambda: defaultdict(list))
     sessions = set(dates)
     for signal in signals:
         day, weapon = signal["date"], signal["weapon"]
-        if day not in sessions or weapon not in _HORIZONS or (signal.get("signal_date") or "") >= day:
+        if day not in sessions or (weapon not in _HORIZONS and weapon not in policies) or (signal.get("signal_date") or "") >= day:
             raise ValueError("invalid entry session or non-causal signal")
         picks[day][weapon].append(signal)
     archive = _Checkpoint(checkpoint, books, dates, signals) if checkpoint is not None else None

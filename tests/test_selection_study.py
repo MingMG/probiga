@@ -1,0 +1,111 @@
+import numpy as np
+import pandas as pd
+import pytest
+
+from server.engine.causal_replay import audit_book, replay_costs, _trigger
+from server.engine.causal_research import build_signals
+from server.engine.close_study import _account
+from server.engine.selection_study import IDEAS, budget_fraction, choose, policies
+from tests.test_causal_replay import DAYS, A, data, signal
+from tools import run_causal_research as job
+from tools import cross_review_replay as reviewer
+
+
+def example():
+    days = pd.bdate_range("2026-01-05", periods=65).strftime("%Y-%m-%d").tolist()
+    p = 10+np.arange(len(days))*.03
+    p[-2:] += .2
+    frame = pd.DataFrame(dict(stock_code=A,trade_date=days,open=p,close=p,low=p-.04,high=p+.04,
+        amount=2e8,pre_close=np.r_[9.97,p[:-1]],available=np.nan,flow=np.nan,excluded=False,suspended=False))
+    frame.loc[frame.index[-2],"amount"] = 3e8
+    empty = pd.DataFrame(columns=["stock_code","effective","available","value"])
+    daily = build_signals(frame, days, empty, empty, days[-1], days[-2])[1]
+    return daily, days
+
+
+def test_close_and_morning_are_distinct_information_sets():
+    daily, dates = example()
+    def picks(opening):
+        return choose(daily, dates, dates[-1], dates[-2],opening_filter=opening)[0]
+    early = picks(False)
+    assert {s["weapon"] for s in early} == {"G_TREND","JOINT"}
+    assert early == picks(True)
+    daily.data["high"][-1] += 10
+    daily.data["close"][-1] += 10
+    assert early == picks(True)
+    daily.data["open"][-1] += 1
+    assert early == picks(False) and not picks(True)
+
+
+def test_same_signal_risk_sizing_and_trailing_stop():
+    daily, bars = data(DAYS)
+    picks = [signal(weapon=name) for name in ("G_TREND","JOINT")]
+    result = replay_costs(DAYS,picks,daily,bars,slippages=(.005,),policies=IDEAS)[.005]
+    assert all(audit_book(book)["cash"] for book in result.values())
+    assert result["G_TREND"]["orders"][0]["quantity"] == 4700
+    assert result["JOINT"]["orders"][0]["quantity"] == 700
+    assert budget_fraction(IDEAS["JOINT"], 47500, 50000) == pytest.approx(.5/7)
+    assert not budget_fraction(IDEAS["JOINT"], 45000, 50000)
+    pos=dict(entry_price=10.,weapon="G_TREND",policy=IDEAS["G_TREND"])
+    assert _trigger(pos,0,"14:56",11,None,11) is None
+    assert _trigger(pos,1,"09:31",10.33,None,11) == "trailing_stop"
+
+
+def test_close_order_does_not_use_future_high_or_reuse_proceeds():
+    daily, _ = data(DAYS)
+    d0, d1, d2, d3 = DAYS
+    mapping={(d1,"JOINT"):dict(reference=10.,code=A,signal_date=d0),
+             (d2,"JOINT"):dict(reference=10.,code=A,signal_date=d1)}
+    daily[A,d1]["close"] = 9.2
+    daily[A,d2].update(pre_close=9.2,open=9.10,limit_down=8.28,limit_up=10.12)
+    book=_account(daily,DAYS,mapping,"JOINT",.005)
+    assert len(book["orders"])==2 and book["orders"][0]["limit"]==10.30
+    assert book["trades"][0]["exit_signal"]==d1 and book["trades"][0]["exit"]==d2
+    assert book["return_pct"]<0
+    daily[A,d2]["pre_close"]=8.9
+    assert _account(daily,DAYS,mapping,"JOINT",.005)["return_pct"] is None
+
+
+def test_expanded_review_never_emits_identifiers():
+    assert len(policies()) >= 19
+    evidence = dict(checks={"cash":True},summary=[])
+    valid = dict(strategy="JOINT",cost_bps=50,trades=2,return_pct=1.,max_close_drawdown_pct=4.,
+                 missing=0,open_positions=0,secret="PRIVATE")
+    recent=reviewer._compact_study(evidence,{"2025":[valid]})
+    assert "PRIVATE" not in str(recent)
+    with pytest.raises(ValueError):
+        reviewer._compact_study(evidence, {"2025":[dict(valid,strategy="UNSAFE")]})
+    request = job.request_for("2024-01-05","2024-12-30","2024-12-18",2024,"ab"*32)
+    assert request["history_from"]==2024
+    assert request!=job.request_for("2024-01-05","2024-12-30","2024-12-18")
+
+
+def test_expanded_job_with_no_picks_roundtrips(tmp_path, monkeypatch):
+    from server.engine import registry_research, solo_cockpit
+    days = pd.bdate_range("2024-01-02",periods=190).strftime("%Y-%m-%d").tolist()
+    def cached(self,name,sql,params):
+        if name=="calendar":
+            return pd.DataFrame({"trade_date":days})
+        if name in ("shares","sectors"):
+            return pd.DataFrame(columns=["stock_code","effective","available","value"])
+        rows = [d for d in days if params["a"]<=d<=params["b"]]
+        return pd.DataFrame(dict(stock_code=A,trade_date=rows,open=10.,pre_close=10.,high=10.,low=10.,
+            close=10.,volume=2e7,amount=2e8,unknown_name=False,suspended=0,excluded=0,flow=np.nan,
+            available=np.nan,flow_source=None,flow_quality=None,flow_permission=None,
+            data_source="gj_big_qmt_inner",quality_status="VERIFIED",permission_status="SUPPORTED",
+            source_time=rows,received_at=rows))
+    monkeypatch.setattr(job.Market,"cached",cached)
+    monkeypatch.setattr(registry_research,"_registry",lambda engine: ([],{},{}))
+    req=job.request_for(days[70],days[-1],days[-9],2024)
+    job.run(None,tmp_path,req)
+    result=job.json.loads((tmp_path/"replay.json").read_bytes())
+    assert len(result["summary"])==3*len(reviewer.STUDY_NAMES)
+    assert len(result["close_summary"]["2024"])==12
+    assert solo_cockpit._report_rows(result["summary"],True)
+    ev=reviewer._freeze(result)
+    for k in ("first40_summary","middle40_summary","recent_summary"):
+        ev[k]=reviewer._freeze(dict(result,summary=result[k]))["summary"]
+    public=reviewer._compact_study(ev,result["close_summary"])
+    prompt=reviewer._research_json(dict(rules=reviewer.RULES,evidence=public,schema=reviewer.SCHEMA)).decode()
+    assert len(prompt)<28000
+    assert all(r["return_pct"] is None for r in result["summary"])
