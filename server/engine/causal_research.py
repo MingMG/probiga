@@ -11,6 +11,7 @@ from server.engine.causal_replay import daily_limits
 # Post-event matching evidence only. Never feed announcements or resumption
 # dates into the stock selector. Intervals end at the resumption auction.
 HALTS = {
+    "300214": [("2026-06-29", "2026-07-13", "2026-07-11/1225419844")],
     "002721": [("2025-06-13", "2025-06-16", "2025-06-13/1223860917")],
     "603213": [("2025-08-20", "2025-09-03", "2025-09-03/1224635549")],
     "300087": [("2026-01-06", "2026-01-09", "2026-01-09/1224926091")],
