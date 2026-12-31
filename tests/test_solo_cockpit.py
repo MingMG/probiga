@@ -105,7 +105,14 @@ def test_completed_replay_is_redacted_date_bound_and_refreshed_without_reloading
     receipt_path.write_text(json.dumps(receipt))
     assert cockpit._replay_scorecard(engine, "2025-02-11")["review_status"] == "NOT_STARTED"
     assert cockpit.build_solo_cockpit(engine)["backtest_scorecard"]["review_status"] == "COMPLETE"
-    receipt_path.write_bytes(json.dumps(receipt).encode().ljust(2**20 + 1))
+    # Full evidence plus four reviews from the 128-strategy study exceeds 1 MiB.
+    receipt["evidence"] = {"summary": [{"strategy": f"group-{i}", "detail": "x" * 900}
+                                        for i in range(128 * 3 * 3)]}
+    expanded = json.dumps(receipt).encode()
+    assert len(expanded) > 1 << 20
+    receipt_path.write_bytes(expanded)
+    assert cockpit._replay_scorecard(engine)["review_status"] == "COMPLETE"
+    receipt_path.write_bytes(expanded.ljust((4 << 20) + 1))
     assert cockpit._replay_scorecard(engine)["review_status"] == "BLOCKED"
     receipt_path.write_text(json.dumps(dict(receipt, input_sha256="unknown")))
     assert cockpit._replay_scorecard(engine)["review_status"] == "BLOCKED"

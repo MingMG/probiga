@@ -113,7 +113,8 @@ def _report_bytes(path: Path, *, limit: int) -> bytes:
 
 def _review_status(folder, digest, cutoff):
     try:
-        receipt = json.loads(_report_bytes(folder / "review" / "receipt.json", limit=1 << 20))
+        # A receipt includes replay evidence plus the prompts and responses of all four reviews.
+        receipt = json.loads(_report_bytes(folder / "review" / "receipt.json", limit=4 << 20))
         seen = datetime.fromisoformat(receipt["last_progress_at"])
         if seen > cutoff:
             return "NOT_STARTED"
