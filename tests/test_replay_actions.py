@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from server.engine import replay_actions as actions
+from server.engine.causal_replay import cash_dividend
 
 
 def _rows(code="002823"):
@@ -71,7 +72,29 @@ def test_changed_payload_never_creates_cash_even_if_hash_valid(field, value):
     assert actions._verified(row, notice, proof) is None
 
 
-@pytest.mark.parametrize("code", ["600941", "002275", "000920", "601398"])
+@pytest.mark.parametrize("code,record,day,article,close,reference,gross,adjustment", [
+    ("300057", "2026-05-25", "2026-05-26", "AN202605191822453301", 8.81, 8.80, .01, .01),
+    ("300088", "2026-06-02", "2026-06-03", "AN202605261822885645", 7.23, 7.18, .05, .0495845),
+    ("600562", "2026-07-08", "2026-07-09", "AN202607021826661687", 21.13, 20.98, .152, .152),
+    ("600739", "2026-08-12", "2026-08-13", "AN202608061827717250", 10.89, 10.74, .15, .15),
+])
+def test_frozen_ex_date_close_gap_matches_issuer_cash(code, record, day, article, close, reference,
+                                                      gross, adjustment):
+    row, notice, proof = _rows(code)
+    notice.update(art_code=article, title=proof.title or notice["title"])
+    event, = actions.load_actions(_mock([row], [notice]), day, day)
+    assert event["record_date"] == record
+    assert event["pay_date"] == event["ex_date"] == day
+    assert event["reference_adjustment"] == adjustment
+    bar = dict(pre_close=reference, dividend=event)
+    credit = cash_dividend(bar, close, 1300, day)
+    assert credit["gross_per_share"] == gross
+    assert credit["net"] == round(gross * 1300 * .8, 2)
+    assert cash_dividend(bar, close, 1300, record) is None
+    assert cash_dividend(bar, close + .01, 1300, day) is None
+
+
+@pytest.mark.parametrize("code", ["600941", "002275", "000920", "601398", "300057", "300088"])
 def test_payment_requires_issuer_specific_implementation_notice(code):
     row, notice, proof = _rows(code)
     notice["title"] = proof.title
