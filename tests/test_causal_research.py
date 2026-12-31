@@ -121,6 +121,16 @@ def test_archive_cannot_override_conflicting_minutes(monkeypatch):
     blocked = task.minute_snapshot([row("09:31", 10.5)], [code], day, daily)
     assert blocked["recovery"][code] == "PRICE_CONFLICT"
     assert len(blocked["bars"][code]) == 1
+    matched = dict(open=10.,close=10.,high=10.,low=10.,pre_close=10.,volume=240000,amount=2400000)
+    monkeypatch.setattr(task, "archive_daily", lambda *args: matched)
+    def verify(volume):
+        return task.minute_snapshot([row("09:31",10.5)], [code], day,
+                                    {(code,day):dict(matched,volume=volume)})
+    assert verify(239900)["recovery"][code] == "PRICE_CONFLICT"
+    resolved = verify(240000)
+    assert resolved["conflicts"][code]["prices"] == [("09:31",10.5,10.)]
+    assert resolved["recovery"][code] == "RECONCILED_NATIVE_GRID"
+    assert len(resolved["bars"][code]) == 240
 
 
 def test_three_disjoint_slices_reconcile_without_combining_cash(tmp_path, monkeypatch):

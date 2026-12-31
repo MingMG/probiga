@@ -91,6 +91,8 @@ def test_challenger_arena_parallel_entries_t2_vs_intraday_and_self_review(monkey
     # 1. Auction entries reserve but never fill at a known opening price.
     #    + Challenger C (steady defense: rejects missing vol20 and high vol20=5.2, accepts only vol20=2.5!)
     pool_auc = {
+        "stage": "AUCTION_CONFIRMED", "trade_date": "2026-12-25",
+        "auction_confirmed_at": "2026-12-28 09:26:10",
         "flat_items": [
             {"stock_code": "600100", "stock_name": "算力0", "industry": "计算机", "auction_status": "EXECUTABLE", "auction_open": 10.0, "vol20": 2.5},
             {"stock_code": "600102", "stock_name": "算力2高波", "industry": "计算机", "auction_status": "EXECUTABLE", "auction_open": 10.0, "vol20": 5.2},
@@ -204,6 +206,27 @@ def test_arena_order_budgets_preserve_each_strategy_without_replenishing_cash():
             assert sum(o["budget_yuan"] for o in book["pending_orders"]) <= cash * cap / 50000
 
 
+def test_arena_missing_confirmation_excludes_auction_books_from_observation_days():
+    from datetime import datetime
+    from tests.test_unified_paper_causality import seed_paper_minutes
+
+    eng = _mem_db()
+    seed_paper_minutes(eng, {("600100", "2026-12-28"): (10, [10])})
+    pool = {"stage": "AUCTION_CONFIRMED", "trade_date": "2026-12-25",
+            "flat_items": [{"stock_code": "600100", "auction_status": "EXECUTABLE", "auction_open": 10}]}
+    snap = arena_evolution.sync_arena_challengers(
+        eng, mode="auction", trade_date="2026-12-25", execution_date="2026-12-28", action_pool=pool,
+        now_cn=datetime(2026, 12, 28, 9, 26, 20))
+    assert not any(r["pending_orders"] for r in snap["rows"])
+    reviewed = arena_evolution.sync_arena_challengers(
+        eng, mode="review", trade_date="2026-12-28", now_cn=datetime(2026, 12, 28, 18))
+    rows = {r["key"]: r for r in reviewed["rows"]}
+    for key in ("challenger_fast_t2", "challenger_steady_defense"):
+        assert rows[key]["auction_evidence"]["status"] == "BLOCKED"
+        assert rows[key]["days_tracked"] == 0 and rows[key]["vs_champion_pct"] is None
+    assert rows["challenger_intraday_rev"]["days_tracked"] == 1
+
+
 def test_arena_hard_stop_persists_across_t1_and_locked_down_session():
     from datetime import datetime
     from tests.test_unified_paper_causality import seed_paper_minutes
@@ -214,7 +237,9 @@ def test_arena_hard_stop_persists_across_t1_and_locked_down_session():
         ("600100", "2026-12-29"): (10, [9]),
         ("600100", "2026-12-30"): (9, [8.1, 8.2, 9]),
     })
-    pool = {"flat_items": [{"stock_code": "600100", "auction_status": "EXECUTABLE", "auction_open": 10}]}
+    pool = {"stage": "AUCTION_CONFIRMED", "trade_date": "2026-12-25",
+            "auction_confirmed_at": "2026-12-28 09:26:10",
+            "flat_items": [{"stock_code": "600100", "auction_status": "EXECUTABLE", "auction_open": 10}]}
     arena_evolution.sync_arena_challengers(
         eng, mode="auction", trade_date="2026-12-25", execution_date="2026-12-28", action_pool=pool,
         now_cn=datetime(2026, 12, 28, 9, 26, 30))
