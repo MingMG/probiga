@@ -307,7 +307,7 @@ class Market:
                     late_archive=int((group.received_at.fillna("unknown").astype(str).str[:10] > d).sum()))
             parts.append(part[verified | part.suspended.eq(1)].drop(
                 columns=["data_source", "source_time", "received_at","quality_status","permission_status",
-                         "unknown_name","flow_source","flow_quality","flow_permission"]))
+                         "flow_source","flow_quality","flow_permission"]))
         self.progress("reference", len(dates), len(dates))
         refs = dict(a=warm, b=request["end"])
         sectors = self.cached("sectors", SECTOR_SQL, refs)

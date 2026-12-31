@@ -287,6 +287,7 @@ class _Book:
         if self.unknown_cashflow:
             return
         key = day[:4] + ("-H1" if day[5:7] <= "06" else "-H2")
+        limit_evidence = {}
         self.period = self.periods.setdefault(key, {
             "start_date": day, "start_equity": self.equity, "peak": self.equity, "max_drawdown_pct": 0.,
             "first_trade": len(self.trades)})
@@ -306,6 +307,8 @@ class _Book:
             if not _positive(row.get("limit_up")) or not _positive(row.get("limit_down")):
                 self._gap(code, day, "MISSING_LIMITS", "09:26")
                 continue
+            if row.get("limit_basis"):
+                limit_evidence[code] = {k: row[k] for k in ("limit_basis","limit_up","limit_down","pre_close")}
             if _positive(row.get("open")):
                 p["mark"] = row["open"]
                 if not p["pending"] and _hit_stop(p, row["open"]):
@@ -347,6 +350,8 @@ class _Book:
                            "return_pct": round(100 * (value / self.equity - 1), 6),
                            "holdings": {code: [p["quantity"], p["mark"]] for code, p in self.held.items()},
                            "position_count": len(self.held)})
+        if limit_evidence:
+            self.curve[-1]["limit_evidence"] = limit_evidence
         self.equity = value
         self.period.update(end_date=day, end_equity=value, last_trade=len(self.trades),
                            has_gaps=bool(self.gaps))
