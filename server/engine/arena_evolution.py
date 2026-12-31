@@ -25,7 +25,7 @@ from sqlalchemy.engine import Engine
 from server.common.research_execution_math import _execution_fee
 from server.engine.causal_replay import ACCOUNT, entry_quantity, fill_reason
 from server.engine.market_truth import _kv_read, _kv_write
-from server.engine.solo_risk_guard import UNIFIED_PAPER_INITIAL_CASH
+from server.engine.solo_risk_guard import UNIFIED_PAPER_INITIAL_CASH, _auction_evidence, _confirmed_auction
 from server.engine.verified_strategy import MAX_PER_INDUSTRY, VERIFIED_STRATEGY_VERSION
 
 _LOG = logging.getLogger(__name__)
@@ -147,7 +147,9 @@ def _summarize_book(book: Mapping[str, Any], *, is_champion: bool = False) -> di
         win_rate = book.get("win_rate_pct")
         avg_ret = book.get("avg_trade_ret_pct")
     curve = list(book.get("equity_curve") or [])
-    days_tracked = len({str(e.get("trade_date") or "")[:10] for e in curve if e.get("trade_date")})
+    days_tracked = len({str(e.get("trade_date") or "")[:10] for e in curve if e.get("trade_date")
+                        and (book.get("key") == "challenger_intraday_rev"
+                             or (e.get("auction_evidence") or {}).get("status") == "COMPLETE")})
     return {
         "key": str(book.get("key") or ("champion_adaptive_v2" if is_champion else "")),
         "name": str(book.get("name") or ("🏆 擂主 · 自适应动态追踪" if is_champion else "")),
@@ -157,6 +159,9 @@ def _summarize_book(book: Mapping[str, Any], *, is_champion: bool = False) -> di
         "original_capital": book.get("original_capital", init_cap),
         "cost_model": book.get("cost_model"),
         "review_status": book.get("review_status", "NOT_STARTED"),
+        "auction_confirmed_at": book.get("auction_confirmed_at"),
+        "auction_frozen_at": book.get("auction_frozen_at"),
+        "auction_evidence": curve[-1].get("auction_evidence") if curve else None,
         "blocked_date": book.get("blocked_date"),
         "missing_quotes": book.get("missing_quotes", []),
         "pending_orders": book.get("pending_orders", []),
@@ -351,8 +356,14 @@ def _position_day(book, pos, bar, day, spec):
 
 def _settle_book(book, bars, day, spec):
     # Freeze before exits, so later sales cannot finance or admit earlier entries.
+    evidence = None if book["key"] == "challenger_intraday_rev" else _auction_evidence(book, day)
     for order in book["pending_orders"]:
-        reason = _settle_entry(book, order, bars[order["stock_code"]], day, spec)
+        if evidence and (evidence["status"] != "COMPLETE" or order.get("signal_at") != evidence["frozen_at"]
+                         or order.get("auction_confirmed_at") != evidence["confirmed_at"]):
+            reason = "NO_VERIFIED_AUCTION_FREEZE"
+            evidence.update(status="BLOCKED", reason=reason)
+        else:
+            reason = _settle_entry(book, order, bars[order["stock_code"]], day, spec)
         if reason:
             book["unfilled_orders"].insert(0, {**order, "reason": reason})
     book["pending_orders"] = []
@@ -362,7 +373,7 @@ def _settle_book(book, bars, day, spec):
     del book["unfilled_orders"][120:]
     summary = _summarize_book(book)
     nav = summary["nav"]
-    point = {"trade_date": day, "nav": nav, "total_equity": summary["total_equity"],
+    point = {"trade_date": day, "auction_evidence": evidence, "nav": nav, "total_equity": summary["total_equity"],
              "open_positions": summary["open_count"]}
     book.update(last_trade_date=day, last_review_date=day, updated_at=_now_str(),
                 nav=nav, peak_nav=max(book["peak_nav"], nav), max_drawdown_pct=summary["max_drawdown_pct"],
@@ -460,8 +471,9 @@ def sync_arena_challengers(
     else:
         raise ValueError("invalid arena mode")
     if mode == "auction":
-        confirmed = str((action_pool or {}).get("auction_confirmed_at") or now)
-        if not (td < exec_td and exec_td + " 09:25:00" <= confirmed <= now < exec_td + " 09:30:00"):
+        if (not _confirmed_auction(action_pool or {}, td, exec_td, now)
+                or str((market_truth or {}).get("applicable_trade_date") or exec_td)[:10] != exec_td
+                or (action_pool or {}).get("verified_strategy_version") not in (None, "", VERIFIED_STRATEGY_VERSION)):
             return build_arena_leaderboard(engine)
     if mode == "intraday":
         if not (isinstance(intraday_pulse, Mapping) and intraday_pulse.get("active")
@@ -479,9 +491,22 @@ def sync_arena_challengers(
         mutated = _review_through(conn, books, through, mode == "review")
 
         def reserve(key, items):
-            return _freeze_entries(books[key], items, now, CHALLENGER_SPECS[key])
+            book = books[key]
+            if mode != "auction":
+                return _freeze_entries(book, items, now, CHALLENGER_SPECS[key])
+            if (book.get("blocked_date") or book.get("pending_orders") or book["last_review_date"] >= exec_td
+                    or book.get("last_auction_date", "") >= exec_td):
+                return False
+            _freeze_entries(book, items, now, CHALLENGER_SPECS[key])
+            book.update(last_auction_date=exec_td, auction_confirmed_at=action_pool["auction_confirmed_at"],
+                        auction_frozen_at=now)
+            for order in book["pending_orders"]:
+                order["auction_confirmed_at"] = book["auction_confirmed_at"]
+            return True
 
-        if mode == "auction" and isinstance(action_pool, Mapping):
+        if mode == "auction" and now_cn is None:
+            now = _now_str()
+        if mode == "auction" and _confirmed_auction(action_pool, td, exec_td, now):
             exec_items = [
                 it for it in (action_pool.get("flat_items") or [])
                 if isinstance(it, Mapping) and str(it.get("auction_status") or "").upper() == "EXECUTABLE"
@@ -493,8 +518,7 @@ def sync_arena_challengers(
                 it for it in exec_items
                 if it.get("vol20") is not None and 0.0 < float(it.get("vol20") or 0.0) <= 3.5
             ]
-            if ew_ok and low_vol:
-                mutated |= reserve("challenger_steady_defense", low_vol)
+            mutated |= reserve("challenger_steady_defense", low_vol if ew_ok else [])
 
         elif mode == "intraday" and isinstance(intraday_pulse, Mapping) and intraday_pulse.get("active"):
             m = intraday_pulse.get("metrics") or {}
@@ -567,9 +591,10 @@ def build_arena_leaderboard(engine: Engine, *, champion_ledger: Mapping[str, Any
     for r in rows[1:]:
         diff_ret = round(r["cum_return_pct"] - champ["cum_return_pct"], 2)
         r["vs_champion_pct"] = diff_ret
-        if "BLOCKED" in (r["review_status"], champ["review_status"]):
+        if ("BLOCKED" in (r["review_status"], champ["review_status"])
+                or any((row.get("auction_evidence") or {}).get("status") == "BLOCKED" for row in (r, champ))):
             r["arena_status"] = "BLOCKED"
-            r["arena_badge"] = "行情证据不足，暂停比较"
+            r["arena_badge"] = "行情或竞价确认不足，暂停比较"
             r["vs_champion_pct"] = None
         elif (champ["initial_capital"] != r["initial_capital"] or champ["cost_model"] != r["cost_model"]
               or champ["last_trade_date"] != r["last_trade_date"]):

@@ -39,6 +39,37 @@ def test_windows_qmt_edge_child_env_does_not_require_linux_adata(
     assert env["PYTHONDONTWRITEBYTECODE"] == "1"
 
 
+@pytest.mark.parametrize("configured", [None, "2"])
+def test_primary_scheduler_bounds_blas_in_actual_child(tmp_path, monkeypatch, configured):
+    import os
+    import subprocess
+    import sys
+    from tools import run_primary_scheduler_windows as runner
+
+    monkeypatch.setattr(runner, "ROOT", tmp_path)
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.delenv("OPENBLAS_NUM_THREADS", raising=False)
+    if configured:
+        monkeypatch.setenv("OPENBLAS_NUM_THREADS", configured)
+    runner._load_env()
+    child = '''
+import os, sys, ctypes
+import numpy, pandas
+print(os.environ["OPENBLAS_NUM_THREADS"])
+if sys.platform == "win32" and sys.maxsize > 2**32 and os.environ["OPENBLAS_NUM_THREADS"] == "1":
+    # PROCESS_MEMORY_COUNTERS_EX.PrivateUsage on Win64. At the failed
+    # 09:26 auction only 238 MiB of system commit remained for startup.
+    counters = (ctypes.c_ulonglong * 10)()
+    assert ctypes.windll.psapi.GetProcessMemoryInfo(ctypes.c_void_p(-1), ctypes.byref(counters), ctypes.sizeof(counters))
+    assert counters[9] < 238 * 1024**2, counters[9]
+'''
+    result = subprocess.run([sys.executable, "-B", "-c", child], env=os.environ.copy(),
+                            text=True, timeout=15, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == (configured or "1")
+
+
 def test_windows_scheduler_head_drift_watcher_drains_only_on_clean_advance(tmp_path: Path) -> None:
     import threading
     from tools import run_primary_scheduler_windows as runner

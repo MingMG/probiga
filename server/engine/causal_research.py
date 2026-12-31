@@ -47,7 +47,8 @@ class Daily:
         data = self.data
         if not data["exists"][i, j]:
             return default
-        result = {k: float(data[k][i, j]) for k in ("open", "pre_close", "close")}
+        result = {k: float(data[k][i, j]) for k in ("open", "pre_close", "close", "high", "low",
+                                                      "amount", "volume") if k in data}
         result["suspended"] = bool(data["suspended"][i, j])
         result.update(daily_limits(code, "ST" if data["excluded"][i, j] else "", day, result["pre_close"]))
         return result
@@ -73,6 +74,9 @@ def build_signals(frame, sessions, sectors, shares, start, last_signal):
     for col in ("open", "close", "high", "low", "pre_close", "amount", "flow", "available"):
         data[col] = np.full(shape, np.nan)
         data[col][d, s] = frame[col].to_numpy(dtype=float)
+    if "volume" in frame:
+        data["volume"] = np.full(shape, np.nan)
+        data["volume"][d, s] = frame.volume.to_numpy(dtype=float)
     for col in ("exists", "excluded", "suspended"):
         data[col] = np.zeros(shape, dtype=bool)
         data[col][d, s] = True if col == "exists" else frame[col].to_numpy(dtype=bool)

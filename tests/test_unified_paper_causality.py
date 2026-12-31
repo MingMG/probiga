@@ -47,6 +47,10 @@ def seed_paper_minutes(engine, sessions):
 def freeze_paper(engine, *, market_truth, action_pool, effective_caps, mode="auction", time="09:26:20"):
     assert mode == "auction"
     day = action_pool["execution_date"]
+    action_pool = dict(action_pool)
+    action_pool.setdefault("trade_date", market_truth["trade_date"])
+    action_pool.setdefault("stage", "AUCTION_CONFIRMED")
+    action_pool.setdefault("auction_confirmed_at", f"{day} 09:26:10")
     with patch.object(guard, "_now_shanghai_str", return_value=f"{day} {time}"):
         return guard.sync_unified_paper_ledger(engine, market_truth=market_truth, action_pool=action_pool,
                                                effective_caps=effective_caps, mode=mode)
@@ -80,12 +84,31 @@ def book():
     engine.dispose()
 
 
+@pytest.mark.parametrize("timestamp", [None, "", DAY + " 09:25:59", DAY + " 09:26:21",
+                                       DAY + " 09:26:1x", "2026-12-21 09:26:00"])
+def test_no_unconfirmed_auction_fill_or_defense_day(book, timestamp):
+    pool = {"stage": "AUCTION_CONFIRMED", "trade_date": "2026-12-21", "execution_date": DAY,
+            "flat_items": [{"stock_code": "600001", "auction_status": "EXECUTABLE", "auction_open": 10}]}
+    if timestamp is not None:
+        pool["auction_confirmed_at"] = timestamp
+    with patch.object(guard, "_now_shanghai_str", return_value=DAY + " 09:26:20"):
+        snap = guard.sync_unified_paper_ledger(book, market_truth={"trade_date": "2026-12-21"},
+                                               action_pool=pool, effective_caps=CAPS, mode="auction")
+    assert not snap["pending_orders"] and not snap["last_auction_date"]
+    settled = review(book, DAY)
+    assert settled["auction_evidence"]["status"] == "BLOCKED"
+    assert not settled["verified_validation_days"] and not settled["cash_defense_days"]
+    assert not auction(book)["pending_orders"]
+
+
 def test_auction_is_frozen_once_and_post_signal_minute_pays_all_costs(book):
     assert not auction(book, time="09:31:00")["pending_orders"]
     first = auction(book)
     assert not first["open_positions"] and first["cash"] == 50000 and not first["equity_curve"]
     assert first["pending_orders"] == auction(book, price=8)["pending_orders"]
     assert first["pending_orders"][0]["shares"] == 2400
+    assert first["pending_orders"][0]["auction_confirmed_at"] == DAY + " 09:26:10"
+    assert first["auction_frozen_at"] == DAY + " 09:26:20"
     seed_paper_minutes(book, {("600001", DAY): (10, [10.10, 9.45, 10]), ("600001", NEXT): (10, [9.33, 10])})
     settled = review(book, DAY)
     position = settled["open_positions"][0]

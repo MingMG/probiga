@@ -207,7 +207,7 @@ def minute_snapshot(rows, codes, day, daily):
     by_code = {}
     for row in rows:
         by_code.setdefault(row[0], Counter())[row[-1]] += 1
-    recovery = {}
+    recovery, conflicts = {}, {}
     for code in codes:
         if _GRID.issubset(t for t, *_ in bars.get(code, [])):
             continue
@@ -223,13 +223,23 @@ def minute_snapshot(rows, codes, day, daily):
             recovery[code] = "INCOMPLETE_ARCHIVE"
             continue
         prices = {t: px for t, px, *_ in block}
-        if any(t in prices and abs(prices[t] - px) > .005 for t, px, *_ in bars.get(code, [])):
-            recovery[code] = "PRICE_CONFLICT"
-            continue
+        differences = [(t, px, prices[t]) for t, px, *_ in bars.get(code, [])
+                       if t in prices and abs(prices[t] - px) > .005]
+        if differences:
+            conflicts[code] = {"discarded_source_counts": by_code.get(code), "prices": differences}
+            # A partial feed (including live snapshots taken before minute end)
+            # cannot displace a complete native grid reconciled to BOTH daily
+            # records. Use the entire native session, never mix the two tapes.
+            native = archive_daily(code, day)
+            if not (native and all(k in evidence and abs(native[k] - evidence[k]) < .0001
+                                   for k in ("open", "close", "high", "low", "volume", "pre_close"))
+                    and "amount" in evidence and abs(native["amount"] - evidence["amount"]) <= 1):
+                recovery[code] = "PRICE_CONFLICT"
+                continue
         bars[code] = block
         by_code[code] = Counter(r[-1] for r in raw)
-        recovery[code] = "VERIFIED_ARCHIVE"
-    return dict(bars=bars, sources=sum(by_code.values(), Counter()), recovery=recovery)
+        recovery[code] = "RECONCILED_NATIVE_GRID" if differences else "VERIFIED_ARCHIVE"
+    return dict(bars=bars, sources=sum(by_code.values(), Counter()), recovery=recovery, conflicts=conflicts)
 
 
 class Market:
@@ -297,7 +307,7 @@ class Market:
                     late_archive=int((group.received_at.fillna("unknown").astype(str).str[:10] > d).sum()))
             parts.append(part[verified | part.suspended.eq(1)].drop(
                 columns=["data_source", "source_time", "received_at","quality_status","permission_status",
-                         "unknown_name","volume","flow_source","flow_quality","flow_permission"]))
+                         "unknown_name","flow_source","flow_quality","flow_permission"]))
         self.progress("reference", len(dates), len(dates))
         refs = dict(a=warm, b=request["end"])
         sectors = self.cached("sectors", SECTOR_SQL, refs)

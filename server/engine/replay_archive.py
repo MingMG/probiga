@@ -24,12 +24,19 @@ def _file(root, market, period, code, size, modified_ns):
     return load_dat(root, market, period, code)
 
 
-def _session(code, day, period):
+def _roots():
+    """The historical importer checks miniQMT before the main trading cache."""
+    home = Path(os.getenv("BIG_QMT_HOME") or r"D:\国金证券QMT交易端")
+    main, mini = os.getenv("QMT_DATADIR"), os.getenv("QMT_MINI_DATADIR")
+    if mini or not main:
+        yield Path(mini) if mini else home / "userdata_mini" / "datadir", "qmt_datadir_mini"
+    yield Path(main) if main else home / "datadir", "qmt_datadir_local"
+
+
+def _session(root, code, day, period):
     if len(code) != 6 or not code.isascii() or not code.isdigit() or code[:2] not in ("00", "30", "60", "68"):
         return None
     market = "SH" if code.startswith("6") else "SZ"
-    root = Path(os.getenv("QMT_DATADIR") or
-                Path(os.getenv("BIG_QMT_HOME") or r"D:\国金证券QMT交易端") / "datadir")
     try:
         stat = dat_path(root, market, period, code).stat()
         dat = _file(root, market, period, code, stat.st_size, stat.st_mtime_ns)
@@ -40,10 +47,8 @@ def _session(code, day, period):
     return replace(dat, records=session_slice(dat.records, day))
 
 
-def archive_daily(code, day):
-    """One dated, unadjusted, traded bar. Absence never implies suspension."""
-    session = date.fromisoformat(day)
-    dat = _session(code, session, DAILY_PERIOD)
+def _daily(root, code, session):
+    dat = _session(root, code, session, DAILY_PERIOD)
     if dat is None or len(dat.records) != 1:
         return None
     _, row = next(iter_daily_rows(dat, [session]))
@@ -55,6 +60,13 @@ def archive_daily(code, day):
                 volume=int(volume), amount=int(amount), pre_close=float(previous))
 
 
+def archive_daily(code, day):
+    """One dated, unadjusted, traded bar. Absence never implies suspension."""
+    session = date.fromisoformat(day)
+    bars = [r for root, _ in _roots() if (r := _daily(root, code, session))]
+    return bars[0] if bars and all(r == bars[0] for r in bars) else None
+
+
 def _reconciles(rows, daily):
     # Native minute turnover is truncated to whole CNY independently on each bar.
     residual = daily["amount"] - sum(row[4] for row in rows)
@@ -64,16 +76,34 @@ def _reconciles(rows, daily):
 
 def archive_minutes(code, day, expected_close):
     """Return verified minute tuples in shares, or a reason for rejecting the session."""
-    daily = archive_daily(code, day)
-    if not daily:
-        return [], "MISSING_OR_INVALID_DAILY"
-    if not expected_close or not isfinite(expected_close) or abs(daily["close"] - float(expected_close)) > .0005:
-        return [], "DAILY_CLOSE_MISMATCH"
     session = date.fromisoformat(day)
-    dat = _session(code, session, MINUTE_PERIOD)
+    reference, result, failure = None, [], "MISSING_OR_INVALID_DAILY"
+    for root, source in _roots():
+        daily = _daily(root, code, session)
+        if not daily:
+            continue
+        if reference and daily != reference:
+            return [], "ARCHIVE_DAILY_CONFLICT"
+        reference = daily
+        if not expected_close or not isfinite(expected_close) or abs(daily["close"] - float(expected_close)) > .0005:
+            return [], "DAILY_CLOSE_MISMATCH"
+        rows, reason = _minutes(root, source, code, session, daily)
+        if reason:
+            if reason != "MISSING_MINUTE_SESSION" or failure == "MISSING_OR_INVALID_DAILY":
+                failure = reason
+            continue
+        if result and [r[:-1] for r in rows] != [r[:-1] for r in result]:
+            return [], "ARCHIVE_MINUTE_CONFLICT"
+        if not result:
+            result = rows
+    return (result, None) if result else ([], failure)
+
+
+def _minutes(root, source, code, session, daily):
+    dat = _session(root, code, session, MINUTE_PERIOD)
     if dat is None or not len(dat.records):
         return [], "MISSING_MINUTE_SESSION"
-    rows = [(code, r[1], float(r[3]), int(r[6]) * LOT_TO_SHARES, int(r[7]), "qmt_datadir_local")
+    rows = [(code, r[1], float(r[3]), int(r[6]) * LOT_TO_SHARES, int(r[7]), source)
             for _, r in iter_minute_rows(dat, dat.records, _CLOCK)]
     if len(rows) != len(dat.records):
         return [], "OFF_GRID_MINUTE"

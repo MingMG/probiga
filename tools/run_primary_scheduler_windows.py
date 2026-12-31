@@ -106,6 +106,9 @@ def _load_env(role: str = "linux_standalone") -> str:
         os.environ["PROBIGA_JOB_LOG_ROOT"] = str(job_root)
     else:
         os.environ.pop("PROBIGA_CO_LOCATED_WINDOWS_QMT", None)
+        # The primary scheduler already runs jobs in parallel. On this host
+        # per-core BLAS pools exhausted system commit during the auction.
+        os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
         local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
         job_root = Path(local_app) / "ProBigA" / "server-runtime" / "jobs"
         job_root.mkdir(parents=True, exist_ok=True)

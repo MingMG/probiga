@@ -29,6 +29,7 @@ def write(root, period, bars):
 @pytest.fixture
 def root(tmp_path, monkeypatch):
     monkeypatch.setenv("QMT_DATADIR", str(tmp_path))
+    monkeypatch.delenv("QMT_MINI_DATADIR", raising=False)
     write(tmp_path, "86400", [bar("00:00:00", 240 * 20_000, 240 * 20_000_000 + 15)])
     return tmp_path
 
@@ -77,3 +78,29 @@ def test_stale_truncated_or_inconsistent_daily_and_minute_files_are_not_used(roo
     assert archive_daily(CODE, DAY) is None
     write(root, "86400", [b"truncated"])
     assert archive_daily(CODE, DAY) is None
+
+
+def test_mini_history_is_used_only_with_its_own_matching_daily_bar(root, monkeypatch):
+    mini = root / "mini"
+    monkeypatch.setenv("QMT_MINI_DATADIR", str(mini))
+    write(mini, "60", [bar(t) for t in GRID[1:]])
+    assert archive_minutes(CODE, DAY, 10.) == ([], "MISSING_MINUTE_SESSION")
+    write(mini, "86400", [bar("00:00:00", 240 * 20_000, 240 * 20_000_000 + 15)])
+    rows, reason = archive_minutes(CODE, DAY, 10.)
+    assert not reason and len(rows) == 240 and {r[-1] for r in rows} == {"qmt_datadir_mini"}
+    write(root, "60", [bar(t, close=9_990 if t == GRID[1] else 10_000) for t in GRID[1:]])
+    assert archive_minutes(CODE, DAY, 10.) == ([], "ARCHIVE_MINUTE_CONFLICT")
+    write(mini, "86400", [bar("00:00:00", 240 * 20_000, 240 * 20_000_000 + 16)])
+    assert archive_daily(CODE, DAY) is None
+    assert archive_minutes(CODE, DAY, 10.) == ([], "ARCHIVE_DAILY_CONFLICT")
+
+
+def test_configured_home_probes_both_sources_in_importer_order(tmp_path, monkeypatch):
+    monkeypatch.delenv("QMT_DATADIR", raising=False)
+    monkeypatch.delenv("QMT_MINI_DATADIR", raising=False)
+    monkeypatch.setenv("BIG_QMT_HOME", str(tmp_path))
+    for root in (tmp_path / "datadir", tmp_path / "userdata_mini" / "datadir"):
+        write(root, "86400", [bar("00:00:00", 240 * 20_000, 240 * 20_000_000 + 15)])
+        write(root, "60", [bar(t) for t in GRID[1:]])
+    rows, reason = archive_minutes(CODE, DAY, 10.)
+    assert not reason and rows[0][-1] == "qmt_datadir_mini"

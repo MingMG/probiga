@@ -558,7 +558,9 @@ def _summarize_unified_paper_state(state: dict[str, Any]) -> dict[str, Any]:
         "pending_orders": list(state.get("pending_orders") or []),
         "unfilled_orders": list(state.get("unfilled_orders") or [])[:20],
         "last_auction_date": state.get("last_auction_date", ""),
+        "auction_confirmed_at": state.get("auction_confirmed_at"),
         "auction_frozen_at": state.get("auction_frozen_at", ""),
+        "auction_evidence": eq_curve[-1].get("auction_evidence") if eq_curve else None,
         "review_status": state.get("review_status", "NOT_STARTED"),
         "blocked_date": state.get("blocked_date", ""),
         "blocked_reason": state.get("blocked_reason", ""),
@@ -728,6 +730,32 @@ def _paper_quotes(conn, day: str, names: dict[str, str]) -> dict[str, dict]:
     return result
 
 
+def _auction_time_valid(confirmed, frozen, day):
+    if not (isinstance(confirmed, str) and isinstance(frozen, str)
+            and day + " 09:26:00" <= confirmed <= frozen < day + " 09:30:00"):
+        return False
+    try:
+        return all(datetime.fromisoformat(t).strftime("%Y-%m-%d %H:%M:%S") == t for t in (confirmed, frozen))
+    except ValueError:
+        return False
+
+
+def _confirmed_auction(pool, signal_day, day, now):
+    """Only the four-lane auction stage may freeze an opening decision."""
+    return (pool.get("stage") == "AUCTION_CONFIRMED" and bool(signal_day) and signal_day < day
+            and str(pool.get("trade_date") or "")[:10] == signal_day
+            and all(not pool.get(k) or str(pool[k])[:10] == day for k in ("execution_date", "applicable_trade_date"))
+            and _auction_time_valid(pool.get("auction_confirmed_at"), now, day))
+
+
+def _auction_evidence(book, day):
+    confirmed = book.get("auction_confirmed_at")
+    frozen = book.get("auction_frozen_at")
+    if book.get("last_auction_date") != day or not _auction_time_valid(confirmed, frozen, day):
+        return {"status": "BLOCKED", "reason": "NO_VERIFIED_AUCTION_FREEZE", "trade_date": day}
+    return {"status": "COMPLETE", "trade_date": day, "confirmed_at": confirmed, "frozen_at": frozen}
+
+
 def _freeze_paper_buys(state, pool, truth, caps, now):
     """Reserve one ranked basket against opening cash, before any same-day sale proceeds."""
     from server.engine.causal_replay import ACCOUNT, entry_quantity
@@ -787,6 +815,7 @@ def _freeze_paper_buys(state, pool, truth, caps, now):
             "stock_code": code, "stock_name": item.get("stock_name") or code, "industry": industry,
             "lane": item.get("lane") or "swing", "lane_name": item.get("lane_name") or item.get("lane"),
             "style_bucket": bucket, "style_bucket_label": label, "signal_at": now,
+            "auction_confirmed_at": pool["auction_confirmed_at"],
             "signal_date": str(truth.get("trade_date") or pool["trade_date"])[:10],
             "auction_open": reference, "budget_yuan": budget, "shares": quantity,
             "strategy_key": vp.get("strategy_key") or item.get("strategy_key"),
@@ -1028,6 +1057,15 @@ def _mark_minute_drawdown(state, at):
 
 def _review_paper_day(conn, state, day, truth):
     orders = state.get("pending_orders", [])
+    evidence = _auction_evidence(state, day)
+    frozen = evidence["status"] == "COMPLETE"
+    if orders and (not frozen or any(o.get("auction_confirmed_at") != evidence["confirmed_at"]
+                                    or o.get("signal_at") != evidence["frozen_at"] for o in orders)):
+        for order in orders:
+            state.setdefault("unfilled_orders", []).insert(0, {**order, "reason": "NO_VERIFIED_AUCTION_FREEZE"})
+        state["pending_orders"] = orders = []
+        frozen = False
+        evidence.update(status="BLOCKED", reason="NO_VERIFIED_AUCTION_FREEZE")
     names = {p["stock_code"]: p.get("stock_name") or p["stock_code"] for p in [*orders, *state["open_positions"]]}
     bars = _paper_quotes(conn, day, names)
     missing = sorted(set(names) - set(bars))
@@ -1074,9 +1112,9 @@ def _review_paper_day(conn, state, day, truth):
     nav = round(equity / state["initial_capital"], 4)
     peak = max(state["peak_nav"], nav)
     dd = round((1 - nav / peak) * 100, 2)
-    frozen = state.get("last_auction_date") == day
     defense = frozen and not invested_today and not orders
     point = {
+        "auction_evidence": evidence,
         "trade_date": day, "nav": nav, "total_equity": equity,
         "cash_pct": round(100 * state["cash"] / equity, 1) if equity else 0,
         "open_positions": len(state["open_positions"]), "cash_defense": defense,
@@ -1139,20 +1177,19 @@ def sync_unified_paper_ledger(
                 or day > now[:10] or (mode == "review" and now < day + " 15:00:00")):
             return _summarize_unified_paper_state(state)
         if mode == "auction":
-            confirmed = str(action_pool.get("auction_confirmed_at") or now)
-            if (not day + " 09:25:00" <= confirmed <= now < day + " 09:30:00" or not signal_day
+            if (not _confirmed_auction(action_pool, signal_day, day, now)
                     or date.fromisoformat(day).weekday() >= 5
-                    or (action_pool.get("trade_date") and str(action_pool["trade_date"])[:10] != signal_day)
                     or (market_truth.get("applicable_trade_date") and str(market_truth["applicable_trade_date"])[:10] != day)
-                    or signal_day >= day or state.get("last_auction_date") == day
+                    or state.get("last_auction_date") == day
                     or action_pool.get("verified_strategy_version") not in (None, "", state["verified_strategy_version"])):
                 return _summarize_unified_paper_state(state)
         _catch_up_paper_days(conn, state, day)
         if not state.get("blocked_date") or (state["blocked_date"] == day and mode == "review"):
             if mode == "auction":
                 now = _now_shanghai_str()
-                if now < day + " 09:30:00":
+                if _confirmed_auction(action_pool, signal_day, day, now):
                     state.update(pending_orders=_freeze_paper_buys(state, action_pool, market_truth, effective_caps, now),
+                                 auction_confirmed_at=action_pool["auction_confirmed_at"],
                                  last_auction_date=day, auction_frozen_at=now, last_trade_date=day,
                                  auction_cap_pct=effective_caps.get("effective_position_cap_pct"), review_status="NOT_STARTED")
             else:
