@@ -456,6 +456,21 @@ def test_profit_protection_uses_observed_closes_and_queues_a_later_sale(name):
     assert not run()["trades"]
 
 
+def test_lock_suffix_does_not_erase_pullback_decision_days():
+    from server.engine.selection_study import policies
+    from tools.run_causal_research import _summary
+
+    daily, bars = data(DAYS)
+    change(bars, D1, {"09:32":10.30, "09:33":10.15})
+    signals = [dict(signal(weapon="PB_LOCK"), open_breadth=.75), signal(weapon="W4_LOCK")]
+    books = replay_costs(DAYS, signals, daily, bars, strategies=["PB_LOCK", "W4_LOCK"],
+                         policies=policies(), slippages=(.01,))
+    coverage = [{"W4":1, "PB_LOCK":1}, {"W4":1, "PB_LOCK":0}, {"W4":1}]
+    rows = {r["strategy"]:r for r in _summary(books, coverage)}
+    assert rows["PB_LOCK"]["trades"] == 1
+    assert [(rows[n]["eligible_days"], rows[n]["decision_days"]) for n in ("PB_LOCK", "W4_LOCK")] == [(1, 2), (3, 3)]
+
+
 @pytest.mark.parametrize("name", ["GW_CLOSE","GW_VWAP","GW_CONFIRM"])
 @pytest.mark.parametrize("clock", ["09:26","09:30"])
 def test_weakness_exit_and_confirmation_preserve_next_bar_and_t_plus_one(name, clock):
