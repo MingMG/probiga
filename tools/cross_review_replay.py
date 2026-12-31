@@ -1,6 +1,7 @@
 """Review a frozen replay with two independent CLI sessions, then cross-examine.
 
 python tools/cross_review_replay.py replay.json --out review_dir
+python tools/cross_review_replay.py 模拟核账.json --simulation --out review_dir
 One directory per frozen input. Repeat the command to resume a terminal failure.
 A COMPLETE receipt describes the review only. This tool never promotes a strategy.
 """
@@ -24,6 +25,8 @@ if __package__ in {None, ""}:
 
 from tools.dual_ai import DENY
 from tools.run_agy_stock_bridge import find_agy_executable
+from server.common.research_execution_math import _execution_fee, can_buy
+from server.engine.causal_replay import ACCOUNT, entry_quantity, fill_reason
 from server.engine.selection_study import IDEAS, policies
 from server.engine.solo_cockpit import _profit_diagnostics, _stress_tests, _TOP3_FIELDS
 from tools.run_codex_web_bridge import (
@@ -76,6 +79,14 @@ FIELDS = {
     "hypothesis": {"type": "string"},
 }
 SCHEMA = {"type": "object", "properties": FIELDS, "additionalProperties": False, "required": list(FIELDS)}
+SIMULATION_FIELDS = {k: FIELDS[k] for k in ("reply", "risk", "test", "evidence", "hypothesis")}
+SIMULATION_SCHEMA = {"type": "object", "properties": SIMULATION_FIELDS, "additionalProperties": False,
+                     "required": list(SIMULATION_FIELDS)}
+SIMULATION_RULES = """仅审查模拟首日的匿名统计，不得调用工具、读文件、访问网络、建议实盘或假称复核过逐笔数据。
+本地按记录的参考价和信号后首个分钟末价复算，买入计佣金、过户费和单边0.5%滑点。未平仓只按收盘估值，未扣卖出费用。
+区分账面核对和信号当时是否可见，缺竞价冻结不能计主动空仓。核对模拟成交局限、可比日和样本数，禁止据此推断策略收益或优劣。
+盲审 reply 选 BLIND，交叉轮回应 objection 并选 SUPPORTED、REFUTED 或 UNRESOLVED。
+evidence、hypothesis 分别用中文说明最关键证据与可验证假设、判废条件，各不超过180字。"""
 PEER_KEYS = ("strategy", "cost_bps", "risk", "test")
 _CONTRIBUTION = ("ex_best_pct", "best_pnl_cny")
 
@@ -154,19 +165,23 @@ def _freeze(data):
 
 
 def _validate(answer, evidence, phase):
-    if not isinstance(answer, dict) or answer.keys() != FIELDS.keys():
+    simulation = evidence.get("mode") == "SIMULATION_ONLY"
+    fields = SIMULATION_FIELDS if simulation else FIELDS
+    if not isinstance(answer, dict) or answer.keys() != fields.keys():
         raise ValueError("bad response fields")
-    for key, spec in FIELDS.items():
+    for key, spec in fields.items():
         value = answer[key]
         if spec["type"] == "string" and (not isinstance(value, str) or not value.strip() or len(value) > 800):
             raise ValueError("invalid response text")
         if "enum" in spec and value not in spec["enum"]:
             raise ValueError("invalid response category")
+    if (answer["reply"] == "BLIND") != (phase == "blind"):
+        raise ValueError("wrong round")
+    if simulation:
+        return
     if type(answer["cost_bps"]) is not int or not any(
             all(row[key] == answer[key] for key in ("strategy", "cost_bps")) for row in evidence["summary"]):
         raise ValueError("review cited an absent scenario")
-    if (answer["reply"] == "BLIND") != (phase == "blind"):
-        raise ValueError("wrong round")
     if "half_stress_100" in evidence and answer["cost_bps"] == 25:
         raise ValueError("review cited an undisclosed cost")
 
@@ -191,7 +206,7 @@ class _Reviewer(CodexResearchProvider):
 
 def _gemini_command(timeout):
     args = [str(find_agy_executable()), "--mode", "plan", "--sandbox", "--disable-slash-commands",
-            "--model", GEMINI, "--json-schema", _research_json(SCHEMA).decode(),
+            "--model", GEMINI,
             "--settings", _research_json({"toolPermission":"request-review", "permissions":{"deny":DENY}}).decode(),
             "--input-format", "stream-json", "--output-format", "stream-json", "--print-timeout", f"{timeout - 5}s"]
     # CreateProcessW limits the entire escaped command, including the terminating NUL.
@@ -237,10 +252,11 @@ def _ask(provider, prompt, timeout):
     with TemporaryDirectory(prefix="replay-audit-") as tmp:
         directory = Path(tmp)
         if provider == "codex":
-            payload = {"messages": [{"role": "user", "content": prompt}], "response_schema": SCHEMA,
+            task = json.loads(prompt)
+            payload = {"messages": [{"role": "user", "content": prompt}], "response_schema": task["response_schema"],
                        "deadline_at": (datetime.now(timezone.utc) + timedelta(seconds=timeout)).isoformat(),
                        "request_id": "review-" + _sha256(prompt.encode())[:24],
-                       "input_sha256": _sha256(prompt.encode()), "rules_sha256": _sha256(RULES.encode())}
+                       "input_sha256": _sha256(prompt.encode()), "rules_sha256": _sha256(task["rules"].encode())}
             result = _Reviewer(timeout).ask(payload, directory, threading.Event())
             return result["raw_response"], result["provider_receipt"]
         proc = subprocess.run(
@@ -254,7 +270,7 @@ def _ask(provider, prompt, timeout):
             raw = _research_json(raw).decode()
         if not isinstance(raw, str) or not raw.strip():
             raise RuntimeError("agy invalid response")
-        return raw, {"requested_model": GEMINI, "model": model,
+        return raw, {"requested_model": GEMINI, "model": model, "num_turns": 1,
                      "session_id": session, "raw_sha256": _sha256(raw.encode())}
 
 
@@ -373,6 +389,74 @@ def _compact_study(evidence, historical):
     return compact
 
 
+def _simulation_evidence(data):
+    """Independently reconcile the first-day report. No input strings leave this function."""
+    def check(ok):
+        if not ok:
+            raise ValueError("invalid first-day simulation evidence")
+
+    def match(row, **expected):
+        for key, value in expected.items():
+            check(row.get(key) == value and isinstance(row[key], bool) == isinstance(value, bool))
+
+    intraday = "challenger_intraday_rev"
+    accounts, day = data["accounts"], data["trade_date"]
+    check(set(accounts) == {"Plan_B", "challenger_fast_t2", intraday, "challenger_steady_defense"})
+    match(data, scope="仅四个模拟账户，当前版本，不合并历史快照", costs=ACCOUNT,
+          comparison_status="BLOCKED", paired_valid_days=0)
+    match(data["signal_reference_check"], status="UNKNOWN", snapshot_rows=0, quote_rows=0)
+    positions = accounts[intraday]["positions"]
+    count = len(positions)
+    check(0 < count <= 2 and len({p["code"] for p in positions}) == count)
+    match(data["price_evidence"], qualified_minutes=240 * count, daily_rows=count, provider="qmt_datadir",
+          quality="VERIFIED", permission="SUPPORTED", minute_source_time_equals_bar_time=True)
+    initial = 50_000
+    budget = initial * .35 / 2
+    for key, account in accounts.items():
+        check(all(account.get(flag, False) is False for flag in ("real_order_authority", "automatic_real_order_submission")))
+        match(account, initial=initial, stored_review="COMPLETE", closed_count=0, pending_count=0,
+              realized_pnl=0, accounting_check="MATCH", effective_days=int(key == intraday))
+        if key != intraday:
+            match(account["auction"], status="BLOCKED", reason="NO_VERIFIED_AUCTION_FREEZE", trade_date=day)
+            match(account, positions=[])
+        else:
+            match(account["auction"], status="NOT_APPLICABLE")
+        cash, value, fees = initial, 0, 0
+        for p in account["positions"]:
+            code, px, volume = p["code"], p["entry_price"], p["volume_shares"]
+            check(len(code) == 6 and code.isascii() and code.isdigit() and can_buy(code))
+            signal = datetime.fromisoformat(p["signal_at"])
+            minute = signal.replace(second=0, microsecond=0) + timedelta(minutes=1)
+            check(signal.date().isoformat() == day and
+                  (571 <= minute.hour * 60 + minute.minute <= 690 or 781 <= minute.hour * 60 + minute.minute <= 900))
+            qty = entry_quantity(code, day, p["recorded_reference"], budget, ACCOUNT)
+            check(qty > 0 and fill_reason("BUY", px, volume, qty, p) is None and p["close"] > 0)
+            gross, mark = round(px * qty, 2), round(p["close"] * qty, 2)
+            charge = round(_execution_fee(gross, account=ACCOUNT, sell=False), 2)
+            paid = round(gross + charge, 2)
+            check(paid <= min(budget, cash))
+            cash, value, fees = round(cash - paid, 2), round(value + mark, 2), round(fees + charge, 2)
+            match(p, entry_688=False, budget=budget, quantity=qty, minute_count=240, daily_source_time=day+" 15:00:00",
+                  modeled_entry=minute.isoformat(sep=" "), participation_pct=round(qty / volume * 100, 6),
+                  gross=gross, entry_fee=charge, stamp_tax=0, cost=paid, cash_after=cash, market_value=mark,
+                  unrealized_after_entry_fee=round(mark - paid, 2))
+        equity = round(cash + value, 2)
+        match(account, cash=cash, entry_cost=round(initial-cash, 2), entry_fees=fees, market_value=value,
+              equity=equity, return_pct=round((equity/initial-1)*100, 6), nav=round(equity/initial, 4),
+              unrealized_after_entry_fee=round(equity-initial, 2))
+    return {"mode": "SIMULATION_ONLY", "groups": len(accounts), "missing_auction_freezes": len(accounts)-1,
+            "intraday_groups": 1, "open_positions": count, "closed_count": 0, "paired_valid_days": 0,
+            "accounting_matched": True, "signal_reference_verified": False, "comparison_status": "BLOCKED"}
+
+
+def review_simulation(source: Path, out: Path, timeout: int = 120):
+    if not 15 <= timeout <= 300:
+        raise ValueError("timeout must be 15..300 seconds per call")
+    raw = source.read_bytes()
+    evidence = _simulation_evidence(json.loads(raw.decode("utf-8-sig")))
+    return _review_rounds(raw, out, timeout, evidence, evidence, SIMULATION_RULES)
+
+
 def review(source: Path, out: Path, timeout: int = 120):
     if not 15 <= timeout <= 300:
         raise ValueError("timeout must be 15..300 seconds per call")
@@ -413,6 +497,16 @@ def review(source: Path, out: Path, timeout: int = 120):
     rules = RULES
     if data.get("request", {}).get("auction_digest"):
         rules = RULES.replace("09:26按当时信息", "09:30按独立开盘成交证据")
+    return _review_rounds(raw, out, timeout, evidence, public, rules)
+
+
+def _review_rounds(raw, out, timeout, evidence, public, rules):
+    simulation = evidence.get("mode") == "SIMULATION_ONLY"
+    schema = SIMULATION_SCHEMA if simulation else SCHEMA
+    peer_keys = ("risk", "test") if simulation else PEER_KEYS
+    # agy 1.6.7 --json-schema can consume an extra turn. Send the contract in
+    # the single user event, then enforce it on the untouched response locally.
+    rules += "\n仅输出一个严格符合 response_schema 的 JSON 对象，不要 Markdown、代码围栏或其他文字。"
     lock = WorkerLock(out / "worker.lock")
     lock.acquire()
     try:
@@ -433,11 +527,10 @@ def review(source: Path, out: Path, timeout: int = 120):
             for name, peer in (("gemini", "codex"), ("codex", "gemini")):
                 key = f"{phase}_{name}"
                 # Exchange only verified categories. Freeform responses cannot inject peer instructions.
-                # Both providers already receive SCHEMA in their structured output argument.
-                task = {"rules": rules, "round": phase, "evidence": public}
+                task = {"rules": rules, "round": phase, "evidence": public, "response_schema": schema}
                 if phase == "cross":
                     other = units["blind_" + peer]["answer"]
-                    task["objection"] = {k: other[k] for k in PEER_KEYS}
+                    task["objection"] = {k: other[k] for k in peer_keys}
                 prompt = _research_json(task).decode()
                 previous = units.get(key, {})
                 if previous.get("status") == "COMPLETE":
@@ -495,7 +588,9 @@ if __name__ == "__main__":
     parser.add_argument("source", type=Path)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--timeout", type=int, default=120)
+    parser.add_argument("--simulation", action="store_true", help="核对模拟首日账本，仅发送匿名汇总")
     args = parser.parse_args()
-    result = review(args.source, args.out, args.timeout)
+    run = review_simulation if args.simulation else review
+    result = run(args.source, args.out, args.timeout)
     print(result["status"], args.out / "receipt.json")
     sys.exit(0 if result["status"] == "COMPLETE" else 1)

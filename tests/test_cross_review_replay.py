@@ -45,6 +45,7 @@ def test_cross_reviews_exchange_only_validated_categories_and_reuse_receipt(tmp_
     for i, (provider, prompt) in enumerate(calls):
         assert "NEVER_SEND" not in prompt and "do not send" not in prompt
         task = json.loads(prompt)
+        assert task["response_schema"] == review.SCHEMA
         if i < 2:
             assert "objection" not in task
         else:
@@ -97,7 +98,8 @@ def test_gemini_disallows_extra_turns_or_reusing_a_conversation(monkeypatch):
         assert not list(kw["cwd"].iterdir()) and kw["timeout"] == 60
         assert "--print" not in args and "synthetic" not in args
         assert args[args.index("--input-format")+1] == args[args.index("--output-format")+1] == "stream-json"
-        assert json.loads(args[args.index("--json-schema")+1]) == review.SCHEMA
+        assert "--json-schema" not in args and args[args.index("--model")+1] == review.GEMINI
+        assert json.loads(args[args.index("--settings")+1])["permissions"]["deny"] == list(review.DENY)
         assert json.loads(kw["input"]) == {"event":"user","message":{"content":"synthetic"}}
         return SimpleNamespace(returncode=0, stdout=_events(turns=2))
 
@@ -119,11 +121,84 @@ def _events(*, turns=1, session="test", step=None):
 
 def test_gemini_structured_stream_binds_one_isolated_session():
     assert review._gemini_result(_events()) == ('{"answer":"OK"}', review.GEMINI, "test")
+    no_finish = b"\n".join(line for line in _events().splitlines() if b'"finish"' not in line)
+    assert review._gemini_result(no_finish) == ('{"answer":"OK"}', review.GEMINI, "test")
     for bad in (dict(session="other"), dict(turns=True), dict(step={"tool_info":{}}),
                 dict(step={"step_type":"command"}), dict(step={"conversation_id":"other"}),
                 dict(step={"subagent_info":{}}), dict(step={"state":"ACTIVE"})):
         with pytest.raises(RuntimeError):
             review._gemini_result(_events(**bad))
+
+
+def simulation():
+    day = "2025-01-02"
+    accounts = {}
+    for key in ("Plan_B", "challenger_fast_t2", "challenger_intraday_rev", "challenger_steady_defense"):
+        accounts[key] = dict(initial=50000, stored_review="COMPLETE", effective_days=0, closed_count=0,
+                             pending_count=0, realized_pnl=0, cash=50000, entry_cost=0, entry_fees=0, positions=[],
+                             market_value=0, equity=50000, return_pct=0, nav=1, unrealized_after_entry_fee=0,
+                             accounting_check="MATCH", auction=dict(status="BLOCKED", trade_date=day,
+                                                                 reason="NO_VERIFIED_AUCTION_FREEZE"))
+    position = dict(code="000111", recorded_reference=10, signal_at=day+" 13:00:25", modeled_entry=day+" 13:01:00",
+                    volume_shares=80000, entry_price=10, close=10.1, limit_up=11, limit_down=9, entry_688=False,
+                    budget=8750, quantity=800, minute_count=240, daily_source_time=day+" 15:00:00", participation_pct=1,
+                    gross=8000, entry_fee=45.08, stamp_tax=0, cost=8045.08, cash_after=41954.92,
+                    market_value=8080, unrealized_after_entry_fee=34.92)
+    accounts["challenger_intraday_rev"].update(
+        auction=dict(status="NOT_APPLICABLE"), effective_days=1, positions=[position], entry_cost=8045.08,
+        entry_fees=45.08, cash=41954.92, market_value=8080, equity=50034.92, return_pct=.06984, nav=1.0007,
+        unrealized_after_entry_fee=34.92)
+    return dict(trade_date=day, scope="仅四个模拟账户，当前版本，不合并历史快照", costs=dict(review.ACCOUNT),
+                accounts=accounts, comparison_status="BLOCKED", paired_valid_days=0, notes="NEVER_SEND",
+                price_evidence=dict(qualified_minutes=240, daily_rows=1, provider="qmt_datadir", quality="VERIFIED",
+                                    permission="SUPPORTED", minute_source_time_equals_bar_time=True),
+                signal_reference_check=dict(status="UNKNOWN", snapshot_rows=0, quote_rows=0))
+
+
+def test_local_simulation_review_only_sends_anonymous_counts_and_categories(tmp_path, monkeypatch):
+    source = tmp_path / "NEVER_SEND.json"
+    source.write_bytes(review._research_json(simulation()))
+    calls = []
+
+    def ask(provider, prompt, timeout):
+        calls.append(json.loads(prompt))
+        task = calls[-1]
+        assert task["response_schema"] == review.SIMULATION_SCHEMA
+        assert all(x not in prompt for x in ("NEVER_SEND", "000111", "50034", "challenger", "2025", "8045"))
+        if task["round"] == "cross":
+            assert task["objection"] == {"risk": "TIMING", "test": "DELAY_FILL"}
+        else:
+            assert "objection" not in task
+        raw = json.dumps(dict(reply="BLIND" if task["round"] == "blind" else "UNRESOLVED",
+                              risk="TIMING", test="DELAY_FILL", evidence="NEVER_SEND", hypothesis="NEVER_SEND"))
+        return raw, {"raw_sha256": review._sha256(raw.encode())}
+
+    monkeypatch.setattr(review, "_ask", ask)
+    outcome = review.review_simulation(source, tmp_path)
+    assert outcome["status"] == "COMPLETE" and len(calls) == 4
+    assert outcome["trading_allowed"] is False and outcome["strategy_approval"] == "NOT_GRANTED"
+    assert outcome["evidence"]["comparison_status"] == "BLOCKED" and not outcome["evidence"]["paired_valid_days"]
+    assert outcome["evidence"]["signal_reference_verified"] is False
+    assert all(call["evidence"] == outcome["evidence"] for call in calls)
+    assert review.review_simulation(source, tmp_path)["completed"] == len(calls) == 4
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda d, a, p: a.update(cash=42), lambda d, a, p: a.update(real_order_authority=True),
+    lambda d, a, p: p.update(entry_fee=0), lambda d, a, p: p.update(code="688111"),
+    lambda d, a, p: p.update(modeled_entry=p["signal_at"]), lambda d, a, p: p.update(volume_shares=10),
+    lambda d, a, p: d.update(paired_valid_days=1), lambda d, a, p: d["price_evidence"].update(qualified_minutes=239),
+    lambda d, a, p: d["accounts"]["Plan_B"]["auction"].update(status="COMPLETE"),
+])
+def test_invalid_simulation_stops_before_cli(tmp_path, mutation):
+    data = simulation()
+    account = data["accounts"]["challenger_intraday_rev"]
+    mutation(data, account, account["positions"][0])
+    source = tmp_path / "input.json"
+    source.write_bytes(review._research_json(data))
+    with patch.object(review, "_ask") as ask, pytest.raises(ValueError, match="simulation evidence"):
+        review.review_simulation(source, tmp_path)
+    ask.assert_not_called()
 
 
 @pytest.mark.parametrize("change", [

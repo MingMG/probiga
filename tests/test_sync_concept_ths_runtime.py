@@ -241,6 +241,53 @@ def _dated_members(index, expected, codes, day="2026-11-02"):
             f'<p>概念股数量：{expected}家</p><div id="concept_data">{json.dumps(data)}</div>')
 
 
+def test_dated_directory_publishes_exact_partition_without_refused_quote_host(member_db, monkeypatch):
+    calls = []
+    codes = [f"600{i:03d}" for i in range(87)]
+    def request(self, url):
+        calls.append(url)
+        if url != "https://basic.10jqka.com.cn/48/885733/":
+            raise RuntimeError("THS public request failed: status=403")
+        return _dated_members("885733", len(codes), codes, "2026-09-11")
+    monkeypatch.setattr(members.PublicReader, "__call__", request)
+    catalog = pd.DataFrame([{"index_code": "885733", "concept_code": "300733"}])
+    result = members.sync_member_partitions(member_db, catalog)
+    assert result["status"] == "COMPLETE"
+    assert result["rows_written"] == result["raw_record_count"] == 87
+    assert result["source_proven_indices"] == ["885733"]
+    with member_db.connect() as conn:
+        assert list(conn.execute(text("SELECT stock_code FROM si_concept_constituent_ths "
+                                      "WHERE query_key='885733' ORDER BY stock_code")).scalars()) == codes
+    resumed = members.sync_member_partitions(member_db, catalog)
+    assert resumed["reused_indices"] == ["885733"] and not resumed["rows_written"]
+    assert calls == ["https://basic.10jqka.com.cn/48/885733/"]
+
+
+@pytest.mark.parametrize("day,expected,reason", [
+    ("2026-12-30", 1, "date differs"),
+    ("2026-12-31", 2, "status=403"),
+])
+def test_missing_or_stale_directory_cannot_become_exact_when_ranking_is_blocked(day, expected, reason):
+    def blocked(url):
+        raise RuntimeError("THS public request failed: status=403")
+    with pytest.raises(RuntimeError, match=reason):
+        members.collect_members("885431", as_of="2026-12-31", fetch=blocked,
+                                directory_fetch=lambda _: _dated_members("885431", expected, ["603836"], day))
+
+
+def test_saved_short_directory_requires_matching_dated_proof_and_independent_rank():
+    def rank(url):
+        suffix = url.rsplit("/", 1)[1][:-3]
+        return response("885494", 2, ["600287"], int(suffix[1:]), suffix[0])
+    result = members.collect_members("885494", as_of="2026-12-31", fetch=rank,
+                                    directory_fetch=lambda _: _dated_members("885494", 2, ["600287"], "2026-12-31"))
+    members.validate_collection(result)
+    with pytest.raises(RuntimeError, match="source identity"):
+        members.validate_collection(dict(result, source_trade_date="2027-01-04"))
+    with pytest.raises(RuntimeError, match="independent ranking"):
+        members.validate_collection(dict(result, source_proofs=result["source_proofs"][1:]))
+
+
 @pytest.mark.parametrize("index,expected,duplicated", [
     ("885431", 1068, "603836"), ("885494", 799, "600287"),
     ("885935", 82, "600468"), ("886113", 105, "600346"),
