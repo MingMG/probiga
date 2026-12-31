@@ -19,6 +19,7 @@ import math
 import re
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time as wall_time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
@@ -30,6 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from tools.sync_eastmoney_concept_market import DataBlocked, _resolved_curl_json  # noqa: E402
 from server.common.batch_db import create_batch_engine  # noqa: E402
 from server.common.minute_data import get_minute_engine  # noqa: E402
 from server.common.mysql_lock import mysql_named_lock  # noqa: E402
@@ -37,7 +39,6 @@ from server.common.qmt_stock_catalog import load_target_stock_catalog  # noqa: E
 
 
 EASTMONEY_URL = "https://push2delay.eastmoney.com/api/qt/clist/get"
-EASTMONEY_FALLBACK_URL = "https://push2.eastmoney.com/api/qt/clist/get"
 EASTMONEY_MARKETS = (
     "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,"
     "m:0+t:81+s:2048"
@@ -167,24 +168,6 @@ def _parse_flow_item(item: Mapping[str, Any]) -> dict[str, Any] | None:
     return row
 
 
-def _new_session() -> requests.Session:
-    session = requests.Session()
-    session.trust_env = False
-    session.headers.update(
-        {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-            ),
-            "Accept": "application/json,text/plain,*/*",
-            "Accept-Language": "zh-CN,zh;q=0.9",
-            "Referer": "https://data.eastmoney.com/",
-            "Connection": "close",
-        }
-    )
-    return session
-
-
 def _request_page(
     session: Any,
     *,
@@ -194,6 +177,7 @@ def _request_page(
     attempts: int,
     retry_delay: float,
     sleep: Callable[[float], None],
+    deadline: float | None = None,
 ) -> Mapping[str, Any]:
     params = {
         "pn": page,
@@ -208,49 +192,28 @@ def _request_page(
         "fs": EASTMONEY_MARKETS,
         "fields": EASTMONEY_FIELDS,
     }
-    urls = (EASTMONEY_URL, EASTMONEY_FALLBACK_URL)
-    max_attempts = max(1, attempts)
-    # On real requests.Session, allow extra bounded recovery attempts for transient RemoteDisconnected resets
-    is_real_requests_session = isinstance(session, requests.Session)
-    effective_attempts = max(max_attempts, 5) if is_real_requests_session else max_attempts
-    last_error: BaseException | None = None
-    active_session = session
-    for attempt in range(1, effective_attempts + 1):
-        url = urls[0] if (attempt % 2 == 1 or not is_real_requests_session) else urls[1]
+    limit = max(1, attempts)
+    for attempt in range(1, limit + 1):
+        remaining = timeout if deadline is None else min(timeout, deadline - time.monotonic())
+        if remaining < 1:
+            raise TimeoutError(f"Eastmoney page {page}: snapshot deadline exceeded")
         try:
-            extra_headers = {"Connection": "close"} if is_real_requests_session else None
-            response = active_session.get(
-                url,
-                params=params,
-                timeout=timeout,
-                **({"headers": extra_headers} if extra_headers else {}),
-            )
-            response.raise_for_status()
-            payload = response.json()
-            if not isinstance(payload, Mapping):
-                raise ValueError("Eastmoney returned a non-object payload")
+            if session is None:
+                payload = _resolved_curl_json(
+                    EASTMONEY_URL, params, host="push2delay.eastmoney.com", timeout=int(remaining),
+                )
+            else:
+                headers = {"headers": {"Connection": "close"}} if attempt > 1 else {}
+                response = session.get(EASTMONEY_URL, params=params, timeout=remaining, **headers)
+                response.raise_for_status()
+                payload = response.json()
+            if not isinstance(payload, Mapping) or payload.get("rc", 0) != 0:
+                raise ValueError("Eastmoney rejected flow request")
             return payload
-        except (requests.RequestException, TypeError, ValueError) as exc:
-            last_error = exc
-            # Reset pooled TCP sockets after connection abort / RemoteDisconnected
-            if is_real_requests_session and isinstance(exc, requests.RequestException):
-                try:
-                    if active_session is not session:
-                        active_session.close()
-                except Exception:
-                    pass
-                active_session = _new_session()
-            if attempt < effective_attempts:
-                backoff = min(4.0, max(0.0, retry_delay) * (2 ** (attempt - 1)))
-                sleep(backoff)
-    if is_real_requests_session and active_session is not session:
-        try:
-            active_session.close()
-        except Exception:
-            pass
-    raise RuntimeError(
-        f"Eastmoney page {page} failed after {effective_attempts} attempts: {last_error}"
-    ) from last_error
+        except (DataBlocked, requests.RequestException, ValueError) as exc:
+            if attempt == limit:
+                raise RuntimeError(f"Eastmoney page {page} failed after {limit} attempts: {exc}") from exc
+            sleep(min(4.0, max(0.0, retry_delay) * (2 ** (attempt - 1))))
 
 
 def _page_items(payload: Mapping[str, Any]) -> tuple[int, list[Mapping[str, Any]]]:
@@ -285,68 +248,49 @@ def fetch_eastmoney_capital_flow(
     """Fetch a deterministic, complete all-market Eastmoney flow snapshot."""
     if page_size < 1 or max_pages < 1:
         raise ValueError("page_size and max_pages must be positive")
-    owned_session = session is None
-    session = session or _new_session()
-    expected_total: int | None = None
+    # clist caps pz at 100 even when the scheduler requests a larger page.
+    page_size = min(100, page_size)
+    deadline = time.monotonic() + 45
+
+    def fetch(page):
+        payload = _request_page(
+            session, page=page, page_size=page_size, timeout=timeout, attempts=attempts,
+            retry_delay=retry_delay, sleep=sleep, deadline=deadline,
+        )
+        return _page_items(payload)
+
+    expected_total, first = fetch(1)
+    if expected_total <= 0:
+        raise RuntimeError("Eastmoney reported an empty market universe")
+    pages = math.ceil(expected_total / page_size)
+    if pages > max_pages:
+        raise RuntimeError(f"Eastmoney pagination exceeded {max_pages} pages")
     seen_codes: set[str] = set()
     valid_rows: dict[str, dict[str, Any]] = {}
-    pages = 0
-    try:
-        for page in range(1, max_pages + 1):
-            payload = _request_page(
-                session,
-                page=page,
-                page_size=page_size,
-                timeout=timeout,
-                attempts=attempts,
-                retry_delay=retry_delay,
-                sleep=sleep,
-            )
-            total, items = _page_items(payload)
-            pages = page
-            if expected_total is None:
-                if total <= 0:
-                    raise RuntimeError("Eastmoney reported an empty market universe")
-                expected_total = total
-            elif total != expected_total:
-                raise RuntimeError(
-                    f"Eastmoney universe changed during pagination: {expected_total} -> {total}"
-                )
-            if not items:
-                raise RuntimeError(
-                    f"Eastmoney pagination ended at {len(seen_codes)}/{expected_total} codes"
-                )
 
-            before = len(seen_codes)
-            # Local ordering protects deterministic deduplication even if a
-            # provider node serializes data.diff as an object.
-            items.sort(key=lambda item: str(item.get("f12") or ""))
-            for item in items:
-                try:
-                    code = normalize_stock_code(item.get("f12"))
-                except ValueError:
-                    continue
-                seen_codes.add(code)
-                parsed = _parse_flow_item(item)
-                if parsed is not None:
-                    valid_rows[code] = parsed
-            if len(seen_codes) == before:
-                raise RuntimeError(f"Eastmoney pagination stalled on page {page}")
-            if len(seen_codes) >= expected_total:
-                break
-        else:
-            raise RuntimeError(
-                f"Eastmoney pagination exceeded {max_pages} pages at "
-                f"{len(seen_codes)}/{expected_total or 0} codes"
-            )
-    finally:
-        if owned_session:
-            session.close()
+    def consume(page, total, items):
+        if total != expected_total:
+            raise RuntimeError(f"Eastmoney universe changed during pagination: {expected_total} -> {total}")
+        if len(items) != min(page_size, expected_total - (page - 1) * page_size):
+            raise RuntimeError(f"Eastmoney page {page}: incorrect row count")
+        for item in items:
+            code = normalize_stock_code(item.get("f12"))
+            if code in seen_codes:
+                raise RuntimeError(f"Eastmoney pagination stalled on page {page}: duplicate {code}")
+            seen_codes.add(code)
+            parsed = _parse_flow_item(item)
+            if parsed is not None:
+                valid_rows[code] = parsed
 
-    if expected_total is None or len(seen_codes) < expected_total:
-        raise RuntimeError(
-            f"incomplete Eastmoney market snapshot: {len(seen_codes)}/{expected_total or 0}"
-        )
+    consume(1, expected_total, first)
+    # Never share an injected session between threads. Each edge call owns its connection.
+    with ThreadPoolExecutor(max_workers=4 if session is None else 1) as pool:
+        for start in range(2, pages + 1, 4):
+            batch = range(start, min(start + 4, pages + 1))
+            for page, (total, items) in zip(batch, pool.map(fetch, batch)):
+                consume(page, total, items)
+    if time.monotonic() >= deadline:
+        raise TimeoutError("Eastmoney snapshot exceeded the acquisition deadline")
     ordered = {code: valid_rows[code] for code in sorted(valid_rows)}
     return ordered, {
         "provider_total": expected_total,
@@ -491,7 +435,9 @@ def run_sync(
     selected = [fresh[code] for code in sorted(target_codes) if code in fresh]
     missing_codes = sorted(target_codes - fresh.keys())
     coverage = len(selected) / len(target_codes)
-    trade_time = run_at.replace(second=0, microsecond=0)
+    if not is_continuous_auction_time(observed_at) or run_at.date() != observed_at.date():
+        raise RuntimeError("Eastmoney snapshot completed outside the auction session")
+    trade_time = observed_at.replace(second=0, microsecond=0)
     result: dict[str, Any] = {
         "schema": "probiga.intraday-capital-flow-result.v1",
         "status": "dry_run" if dry_run else "ready",

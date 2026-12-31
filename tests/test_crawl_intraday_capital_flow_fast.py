@@ -34,7 +34,7 @@ class _Session:
         self.responses = list(responses)
         self.calls = []
 
-    def get(self, url, *, params, timeout):
+    def get(self, url, *, params, timeout, headers=None):
         self.calls.append((url, dict(params), timeout))
         response = self.responses.pop(0)
         if isinstance(response, BaseException):
@@ -53,6 +53,49 @@ def _item(code, base=1):
         "f124": int(datetime(2026, 8, 11, 10, 1, tzinfo=fast.SHANGHAI_TZ).timestamp()),
         "source_time": datetime(2026, 8, 11, 10, 1),
     }
+
+
+def test_fast_flow_edge_handles_100_row_server_cap_and_short_last_page(monkeypatch):
+    def read(url, params, *, host, timeout):
+        assert host == "push2delay.eastmoney.com" and url == fast.EASTMONEY_URL
+        assert params["pz"] == 100 and params["fid"] == "f12"
+        assert params["fields"] == "f12,f62,f66,f72,f78,f84,f124"
+        first = (params["pn"] - 1) * 100 + 1
+        return {"rc": 0, "data": {"total": 201,
+                "diff": [_item(f"{n:06d}") for n in range(first, min(202, first + 100))]}}
+
+    monkeypatch.setattr(fast, "_resolved_curl_json", read)
+    monkeypatch.setattr(requests.Session, "get", lambda *a, **kw: pytest.fail("disconnected route"))
+    rows, metadata = fast.fetch_eastmoney_capital_flow(page_size=1000)
+    assert metadata["pages"] == 3 and len(rows) == 201
+    assert rows["000201"]["main_net_inflow"] == 1
+
+
+def test_fast_flow_edge_failure_is_finite_and_does_not_publish_partial_data(monkeypatch):
+    pages = []
+
+    def read(url, params, **kwargs):
+        pages.append(params["pn"])
+        if params["pn"] == 1:
+            return {"rc": 0, "data": {"total": 2, "diff": [_item("000001")]}}
+        raise fast.DataBlocked("RemoteDisconnected")
+
+    monkeypatch.setattr(fast, "_resolved_curl_json", read)
+    with pytest.raises(RuntimeError, match="page 2 failed after 2 attempts"):
+        fast.fetch_eastmoney_capital_flow(page_size=1, attempts=2, retry_delay=0)
+    assert pages == [1, 2, 2]
+
+
+def test_snapshot_crossing_minute_uses_observation_minute_and_rejects_close(monkeypatch):
+    monkeypatch.setattr(fast, "is_trade_day", lambda *_: True)
+    monkeypatch.setattr(fast, "load_target_stock_catalog", lambda *a, **kw: _catalog({"000001"}))
+    times = iter(datetime(2026, 8, 11, *x) for x in [(10, 0, 57), (10, 1, 3), (14, 59, 57), (15, 0, 3)])
+    monkeypatch.setattr(fast, "_shanghai_now", lambda: next(times))
+    monkeypatch.setattr(fast, "fetch_eastmoney_capital_flow", lambda **kw: (
+        {"000001": _item("000001")}, {}))
+    assert fast.run_sync(reference_engine=object(), dry_run=True)["trade_time"] == "2026-08-11 10:01"
+    with pytest.raises(RuntimeError, match="outside the auction session"):
+        fast.run_sync(reference_engine=object(), dry_run=True)
 
 
 def test_fetch_retries_and_uses_stable_paginated_code_order():

@@ -364,6 +364,10 @@ def test_run_task_records_disposition_with_replayable_evidence(payload, status):
     proc.communicate.return_value = (json.dumps(payload), "")
     row = {**TASK, "_history_started": True, "_history_run_uid": UID}
     with ExitStack() as stack:
+        owner = MagicMock()
+        owner.authorized.return_value = True
+        owner.lost.is_set.return_value = False
+        stack.enter_context(patch.object(runtime, "_task_owner_leases", {UID: owner}))
         for name, value in {
             "_scheduler_build_commit_sha": "b" * 40,
             "resolve_scheduler_script": Path(__file__),
