@@ -147,6 +147,9 @@ _PAYMENTS = {
         "AN202606111823460717",
         "https://big5.sse.com.cn/site/cht/www.sse.com.cn/disclosure/listedinfo/announcement/c/new/2026-06-12/603687_20260612_RX4Y.pdf#page=1",
         "0.04"),
+    "ae3588a3a5c8608425829f420e30934546c7385ae7f001e434398be0fc1e2d08": _Notice(
+        "600763", "2026-09-30", "2026-11-24", "2026-11-25", "2026-11-25", "0.45",
+        "AN202611181831830202", "https://static.cninfo.com.cn/finalpage/2026-11-19/1225677691.PDF"),
 }
 
 

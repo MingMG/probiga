@@ -36,20 +36,33 @@ def _hash(blob):
     return hashlib.sha256(blob).hexdigest()
 
 
-def save(path, data):
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False, default=str), encoding="utf8")
-    # On Windows the progress reader can briefly hold the previous file
-    # without FILE_SHARE_DELETE. Keep the prior receipt intact until replace.
+def _receipt_io(operation, *args, **kwargs):
+    # Windows can deny either side of an atomic replacement. In particular,
+    # opening a file via the CRT may report EACCES without a winerror.
     deadline = time.monotonic() + 2
     while True:
         try:
-            tmp.replace(path)
-            return
+            return operation(*args, **kwargs)
         except OSError as exc:
-            if getattr(exc, "winerror", None) not in (5, 32, 33) or time.monotonic() >= deadline:
+            locked = os.name == "nt" and (isinstance(exc, PermissionError)
+                                           or getattr(exc, "winerror", None) in (5, 32, 33))
+            if not locked or time.monotonic() >= deadline:
                 raise
             time.sleep(.02)
+
+
+def save(path, data):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False, default=str), encoding="utf8")
+    _receipt_io(tmp.replace, path)
+
+
+def _progress_text(folder):
+    path = folder / "progress.json"
+    try:
+        return " " + _receipt_io(path.read_text, encoding="utf8")
+    except FileNotFoundError:
+        return ""  # A newly registered job has no checkpoint yet.
 
 
 def root():
@@ -884,8 +897,7 @@ def submit_and_review(engine, request):
             if verdict["status"] != "COMPLETE":
                 raise RuntimeError("cross review incomplete, see review/receipt.json")
             return
-        cp = folder / "progress.json"
-        mark = state.status + (" " + cp.read_text(encoding="utf8") if cp.exists() else "")
+        mark = state.status + _progress_text(folder)
         if mark != last:
             last, changed = mark, time.monotonic()
             print(mark, flush=True)

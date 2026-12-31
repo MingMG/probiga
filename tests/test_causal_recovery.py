@@ -10,6 +10,45 @@ REQUEST = {"start": "2026-01-01", "end": "2026-12-30", "capital": 50000}
 UID = "a" * 32
 
 
+@pytest.mark.skipif(research.os.name != "nt", reason="Windows read sharing violation")
+def test_reader_survives_exclusive_open_of_progress_receipt(tmp_path):
+    import ctypes
+    import json
+    from threading import Timer
+    from ctypes import wintypes
+    assert research._progress_text(tmp_path) == ""
+    path = tmp_path / "progress.json"
+    research.save(path, dict(completed=179))
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.restype = wintypes.HANDLE
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = create(str(path), 0x80000000, 0, None, 3, 0, None)
+    assert handle != wintypes.HANDLE(-1).value
+    release = Timer(.15, kernel.CloseHandle, [handle])
+    try:
+        with pytest.raises(PermissionError):
+            path.read_text(encoding="utf8")
+        release.start()
+        assert json.loads(research._progress_text(tmp_path)) == {"completed": 179}
+    finally:
+        if release.ident is None:
+            kernel.CloseHandle(handle)
+        else:
+            release.join(timeout=1)
+
+
+def test_progress_io_propagates_errors_at_deadline(monkeypatch):
+    def denied():
+        raise PermissionError("progress.json")
+    times = iter([0., 3.])
+    monkeypatch.setattr(research.time, "monotonic", lambda: next(times))
+    with pytest.raises(PermissionError, match="progress.json"):
+        research._receipt_io(denied)
+
+
 @pytest.fixture
 def queue():
     engine = create_engine("sqlite://")

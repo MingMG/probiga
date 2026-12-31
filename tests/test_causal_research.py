@@ -196,6 +196,28 @@ def test_rike_restructuring_halt_preserves_return_auction():
     assert daily.get(("300214", "2026-07-13"))["open"] == 12.30
 
 
+def test_beiken_halt_rejects_july_27_order_without_hiding_resume_price():
+    from server.engine.close_study import _account
+
+    frame, old, empty = inputs()
+    dates = pd.bdate_range(end="2026-08-03", periods=len(old)).strftime("%Y-%m-%d").tolist()
+    frame["trade_date"] = frame.trade_date.map(dict(zip(old, dates)))
+    held = frame.stock_code.eq("000001")
+    frame.loc[held, "stock_code"] = "002828"
+    frame.loc[held & frame.trade_date.eq("2026-07-24"), "close"] = 12.43
+    frame.loc[held & frame.trade_date.eq("2026-08-03"), ["open","pre_close","close"]] = [13.67,12.43,11.79]
+    frame = frame[~(held & frame.trade_date.between("2026-07-27", "2026-07-31"))]
+    _, daily, _ = build_signals(frame, dates, empty, empty, dates[-1], dates[-2])
+    for day in dates[-6:-1]:
+        row = daily.get(("002828", day))
+        assert row["suspended"] and "1225452321" in row["notice"] and "open" not in row
+    assert daily.get(("002828","2026-08-03"))["open"] == 13.67
+    pick = dict(code="002828", signal_date="2026-07-24", reference=12.43)
+    book = _account(daily, dates, {("2026-07-27", "C_SHAKE"): pick}, "C_SHAKE", .01)
+    assert book["orders"][0]["status"] == "SUSPENDED"
+    assert not book["missing"] and not book["trades"] and not book["holding"]
+
+
 def test_known_halt_with_zero_quote_is_not_a_tradable_bar():
     frame, old, empty = inputs()
     dates = pd.bdate_range(end="2025-09-03", periods=len(old)).strftime("%Y-%m-%d").tolist()
