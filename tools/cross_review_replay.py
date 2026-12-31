@@ -39,11 +39,15 @@ _ARCHIVED_POLICIES = frozenset((
 ))
 _SINGLE_WINNER_POLICIES = _ARCHIVED_POLICIES.union(
     ("G_REVERT", "C_RESILIENT", "C_TIGHT", "C_FLUSH", "C_TIME", "MIX_RISK"))
+_THREE_WINNER_POLICIES = _SINGLE_WINNER_POLICIES.union((
+    "CT_ATR", "CT_GREEN", "CT_TAKE", "CT_HOLD", "CT_SIZE", "CT_GUARD", "CT_PLUS",
+    "G_BOX", "C_STEADY", "C_SHAKE", "C_DIP60", "CT_UP", "CT_CONFIRM"))
 COSTS = (25, 50, 100)
 CHECKS = ("causality", "cash", "positions", "coverage", "out_of_sample")
 GEMINI = "Gemini Neon (Medium)"
 RULES = """历史模拟研究，每组独立5万元现金，最多同时持有两只。cost_bps 为往返滑点合计，另收手续费。
 首轮与双方交叉轮都必须核对最大回撤，比较往返0.50%和1.00%压力（50/100bps），核实交易笔数，少于20笔标注小样本。
+如有half_stress_100，优先逐组审核半年标准和CT_GREEN、C_TIME、CT_TAKE对照。各半年单独按该期初权益扣除本期净盈利前三笔，均须为正。另用同一全年账户跳过这六单重算，原账及重算每半均须盈利，两账全期最大回撤均≤10%。核对半年笔数和未知组数。跨半年持仓不得判通过。跳过全年前三笔的半年表现只作对照，不能替代六单检验。严禁据此宣称样本外有效。
 如有stress_100，两轮均须复核C_TIME及全部100bps（单边0.50%）初筛，核对未知组数。原账户回撤≤10%、H1/H2均正、静态扣掉最大三笔净盈利仍正，动态跳过这三笔重算收益>0且回撤≤10%才达标。任一账户缺口、余仓或缺口后未触及买单均未知。否则已知亏损、回撤超限或已知半年、静扣收益非正优先判未达标，其余证据不足才未知。三笔来自事后排序，不可用作事前信号。多策略择优有过拟合风险，验证须冻结规则并向前检验。
 检查最大单笔正盈利贡献 best_pnl_cny（元）及扣除此笔贡献后的净收益率 ex_best_pct（%），说明是否依赖单笔盈利。ex_best_pct 只做扣减，若有 omit_max 须另核对重算资金路径。缺字段、缺口、无交易或余仓时这两项未知，禁止反推。核验结果写入 evidence。
 summary 为全区间。first40_summary、middle40_summary、recent_summary 如有，为末120个交易日依次三段各40日，分别另起5万元诊断，和全区间重叠，非独立样本外。每段期末仍有持仓时不可当作完整退出。
@@ -101,7 +105,7 @@ def _freeze(data):
     if "history_from" in data.get("request", {}):
         recorded = data.get("policies")
         if not isinstance(recorded, dict) or recorded.keys() not in (
-                _ARCHIVED_POLICIES, _SINGLE_WINNER_POLICIES, policies().keys()):
+                _ARCHIVED_POLICIES, _SINGLE_WINNER_POLICIES, _THREE_WINNER_POLICIES, policies().keys()):
             raise ValueError("unknown policy roster")
         expected.update(recorded)
     failures = [k for k, passed in checks.items() if not passed]
@@ -158,6 +162,8 @@ def _validate(answer, evidence, phase):
         raise ValueError("review cited an absent scenario")
     if (answer["reply"] == "BLIND") != (phase == "blind"):
         raise ValueError("wrong round")
+    if "half_stress_100" in evidence and answer["cost_bps"] == 25:
+        raise ValueError("review cited an undisclosed cost")
 
 
 def _cli_environment(env):
@@ -215,6 +221,41 @@ def _ask(provider, prompt, timeout):
                      "session_id": message.get("conversation_id", "UNKNOWN"), "raw_sha256": _sha256(raw.encode())}
 
 
+def _half_study(evidence, compact):
+    """One record per group. Keep the two counterfactual paths and 100 bp diagnostics together."""
+    def paths(field):
+        keys = ("trades", "return_pct", "max_drawdown_pct", "h1_trades", "h1_return_pct",
+                "h2_trades", "h2_return_pct", "cross_half_position", "omitted_count", "blocked_count",
+                "unreached_count", "missing", "open_positions")
+        return {r["strategy"]:[r[k] for k in keys] for r in evidence[field]}
+
+    def short(slot):
+        return slot[:3] + slot[5:] if slot is not None else None
+
+    three = paths("without_top3_summary")
+    six = paths("without_half_top3_summary")
+    data = {}
+    windows = ("first40_summary", "middle40_summary", "recent_summary")
+    for r in evidence["summary"]:
+        if r["cost_bps"] != 100:
+            continue
+        name = r["strategy"]
+        days, total, _, medium, full = compact["summary"][name]
+        halves = [[r[p + k] for k in ("trades","return_pct","start_equity","top3_count","top3_pnl_cny","ex_top3_pct")]
+                  for p in ("h1_", "h2_")]
+        data[name] = [days, total, full, r["top3_count"], r["top3_pnl_cny"], r["ex_top3_pct"],
+                      r["cross_half_position"], evidence["stress_100"][name], evidence["half_stress_100"][name],
+                      *halves, three.get(name), six.get(name), short(medium),
+                      *[short(compact[k][name][-1]) if k in compact else None for k in windows]]
+    return {"checks":compact["checks"], "half_stress_100":data, "notes":(
+        "排名前排除688。各策略100bps依次[合格日,筛选日,原账,全年前三盈利笔数(最多3),三笔合计元,静扣后%,跨半年持仓,"
+        "全年初筛,半年初筛,H1,H2,跳过全年前三,跳过各半前三共六单,50bps对照,前40,中40,近40]。"
+        "原账[笔数,收益%,回撤%,ex_best_pct,best_pnl_cny,缺口,余仓]。各半年[笔数,收益%,期初元,前三笔数,三笔合计元,静扣后%]。"
+        "两种跳过重算均为[笔数,收益%,回撤%,H1笔数,H1收益%,H2笔数,H2收益%,跨半年持仓,主动跳过,已受阻,缺口未触及,缺口,余仓]，"
+        "主动跳过、已受阻和因缺口未触及数合计3或6，未重算为null。50bps和三个40日窗口为[笔数,收益%,回撤%,缺口,余仓]。"
+        "缺口、余仓同时为0时省略（跳过重算除外）。仅传分钟研究，答复cost_bps限50/100，重点100。")}
+
+
 def _compact_study(evidence, historical):
     # Fixed slots preserve the exact cost even when a scenario is absent.
     fields = ["trades", "return_pct", "max_drawdown_pct", *_CONTRIBUTION, "missing", "open_positions"]
@@ -264,6 +305,8 @@ def _compact_study(evidence, historical):
                         "G_REVERT均值回归，C_RESILIENT弱市抗跌，C_TIGHT窄幅收敛，C_FLUSH放量长下影，"
                         "C_TIME缩量回踩短持有对照，MIX_RISK多信号分散。_R和V3开头仅是变体。"
                         "所有历史均非实盘或独立样本外。")
+    if "half_stress_100" in evidence:
+        return _half_study(evidence, compact)
     if "stress_100" in evidence or len(compact["summary"]) > len(_SINGLE_WINNER_POLICIES) + len(STRATEGIES):
         # Preserve the primary grid at full precision. Auxiliary diagnostics share
         # a single cost to fit both reviews into one bounded Windows process call.
@@ -311,7 +354,7 @@ def review(source: Path, out: Path, timeout: int = 120):
         stress = _stress_tests(data, evidence["summary"])
         evidence.update(stress)
     public = _compact_study(evidence, data["close_summary"]) if "close_summary" in data else evidence
-    if data.get("excluded_buy_prefixes") == ["688"] and "close_summary" in data:
+    if "half_stress_100" not in evidence and data.get("excluded_buy_prefixes") == ["688"] and "close_summary" in data:
         public["notes"] += " 选股排名前排除688。omit_max按策略列出事后跳过最大盈利买入、重算资金路径的[基点,笔数,收益%,回撤%,缺口数,余仓数]，与静态扣减分开判断。"
         reruns = {}
         for row in (stress or data)["without_winner_summary"]:
@@ -322,7 +365,7 @@ def review(source: Path, out: Path, timeout: int = 120):
                 raise ValueError("invalid winner omission metrics")
             reruns.setdefault(name, []).append(values)
         public["omit_max"] = reruns
-    if "etf_summary" in data:
+    if "etf_summary" in data and "half_stress_100" not in evidence:
         etf = data["etf_summary"]
         fields = ("return_pct","max_close_drawdown_pct","order_count","unfilled","open_positions","missing")
         if any(etf[k] is not None and (type(etf[k]) not in (int,float) or not math.isfinite(etf[k]))

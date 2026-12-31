@@ -335,6 +335,59 @@ def test_three_winner_stress_respects_same_auction_and_checkpoint_identity(tmp_p
         run([*entries[:2], (D3, A, "W3")])
 
 
+def test_loss_brake_only_uses_prior_session_exits_and_resumes_from_ledger(tmp_path):
+    days = DAYS + ["2026-07-06", "2026-07-07"]
+    daily, bars = data(days, (A, B, C))
+    picks = []
+    for i, code in enumerate((A, B, C, A, B)):
+        picks.append(signal(days[i], code, "CG_BRAKE", code))
+        # The first exit is positive before costs but negative after fees.
+        price = (10.03, 9.5, 10.6, 10.6, 10.6)[i]
+        change(bars, days[i+1], {"09:31": 9.5 if i < 2 else 10.6, "09:32": price}, code)
+    rule = dict(weight=.25, stop=.04, take=.05, days=5, risk=.01, loss_brake=True)
+    def run(**kwargs):
+        return replay_costs(days, picks, daily, bars, slippages=(.01,), strategies=["CG_BRAKE"],
+                            policies={"CG_BRAKE":rule}, **kwargs)[.01]["CG_BRAKE"]
+    book = run()
+    assert book["trades"][0]["pnl"] < 0
+    assert all(audit_book(book).values())
+    buys = [o for o in book["orders"] if o["side"] == "BUY"]
+    for o, n, factor in zip(buys, (0, 0, 1, 2, 0), (1, 1, .5, .25, 1), strict=True):
+        assert o["status"] == "MODELED_FILL"
+        brake = o["loss_brake"]
+        assert brake["prior_losses"] == n and brake["factor"] == factor
+        assert o["budget"] == round(brake["base_budget"] * factor, 2)
+    checkpoint = tmp_path / "brake.json"
+    def interrupt(n, total, day):
+        if day == D2:
+            raise RuntimeError("interrupt after two losses")
+    with pytest.raises(RuntimeError, match="two losses"):
+        run(progress=interrupt, checkpoint=checkpoint)
+    assert run(checkpoint=checkpoint) == book
+    for field in ("prior_losses", "factor", "base_budget"):
+        brake = buys[3]["loss_brake"]
+        brake[field] += 1
+        assert not all(audit_book(book).values())
+        brake[field] -= 1
+    del buys[3]["loss_brake"]
+    assert not all(audit_book(book).values())
+
+
+@pytest.mark.parametrize("breadth, budget", [(.1, 12500.), (.5, 4166.67), (.9, 12500.)])
+def test_breadth_size_uses_the_same_observation_for_reservation_and_fill(breadth, budget):
+    from server.engine.selection_study import entry_policy, policies
+    rules = policies()
+    daily, bars = data([D0])
+    pick = signal(weapon="CG_TILT") | {"open_breadth": breadth}
+    book = replay_costs([D0], [pick], daily, bars, slippages=(.01,),
+                        strategies=["CG_TILT"], policies=rules)[.01]["CG_TILT"]
+    order, = book["orders"]
+    assert order["open_breadth"] == breadth and order["budget"] == budget
+    assert order["quantity"] == entry_quantity(A, D0, 10., budget, book["fees"])
+    assert book["open_positions"][0]["policy"] == entry_policy(rules["CG_TILT"], pick)
+    assert all(audit_book(book).values())
+
+
 def test_single_omission_and_scoped_minute_requests():
     daily, bars = data(DAYS, (A, B))
     reads = []

@@ -7,6 +7,7 @@ from server.common.research_execution_math import can_buy
 
 _TREND = dict(stop=.07, take=None, arm=.08, trail=.06, floor=.02, days=20, gap=.03)
 _TIME = dict(stop=.04, take=.05, days=5, weight=.25, risk=.01, gap=.02)
+_TRAIL = dict(_TIME, take=None, arm=.03, trail=.025)
 _SWING = dict(stop=.05, take=.09, days=8, weight=.25, risk=.01, risk_buffer=.01, gap=.02)
 IDEAS = {
     "G_TREND": dict(**_TREND, weight=.95),
@@ -27,13 +28,31 @@ IDEAS = {
     "CT_SIZE": dict(_TIME, risk_buffer=.01),
     "CT_GUARD": dict(_TIME, take=.08, days=8, risk_buffer=.01),
     "CT_PLUS": dict(_TIME, take=.08, days=8, risk_buffer=.01),
+    "CG_SMOOTH": dict(_TIME),
+    "CG_RECLAIM": dict(_TIME),
+    "CG_TURN": dict(_TIME),
+    "CG_FAST": dict(_TIME, days=3),
+    "CG_STOP": dict(_TIME, stop=.03),
+    "CG_TRAIL": _TRAIL,
     "G_BOX": dict(stop=.03, take=.09, days=8, weight=.20, risk=.01, gap=.03, min_gap=-.01),
     "C_STEADY": dict(_SWING),
     "C_SHAKE": dict(_SWING),
     "C_DIP60": dict(_SWING),
 }
 # These decisions need the entry session. Never label a daily proxy as the same test.
-_MORNING = {"CT_UP": dict(_TIME), "CT_CONFIRM": dict(_TIME, confirm_open=True)}
+_MORNING = {
+    "CT_UP": dict(_TIME), "CT_CONFIRM": dict(_TIME, confirm_open=True),
+    "CG_GAP": dict(_TIME, gap=.005),
+    "CG_LOW": dict(_TIME, below_close=True),
+    "CG_BRAKE": dict(_TIME, loss_brake=True),
+    "CG_COLD": dict(_TIME, cold_max=1/3),
+    "CG_EDGE": dict(_TIME, cold_max=1/3, hot_min=2/3),
+    "CG_EXTREME": dict(_TIME, cold_max=.25, hot_min=.75),
+    "CG_TILT": dict(_TIME, breadth_size=True),
+    "CG_EDGE_LOW": dict(_TIME, cold_max=1/3, hot_min=2/3, below_close=True),
+    "CG_EDGE_GAP": dict(_TIME, cold_max=1/3, hot_min=2/3, gap=.005),
+    "CG_GEM": dict(_TRAIL, gap=.005, loss_brake=True),
+}
 
 
 def policies():
@@ -49,6 +68,12 @@ def policies():
 
 
 def entry_policy(policy, pick):
+    if policy.get("breadth_size"):
+        ratio = pick["open_breadth"]
+        if not 0 <= ratio <= 1:
+            raise ValueError("invalid auction breadth")
+        if 1/3 < ratio < 2/3:
+            return dict(policy, weight=policy["weight"]/3)
     if not policy.get("atr_exit"):
         return policy
     atr = pick["atr_fraction"]
@@ -68,7 +93,7 @@ def budget_fraction(policy, equity, peak):
     return size
 
 
-def choose(daily, days, start, last_signal, *, opening_filter):
+def choose(daily, days, start, last_signal, *, opening_filter, auctions=None):
     """For daily diagnostics use no entry-session observations for ranking, size or limits."""
     data = daily.data
     stocks = list(daily.codes)
@@ -89,6 +114,7 @@ def choose(daily, days, start, last_signal, *, opening_filter):
         # Do not rank a stock on an unadjusted discontinuity.
         eligible &= (abs(c[i-59:i] - pre[i-58:i+1]) <= .005).all(axis=0)
         row = dict(date=entry, signal_date=day)
+        ratio = auctions[entry]["red_open"] if opening_filter and auctions is not None else None
         with np.errstate(divide="ignore", invalid="ignore"):
             price = c[i]
             ma20, ma60 = c[i-19:i+1].mean(axis=0), c[i-59:i+1].mean(axis=0)
@@ -136,6 +162,12 @@ def choose(daily, days, start, last_signal, *, opening_filter):
                      & (price >= ma20) & (wick >= .5) & (multiple >= 1) & (pct > 0))
             dip60 = (rising & wide & (mom60 >= .15) & (ma10 > ma20) & (price < c[i-3])
                      & (abs(price/ma10-1) <= .015) & (multiple <= .85) & (price >= op[i]))
+            green = dip & (pct > 0) & (price > op[i])
+            improving = breadth[i-4:i+1].mean() > breadth[i-9:i-4].mean()
+            reclaim = (rising & wide & (yesterday < 0) & (c[i-1] < op[i-1])
+                       & (price > op[i]) & (price >= (op[i-1]+c[i-1])/2)
+                       & (l[i] <= ma20) & (multiple <= 1) & (span > 0))
+            path = np.abs(np.diff(c[i-20:i+1], axis=0)).sum(axis=0)
             ranks = {"G_TREND": (trend, (price/c[i-59]-1)/volatility),
                      "C_PULLBACK": (dip, mom/volatility),
                      "C_REPAIR": (turn, (mom + yesterday)/volatility),
@@ -144,14 +176,21 @@ def choose(daily, days, start, last_signal, *, opening_filter):
                      "C_TIGHT": (tight, -width),
                      "C_FLUSH": (flush, wick),
                      "CT_ATR": (dip & (volatility < _TIME["stop"]), mom/volatility),
-                     "CT_GREEN": (dip & (pct > 0) & (price > op[i]), mom/volatility),
+                     "CT_GREEN": (green, mom/volatility),
+                     "CG_TURN": (green & improving & (price > c[i-4:i+1].mean(axis=0)), mom/volatility),
+                     "CG_RECLAIM": (reclaim, wick),
+                     "CG_SMOOTH": (green, (price-c[i-20])/path),
                      "G_BOX": (box, mom/volatility),
                      "C_STEADY": (steady, mom/volatility),
                      "C_SHAKE": (shake, wick),
                      "C_DIP60": (dip60, mom60/volatility)}
         ranks["JOINT"] = ranks["G_TREND"]
-        for name in ("C_TIME", "CT_TAKE", "CT_HOLD", "CT_SIZE", *_MORNING):
+        for name in ("C_TIME", "CT_TAKE", "CT_HOLD", "CT_SIZE", "CT_UP", "CT_CONFIRM"):
             ranks[name] = ranks["C_PULLBACK"]
+        for name in rules:
+            if name.startswith("CG_"):
+                ranks.setdefault(name, ranks["CT_GREEN"])
+        ranks["CG_GEM"] = ranks["CG_TURN"]
         ranks["CT_GUARD"], ranks["CT_PLUS"] = ranks["CT_ATR"], ranks["CT_GREEN"]
         votes = np.zeros(len(stocks))
         for name, policy in rules.items():
@@ -162,6 +201,13 @@ def choose(daily, days, start, last_signal, *, opening_filter):
             if opening_filter:
                 ok &= (op[i+1] > 0) & ~data["excluded"][i+1] & (abs(pre[i+1]-price) <= .005)
             row[name] = int(ok.sum())
+            edge = policy.get("cold_max")
+            if edge or policy.get("breadth_size"):
+                if ratio is None or not 0 <= ratio <= 1:
+                    row[name] = 0
+                    continue
+                if edge and ratio > edge and ("hot_min" not in policy or ratio < policy["hot_min"]):
+                    continue
             ranked = np.flatnonzero(mask & np.isfinite(score))
             order = (np.lexsort((-prior_amt[ranked], -score[ranked])) if name == "G_REVERT"
                      else np.argsort(-score[ranked], kind="stable"))
@@ -176,10 +222,14 @@ def choose(daily, days, start, last_signal, *, opening_filter):
                         continue
                     if name == "CT_UP" and op[i+1,j] <= price[j]:
                         continue
+                    if policy.get("below_close") and op[i+1,j] >= price[j]:
+                        continue
                 picks.append(dict(date=entry, signal_date=day, code=stocks[j], weapon=name, industry="",
                                   score=float(score[j]), reference=float(price[j])))
                 if policy.get("atr_exit"):
                     picks[-1]["atr_fraction"] = float(volatility[j])
+                if edge or policy.get("breadth_size"):
+                    picks[-1]["open_breadth"] = ratio
                 break
         counts.append(row)
     return picks, counts

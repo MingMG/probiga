@@ -134,13 +134,16 @@ def _review_status(folder, digest, cutoff):
 
 _TOP3_FIELDS = ("h1_trades", "h1_return_pct", "h2_trades", "h2_return_pct",
                 "top3_count", "top3_pnl_cny", "ex_top3_pct")
+_HALF_FIELDS = tuple(f"{half}_{key}" for half in ("h1", "h2")
+                     for key in ("start_equity", "top3_count", "top3_pnl_cny", "ex_top3_pct"))
 
 
 def _profit_diagnostics(source, row):
     """Validate only aggregate metrics. Neither orders nor omission reasons leave the job."""
-    if not any(k in source for k in _TOP3_FIELDS):
+    has_halves = "cross_half_position" in source or any(k in source for k in _HALF_FIELDS)
+    if not has_halves and not any(k in source for k in _TOP3_FIELDS):
         return {}
-    metrics = {k: source[k] for k in _TOP3_FIELDS}
+    metrics = {k: source[k] for k in (_TOP3_FIELDS + _HALF_FIELDS if has_halves else _TOP3_FIELDS)}
     for k, value in metrics.items():
         if value is None:
             continue
@@ -149,7 +152,7 @@ def _profit_diagnostics(source, row):
                 raise ValueError("invalid profit diagnostic count")
         elif type(value) not in (int, float) or not math.isfinite(value):
             raise ValueError("invalid profit diagnostic metric")
-    n1, h1, n2, h2, count, amount, remainder = metrics.values()
+    n1, h1, n2, h2, count, amount, remainder = (metrics[k] for k in _TOP3_FIELDS)
     if ((not row["missing"] and n1 is not None and n2 is not None and n1 + n2 != row["trades"])
             or (h1 is not None and not n1) or (h2 is not None and not n2)):
         raise ValueError("invalid half-year trades")
@@ -167,6 +170,29 @@ def _profit_diagnostics(source, row):
             raise ValueError("inconsistent top three profit contribution")
     elif amount is not None or remainder is not None:
         raise ValueError("insufficient winning trades")
+    if has_halves:
+        crossing = source["cross_half_position"]
+        if type(crossing) is not bool:
+            raise ValueError("invalid cross-half position")
+        metrics["cross_half_position"] = crossing
+        for half, trades, gain in (("h1", n1, h1), ("h2", n2, h2)):
+            equity = metrics[half + "_start_equity"]
+            winners = metrics[half + "_top3_count"]
+            profit = metrics[half + "_top3_pnl_cny"]
+            rest = metrics[half + "_ex_top3_pct"]
+            if equity is not None:
+                expected = 50000 if half == "h1" else (50000 + h1 * 500 if h1 is not None else None)
+                if equity <= 0 or (expected is not None and abs(expected - equity) > .005):
+                    raise ValueError("invalid half-year starting balance")
+            if winners is not None and (crossing or best is None or equity is None
+                                        or winners > min(3, trades or 0)):
+                raise ValueError("invalid half-year winner count")
+            if winners != 3 and profit is None and rest is None:
+                continue
+            if (winners != 3 or gain is None
+                    or amount is None or profit is None or rest is None or not 0 < profit <= amount
+                    or abs(gain - profit * 100 / equity - rest) > 1.1e-6):
+                raise ValueError("invalid half-year profit contribution")
     return metrics
 
 
@@ -231,30 +257,31 @@ def _stress_tests(report, summary):
     single = _report_rows(report["without_winner_summary"], True, policy_snapshot=snapshot,
                           expected_pairs={(name,cost) for name in names for cost in (50,100)})
     result = {"without_winner_summary": [
-        {k:v for k,v in r.items() if k not in ("best_pnl_cny", "ex_best_pct", *_TOP3_FIELDS)} for r in single]}
+        {k:v for k,v in r.items() if k not in ("best_pnl_cny", "ex_best_pct", *_TOP3_FIELDS,
+                                              *_HALF_FIELDS, "cross_half_position")} for r in single]}
     if "without_top3_summary" not in report and not any("top3_count" in r for r in summary):
         return result  # Archived reports are bound to their original, single-omission test.
     full = {r["strategy"]:r for r in summary if r["cost_bps"] == 100}
     if (report["request"]["capital"] != 50_000 or not full
             or any("top3_count" not in r for r in full.values())):
         raise ValueError("incomplete stress inputs")
-    targets = {(name,100) for name,r in full.items() if r["top3_count"] == 3
-               and (r["ex_top3_pct"] > 0 or name == "C_TIME")}
-    raw = report["without_top3_summary"]
-    reruns = _report_rows(raw, True, policy_snapshot=snapshot, expected_pairs=targets)
-    dynamic = {}
-    by_name = {r["strategy"]:r for r in raw}
-    for row in reruns:
-        name = row["strategy"]
-        source = by_name[name]
-        counts = {k:source[k] for k in ("omitted_count","blocked_count","unreached_count")}
-        if (any(type(n) is not int or n < 0 for n in counts.values())
-                or not counts["omitted_count"] or sum(counts.values()) != 3
-                or (counts["unreached_count"] and not row["missing"])
-                or any(row[k] != full[name][k] for k in ("eligible_days", "decision_days"))):
-            raise ValueError("invalid omission accounting")
-        row.update(counts)
-        dynamic[name] = row
+    def omissions(field, targets, order_count):
+        raw = report[field]
+        reruns = _report_rows(raw, True, policy_snapshot=snapshot, expected_pairs=targets)
+        by_name = {r["strategy"]:r for r in raw}
+        for row in reruns:
+            name = row["strategy"]
+            source = by_name[name]
+            counts = {k:source[k] for k in ("omitted_count","blocked_count","unreached_count")}
+            if (any(type(n) is not int or n < 0 for n in counts.values())
+                    or not counts["omitted_count"] or sum(counts.values()) != order_count
+                    or (counts["unreached_count"] and not row["missing"])
+                    or any(row[k] != full[name][k] for k in ("eligible_days", "decision_days"))
+                    or ("cross_half_position" in row) != ("cross_half_position" in full[name])):
+                raise ValueError("invalid omission accounting")
+            row.update(counts)
+        result[field] = reruns
+        return {r["strategy"]:r for r in reruns}
 
     def known(row):
         # Contribution is emitted only for an audited, flat book. The report's
@@ -264,19 +291,37 @@ def _stress_tests(report, summary):
                 and row["best_pnl_cny"] is not None
                 and 0 <= row["max_drawdown_pct"] <= 100 and row["eligible_days"])
 
-    def screen(row, rerun):
+    def screen(row, rerun, *, halves=False):
         if not known(row) or (rerun and (rerun["missing"] or rerun["open_positions"])):
             return "UNKNOWN"
         # Missing a third winner cannot erase an observed loss or drawdown.
-        returns = (row["return_pct"], row["h1_return_pct"], row["h2_return_pct"], row["ex_top3_pct"])
+        returns = [row["return_pct"], row["h1_return_pct"], row["h2_return_pct"]]
+        returns.extend([row["h1_ex_top3_pct"], row["h2_ex_top3_pct"]] if halves else [row["ex_top3_pct"]])
         if row["max_drawdown_pct"] > 10 or any(value is not None and value <= 0 for value in returns):
             return "FAIL"
         if None in returns or not known(rerun):
             return "UNKNOWN"
-        return "PASS" if rerun["return_pct"] > 0 and rerun["max_drawdown_pct"] <= 10 else "FAIL"
+        if rerun["return_pct"] <= 0 or rerun["max_drawdown_pct"] > 10:
+            return "FAIL"
+        if halves:
+            replayed = (rerun["h1_return_pct"], rerun["h2_return_pct"])
+            if any(value is not None and value <= 0 for value in replayed):
+                return "FAIL"
+            if rerun["cross_half_position"] or None in replayed:
+                return "UNKNOWN"
+        return "PASS"
 
+    targets = {(name,100) for name,r in full.items() if r["top3_count"] == 3
+               and (r["ex_top3_pct"] > 0 or name == "C_TIME")}
+    dynamic = omissions("without_top3_summary", targets, 3)
     result["stress_100"] = {name:screen(r, dynamic.get(name)) for name,r in full.items()}
-    result["without_top3_summary"] = reruns
+    if "without_half_top3_summary" in report or any("cross_half_position" in r for r in full.values()):
+        controls = ("CT_GREEN", "CT_TAKE", "C_TIME")
+        targets = {(name,100) for name,r in full.items()
+                   if r["h1_ex_top3_pct"] is not None and r["h2_ex_top3_pct"] is not None
+                   and (name in controls or min(r["h1_ex_top3_pct"], r["h2_ex_top3_pct"]) > 0)}
+        six = omissions("without_half_top3_summary", targets, 6)
+        result["half_stress_100"] = {name:screen(r, six.get(name), halves=True) for name,r in full.items()}
     return result
 
 

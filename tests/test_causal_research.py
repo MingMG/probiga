@@ -327,6 +327,8 @@ def test_top3_replays_freed_slot_preserves_later_blocks_and_cash(tmp_path):
     base = {row["strategy"]: row for row in rows if row["cost_bps"] == 100}
     assert base["C_TIME"]["ex_top3_pct"] == 0 and base["W3"]["ex_top3_pct"] > 0
     assert base["W3"]["h1_trades"] == 1 and base["W3"]["h2_trades"] == 3
+    assert base["W3"]["cross_half_position"]
+    assert base["W3"]["h1_ex_top3_pct"] is base["W3"]["h2_ex_top3_pct"] is None
     assert base["W3"]["h1_return_pct"] == original[.01]["W3"]["periods"]["2026-H1"]["return_pct"]
     progress = []
 
@@ -336,6 +338,8 @@ def test_top3_replays_freed_slot_preserves_later_blocks_and_cash(tmp_path):
 
     market = Market(bars)
     market.daily, market.folder, market.hashes = daily, tmp_path, {}
+    assert task._without_top3(original, rows, market, days, picks, rules, [], by_half=True) == []
+    assert task.json.loads((tmp_path / "without-half-top3.json").read_bytes()) == {}
     stress = task._without_top3(original, rows, market, days, picks, rules, [])
     assert progress[-1] == ("without top3 " + days[-1], len(days), len(days))
     assert {(s["strategy"], s["cost_bps"]) for s in stress} == {("C_TIME", 100), ("W3", 100)}
@@ -363,6 +367,87 @@ def test_top3_replays_freed_slot_preserves_later_blocks_and_cash(tmp_path):
     assert gap["omitted_count"] == 1 and gap["blocked_count"] == 0
     assert all(s["omitted_count"] + s["blocked_count"] + s["unreached_count"] == 3
                for s in stress + blocked)
+
+
+def test_missing_third_winner_limited_to_its_own_half():
+    trades = [dict(entry_at=f"2026-{month}-01", exit_at=f"2026-{month}-02", pnl=pnl)
+              for month, pnl in (("01", 60), ("02", 40), ("03", 0), ("07", 60), ("08", 60), ("09", 60))]
+    book = dict(trades=trades, return_pct=.56, checks={"cash":True}, missing=[], periods={
+        "2026-H1":dict(start_equity=50000, end_equity=50100, trades=3, return_pct=.2),
+        "2026-H2":dict(start_equity=50100, end_equity=50280, trades=3, return_pct=.359281)})
+    diag = task._diagnostics(book)
+    assert diag["h1_top3_count"] == 2 and diag["h1_ex_top3_pct"] is None
+    assert diag["h2_top3_count"] == 3 and diag["h2_ex_top3_pct"] == 0
+    assert task._top3(book, "h2") == trades[3:]
+
+
+def test_half_winners_use_half_opening_nav_and_one_continuous_replay(tmp_path):
+    from tests.test_causal_replay import A, B, signal, data, change
+    from server.engine.selection_study import policies
+
+    days = pd.bdate_range("2026-06-19", periods=16).strftime("%Y-%m-%d").tolist()
+    daily, bars = data(days, (A, B))
+    rules = policies()
+    controls = ("CT_GREEN", "CT_TAKE", "C_TIME")
+    picks = []
+    for i in range(0, 16, 2):
+        change(bars, days[i+1], {"09:31": 10.85, "09:32": 10.42 + (i % 8) * .02})
+        picks.append(signal(days[i]))
+        if i % 8 < 6:
+            for weapon in (*controls, "CT_SIZE"):
+                picks.append(signal(days[i], weapon=weapon))
+        if i % 8 == 0:
+            picks.append(signal(days[i+1], B, "CT_GREEN"))
+    original = task.replay_costs(days, picks, daily, bars, strategies=["W3", *controls, "CT_SIZE"], policies=rules)
+    rows = task._summary(original, [])
+    base = {r["strategy"]:r for r in rows if r["cost_bps"] == 100}
+    book = original[.01]["W3"]
+    assert len(book["trades"]) == 8 and not base["W3"]["cross_half_position"]
+    first_end = 50000 + sum(t["pnl"] for t in book["trades"][:4])
+    for h, start, offset in (("h1", 50000, 0), ("h2", first_end, 4)):
+        static = base["W3"]
+        assert static[h+"_start_equity"] == round(start, 2)
+        assert static[h+"_top3_count"] == 3
+        assert static[h+"_top3_pnl_cny"] == round(sum(t["pnl"] for t in book["trades"][offset+1:offset+4]), 2)
+        assert static[h+"_ex_top3_pct"] == round(book["trades"][offset]["pnl"] / start * 100, 6)
+        assert all(base[k][h+"_ex_top3_pct"] == 0 for k in (*controls, "CT_SIZE"))
+    for issue in (dict(missing=["gap"]), dict(open_positions=[{"entry_at":days[-1]}]), dict(checks={"cash":False})):
+        broken = task._diagnostics(book | issue)
+        assert broken["h1_ex_top3_pct"] is broken["h2_ex_top3_pct"] is None
+
+    class Market(dict):
+        def progress(self, unit, n, total):
+            progress.append((unit, n, total))
+
+    progress = []
+    market = Market(bars)
+    market.daily, market.folder, market.hashes = daily, tmp_path, {}
+    def run():
+        return task._without_top3(original, rows, market, days, picks, rules, [], by_half=True)
+    stress = run()
+    assert progress[-1] == ("without half-top3 "+days[-1], 16, 16)
+    assert {(r["strategy"], r["cost_bps"]) for r in stress} == {(s, 100) for s in ("W3", *controls)}
+    raw = (tmp_path / "without-half-top3.json").read_bytes()
+    assert market.hashes["without-half-top3.json"] == task._hash(raw)
+    replayed = task.json.loads(raw)["0.01"]
+    assert len(replayed["W3"]["trades"]) == 2
+    assert replayed["W3"]["periods"]["2026-H2"]["start_equity"] == 50000 + book["trades"][0]["pnl"]
+    for r in stress:
+        assert all(replayed[r["strategy"]]["checks"].values())
+        assert r["omitted_count"] + r["blocked_count"] + r["unreached_count"] == 6
+        assert r["unreached_count"] == 0
+        assert [entry[0][5:7] for entry in r["omitted_entries"]] == ["06"]*3 + ["07"]*3
+    green = next(r for r in stress if r["strategy"] == "CT_GREEN")
+    assert green["omitted_count"] == 2 and green["blocked_count"] == 4
+    assert all(t["code"] == B for t in replayed["CT_GREEN"]["trades"])
+    progress.clear()
+    assert run() == stress and not progress
+    market.folder = tmp_path / "gap"
+    market.folder.mkdir()
+    market.daily = {k:v for k,v in daily.items() if k != (B, days[2])}
+    gap = next(r for r in run() if r["strategy"] == "CT_GREEN")
+    assert gap["missing"] and gap["unreached_count"] == 5 and gap["omitted_count"] == 1
+    assert gap["return_pct"] is gap["h2_ex_top3_pct"] is None
 
 
 def test_reuse_market_minutes_for_a_subset_and_fetch_only_new_codes(tmp_path):

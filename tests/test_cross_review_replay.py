@@ -195,9 +195,16 @@ def test_single_winner_roster_remains_readable():
     assert all("top3_count" not in row for row in evidence["summary"])
 
 
-def test_full_stress_review_redacts_orders_and_fits_windows(tmp_path, monkeypatch):
+@pytest.mark.parametrize("halves", [False, True])
+def test_full_stress_review_redacts_orders_and_fits_windows(tmp_path, monkeypatch, halves):
     monkeypatch.setattr(review, "find_agy_executable", lambda: r"C:\Program Files\AGY\agy.exe")
-    h1, h2 = 30.123456, 37.144214
+    if halves:
+        for i in range(61 - len(review.STUDY_NAMES)):
+            monkeypatch.setitem(review.IDEAS, f"LONG_CONTROL_{i}", dict(weight=.4, stop=.05, days=5))
+        monkeypatch.setattr(review, "STUDY_NAMES", (*review.STRATEGIES, *review.policies()))
+        monkeypatch.setitem(review.FIELDS["strategy"], "enum", list(review.STUDY_NAMES))
+    snapshot = {n:p for n,p in review.policies().items() if halves or n in review._THREE_WINNER_POLICIES}
+    h1, h2 = 40.12346, 43.144214
     annual = round(h1 + h2 + h1*h2/100, 6)
     rows = [dict(strategy=name, cost_bps=cost, trades=123, open_positions=0, missing=0,
                  return_pct=annual, max_drawdown_pct=9.987654, max_close_drawdown_pct=9.987654,
@@ -205,9 +212,15 @@ def test_full_stress_review_redacts_orders_and_fits_windows(tmp_path, monkeypatc
                  ex_best_pct=round(annual-12345.67/500, 6), top3_count=3, top3_pnl_cny=34567.89,
                  ex_top3_pct=round(annual-34567.89/500, 6), h1_trades=63, h1_return_pct=h1,
                  h2_trades=60, h2_return_pct=h2, raw_data="NEVER_SEND")
-            for name in review.STUDY_NAMES for cost in review.COSTS]
+            for name in (*review.STRATEGIES, *snapshot) for cost in review.COSTS]
+    if halves:
+        start = round(50000 + h1 * 500, 2)
+        for row in rows:
+            row.update(h1_start_equity=50000., h2_start_equity=start, cross_half_position=False,
+                       h1_top3_count=3, h2_top3_count=3, h1_top3_pnl_cny=17555.45, h2_top3_pnl_cny=17611.13,
+                       h1_ex_top3_pct=round(h1-17555.45/500,6), h2_ex_top3_pct=round(h2-17611.13*100/start,6))
     data = replay()
-    data.update(request={"history_from":2024, "capital":50000}, policies=review.policies(), summary=rows,
+    data.update(request={"history_from":2024, "capital":50000}, policies=snapshot, summary=rows,
                 first40_summary=rows, middle40_summary=rows, recent_summary=rows, excluded_buy_prefixes=["688"],
                 close_summary={str(y): [r for r in rows if r["strategy"] in review.IDEAS] for y in range(2024, 2027)},
                 without_winner_summary=[dict(r, omitted_entry="NEVER_SEND") for r in rows if r["cost_bps"] >= 50],
@@ -216,6 +229,10 @@ def test_full_stress_review_redacts_orders_and_fits_windows(tmp_path, monkeypatc
                                       for r in rows if r["cost_bps"] == 100],
                 etf_summary=dict(return_pct=12.345678, max_close_drawdown_pct=12.345678,
                                  order_count=120, unfilled=10, open_positions=0, missing=0))
+    if halves:
+        data["without_half_top3_summary"] = [
+            dict(r, omitted_count=5, omitted_entries=["NEVER_SEND"]*6, omission_reasons=["NEVER_SEND"]*6)
+            for r in data["without_top3_summary"]]
     source = tmp_path / "replay.json"
     source.write_text(json.dumps(data))
     prompts = []
@@ -231,7 +248,18 @@ def test_full_stress_review_redacts_orders_and_fits_windows(tmp_path, monkeypatc
         task = json.loads(prompt)
         public = task["evidence"]
         assert "NEVER_SEND" not in prompt and "09:32" in task["rules"]
-        assert len(public["stress_100"]) == len(review.STUDY_NAMES)
+        if halves:
+            assert len(public["half_stress_100"]) == len(review.STUDY_NAMES) >= 61
+            assert "close_only" not in public and "etf_monthly" not in public
+            group = public["half_stress_100"]["CT_GREEN"]
+            assert group[7:9] == ["PASS","PASS"]
+            assert group[10] == [60,h2,start,3,17611.13,rows[0]["h2_ex_top3_pct"]]
+            assert group[11][3:7] == [63,h1,60,h2]
+            assert group[12][8:11] == [5,1,0]
+            assert group[13:] == [[123,annual,9.987654]]*4
+            assert "这六单" in task["rules"]
+            continue
+        assert len(public["stress_100"]) == 45
         assert public["stress_100"]["C_TIME"] == [63,h1,60,h2,3,34567.89,rows[0]["ex_top3_pct"],"PASS"]
         assert public["omit_top3"]["C_TIME"] == [123,annual,9.987654,0,0,2,1,0]
         assert "因缺口未触及数" in public["notes"] and "未触及买单均未知" in task["rules"]
