@@ -2,6 +2,8 @@
 """Regression suite for the Verified Dual-Wallet Pure A-Share System (dual-wallet-v1-20261227)."""
 from __future__ import annotations
 
+from tests.test_unified_paper_causality import freeze_paper, review, seed_paper_minutes
+
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -388,18 +390,22 @@ def test_isolated_dual_wallet_paper_ledger_2day_exit_and_validation_gate():
         ],
     }
     caps_ver = {"effective_position_cap_pct": 100, "effective_single_cap_pct": 50.0}
-    s_auc = sync_unified_paper_ledger(
+    seed_paper_minutes(eng, {
+        ("600101", "2026-12-24"): (10, [10, 10.10]), ("600102", "2026-12-24"): (10, [10, 10.20]),
+        ("600101", "2026-12-25"): (10.10, [9.15, 9.10]), ("600102", "2026-12-25"): (10.20, [10.50]),
+        ("600102", "2026-12-28"): (10.50, [10.80]),
+    })
+    s_auc = freeze_paper(
         eng,
         market_truth={"trade_date": "2026-12-23", "applicable_trade_date": "2026-12-24"},
         action_pool=pool_auc,
         effective_caps=caps_ver,
         mode="auction",
     )
-    open_codes = {p["stock_code"] for p in s_auc["open_positions"]}
+    assert s_auc["open_positions_count"] == 0
+    open_codes = {p["stock_code"] for p in s_auc["pending_orders"]}
     assert open_codes == {"600101", "600102"}
     assert "600103" not in open_codes and "002201" not in open_codes  # Max 2 slots enforced!
-    assert sum(1 for p in s_auc["open_positions"] if p.get("wallet") == "main") == 2
-    assert 90.0 <= s_auc["wallet_usage"]["main_pct"] <= 100.5
     assert s_auc["verified_validation_target_days"] == 20
 
     # Day 1 18:15 review: T+1 hold, MUST NOT close any position
@@ -411,10 +417,14 @@ def test_isolated_dual_wallet_paper_ledger_2day_exit_and_validation_gate():
         mode="review",
     )
     assert s_d1["open_positions_count"] == 2
+    assert sum(1 for p in s_d1["open_positions"] if p.get("wallet") == "main") == 2
+    assert 90.0 <= s_d1["wallet_usage"]["main_pct"] <= 100
     assert s_d1["closed_trades_count"] == 0
     assert s_d1["verified_validation_days"] == 1
 
     # Day 2 18:15 review: 600101 hits HARD_STOP; 600102 stays open
+    freeze_paper(eng, market_truth={"trade_date": "2026-12-24"},
+                 action_pool={"execution_date": "2026-12-25", "flat_items": []}, effective_caps=caps_ver)
     s_d2 = sync_unified_paper_ledger(
         eng,
         market_truth={"trade_date": "2026-12-25", "applicable_trade_date": "2026-12-28"},
@@ -429,6 +439,8 @@ def test_isolated_dual_wallet_paper_ledger_2day_exit_and_validation_gate():
     assert s_d2["verified_validation_days"] == 2
 
     # Day 3 18:15 review: 600102 (+8%) takes 50% partial & raises stop to BE!
+    freeze_paper(eng, market_truth={"trade_date": "2026-12-25"},
+                 action_pool={"execution_date": "2026-12-28", "flat_items": []}, effective_caps=caps_ver)
     s_d3 = sync_unified_paper_ledger(
         eng,
         market_truth={"trade_date": "2026-12-28", "applicable_trade_date": "2026-12-29"},
@@ -675,6 +687,7 @@ def test_cross_surface_consistency_regime_living_pool_holdings_wecom_and_legacy_
         "closed_trades": [],
         "equity_curve": [],
     })
+    seed_paper_minutes(eng_p, {("601330", td_p): (8, [8])})
     res_p = sync_unified_paper_ledger(
         eng_p,
         market_truth={"trade_date": td_p, "no_trade_gate": {"no_trade": True}, "metrics": {"return_median_pct": -0.5}},
@@ -682,9 +695,9 @@ def test_cross_surface_consistency_regime_living_pool_holdings_wecom_and_legacy_
         effective_caps={"effective_position_cap_pct": 0, "effective_single_cap_pct": 0},
         mode="review",
     )
-    assert res_p["open_positions_count"] == 0
-    assert res_p["initial_capital"] == 50000.0
-    assert res_p["cash"] == 50000.0
+    assert res_p["open_positions_count"] == 1 and res_p["open_positions"][0]["inherited"]
+    assert res_p["initial_capital"] == 73000.0
+    assert res_p["cash"] == 65000.0
     assert res_p["nav"] == 1.0
     assert res_p["max_drawdown_pct"] == 0.0
     raw_ledger = _kv_read(eng_p, KEY_UNIFIED_PAPER_LEDGER)

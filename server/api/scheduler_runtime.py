@@ -7278,6 +7278,7 @@ def _uses_bulk_history_lane(row: dict) -> bool:
         "qmt_index_minute",
         "etf_forward_daily",
         "trading_v2_job_worker",
+        "causal_replay_research",
     }
 
 
@@ -12553,7 +12554,9 @@ def launch_scheduler_task(
         raise ValueError("scheduler launch trigger source is invalid")
     if trigger_source == "manual":
         from server.common.release_data_readiness_contract import MANUAL_SCHEDULER_RUN_FORBIDDEN_TASK_TYPES
-        if str(row.get("task_type") or "").strip() in MANUAL_SCHEDULER_RUN_FORBIDDEN_TASK_TYPES:
+        if str(row.get("task_type") or "").strip() in MANUAL_SCHEDULER_RUN_FORBIDDEN_TASK_TYPES | {
+            "causal_replay_research", "trading_v2_job_worker",
+        }:
             return {
                 "accepted": False,
                 "status": "manual_run_forbidden",
@@ -13160,6 +13163,9 @@ def _check_and_run_tasks(mode: str = "embedded", stop_event: threading.Event | N
                 manual_queued = (
                     str(row.get("last_run_status") or "").strip().lower() == "queued"
                 )
+                # This consumer only runs on an explicit research queue request.
+                if row.get("task_type") == "causal_replay_research" and not manual_queued:
+                    continue
                 if interval_minutes > 0:
                     task_type_now = str(row.get("task_type") or "").strip()
                     if task_type_now == "fetch_hot_rank_xq" and not release_catchup_due and not manual_queued:

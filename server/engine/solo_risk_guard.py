@@ -441,14 +441,14 @@ def evaluate_premarket_health(conn, td: str) -> dict[str, Any]:
 KEY_SHADOW_LEDGER = "_solo_shadow_ledger"
 KEY_UNIFIED_PAPER_LEDGER = "_unified_four_lane_paper_ledger"
 UNIFIED_PAPER_INITIAL_CASH = 50000.0
-UNIFIED_PAPER_FRICTION_PCT = 0.15
+_PAPER_SCHEMA = "probiga.unified-four-lane-paper-ledger.v2"
 
 
 def _default_unified_paper_state() -> dict[str, Any]:
     from server.engine.verified_strategy import VERIFIED_STRATEGY_VERSION
 
     return {
-        "schema": "probiga.unified-four-lane-paper-ledger.v1",
+        "schema": _PAPER_SCHEMA,
         "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
         "mode": "SIMULATION_ONLY",
         "label": f"Plan B 5万纯股最多2只自动模拟盘（SIMULATION_ONLY · {VERIFIED_STRATEGY_VERSION}）",
@@ -547,14 +547,26 @@ def _summarize_unified_paper_state(state: dict[str, Any]) -> dict[str, Any]:
         "label": tri_label,
     }
     return {
-        "schema": str(state.get("schema") or "probiga.unified-four-lane-paper-ledger.v1"),
+        "schema": str(state.get("schema") or _PAPER_SCHEMA),
         "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
         "verified_validation_days": v_days,
         "verified_validation_target_days": 20,
         "verified_validation_label": f"模拟盘实盘前检验进度：{v_days}/20 个交易日（版本 {VERIFIED_STRATEGY_VERSION}）",
         "mode": "SIMULATION_ONLY",
         "label": f"Plan B 5万纯股最多2只自动模拟盘（SIMULATION_ONLY · {VERIFIED_STRATEGY_VERSION}）",
-        "entry_timing_rule": "09:26 开盘价买入（5万最多2只 · S4主力≤50%优先，主线需红开50%~85%；驯化强龙头补1槽≤30%/弱市12%）· S4(-5%止损/+7.5%半仓提保本/MA5→MA10) / 龙头(-8~-11%止损/+4.5%快盈/封板锁仓/T+3收盘清)",
+        "entry_timing_rule": "09:26 冻结委托，09:31 分钟价模拟，卖出最早在触发后下一分钟且遵循 T+1。单边滑点 0.50% 另计费用。",
+        "pending_orders": list(state.get("pending_orders") or []),
+        "unfilled_orders": list(state.get("unfilled_orders") or [])[:20],
+        "last_auction_date": state.get("last_auction_date", ""),
+        "auction_frozen_at": state.get("auction_frozen_at", ""),
+        "review_status": state.get("review_status", "NOT_STARTED"),
+        "blocked_date": state.get("blocked_date", ""),
+        "blocked_reason": state.get("blocked_reason", ""),
+        "missing_quotes": state.get("missing_quotes", []),
+        "cost_model": state.get("cost_model"),
+        "legacy_snapshot_preserved": bool(state.get("legacy_pre_verified_snapshot")),
+        "original_capital": (state.get("legacy_pre_verified_snapshot") or {}).get("initial_capital", init_cap),
+        "inherited_closed_trades": list(state.get("inherited_closed_trades") or [])[:15],
         "automatic_real_order_submission": False,
         "real_order_authority": False,
         "active": bool(state.get("last_trade_date")),
@@ -586,6 +598,8 @@ def _summarize_unified_paper_state(state: dict[str, Any]) -> dict[str, Any]:
         "peak_nav": round(peak_nav, 4),
         "cum_return_pct": round((nav - 1.0) * 100.0, 2),
         "max_drawdown_pct": max_dd,
+        "intraday_max_drawdown_pct": state.get("intraday_max_drawdown_pct"),
+        "intraday_drawdown_at": state.get("intraday_drawdown_at"),
         "open_positions_count": len(open_pos),
         "closed_trades_count": len(closed),
         "win_rate_pct": win_rate,
@@ -606,851 +620,551 @@ def get_unified_paper_ledger_summary(conn) -> dict[str, Any]:
         raw = _kv_get(conn, KEY_UNIFIED_PAPER_LEDGER, None)
     except Exception:
         raw = None
-    state = dict(raw) if isinstance(raw, dict) else _default_unified_paper_state()
+    state = _causal_paper_state(raw)
     return _summarize_unified_paper_state(state)
 
 
+def _causal_paper_state(raw: dict[str, Any] | None) -> dict[str, Any]:
+    """Keep the complete old book and manage every carried position without importing old returns."""
+    from server.engine.verified_strategy import VERIFIED_STRATEGY_VERSION
+
+    if not raw:
+        return _default_unified_paper_state()
+    if raw.get("schema") == _PAPER_SCHEMA and raw.get("verified_strategy_version") == VERIFIED_STRATEGY_VERSION:
+        return dict(raw)
+    state = _default_unified_paper_state()
+    state["legacy_pre_verified_snapshot"] = raw
+    state["legacy_archived_positions"] = raw.get("open_positions", [])
+    held = [dict(p, inherited=True) for p in raw.get("open_positions", [])]
+    if held:
+        cash = float(raw["cash"])
+        basis = cash + sum(int(p["shares"]) * float(p.get("latest_price") or p["entry_price"]) for p in held)
+        state.update(cash=cash, initial_capital=round(basis, 2), open_positions=held)
+    state.update(last_review_date=raw.get("last_review_date", ""), last_trade_date=raw.get("last_trade_date", ""))
+    return state
+
+
+def _paper_quotes(conn, day: str, names: dict[str, str]) -> dict[str, dict]:
+    """Load one bounded QMT session. A missing key is missing evidence, never a synthetic halt."""
+    from sqlalchemy import bindparam
+    from server.common.qmt_index_minute_grid import CORE_GRID
+    from server.engine.causal_replay import daily_limits
+
+    if not names:
+        return {}
+    if len(names) > 80:
+        raise ValueError("paper quote batch exceeds 80 securities")
+    params = {"codes": sorted(names), "day": day, "start": (date.fromisoformat(day) - timedelta(days=45)).isoformat(),
+              "first": day + " 09:31:00", "last": day + " 15:00:00"}
+    def rows(sql):
+        stmt = text(sql).bindparams(bindparam("codes", expanding=True))
+        return conn.execute(stmt, params).mappings()
+
+    history = {code: [] for code in names}
+    for row in rows("""
+        SELECT /*+ MAX_EXECUTION_TIME(5000) */ stock_code, trade_date, open, high, low, close, volume,
+               pre_close, change_pct, quality_status
+          FROM sm_stock_kline WHERE stock_code IN :codes AND trade_date BETWEEN :start AND :day
+            AND k_type=1 AND adjust_type=0
+            AND ((data_source='qmt_datadir' AND quality_status='VERIFIED' AND permission_status='SUPPORTED')
+              OR (data_source='gj_big_qmt_inner' AND quality_status='QMT_ATTESTED')
+              OR quality_status='SUSPENDED')
+         ORDER BY stock_code, trade_date
+    """):
+        history[row["stock_code"]].append(row)
+    minutes = {code: [] for code in names}
+    for row in rows("""
+        SELECT /*+ MAX_EXECUTION_TIME(5000) */ stock_code, trade_time, price, volume
+          FROM sm_stock_minute WHERE stock_code IN :codes AND trade_date=:day
+            AND trade_time BETWEEN :first AND :last AND trade_time=source_time
+            AND data_source='qmt_datadir' AND quality_status='VERIFIED' AND permission_status='SUPPORTED'
+            AND price>0 AND volume>=0 AND amount>=0
+         ORDER BY stock_code, trade_time
+    """):
+        minutes[row["stock_code"]].append(
+            (str(row["trade_time"])[11:], float(row["price"]), float(row["volume"]) * 100)
+        )
+    missing_daily = [code for code, seq in history.items() if not seq or str(seq[-1]["trade_date"])[:10] != day]
+    result = {}
+    if missing_daily:
+        # A genuine QMT suspension has no kline row. Only an exact published inventory can establish it.
+        from server.common.qmt_datadir_result import load_receipt
+        receipt = load_receipt(conn, dataset="stock_daily", trade_date=day)
+        manifest = ((receipt or {}).get("detail") or {}).get("full_market_manifest_hash")
+        if manifest and receipt["status"] == "COMPLETE":
+            stmt = text("""SELECT /*+ MAX_EXECUTION_TIME(3000) */ stock_code FROM qmt_history_coverage_entity
+                  WHERE manifest_hash=:digest AND classification='NO_TRADE' AND expected_state='NO_TRADE'
+                    AND bar_count=0 AND stock_code IN :codes""").bindparams(bindparam("codes", expanding=True))
+            for code in conn.execute(stmt, {"codes": missing_daily, "digest": manifest}).scalars():
+                if not minutes[code]:
+                    result[code] = {"suspended": True, "minutes": []}
+    for code, seq in history.items():
+        if code in missing_daily:
+            continue
+        cur = seq[-1]
+        ticks = minutes[code]
+        if cur["quality_status"] == "SUSPENDED" and not ticks:
+            result[code] = {"suspended": True, "minutes": []}
+            continue
+        if (tuple(t[0] for t in ticks) != CORE_GRID[1:] or not cur["close"]
+                or ticks[-1][1] != float(cur["close"]) or not cur["volume"] or not cur["pre_close"]):
+            continue
+        limits = daily_limits(code, names[code], day, float(cur["pre_close"]))
+        if (not limits["limit_up"] or not limits["limit_down"]
+                or any(not limits["limit_down"] <= px <= limits["limit_up"] for _, px, _ in ticks)):
+            continue
+        closes = [float(x["close"]) for x in seq if x["close"] and x["volume"]]
+        vols = [float(x["volume"]) for x in seq[:-1] if x["volume"]][-5:]
+        bar = {field: float(cur[field]) for field in ("open", "high", "low", "close", "volume", "pre_close")}
+        if any(value <= 0 or not np.isfinite(value) for value in bar.values()):
+            continue
+        result[code] = {
+            **bar, **limits, "suspended": False,
+            "change_pct": (bar["close"] / bar["pre_close"] - 1) * 100,
+            "vol_ratio": bar["volume"] * len(vols) / sum(vols) if vols else None,
+            **{f"ma{n}": sum(closes[-n:]) / n if len(closes) >= n else None for n in (5, 10, 20)},
+            "minutes": [(stamp[:5], price, shares) for stamp, price, shares in ticks],
+        }
+    return result
+
+
+def _freeze_paper_buys(state, pool, truth, caps, now):
+    """Reserve one ranked basket against opening cash, before any same-day sale proceeds."""
+    from server.engine.causal_replay import ACCOUNT, entry_quantity
+    from server.engine.market_truth import resolve_style_bucket
+    from server.engine.verified_strategy import MAX_PER_INDUSTRY, TAMED_LEADER_MAX_WEIGHT_PCT, WALLETS
+
+    candidates = list(pool.get("flat_items") or [])
+    verified = bool(pool.get("verified_strategy_version") or any(it.get("verified_plan") or it.get("wallet") for it in candidates))
+    decision = (pool.get("decision") or {}).get("status")
+    if verified:
+        blocked = decision != "TRADE" if decision else pool.get("no_trade", False)
+    else:
+        blocked = (truth.get("no_trade_gate") or {}).get("no_trade")
+    cap = min(float(caps.get("effective_position_cap_pct") or 0), 100)
+    single = min(float(caps.get("effective_single_cap_pct") or 0), 50)
+    if blocked or cap <= 0 or single <= 0:
+        return []
+    held = list(state["open_positions"])
+    invested = sum(int(p["shares"]) * float(p.get("latest_price") or p["entry_price"]) for p in held)
+    cash = float(state["cash"])
+    equity = cash + invested
+    remaining = min(cash, equity * cap / 100 - invested)
+    orders = []
+    def quick(it):
+        vp = it.get("verified_plan") or {}
+        return (vp.get("strategy_key") or it.get("strategy_key")) == "tamed_leader" or (
+            vp.get("exit_profile") or it.get("exit_profile")) == "au_quick"
+
+    for item in sorted(candidates, key=quick):
+        if len(held) >= WALLETS["main"]["slots"] or remaining <= 0:
+            break
+        code = str(item.get("stock_code") or "").strip()
+        industry = item.get("industry") or ""
+        if (item.get("auction_status") != "EXECUTABLE" or item.get("watch_only")
+                or len(code) != 6 or not code.isdigit() or any(p["stock_code"] == code for p in held)
+                or str(item.get("stock_name") or "").upper().startswith(("N", "C", "ST", "*ST", "退"))
+                or (industry and sum(p.get("industry") == industry for p in held) >= MAX_PER_INDUSTRY)
+                or (quick(item) and any(quick(p) for p in held))):
+            continue
+        vp = item.get("verified_plan") or {}
+        if vp.get("buy_date") and str(vp["buy_date"])[:10] != now[:10]:
+            continue
+        if verified and (vp.get("wallet") or item.get("wallet")) != "main":
+            continue
+        weight = min(single, float(vp.get("max_slot_weight_pct") or vp.get("slot_weight_pct") or vp.get("weight_pct") or single))
+        if quick(item):
+            weight = min(weight, TAMED_LEADER_MAX_WEIGHT_PCT)
+        budget = round(min(remaining, equity * weight / 100), 2)
+        reference = _sf(item.get("auction_open"), 4)
+        if not reference or reference <= 0 or budget <= 0:
+            continue
+        quantity = entry_quantity(code, now[:10], reference, budget, ACCOUNT)
+        if quantity <= 0:
+            continue
+        bucket, label = resolve_style_bucket(item)
+        order = {
+            "stock_code": code, "stock_name": item.get("stock_name") or code, "industry": industry,
+            "lane": item.get("lane") or "swing", "lane_name": item.get("lane_name") or item.get("lane"),
+            "style_bucket": bucket, "style_bucket_label": label, "signal_at": now,
+            "signal_date": str(truth.get("trade_date") or pool["trade_date"])[:10],
+            "auction_open": reference, "budget_yuan": budget, "shares": quantity,
+            "strategy_key": vp.get("strategy_key") or item.get("strategy_key"),
+            "strategy_label": vp.get("strategy_label") or item.get("strategy_label"),
+            "exit_profile": ("au_quick" if quick(item) else "asymmetric_split") if verified else "four_lanes",
+            "stop_ratio": vp.get("stop_ratio") or WALLETS["main"]["stop_ratio"],
+            "hard_stop": item.get("hard_stop_price") or item.get("stop_loss_price") or item.get("stop_price"),
+            "take_profit_1": item.get("take_profit_1"), "limit_price": vp.get("limit_price"),
+            "gap_down_floor_price": vp.get("gap_down_floor_price"),
+            "weight_pct": weight, "wallet": "main" if verified else None,
+            "wallet_label": WALLETS["main"]["label"] if verified else None,
+            "verified_strategy_version": state["verified_strategy_version"], "sell_date": vp.get("sell_date"),
+        }
+        orders.append(order)
+        held.append(order)
+        remaining = round(remaining - budget, 2)
+    return orders
+
+
+def _paper_buy(state, order, bar, day):
+    from server.common.research_execution_math import _execution_fee
+    from server.engine.causal_replay import ACCOUNT, fill_reason
+    from server.engine.verified_strategy import S4_PARTIAL_TP_PCT, TAMED_LEADER_QUICK_TP_PCT
+
+    if bar["suspended"]:
+        return "SUSPENDED"
+    stamp, price, volume = bar["minutes"][0]
+    if order["signal_at"][:10] != day or order["signal_at"] >= f"{day} {stamp}:00":
+        raise ValueError("paper entry lacks an earlier frozen instruction for this session")
+    shares = order["shares"]
+    reason = fill_reason("BUY", price, volume, shares, bar)
+    if reason:
+        return reason
+    if order.get("limit_price") and price > float(order["limit_price"]):
+        return "LIMIT_PRICE_EXCEEDED"
+    if order.get("gap_down_floor_price") and price < float(order["gap_down_floor_price"]):
+        return "BELOW_PRICE_FLOOR"
+    gross = round(price * shares, 2)
+    fee = round(_execution_fee(gross, account=ACCOUNT, sell=False), 2)
+    cost = round(gross + fee, 2)
+    if cost > min(order["budget_yuan"], state["cash"]):
+        return "BUDGET_EXCEEDED"
+    if order["exit_profile"] == "four_lanes":
+        stop = float(order.get("hard_stop") or price * .94)
+        target = float(order.get("take_profit_1") or price * 1.12)
+    else:
+        stop = price * float(order["stop_ratio"])
+        target = price * (1 + (TAMED_LEADER_QUICK_TP_PCT if order["exit_profile"] == "au_quick" else S4_PARTIAL_TP_PCT) / 100)
+    state["cash"] = round(state["cash"] - cost, 2)
+    state["open_positions"].append({
+        **order, "entry_mode": "qmt_minute_0931", "entry_at": f"{day} {stamp}:00", "entry_date": day,
+        "entry_price": price, "entry_fee": fee, "entry_volume_shares": volume, "initial_shares": shares,
+        "cost_amount": cost, "initial_cost_amount": cost, "realized_proceeds_yuan": 0.0, "partial_taken": False,
+        "hard_stop": round(stop, 4), "stop_price": round(stop, 4), "take_profit_1": round(target, 4),
+        "peak_price": price, "holding_days": 0,
+    })
+    return None
+
+
+def _queue_paper_exit(pos, at, reason, *, partial=False):
+    pos["pending_exit"] = {"signal_at": at, "reason": reason,
+                           "shares": (pos["shares"] // 200) * 100 if partial else pos["shares"]}
+
+
+def _paper_sell(state, pos, bar, at, price, volume):
+    from server.common.research_execution_math import _execution_fee
+    from server.engine.causal_replay import ACCOUNT, fill_reason
+    from server.engine.verified_strategy import S4_BREAKEVEN_BUFFER_PCT
+
+    order = pos["pending_exit"]
+    if at <= order["signal_at"] or at[:10] <= pos["entry_date"]:
+        return False
+    shares = order["shares"]
+    reason = fill_reason("SELL", price, volume, shares, bar)
+    if reason:
+        order.update(last_attempt_at=at, last_rejection=reason)
+        return False
+    gross = round(price * shares, 2)
+    fee = round(_execution_fee(gross, account=ACCOUNT, sell=True), 2)
+    proceeds = round(gross - fee, 2)
+    state["cash"] = round(state["cash"] + proceeds, 2)
+    total = round(float(pos.get("realized_proceeds_yuan") or 0) + proceeds, 2)
+    del pos["pending_exit"]
+    if shares < pos["shares"]:
+        stop = max(pos["hard_stop"], round(pos["entry_price"] * (1 + S4_BREAKEVEN_BUFFER_PCT / 100), 4))
+        pos.update(shares=pos["shares"] - shares, realized_proceeds_yuan=total, partial_taken=True,
+                   partial_exit_date=at[:10], partial_exit_at=at, partial_exit_price=price, partial_exit_fee=fee,
+                   partial_exit_volume_shares=volume, partial_exit_signal_at=order["signal_at"],
+                   partial_exit_reason=order["reason"], hard_stop=stop, stop_price=stop)
+        return False
+    cost = float(pos.get("initial_cost_amount") or pos.get("cost_amount") or pos["entry_price"] * shares)
+    trade = {
+        **pos, "shares": pos.get("initial_shares") or shares, "exit_shares": shares,
+        "exit_date": at[:10], "exit_at": at, "exit_signal_at": order["signal_at"], "exit_price": price,
+        "exit_fee": fee, "exit_volume_shares": volume, "exit_reason": order["reason"],
+        "realized_proceeds_yuan": total, "pnl_yuan": round(total - cost, 2),
+        "net_ret_pct": round((total / cost - 1) * 100, 2),
+    }
+    key = "inherited_closed_trades" if pos.get("inherited") else "closed_trades"
+    state.setdefault(key, []).insert(0, trade)
+    return True
+
+
+def _paper_close_signal(pos, bar, bear):
+    """Daily close, volume and MA decisions are executable only in a later session."""
+    from server.engine import verified_strategy as v
+
+    days = pos["holding_days"]
+    entry, close = pos["entry_price"], bar["close"]
+    gain = (close / entry - 1) * 100
+    vr = bar["vol_ratio"]
+    profile = pos["exit_profile"]
+    if profile == "four_lanes":
+        stop = pos["hard_stop"]
+        if pos["peak_pnl_pct"] >= 14:
+            stop = max(stop, bar["ma5"] or 0, entry * 1.07)
+        elif pos["peak_pnl_pct"] >= 8:
+            stop = max(stop, entry * 1.01)
+        pos["hard_stop"] = pos["stop_price"] = round(stop, 4)
+        short = pos.get("lane") in {"short_term", "mainline"}
+        if vr is not None and vr >= 1.6 and bar["change_pct"] <= -3.5 and gain < 0:
+            return "HEAVY_VOL_DUMP"
+        if bar["ma20"] and close < bar["ma20"] * .99:
+            return "BREAK_MA20"
+        if bear and gain < 2:
+            return "MKT_BEAR_DEFENSE"
+        if short and days >= 2 and gain < 0:
+            return "SHORT_WEAK_EXIT"
+        if not short and days >= 8 and gain <= .5:
+            return "STAGNANT_ROTATE"
+        if days >= (5 if short else 15):
+            return "TIME_EXIT"
+        if bar["change_pct"] < 0 and vr and vr < 1.1:
+            pos["last_diagnosis"] = f"缩量洗盘条件未触发卖出（量比{vr:.2f}）"
+        return None
+    if close >= bar["limit_up"]:
+        return None
+    if profile == "au_quick":
+        return "QUICK_TIME_EXIT" if days >= v.TAMED_LEADER_MAX_HOLD_DAYS else None
+    if (bar["high"] >= entry * (1 + v.S4_CLIMAX_HIGH_PCT / 100)
+            and (close / bar["high"] - 1) * 100 <= v.S4_CLIMAX_PULLBACK_PCT
+            and vr is not None and vr >= v.S4_CLIMAX_VOL_RATIO):
+        if not pos.get("partial_taken") and pos["shares"] >= 200 and close >= bar["open"]:
+            return "CLIMAX_PARTIAL"
+        return "CLIMAX_TAKE_PROFIT"
+    if days == v.S4_TIME_CUT_HOLD_DAY and not pos.get("partial_taken") and gain < v.S4_TIME_CUT_MIN_GAIN_PCT:
+        return "TIME_CUT"
+    if days >= v.S4_TIME_CUT_HOLD_DAY:
+        wide = pos["peak_pnl_pct"] >= v.S4_WIDE_TRAIL_PEAK_PCT
+        ma = bar["ma10" if wide else "ma5"]
+        drawdown = v.S4_TRAIL_DD2_PCT if wide else v.S4_TRAIL_DD1_PCT
+        if (ma and close < ma) or close < pos["peak_price"] * (1 - drawdown / 100):
+            return "WIDE_TRAIL_TP" if wide else "MA5_TRAIL_EXIT"
+    return "MAX_HOLD_EXIT" if days >= v.S4_MAX_HOLD_DAYS else None
+
+
+def _prepare_paper_position(pos, bar, day):
+    from server.engine import verified_strategy as v
+
+    if bar["suspended"]:
+        pos["last_diagnosis"] = "停牌，保留原仓和待卖指令"
+        return
+    bought = pos["entry_date"] == day
+    entry = float(pos["entry_price"])
+    profile = pos.setdefault("exit_profile", "asymmetric_split" if pos.get("wallet") else "four_lanes")
+    target = v.TAMED_LEADER_QUICK_TP_PCT if profile == "au_quick" else v.S4_PARTIAL_TP_PCT
+    pos.setdefault("take_profit_1", round(entry * (1 + target / 100), 4))
+    pos.setdefault("hard_stop", pos.get("stop_price") or entry * (.94 if profile == "four_lanes" else .95))
+    pos["holding_days"] = 1 if bought else int(pos.get("holding_days") or 1) + 1
+    pos["peak_price"] = float(pos.get("peak_price") or entry)
+
+
+def _paper_position_minute(state, pos, bar, day, index):
+    from server.engine import verified_strategy as v
+
+    if bar["suspended"]:
+        return False
+    bought = pos["entry_date"] == day
+    entry = pos["entry_price"]
+    profile = pos["exit_profile"]
+    stamp, price, volume = bar["minutes"][index]
+    at = f"{day} {stamp}:00"
+    if bought and at <= pos.get("entry_at", day + " 15:00:00"):
+        return False
+    if pos.get("pending_exit") and _paper_sell(state, pos, bar, at, price, volume):
+        return True
+    if volume <= 0:
+        return False
+    pos["latest_price"] = price
+    pos["peak_price"] = max(pos["peak_price"], price)
+    if price <= pos["hard_stop"]:
+        if not pos.get("pending_exit") or pos["pending_exit"]["shares"] < pos["shares"]:
+            if profile == "four_lanes":
+                reason = "TRAILING_PROFIT" if pos["hard_stop"] > entry else "STOP_LOSS"
+            else:
+                reason = "BE_STOP" if pos.get("partial_taken") else "HARD_STOP"
+            _queue_paper_exit(pos, at, reason)
+    elif (not bought and not pos.get("pending_exit") and not pos.get("partial_taken")
+          and pos.get("take_profit_1") and pos["take_profit_1"] <= price < bar["limit_up"]):
+        if profile != "asymmetric_split":
+            _queue_paper_exit(pos, at, "QUICK_TP" if profile == "au_quick" else "TAKE_PROFIT")
+        elif pos["shares"] >= 200:
+            _queue_paper_exit(pos, at, "PARTIAL_TP", partial=True)
+        else:
+            stop = round(entry * (1 + v.S4_INDIVISIBLE_LOT_BE_PCT / 100), 4)
+            pos.update(partial_taken=True, hard_stop=stop, stop_price=stop)
+    return False
+
+
+def _mark_paper_position(pos, bar, day, bear):
+    if bar["suspended"]:
+        return
+    bought = pos["entry_date"] == day
+    entry = pos["entry_price"]
+    peak = pos["peak_price"]
+    # The daily high may precede today's buy. Only post-entry observations contribute on day one.
+    peak = peak if bought else max(peak, bar["high"])
+    pos.update(latest_price=bar["close"], last_mark_date=day, peak_price=peak,
+               peak_pnl_pct=round((peak / entry - 1) * 100, 2),
+               unrealized_pnl_pct=round((bar["close"] / entry - 1) * 100, 2),
+               last_diagnosis="买入日 T+1 锁仓" if bought else "持仓，未触发卖出")
+    if not bought and not pos.get("pending_exit"):
+        reason = _paper_close_signal(pos, bar, bear)
+        if reason:
+            _queue_paper_exit(pos, day + " 15:00:00", reason, partial=reason == "CLIMAX_PARTIAL")
+    if pos.get("pending_exit"):
+        pos["last_diagnosis"] = f"{pos['pending_exit']['reason']} 待后续可成交分钟"
+
+
+def _mark_minute_drawdown(state, at):
+    equity = round(state["cash"] + sum(p["shares"] * (p.get("latest_price") or p["entry_price"])
+                                      for p in state["open_positions"]), 2)
+    peak = max(state.get("intraday_peak_equity", state["initial_capital"]), equity)
+    state["intraday_peak_equity"] = peak
+    drawdown = round(100 * (1 - equity / peak), 2)
+    if drawdown > state.get("intraday_max_drawdown_pct", -1):
+        state.update(intraday_max_drawdown_pct=drawdown, intraday_drawdown_at=at)
+
+
+def _review_paper_day(conn, state, day, truth):
+    orders = state.get("pending_orders", [])
+    names = {p["stock_code"]: p.get("stock_name") or p["stock_code"] for p in [*orders, *state["open_positions"]]}
+    bars = _paper_quotes(conn, day, names)
+    missing = sorted(set(names) - set(bars))
+    if missing:
+        state.update(review_status="BLOCKED", blocked_date=day, missing_quotes=missing,
+                     blocked_reason="INCOMPLETE_QUOTE_EVIDENCE")
+        return
+    for p in state["open_positions"]:
+        bar = bars[p["stock_code"]]
+        if (not bar["suspended"] and p.get("latest_price") and p.get("last_mark_date", "") < day
+                and abs(bar["pre_close"] - p["latest_price"]) > .011):
+            state.update(review_status="BLOCKED", blocked_date=day, missing_quotes=[p["stock_code"]],
+                         blocked_reason="UNVERIFIED_CORPORATE_ACTION")
+            return
+    # No order can consume a later sale's cash, capital allocation or freed slot.
+    for order in orders:
+        bar = bars[order["stock_code"]]
+        reason = _paper_buy(state, order, bar, day)
+        if reason:
+            state.setdefault("unfilled_orders", []).insert(0, {
+                **order, "reason": reason, "attempt_at": day + " 09:31:00",
+                "quote": bar["minutes"][0] if bar["minutes"] else None,
+            })
+    state["pending_orders"] = []
+    trend = truth.get("market_trend_20d") or {}
+    bear = (trend.get("status") == "READY" and trend.get("above_ma20") is False
+            and float(trend.get("dist_ma20_pct") or 0) <= -.8)
+    invested_today = bool(state["open_positions"])
+    for pos in state["open_positions"]:
+        _prepare_paper_position(pos, bars[pos["stock_code"]], day)
+    grid = next((bar["minutes"] for bar in bars.values() if not bar["suspended"]), [])
+    for index, (stamp, _, _) in enumerate(grid):
+        if not state["open_positions"]:
+            break
+        state["open_positions"] = [
+            pos for pos in state["open_positions"]
+            if not _paper_position_minute(state, pos, bars[pos["stock_code"]], day, index)
+        ]
+        _mark_minute_drawdown(state, f"{day} {stamp}:00")
+    for pos in state["open_positions"]:
+        _mark_paper_position(pos, bars[pos["stock_code"]], day, bear)
+    equity = round(state["cash"] + sum(p["shares"] * float(p.get("latest_price") or p["entry_price"])
+                                      for p in state["open_positions"]), 2)
+    nav = round(equity / state["initial_capital"], 4)
+    peak = max(state["peak_nav"], nav)
+    dd = round((1 - nav / peak) * 100, 2)
+    frozen = state.get("last_auction_date") == day
+    defense = frozen and not invested_today and not orders
+    point = {
+        "trade_date": day, "nav": nav, "total_equity": equity,
+        "cash_pct": round(100 * state["cash"] / equity, 1) if equity else 0,
+        "open_positions": len(state["open_positions"]), "cash_defense": defense,
+        "eff_pos_cap_pct": state.get("auction_cap_pct") if frozen else None,
+        "market_median_pct": (truth.get("metrics") or {}).get("return_median_pct"),
+        "strategy_version": state["verified_strategy_version"] if frozen else None,
+    }
+    state.update(last_trade_date=day, last_review_date=day, review_status="COMPLETE", blocked_date="", missing_quotes=[], blocked_reason="",
+                 nav=nav, peak_nav=peak, max_drawdown_pct=max(state["max_drawdown_pct"], dd),
+                 cum_return_pct=round(100 * (nav - 1), 2), cash_defense_days=state["cash_defense_days"] + int(defense),
+                 equity_curve=[*state["equity_curve"], point][-90:])
+
+
+def _catch_up_paper_days(conn, state, before):
+    """Recover missing sessions in sequence. Never manufacture missed opening decisions."""
+    pending = state.get("pending_orders") or []
+    start = state.get("blocked_date") or (pending[0]["signal_at"][:10] if pending else "")
+    if not start and state["open_positions"] and state.get("last_review_date"):
+        start = (date.fromisoformat(state["last_review_date"]) + timedelta(days=1)).isoformat()
+    if not start or start >= before:
+        return
+    sessions = {str(d)[:10] for d in conn.execute(text("""
+        SELECT /*+ MAX_EXECUTION_TIME(3000) */ trade_date FROM si_trade_calendar
+         WHERE trade_status=1 AND trade_date>=:start AND trade_date<:end ORDER BY trade_date LIMIT 9
+    """), {"start": start, "end": before}).scalars()}
+    if pending or state.get("blocked_date"):
+        sessions.add(start)
+    for index, day in enumerate(sorted(sessions)):
+        if index == 8:
+            state.update(review_status="BLOCKED", blocked_date=day, blocked_reason="CATCHUP_LIMIT")
+            return
+        previous_truth = state.get("blocked_truth", {}) if day == state.get("blocked_date") else {}
+        _review_paper_day(conn, state, day, previous_truth)
+        if state.get("blocked_date"):
+            return
+        state.pop("blocked_truth", None)
+        if not state["open_positions"]:
+            return
+
+
 def sync_unified_paper_ledger(
-    engine,
-    *,
-    market_truth: dict[str, Any],
-    action_pool: dict[str, Any],
-    effective_caps: dict[str, Any],
+    engine, *, market_truth: dict[str, Any], action_pool: dict[str, Any], effective_caps: dict[str, Any],
     mode: str = "review",
 ) -> dict[str, Any]:
-    """Automatically run unified 4-lane paper trading loop (SIMULATION_ONLY, zero real orders).
-
-    1. ``mode == "review"`` (18:15 post-close): marks open paper positions against real
-       ``sm_stock_kline`` on ``trade_date`` and settles hard-stop / take-profit / max-hold-day exits
-       with 0.15% round-trip friction. NEVER opens next-day positions prematurely.
-    2. ``mode == "auction"`` (09:26 next-morning auction): opens new paper positions from the
-       final pool (including 08:30 premarket additions) ONLY for ``EXECUTABLE`` green-light targets
-       at live/auction prices, respecting ``effective_position_cap_pct`` and elastic/steady mix.
-    """
+    """Freeze before the open. Settle from full minute evidence after close. No broker orders."""
     from server.engine.gj_live_broker import _kv_get, _kv_set
-    from server.engine.market_truth import resolve_style_bucket
+    from server.engine.causal_replay import ACCOUNT
 
-    td = str(market_truth.get("trade_date") or action_pool.get("trade_date") or "")[:10]
-    if not td:
-        return _summarize_unified_paper_state(_default_unified_paper_state())
-    exec_td = (
-        str(action_pool.get("execution_date") or market_truth.get("applicable_trade_date") or td)[:10]
-        if mode == "auction"
-        else td
-    )
-
-    now_str = _now_shanghai_str()
-    eff_pos_cap = max(0, min(100, int(effective_caps.get("effective_position_cap_pct") or 0)))
-    eff_single_cap = max(0.0, min(100.0, float(effective_caps.get("effective_single_cap_pct") or 0)))
-    cap_binding_src = str(effective_caps.get("binding_source") or "").strip()
-    no_trade = bool((market_truth.get("no_trade_gate") or {}).get("no_trade"))
-    med_pct = float((market_truth.get("metrics") or {}).get("return_median_pct") or 0.0)
-    candidates = list(action_pool.get("flat_items") or [])
-
+    if mode not in {"review", "auction"}:
+        raise ValueError("invalid paper ledger mode")
+    signal_day = str(market_truth.get("trade_date") or action_pool.get("trade_date") or "")[:10]
+    day = (str(action_pool.get("execution_date") or market_truth.get("applicable_trade_date") or "")[:10]
+           if mode == "auction" else signal_day)
     with engine.begin() as conn:
         raw = _kv_get(conn, KEY_UNIFIED_PAPER_LEDGER, None, for_update=True)
-        state = dict(raw) if isinstance(raw, dict) else _default_unified_paper_state()
-        # Reject out-of-order historical review replays so D-1 never overwrites D's curve or positions.
-        prev_review_td = str(state.get("last_review_date") or "")[:10]
-        if mode == "review" and prev_review_td and td < prev_review_td:
+        state = _causal_paper_state(raw)
+        now = _now_shanghai_str()
+        if (not day or day <= state.get("last_review_date", "") or day < state.get("last_auction_date", "")
+                or day < (state.get("blocked_date") or "") or day < (state.get("last_trade_date") or "")
+                or day > now[:10] or (mode == "review" and now < day + " 15:00:00")):
             return _summarize_unified_paper_state(state)
-        init_cap = float(state.get("initial_capital") or UNIFIED_PAPER_INITIAL_CASH)
-        cash = float(state.get("cash") if state.get("cash") is not None else init_cap)
-        open_positions: list[dict[str, Any]] = [dict(p) for p in (state.get("open_positions") or [])]
-        closed_trades: list[dict[str, Any]] = [dict(t) for t in (state.get("closed_trades") or [])]
-        equity_curve: list[dict[str, Any]] = [dict(e) for e in (state.get("equity_curve") or [])]
-
-        from server.engine.verified_strategy import (
-            ETF_TREND_BUDGET_YUAN,
-            MAX_PER_INDUSTRY,
-            S4_BREAKEVEN_BUFFER_PCT,
-            S4_CLIMAX_HIGH_PCT,
-            S4_CLIMAX_PULLBACK_PCT,
-            S4_CLIMAX_VOL_RATIO,
-            S4_INDIVISIBLE_LOT_BE_PCT,
-            S4_MAX_HOLD_DAYS,
-            S4_PARTIAL_TP_PCT,
-            S4_TIME_CUT_HOLD_DAY,
-            S4_TIME_CUT_MIN_GAIN_PCT,
-            S4_TRAIL_DD1_PCT,
-            S4_TRAIL_DD2_PCT,
-            S4_WIDE_TRAIL_PEAK_PCT,
-            TAMED_LEADER_MAX_HOLD_DAYS,
-            TAMED_LEADER_MAX_WEIGHT_PCT,
-            TAMED_LEADER_QUICK_TP_PCT,
-            VERIFIED_STRATEGY_VERSION,
-            WALLETS,
-        )
-
-        is_verified_pool = bool(
-            action_pool.get("verified_strategy_version")
-            or any(isinstance(it.get("verified_plan"), Mapping) or it.get("wallet") in WALLETS for it in candidates)
-        )
-        if is_verified_pool:
-            vdec = action_pool.get("decision") if isinstance(action_pool.get("decision"), Mapping) else {}
-            if vdec:
-                no_trade = str(vdec.get("status") or "").upper() != "TRADE"
-            elif "no_trade" in action_pool:
-                no_trade = bool(action_pool.get("no_trade"))
+        if mode == "auction":
+            confirmed = str(action_pool.get("auction_confirmed_at") or now)
+            if (not day + " 09:25:00" <= confirmed <= now < day + " 09:30:00" or not signal_day
+                    or date.fromisoformat(day).weekday() >= 5
+                    or (action_pool.get("trade_date") and str(action_pool["trade_date"])[:10] != signal_day)
+                    or (market_truth.get("applicable_trade_date") and str(market_truth["applicable_trade_date"])[:10] != day)
+                    or signal_day >= day or state.get("last_auction_date") == day
+                    or action_pool.get("verified_strategy_version") not in (None, "", state["verified_strategy_version"])):
+                return _summarize_unified_paper_state(state)
+        _catch_up_paper_days(conn, state, day)
+        if not state.get("blocked_date") or (state["blocked_date"] == day and mode == "review"):
+            if mode == "auction":
+                now = _now_shanghai_str()
+                if now < day + " 09:30:00":
+                    state.update(pending_orders=_freeze_paper_buys(state, action_pool, market_truth, effective_caps, now),
+                                 last_auction_date=day, auction_frozen_at=now, last_trade_date=day,
+                                 auction_cap_pct=effective_caps.get("effective_position_cap_pct"), review_status="NOT_STARTED")
             else:
-                no_trade = not bool(candidates)
-            if cap_binding_src not in {"", "action_policy"} and eff_pos_cap <= 0:
-                no_trade = True
-        legacy_archived_positions: list[dict[str, Any]] = list(state.get("legacy_archived_positions") or [])
-        legacy_pre_verified_snapshot = state.get("legacy_pre_verified_snapshot")
-        migrated_version = False
-        if is_verified_pool:
-            prev_ver = str(state.get("verified_strategy_version") or "")
-            legacy_open = [
-                p for p in open_positions
-                if p.get("verified_strategy_version") != VERIFIED_STRATEGY_VERSION
-            ]
-            verified_open = [
-                p for p in open_positions
-                if p.get("verified_strategy_version") == VERIFIED_STRATEGY_VERSION
-            ]
-            version_switched = bool(prev_ver and prev_ver != VERIFIED_STRATEGY_VERSION)
-            if legacy_open or (version_switched and not verified_open):
-                migrated_version = True
-                legacy_pre_verified_snapshot = {
-                    "archived_at": now_str,
-                    "previous_version": prev_ver or "legacy",
-                    "reason": f"策略升级至 {VERIFIED_STRATEGY_VERSION}，旧模拟仓可逆归档，新策略独立从5万初始资金起算",
-                    "initial_capital": round(init_cap, 2),
-                    "nav": float(state.get("nav") or 1.0),
-                    "cash": round(cash, 2),
-                    "closed_trades_count": len(closed_trades),
-                    "closed_trades": list(closed_trades[:120]),
-                }
-                for lp in legacy_open:
-                    legacy_archived_positions.append({
-                        **lp,
-                        "archived_at": now_str,
-                        "archive_reason": f"策略升级至 {VERIFIED_STRATEGY_VERSION}，旧策略模拟仓归档留存",
-                    })
-                open_positions = verified_open
-                if not verified_open:
-                    init_cap = UNIFIED_PAPER_INITIAL_CASH
-                    cash = init_cap
-                    closed_trades = [t for t in closed_trades if t.get("verified_strategy_version") == VERIFIED_STRATEGY_VERSION]
-                    state["peak_nav"] = 1.0
-                    state["max_drawdown_pct"] = 0.0
-                    state["cash_defense_days"] = 0
-
-        # Step 1: Mark-to-market & exit settlement using real sm_stock_kline bars (with MA5/MA20 & vol_ratio for washout vs dump)
-        held_codes = sorted({str(p.get("stock_code") or "").zfill(6) for p in open_positions if p.get("stock_code")})
-        bars_today: dict[str, dict[str, float]] = {}
-        mt20_state = market_truth.get("market_trend_20d") or {}
-        mkt_bear_break = bool(
-            mt20_state.get("status") == "READY"
-            and mt20_state.get("above_ma20") is False
-            and float(mt20_state.get("dist_ma20_pct") or 0.0) <= -0.8
-        )
-        if held_codes and mode == "review":
-            ph = ",".join(f":pc{i}" for i in range(len(held_codes)))
-            s_hist = (datetime.strptime(td, "%Y-%m-%d").date() - timedelta(days=40)).isoformat()
-            from server.common.scheduler_tasks import table_columns as _tbl_cols
-            kline_cols = _tbl_cols(engine, "sm_stock_kline")
-            qs_sel = ", quality_status" if "quality_status" in kline_cols else ""
-            rows = conn.execute(
-                text(
-                    f"SELECT stock_code, trade_date, open, high, low, close, volume, change_pct{qs_sel} "
-                    f"FROM sm_stock_kline "
-                    f"WHERE k_type = 1 AND adjust_type = 0 AND trade_date BETWEEN :s AND :d AND stock_code IN ({ph}) "
-                    f"ORDER BY stock_code, trade_date ASC"
-                ),
-                {"s": s_hist, "d": td, **{f"pc{i}": c for i, c in enumerate(held_codes)}},
-            ).mappings().all()
-            hist_by_code: dict[str, list[dict[str, Any]]] = {}
-            for r in rows:
-                c_key = str(r["stock_code"]).zfill(6)
-                hist_by_code.setdefault(c_key, []).append(dict(r))
-            for c_key, seq in hist_by_code.items():
-                td_bars = [x for x in seq if str(x.get("trade_date") or "")[:10] == td]
-                if not td_bars:
-                    continue
-                cur_b = td_bars[-1]
-                closes = [float(x["close"] or 0.0) for x in seq if float(x["close"] or 0.0) > 0]
-                vols = [float(x["volume"] or 0.0) for x in seq]
-                ma5_v = sum(closes[-5:]) / 5.0 if len(closes) >= 5 else 0.0
-                ma10_v = sum(closes[-10:]) / 10.0 if len(closes) >= 10 else 0.0
-                ma20_v = sum(closes[-20:]) / 20.0 if len(closes) >= 20 else 0.0
-                prev_vols = [v for v in vols[:-1][-5:] if v > 0]
-                cur_vol = float(cur_b.get("volume") or 0.0)
-                vol_ratio = (cur_vol / (sum(prev_vols) / len(prev_vols))) if (cur_vol > 0 and prev_vols) else 1.0
-                chg_v = float(cur_b.get("change_pct") or 0.0)
-                bars_today[c_key] = {
-                    "open": float(cur_b["open"] or cur_b["close"] or 0.0),
-                    "high": float(cur_b["high"] or cur_b["close"] or 0.0),
-                    "low": float(cur_b["low"] or cur_b["close"] or 0.0),
-                    "close": float(cur_b["close"] or 0.0),
-                    "volume": cur_vol,
-                    "quality_status": str(cur_b.get("quality_status") or "").upper(),
-                    "change_pct": chg_v,
-                    "ma5": ma5_v,
-                    "ma10": ma10_v,
-                    "ma20": ma20_v,
-                    "vol_ratio": vol_ratio,
-                }
-
-        remaining_open: list[dict[str, Any]] = []
-
-        for pos in open_positions:
-            code = str(pos.get("stock_code") or "").zfill(6)
-            entry_date = str(pos.get("entry_date") or "")[:10]
-            last_mark = str(pos.get("last_mark_date") or entry_date)[:10]
-            entry_px = float(pos.get("entry_price") or 0.0)
-            is_verified_pos = bool(pos.get("verified_strategy_version") or pos.get("wallet") in WALLETS)
-            w_key = str(pos.get("wallet") or "main")
-            def_stop_ratio = float((WALLETS.get(w_key) or {}).get("stop_ratio") or 0.95) if is_verified_pos else 0.94
-            stop_px = float(pos.get("hard_stop") or pos.get("stop_price") or (round(entry_px * def_stop_ratio, 4) if entry_px > 0 else 0.0))
-            if stop_px > 0:
-                pos["hard_stop"] = round(stop_px, 4)
-                pos["stop_price"] = round(stop_px, 4)
-            bar = bars_today.get(code)
-            if not bar or bar["close"] <= 0:
-                remaining_open.append(pos)
-                continue
-            if entry_date > td or (last_mark and td < last_mark):
-                remaining_open.append(pos)
-                continue
-
-            shares = int(pos.get("shares") or 0)
-            cls_pnl = ((bar["close"] / entry_px) - 1.0) * 100.0 if entry_px > 0 else 0.0
-            if is_verified_pos:
-                # Plan B dual-profile verified exit:
-                #  - au_quick (tamed_leader): -8%/-11% stop, sealed ZT lock, intraday +4.5% QUICK_TP, Day 3 close exit.
-                #  - asymmetric_split (S4): -5% hard stop, sealed ZT lock, +7.5% sell-half + BE, Day 3 <+2% cut, MA5->MA10.
-                is_au_quick = (
-                    str(pos.get("exit_profile") or "") == "au_quick"
-                    or str(pos.get("strategy_key") or "") == "tamed_leader"
-                )
-                half_fee = UNIFIED_PAPER_FRICTION_PCT / 2.0 / 100.0
-                init_shares = int(pos.get("initial_shares") or shares)
-                init_cost = float(
-                    pos.get("initial_cost_amount")
-                    or pos.get("cost_amount")
-                    or (init_shares * entry_px * (1.0 + half_fee))
-                )
-                realized_proc = float(pos.get("realized_proceeds_yuan") or 0.0)
-                partial_taken = bool(pos.get("partial_taken"))
-                prev_peak_px = float(pos.get("peak_price") or entry_px or bar["close"])
-                hi_v = float(bar.get("high") or bar["close"])
-                lo_v = float(bar.get("low") or bar["close"])
-                op_v = float(bar.get("open") or bar["close"])
-                cl_v = float(bar["close"])
-                if entry_date == td:
-                    peak_px = max(prev_peak_px, hi_v)
-                    peak_pnl = ((peak_px / entry_px - 1.0) * 100.0) if entry_px > 0 else 0.0
-                    pos["latest_price"] = round(cl_v, 4)
-                    pos["last_mark_date"] = td
-                    pos["holding_days"] = 1
-                    pos["peak_price"] = round(peak_px, 4)
-                    pos["peak_pnl_pct"] = round(peak_pnl, 2)
-                    pos["unrealized_pnl_pct"] = round(cls_pnl, 2)
-                    if is_au_quick:
-                        pos["last_diagnosis"] = f"驯化龙头第1天(T+1锁仓) · 硬止损 {stop_px:.2f} · 次日冲+{TAMED_LEADER_QUICK_TP_PCT:.1f}%落袋/封板锁仓"
-                    else:
-                        pos["last_diagnosis"] = f"买入第1天(T+1锁仓) · 硬止损 {stop_px:.2f} (-5%) · 达+7.5%卖一半提保本"
-                    remaining_open.append(pos)
-                    continue
-                hold_days = max(2, int(pos.get("holding_days") or 1) + (1 if last_mark < td else 0))
-                is_suspended = (bar.get("volume", 1.0) <= 0) or (bar.get("quality_status") == "SUSPENDED")
-                board_limit = 19.5 if code.startswith(("30", "68")) else (29.5 if code.startswith(("8", "4", "92")) else 9.5)
-                is_limit_down_locked = (
-                    bar.get("high", 0.0) > 0
-                    and abs(bar.get("high", 0.0) - bar.get("low", 0.0)) < 1e-6
-                    and bar.get("change_pct", 0.0) <= -board_limit
-                )
-                is_limit_up_sealed = (
-                    bar.get("high", 0.0) > 0
-                    and abs(bar.get("close", 0.0) - bar.get("high", 0.0)) < 1e-6
-                    and bar.get("change_pct", 0.0) >= board_limit
-                )
-                ma5_v = float(bar.get("ma5") or 0.0)
-                ma10_v = float(bar.get("ma10") or 0.0)
-                vr_v = float(bar.get("vol_ratio") or 1.0)
-                pullback_from_hi = ((cl_v / hi_v - 1.0) * 100.0) if hi_v > 0 else 0.0
-                peak_px = max(prev_peak_px, hi_v)
-                peak_pnl = ((peak_px / entry_px - 1.0) * 100.0) if entry_px > 0 else 0.0
-
-                exit_reason = ""
-                exit_px = cl_v
-                if not is_suspended and not is_limit_down_locked:
-                    # 1. Conservative hard/breakeven stop check before upside actions
-                    if stop_px > 0 and (lo_v <= stop_px or cl_v <= stop_px):
-                        exit_reason = "BE_STOP" if (partial_taken and entry_px > 0 and stop_px >= entry_px) else "HARD_STOP"
-                        exit_px = min(op_v, stop_px) if (lo_v <= stop_px and op_v > 0) else cl_v
-                    elif is_limit_up_sealed:
-                        exit_reason = ""  # Sealed limit-up: lock & ride main wave!
-                    elif is_au_quick:
-                        # Tamed Leader au_quick exit: intraday +4.5% quick TP or Day 3 (T+3) close time exit
-                        qtp_px = round(entry_px * (1.0 + TAMED_LEADER_QUICK_TP_PCT / 100.0), 4) if entry_px > 0 else 0.0
-                        if qtp_px > 0 and hi_v >= qtp_px:
-                            exit_reason = "QUICK_TP"
-                            exit_px = max(op_v, qtp_px) if op_v > 0 else qtp_px
-                        elif hold_days >= TAMED_LEADER_MAX_HOLD_DAYS:
-                            exit_reason = "QUICK_TIME_EXIT"
-                            exit_px = cl_v
-                    else:
-                        # 2. Climax blowoff (high >= +7%, pullback <= -4.5%, vol >= 1.8x)
-                        is_climax = (
-                            entry_px > 0
-                            and hi_v >= entry_px * (1.0 + S4_CLIMAX_HIGH_PCT / 100.0)
-                            and pullback_from_hi <= S4_CLIMAX_PULLBACK_PCT
-                            and vr_v >= S4_CLIMAX_VOL_RATIO
-                        )
-                        if is_climax:
-                            if not partial_taken and shares >= 200 and cl_v >= op_v:
-                                sell_sh = (shares // 200) * 100
-                                part_proc = round(sell_sh * cl_v * (1.0 - half_fee), 2)
-                                cash = round(cash + part_proc, 2)
-                                realized_proc = round(realized_proc + part_proc, 2)
-                                shares -= sell_sh
-                                partial_taken = True
-                                stop_px = max(stop_px, round(entry_px * (1.0 + S4_BREAKEVEN_BUFFER_PCT / 100.0), 4))
-                                pos["shares"] = shares
-                                pos["realized_proceeds_yuan"] = realized_proc
-                                pos["partial_taken"] = True
-                                pos["partial_exit_date"] = td
-                                pos["partial_exit_price"] = round(cl_v, 4)
-                                pos["hard_stop"] = round(stop_px, 4)
-                                pos["stop_price"] = round(stop_px, 4)
-                            else:
-                                exit_reason = "CLIMAX_TAKE_PROFIT"
-                                exit_px = cl_v
-
-                        # 3. First-tier +7.5% partial take-profit + breakeven stop promotion
-                        if (
-                            not exit_reason
-                            and not partial_taken
-                            and entry_px > 0
-                            and hi_v >= entry_px * (1.0 + S4_PARTIAL_TP_PCT / 100.0)
-                        ):
-                            tp_px = round(entry_px * (1.0 + S4_PARTIAL_TP_PCT / 100.0), 4)
-                            fill_tp = max(op_v, tp_px) if op_v > 0 else tp_px
-                            if shares >= 200:
-                                sell_sh = (shares // 200) * 100
-                                part_proc = round(sell_sh * fill_tp * (1.0 - half_fee), 2)
-                                cash = round(cash + part_proc, 2)
-                                realized_proc = round(realized_proc + part_proc, 2)
-                                shares -= sell_sh
-                                partial_taken = True
-                                stop_px = max(stop_px, round(entry_px * (1.0 + S4_BREAKEVEN_BUFFER_PCT / 100.0), 4))
-                                pos["shares"] = shares
-                                pos["realized_proceeds_yuan"] = realized_proc
-                                pos["partial_taken"] = True
-                                pos["partial_exit_date"] = td
-                                pos["partial_exit_price"] = round(fill_tp, 4)
-                                pos["hard_stop"] = round(stop_px, 4)
-                                pos["stop_price"] = round(stop_px, 4)
-                            else:
-                                # Indivisible 100-share lot: hold full lot and tighten stop above entry (+1.0%)
-                                partial_taken = True
-                                stop_px = max(stop_px, round(entry_px * (1.0 + S4_INDIVISIBLE_LOT_BE_PCT / 100.0), 4))
-                                pos["partial_taken"] = True
-                                pos["hard_stop"] = round(stop_px, 4)
-                                pos["stop_price"] = round(stop_px, 4)
-
-                        # 4. Day-3 dead-money time cut & Day 3+ uncapped MA5 -> MA10 trailing runner
-                        if not exit_reason:
-                            if hold_days == S4_TIME_CUT_HOLD_DAY and not partial_taken and cls_pnl < S4_TIME_CUT_MIN_GAIN_PCT:
-                                exit_reason = "TIME_CUT"
-                                exit_px = cl_v
-                            elif hold_days >= S4_TIME_CUT_HOLD_DAY:
-                                if peak_pnl >= S4_WIDE_TRAIL_PEAK_PCT:
-                                    wide_dd_px = peak_px * (1.0 - S4_TRAIL_DD2_PCT / 100.0)
-                                    if (ma10_v > 0 and cl_v < ma10_v) or cl_v < wide_dd_px:
-                                        exit_reason = "WIDE_TRAIL_TP"
-                                        exit_px = cl_v
-                                else:
-                                    trail_dd_px = peak_px * (1.0 - S4_TRAIL_DD1_PCT / 100.0)
-                                    if (ma5_v > 0 and cl_v < ma5_v) or cl_v < trail_dd_px:
-                                        exit_reason = "MA5_TRAIL_EXIT"
-                                        exit_px = cl_v
-                        if not exit_reason and hold_days >= S4_MAX_HOLD_DAYS:
-                            exit_reason = "MAX_HOLD_EXIT"
-                            exit_px = cl_v
-
-                if exit_reason:
-                    final_proc = round(shares * exit_px * (1.0 - half_fee), 2)
-                    cash = round(cash + final_proc, 2)
-                    total_proc = round(realized_proc + final_proc, 2)
-                    pnl_yuan = round(total_proc - init_cost, 2)
-                    net_ret_pct = round((total_proc / init_cost - 1.0) * 100.0, 2) if init_cost > 0 else 0.0
-                    closed_trades.insert(
-                        0,
-                        {
-                            "stock_code": code,
-                            "stock_name": str(pos.get("stock_name") or code),
-                            "lane": str(pos.get("lane") or "short_term"),
-                            "lane_name": str(pos.get("strategy_label") or pos.get("lane_name") or "S4小亏大赚主仓"),
-                            "wallet": w_key,
-                            "strategy_key": str(pos.get("strategy_key") or ""),
-                            "verified_strategy_version": str(pos.get("verified_strategy_version") or VERIFIED_STRATEGY_VERSION),
-                            "entry_date": entry_date,
-                            "exit_date": td,
-                            "entry_price": round(entry_px, 4),
-                            "exit_price": round(exit_px, 4),
-                            "shares": init_shares,
-                            "exit_shares": shares,
-                            "partial_taken": partial_taken,
-                            "holding_days": hold_days,
-                            "exit_reason": exit_reason,
-                            "net_ret_pct": net_ret_pct,
-                            "pnl_yuan": pnl_yuan,
-                        },
-                    )
-                    continue
-                pos["latest_price"] = round(cl_v, 4)
-                pos["last_mark_date"] = td
-                pos["holding_days"] = hold_days
-                pos["unrealized_pnl_pct"] = round(cls_pnl, 2)
-                pos["peak_price"] = round(peak_px, 4)
-                pos["peak_pnl_pct"] = round(peak_pnl, 2)
-                if is_suspended:
-                    pos["last_diagnosis"] = "今日停牌无法成交卖出 · 顺延至复牌日"
-                elif is_limit_down_locked:
-                    pos["last_diagnosis"] = "今日一字跌停无法卖出 · 顺延至次日"
-                elif is_limit_up_sealed:
-                    pos["last_diagnosis"] = f"涨停封板锁仓({cls_pnl:+.1f}%) · 绝不卖飞，次日看承接"
-                elif is_au_quick:
-                    pos["last_diagnosis"] = f"驯化龙头持仓({cls_pnl:+.1f}%) · 硬止损 {stop_px:.2f} · 冲+{TAMED_LEADER_QUICK_TP_PCT:.1f}%落袋/T+3收盘清(第{hold_days}天)"
-                elif partial_taken:
-                    trail_tag = f"10日线({ma10_v:.2f})" if peak_pnl >= S4_WIDE_TRAIL_PEAK_PCT else f"5日线({ma5_v:.2f})"
-                    pos["last_diagnosis"] = f"已半仓锁利(+7.5%) · 止损已提保本({stop_px:.2f}) · 余仓沿{trail_tag}拿主升(第{hold_days}天)"
+                _review_paper_day(conn, state, day, market_truth)
+                if state.get("blocked_date"):
+                    state["blocked_truth"] = {"market_trend_20d": market_truth.get("market_trend_20d"),
+                                              "metrics": market_truth.get("metrics")}
                 else:
-                    pos["last_diagnosis"] = f"趋势持仓({cls_pnl:+.1f}%) · 硬止损 {stop_px:.2f} · 达+7.5%先卖一半提保本(第{hold_days}天)"
-                remaining_open.append(pos)
-                continue
-
-            if entry_date >= td:
-                remaining_open.append(pos)
-                continue
-
-            tp_px = float(pos.get("take_profit_1") or 0.0)
-            lane = str(pos.get("lane") or "swing")
-            max_days = 5 if lane in {"short_term", "mainline"} else 15
-            hold_days = int(pos.get("holding_days") or 0) + (1 if last_mark < td else 0)
-            ma5_v = float(bar.get("ma5") or 0.0)
-            ma20_v = float(bar.get("ma20") or 0.0)
-            vol_ratio = float(bar.get("vol_ratio") or 1.0)
-            chg_v = float(bar.get("change_pct") or 0.0)
-            hi_pnl = ((bar["high"] / entry_px) - 1.0) * 100.0 if entry_px > 0 else 0.0
-            peak_pnl = max(float(pos.get("peak_pnl_pct") or 0.0), hi_pnl)
-            pos["peak_pnl_pct"] = round(peak_pnl, 2)
-
-            if entry_px > 0:
-                if peak_pnl >= 14.0:
-                    trail_px = max(ma5_v, entry_px * 1.07) if ma5_v > 0 else entry_px * 1.07
-                    stop_px = max(stop_px, round(trail_px, 4))
-                elif peak_pnl >= 8.0:
-                    stop_px = max(stop_px, round(entry_px * 1.01, 4))
-                pos["hard_stop"] = round(stop_px, 4)
-                pos["stop_price"] = round(stop_px, 4)
-
-            exit_px: float | None = None
-            exit_reason = ""
-            if stop_px > 0 and bar["low"] <= stop_px:
-                exit_px = min(bar["open"], stop_px) if bar["open"] > 0 else stop_px
-                exit_reason = "TRAILING_PROFIT" if (entry_px > 0 and stop_px > entry_px) else "STOP_LOSS"
-            elif tp_px > 0 and bar["high"] >= tp_px:
-                exit_px = max(bar["open"], tp_px) if bar["open"] > 0 else tp_px
-                exit_reason = "TAKE_PROFIT"
-            elif vol_ratio >= 1.60 and chg_v <= -3.5 and cls_pnl < 0:
-                exit_px = bar["close"]
-                exit_reason = "HEAVY_VOL_DUMP"
-            elif ma20_v > 0 and bar["close"] < ma20_v * 0.99:
-                exit_px = bar["close"]
-                exit_reason = "BREAK_MA20"
-            elif mkt_bear_break and cls_pnl < 2.0:
-                exit_px = bar["close"]
-                exit_reason = "MKT_BEAR_DEFENSE"
-            elif lane in {"short_term", "mainline"} and hold_days >= 2 and cls_pnl < 0:
-                exit_px = bar["close"]
-                exit_reason = "SHORT_WEAK_EXIT"
-            elif lane in {"swing", "main_wave"} and hold_days >= 8 and cls_pnl <= 0.5:
-                exit_px = bar["close"]
-                exit_reason = "STAGNANT_ROTATE"
-            elif hold_days >= max_days:
-                exit_px = bar["close"]
-                exit_reason = "TIME_EXIT"
-
-            if exit_px is not None and exit_px > 0 and entry_px > 0 and shares > 0:
-                gross_ret_pct = (exit_px / entry_px - 1.0) * 100.0
-                net_ret_pct = round(gross_ret_pct - UNIFIED_PAPER_FRICTION_PCT, 2)
-                proceeds = round(shares * exit_px * (1.0 - UNIFIED_PAPER_FRICTION_PCT / 100.0), 2)
-                pnl_yuan = round(proceeds - float(pos.get("cost_amount") or shares * entry_px), 2)
-                cash = round(cash + proceeds, 2)
-                closed_trades.insert(
-                    0,
-                    {
-                        "stock_code": code,
-                        "stock_name": str(pos.get("stock_name") or code),
-                        "lane": lane,
-                        "lane_name": str(pos.get("lane_name") or lane),
-                        "entry_date": entry_date,
-                        "exit_date": td,
-                        "entry_price": round(entry_px, 4),
-                        "exit_price": round(exit_px, 4),
-                        "shares": shares,
-                        "holding_days": hold_days,
-                        "exit_reason": exit_reason,
-                        "net_ret_pct": net_ret_pct,
-                        "pnl_yuan": pnl_yuan,
-                    },
-                )
-            else:
-                pos["latest_price"] = round(bar["close"], 4)
-                pos["last_mark_date"] = td
-                pos["holding_days"] = hold_days
-                pos["unrealized_pnl_pct"] = round(cls_pnl, 2)
-                if chg_v < 0 and vol_ratio < 1.10 and (ma20_v == 0 or bar["close"] >= ma20_v * 0.99):
-                    pos["last_diagnosis"] = f"缩量洗盘未破位(量比{vol_ratio:.2f}x)·继续持有"
-                else:
-                    pos["last_diagnosis"] = "趋势完好·按动态止损跟踪"
-                remaining_open.append(pos)
-
-        open_positions = remaining_open
-
-        # Step 2: Auto paper entry — STRICTLY 09:26 auction window only (18:15 review only does MTM/exits)
-        total_eq_now = cash + sum(
-            float(p.get("shares") or 0) * float(p.get("latest_price") or p.get("entry_price") or 0.0)
-            for p in open_positions
-        )
-        max_invested_yuan = total_eq_now * (eff_pos_cap / 100.0)
-        cur_invested_yuan = sum(
-            float(p.get("shares") or 0) * float(p.get("latest_price") or p.get("entry_price") or 0.0)
-            for p in open_positions
-        )
-        held_set = {str(p.get("stock_code") or "").zfill(6) for p in open_positions}
-        opened_today = any(str(p.get("entry_date") or "")[:10] == exec_td for p in open_positions)
-        opened_count = 0
-
-        if mode == "auction" and candidates and not opened_today:
-            if is_verified_pool:
-                # Unified adaptive stock wallet execution (main 70%/4 slots);
-                # apply global eff_pos_cap ONLY when an external risk brake (cool-off/ext_gate) binds.
-                half_fee = UNIFIED_PAPER_FRICTION_PCT / 2.0 / 100.0
-                ext_brake_active = cap_binding_src not in {"", "action_policy"}
-                for w_key, w_meta in WALLETS.items():
-                    if no_trade or (ext_brake_active and eff_pos_cap <= 0):
-                        break
-                    w_cap_yuan = total_eq_now * (float(w_meta["cap_pct"]) / 100.0)
-                    w_slots = int(w_meta["slots"])
-                    w_open = [p for p in open_positions if p.get("wallet") == w_key]
-                    w_used_yuan = sum(
-                        float(p.get("shares") or 0) * float(p.get("latest_price") or p.get("entry_price") or 0.0)
-                        for p in w_open
-                    )
-                    w_cnt = len(w_open)
-                    w_ind_used: dict[str, int] = {}
-                    for p in w_open:
-                        ind_p = str(p.get("industry") or "")
-                        if ind_p:
-                            w_ind_used[ind_p] = w_ind_used.get(ind_p, 0) + 1
-                    w_cands = [
-                        it for it in candidates
-                        if str((it.get("verified_plan") or {}).get("wallet") or it.get("wallet") or "") == w_key
-                        and str(it.get("auction_status") or "").upper() == "EXECUTABLE"
-                    ]
-                    # Plan B priority: S4 tracks (icepoint/domestic_mainline/resonance) always fill first;
-                    # tamed_leader fills AT MOST 1 slot ONLY if total open slots < 2.
-                    w_cands.sort(key=lambda x: (1 if str((x.get("verified_plan") or {}).get("strategy_key") or x.get("strategy_key") or "") == "tamed_leader" else 0))
-                    tl_open_cnt = sum(
-                        1 for p in w_open
-                        if str(p.get("strategy_key") or "") == "tamed_leader" or str(p.get("exit_profile") or "") == "au_quick"
-                    )
-                    default_slot_weight_pct = float(w_meta["cap_pct"]) / max(1, w_slots)
-                    for it in w_cands:
-                        if w_cnt >= w_slots:
-                            break
-                        vp = dict(it.get("verified_plan") or {})
-                        strat_k = str(vp.get("strategy_key") or it.get("strategy_key") or "")
-                        is_tl = strat_k == "tamed_leader" or str(vp.get("exit_profile") or "") == "au_quick"
-                        if is_tl and tl_open_cnt >= 1:
-                            continue
-                        code = str(it.get("stock_code") or "").zfill(6)
-                        ind = str(it.get("industry") or "")
-                        if not code or code in held_set:
-                            continue
-                        if ind and w_ind_used.get(ind, 0) >= MAX_PER_INDUSTRY:
-                            continue
-                        px = float(it.get("auction_open") or it.get("live_price") or 0.0)
-                        if px <= 0:
-                            continue
-                        item_weight_pct = float(
-                            vp.get("max_slot_weight_pct")
-                            or vp.get("slot_weight_pct")
-                            or vp.get("weight_pct")
-                            or (TAMED_LEADER_MAX_WEIGHT_PCT if is_tl else default_slot_weight_pct)
-                        )
-                        slot_budget = total_eq_now * (item_weight_pct / 100.0)
-                        avail_w = min(cash / (1.0 + half_fee), max(0.0, w_cap_yuan - w_used_yuan))
-                        if ext_brake_active:
-                            avail_total = max(0.0, max_invested_yuan - cur_invested_yuan)
-                            avail_w = min(avail_w, avail_total)
-                        target_alloc = min(avail_w, slot_budget)
-                        lots = int(target_alloc // (px * 100.0))
-                        if lots <= 0:
-                            continue
-                        shares = lots * 100
-                        gross_cost = round(shares * px, 2)
-                        cost_with_fee = round(gross_cost * (1.0 + half_fee), 2)
-                        if cost_with_fee > cash:
-                            continue
-                        stop_ratio_i = float(vp.get("stop_ratio") or float(w_meta["stop_ratio"]))
-                        stop_px = round(px * stop_ratio_i, 4)
-                        tp_pct_i = TAMED_LEADER_QUICK_TP_PCT if is_tl else S4_PARTIAL_TP_PCT
-                        cash = round(cash - cost_with_fee, 2)
-                        w_used_yuan += gross_cost
-                        cur_invested_yuan += gross_cost
-                        w_cnt += 1
-                        if is_tl:
-                            tl_open_cnt += 1
-                        if ind:
-                            w_ind_used[ind] = w_ind_used.get(ind, 0) + 1
-                        held_set.add(code)
-                        open_positions.append({
-                            "stock_code": code,
-                            "stock_name": str(it.get("stock_name") or code),
-                            "industry": ind,
-                            "lane": str(it.get("lane") or "short_term"),
-                            "lane_name": str(vp.get("strategy_label") or it.get("strategy_label") or w_meta["label"]),
-                            "wallet": w_key,
-                            "wallet_label": str(w_meta["label"]),
-                            "strategy_key": strat_k,
-                            "strategy_label": str(vp.get("strategy_label") or it.get("strategy_label") or ""),
-                            "exit_profile": "au_quick" if is_tl else "asymmetric_split",
-                            "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
-                            "style_bucket": "ELASTIC" if w_key == "main" else "STEADY",
-                            "style_bucket_label": str(w_meta["label"]),
-                            "entry_date": exec_td,
-                            "sell_date": str(vp.get("sell_date") or ""),
-                            "last_mark_date": exec_td,
-                            "entry_price": round(px, 4),
-                            "latest_price": round(px, 4),
-                            "shares": shares,
-                            "initial_shares": shares,
-                            "cost_amount": cost_with_fee,
-                            "initial_cost_amount": cost_with_fee,
-                            "realized_proceeds_yuan": 0.0,
-                            "partial_taken": False,
-                            "partial_exit_date": "",
-                            "partial_exit_price": None,
-                            "weight_pct": round(gross_cost / total_eq_now * 100.0, 1) if total_eq_now > 0 else 0.0,
-                            "hard_stop": stop_px,
-                            "stop_price": stop_px,
-                            "take_profit_1": round(px * (1.0 + tp_pct_i / 100.0), 4),
-                            "peak_price": round(px, 4),
-                            "peak_pnl_pct": 0.0,
-                            "holding_days": 1,
-                            "unrealized_pnl_pct": 0.0,
-                            "entry_mode": "auction_0926_verified",
-                            "recorded_at": now_str,
-                        })
-                        opened_count += 1
-            elif not no_trade and eff_pos_cap > 0 and eff_single_cap > 0:
-                eligible_elastic: list[dict[str, Any]] = []
-                eligible_steady: list[dict[str, Any]] = []
-                for it in candidates:
-                    code = str(it.get("stock_code") or "").zfill(6)
-                    if not code or code in held_set:
-                        continue
-                    auct_st = str(it.get("auction_status") or "").upper()
-                    if auct_st != "EXECUTABLE":
-                        continue
-                    px = float(it.get("auction_open") or it.get("live_price") or 0.0)
-                    if px <= 0:
-                        continue
-                    bucket, _ = resolve_style_bucket(it)
-                    if bucket == "ELASTIC":
-                        eligible_elastic.append(it)
-                    else:
-                        eligible_steady.append(it)
-
-                eligible: list[dict[str, Any]] = []
-                for idx in range(max(len(eligible_elastic), len(eligible_steady))):
-                    if idx < len(eligible_steady):
-                        eligible.append(eligible_steady[idx])
-                    if idx < len(eligible_elastic):
-                        eligible.append(eligible_elastic[idx])
-
-                for it in eligible[:4]:
-                    avail_budget = min(cash, max(0.0, max_invested_yuan - cur_invested_yuan))
-                    if avail_budget < 1000.0:
-                        break
-                    code = str(it.get("stock_code") or "").zfill(6)
-                    px = float(it.get("auction_open") or it.get("live_price") or 0.0)
-                    target_alloc = min(avail_budget, total_eq_now * (eff_single_cap / 100.0))
-                    lots = int(target_alloc // (px * 100.0))
-                    if lots <= 0:
-                        continue
-                    shares = lots * 100
-                    cost_amt = round(shares * px, 2)
-                    if cost_amt > cash:
-                        continue
-                    hard_stop = float(it.get("hard_stop_price") or it.get("stop_loss_price") or it.get("stop_price") or round(px * 0.94, 2))
-                    tp1 = float(it.get("take_profit_1") or round(px * 1.12, 2))
-                    sb, sb_lbl = resolve_style_bucket(it)
-                    cash = round(cash - cost_amt, 2)
-                    cur_invested_yuan += cost_amt
-                    held_set.add(code)
-                    open_positions.append({
-                        "stock_code": code,
-                        "stock_name": str(it.get("stock_name") or code),
-                        "lane": str(it.get("lane") or "swing"),
-                        "lane_name": str(it.get("lane_name") or it.get("lane") or "统一四赛道"),
-                        "style_bucket": sb,
-                        "style_bucket_label": sb_lbl,
-                        "entry_date": exec_td,
-                        "last_mark_date": exec_td,
-                        "entry_price": round(px, 4),
-                        "latest_price": round(px, 4),
-                        "shares": shares,
-                        "cost_amount": cost_amt,
-                        "weight_pct": round(cost_amt / total_eq_now * 100.0, 1) if total_eq_now > 0 else 0.0,
-                        "hard_stop": round(hard_stop, 4),
-                        "stop_price": round(hard_stop, 4),
-                        "take_profit_1": round(tp1, 4),
-                        "peak_pnl_pct": 0.0,
-                        "holding_days": 0,
-                        "unrealized_pnl_pct": 0.0,
-                        "entry_mode": "auction_0926",
-                        "recorded_at": now_str,
-                    })
-                    opened_count += 1
-
-        # Step 3: Record equity curve & empty-position defense day (idempotent per trade_date)
-        pos_mv = sum(
-            float(p.get("shares") or 0) * float(p.get("latest_price") or p.get("entry_price") or 0.0)
-            for p in open_positions
-        )
-        total_eq_end = round(cash + pos_mv, 2)
-        nav = round(total_eq_end / init_cap, 4) if init_cap > 0 else 1.0
-        peak_nav = round(max(float(state.get("peak_nav") or 1.0), nav), 4)
-        dd_pct = round(max(0.0, (1.0 - nav / peak_nav) * 100.0), 2) if peak_nav > 0 else 0.0
-        max_dd = round(max(float(state.get("max_drawdown_pct") or 0.0), dd_pct), 2)
-
-        curve_td = td if mode == "review" else (exec_td or td)
-        is_defense_day = bool(mode == "review" and len(open_positions) == 0 and (eff_pos_cap == 0 or no_trade or not candidates))
-        prev_curve_by_d = {str(e.get("trade_date")): e for e in equity_curve if e.get("trade_date")}
-        prev_was_defense = bool((prev_curve_by_d.get(curve_td) or {}).get("cash_defense"))
-        defense_days = int(state.get("cash_defense_days") or 0)
-        if mode == "review" and is_defense_day and not prev_was_defense:
-            defense_days += 1
-
-        if mode == "review" or opened_count > 0 or curve_td not in prev_curve_by_d:
-            prev_curve_by_d[curve_td] = {
-                "trade_date": curve_td,
-                "nav": nav,
-                "total_equity": total_eq_end,
-                "cash_pct": round((cash / total_eq_end) * 100.0, 1) if total_eq_end > 0 else 100.0,
-                "open_positions": len(open_positions),
-                "eff_pos_cap_pct": eff_pos_cap,
-                "cash_defense": is_defense_day,
-                "market_median_pct": round(med_pct, 2),
-                "strategy_version": VERIFIED_STRATEGY_VERSION if (is_verified_pool or action_pool.get("verified_strategy_version")) else str(state.get("verified_strategy_version") or VERIFIED_STRATEGY_VERSION),
-            }
-        new_curve = [prev_curve_by_d[k] for k in sorted(prev_curve_by_d)[-90:]]
-
-        # Non-breaking 30% ETF Risk-Parity paper track (marked on review, monthly rebalance, never resets 20d stock counter)
-        etf_track_raw = None if migrated_version else state.get("etf_paper_track")
-        etf_track: dict[str, Any] = dict(etf_track_raw) if isinstance(etf_track_raw, Mapping) else {
-            "initial_capital": ETF_TREND_BUDGET_YUAN,
-            "cash": ETF_TREND_BUDGET_YUAN,
-            "total_equity": ETF_TREND_BUDGET_YUAN,
-            "nav": 1.0,
-            "cum_return_pct": 0.0,
-            "last_trade_date": "",
-            "last_rebalance_month": "",
-            "positions": [],
-        }
-        etf_wallet_doc = action_pool.get("etf_trend_wallet") if isinstance(action_pool.get("etf_trend_wallet"), Mapping) else {}
-        if mode == "review" and etf_wallet_doc.get("status") == "READY" and etf_wallet_doc.get("items"):
-            etf_items = [dict(x) for x in (etf_wallet_doc.get("items") or []) if isinstance(x, Mapping)]
-            px_by_etf = {
-                str(x.get("etf_code") or "").zfill(6): float(x.get("close") or 0.0)
-                for x in etf_items if float(x.get("close") or 0.0) > 0
-            }
-            cur_etf_pos = [dict(p) for p in (etf_track.get("positions") or []) if int(p.get("shares") or 0) > 0]
-            etf_cash = float(etf_track.get("cash") if etf_track.get("cash") is not None else ETF_TREND_BUDGET_YUAN)
-            etf_init_cap = float(etf_track.get("initial_capital") or ETF_TREND_BUDGET_YUAN)
-            cur_month = td[:7]
-            if not cur_etf_pos or str(etf_track.get("last_rebalance_month") or "") != cur_month:
-                # Mark old holdings to close before monthly rebalance
-                eq_before = etf_cash + sum(
-                    int(p["shares"]) * px_by_etf.get(str(p["etf_code"]).zfill(6), float(p.get("latest_price") or p.get("cost_price") or 0.0))
-                    for p in cur_etf_pos
-                )
-                scale = (eq_before / float(etf_wallet_doc.get("budget_yuan") or ETF_TREND_BUDGET_YUAN)) if eq_before > 0 else 1.0
-                new_pos: list[dict[str, Any]] = []
-                spent = 0.0
-                for it in etf_items:
-                    ec = str(it.get("etf_code") or "").zfill(6)
-                    px = px_by_etf.get(ec, 0.0)
-                    tgt_yuan = float(it.get("target_yuan") or 0.0) * scale
-                    sh = int(tgt_yuan // (px * 100.0)) * 100 if px > 0 else 0
-                    if sh > 0:
-                        cost_amt = round(sh * px, 2)
-                        spent += cost_amt
-                        new_pos.append({
-                            "etf_code": ec,
-                            "name": str(it.get("name") or ec),
-                            "shares": sh,
-                            "cost_price": round(px, 4),
-                            "latest_price": round(px, 4),
-                            "market_value": cost_amt,
-                        })
-                etf_cash = round(max(0.0, eq_before - spent), 2)
-                cur_etf_pos = new_pos
-                etf_track["last_rebalance_month"] = cur_month
-            else:
-                for p in cur_etf_pos:
-                    ec = str(p.get("etf_code") or "").zfill(6)
-                    px = px_by_etf.get(ec, float(p.get("latest_price") or p.get("cost_price") or 0.0))
-                    p["latest_price"] = round(px, 4)
-                    p["market_value"] = round(int(p["shares"]) * px, 2)
-            etf_mv = sum(float(p.get("market_value") or 0.0) for p in cur_etf_pos)
-            etf_tot = round(etf_cash + etf_mv, 2)
-            etf_nav_now = round(etf_tot / etf_init_cap, 4) if etf_init_cap > 0 else 1.0
-            etf_track.update({
-                "initial_capital": round(etf_init_cap, 2),
-                "cash": round(etf_cash, 2),
-                "positions_market_value": round(etf_mv, 2),
-                "total_equity": etf_tot,
-                "nav": etf_nav_now,
-                "cum_return_pct": round((etf_nav_now - 1.0) * 100.0, 2),
-                "last_trade_date": td,
-                "positions": cur_etf_pos,
-            })
-
-        new_state = {
-            "schema": "probiga.unified-four-lane-paper-ledger.v1",
-            "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
-            "mode": "SIMULATION_ONLY",
-            "label": f"Plan B 5万纯股最多2只自动模拟盘（SIMULATION_ONLY · {VERIFIED_STRATEGY_VERSION}）",
-            "automatic_real_order_submission": False,
-            "real_order_authority": False,
-            "initial_capital": init_cap,
-            "cash": cash,
-            "nav": nav,
-            "peak_nav": peak_nav,
-            "max_drawdown_pct": max_dd,
-            "cum_return_pct": round((nav - 1.0) * 100.0, 2),
-            "cash_defense_days": defense_days,
-            "last_trade_date": curve_td,
-            "last_review_date": td if mode == "review" else str(state.get("last_review_date") or ""),
-            "updated_at": now_str,
-            "open_positions": open_positions,
-            "closed_trades": closed_trades[:120],
-            "equity_curve": new_curve,
-            "etf_paper_track": etf_track,
-            "legacy_archived_positions": legacy_archived_positions[-50:],
-            "legacy_pre_verified_snapshot": legacy_pre_verified_snapshot,
-        }
-        _kv_set(conn, KEY_UNIFIED_PAPER_LEDGER, new_state, updated_by="unified_paper_ledger")
-    return _summarize_unified_paper_state(new_state)
+                    state.pop("blocked_truth", None)
+        state.update(updated_at=now, cost_model=dict(ACCOUNT))
+        _kv_set(conn, KEY_UNIFIED_PAPER_LEDGER, state, updated_by="unified_paper_ledger")
+    return _summarize_unified_paper_state(state)
 
 
 def record_shadow_snapshot(engine, cockpit_payload: dict[str, Any]) -> dict[str, Any]:
@@ -1548,23 +1262,36 @@ def get_shadow_and_deviation_summary(conn, td: str, actual_holding_codes: set[st
         ).mappings().all()
     }
 
+    paper = _kv_get(conn, KEY_UNIFIED_PAPER_LEDGER, {}) or {}
+    settled = {
+        (t["stock_code"], t["signal_date"], t["entry_date"]): t
+        for t in paper.get("closed_trades", []) if t.get("entry_mode") == "qmt_minute_0931"
+        and t.get("signal_date") and t.get("exit_at") and t["exit_at"][:10] <= td and not t.get("inherited")
+    }
     recent = []
-    rets = []
+    rets = {}
     shadow_codes = set()
     for r in rows:
         c = str(r["stock_code"])
         shadow_codes.add(c)
-        entry = float(r["auction_open"] or r["signal_close"] or 0)
+        recorded = str(r.get("recorded_at") or "")
+        key = (c, str(r["trade_date"]), recorded[:10])
+        trade = settled.get(key)
+        if trade and not (trade["signal_at"] <= recorded < trade["entry_at"]):
+            trade = None
         cur = latest_px.get(c)
-        ret_pct = round(((cur / entry) - 1.0) * 100.0 - 0.15, 2) if (entry > 0 and cur and str(r["trade_date"]) < td) else None
-        if ret_pct is not None:
-            rets.append(ret_pct)
+        ret_pct = trade["net_ret_pct"] if trade else None
+        if trade:
+            rets[key] = ret_pct
         recent.append({
             "trade_date": str(r["trade_date"]),
             "track": str(r["track"]),
             "stock_code": c,
             "stock_name": str(r["stock_name"]),
-            "entry_px": round(entry, 2),
+            "entry_px": trade["entry_price"] if trade else None,
+            "entry_at": trade["entry_at"] if trade else None,
+            "exit_at": trade["exit_at"] if trade else None,
+            "basis": "SETTLED_SIMULATION" if trade else "SIGNAL_ONLY",
             "latest_px": round(cur, 2) if cur else None,
             "ret_pct": ret_pct,
             "auction_light": str(r["auction_light"]),
@@ -1575,8 +1302,8 @@ def get_shadow_and_deviation_summary(conn, td: str, actual_holding_codes: set[st
     followed = len(shadow_codes & actual_holding_codes)
     missed = len(shadow_codes - actual_holding_codes)
     unplanned = sorted(actual_holding_codes - shadow_codes)
-    win_rate = round(sum(1 for x in rets if x > 0) / len(rets) * 100.0, 1) if rets else None
-    avg_ret = round(float(np.mean(rets)), 2) if rets else None
+    win_rate = round(sum(1 for x in rets.values() if x > 0) / len(rets) * 100.0, 1) if rets else None
+    avg_ret = round(float(np.mean(list(rets.values()))), 2) if rets else None
 
     return {
         "total_records": len(rows),
@@ -1588,6 +1315,6 @@ def get_shadow_and_deviation_summary(conn, td: str, actual_holding_codes: set[st
             "followed_count": followed,
             "missed_count": missed,
             "unplanned_holdings": unplanned,
-            "summary": f"影子信号已跟单 {followed} 只 · 未跟单 {missed} 只 · 计划外持仓 {len(unplanned)} 只" + (f" ({','.join(unplanned[:4])})" if unplanned else ""),
+            "summary": f"影子信号与现有持仓重合 {followed} 只 · 未持有 {missed} 只 · 计划外持仓 {len(unplanned)} 只" + (f" ({','.join(unplanned[:4])})" if unplanned else ""),
         },
     }

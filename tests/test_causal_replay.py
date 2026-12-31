@@ -1,0 +1,257 @@
+"""Synthetic prices isolate timing, execution and funding. No production I/O."""
+from collections import Counter
+from copy import deepcopy
+import json
+
+import pytest
+
+from server.common.qmt_history_coverage import minute_time_grid
+from server.engine.causal_replay import (
+    ACCOUNT, audit_book, daily_limits, entry_quantity, fill_reason, replay, replay_costs,
+)
+
+D0, D1, D2, D3 = DAYS = ["2026-06-30", "2026-07-01", "2026-07-02", "2026-07-03"]
+A, B, C = "600001", "600002", "600003"
+
+
+def signal(day=D0, code=A, weapon="W3", sector="a"):
+    return {"date": day, "code": code, "weapon": weapon, "industry": sector}
+
+
+def data(days, codes=(A,), price=10.):
+    daily, minutes = {}, {}
+    for day in days:
+        for code in codes:
+            daily[code, day] = {"pre_close": price, "open": price, "close": price,
+                                **daily_limits(code, "", day, price)}
+            minutes[code, day] = [(t[:5], price, price, 100_000) for t in minute_time_grid()]
+    return daily, minutes
+
+
+def change(minutes, day, values, code=A):
+    minutes[code, day] = [(t, values.get(t, price), avg, vol)
+                          for t, price, avg, vol in minutes[code, day]]
+
+
+def test_different_future_closes_leave_morning_exit_identical():
+    days = [D0, D1]
+    daily, minutes = data(days)
+    change(minutes, D1, {"09:31": 10.71, "09:32": 10.42})
+    results = []
+    for close in [10.5, 11.]:
+        daily[A, D1]["close"] = close
+        change(minutes, D1, {"15:00": close})
+        results.append(replay(days, [signal()], daily, minutes)["W3"])
+    assert results[0] == results[1]
+    book = results[0]
+    trade, = book["trades"]
+    assert book["status"] == "COMPLETE"
+    assert trade["decision_at"] == D1 + " 09:31"
+    assert trade["exit_at"] == D1 + " 09:32" and trade["exit_price"] == 10.42
+    assert book["cash"] == pytest.approx(50_000 + trade["pnl"])
+    first, second = book["periods"].values()
+    assert first["trades"] == 0 and first["return_pct"] < 0
+    assert first["end_equity"] == second["start_equity"]
+    assert second["trades"] == 1 and second["return_pct"] > 0
+    truncated = replay([D0], [signal()], daily, minutes)["W3"]
+    assert truncated["equity_curve"] == book["equity_curve"][:1]
+    assert truncated["open_positions"] and not truncated["trades"]
+
+
+@pytest.mark.parametrize("bars,reason", [
+    ([], "MISSING_0931"),
+    ([("09:30", 10., 10., 100_000), ("09:32", 10., 10., 100_000)], "MISSING_0931"),
+    ([("09:31", 11., 10., 100_000)], "LIMIT_UP"),
+    ([("09:31", 10., 10., 1_000)], "INSUFFICIENT_VOLUME"),
+    ([("09:31", float("nan"), 10., 100_000)], "INVALID_PRICE"),
+])
+def test_never_backdate_or_replace_failed_entry(bars, reason):
+    daily, minutes = data([D0])
+    minutes[A, D0] = bars
+    result = replay([D0], [signal()], daily, minutes)["W3"]
+    assert result["orders"][0]["reason"] == reason
+    assert result["equity"] == result["cash"] == 50_000
+    assert not result["open_positions"] and not result["trades"]
+    if reason in ("MISSING_0931", "INVALID_PRICE"):
+        assert result["status"] == "BLOCKED" and result["return_pct"] is None
+    json.dumps(result, allow_nan=False)
+
+
+def test_entry_day_stop_queues_then_locked_terminal_session_never_forces_exit():
+    daily, minutes = data(DAYS)
+    change(minutes, D0, {"09:32": 9.6})
+    minutes[A, D1] = [(t, 9., 9., 100_000) for t, *_ in minutes[A, D1]]
+    daily[A, D1].update(open=9., close=9.)
+    daily[A, D2].update(open=9., pre_close=9., close=9., **daily_limits(A, "", D2, 9.))
+    change(minutes, D2, {"09:31": 9.})
+    blocked = replay(DAYS[:2], [signal()], daily, minutes)["W3"]
+    assert not blocked["trades"] and blocked["open_positions"][0]["pending"]["status"] == "PENDING"
+    assert blocked["orders"][-1]["unfilled"]["LIMIT_DOWN"] == 240
+    resumed = replay(DAYS[:3], [signal()], daily, minutes)["W3"]
+    trade, = resumed["trades"]
+    assert trade["decision_at"] == D0 + " 09:32" and trade["exit_at"] == D2 + " 09:31"
+    assert trade["exit_reason"] == "stop" and resumed["max_loss_streak"] == 1
+
+
+def test_portfolio_priority_inventory_and_cash_precede_same_minute_sales():
+    daily, minutes = data(DAYS, (A, B, C))
+    picks = [signal(D0, C, "W1", "c"), signal(D0, B, "W3", "b"),
+             signal(D0, A, "W2", "a"), signal(D1, C, "W1", "c"), signal(D2, C, "W1", "c")]
+    change(minutes, D0, {"10:10": 9.5}, A)
+    result = replay(DAYS, picks, daily, minutes)["COMBO4"]
+    buys = [o for o in result["orders"] if o["side"] == "BUY"]
+    assert [o["code"] for o in buys if o["status"] == "MODELED_FILL"] == [A, B, C]
+    assert [o["reason"] for o in buys if o["status"] == "UNFILLED"] == ["SLOTS_FULL"] * 2
+    assert result["trades"][0]["exit_at"] == D1 + " 09:31"
+    assert all(day["cash"] >= 0 and day["position_count"] <= 2 for day in result["equity_curve"])
+    assert result["equity"] == pytest.approx(50_000 + sum(t["pnl"] for t in result["trades"])
+                                              - sum(p["entry_fee"] for p in result["open_positions"]))
+    assert result["max_drawdown_pct"] > 1.5  # Intraday drawdown despite flat closing prices
+
+
+@pytest.mark.parametrize("sector,reason", [("a", "INDUSTRY_OCCUPIED"), (None, "UNKNOWN_INDUSTRY_SINGLE_POSITION")])
+def test_unknown_or_occupied_industry_cannot_take_a_second_slot(sector, reason):
+    daily, minutes = data(DAYS[:2], (A, B))
+    book = replay(DAYS[:2], [signal(sector=sector), signal(D1, B)], daily, minutes)["W3"]
+    assert book["orders"][-1]["reason"] == reason
+    assert len(book["open_positions"]) == 1
+    if not sector:
+        assert book["orders"][0]["constraint"] == reason
+
+
+@pytest.mark.parametrize("w,code,changes,reason,when", [
+    ("W1", "300001", {"09:32": 11., "09:33": 10.7}, "tp_10", "09:33"),
+    ("W2", A, {"10:00": 10.8, "10:01": 10.45}, "trail_8", "10:02"),
+    ("W2", "300001", {"10:00": 11.5, "10:01": 11.1}, "trail_15", "10:02"),
+    ("W3", A, {"10:30": 9.95}, "weak_1030", "10:31"),
+    ("W4", A, {}, "time_1450", "14:51"),
+    ("W4_LOCK", A, {"14:50": 11.}, "time_1450", "14:52"),
+])
+def test_strategy_specific_exits(w, code, changes, reason, when):
+    daily, minutes = data(DAYS[:2], (code,))
+    change(minutes, D1, changes, code)
+    result = replay(DAYS[:2], [signal(code=code, weapon=w)], daily, minutes)[w]
+    trade, = result["trades"]
+    assert (trade["exit_reason"], trade["exit_at"]) == (reason, D1 + " " + when)
+
+
+def test_cost_grid_reuses_frames_has_no_future_signal_and_respects_lots():
+    daily, minutes = data(DAYS[:2])
+    change(minutes, D1, {"10:30": 9.9})
+    loads, progress = Counter(), []
+
+    class Reader:
+        def get(self, key):
+            loads[key] += 1
+            return minutes[key]
+
+    grid = replay_costs(DAYS[:2], [signal()], daily, Reader(), progress=lambda *args: progress.append(args))
+    assert loads == {(A, D0): 1, (A, D1): 1}
+    assert progress == [(1, 2, D0), (2, 2, D1)]
+    assert grid[.0025]["W3"]["return_pct"] > grid[.005]["W3"]["return_pct"] > grid[.01]["W3"]["return_pct"]
+    trade, = grid[.005]["W3"]["trades"]
+    assert trade["quantity"] == 1900
+    assert trade["entry_fee"] == round((.0003 + .00001 + .0025) * 19000, 2)
+    assert trade["exit_fee"] == round((.0003 + .00001 + .0005 + .0025) * 19000, 2)
+    assert entry_quantity("688001", D0, 100., 20_000., ACCOUNT) == 0
+    assert entry_quantity("688001", D0, 100., 20_500., ACCOUNT) == 203
+    assert entry_quantity(A, D0, 10., 1005., ACCOUNT) == 0
+    assert daily_limits(A, "", D0, 10.05) == {"limit_up": 11.06, "limit_down": 9.05}
+    assert fill_reason("BUY", 10., 50_000, 100, daily_limits(A, "*ST", D0, 10.)) == "MISSING_LIMITS"
+    with pytest.raises(ValueError, match="non-causal"):
+        replay(DAYS[:2], [dict(signal(), signal_date=D1)], daily, minutes)
+    with pytest.raises(ValueError, match="duplicate"):
+        replay(DAYS[:2], [signal()], daily, {**minutes, (A, D0): minutes[A, D0] * 2})
+
+
+def test_unresolved_cashflow_or_holdings_gap_is_visible_not_profit():
+    daily, minutes = data(DAYS)
+    changed = deepcopy(daily)
+    changed[A, D1]["pre_close"] = 9.99
+    result = replay(DAYS, [signal()], changed, minutes)["W3"]
+    assert result["status"] == "BLOCKED"
+    assert result["equity"] is result["return_pct"] is result["observed_return_pct"] is None
+    assert result["missing"][0]["reason"] == "UNVERIFIED_CORPORATE_ACTION"
+    assert result["equity_curve"][-1]["date"] == D0
+    assert not any(audit_book(result).values())
+    change(minutes, D1, {"15:00": 10.01})
+    inconsistent = replay(DAYS, [signal()], daily, minutes)["W3"]
+    assert inconsistent["missing"][0]["reason"] == "CLOSE_MISMATCH"
+    assert inconsistent["return_pct"] is None
+    del minutes[A, D1]
+    result = replay(DAYS, [signal()], daily, minutes)["W3"]
+    assert result["missing"][0]["count"] == 240
+    assert result["max_drawdown_pct"] is result["return_pct"] is None
+    assert result["observed_return_pct"] < 0
+    assert result["periods"]["2026-H2"]["return_pct"] is None
+
+
+def test_gap_stop_and_reentry_audit_are_based_on_actual_fills():
+    daily, minutes = data(DAYS, (A, B))
+    daily[A, D1]["open"] = 9.5
+    change(minutes, D1, {"09:31": 9.85})
+    change(minutes, D0, {"09:31": 10.8}, B)
+    change(minutes, D3, {"15:00": 9.5})
+    daily[A, D3]["close"] = 9.5
+    picks = [dict(signal(), signal_date="2026-06-29"), signal(D0, B, sector="b"), dict(signal(D2), signal_date=D1)]
+    book = replay(DAYS, picks, daily, minutes)["W3"]
+    trade, = book["trades"]
+    assert trade["decision_at"] == D1 + " 09:26" and trade["exit_at"] == D1 + " 09:31"
+    assert trade["exit_price"] == 9.85 and trade["exit_reason"] == "gap_stop"
+    assert book["orders"][1]["reason"] == "OVER_BUDGET"
+    assert book["open_positions"][0]["entry_at"] == D2 + " 09:31"
+    assert all(audit_book(book).values())
+    for field, bad, test in (("fee", 0., "cash"), ("quantity", 101, "positions"),
+                             ("decision_at", D0 + " 09:31", "causality")):
+        corrupt = deepcopy(book)
+        corrupt["orders"][0][field] = bad
+        assert not audit_book(corrupt)[test]
+    corrupt = deepcopy(book)
+    corrupt["equity_curve"][1]["cash"] += 1
+    assert not audit_book(corrupt)["cash"]
+    corrupt = deepcopy(book)
+    corrupt["open_positions"][0]["pending"] = None
+    assert not audit_book(corrupt)["positions"]
+    corrupt = deepcopy(book)
+    corrupt["trades"][0]["entry_at"] = D2 + " 09:31"
+    assert not audit_book(corrupt)["causality"]
+    corrupt = deepcopy(book)
+    corrupt["trades"][0]["signal_date"] = D1
+    assert not audit_book(corrupt)["causality"]
+
+
+def test_checkpoint_resumes_pending_order_after_two_interruptions(tmp_path):
+    daily, minutes = data(DAYS)
+    change(minutes, D0, {"09:32": 9.5})
+    minutes[A, D1] = [(t, 9., 9., 100_000) for t, *_ in minutes[A, D1]]
+    daily[A, D1].update(open=9., close=9.)
+    daily[A, D2].update(open=9., pre_close=9., close=9., **daily_limits(A, "", D2, 9.))
+    change(minutes, D2, {"09:31": 9.})
+    checkpoint = tmp_path / "ledger-progress.json"
+    keys = dict(strategies=["W3", "COMBO3"], slippages=(.005, .01))
+    expected = replay_costs(DAYS, [signal()], daily, minutes, **keys)
+    reads = []
+
+    class Reader(dict):
+        def prepare(self, day, codes):
+            reads.append((day, codes))
+
+    def interrupt(n, total, day):
+        if n <= 2:
+            raise RuntimeError("worker interrupted")
+
+    for i in (0, 1):
+        with pytest.raises(RuntimeError, match="interrupted"):
+            replay_costs(DAYS, [signal()], daily, Reader(minutes), progress=interrupt, checkpoint=checkpoint, **keys)
+        assert json.loads(checkpoint.read_text(encoding="utf-8"))["last_day_index"] == i
+    resumed = replay_costs(DAYS, [signal()], daily, Reader(minutes), checkpoint=checkpoint, **keys)
+    assert reads == [(D0, [A]), (D1, [A]), (D2, [A]), (D3, [])]
+    assert resumed == expected
+    assert all(audit_book(resumed[.005]["COMBO3"]).values())
+    assert replay_costs(DAYS, [signal()], daily, {}, checkpoint=checkpoint, **keys) == expected
+    with pytest.raises(ValueError, match="identity mismatch"):
+        replay_costs(DAYS, [signal(sector="other")], daily, {}, checkpoint=checkpoint, **keys)
+    with pytest.raises(ValueError, match="identity mismatch"):
+        replay_costs(DAYS, [signal()], daily, {}, checkpoint=checkpoint, slippages=(.005,))
+    with pytest.raises(ValueError, match="identity mismatch"):
+        replay_costs(DAYS[:2], [signal()], daily, {}, checkpoint=checkpoint, **keys)

@@ -2,6 +2,8 @@
 """Focused regression tests for adaptive-v2-20261229 engine, dynamic structural exits & live AI copilot."""
 from __future__ import annotations
 
+from tests.test_unified_paper_causality import freeze_paper, review, seed_paper_minutes
+
 from datetime import date, timedelta
 
 from sqlalchemy import create_engine, text
@@ -218,7 +220,17 @@ def test_dynamic_structural_exits_limit_up_lock_climax_tp_and_ma5_trail():
         {"stock_code": sc, "stock_name": f"票{i}", "industry": f"行{i}", "lane": "short_term", "wallet": "main", "strategy_key": "icepoint", "close": 10.0, "auction_open": 10.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "main", "strategy_key": "icepoint", "stop_price": 9.50}}
         for i, sc in enumerate(("600001", "600003"), start=1)
     ]
-    sync_unified_paper_ledger(
+    seed_paper_minutes(eng, {
+        ("600001", "2026-12-22"): (10, [10]), ("600003", "2026-12-22"): (10, [10]),
+        ("600001", "2026-12-23"): (10, [10.50, 10.20]),
+        ("600003", "2026-12-23"): (10, [10.85, 10.79, 10.65]),
+        ("600001", "2026-12-24"): (10.20, [10.10, 10.20]),
+        ("600003", "2026-12-24"): (10.65, [10.75, 11.60]),
+        ("600003", "2026-12-25"): (11.60, [11.50, 11.20]),
+        ("600003", "2026-12-28"): (11.20, [11, 10.30]),
+        ("600003", "2026-12-29"): (10.30, [10.35]),
+    })
+    freeze_paper(
         eng,
         market_truth={"trade_date": "2026-12-21"},
         action_pool={"trade_date": "2026-12-21", "execution_date": "2026-12-22", "verified_strategy_version": VERIFIED_STRATEGY_VERSION, "decision": {"status": "TRADE"}, "flat_items": items},
@@ -233,9 +245,10 @@ def test_dynamic_structural_exits_limit_up_lock_climax_tp_and_ma5_trail():
     # Day 2: 600001 exits CLIMAX_TAKE_PROFIT; 600003 takes 50% partial at +7.5% & raises stop to BE
     s_d2 = sync_unified_paper_ledger(eng, market_truth={"trade_date": "2026-12-23"}, action_pool=empty_pool("2026-12-23"), effective_caps=caps, mode="review")
     open_d2 = {p["stock_code"]: p for p in s_d2["open_positions"]}
-    assert set(open_d2) == {"600003"}
-    assert s_d2["recent_closed_trades"][0]["stock_code"] == "600001"
-    assert s_d2["recent_closed_trades"][0]["exit_reason"] == "CLIMAX_TAKE_PROFIT"
+    assert set(open_d2) == {"600001", "600003"}
+    assert not s_d2["recent_closed_trades"]
+    assert open_d2["600001"]["pending_exit"]["reason"] == "CLIMAX_TAKE_PROFIT"
+    assert open_d2["600003"]["partial_exit_price"] == 10.79
     assert open_d2["600003"]["partial_taken"] is True
     assert open_d2["600003"]["shares"] < open_d2["600003"]["initial_shares"]
     assert open_d2["600003"]["hard_stop"] >= 10.03
@@ -243,6 +256,8 @@ def test_dynamic_structural_exits_limit_up_lock_climax_tp_and_ma5_trail():
     # Day 3: 600003 hits +18% -> wide MA10 trail active
     s_d3 = sync_unified_paper_ledger(eng, market_truth={"trade_date": "2026-12-24"}, action_pool=empty_pool("2026-12-24"), effective_caps=caps, mode="review")
     assert {p["stock_code"] for p in s_d3["open_positions"]} == {"600003"}
+    assert s_d3["recent_closed_trades"][0]["exit_price"] == 10.10
+    assert s_d3["recent_closed_trades"][0]["exit_reason"] == "CLIMAX_TAKE_PROFIT"
     assert s_d3["open_positions"][0]["peak_pnl_pct"] >= 15.0
 
     # Day 4: 600003 survives mild pullback under wide MA10 trail
@@ -251,8 +266,10 @@ def test_dynamic_structural_exits_limit_up_lock_climax_tp_and_ma5_trail():
 
     # Day 5: 600003 breaks wide trail -> WIDE_TRAIL_TP with combined partial + runner positive PnL
     s_d5 = sync_unified_paper_ledger(eng, market_truth={"trade_date": "2026-12-28"}, action_pool=empty_pool("2026-12-28"), effective_caps=caps, mode="review")
-    assert s_d5["open_positions_count"] == 0
-    tr = s_d5["recent_closed_trades"][0]
+    assert s_d5["open_positions"][0]["pending_exit"]["reason"] == "WIDE_TRAIL_TP"
+    s_d6 = review(eng, "2026-12-29")
+    assert s_d6["open_positions_count"] == 0
+    tr = s_d6["recent_closed_trades"][0]
     assert tr["stock_code"] == "600003"
     assert tr["exit_reason"] == "WIDE_TRAIL_TP"
     assert tr["partial_taken"] is True
@@ -264,14 +281,19 @@ def test_dynamic_structural_exits_limit_up_lock_climax_tp_and_ma5_trail():
         for d in ["2026-12-16", "2026-12-17", "2026-12-18", "2026-12-21", "2026-12-22"]:
             conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600002',:d,1,0,10.0,10.2,9.9,10.0,10.0,0.0,100000,1e8)"), {"d": d})
         conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600002','2026-12-23',1,0,10.2,11.0,10.1,11.0,10.0,10.0,180000,2e8)"))
-        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600002','2026-12-24',1,0,10.9,11.0,10.0,10.05,11.0,-8.6,150000,1.5e8)"))
+        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600002','2026-12-24',1,0,10.9,11.0,10.0,10.22,11.0,-7.1,150000,1.5e8)"))
     item2 = [{"stock_code": "600002", "stock_name": "封板票", "industry": "行2", "lane": "short_term", "wallet": "main", "strategy_key": "icepoint", "close": 10.0, "auction_open": 10.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "main", "strategy_key": "icepoint", "stop_price": 9.50}}]
-    sync_unified_paper_ledger(eng2, market_truth={"trade_date": "2026-12-21"}, action_pool={"trade_date": "2026-12-21", "execution_date": "2026-12-22", "verified_strategy_version": VERIFIED_STRATEGY_VERSION, "decision": {"status": "TRADE"}, "flat_items": item2}, effective_caps=caps, mode="auction")
+    seed_paper_minutes(eng2, {
+        ("600002", "2026-12-22"): (10, [10]), ("600002", "2026-12-23"): (10, [10.2, 11]),
+        ("600002", "2026-12-24"): (11, [10.20, 10.22]), ("600002", "2026-12-25"): (10.22, [10]),
+    })
+    freeze_paper(eng2, market_truth={"trade_date": "2026-12-21"}, action_pool={"trade_date": "2026-12-21", "execution_date": "2026-12-22", "verified_strategy_version": VERIFIED_STRATEGY_VERSION, "decision": {"status": "TRADE"}, "flat_items": item2}, effective_caps=caps, mode="auction")
     sync_unified_paper_ledger(eng2, market_truth={"trade_date": "2026-12-22"}, action_pool=empty_pool("2026-12-22"), effective_caps=caps, mode="review")
     s2_d2 = sync_unified_paper_ledger(eng2, market_truth={"trade_date": "2026-12-23"}, action_pool=empty_pool("2026-12-23"), effective_caps=caps, mode="review")
     assert {p["stock_code"] for p in s2_d2["open_positions"]} == {"600002"}  # Sealed ZT locked!
     s2_d3 = sync_unified_paper_ledger(eng2, market_truth={"trade_date": "2026-12-24"}, action_pool=empty_pool("2026-12-24"), effective_caps=caps, mode="review")
-    assert s2_d3["open_positions_count"] == 0 and s2_d3["recent_closed_trades"][0]["exit_reason"] == "MA5_TRAIL_EXIT"
+    assert s2_d3["open_positions"][0]["pending_exit"]["reason"] == "MA5_TRAIL_EXIT"
+    assert review(eng2, "2026-12-25")["recent_closed_trades"][0]["exit_reason"] == "MA5_TRAIL_EXIT"
 
 
 def test_s4_50k_sizing_time_cut_indivisible_lot_and_drawdown_circuit_breaker():
@@ -307,7 +329,13 @@ def test_s4_50k_sizing_time_cut_indivisible_lot_and_drawdown_circuit_breaker():
         {"stock_code": "600011", "stock_name": "滞涨股", "industry": "电子", "lane": "short_term", "wallet": "main", "strategy_key": "icepoint", "close": 10.0, "auction_open": 10.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "main", "strategy_key": "icepoint", "stop_price": 9.50}},
         {"stock_code": "600012", "stock_name": "高价一手股", "industry": "计算机", "lane": "short_term", "wallet": "main", "strategy_key": "icepoint", "close": 160.0, "auction_open": 160.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "main", "strategy_key": "icepoint", "stop_price": 152.0}},
     ]
-    sync_unified_paper_ledger(
+    seed_paper_minutes(eng, {
+        ("600011", "2026-12-22"): (10, [10]), ("600012", "2026-12-22"): (160, [160]),
+        ("600011", "2026-12-23"): (10, [10.10]), ("600012", "2026-12-23"): (160, [174, 170]),
+        ("600011", "2026-12-24"): (10.10, [10.12]), ("600012", "2026-12-24"): (170, [161, 162.4]),
+        ("600011", "2026-12-25"): (10.12, [10.10]),
+    })
+    freeze_paper(
         eng,
         market_truth={"trade_date": "2026-12-21"},
         action_pool={"trade_date": "2026-12-21", "execution_date": "2026-12-22", "verified_strategy_version": VERIFIED_STRATEGY_VERSION, "decision": {"status": "TRADE"}, "flat_items": items},
@@ -323,8 +351,10 @@ def test_s4_50k_sizing_time_cut_indivisible_lot_and_drawdown_circuit_breaker():
     assert by_p2["600012"]["hard_stop"] == 161.6
 
     s_d3 = sync_unified_paper_ledger(eng, market_truth={"trade_date": "2026-12-24"}, action_pool=empty_pool("2026-12-24"), effective_caps=caps, mode="review")
-    assert s_d3["open_positions_count"] == 0
-    exits = {t["stock_code"]: t["exit_reason"] for t in s_d3["recent_closed_trades"]}
+    assert s_d3["open_positions"][0]["pending_exit"]["reason"] == "TIME_CUT"
+    s_d4 = review(eng, "2026-12-25")
+    assert s_d4["open_positions_count"] == 0
+    exits = {t["stock_code"]: t["exit_reason"] for t in s_d4["recent_closed_trades"]}
     assert exits == {"600011": "TIME_CUT", "600012": "BE_STOP"}
 
     # Drawdown governor: >= 12% triggers hard circuit breaker (0% cap)
@@ -386,11 +416,17 @@ def test_plan_b_max2_tamed_leader_priority_au_quick_and_euphoric_ceiling():
             {"stock_code": "600201", "stock_name": "S4主力优先", "industry": "电子", "lane": "mainline", "wallet": "main", "strategy_key": "domestic_mainline", "close": 10.0, "auction_open": 10.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "main", "strategy_key": "domestic_mainline", "exit_profile": "asymmetric_split", "max_slot_weight_pct": 50.0, "stop_ratio": 0.95}},
         ],
     }
-    s_auc = sync_unified_paper_ledger(eng, market_truth={"trade_date": "2026-12-21"}, action_pool=pool_mix, effective_caps=caps, mode="auction")
-    by_open = {p["stock_code"]: p for p in s_auc["open_positions"]}
+    seed_paper_minutes(eng, {
+        ("600201", "2026-12-22"): (10, [10]), ("300202", "2026-12-22"): (10, [10]),
+        ("600201", "2026-12-23"): (10, [10.2]), ("300202", "2026-12-23"): (10, [10.60, 10.40, 10.20]),
+    })
+    s_auc = freeze_paper(eng, market_truth={"trade_date": "2026-12-21"}, action_pool=pool_mix, effective_caps=caps, mode="auction")
+    assert not s_auc["open_positions"]
+    filled = review(eng, "2026-12-22")
+    by_open = {p["stock_code"]: p for p in filled["open_positions"]}
     assert set(by_open) == {"600201", "300202"}  # S4 took slot 1 (50%), 300202 took slot 2 (12%), 300203 skipped!
-    assert by_open["600201"]["shares"] == 2500  # ¥25k (50% S4 priority slot!)
-    assert by_open["300202"]["shares"] == 600   # ¥6k (12% weak-market throttle!)
+    assert by_open["600201"]["shares"] == 2400  # Fees are included within the 25k cap.
+    assert by_open["300202"]["shares"] == 500   # Fees are included within the 6k cap.
     assert by_open["300202"]["hard_stop"] == 8.9
     assert s_auc["tri_wallet_summary"]["stock_weight_pct"] == 100 and s_auc["tri_wallet_summary"]["etf_weight_pct"] == 0
 
@@ -400,7 +436,7 @@ def test_plan_b_max2_tamed_leader_priority_au_quick_and_euphoric_ceiling():
     assert {p["stock_code"] for p in s_d2["open_positions"]} == {"600201"}
     assert s_d2["recent_closed_trades"][0]["stock_code"] == "300202"
     assert s_d2["recent_closed_trades"][0]["exit_reason"] == "QUICK_TP"
-    assert s_d2["recent_closed_trades"][0]["exit_price"] == 10.45
+    assert s_d2["recent_closed_trades"][0]["exit_price"] == 10.40
 
     # 4. Tamed Leader Day-3 QUICK_TIME_EXIT when neither stopped nor +4.5% TP nor sealed ZT
     eng3 = _mem_db()
@@ -414,12 +450,17 @@ def test_plan_b_max2_tamed_leader_priority_au_quick_and_euphoric_ceiling():
         "verified_strategy_version": VERIFIED_STRATEGY_VERSION, "decision": {"status": "TRADE"},
         "flat_items": [{"stock_code": "600301", "stock_name": "强龙平走", "industry": "电子", "lane": "short_term", "wallet": "main", "strategy_key": "tamed_leader", "close": 10.0, "auction_open": 10.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "main", "strategy_key": "tamed_leader", "exit_profile": "au_quick", "max_slot_weight_pct": 30.0, "stop_ratio": 0.92}}],
     }
-    sync_unified_paper_ledger(eng3, market_truth={"trade_date": "2026-12-21"}, action_pool=pool_t3, effective_caps=caps, mode="auction")
+    seed_paper_minutes(eng3, {
+        ("600301", "2026-12-22"): (10, [10]), ("600301", "2026-12-23"): (10, [10.10]),
+        ("600301", "2026-12-24"): (10.10, [10.05]), ("600301", "2026-12-25"): (10.05, [9.98]),
+    })
+    freeze_paper(eng3, market_truth={"trade_date": "2026-12-21"}, action_pool=pool_t3, effective_caps=caps, mode="auction")
     sync_unified_paper_ledger(eng3, market_truth={"trade_date": "2026-12-22"}, action_pool=empty_pool("2026-12-22"), effective_caps=caps, mode="review")
     s3_d2 = sync_unified_paper_ledger(eng3, market_truth={"trade_date": "2026-12-23"}, action_pool=empty_pool("2026-12-23"), effective_caps=caps, mode="review")
     assert s3_d2["open_positions_count"] == 1  # Day 2 stays open!
     s3_d3 = sync_unified_paper_ledger(eng3, market_truth={"trade_date": "2026-12-24"}, action_pool=empty_pool("2026-12-24"), effective_caps=caps, mode="review")
-    assert s3_d3["open_positions_count"] == 0 and s3_d3["recent_closed_trades"][0]["exit_reason"] == "QUICK_TIME_EXIT"
+    assert s3_d3["open_positions"][0]["pending_exit"]["reason"] == "QUICK_TIME_EXIT"
+    assert review(eng3, "2026-12-25")["recent_closed_trades"][0]["exit_price"] == 9.98
 
 
 def test_with_live_quotes_recomputes_s4_holding_stop_and_partial_tp(monkeypatch):

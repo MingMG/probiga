@@ -1,0 +1,423 @@
+"""Schedule a fixed research protocol on the primary scheduler. No orders or model promotion."""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from datetime import date, datetime, timedelta
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+import pandas as pd
+from sqlalchemy import bindparam, text
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from server.common.batch_db import create_batch_engine
+from server.common.scheduler_tasks import upsert_scheduler_task
+from server.engine.causal_replay import replay_costs, audit_book
+from server.engine.causal_research import build_signals
+from tools.env_config import load_project_env
+
+TASK = "causal_replay_research"
+JOB = "CAUSAL_REPLAY"
+SCRIPT = "tools/run_causal_research.py"
+COSTS = (.0025, .005, .01)
+
+
+def _hash(blob):
+    return hashlib.sha256(blob).hexdigest()
+
+
+def save(path, data):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False, default=str), encoding="utf8")
+    tmp.replace(path)
+
+
+def root():
+    return Path(os.environ["PROBIGA_JOB_LOG_ROOT"]) / "causal-research"
+
+
+def request_for(start, end, last_signal):
+    if not (date.fromisoformat(start) < date.fromisoformat(last_signal) < date.fromisoformat(end)
+            < date.today() and (date.fromisoformat(end) - date.fromisoformat(start)).days <= 366):
+        raise ValueError("expected closed historical range of at most one year")
+    files = [SCRIPT, "server/engine/causal_replay.py", "server/engine/causal_research.py",
+             "server/common/research_execution_math.py", "server/engine/strategy_rule_replay.py",
+             "server/engine/strategy_four_lanes.py"]
+    return dict(start=start, end=end, last_signal=last_signal, capital=50000, costs=list(COSTS),
+                protocol=_hash(b"".join((ROOT / path).read_bytes().replace(b"\r\n", b"\n") for path in files)))
+
+
+def _replay_owner_finished(conn, slot, job):
+    """Only the scheduler can settle its own lease and prove a terminated child."""
+    from server.common.scheduler_task_lease import read
+
+    row = conn.execute(text("""
+        SELECT run_uid, task_id, task_name, task_type, run_at, host_name, scheduler_instance_id,
+               build_sha, trigger_source, status, finished_at, exit_code, output FROM st_scheduled_task_history
+        WHERE run_uid=:uid AND task_id=:task AND task_type=:kind AND trigger_source='scheduled'
+          AND run_at<=:started AND (finished_at IS NULL OR finished_at>=:started) FOR UPDATE
+    """), dict(uid=job.scheduler_run_uid, task=slot.id, kind=TASK, started=job.started_at)).mappings().one_or_none()
+    if row and row["status"] == "running" and slot.last_run_status == "running" and not row["finished_at"]:
+        return False
+    # On a host restart the scheduler records exact owner absence instead of an exit code.
+    if (not row or row["status"] not in {"failed", "timeout", "stopped"} or not row["finished_at"]
+            or read(dict(row)) is not None
+            or (row["exit_code"] is None and not (
+                row["status"] == "failed" and str(row["output"]).startswith("INTERRUPTED_OWNER_GONE:")))):
+        raise RuntimeError("prior research owner termination not confirmed")
+    return True
+
+
+def enqueue(engine, request):
+    """Register the business queue consumer once. Never enable the disabled native worker."""
+    encoded = json.dumps(request, sort_keys=True)
+    identity = _hash(encoded.encode())
+    payload = dict(task_name="五万元因果回放", group_name="strategy_v2", task_type=TASK,
+                   script_path=SCRIPT, script_args="", interval_minutes=0, cron_time="",
+                   enabled=1, description="仅处理已登记 CAUSAL_REPLAY 业务请求，无真实委托")
+    upsert_scheduler_task(engine, payload, lookup_where="task_type=:t", lookup_params={"t": TASK},
+                          update_exclude=set(payload))
+    with engine.begin() as conn:
+        slot = conn.execute(text("SELECT id,enabled,script_path,script_args,date_param,last_run_status "
+                                 "FROM st_scheduled_tasks WHERE task_type=:t FOR UPDATE"), {"t": TASK}).one()
+        job = conn.execute(text("SELECT job_id,status,scheduler_run_uid,started_at,idempotency_key,request_json "
+                                "FROM st_job_v2 WHERE job_type=:t AND "
+                                "(status IN ('PENDING','RUNNING') OR idempotency_key=:k) FOR UPDATE"),
+                           {"t": JOB, "k": identity}).all()
+        job_id = identity[:32]
+        if any(j.job_id != job_id for j in job):
+            raise RuntimeError("another research scope is active")
+        prior = job[0] if job else None
+        if prior and (prior.idempotency_key != identity or json.loads(prior.request_json) != request):
+            raise RuntimeError("research request identity mismatch")
+        if prior and prior.status == "COMPLETED":
+            return job_id
+        if not slot.enabled or slot.script_path != SCRIPT or slot.script_args or slot.date_param:
+            raise RuntimeError("research scheduler binding unavailable or busy")
+        if prior and prior.status in ("RUNNING", "FAILED"):
+            if not _replay_owner_finished(conn, slot, prior):
+                return job_id
+        elif prior and prior.status == "PENDING":
+            if slot.last_run_status in ("queued", "running"):
+                return job_id
+        elif prior:
+            raise RuntimeError("research job state is not resumable")
+        if slot.last_run_status == "running":
+            raise RuntimeError("research scheduler binding unavailable or busy")
+        if not job:
+            conn.execute(text("INSERT INTO st_job_v2 (job_id,job_type,idempotency_key,request_json,status,"
+                              "requested_by,requested_at) VALUES (:id,:t,:k,:r,'PENDING','research',NOW())"),
+                         dict(id=job_id, t=JOB, k=identity, r=encoded))
+        elif prior.status in ("RUNNING", "FAILED"):
+            resumed = conn.execute(text("""
+                UPDATE st_job_v2 SET status='PENDING',started_at=NULL,finished_at=NULL,
+                    scheduler_run_uid=NULL,error_code=NULL,error_message=NULL
+                WHERE job_id=:id AND job_type=:task AND status=:prior AND scheduler_run_uid=:uid
+            """), dict(id=job_id, task=JOB, prior=prior.status, uid=prior.scheduler_run_uid))
+            if resumed.rowcount != 1:
+                raise RuntimeError("research job ownership changed")
+        conn.execute(text("UPDATE st_scheduled_tasks SET last_run_status='queued',updated_at=NOW() "
+                          "WHERE id=:id"), {"id": slot.id})
+    return job_id
+
+
+DAILY_SQL = """
+SELECT /*+ MAX_EXECUTION_TIME(16000) */ k.stock_code, k.trade_date, k.open, k.close, k.high, k.low,
+ k.pre_close, k.amount, k.short_name IS NULL OR k.short_name='' OR UPPER(k.short_name) LIKE '%ST%'
+ OR k.short_name LIKE '%退%' AS excluded, COALESCE(k.quality_status='SUSPENDED',0) AS suspended,
+ f.main_net_inflow AS flow, CAST(DATE_FORMAT(COALESCE(f.received_at,f.etl_sync_at),'%Y%m%d%H%i%s') AS UNSIGNED) AS available,
+ k.data_source, k.source_time, k.received_at,k.quality_status,k.permission_status
+FROM sm_stock_kline k LEFT JOIN sm_stock_capital_flow_daily f
+ ON f.stock_code=k.stock_code AND f.trade_date=k.trade_date
+WHERE k.trade_date BETWEEN :a AND :b AND k.k_type=1 AND k.adjust_type=0
+ AND LEFT(k.stock_code,2) IN ('00','30','60','68')
+"""
+SECTOR_SQL = """
+SELECT /*+ MAX_EXECUTION_TIME(16000) */ stock_code, snapshot_date AS effective, captured_at AS available,
+ industry_name AS value FROM qmt_industry_member_snapshot
+WHERE snapshot_date BETWEEN :a AND :b AND industry_type='申万一级'
+AND quality_status='QMT_VALIDATED' AND captured_at >= snapshot_date
+"""
+SHARES_SQL = """
+SELECT /*+ MAX_EXECUTION_TIME(16000) */ stock_code, change_date AS effective,
+ GREATEST(change_date,etl_sync_at) AS available, total_shares AS value FROM si_stock_shares
+WHERE change_date <= :b AND total_shares > 0 AND etl_sync_at IS NOT NULL
+"""
+MINUTE_SQL = text("""
+SELECT /*+ MAX_EXECUTION_TIME(12000) */ stock_code,trade_time,price,volume,amount,data_source
+FROM sm_stock_minute WHERE stock_code IN :codes AND trade_time BETWEEN :a AND :b
+ AND trade_time=source_time AND SECOND(trade_time)=0 AND permission_status='SUPPORTED'
+ AND quality_status IN ('VERIFIED','QMT_ATTESTED')
+ AND data_source IN ('qmt_datadir','gj_big_qmt_inner','gj_qmt','sina_public_1m')
+ ORDER BY stock_code, trade_time
+""").bindparams(bindparam("codes", expanding=True))
+
+
+def normalized_minutes(rows):
+    out, totals, seen = {}, {}, set()
+    for code, stamp, price, volume, amount, source in rows:
+        hhmm = str(stamp)[11:16]
+        if (code, hhmm) in seen:
+            raise ValueError(f"duplicate minute {code} {stamp}")
+        seen.add((code, hhmm))
+        if None in (price, volume, amount) or price <= 0 or volume < 0 or amount < 0:
+            continue
+        # Validate volume units against the same minute's traded amount. Some archives use lots.
+        price, volume, amount = map(float, (price, volume, amount))
+        if volume > 0:
+            ratio = amount / volume / price
+            if 65 < ratio < 155:
+                volume *= 100
+            elif not .65 < ratio < 1.55:
+                continue
+        elif amount > 0:
+            continue
+        v, a = totals.get(code, (0, 0))
+        v, a = v + volume, a + amount
+        totals[code] = v, a
+        out.setdefault(code, []).append((hhmm, price, a/v if v else None, volume))
+    return out
+
+
+class Market:
+    def __init__(self, engine, folder, deadline):
+        self.engine, self.folder, self.deadline = engine, folder, deadline
+        self.sources, self.hashes, self.daily_counts = Counter(), {}, {}
+        for p in sorted(folder.glob("????-??-??-*.json")):
+            raw = p.read_bytes()
+            self.hashes[p.stem] = _hash(raw)
+            self.sources.update(json.loads(raw)["sources"])
+
+    def progress(self, unit, count, total):
+        if time.monotonic() >= self.deadline:
+            raise TimeoutError(f"research deadline at {unit}")
+        save(self.folder / "progress.json", dict(current=unit, completed=count, total=total,
+             last_progress_at=datetime.now().isoformat(), pid=os.getpid(),
+             run_uid=os.environ.get("PROBIGA_SCHEDULER_HISTORY_RUN_UID")))
+
+    def cached(self, name, sql, params):
+        path = self.folder / (name + ".csv.gz")
+        if not path.exists():
+            with self.engine.connect() as conn:
+                frame = pd.read_sql(text(sql), conn, params=params)
+            tmp = path.with_suffix(".tmp")
+            frame.to_csv(tmp, index=False, compression="gzip", encoding="utf8")
+            tmp.replace(path)
+        self.hashes[name] = _hash(path.read_bytes())
+        return pd.read_csv(path, dtype={"stock_code":str}, low_memory=False)
+
+    def inputs(self, request):
+        start = request["start"]
+        warm = (date.fromisoformat(start) - timedelta(days=120)).isoformat()
+        dates = self.cached("calendar", "SELECT trade_date FROM si_trade_calendar WHERE trade_status=1 "
+                            "AND trade_date BETWEEN :a AND :b ORDER BY trade_date",
+                            dict(a=warm, b=request["end"])).trade_date.tolist()
+        if len([d for d in dates if d < start]) < 65 or not dates or dates[-1] != request["end"]:
+            raise ValueError("insufficient calendar warmup or end is not a session")
+        parts, batch = [], 10
+        for i in range(0, len(dates), batch):
+            days = dates[i:i+batch]
+            self.progress("daily " + days[0], i, len(dates))
+            part = self.cached("daily-" + days[0], DAILY_SQL, dict(a=days[0], b=days[-1]))
+            if set(part.trade_date) != set(days):
+                raise ValueError(f"daily coverage differs from calendar {days[0]}")
+            supported = part.permission_status.eq("SUPPORTED") & part.quality_status.isin(
+                ["QMT_ATTESTED", "VERIFIED", "SOURCE_VERIFIED"])
+            source_day = part.source_time.astype(str).str[:10]
+            verified = supported & (source_day.eq(part.trade_date) | (
+                part.source_time.isna() & part.quality_status.eq("SOURCE_VERIFIED")))
+            for d, group in part.groupby("trade_date"):
+                self.daily_counts[d] = dict(rows=len(group), verified=int(verified.loc[group.index].sum()),
+                    late_archive=int((group.received_at.fillna("unknown").astype(str).str[:10] > d).sum()))
+            parts.append(part[verified | part.suspended.eq(1)].drop(
+                columns=["data_source", "source_time", "received_at","quality_status","permission_status"]))
+        self.progress("reference", len(dates), len(dates))
+        refs = dict(a=warm, b=request["end"])
+        sectors = self.cached("sectors", SECTOR_SQL, refs)
+        shares = self.cached("shares", SHARES_SQL, refs)
+        signals, daily, coverage = build_signals(pd.concat(parts, ignore_index=True), dates,
+                                                sectors, shares, start, request["last_signal"])
+        return [d for d in dates if d >= start], signals, daily, coverage
+
+    def prepare(self, day, codes):
+        self.day, self.data = day, {}
+        if not codes:
+            return
+        key = day + "-" + _hash(",".join(codes).encode())[:16]
+        path = self.folder / (key + ".json")
+        if not path.exists():
+            with self.engine.connect() as conn:
+                rows = conn.execute(MINUTE_SQL, dict(codes=codes, a=day+" 09:30:00", b=day+" 15:00:00")).all()
+            save(path, dict(bars=normalized_minutes(rows), sources=Counter(str(r[-1]) for r in rows)))
+        raw = path.read_bytes()
+        digest = _hash(raw)
+        if key not in self.hashes:
+            self.sources.update(json.loads(raw)["sources"])
+        elif self.hashes[key] != digest:
+            raise ValueError(f"minute input changed {day}")
+        self.hashes[key] = digest
+        doc = json.loads(raw)
+        self.data = doc["bars"]
+
+    def get(self, key):
+        code, day = key
+        if day != self.day:
+            raise ValueError("minute date mismatch")
+        return self.data.get(code)
+
+
+def run(engine, folder, request):
+    market = Market(engine, folder, time.monotonic() + 1200)
+    dates, signals, daily, coverage = market.inputs(request)
+    save(folder / "selection.json", dict(signals=signals, coverage=coverage))
+    def progress(n, total, day):
+        market.progress("replay " + day, n, total)
+    result = replay_costs(dates, signals, daily, market, slippages=COSTS, progress=progress,
+                          checkpoint=folder / "ledger-progress.json")
+    summary, audits = [], []
+    for cost, group in result.items():
+        for name, book in group.items():
+            checks = audit_book(book)
+            audits.append(checks)
+            summary.append(dict(strategy=name, cost_bps=round(cost*10000), trades=len(book["trades"]),
+                                return_pct=book["return_pct"], max_drawdown_pct=book["max_drawdown_pct"],
+                                open_positions=len(book["open_positions"]), missing=len(book["missing"])))
+            book["checks"] = checks
+    checks = {k: all(r[k] for r in audits) for k in ("cash", "positions", "causality")}
+    checks["coverage"] = bool(coverage) and not any(r["missing"] for r in summary) and all(
+        d["universe"] == d["W1"] == d["W2"] == d["W3"] == d["W4"] for d in coverage)
+    checks["out_of_sample"] = False  # these strategy designs have been selected using this history
+    save(folder / "books.json", result)
+    # Predeclared recent window, independent cash and orders. Never concatenate
+    # its equity with a full-history account that failed a data check.
+    if len(dates) > 40:
+        window = dates[-40:]
+        recent = replay_costs(window, [s for s in signals if s["date"] >= window[0]], daily, market,
+                              slippages=COSTS, progress=lambda n,t,d: market.progress("recent " + d, n, t),
+                              checkpoint=folder / "recent-progress.json")
+        for group in recent.values():
+            for book in group.values():
+                book["checks"] = audit_book(book)
+        save(folder / "recent.json", recent)
+    save(folder / "sources.json", dict(hashes=market.hashes, minutes=market.sources, daily=market.daily_counts))
+    report = dict(mode="HISTORICAL_REPLAY", request=request, dates=dates, checks=checks, summary=summary,
+                  source_hash=_hash((folder / "sources.json").read_bytes()),
+                  books_hash=_hash((folder / "books.json").read_bytes()),
+                  selection_hash=_hash((folder / "selection.json").read_bytes()),
+                  funding_eligible=False, real_order_authority=False)
+    if len(dates) > 40:
+        report["recent_hash"] = _hash((folder / "recent.json").read_bytes())
+        report["recent_summary"] = [
+            dict(strategy=name, cost_bps=round(cost*10000), trades=len(book["trades"]),
+                 return_pct=book["return_pct"], max_drawdown_pct=book["max_drawdown_pct"],
+                 open_positions=len(book["open_positions"]), missing=len(book["missing"]))
+            for cost, group in recent.items() for name, book in group.items()]
+    save(folder / "replay.json", report)
+    return _hash((folder / "replay.json").read_bytes())
+
+
+def worker(engine):
+    uid = os.environ.get("PROBIGA_SCHEDULER_HISTORY_RUN_UID")
+    if not uid or os.environ.get("PROBIGA_SCHEDULER_TASK_TYPE") != TASK:
+        raise RuntimeError("independent scheduler execution required")
+    with engine.begin() as conn:
+        identity = conn.execute(text("""
+            SELECT h.scheduler_instance_id,h.build_sha FROM st_scheduled_task_history h
+            JOIN st_scheduler_runtime s ON s.instance_id=h.scheduler_instance_id AND s.build_sha=h.build_sha
+            WHERE h.run_uid=:uid AND h.status='running' AND h.trigger_source='scheduled'
+            AND h.task_type=:task AND s.executor_role='linux_standalone' AND s.mode='standalone'
+            AND s.heartbeat_at >= NOW() - INTERVAL 5 MINUTE
+            """), dict(uid=uid, task=TASK)).one()
+        job = conn.execute(text("SELECT job_id,request_json FROM st_job_v2 WHERE job_type=:t "
+                                "AND status='PENDING' FOR UPDATE"), {"t": JOB}).one_or_none()
+        if not job:
+            return {"status":"idle"}
+        conn.execute(text("UPDATE st_job_v2 SET status='RUNNING',started_at=NOW(),scheduler_run_uid=:uid "
+                          "WHERE job_id=:id"), dict(uid=uid,id=job.job_id))
+    try:
+        request = json.loads(job.request_json)
+        if request != request_for(request["start"], request["end"], request["last_signal"]):
+            raise ValueError("research protocol changed after registration")
+        folder = root() / job.job_id
+        folder.mkdir(parents=True, exist_ok=True)
+        save(folder / "run.json", dict(request=request, scheduler=identity.scheduler_instance_id,
+             build=identity.build_sha, run_uid=uid, job_id=job.job_id, pid=os.getpid()))
+        receipt = run(engine, folder, request)
+    except Exception as exc:
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE st_job_v2 SET status='FAILED',finished_at=NOW(),error_code=:code,"
+                              "error_message=:message WHERE job_id=:id AND scheduler_run_uid=:uid"),
+                         dict(id=job.job_id, uid=uid, code=type(exc).__name__, message=str(exc)[:480]))
+        raise
+    with engine.begin() as conn:
+        if conn.execute(text("UPDATE st_job_v2 SET status='COMPLETED',finished_at=NOW(),result_ref=:receipt "
+                             "WHERE job_id=:id AND scheduler_run_uid=:uid AND status='RUNNING'"),
+                        dict(receipt=receipt, id=job.job_id, uid=uid)).rowcount != 1:
+            raise RuntimeError("lost research job ownership")
+    return dict(status="COMPLETED", job_id=job.job_id, result_ref=receipt, funding_eligible=False)
+
+
+def submit_and_review(engine, request):
+    from tools.cross_review_replay import review
+    job_id = enqueue(engine, request)
+    print(json.dumps(dict(registered=job_id)), flush=True)
+    folder = root() / job_id
+    deadline = time.monotonic() + 1500
+    last, changed = "", time.monotonic()
+    while time.monotonic() < deadline:
+        with engine.connect() as conn:
+            state = conn.execute(text("SELECT status,error_message,result_ref FROM st_job_v2 WHERE job_id=:id"),
+                                 {"id":job_id}).one()
+        if state.status == "FAILED":
+            raise RuntimeError(f"replay {job_id}: {state.error_message}")
+        if state.status == "COMPLETED":
+            path = folder / "replay.json"
+            if _hash(path.read_bytes()) != state.result_ref:
+                raise RuntimeError("replay receipt mismatch")
+            report = json.loads(path.read_bytes())
+            if "recent_hash" in report and _hash((folder / "recent.json").read_bytes()) != report["recent_hash"]:
+                raise RuntimeError("recent evidence mismatch")
+            for key, field in (("books", "books_hash"), ("sources","source_hash"), ("selection","selection_hash")):
+                if _hash((folder / (key + ".json")).read_bytes()) != report[field]:
+                    raise RuntimeError(f"evidence mismatch: {key}")
+            print("Replay recorded", path, flush=True)
+            verdict = review(path, folder / "review", 150)
+            if verdict["status"] != "COMPLETE":
+                raise RuntimeError("cross review incomplete, see review/receipt.json")
+            return
+        cp = folder / "progress.json"
+        mark = state.status + (" " + cp.read_text(encoding="utf8") if cp.exists() else "")
+        if mark != last:
+            last, changed = mark, time.monotonic()
+            print(mark, flush=True)
+        if time.monotonic() - changed > 300:
+            raise TimeoutError(f"no checkpoint progress {job_id}: {mark}")
+        time.sleep(4)
+    raise TimeoutError("scheduler replay observation deadline exceeded")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--submit", nargs=3, metavar=("FIRST_SESSION", "LAST_SESSION", "LAST_SIGNAL"))
+    args = parser.parse_args()
+    load_project_env()
+    engine = create_batch_engine(pool_timeout=5, connect_args=dict(connect_timeout=5,read_timeout=24,write_timeout=15))
+    try:
+        if args.submit:
+            submit_and_review(engine, request_for(*args.submit))
+        else:
+            print(json.dumps(worker(engine)))
+    finally:
+        engine.dispose()
+
+
+if __name__ == "__main__":
+    main()
