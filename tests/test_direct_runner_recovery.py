@@ -651,6 +651,47 @@ def test_explicit_backfill_still_scans_requested_range(tmp_path, monkeypatch):
     assert acquired == ["2026-09-04", "2026-09-03"]
 
 
+@pytest.mark.parametrize("requested_start", ["2026-09-03", "20260903", None])
+def test_backfill_reports_older_gap_until_durable_receipts_agree(tmp_path, monkeypatch, requested_start):
+    store = DueStore({CODE: {}})
+    first, last = "2026-09-03", "2026-09-04"
+    state = dict(dataset="stock_daily", source=UNIT.source, target_date=last,
+                 partition_key=UNIT.partition_key, status="complete")
+    store.progress.append(state)
+    runner = runner_at(tmp_path, store)
+    runner.config.require_writes = lambda: None
+    runner.config.data = {"start_date": first}
+    monkeypatch.setattr(runner, "recover_http", lambda: None)
+    monkeypatch.setattr(runner, "recover_qmt", lambda: True)
+    acquired = []
+
+    def acquire(units, _remaining):
+        acquired.extend(unit.target_date for unit in units)
+        store.progress.append(dict(state, target_date=first))
+        return {"complete": 1}
+
+    monkeypatch.setattr(runner, "acquire", acquire)
+    result = runner.run(["stock_daily"], start=requested_start, end=last, budget_seconds=0.5)
+    assert result["latest"]["status"] == "complete" and result["status"] == "partial"
+    assert result["runs"]["stock_daily"]["missing_by_date"] == {first: 1}
+    assert result["runs"]["stock_daily"]["status"] == "budget_exhausted"
+    assert not acquired
+    store.progress.append(dict(state, target_date=first, status="error", next_retry_at="2026-09-04 17:00:00"))
+    result = runner.run(["stock_daily"], start=requested_start, end=last)
+    assert result["status"] == "partial" and not acquired
+    assert result["runs"]["stock_daily"]["missing_by_date"] == {first: 1}
+    store.progress.pop()
+    # A provider success count and another source's receipt cannot complete this range.
+    store.progress.append(dict(state, target_date=first, source="eastmoney"))
+    monkeypatch.setattr(runner, "acquire", lambda *_args: {"complete": 1})
+    result = runner.run(["stock_daily"], start=requested_start, end=last)
+    assert result["status"] == "partial" and result["runs"]["stock_daily"]["missing_by_date"] == {first: 1}
+    monkeypatch.setattr(runner, "acquire", acquire)
+    result = runner.run(["stock_daily"], start=requested_start, end=last)
+    assert acquired == [first] and result["status"] == "complete"
+    assert result["runs"]["stock_daily"]["complete_days"] == 2
+
+
 def test_source_failure_stops_other_products_of_same_source_this_run(tmp_path, monkeypatch):
     store = FakeStore()
     store.states = lambda *args: []

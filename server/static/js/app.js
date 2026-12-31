@@ -1831,20 +1831,39 @@
         if (overlay) overlay.classList.add('show');
         document.getElementById('tradePrice').focus();
     };
+    // Reuse the operation identity after a timeout or reload until acknowledgement.
+    window.portfolioRegistration = function(code, side, price, shares) {
+        var key = 'portfolio-registration:' + JSON.stringify([code, side, price, shares]);
+        var id = sessionStorage.getItem(key);
+        if (!id) {
+            id = Array.from(crypto.getRandomValues(new Uint8Array(16)), function(b) {
+                return b.toString(16).padStart(2, '0');
+            }).join('');
+            sessionStorage.setItem(key, id);
+        }
+        return {
+            body: {request_id:id, stock_code:code, trans_type:side, price:price, shares:shares},
+            acknowledged: function() {
+                if (sessionStorage.getItem(key) === id) sessionStorage.removeItem(key);
+            }
+        };
+    };
     window.pfExecTransact = function(transType) {
         var code = document.getElementById('tradeCode').value;
         var price = parseFloat(document.getElementById('tradePrice').value) || 0;
-        var shares = parseInt(document.getElementById('tradeQty').value) || 0;
-        if (!price || !shares) { alert('请输入有效价格和股数'); return; }
+        var shares = Number(document.getElementById('tradeQty').value);
+        if (!Number.isFinite(price) || price <= 0 || !Number.isInteger(shares) || shares <= 0) { alert('请输入有效价格和股数'); return; }
         var actionLabel = transType === 'buy' ? '加仓' : '减仓';
         if (!confirm('确认' + actionLabel + ' ' + code + '：价格 ' + price + ' 元 × ' + shares + ' 股？')) return;
+        var registration = window.portfolioRegistration(code, transType, price, shares);
         return fetchRawJsonWithTimeout('/api/portfolio/transact/' + encodeURIComponent(code), 10000, {
             method:'POST',
             cache:'no-store',
             headers:{'Content-Type':'application/json'},
-            body:JSON.stringify({stock_code:code, trans_type:transType, price:price, shares:shares})
+            body:JSON.stringify(registration.body)
         }).then(function(res){
             if (res.status !== 'ok') throw new Error(res.error || res.status || '未知错误');
+            registration.acknowledged();
             closeTradeModal();
             return pfReloadAfterMutation();
         }).catch(function(e){ alert('交易失败: ' + (e.message || '网络请求异常')); });

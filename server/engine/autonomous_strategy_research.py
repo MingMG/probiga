@@ -401,10 +401,16 @@ def _step(connection, state, owner):
     elif state["stage"] == "VALIDATE":
         pending = next((p for p in state["proposals"] if p["validation"]["status"] in {"NOT_STARTED", "RUNNING"}), None)
         if pending is not None:
-            from server.engine.strategy_price_backtest import supports_price_rule, start_replay, advance_replay
+            from server.engine.strategy_price_backtest import supports_price_rule, start_replay, advance_replay, replay_contract
             if supports_price_rule(pending["rule"]):
                 proposals = [p for p in state["proposals"] if supports_price_rule(p["rule"])]
                 campaign = state.get("price_backtest")
+                if campaign and campaign["contract"] != replay_contract():
+                    # Source receipts can be reused. Signals and fills belong to the old calculation.
+                    state["previous_price_backtest"] = state.pop("price_backtest")
+                    for proposal in proposals:
+                        proposal["validation"] = {"status": "NOT_STARTED"}
+                    campaign = None
                 if campaign is None:
                     days, _ = _historical_inventory(connection, state)
                     campaign = start_replay(connection, state, proposals, days)

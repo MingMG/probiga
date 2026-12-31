@@ -640,3 +640,41 @@ def test_gemini_stream_batch_decision_and_live_token_endpoints(monkeypatch, tmp_
         client.close()
         engine.dispose()
         get_settings.cache_clear()
+
+
+def test_direct_reservation_fences_queue_and_times_out(monkeypatch, tmp_path):
+    from datetime import timedelta
+    from server.ai_bridge import service as svc
+    _, engine = _client(monkeypatch, tmp_path)
+    now = svc.utcnow()
+    monkeypatch.setattr(svc, "utcnow", lambda: now)
+    kwargs = dict(owner_user_id=1, channel="general", question="sample")
+    direct = svc.create_job(engine, **kwargs, direct=True)
+    ordinary = svc.create_job(engine, **kwargs)
+    assert svc.claim_job(engine, worker_id="local", lease_seconds=300)["request_id"] == ordinary["request_id"]
+    assert svc.claim_job(engine, worker_id="local", lease_seconds=300) is None
+    now += timedelta(seconds=121)
+    assert svc.claim_job(engine, worker_id="local", lease_seconds=300) is None
+    assert not svc.complete_job(engine, request_uid=direct["request_id"], worker_id="gemini-api-direct",
+                                status="completed", answer="late", source="gemini_api",
+                                source_label="test", error_message=None)
+    assert svc.get_job(engine, owner_user_id=1, request_uid=direct["request_id"])["status"] == "failed"
+
+
+def test_direct_owner_and_auto_actual_source(monkeypatch, tmp_path):
+    from server.ai_bridge import service as svc
+    client, engine = _client(monkeypatch, tmp_path)
+    monkeypatch.setattr(ai_bridge_router, "is_gemini_configured", lambda: True)
+    def generate(prompt, **kw):
+        assert svc.claim_job(engine, worker_id="worker", lease_seconds=180) is None
+        if kw["_allow_local_agy"]:
+            return {"text": "local", "source": "antigravity_agy", "model": "local-model"}
+        assert kw["model"] == "chosen"
+        return {"text": "direct", "source": "gemini_api", "model": "returned-model"}
+    monkeypatch.setattr(svc, "generate_text", generate)
+    monkeypatch.setattr(svc, "build_stock_expectation_context", lambda *a, **kw: {})
+    data = {"channel": "general", "question": "sample"}
+    job = client.post("/api/ai-bridge/questions", json=data).json()["job"]
+    assert job["source"] == "antigravity_agy" and "local-model" in job["source_label"]
+    job = client.post("/api/ai-bridge/questions", json={**data, "provider":"gemini_api", "model":"chosen"}).json()["job"]
+    assert job["source"] == "gemini_api" and "returned-model" in job["source_label"]

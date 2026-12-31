@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 from contextlib import nullcontext
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -97,19 +98,21 @@ def test_realtime_batch_passes_complete_frames_to_atomic_replacement(monkeypatch
         "f72": 30,
         "f78": 20,
         "f84": 10,
+        "f124": int(datetime(2026, 8, 25, 15, tzinfo=crawl_realtime_batch.SHANGHAI).timestamp()),
     }
     monkeypatch.setattr(crawl_realtime_batch, "fetch_batch", lambda *_args, **_kwargs: [item])
     monkeypatch.setattr(crawl_realtime_batch, "_latest_stock_universe_count", lambda _engine: 1)
     monkeypatch.setattr(crawl_realtime_batch, "_latest_open_trade_date", lambda _engine: "2026-08-25")
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 8, 25, 16, tzinfo=tz)
+
+    monkeypatch.setattr(crawl_realtime_batch, "datetime", Clock)
     monkeypatch.setattr(
         crawl_realtime_batch,
-        "_capital_flow_target_kind",
-        lambda *_args: "current",
-    )
-    monkeypatch.setattr(
-        crawl_realtime_batch,
-        "_read_target_traded_flow_codes",
-        lambda _engine, _day: {"600000"},
+        "_read_target_flow_codes",
+        lambda _engine, _day: ({"600000"}, set()),
     )
 
     calls: list[tuple[str, pd.DataFrame, object, dict]] = []

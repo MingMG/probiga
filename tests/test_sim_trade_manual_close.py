@@ -33,6 +33,9 @@ def simulated_market(monkeypatch):
                 trade_mode TEXT, buy_date TEXT, buy_price REAL, buy_shares INTEGER, ai_score REAL,
                 status TEXT, sell_price REAL, sell_date TEXT, sell_time TEXT, sell_reason TEXT,
                 profit REAL, profit_rate REAL, holding_days INTEGER, fee_total REAL, exit_order_id INTEGER,
+                buy_amount REAL, signal_id INTEGER, entry_order_id INTEGER, buy_time TEXT, buy_reason TEXT,
+                short_score REAL, long_score REAL, capital_score REAL, technical_score REAL,
+                fundamental_score REAL, event_risk_level TEXT,
                 updated_at TEXT
             )
         """)
@@ -71,7 +74,9 @@ def simulated_market(monkeypatch):
         connection.exec_driver_sql("""
             CREATE TABLE st_sim_signal (
                 id INTEGER PRIMARY KEY, ai_score REAL, short_score REAL, long_score REAL,
-                capital_score REAL, technical_score REAL, fundamental_score REAL, event_risk_level TEXT
+                capital_score REAL, technical_score REAL, fundamental_score REAL, event_risk_level TEXT,
+                status TEXT, filled_order_id INTEGER, filled_position_id INTEGER, last_check_reason TEXT,
+                last_check_at TEXT, updated_at TEXT
             )
         """)
         connection.execute(text("""
@@ -182,3 +187,82 @@ def test_manual_sell_audit_failure_leaves_one_pending_order_without_partial_fill
         connection.exec_driver_sql("DROP TRIGGER reject_fill_audit")
     result = _close(client)
     assert (result["status"], result["order_id"]) == ("ok", orders[0][0])
+
+
+def test_pending_buy_waits_for_holdings_and_commits_once_with_audit(simulated_market, monkeypatch):
+    db, _ = simulated_market
+    with db.begin() as c:
+        c.exec_driver_sql("INSERT INTO st_sim_signal(id, status) VALUES (1, 'ORDERED')")
+        c.exec_driver_sql("""
+            INSERT INTO st_sim_order(id, signal_id, order_date, stock_code, strategy_type, side,
+                limit_price, requested_shares, remaining_shares, status, trade_mode)
+            VALUES (1, 1, '2026-11-06', '000002', 'swing', 'BUY', 10.10, 1000, 1000, 'PENDING', 'live')
+        """)
+        c.exec_driver_sql("""
+            CREATE TRIGGER reject_buy_audit BEFORE INSERT ON st_sim_event
+            BEGIN SELECT RAISE(ABORT, 'test audit failure'); END
+        """)
+    quotes = {"000002": {"price": 10.0, "volume": 100000, "source": "fixture"}}
+    calls = []
+    monkeypatch.setattr(sim_trade_engine, "_fetch_live_prices_batch",
+                        lambda codes: calls.append(codes) or quotes)
+    matcher = sim_trade_engine.SimTradeEngine()
+    day = NOW.date().isoformat()
+    assert matcher.match_open_orders(day)[0]["reason"] == "valuation"
+    assert calls == [["000001", "000002"]]
+    state = matcher.portfolio_state("live", day, quotes)
+    assert state["missing_prices"] == ["000001"]
+    assert state["total_equity"] is state["holding_value"] is state["holdings"][0]["cur_price"] is None
+    assert not matcher._risk_budget_for_signal({}, 10, state)["allowed"]
+    matcher._save_risk_budget_snapshot(state, day)  # No budget table in this fixture.
+    quotes["000001"] = {"source": "sina_live_fallback", "price": 11.0, "volume": 1000, "source_time": None}
+    assert matcher.match_open_orders(day)[0]["reason"] == "valuation"
+    quotes["000001"] = {"price": 11.0}
+    from sqlalchemy.exc import IntegrityError
+    with pytest.raises(IntegrityError, match="test audit failure"):
+        matcher.match_open_orders(day)
+    with db.begin() as c:
+        assert c.exec_driver_sql("SELECT status FROM st_sim_order").scalar() == "PENDING"
+        assert c.exec_driver_sql("SELECT status FROM st_sim_signal").scalar() == "ORDERED"
+        assert c.exec_driver_sql("SELECT COUNT(*) FROM st_sim_position").scalar() == 1
+        assert c.exec_driver_sql("SELECT COUNT(*) FROM st_trade_flow").scalar() == 0
+        c.exec_driver_sql("DROP TRIGGER reject_buy_audit")
+        stale = dict(c.exec_driver_sql("SELECT * FROM st_sim_order").mappings().one())
+    assert matcher.match_open_orders(day)[0]["status"] == "filled"
+    assert matcher._match_buy_order(stale, quotes["000002"], quotes)["reason"] == "already_processed"
+    assert matcher.match_open_orders(day) == []
+    with db.connect() as c:
+        assert c.exec_driver_sql("SELECT status, filled_shares FROM st_sim_order").one() == ("FILLED", 1000)
+        assert c.exec_driver_sql("SELECT status FROM st_sim_signal").scalar() == "FILLED"
+        assert c.exec_driver_sql("SELECT buy_shares FROM st_sim_position WHERE entry_order_id=1").one() == (1000,)
+        assert c.exec_driver_sql("SELECT shares FROM st_trade_flow").one() == (1000,)
+        assert c.exec_driver_sql("SELECT event_type FROM st_sim_event").one() == ("ORDER_FILLED",)
+
+
+def test_sim_buy_budget_uses_post_loss_equity(monkeypatch):
+    monkeypatch.setattr(sim_trade_engine, "_ensure_tables", lambda: None)
+    state = {"total_equity": 800000, "total_available_for_position": 560000,
+             "cash_available_after_buffer": 720000}
+    signal = {"stock_code": "000001", "strategy_type": "swing", "ai_score": 80}
+    budget = sim_trade_engine.SimTradeEngine()._risk_budget_for_signal(signal, 10, state)
+    assert (budget["amount"], budget["shares"]) == (80000, 8000)
+
+
+@pytest.mark.parametrize("strategy, shares", [("swing", 25000), ("short_term", 70000)])
+def test_pending_buy_rechecks_strategy_and_total_exposure(simulated_market, monkeypatch, strategy, shares):
+    db, _ = simulated_market
+    with db.begin() as conn:
+        conn.execute(text("UPDATE st_sim_position SET strategy_type=:strategy, buy_shares=:shares"),
+                     {"strategy": strategy, "shares": shares})
+        conn.exec_driver_sql("""
+            INSERT INTO st_sim_order(id, order_date, stock_code, strategy_type, side, limit_price,
+                                     requested_shares, remaining_shares, status, trade_mode)
+            VALUES (1, '2026-11-06', '000002', 'swing', 'BUY', 10.10, 1000, 1000, 'PENDING', 'live')
+        """)
+    monkeypatch.setattr(sim_trade_engine, "_fetch_live_prices_batch",
+                        lambda codes: {code: {"price": 10, "volume": 100000} for code in codes})
+    result = sim_trade_engine.SimTradeEngine().match_open_orders(NOW.date().isoformat())
+    assert result[0]["reason"] == "budget"
+    with db.connect() as conn:
+        assert conn.exec_driver_sql("SELECT status FROM st_sim_order").scalar() == "PENDING"
+        assert conn.exec_driver_sql("SELECT COUNT(*) FROM st_trade_flow").scalar() == 0

@@ -59,6 +59,12 @@ def test_failed_flow_request_cancels_queued_network_work(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def isolated_flow_engine(monkeypatch):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 8, 27, 16, tzinfo=tz)
+
+    monkeypatch.setattr(flow, "datetime", Clock)
     engine = MagicMock(name="minute_data_engine")
     monkeypatch.setattr(flow, "get_minute_engine", lambda: engine)
     return engine
@@ -71,17 +77,28 @@ def test_daily_flow_universe_requires_every_traded_market_including_bse(monkeypa
         {"stock_code": code, "volume": 100, "amount": 1000}
         for code in ("000001", "600000", "830799", "920071")
     ]
-    assert flow._read_target_traded_flow_codes(engine, TARGET) == {
+    assert flow._read_target_flow_codes(engine, TARGET) == ({
         "000001", "600000", "830799", "920071",
-    }
+    }, set())
 
 
 def test_existing_backfill_source_is_reused_without_relabeling():
     frame = _flow_frame("600000", source="push2hist")
-    verified, missing = flow._inspect_reusable_flow_partition(
+    verified, missing, optional_count = flow._inspect_reusable_flow_partition(
         frame, trade_date=TARGET, target_codes={"600000"})
     assert not missing
+    assert optional_count == 0
     assert verified["data_source"].tolist() == ["push2hist"]
+
+
+def test_optional_historical_flow_does_not_hide_missing_traded_rows_or_wrong_dates():
+    rows = _flow_frame("600000", "830799")
+    scope = dict(trade_date=TARGET, target_codes={"600000", "920001"}, optional_codes={"830799"})
+    verified, missing, count = flow._inspect_reusable_flow_partition(rows, **scope)
+    assert list(verified.stock_code) == ["600000"] and missing == {"920001"} and count == 1
+    rows.loc[rows.stock_code == "830799", "trade_date"] = LATEST
+    with pytest.raises(RuntimeError, match="another date"):
+        flow._inspect_reusable_flow_partition(rows, **scope)
 
 
 def test_provider_task_cannot_certify_a_partition_missing_bse_flow(monkeypatch):
@@ -241,6 +258,8 @@ def _current_receipt(
         "network_accessed": True,
         "target_code_count": 5000,
         "live_primary_row_count": 5000,
+        "live_primary_first_at": f"{day}T15:00:00+08:00",
+        "live_primary_last_at": f"{day}T15:12:00+08:00",
         "fallback_requested_count": 0,
         "fallback_returned_count": 0,
         "partition_replaced": True,
@@ -467,7 +486,7 @@ def test_ordinary_1520_then_release_retry_never_backlabels_and_converges(
     assert flow._exact_flow_source_items(
         [_item(LATEST)],
         trade_date=LATEST,
-    ) == [_item(LATEST)]
+    ) == [(_item(LATEST), datetime(2026, 8, 27, 15, tzinfo=flow.SHANGHAI))]
 
 
 def test_historical_complete_partition_reuses_without_network_or_write(monkeypatch):
@@ -477,8 +496,8 @@ def test_historical_complete_partition_reuses_without_network_or_write(monkeypat
     monkeypatch.setattr(flow, "_latest_open_trade_date", lambda *_args: LATEST)
     monkeypatch.setattr(
         flow,
-        "_read_target_traded_flow_codes",
-        lambda *_args: target_codes,
+        "_read_target_flow_codes",
+        lambda *_args: (target_codes, set()),
     )
     monkeypatch.setattr(
         flow,
@@ -530,8 +549,8 @@ def test_historical_partial_fetches_only_exact_missing_codes_and_never_live(
     monkeypatch.setattr(flow, "_latest_open_trade_date", lambda *_args: LATEST)
     monkeypatch.setattr(
         flow,
-        "_read_target_traded_flow_codes",
-        lambda *_args: target_codes,
+        "_read_target_flow_codes",
+        lambda *_args: (target_codes, set()),
     )
     monkeypatch.setattr(
         flow,
@@ -548,7 +567,7 @@ def test_historical_partial_fetches_only_exact_missing_codes_and_never_live(
         observed["fallback"] = (set(codes), trade_date)
         return _flow_frame("920001", day=trade_date, source="push2his")
 
-    def write_delta(engine, frame, *, trade_date, expected_codes):
+    def write_delta(engine, frame, *, trade_date, expected_codes, optional_codes):
         observed["write"] = (
             engine,
             frame.copy(),
@@ -609,8 +628,8 @@ def test_historical_invalid_row_is_repaired_without_refetching_verified_row(
     monkeypatch.setattr(flow, "_latest_open_trade_date", lambda *_args: LATEST)
     monkeypatch.setattr(
         flow,
-        "_read_target_traded_flow_codes",
-        lambda *_args: target_codes,
+        "_read_target_flow_codes",
+        lambda *_args: (target_codes, set()),
     )
     monkeypatch.setattr(
         flow,
@@ -627,7 +646,7 @@ def test_historical_invalid_row_is_repaired_without_refetching_verified_row(
         observed["fallback"] = (set(codes), trade_date)
         return _flow_frame("920001", day=trade_date, source="push2his")
 
-    def write_delta(engine, frame, *, trade_date, expected_codes):
+    def write_delta(engine, frame, *, trade_date, expected_codes, optional_codes):
         observed["write_codes"] = set(frame["stock_code"])
         good = existing[existing["stock_code"] == "600000"].copy()
         repaired = pd.concat([good, frame], ignore_index=True)
@@ -753,8 +772,8 @@ def test_historical_invalid_row_fallback_failure_is_data_blocked(monkeypatch):
     monkeypatch.setattr(flow, "_latest_open_trade_date", lambda *_args: LATEST)
     monkeypatch.setattr(
         flow,
-        "_read_target_traded_flow_codes",
-        lambda *_args: target_codes,
+        "_read_target_flow_codes",
+        lambda *_args: (target_codes, set()),
     )
     monkeypatch.setattr(
         flow,
@@ -806,8 +825,8 @@ def test_current_target_still_live_refreshes_when_reuse_flag_is_forced(monkeypat
     monkeypatch.setattr(flow, "_capital_flow_target_kind", lambda *_args: "current")
     monkeypatch.setattr(
         flow,
-        "_read_target_traded_flow_codes",
-        lambda *_args: target_codes,
+        "_read_target_flow_codes",
+        lambda *_args: (target_codes, set()),
     )
     monkeypatch.setattr(
         flow,
@@ -868,6 +887,32 @@ def test_current_target_still_live_refreshes_when_reuse_flag_is_forced(monkeypat
         assert set(published[0][1]["data_source"]) == {"sina_l1"}
 
 
+def test_market_wide_intraday_snapshot_neither_publishes_nor_fans_out(monkeypatch):
+    codes = {str(600000 + index) for index in range(flow.BATCH_PAGE_SIZE + 1)}
+    items = [dict(_item(LATEST, code), f124=_timestamp(LATEST, 10) + 600) for code in codes]
+    monkeypatch.setattr(flow, "_latest_open_trade_date", lambda *_a: LATEST)
+    monkeypatch.setattr(flow, "_read_target_flow_codes", lambda *_a: (codes, set()))
+    monkeypatch.setattr(flow, "fetch_batch", lambda *_a, **_k: items)
+    for name in ("_fetch_missing_flow_rows", "_replace_table_rows_flow_partition_exact"):
+        monkeypatch.setattr(flow, name, lambda *_a, **_k: pytest.fail("stale batch used"))
+    with pytest.raises(RuntimeError, match=f"close evidence missing.*missing_count={len(codes)}"):
+        flow.refresh_flow(object(), trade_date=LATEST)
+
+
+@pytest.mark.parametrize("first_at", [None, "10:10:00", "15:15:00"])
+def test_current_receipt_rejects_missing_intraday_or_inverted_source_range(first_at):
+    receipt = _current_receipt()
+    receipt["execution"]["live_primary_first_at"] = first_at and f"{LATEST}T{first_at}+08:00"
+    assert scheduler_validation._capital_flow_execution_payload(receipt) is None
+
+
+@pytest.mark.parametrize("last_at", ["15:21:01+08:00", "15:12:00+00:00", "15:12:00"])
+def test_current_receipt_rejects_future_or_ambiguous_source_clock(last_at):
+    receipt = _current_receipt()
+    receipt["execution"]["live_primary_last_at"] = f"{LATEST}T{last_at}"
+    assert scheduler_validation._capital_flow_execution_payload(receipt) is None
+
+
 def test_exact_source_date_guard_runs_before_any_capital_flow_write(monkeypatch):
     replace = MagicMock()
     monkeypatch.setattr(flow, "_replace_table_rows_flow_partition_exact", replace)
@@ -877,8 +922,8 @@ def test_exact_source_date_guard_runs_before_any_capital_flow_write(monkeypatch)
     monkeypatch.setattr(flow, "_latest_stock_universe_count", lambda _engine: 1)
     monkeypatch.setattr(
         flow,
-        "_read_target_traded_flow_codes",
-        lambda *_args: {"600000"},
+        "_read_target_flow_codes",
+        lambda *_args: ({"600000"}, set()),
     )
     monkeypatch.setattr(
         flow,
@@ -911,8 +956,8 @@ def test_exact_source_date_guard_drops_old_rows_and_publishes_only_target(
     monkeypatch.setattr(flow, "_capital_flow_target_kind", lambda *_args: "current")
     monkeypatch.setattr(
         flow,
-        "_read_target_traded_flow_codes",
-        lambda _engine, _day: {"600000"},
+        "_read_target_flow_codes",
+        lambda _engine, _day: ({"600000"}, set()),
     )
     monkeypatch.setattr(
         flow,
@@ -954,8 +999,8 @@ def test_exact_flow_includes_new_bse_selector_and_keeps_real_provider_sources(
     )
     monkeypatch.setattr(
         flow,
-        "_read_target_traded_flow_codes",
-        lambda *_args: {"600000", "920001"},
+        "_read_target_flow_codes",
+        lambda *_args: ({"600000", "920001"}, set()),
     )
     monkeypatch.setattr(
         flow,
@@ -1002,8 +1047,8 @@ def test_unresolved_target_code_blocks_before_any_flow_publication(monkeypatch):
     monkeypatch.setattr(flow, "fetch_batch", lambda *_args, **_kwargs: [_item(TARGET)])
     monkeypatch.setattr(
         flow,
-        "_read_target_traded_flow_codes",
-        lambda *_args: {"600000", "920001"},
+        "_read_target_flow_codes",
+        lambda *_args: ({"600000", "920001"}, set()),
     )
     monkeypatch.setattr(
         flow,
@@ -1496,6 +1541,8 @@ def test_flow_only_cli_emits_signed_target_bound_receipt(monkeypatch, capsys):
             "network_accessed": True,
             "target_code_count": 5000,
             "live_primary_row_count": 5000,
+            "live_primary_first_at": f"{TARGET}T15:00:00+08:00",
+            "live_primary_last_at": f"{TARGET}T15:10:00+08:00",
             "fallback_requested_count": 0,
             "fallback_returned_count": 0,
             "partition_replaced": True,

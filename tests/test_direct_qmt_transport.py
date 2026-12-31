@@ -904,7 +904,7 @@ def test_runner_normal_path_can_acquire_closed_history_during_market_hours(tmp_p
     store = SimpleNamespace(
         catalog=lambda asset: {SYMBOL: {"qmt_code": SYMBOL, "asset_class": asset}},
         calendar=lambda start, end: {"2026-09-04": 1},
-        states=lambda name: [], retrying_sources=lambda current: [],
+        states=lambda name, day: [], retrying_sources=lambda current: [],
     )
     runner._stores.update(primary=store, history=store)
     monkeypatch.setattr(runner, "recover_http", lambda: None)

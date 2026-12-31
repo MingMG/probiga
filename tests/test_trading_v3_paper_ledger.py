@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import timedelta
+
 import pytest
 
 from server.api.routers import trading_v3
@@ -208,7 +210,9 @@ def test_paper_ledger_reports_execution_from_bounded_order_evidence(monkeypatch)
     assert evidence["observed_fee_cny"] == 3.5
 
 
-def test_paper_ledger_merges_same_stock_with_weighted_cost(monkeypatch):
+@pytest.mark.parametrize("offset, expected_sellable", [(-1, 400), (0, 400), (1, 0), (None, 0)])
+def test_paper_ledger_merges_same_stock_with_weighted_cost(monkeypatch, offset, expected_sellable):
+    settlement = trading_v3.date.today() + timedelta(days=offset) if offset is not None else None
     monkeypatch.setattr(trading_v3, "get_engine", lambda: _Engine())
     monkeypatch.setattr(v2_repository.TradingV2ReadRepository, "account", lambda self, account_id: {})
     monkeypatch.setattr(
@@ -222,6 +226,7 @@ def test_paper_ledger_merges_same_stock_with_weighted_cost(monkeypatch):
                 "quantity": 400,
                 "remaining_quantity": 400,
                 "sellable_quantity": 400,
+                "settlement_date": settlement,
                 "cost_price": 100.0,
             }
         ],
@@ -236,7 +241,7 @@ def test_paper_ledger_merges_same_stock_with_weighted_cost(monkeypatch):
     position = data["positions"][0]
     assert position["stock_code"] == "688059"
     assert position["quantity"] == 1400
-    assert position["sellable_quantity"] == 400
+    assert position["sellable_quantity"] == expected_sellable
     assert position["cost_price"] == 96.8071
     assert position["current_price"] == 99.8
     assert position["market_value"] == 139_720.0

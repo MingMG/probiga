@@ -125,18 +125,26 @@ def sync_position_states(
             item = features.get(code, {})
             forecast = best_forecast.get(code)
             hypothesis = hypothesis_map.get(code)
-            previous = connection.execute(
-                text(
-                    """
-                    SELECT state
-                    FROM st_position_state_v3
-                    WHERE account_id = :account_id
-                      AND stock_code = :stock_code
-                    LIMIT 1
-                    """
-                ),
-                {"account_id": account_id, "stock_code": code},
-            ).scalar()
+            # The state row outlives a flat position. Keep the exit only while
+            # at least one opening fill from that position is still held.
+            lots = connection.execute(text("""
+                SELECT l.opened_fill_id, s.state, s.entry_date, s.invalidation_json
+                FROM st_position_lot_v2 l
+                LEFT JOIN st_position_state_v3 s
+                  ON s.account_id=l.account_id AND s.stock_code=l.stock_code
+                WHERE l.account_id=:account_id AND l.stock_code=:stock_code
+                  AND l.remaining_quantity > 0
+            """), {"account_id": account_id, "stock_code": code}).mappings().all()
+            if not lots:
+                continue
+            stored = lots[0]
+            active_fills = {str(lot["opened_fill_id"]) for lot in lots if lot["opened_fill_id"]}
+            prior_fills = json.loads(stored["invalidation_json"] or "{}").get("opened_fill_ids")
+            same_position = (
+                bool(active_fills.intersection(prior_fills))
+                if prior_fills else str(stored["entry_date"])[:10] == str(row["entry_date"])[:10]
+            )
+            previous = stored["state"] if same_position else None
             quantity = int(row["quantity"] or 0)
             current_price = float(
                 item.get("price")
@@ -276,7 +284,7 @@ def sync_position_states(
                     quantity * current_price / max(equity, 1.0)
                 ),
                 target_weight=target_map.get(code, 0.0),
-                entry_date=row["entry_date"],
+                entry_date=date.fromisoformat(str(row["entry_date"])[:10]) if row["entry_date"] else None,
                 trade_date=trade_date,
                 trend_valid=trend_valid,
                 hard_stop_triggered=hard_stop,
@@ -361,6 +369,7 @@ def sync_position_states(
                     ),
                     "invalidation_json": json.dumps(
                         {
+                            "opened_fill_ids": sorted(active_fills),
                             "trend_valid": trend_valid,
                             "hard_stop_triggered": hard_stop,
                             "protective_stop": protective_stop,

@@ -86,29 +86,48 @@ def _refresh(primary, **kwargs):
                              reuse_verified_existing=True, **kwargs)
 
 
-def test_historical_reuse_and_receipt_readback_use_both_history_databases(databases, monkeypatch):
+@pytest.mark.parametrize("optional", [[], ["830799"]])
+def test_historical_reuse_and_receipt_readback_use_both_history_databases(databases, monkeypatch, optional):
     primary, _kline, minute, locks = databases
-    _rows(*sorted(CODES)).to_sql("sm_stock_capital_flow_daily", minute, if_exists="append", index=False)
+    _rows(*sorted(CODES), *optional).to_sql("sm_stock_capital_flow_daily", minute, if_exists="append", index=False)
     monkeypatch.setattr(flow, "_fetch_missing_flow_rows", lambda *_a, **_k: pytest.fail("complete historical partition refetched"))
     evidence = {}
     assert _refresh(primary, execution_evidence=evidence) == 2
     assert locks == []
     assert evidence["rows_written"] == 0
+    assert evidence["existing_optional_row_count"] == len(optional)
     assert evidence["source_counts"] == {"east_push2delay": 2}
     payload = {"trade_date": TARGET, "row_count": 2,
                "partition_sha256": evidence["partition_sha256"],
                "source_counts": evidence["source_counts"]}
     valid, reason = scheduler_validation._validate_capital_flow_persisted_receipt(primary, payload)
     assert valid, reason
+    assert f"optional={len(optional)}" in reason
+    assert set(_stored(primary)["stock_code"]) == CODES.union(optional)
     with minute.begin() as conn:
         conn.execute(text("UPDATE sm_stock_capital_flow_daily SET main_net_inflow=999 WHERE stock_code='920001'"))
     valid, _ = scheduler_validation._validate_capital_flow_persisted_receipt(primary, payload)
     assert not valid
 
 
+def test_unknown_historical_flow_code_is_not_optional_at_either_boundary(databases, monkeypatch):
+    primary, _kline, minute, locks = databases
+    _rows(*sorted(CODES)).to_sql("sm_stock_capital_flow_daily", minute, if_exists="append", index=False)
+    monkeypatch.setattr(flow, "_fetch_missing_flow_rows", lambda *_a, **_k: pytest.fail("unexpected repair"))
+    evidence = {}
+    assert _refresh(primary, execution_evidence=evidence) == 2
+    _rows("600002").to_sql("sm_stock_capital_flow_daily", minute, if_exists="append", index=False)
+    with pytest.raises(RuntimeError, match="unexpected_count=1"):
+        _refresh(primary)
+    payload = dict(evidence, trade_date=TARGET, row_count=2)
+    valid, reason = scheduler_validation._validate_capital_flow_persisted_receipt(primary, payload)
+    assert not valid and "unexpected_count=1" in reason
+    assert locks == []
+
+
 def test_historical_delta_and_exact_readback_share_minute_database(databases, monkeypatch):
     primary, _kline, minute, locks = databases
-    original = _rows("600000", value=123)
+    original = _rows("600000", "830799", value=123)
     original.to_sql("sm_stock_capital_flow_daily", minute, if_exists="append", index=False)
     _rows("920001", source="unverified_legacy").to_sql("sm_stock_capital_flow_daily", minute, if_exists="append", index=False)
     calls = []
@@ -121,7 +140,9 @@ def test_historical_delta_and_exact_readback_share_minute_database(databases, mo
     assert calls == [({"920001"}, TARGET)]
     assert locks == [(flow.CAPITAL_FLOW_DAILY_FREEZE_LOCK_NAME, 30)]
     assert evidence["rows_written"] == 1
+    assert evidence["existing_optional_row_count"] == 1
     stored = _stored(primary).set_index("stock_code")
+    assert stored.loc["830799", "main_net_inflow"] == 123
     assert stored.loc["600000", "main_net_inflow"] == 123
     assert stored.loc["600000", "data_source"] == "east_push2delay"
     assert stored.loc["920001", "main_net_inflow"] == 789
@@ -129,6 +150,12 @@ def test_historical_delta_and_exact_readback_share_minute_database(databases, mo
 
 
 def _current_source(monkeypatch):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 9, 11, 18, 30, tzinfo=tz)
+
+    monkeypatch.setattr(flow, "datetime", Clock)
     monkeypatch.setattr(flow, "_capital_flow_target_kind", lambda _day: "current")
     timestamp = int(datetime(2026, 9, 11, 18, tzinfo=flow.SHANGHAI).timestamp())
     monkeypatch.setattr(flow, "fetch_batch", lambda *_a, **_k: [
@@ -136,6 +163,32 @@ def _current_source(monkeypatch):
          **{field: 456 for field in flow.CAPITAL_FLOW_FIELDS.values()}}
         for code in sorted(CODES)
     ])
+
+
+@pytest.mark.parametrize("hour", [10, 19])
+def test_current_flow_uses_dated_fallback_for_early_or_future_vendor_clocks(databases, monkeypatch, hour):
+    primary, _kline, _minute, _locks = databases
+    _current_source(monkeypatch)
+    items = flow.fetch_batch()
+    items[1]["f124"] = int(datetime(2026, 9, 11, hour, 10, tzinfo=flow.SHANGHAI).timestamp())
+    monkeypatch.setattr(flow, "fetch_batch", lambda *_a, **_k: items)
+    def fallback(codes, *, trade_date):
+        assert codes == {"920001"} and trade_date == TARGET
+        return _rows("920001", source="push2his", value=123)
+
+    monkeypatch.setattr(flow, "_fetch_missing_flow_rows", fallback)
+    evidence = {}
+    assert _refresh(primary, execution_evidence=evidence) == 2
+    assert evidence["live_primary_row_count"] == evidence["fallback_returned_count"] == 1
+    assert evidence["live_time_exclusions"] == {"pre_close": int(hour < 15), "future": int(hour > 18)}
+    assert evidence["live_primary_first_at"] == evidence["live_primary_last_at"] == TARGET + "T18:00:00+08:00"
+    payload = dict(evidence, execution=evidence, execution_mode=evidence["mode"], trade_date=TARGET, row_count=2)
+    assert scheduler_validation._capital_flow_execution_payload(payload) is not None
+    assert scheduler_validation._validate_capital_flow_persisted_receipt(primary, payload)[0]
+    stored = _stored(primary).set_index("stock_code")
+    assert stored.loc["600000", "main_net_inflow"] == 456
+    assert stored.loc["920001", "main_net_inflow"] == 123
+    assert stored.loc["920001", "data_source"] == "push2his"
 
 
 @pytest.mark.parametrize("break_readback", [False, True])

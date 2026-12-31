@@ -119,6 +119,7 @@ def test_generate_text_uses_interactions_api_and_returns_metadata(monkeypatch):
         assert res == {
             "text": "结论：基本面稳健。",
             "interaction_id": "int_123",
+            "source": "gemini_api",
             "model": DEFAULT_TEXT_MODEL,
         }
         assert interactions.calls == [
@@ -572,3 +573,18 @@ def test_generate_infographic_supports_svg_layering_and_png():
     assert "<svg" in res["svg_text"]
     assert res["image_base64"] == base64.b64encode(png_raw).decode("ascii")
     assert interactions.calls[0]["generation_config"]["image_config"] == {"task": "svg_layering"}
+
+
+def test_explicit_model_skips_implicit_local_selection(monkeypatch):
+    from server.common import gemini_api
+    from server.engine import ai_copilot
+    monkeypatch.setenv("PROBIGA_LOCAL_AGY_FALLBACK", "1")
+    monkeypatch.setattr(ai_copilot, "is_local_agy_available", lambda: True)
+    monkeypatch.setattr(ai_copilot, "generate_local_llm_text", lambda *a, **k: ("local", "antigravity", "default"))
+    sdk = _FakeInteractions(SimpleNamespace(id="test", output_text="reply", model="resolved"))
+    monkeypatch.setattr(gemini_api, "_build_client", lambda **k: SimpleNamespace(interactions=sdk))
+    monkeypatch.setattr(gemini_api, "record_gemini_usage", lambda **k: None)
+    result = generate_text("test", model="chosen")
+    assert sdk.calls[0]["model"] == "chosen"
+    assert (result["source"], result["model"]) == ("gemini_api", "resolved")
+    assert generate_text("test")["source"] == "antigravity_agy"

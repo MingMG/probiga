@@ -19,11 +19,12 @@ def bars_fixture(n=75):
         for code, rate in [("000001", 1.01), ("000002", .99)] for i, day in enumerate(days)]
 
 
-def test_trailing_features_match_actual_close_producer_without_future_bars():
+@pytest.mark.parametrize("offset", [18, 19, 62])
+def test_trailing_features_match_actual_close_producer_without_future_bars(offset):
     from biz.analysis.sync_analysis_fast import _kline_technical_window
     raw = bars_fixture()
     result = technical_history(raw)
-    target = sorted(set(r["trade_date"] for r in raw))[62]
+    target = sorted(set(r["trade_date"] for r in raw))[offset]
     frame = pd.DataFrame(raw)
     frame["trade_date"] = pd.to_datetime(frame.trade_date).dt.date
     frame = frame.sort_values(["stock_code", "trade_date"])
@@ -31,7 +32,7 @@ def test_trailing_features_match_actual_close_producer_without_future_bars():
     expected = _kline_technical_window(frame.copy(), date.fromisoformat(target)).set_index("stock_code")
     actual = result.loc[result.trade_date == target].set_index("stock_code")
     for key in ["pct_5", "pct_20", "previous_change_pct", "dist_ma20", "volatility_20", "amount_ratio_5", "amount_ratio_20", "drawdown_60", "from_low_60"]:
-        assert actual[key].tolist() == pytest.approx(expected[key].tolist())
+        assert actual[key].tolist() == pytest.approx(expected[key].tolist(), nan_ok=True)
     changed = deepcopy(raw)
     for row in changed:
         if row["trade_date"] > target:
@@ -48,6 +49,94 @@ def test_duplicate_or_missing_market_facts_are_not_zero_filled():
     raw[0]["pre_close"] = None
     with pytest.raises(ValueError, match="缺失"):
         technical_history(raw)
+
+
+@pytest.mark.parametrize("offset", [1, 16, 17])
+@pytest.mark.parametrize("window,field,gaps", [(60, "drawdown_60", (30, 31)), (20, "pct_20", (19,))])
+def test_effective_history_is_independent_of_signal_checkpoint(monkeypatch, offset, window, field, gaps):
+    from server.engine import strategy_price_backtest as price
+    from server.engine.strategy_rule_language import RULE_SCHEMA
+
+    dates = pd.bdate_range("2026-06-01", periods=window + 21).strftime("%Y-%m-%d").tolist()
+    sessions = dates[window:]
+    target = sessions[offset]
+    codes = [f"{i:06d}" for i in range(1, 11)]
+    bars = [dict(stock_code=code, trade_date=day, open=10., pre_close=10.,
+                 close=10., high=10.1, low=9.9, volume=1e7, amount=1e8)
+            for code in codes for i, day in enumerate(dates)
+            if code != codes[0] or i not in gaps]
+    bars[offset - 1].update(high=11., close=11.)
+    bars[offset].update(pre_close=11.)
+    rule = dict(schema=RULE_SCHEMA, market_all=[], entry_any=[], top_n=1, holding_days=1, stop_loss_pct=5,
+                entry_all=[dict(field=field, op="gt", value=-5)],
+                ranking=[dict(field=field, ascending=False, weight=1)])
+    proposal = dict(rule_hash="a" * 64, rule=rule)
+    counts = {day: sum(b["trade_date"] == day for b in bars) for day in dates}
+    monkeypatch.setattr(price, "_input_parts", lambda *_: {"fixture": {"row_counts": counts}})
+    monkeypatch.setattr(price, "_identity_rows", lambda _, day: ({
+        code: dict(short_name="样本", industry_name="银行", industry_snapshot_date=day,
+                   industry_snapshot_source="gj_big_qmt_inner", membership_proof_sha256="b" * 64)
+        for code in codes}, {"status": "VERIFIED"}))
+
+    saved = {}
+
+    def run(cursor, end):
+        signals = {day: saved[day] for day in sessions[:cursor]}
+        monkeypatch.setattr(price, "_partitions", lambda *args: signals if args[-1] == "S" else {})
+        campaign = dict(run_id="a"*64, rule_hash="b"*64, contract="c"*64, phase="SIGNALS", cursor=cursor,
+                        sessions=sessions[:end], input_sessions=dates[:window+end], warmup_count=window,
+                        knowledge_cutoff="2026-12-05 18:00:00", completed_units=cursor, total_units=2*window+3*end)
+        def read_bars(_, days, *_args):
+            assert set(days) <= set(campaign["input_sessions"])
+            return [b for b in bars if b["trade_date"] in days]
+        monkeypatch.setattr(price, "_read_bars", read_bars)
+        events = []
+        for _ in range(2):
+            campaign, parts = price.advance_replay(None, {"proposal_generated_at": "2026-12-05 18:00:00"},
+                                                   [proposal], campaign)
+            events.extend(parts)
+            saved.update({e["after"]["day"]: e["after"] for e in parts})
+            if campaign["phase"] != "SIGNALS" or campaign["cursor"] > offset:
+                break
+        part = next(e["after"] for e in events if e["after"]["day"] == target)
+        assert not part["incomplete_history"]
+        picked = part["signals_by_rule"][proposal["rule_hash"]]
+        result = replay_rule(rule, picked, bars, dates)
+        return picked, result["trades"]
+
+    batch = run(0, len(sessions))
+    assert saved[sessions[0]]["incomplete_history"] == {codes[0]: window + 1 - len(gaps)}
+    assert batch == run(offset - 1, len(sessions)) == run(offset, len(sessions)) == run(offset, offset + 1)
+    assert batch[0][0]["stock_code"] == batch[1][0]["stock_code"] == codes[1]
+    assert batch[0][0]["score"] == 55  # Excluding the reopened stock would falsely give 50.
+    assert pd.isna(technical_history(bars[:19]).iloc[-1][field])
+
+
+def test_effective_history_skips_prelisting_scans_and_bounds_memory(monkeypatch):
+    from server.engine import strategy_price_backtest as price
+
+    dates = pd.bdate_range("2026-01-01", periods=160).strftime("%Y-%m-%d").tolist()
+    # A new listing has 3 observations. An older security needs exactly one earlier close.
+    bars = [dict(stock_code=code, trade_date=day, open=10., close=10., pre_close=10.,
+                 high=11. if i == 95 else 10.1, low=9.9, volume=100, amount=1000)
+            for code in ("000001", "000002") for i, day in enumerate(dates)
+            if (code == "000001" and i not in (100, 101)) or (code == "000002" and i >= 153)]
+    counts = {day: sum(b["trade_date"] == day for b in bars) for day in dates}
+    inputs = {"fixture": {"row_counts": counts}}
+    campaign = dict(sessions=dates[60:], input_sessions=dates, warmup_count=60, cursor=96,
+                    knowledge_cutoff="2026-12-05 18:00:00")
+    signals = {dates[155]: {"history_counts": {"000001": 154, "000002": 3}}}
+    reads = []
+    def read_bars(_, days, *_args):
+        reads.append(days)
+        return [b for b in bars if b["trade_date"] in days]
+    monkeypatch.setattr(price, "_read_bars", read_bars)
+    monkeypatch.setattr(price, "MAX_HISTORY_ROWS", 70)
+    frame, totals = price._signal_history(None, campaign, inputs, signals, dates[156:])
+    assert reads == [dates[96:], dates[95:96]]
+    assert totals == {"000001": 158, "000002": 7}
+    reopened, recent = frame.loc[frame.trade_date == dates[156], "drawdown_60"]
+    assert reopened == pytest.approx((10 / 11 - 1) * 100) and pd.isna(recent)
 
 
 def test_unrelated_ai_and_flow_scores_still_require_original_frozen_evidence():
@@ -316,6 +405,16 @@ def test_daily_bars_resume_committed_dates_after_real_query_budget_interrupt(mon
             assert 'FROM sm_stock_kline k' not in statement
         event.listen(c, 'before_cursor_execute', no_source_read)
         assert price._read_bars(c, days, inputs, '2026-11-22') == result
+        # Frozen days are read first. The consumer needs the latest observations
+        # per stock even when the last day precedes the other partitions in memory.
+        mixed = deepcopy(inputs)
+        mixed["bound"]["proofs"] = {days[-1]: {"provider": "qmt_datadir"}}
+        with monkeypatch.context() as patch:
+            patch.setattr(price, "_frozen_native_bars", lambda *_: [
+                r for r in reversed(result) if r["trade_date"] == days[-1]
+            ])
+            bars = price._read_bars(c, days, mixed, "2026-11-22")
+            assert [row["trade_date"] for row in bars if row["stock_code"] == codes[0]] == days
         event.remove(c, 'before_cursor_execute', no_source_read)
         c.execute(text("UPDATE sm_stock_kline SET close=99,received_at='2026-11-23'"))
         assert price._read_bars(c, days, inputs, '2026-11-22') == result

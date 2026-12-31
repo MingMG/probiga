@@ -125,11 +125,13 @@ class LiveSwitchPayload(BaseModel):
 
 
 class SemiAutoOrderPayload(BaseModel):
+    account_ref: str = Field(pattern=r"^[a-f0-9]{64}$")
+    confirmation_id: str = Field(pattern=r"^[a-f0-9]{32}$")
     stock_code: str = Field(..., min_length=6, max_length=6)
     stock_name: str = Field(default="")
     side: str = Field(..., pattern=r"^(BUY|SELL|buy|sell)$")
     quantity: int = Field(..., gt=0, le=1000000)
-    limit_price: float = Field(..., gt=0)
+    limit_price: float = Field(..., gt=0, allow_inf_nan=False)
     price_type: str = Field(default="LIMIT", pattern=r"^LIMIT$")
     source_track: str = Field(default="COCKPIT")
 
@@ -155,6 +157,7 @@ def live_broker_switch(payload: LiveSwitchPayload):
 def live_broker_order(payload: SemiAutoOrderPayload):
     return submit_semi_auto_order(
         get_engine(),
+        account_ref=payload.account_ref, confirmation_id=payload.confirmation_id,
         stock_code=payload.stock_code,
         stock_name=payload.stock_name,
         side=payload.side,
@@ -170,7 +173,13 @@ def live_broker_cancel(order_uid: str = Path(..., min_length=8, max_length=40)):
     return cancel_queued_order(get_engine(), order_uid)
 
 
-class BridgeSyncPayload(BaseModel):
+class BridgeIdentity(BaseModel):
+    account_ref: str = Field(default="", pattern=r"^(?:[a-f0-9]{64})?$")
+    bridge_instance: str = Field(default="", pattern=r"^(?:[a-f0-9]{32})?$")
+
+
+class BridgeSyncPayload(BridgeIdentity):
+    source_at: float = Field(default=0.0, ge=0, allow_inf_nan=False)
     account_mask: str = Field(default="")
     total_asset: float = Field(default=0.0)
     cash: float = Field(default=0.0)
@@ -181,9 +190,9 @@ class BridgeSyncPayload(BaseModel):
     bridge_note: str = Field(default="")
 
 
-class BridgeOrderAckPayload(BaseModel):
+class BridgeOrderAckPayload(BridgeIdentity):
     order_uid: str = Field(..., min_length=8, max_length=40)
-    status: str = Field(..., pattern=r"^(SUBMITTED|FILLED|BLOCKED|REJECTED|CANCELLED)$")
+    status: str = Field(..., pattern=r"^(SUBMITTED|FILLED|BLOCKED|REJECTED|CANCELLED|UNKNOWN)$")
     broker_order_id: str = Field(default="")
     broker_msg: str = Field(default="")
 
@@ -192,6 +201,7 @@ class BridgeOrderAckPayload(BaseModel):
 def live_broker_bridge_sync(payload: BridgeSyncPayload):
     res = sync_from_bigqmt_bridge(
         get_engine(),
+        account_ref=payload.account_ref, bridge_instance=payload.bridge_instance, source_at=payload.source_at,
         account_mask=payload.account_mask,
         total_asset=payload.total_asset,
         cash=payload.cash,
@@ -211,6 +221,7 @@ def live_broker_bridge_sync(payload: BridgeSyncPayload):
 def live_broker_bridge_ack(payload: BridgeOrderAckPayload):
     return ack_bridge_order(
         get_engine(),
+        account_ref=payload.account_ref, bridge_instance=payload.bridge_instance,
         order_uid=payload.order_uid,
         status=payload.status,
         broker_order_id=payload.broker_order_id,

@@ -165,7 +165,7 @@ def test_eastmoney_daily_deals_parse_split_fills_and_preview_idempotency(monkeyp
     ).encode("utf-8")
 
     records = hot_data._parse_statement_table(sample, "paste.txt")
-    parsed = hot_data._parse_statement_records(records)
+    parsed = hot_data._parse_statement_records(records, statement_date="2026-12-28")
     assert parsed["mode"] == "trades"
     assert len(parsed["rows"]) == 4
     deals = {r["deal_id"] for r in parsed["rows"]}
@@ -175,9 +175,10 @@ def test_eastmoney_daily_deals_parse_split_fills_and_preview_idempotency(monkeyp
     monkeypatch.setattr(
         hot_data,
         "_read_sql",
-        lambda sql, params=None: [{"1": 1}] if (params and "0106000012868749" in str(params.get("pat") or "")) else [],
+        lambda sql, params=None: [{**parsed["rows"][0], "trans_time": "09:53:57",
+                                  "reason": "交割单导入 [deal:0106000012868749]"}],
     )
-    prev = hot_data._portfolio_import_statement_sync(sample, "paste.txt", preview=True)
+    prev = hot_data._portfolio_import_statement_sync(sample, "paste.txt", preview=True, statement_date="2026-12-28")
     assert prev["status"] == "ok" and prev["preview"] is True
     assert prev["new_count"] == 3 and prev["duplicate_count"] == 1
 

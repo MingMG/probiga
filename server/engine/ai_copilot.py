@@ -148,6 +148,7 @@ def generate_local_llm_text(
                 prompt,
                 system_instruction=system_instruction or None,
                 store=False,
+                model=model,
                 timeout_seconds=max(12, int(timeout_sec)),
                 _allow_local_agy=False,
             )
@@ -159,7 +160,7 @@ def generate_local_llm_text(
 
     # 3. DeepSeek OpenAI-compatible API
     ds_key, _ds_model_cfg = _resolve_deepseek_creds()
-    if allow_remote_fallback and ds_key:
+    if allow_remote_fallback and not model and ds_key:
         try:
             txt, ds_model = _call_deepseek_chat(
                 prompt,

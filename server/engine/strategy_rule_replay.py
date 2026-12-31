@@ -4,9 +4,10 @@ from __future__ import annotations
 from datetime import date, datetime
 
 from server.common.pit_execution_guard import daily_bar_execution_disposition
+from server.common.research_execution_math import (
+    _execution_fee_with_impact, _stock_rule, continuous_reference, opening_buy_fills, opening_price,
+)
 from server.engine.strategy_statistical_guards import newey_west_nav_statistics
-from server.trading_v3.backtest import _execution_fee_with_impact
-from server.trading_v2.instrument_registry import _stock_rule
 from server.engine.strategy_rule_language import finite
 
 
@@ -33,23 +34,19 @@ def replay_rule(rule, signals, bars, sessions, *, initial_cash=250000.0, evaluat
         known = datetime.fromisoformat(signal["signal_known_at"])
         possible = [day for day in sessions if datetime.fromisoformat(day + " 09:30:00") > known]
         if not possible:
-            dispositions.append({"stock_code": signal["stock_code"], "status": "RIGHT_CENSORED", "reason": "尚无决策后的交易日"})
+            dispositions.append({"stock_code": signal["stock_code"], "side": "BUY", "status": "RIGHT_CENSORED", "reason": "尚无决策后的交易日"})
         else:
             entries.setdefault(possible[0], []).append(signal)
     cash, previous_nav = float(initial_cash), float(initial_cash)
     invalid_nav = False
     for index, day in enumerate(sessions):
-        # Opening exits and entries use the same opening event; an exit cannot
-        # fund an entry retroactively. Entry budgets use cash carried overnight.
+        # Neither a same-open exit nor a later rejection can free a slot or budget.
         opening_cash = cash
+        reserved, buys = positions.copy(), {}
         for code in list(positions):
             position = positions[code]
             row = prices.get((day, code))
-            previous = prices.get((sessions[index - 1], code)) if index else None
-            reference = finite(row.get("pre_close")) if row else None
-            prior_close = finite(previous.get("close")) if previous else None
-            if (reference is not None and prior_close is not None and position["entry_index"] < index
-                    and abs(reference - prior_close) > max(0.011, prior_close * 1e-4)):
+            if row and not continuous_reference(position["last_close"], row, position["tick_size"]):
                 invalid_nav = True
                 position["cashflow_unknown"] = True
                 dispositions.append({"stock_code": code, "trade_date": day, "status": "DATA_BLOCKED", "reason": "公司行动或价格版本变化缺少可核对现金流证据"})
@@ -61,11 +58,12 @@ def replay_rule(rule, signals, bars, sessions, *, initial_cash=250000.0, evaluat
                 price = float(disposition["open_price"])
                 value = position["quantity"] * price
                 amount = float(row["amount"])
+                if value / amount > 0.01:
+                    dispositions.append({"stock_code": code, "trade_date": day, "side": "SELL", "quantity": position["quantity"],
+                                         "status": "KNOWN_UNFILLED", "reason": "流动性约束，顺延退出"})
+                    continue
                 fee, impact = _execution_fee_with_impact(value, account=ACCOUNT, sell=True,
                     participation_rate=value / amount, maximum_participation_rate=0.01)
-                if value / amount > 0.01:
-                    dispositions.append({"stock_code": code, "trade_date": day, "side": "SELL", "status": "KNOWN_UNFILLED", "reason": "流动性约束，顺延退出"})
-                    continue
                 cash += value - fee
                 pnl = (value - fee - position["entry_value"] - position["entry_fee"]
                        if not position.get("cashflow_unknown") else None)
@@ -79,54 +77,54 @@ def replay_rule(rule, signals, bars, sessions, *, initial_cash=250000.0, evaluat
                 del positions[code]
         for signal in sorted(entries.get(day, []), key=lambda s: (s["rank"], s["stock_code"])):
             code, row = signal["stock_code"], prices.get((day, signal["stock_code"]))
-            disposition = daily_bar_execution_disposition(row, side="BUY")
-            if not disposition["executable"]:
-                dispositions.append({"stock_code": code, "trade_date": day, "side": "BUY", **disposition})
+            buy = {"stock_code": code, "trade_date": day, "side": "BUY"}
+            price = opening_price(row)
+            if price is None:
+                dispositions.append({**buy, "status": "DATA_BLOCKED",
+                                     "reason": "INVALID_DAILY_PRICE" if row else "MISSING_DAILY_BAR"})
                 continue
             if not signal.get("industry"):
-                dispositions.append({"stock_code": code, "trade_date": day, "status": "DATA_BLOCKED", "reason": "缺少决策时点可用的行业证据"})
+                dispositions.append({**buy, "status": "DATA_BLOCKED", "reason": "缺少决策时点可用的行业证据"})
                 continue
             if not signal.get("stock_name"):
-                dispositions.append({"stock_code": code, "trade_date": day, "status": "DATA_BLOCKED", "reason": "缺少冻结证券名称，无法检查特殊处理状态"})
+                dispositions.append({**buy, "status": "DATA_BLOCKED", "reason": "缺少冻结证券名称，无法检查特殊处理状态"})
                 continue
             instrument = _stock_rule({"stock_code": code, "short_name": signal["stock_name"]}, date.fromisoformat(day))
             if not instrument["can_buy"]:
-                dispositions.append({"stock_code": code, "trade_date": day, "status": "KNOWN_UNFILLED", "reason": "冻结特殊处理状态不允许买入"})
+                dispositions.append({**buy, "status": "KNOWN_UNFILLED", "reason": "冻结特殊处理状态不允许买入"})
                 continue
-            if code in positions or len(positions) >= 5:
-                dispositions.append({"stock_code": code, "trade_date": day, "status": "KNOWN_UNFILLED", "reason": "重复持仓、仓位容量或行业证据限制"})
+            if code in reserved or len(reserved) >= 5:
+                dispositions.append({**buy, "status": "KNOWN_UNFILLED", "reason": "重复持仓、仓位容量或行业证据限制"})
                 continue
-            industry_value = sum(p["entry_value"] for p in positions.values() if p["industry"] == signal["industry"])
-            price = float(disposition["open_price"])
+            industry_value = sum(p["entry_value"] for p in reserved.values() if p["industry"] == signal["industry"])
             prior_amounts = [float(prices[(prior, code)]["amount"]) for prior in sessions[max(0, index - 20):index]
                              if (prior, code) in prices and finite(prices[(prior, code)].get("amount")) is not None
                              and float(prices[(prior, code)]["amount"]) >= 0]
             if len(prior_amounts) != 20:
-                dispositions.append({"stock_code": code, "trade_date": day, "status": "DATA_BLOCKED", "reason": "缺少入场前20个交易日流动性证据"})
+                dispositions.append({**buy, "status": "DATA_BLOCKED", "reason": "缺少入场前20个交易日流动性证据"})
                 continue
             cap = sum(prior_amounts) / 20 * 0.01
-            budget = min(initial_cash * 0.1, initial_cash * 0.3 - industry_value, opening_cash, cash, cap)
+            budget = min(initial_cash * 0.1, initial_cash * 0.3 - industry_value, opening_cash, cap)
             lot = instrument["buy_lot_size"]
             quantity = max(0, int(budget / (price * 1.01) / lot) * lot)
             if quantity < instrument["first_buy_minimum"]:
-                dispositions.append({"stock_code": code, "trade_date": day, "status": "KNOWN_UNFILLED", "reason": "现金或成交容量不足一手"})
+                dispositions.append({**buy, "status": "KNOWN_UNFILLED", "reason": "现金或成交容量不足一手"})
                 continue
             value = quantity * price
-            if value / float(row["amount"]) > 0.01:
-                dispositions.append({"stock_code": code, "trade_date": day, "status": "KNOWN_UNFILLED", "reason": "事后成交容量不足，原订单不按未来成交额缩量重算"})
-                continue
             fee, impact = _execution_fee_with_impact(value, account=ACCOUNT, sell=False,
                 participation_rate=value / (sum(prior_amounts) / 20), maximum_participation_rate=0.01)
-            if value + fee > min(opening_cash, cash):
-                dispositions.append({"stock_code": code, "trade_date": day, "status": "KNOWN_UNFILLED", "reason": "含费用后现金不足"})
+            if value + fee > opening_cash:
+                dispositions.append({**buy, "status": "KNOWN_UNFILLED", "reason": "含费用后现金不足"})
                 continue
-            cash -= value + fee
             opening_cash -= value + fee
-            positions[code] = {"quantity": quantity, "stock_name": signal["stock_name"], "industry": signal["industry"], "entry_value": value,
+            reserved[code] = buys[code] = {"quantity": quantity, "stock_name": signal["stock_name"], "industry": signal["industry"], "entry_value": value,
                 "entry_fee": fee, "entry_impact": impact, "entry_price": price, "entry_day": day,
                 "entry_index": index, "signal_known_at": signal["signal_known_at"],
-                "instrument_rule_version": instrument["rule_version"],
+                "instrument_rule_version": instrument["rule_version"], "tick_size": instrument["tick_size"],
                 "stop": price * (1 - float(rule["stop_loss_pct"]) / 100), "exit_pending": False, "exit_reason": ""}
+        for code, order in opening_buy_fills(day, buys, prices, dispositions):
+            cash -= order["entry_value"] + order["entry_fee"]
+            positions[code] = order
         marked = 0.0
         for code, position in positions.items():
             row = prices.get((day, code))
@@ -135,6 +133,7 @@ def replay_rule(rule, signals, bars, sessions, *, initial_cash=250000.0, evaluat
                 position["cashflow_unknown"] = True
                 dispositions.append({"stock_code": code, "trade_date": day, "status": "DATA_BLOCKED", "reason": "持仓估值缺行情"})
                 continue
+            position["last_close"] = row["close"]
             marked += position["quantity"] * float(row["close"])
             if float(row["low"]) <= position["stop"] or index - position["entry_index"] + 1 >= rule["holding_days"]:
                 position.update(exit_pending=True, exit_reason="保护止损" if float(row["low"]) <= position["stop"] else "持有期到期")

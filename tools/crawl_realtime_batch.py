@@ -66,6 +66,7 @@ SESSION.headers.update({
 SESSION.trust_env = False
 
 BATCH_API = "https://push2delay.eastmoney.com/api/qt/clist/get"
+BATCH_PAGE_SIZE = 100
 CAPITAL_FLOW_RESULT_SCHEMA = "probiga.capital-flow-batch-result.v1"
 CAPITAL_FLOW_TASK_TYPE = "capital_flow_batch_fast"
 CAPITAL_FLOW_DATASET = "stock_capital_flow_daily"
@@ -258,7 +259,7 @@ def _require_open_trade_date(engine, trade_date: str) -> None:
         )
 
 
-def _eastmoney_source_trade_date(value) -> str:
+def _eastmoney_source_time(value) -> datetime:
     try:
         timestamp = float(value)
         if timestamp > 10_000_000_000:
@@ -272,29 +273,30 @@ def _eastmoney_source_trade_date(value) -> str:
         raise RuntimeError(
             "DATA_BLOCKED: capital-flow source timestamp is invalid"
         )
-    return parsed.date().isoformat()
+    return parsed
 
 
-def _exact_flow_source_items(items: list[dict], *, trade_date: str) -> list[dict]:
-    """Keep only target-session rows and reject any newer live snapshot."""
+def _exact_flow_source_items(items: list[dict], *, trade_date: str) -> list[tuple[dict, datetime]]:
+    """Use f124 as the vendor clock, never as proof a stock traded at close."""
 
-    accepted: list[dict] = []
+    accepted = []
     future_dates: set[str] = set()
     for item in items:
         try:
-            source_date = _eastmoney_source_trade_date(item.get("f124"))
+            stamp = _eastmoney_source_time(item.get("f124"))
         except RuntimeError:
             continue
+        source_date = stamp.date().isoformat()
         if source_date > trade_date:
             future_dates.add(source_date)
         elif source_date == trade_date:
-            accepted.append(item)
+            accepted.append((item, stamp))
     if future_dates:
         raise RuntimeError(
             "DATA_BLOCKED: capital-flow live source is newer than target date: "
             f"target={trade_date} source_dates={sorted(future_dates)}"
         )
-    if not accepted:
+    if items and not accepted:
         raise RuntimeError(
             "DATA_BLOCKED: capital-flow source has no exact target-date rows: "
             f"target={trade_date}"
@@ -325,8 +327,8 @@ def _required_finite_float(value, *, field: str, stock_code: str) -> float:
     return number
 
 
-def _read_target_traded_flow_codes(engine, trade_date: str) -> set[str]:
-    """Return the exact target-session K-line set that requires daily flow."""
+def _read_target_flow_codes(engine, trade_date: str) -> tuple[set[str], set[str]]:
+    """Separate required traded codes from proven zero-volume, zero-amount codes."""
 
     statement = text(
         "SELECT stock_code, volume, amount FROM sm_stock_kline "
@@ -378,7 +380,7 @@ def _read_target_traded_flow_codes(engine, trade_date: str) -> set[str]:
             "DATA_BLOCKED: target-date traded K-line universe is empty for capital flow: "
             f"target={trade_date}"
         )
-    return traded
+    return traded, seen - traded
 
 
 def _primary_flow_frame(
@@ -386,12 +388,14 @@ def _primary_flow_frame(
     *,
     trade_date: str,
     target_codes: set[str],
-) -> pd.DataFrame:
+) -> tuple[pd.DataFrame, dict[str, int]]:
     """Normalize only complete primary-provider rows in the target universe."""
 
     rows: list[dict] = []
     seen: set[str] = set()
-    for item in items:
+    excluded = {"pre_close": 0, "future": 0}
+    received_at = datetime.now(SHANGHAI)
+    for item, stamp in _exact_flow_source_items(items, trade_date=trade_date):
         code = str(item.get("f12") or "").strip().zfill(6)
         if code not in target_codes:
             continue
@@ -401,6 +405,11 @@ def _primary_flow_frame(
                 f"target stock: stock_code={code}"
             )
         seen.add(code)
+        # Earlier times can be legitimate. Resolve these codes from the
+        # dated daily endpoint instead of treating the snapshot as final.
+        if stamp.hour < 15 or stamp > received_at:
+            excluded["pre_close" if stamp.hour < 15 else "future"] += 1
+            continue
         try:
             values = {
                 output_name: _required_finite_float(
@@ -420,9 +429,10 @@ def _primary_flow_frame(
                 "trade_date": trade_date,
                 **values,
                 "data_source": CAPITAL_FLOW_PRIMARY_SOURCE,
+                "source_time": stamp,
             }
         )
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows), excluded
 
 
 def _validated_fallback_row(
@@ -774,8 +784,9 @@ def _inspect_reusable_flow_partition(
     *,
     trade_date: str,
     target_codes: set[str],
-) -> tuple[pd.DataFrame, set[str]]:
-    """Return verified persisted rows and the exact identities still needing repair."""
+    optional_codes: set[str] | frozenset[str] = frozenset(),
+) -> tuple[pd.DataFrame, set[str], int]:
+    """Return verified rows, repair identities and the count of optional rows."""
 
     required = {
         "stock_code",
@@ -784,7 +795,7 @@ def _inspect_reusable_flow_partition(
         "data_source",
     }
     if frame is None or frame.empty:
-        return pd.DataFrame(columns=sorted(required)), set(target_codes)
+        return pd.DataFrame(columns=sorted(required)), set(target_codes), 0
     if not required.issubset(frame.columns):
         raise RuntimeError(
             "DATA_BLOCKED: persisted capital-flow partition shape is incomplete"
@@ -800,9 +811,13 @@ def _inspect_reusable_flow_partition(
         raise RuntimeError(
             "DATA_BLOCKED: persisted capital-flow partition contains another date"
         )
-    # Older collectors also stored B shares and nontraded stocks. They remain
-    # untouched in storage; the A-share traded-universe proof only inspects
-    # its own target identities. Newly fetched frames still reject extras.
+    stored_codes = set(result["stock_code"])
+    unexpected = stored_codes - target_codes - optional_codes
+    if unexpected:
+        raise RuntimeError(
+            "DATA_BLOCKED: persisted capital-flow rows outside target-date K-line universe: "
+            f"unexpected_count={len(unexpected)} unexpected_sample={sorted(unexpected)[:20]}"
+        )
     result = result[result["stock_code"].isin(target_codes)].copy()
 
     allowed_sources = PUBLIC_DAILY_FLOW_SOURCES
@@ -830,7 +845,7 @@ def _inspect_reusable_flow_partition(
     # Invalid target identities are repair candidates, not a reason to discard
     # an otherwise verified historical partition.  The caller fetches only this
     # exact missing set and the delta publisher updates only those business keys.
-    return verified, set(target_codes) - verified_codes
+    return verified, set(target_codes) - verified_codes, len(stored_codes & optional_codes)
 
 
 def _flow_partition_sha256(frame: pd.DataFrame) -> str:
@@ -867,17 +882,19 @@ def _record_flow_execution_evidence(
     rows_written: int,
     live_source_called: bool,
     historical_fallback_called: bool,
-    live_primary_row_count: int,
     fallback_requested_count: int,
     fallback_returned_count: int,
     partition_replaced: bool,
     frame: pd.DataFrame,
+    existing_optional_row_count: int = 0,
+    live_primary: pd.DataFrame | None = None,
+    excluded_times: dict[str, int] | None = None,
     repair_frame: pd.DataFrame | None = None,
     verified_existing_frame: pd.DataFrame | None = None,
 ) -> None:
     if evidence is None:
         return
-    captured_at = datetime.now().isoformat(timespec="seconds")
+    captured_at = datetime.now(SHANGHAI).replace(tzinfo=None).isoformat(timespec="seconds")
     evidence.clear()
     evidence.update({
         "mode": mode,
@@ -885,13 +902,14 @@ def _record_flow_execution_evidence(
         "captured_at": captured_at,
         "reuse_verified_existing": bool(reuse_verified_existing),
         "existing_row_count": int(existing_row_count),
+        "existing_optional_row_count": existing_optional_row_count,
         "missing_before_count": int(missing_before_count),
         "rows_written": int(rows_written),
         "live_source_called": bool(live_source_called),
         "historical_fallback_called": bool(historical_fallback_called),
         "network_accessed": bool(live_source_called or historical_fallback_called),
         "target_code_count": len(frame),
-        "live_primary_row_count": int(live_primary_row_count),
+        "live_primary_row_count": len(live_primary) if live_primary is not None else 0,
         "fallback_requested_count": int(fallback_requested_count),
         "fallback_returned_count": int(fallback_returned_count),
         "partition_replaced": bool(partition_replaced),
@@ -904,6 +922,12 @@ def _record_flow_execution_evidence(
             )
         },
     })
+    if excluded_times is not None:
+        evidence["live_time_exclusions"] = excluded_times
+    if live_primary is not None and not live_primary.empty:
+        timestamps = live_primary["source_time"]
+        evidence["live_primary_first_at"] = timestamps.min().isoformat(timespec="seconds")
+        evidence["live_primary_last_at"] = timestamps.max().isoformat(timespec="seconds")
     if verified_existing_frame is not None and not verified_existing_frame.empty:
         evidence["verified_existing_sha256"] = _flow_partition_sha256(
             verified_existing_frame
@@ -929,6 +953,7 @@ def _upsert_flow_partition_delta_exact(
     *,
     trade_date: str,
     expected_codes: set[str],
+    optional_codes: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[pd.DataFrame, int]:
     """Write only missing/invalid identities, then verify the complete partition."""
 
@@ -992,10 +1017,11 @@ def _upsert_flow_partition_delta_exact(
                     "data_source",
                 ],
             )
-            verified_before, still_missing = _inspect_reusable_flow_partition(
+            verified_before, still_missing, _ = _inspect_reusable_flow_partition(
                 before_frame,
                 trade_date=trade_date,
                 target_codes=expected_codes,
+                optional_codes=optional_codes,
             )
             unavailable_repairs = sorted(still_missing - repair_codes)
             if unavailable_repairs:
@@ -1022,10 +1048,11 @@ def _upsert_flow_partition_delta_exact(
                 {"trade_date": trade_date},
             ).mappings().all()
             stored_frame = pd.DataFrame([dict(row) for row in stored_rows])
-            verified_after, remaining = _inspect_reusable_flow_partition(
+            verified_after, remaining, _ = _inspect_reusable_flow_partition(
                 stored_frame,
                 trade_date=trade_date,
                 target_codes=expected_codes,
+                optional_codes=optional_codes,
             )
             if remaining:
                 raise RuntimeError(
@@ -1186,7 +1213,7 @@ def _publish_snapshot_and_archive(
 def fetch_batch(
     fs: str,
     fields: str,
-    page_size: int = 100,
+    page_size: int = BATCH_PAGE_SIZE,
     *,
     fid: str = "f3",
     po: str = "1",
@@ -1307,7 +1334,7 @@ def refresh_flow(
             "verified-existing reuse"
         )
 
-    target_codes = _read_target_traded_flow_codes(engine, today)
+    target_codes, optional_codes = _read_target_flow_codes(engine, today)
     # Reference/calendar reads above stay on the primary database. Daily flow
     # owns the minute-data database, including its freeze lock, transaction and
     # readback; a separate K-line database supplies the exact traded universe.
@@ -1319,12 +1346,13 @@ def refresh_flow(
     # latest session can still contain an earlier intraday capture, so it must
     # always be refreshed from the live endpoint even when release catch-up
     # supplied the reuse flag.
-    if reuse_verified_existing and target_kind == "historical":
+    if target_kind == "historical":
         existing = _read_existing_flow_partition(flow_engine, today)
-        verified_existing, missing_codes = _inspect_reusable_flow_partition(
+        verified_existing, missing_codes, optional_count = _inspect_reusable_flow_partition(
             existing,
             trade_date=today,
             target_codes=target_codes,
+            optional_codes=optional_codes,
         )
         if not missing_codes:
             verified = _validate_exact_flow_frame(
@@ -1338,11 +1366,11 @@ def refresh_flow(
                 target_kind=target_kind,
                 reuse_verified_existing=True,
                 existing_row_count=len(verified_existing),
+                existing_optional_row_count=optional_count,
                 missing_before_count=0,
                 rows_written=0,
                 live_source_called=False,
                 historical_fallback_called=False,
-                live_primary_row_count=0,
                 fallback_requested_count=0,
                 fallback_returned_count=0,
                 partition_replaced=False,
@@ -1350,7 +1378,6 @@ def refresh_flow(
             )
             return len(verified)
 
-    if target_kind == "historical":
         fallback = _fetch_missing_flow_rows(missing_codes, trade_date=today)
         try:
             fallback = _validate_exact_flow_frame(
@@ -1380,6 +1407,7 @@ def refresh_flow(
             delta,
             trade_date=today,
             expected_codes=target_codes,
+            optional_codes=optional_codes,
         )
         _record_flow_execution_evidence(
             execution_evidence,
@@ -1387,11 +1415,11 @@ def refresh_flow(
             target_kind=target_kind,
             reuse_verified_existing=True,
             existing_row_count=len(verified_existing),
+            existing_optional_row_count=optional_count,
             missing_before_count=len(missing_codes),
             rows_written=rows_written,
             live_source_called=False,
             historical_fallback_called=True,
-            live_primary_row_count=0,
             fallback_requested_count=len(missing_codes),
             fallback_returned_count=len(fallback),
             partition_replaced=False,
@@ -1407,13 +1435,10 @@ def refresh_flow(
         fid="f12",
         po="0",
     )
-    # A fully unavailable batch leaves every exact target identity unresolved.
-    # The same dated source chain handles that case and partial batch responses;
-    # date/identity errors in an actual response still fail before publication.
-    if require_source_date and items:
-        items = _exact_flow_source_items(items, trade_date=today)
     now = datetime.now().replace(microsecond=0)
-    primary = _primary_flow_frame(
+    # A caller may omit the explicit open-calendar lookup. Vendor timestamps
+    # are still mandatory for every current snapshot row used as final data.
+    primary, excluded_times = _primary_flow_frame(
         items,
         trade_date=today,
         target_codes=target_codes,
@@ -1421,10 +1446,15 @@ def refresh_flow(
     primary_codes = (
         set(primary["stock_code"].astype(str)) if not primary.empty else set()
     )
-    fallback = _fetch_missing_flow_rows(
-        missing_codes - primary_codes,
-        trade_date=today,
-    )
+    unresolved = missing_codes - primary_codes
+    # Do not fan out a stale or unavailable market-wide snapshot into
+    # thousands of single-stock requests. Leave the old partition intact.
+    if len(unresolved) > BATCH_PAGE_SIZE:
+        raise RuntimeError(
+            "DATA_BLOCKED: capital-flow close evidence missing for more than one batch page: "
+            f"target={today} missing_count={len(unresolved)} missing_sample={sorted(unresolved)[:20]}"
+        )
+    fallback = _fetch_missing_flow_rows(unresolved, trade_date=today)
     frames = [part for part in (primary, fallback) if not part.empty]
     combined = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
     df = _validate_exact_flow_frame(
@@ -1451,9 +1481,10 @@ def refresh_flow(
         missing_before_count=len(missing_codes),
         rows_written=rows_written,
         live_source_called=True,
-        historical_fallback_called=bool(missing_codes - primary_codes),
-        live_primary_row_count=len(primary),
-        fallback_requested_count=len(missing_codes - primary_codes),
+        historical_fallback_called=bool(unresolved),
+        live_primary=primary,
+        excluded_times=excluded_times,
+        fallback_requested_count=len(unresolved),
         fallback_returned_count=len(fallback),
         partition_replaced=True,
         frame=df,

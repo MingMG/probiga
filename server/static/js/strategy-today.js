@@ -808,16 +808,18 @@
                 var mode = btn.getAttribute('data-lp-submit-trade');
                 var tc = btn.getAttribute('data-lp-code');
                 var priceVal = parseFloat((document.getElementById('lpTradePrice') || {}).value);
-                var qtyVal = parseInt((document.getElementById('lpTradeQty') || {}).value, 10);
-                if (!isFinite(priceVal) || priceVal <= 0 || !isFinite(qtyVal) || qtyVal <= 0) {
+                var qtyVal = Number((document.getElementById('lpTradeQty') || {}).value);
+                if (!isFinite(priceVal) || priceVal <= 0 || !Number.isInteger(qtyVal) || qtyVal <= 0) {
                     showToast('请填写正确的价格和股数'); return;
                 }
+                var registration = window.portfolioRegistration(tc, mode, priceVal, qtyVal);
                 btn.disabled = true;
                 apiJson('/api/portfolio/transact/' + encodeURIComponent(tc), {
                     method: 'POST',
-                    body: { trans_type: mode, price: priceVal, shares: qtyVal }
+                    body: registration.body
                 }).then(function (res) {
                     if (res && res.status === 'ok') {
+                        registration.acknowledged();
                         state.modal = null;
                         showToast(mode === 'buy' ? '⭐ 已买入并同步至自选/实盘持仓' : '已卖出并同步更新自选/实盘持仓');
                         load(state.container, state.opts);

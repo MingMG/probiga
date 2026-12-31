@@ -133,26 +133,29 @@ def sync_once() -> bool:
         return False
 
     ts = float(state.get("ts") or 0)
-    if (time.time() - ts) > STALE_STATE_SEC:
+    if not 0 <= time.time() - ts <= STALE_STATE_SEC:
         return False
 
-    # 1. Forward any new order acks first so server doesn't re-queue them
+    identity = {k: str(state.get(k) or "") for k in ("account_ref", "bridge_instance")}
+    # Acknowledgements are retried, never the actual order.
     for ack in (state.get("order_acks") or []):
         uid = str(ack.get("order_uid") or "")
         st = str(ack.get("status") or "")
         ack_key = f"{uid}:{st}"
         if uid and ack_key not in _SENT_ACKS:
             try:
-                _post_json(
+                receipt = _post_json(
                     PROBIGA_API_BASE + "/api/live-broker/bridge/order-ack",
                     {
+                        "account_ref": identity["account_ref"], "bridge_instance": ack.get("bridge_instance", ""),
                         "order_uid": uid,
                         "status": st,
                         "broker_order_id": str(ack.get("broker_order_id") or ""),
                         "broker_msg": str(ack.get("broker_msg") or ""),
                     },
                 )
-                _SENT_ACKS.add(ack_key)
+                if receipt.get("updated"):
+                    _SENT_ACKS.add(ack_key)
             except Exception:
                 pass
 
@@ -160,6 +163,7 @@ def sync_once() -> bool:
     res = _post_json(
         PROBIGA_API_BASE + "/api/live-broker/bridge/sync",
         {
+            **identity, "source_at": ts,
             "account_mask": str(state.get("account_mask") or ""),
             "total_asset": float(state.get("total_asset") or 0.0),
             "cash": float(state.get("cash") or 0.0),
@@ -174,16 +178,19 @@ def sync_once() -> bool:
     if not _verify_bridge_response(res):
         raise RuntimeError("Invalid or missing bridge_signature on /api/live-broker/bridge/sync response; refusing orders")
 
-    _atomic_write_json(
-        ORDERS_IN_PATH,
-        {
-            "ts": time.time(),
-            "live_switch_enabled": bool(res.get("live_switch_enabled")),
-            "execution_mode": "SEMI_AUTO",
-            "risk_limits": dict(res.get("risk_limits") or {}),
-            "queued_orders": list(res.get("queued_orders") or []),
-        },
-    )
+    if any(res.get(key) != value for key, value in identity.items()):
+        raise RuntimeError("Guojin relay account or instance mismatch")
+    orders = res.pop("queued_orders")
+    # The relay polls more often than QMT. Keep a single unread handoff
+    # until acknowledgement without rewriting its timestamps or replaying it.
+    if not orders and res.get("active_uid") and os.path.isfile(ORDERS_IN_PATH):
+        with open(ORDERS_IN_PATH, encoding="utf-8") as stream:
+            previous = json.load(stream)
+        if (previous.get("active_uid") == res["active_uid"]
+                and previous.get("risk_limits") == res["risk_limits"]
+                and previous.get("peak_asset") == res["peak_asset"]):
+            return True
+    _atomic_write_json(ORDERS_IN_PATH, {**res, "ts": time.time(), "source_at": ts, "bound_orders": orders})
     return True
 
 

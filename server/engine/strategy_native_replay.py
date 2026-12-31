@@ -5,7 +5,9 @@ from time import perf_counter
 
 from server.common.pit_execution_guard import daily_bar_execution_disposition
 from server.engine.shadow_trial_policy import frozen_shadow_execution_contract, shadow_initial_stop, shadow_exit_reason
-from server.common.research_execution_math import _stock_rule, _execution_fee_with_impact
+from server.common.research_execution_math import (
+    _stock_rule, _execution_fee_with_impact, continuous_reference, opening_buy_fills, opening_price,
+)
 
 timing = logging.getLogger("server.native_replay.timing")
 
@@ -34,15 +36,15 @@ def replay_native(strategy, signals, bars, sessions, *, evaluation_start, source
         if following:
             entries.setdefault(following, []).append(signal)
         else:
-            dispositions.append({'stock_code': signal['stock_code'], 'status': 'RIGHT_CENSORED', 'reason': '窗口内没有决策后的交易日'})
+            dispositions.append({'stock_code': signal['stock_code'], 'side': 'BUY', 'status': 'RIGHT_CENSORED', 'reason': '窗口内没有决策后的交易日'})
     for index, day in enumerate(sessions):
         opening_cash = cash
+        reserved, buys = held.copy(), {}
         fills, marks = [], []
         for code in list(held):
             p = held[code]
             row = prices.get((day, code))
-            prior = prices.get((sessions[index-1], code)) if index else None
-            if row and prior and abs(float(row['pre_close'])-float(prior['close'])) > max(.011, float(prior['close'])*1e-4):
+            if row and not continuous_reference(p['last_close'], row, p['tick_size']):
                 invalid = True
                 p['unknown'] = True
                 dispositions.append({'stock_code': code, 'trade_date': day, 'status': 'DATA_BLOCKED', 'reason': '公司行动或价格版本变化缺少现金流证据'})
@@ -55,7 +57,8 @@ def replay_native(strategy, signals, bars, sessions, *, evaluation_start, source
             price = float(fill['open_price'])
             value = price*p['quantity']
             if value/float(row['amount']) > .01:
-                dispositions.append({'stock_code': code, 'trade_date': day, 'status': 'KNOWN_UNFILLED', 'reason': '退出成交容量不足，顺延'})
+                dispositions.append({'stock_code': code, 'trade_date': day, 'side': 'SELL', 'quantity': p['quantity'],
+                                     'status': 'KNOWN_UNFILLED', 'reason': '退出成交容量不足，顺延'})
                 continue
             fee, impact = _execution_fee_with_impact(value, account=account, sell=True,
                 participation_rate=value/float(row['amount']), maximum_participation_rate=.01)
@@ -75,16 +78,16 @@ def replay_native(strategy, signals, bars, sessions, *, evaluation_start, source
         for s in sorted(entries.get(day, []), key=lambda r: (r['rank'], r['stock_code'])):
             code = s['stock_code']
             row = prices.get((day, code))
-            fill = daily_bar_execution_disposition(row, side='BUY')
+            price = opening_price(row)
             def exclude(reason, status='DATA_BLOCKED'):
                 dispositions.append({'stock_code': code, 'trade_date': day, 'side': 'BUY', 'status': status, 'reason': reason})
-            if not fill['executable']:
-                dispositions.append({'stock_code': code, 'trade_date': day, 'side': 'BUY', **fill})
+            if price is None:
+                exclude('INVALID_DAILY_PRICE' if row else 'MISSING_DAILY_BAR')
                 continue
             if not s.get('stock_name') or not s.get('industry'):
                 exclude('缺少决策时点证券身份或行业')
                 continue
-            if code in held or len(held) >= int(policy['capacity_policy']['maximum_positions']):
+            if code in reserved or len(reserved) >= int(policy['capacity_policy']['maximum_positions']):
                 exclude('重复持仓或持仓容量不足', 'KNOWN_UNFILLED')
                 continue
             instrument = _stock_rule({'stock_code': code, 'short_name': s['stock_name']}, date.fromisoformat(day))
@@ -95,7 +98,6 @@ def replay_native(strategy, signals, bars, sessions, *, evaluation_start, source
             if len(amounts) != 20:
                 exclude('缺少入场前20日流动性证据')
                 continue
-            price = float(fill['open_price'])
             contract = frozen_shadow_execution_contract(strategy_key=strategy['strategy_key'],
                 strategy_version=strategy['current_version'], version_hash=strategy['version_hash'],
                 source_kind=strategy['source_kind'], parameters=strategy['parameters'], candidate=s)
@@ -105,37 +107,38 @@ def replay_native(strategy, signals, bars, sessions, *, evaluation_start, source
                 exclude('开盘价与冻结保护止损冲突', 'KNOWN_UNFILLED')
                 continue
             started = perf_counter()
-            industry_value = sum(p['entry_value'] for p in held.values() if p['industry']==s['industry'])
+            industry_value = sum(p['entry_value'] for p in reserved.values() if p['industry']==s['industry'])
             industry_seconds += perf_counter() - started
             industry_checks += 1
             multiplier = float(s['allocation_multiplier']) if allocation_policy == 'ADAPTIVE_REGIME' else 1.0
             cap = float(s['risk_asset_cap']) if allocation_policy == 'ADAPTIVE_REGIME' else 1.0
             if not 0 <= multiplier <= 100 or not 0 <= cap <= 1:
                 raise ValueError('native allocation multiplier or cap invalid')
-            held_value = sum(p['entry_value'] for p in held.values())
+            held_value = sum(p['entry_value'] for p in reserved.values())
             budget = min(initial*policy['maximum_target_bp']/10000*min(multiplier,1.0), initial*.3-industry_value,
-                         initial*cap-held_value if allocation_policy == 'ADAPTIVE_REGIME' else cash,
-                         sum(amounts)/20*.01, opening_cash, cash)
+                         initial*cap-held_value if allocation_policy == 'ADAPTIVE_REGIME' else opening_cash,
+                         sum(amounts)/20*.01, opening_cash)
             quantity = max(0,int(budget/(price*1.01)/instrument['buy_lot_size'])*instrument['buy_lot_size'])
             if quantity < instrument['first_buy_minimum']:
                 exclude('现金或流动性容量不足最小交易单位', 'KNOWN_UNFILLED')
                 continue
             value = price*quantity
-            if value/float(row['amount']) > .01:
-                exclude('当日成交容量不足，原订单不按未来成交额缩量', 'KNOWN_UNFILLED')
-                continue
+            participation = value/(sum(amounts)/20)
             fee,impact = _execution_fee_with_impact(value, account=account, sell=False,
-                participation_rate=value/(sum(amounts)/20), maximum_participation_rate=.01)
-            if value+fee > min(opening_cash,cash):
+                participation_rate=participation, maximum_participation_rate=.01)
+            if value+fee > opening_cash:
                 exclude('含费用现金不足', 'KNOWN_UNFILLED')
                 continue
-            cash -= value+fee
             opening_cash -= value+fee
-            fills.append({'stock_code': code, 'side': 'BUY', 'quantity': quantity, 'price': price,
-                'fee_cny': fee, 'participation_rate': value/(sum(amounts)/20)})
-            held[code] = {**s, 'quantity': quantity, 'entry_day': day, 'entry_index': index,
+            reserved[code] = buys[code] = {**s, 'quantity': quantity, 'entry_day': day, 'entry_index': index,
                 'entry_price': price, 'entry_value': value, 'entry_fee': fee, 'entry_impact': impact,
+                'tick_size': instrument['tick_size'], 'participation_rate': participation,
                 'contract': contract, 'stop': stop, 'exit_pending': '', 'instrument_rule_version': instrument['rule_version']}
+        for code, order in opening_buy_fills(day, buys, prices, dispositions):
+            cash -= order['entry_value'] + order['entry_fee']
+            held[code] = order
+            fills.append({'stock_code': code, 'side': 'BUY', 'quantity': order['quantity'], 'price': order['entry_price'],
+                'fee_cny': order['entry_fee'], 'participation_rate': order['participation_rate']})
         value = 0.
         for code,p in held.items():
             row = prices.get((day,code))
@@ -144,6 +147,7 @@ def replay_native(strategy, signals, bars, sessions, *, evaluation_start, source
                 p['unknown'] = True
                 dispositions.append({'stock_code': code, 'trade_date': day, 'status': 'DATA_BLOCKED', 'reason': '持仓估值缺少行情'})
                 continue
+            p['last_close'] = row['close']
             close = float(row['close'])
             value += p['quantity']*close
             marks.append({'stock_code': code, 'quantity': p['quantity'], 'close': close})

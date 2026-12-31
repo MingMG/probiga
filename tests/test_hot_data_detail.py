@@ -1933,8 +1933,9 @@ class HotDataDetailHelperTest(unittest.TestCase):
         }
         with patch("server.api.routers.hot_data._ensure_portfolio_position_columns"), \
              patch("server.api.routers.hot_data._ensure_portfolio_trans_log_table"), \
-             patch("server.api.routers.hot_data._read_sql", side_effect=[[existing], [{"short_name": "雅克科技"}]]), \
-             patch("server.api.routers.hot_data._exec_sql") as exec_sql, \
+             patch("server.api.routers.hot_data.get_engine"), \
+             patch.object(hot_data._PortfolioBook, "read", return_value=[existing]), \
+             patch.object(hot_data._PortfolioBook, "write") as exec_sql, \
              patch("server.api.routers.hot_data._invalidate_portfolio_snapshot_cache"):
             out = hot_data.portfolio_add(hot_data.PortfolioAdd(
                 stock_code="002409",
@@ -1949,8 +1950,9 @@ class HotDataDetailHelperTest(unittest.TestCase):
         self.assertFalse(any("INSERT INTO st_user_portfolio" in call.args[0] for call in exec_sql.call_args_list))
 
     def test_active_holding_cannot_be_removed_without_sell_record(self):
-        with patch("server.api.routers.hot_data._read_sql", return_value=[{"shares": 100}]), \
-             patch("server.api.routers.hot_data._exec_sql") as exec_sql:
+        with patch("server.api.routers.hot_data.get_engine"), \
+             patch.object(hot_data._PortfolioBook, "read", return_value=[{"shares": 100}]), \
+             patch.object(hot_data._PortfolioBook, "write") as exec_sql:
             out = hot_data.portfolio_remove("002409")
 
         self.assertEqual(out["status"], "error")
@@ -2910,7 +2912,8 @@ class HotDataDetailHelperTest(unittest.TestCase):
             "a_sell_amount": 10_000_000,
             "a_net_amount": 70_000_000,
         }]
-        with patch("server.api.routers.hot_data._read_sql", side_effect=[[summary_row], detail_rows]):
+        with patch.object(hot_data, "get_engine", return_value=create_engine("sqlite://")), \
+             patch("server.api.routers.hot_data._read_sql", side_effect=[[summary_row], detail_rows]):
             out = hot_data.a_list_info("2026-06-28", "000001")
 
         self.assertEqual(out["summary"]["a_net_amount"], 180_000_000)
@@ -2921,7 +2924,8 @@ class HotDataDetailHelperTest(unittest.TestCase):
             {"operate_name": "A", "a_buy_amount": 100.0, "a_sell_amount": 20.0, "reason": "x"},
             {"operate_name": "B", "a_buy_amount": 10.0, "a_sell_amount": 60.0, "reason": "x"},
         ]
-        with patch("server.api.routers.hot_data._read_sql", side_effect=[[], detail_rows]):
+        with patch.object(hot_data, "get_engine", return_value=create_engine("sqlite://")), \
+             patch("server.api.routers.hot_data._read_sql", side_effect=[[], detail_rows]):
             out = hot_data.a_list_info("2026-06-28", "000001")
 
         self.assertEqual(out["summary"]["a_buy_amount"], 110.0)
@@ -3144,6 +3148,7 @@ class HotDataDetailHelperTest(unittest.TestCase):
         side_effect = [
             [{"sa": "2026-06-28 10:00:00"}],
             [{"sa": None}],
+            [{"td": None}],  # No newer daily overview.
             [
                 {"stock_code": "000001", "short_name": "A", "now_pct": 2.0, "now_amt": 1000, "prev_pct": None},
                 {"stock_code": "000002", "short_name": "B", "now_pct": 4.0, "now_amt": 2000, "prev_pct": None},

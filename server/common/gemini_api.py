@@ -312,6 +312,7 @@ def generate_text(
     allow_agy_env = str(os.environ.get("PROBIGA_LOCAL_AGY_FALLBACK") or "").strip().lower() in {"1", "true", "yes"}
     if (
         _allow_local_agy
+        and not (model or "").strip()
         and client is None
         and not previous_interaction_id
         and (bool(cfg.get("enabled")) or allow_agy_env)
@@ -332,6 +333,7 @@ def generate_text(
                         "text": agy_txt,
                         "interaction_id": None,
                         "model": agy_mdl,
+                        "source": "antigravity_agy",
                     }
         except Exception:
             pass
@@ -383,7 +385,8 @@ def generate_text(
     return {
         "text": output_text.strip(),
         "interaction_id": getattr(interaction, "id", None),
-        "model": resolved_model,
+        "source": "gemini_api",
+        "model": getattr(interaction, "model", None) or resolved_model,
     }
 
 

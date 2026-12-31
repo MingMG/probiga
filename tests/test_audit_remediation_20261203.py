@@ -628,6 +628,28 @@ def test_trading_v3_position_sync_transitions_hard_stop_position():
         row = conn.execute(text("SELECT state, last_action FROM st_position_state_v3 WHERE stock_code='600519'")).mappings().one()
     assert row["last_action"] == "SELL_ALL"
 
+    def transition(day, low):
+        result = position_sync.sync_position_states(
+            _AdapterEngine(), trade_date=day, equity=100000.0, forecasts=[], targets=[],
+            stocks=[{"stock_code": "600519", "price": 10.0, "latest_low": low,
+                     "latest_trade_date": day.isoformat(), "close_above_ma20": True, "ma20_above_ma60": True}],
+        )
+        return result["transitions"][0]["action"]
+
+    # A fresh opening must not inherit the stale EXIT. Its own T+1 stop
+    # persists across later healthy closes while any of that lot remains.
+    with sq_engine.begin() as conn:
+        conn.execute(text("UPDATE st_position_lot_v2 SET opened_fill_id='f2', "
+                          "opened_trade_date='2026-12-02', settlement_date='2026-12-03'"))
+    assert transition(date(2026, 12, 2), 9.2) == "WAIT_SELLABLE"
+    assert transition(date(2026, 12, 3), 9.8) == "SELL_ALL"
+    with sq_engine.begin() as conn:
+        conn.execute(text("UPDATE st_position_lot_v2 SET remaining_quantity=100"))
+    assert transition(date(2026, 12, 4), 9.8) == "SELL_ALL"
+    with sq_engine.begin() as conn:
+        conn.execute(text("UPDATE st_position_lot_v2 SET opened_fill_id='f3'"))
+    assert transition(date(2026, 12, 4), 9.8) == "HOLD"
+
 
 # ---------------------------------------------------------------------------
 # 7. Frontend-Fetch-to-FastAPI Route & Method Contract Test

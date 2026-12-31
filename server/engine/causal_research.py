@@ -66,6 +66,7 @@ class Daily:
                                                       "amount", "volume") if k in data}
         result["suspended"] = bool(data["suspended"][i, j])
         result["excluded"] = bool(data["excluded"][i, j])
+        result["unknown_name"] = bool(data["unknown_name"][i, j])
         if key in self.actions:
             result["dividend"] = self.actions[key]
         excluded = bool(data["excluded"][i, j])

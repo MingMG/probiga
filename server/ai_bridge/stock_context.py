@@ -446,11 +446,13 @@ def _load_portfolio_and_sim(
         h_binds, h_params = _in_binds(holding_codes, "tb")
         for tr in _safe_rows(
             conn,
-            f"SELECT stock_code, shares FROM st_portfolio_trans_log "
-            f"WHERE stock_code IN ({h_binds}) AND trans_date = :td AND trans_type = 'buy'",
+            f"SELECT stock_code, shares, source FROM st_portfolio_trans_log "
+            f"WHERE stock_code IN ({h_binds}) AND trans_date = :td AND trans_type = 'buy' AND COALESCE(source,'') NOT IN ('initial','broker_balance') ORDER BY id",
             {**h_params, "td": ref_td},
         ):
             tc = str(tr.get("stock_code") or "").strip().zfill(6)
+            if tr.get("source") == "position_add":
+                today_buy_map[tc] = 0
             today_buy_map[tc] = today_buy_map.get(tc, 0) + max(0, int(tr.get("shares") or 0))
 
     holdings_out: list[dict[str, Any]] = []

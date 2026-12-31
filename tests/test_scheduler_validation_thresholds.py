@@ -356,6 +356,8 @@ def test_capital_flow_batch_validation_fails_when_full_universe_proof_fails(
         "network_accessed": True,
         "target_code_count": 5000,
         "live_primary_row_count": 5000,
+        "live_primary_first_at": "2026-08-26T15:00:00+08:00",
+        "live_primary_last_at": "2026-08-26T15:10:00+08:00",
         "fallback_requested_count": 0,
         "fallback_returned_count": 0,
         "partition_replaced": True,

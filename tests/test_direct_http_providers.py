@@ -306,6 +306,37 @@ def test_non_listed_notice_association_is_ignored_without_poisoning_the_date():
     assert result["outcomes"]["000001.SZ"]["status"] == "no_data"
 
 
+def test_excluded_notice_rows_must_still_prove_date_and_distinct_article_count():
+    excluded = notice(codes=[{"stock_code": "A25209"}])
+    for rows, reason in (([dict(excluded, notice_date="2026-09-03")], "SOURCE_DATE_MISMATCH"),
+                         ([excluded, excluded], "DUPLICATE_IDENTITY")):
+        result, _, _ = fetch(request("notices"), notice_page(rows))
+        assert result["outcomes"]["000001.SZ"]["error_code"] == reason
+
+
+@pytest.mark.parametrize("codes", [[], [{}], [{"stock_code": 600000}], [{"stock_code": "000001"}, {}]])
+def test_unresolved_notice_association_preserves_original_partition(codes):
+    from sqlalchemy import create_engine, text
+    from acquisition.store import Store
+
+    raw, _, _ = fetch(request("notices"), notice_page([notice(codes=codes)]))
+    spec = get_spec("notices")
+    batch = normalize_batch(spec, raw)
+    engine = create_engine("sqlite://")
+    store = Store(engine)
+    store.prepare_progress_schema()
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE si_notice_eastmoney (stock_code TEXT, notice_date DATE, art_code TEXT)"))
+        conn.execute(text("CREATE INDEX by_day ON si_notice_eastmoney(stock_code, notice_date)"))
+        conn.execute(text("INSERT INTO si_notice_eastmoney VALUES ('000001','2026-09-04','OLD')"))
+    store.begin_request([batch.units[0].unit], batch.request_id, NOW)
+    assert store.commit(spec, batch)["error"] == 1
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT art_code FROM si_notice_eastmoney")).scalar_one() == "OLD"
+    assert store.states(spec.name)[0]["next_retry_at"] is not None
+    engine.dispose()
+
+
 def test_notice_empty_and_incomplete_are_distinguished():
     complete, _, _ = fetch(request("notices"), notice_page([]))
     incomplete, _, _ = fetch(request("notices"), notice_page([], total=1))

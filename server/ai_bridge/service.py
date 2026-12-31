@@ -13,8 +13,9 @@ from server.ai_bridge.stock_context import (
     build_stock_expectation_context,
     format_stock_context_for_prompt,
 )
-from server.common.gemini_api import GeminiAPIError, GeminiNotConfiguredError, generate_text
+from server.common.gemini_api import generate_text
 
+_DIRECT = "gemini-api-direct"
 CHANNELS = {"stock", "general"}
 SOURCES = {"antigravity_agy", "codex_gpt", "deepseek_web", "gemini_api"}
 TERMINAL_STATUSES = {"completed", "failed"}
@@ -59,7 +60,7 @@ def serialize_job(row: Any, *, include_question: bool = True) -> dict[str, Any]:
     return payload
 
 
-def create_job(engine: Engine, *, owner_user_id: int, channel: str, question: str) -> dict[str, Any]:
+def create_job(engine: Engine, *, owner_user_id: int, channel: str, question: str, direct: bool = False) -> dict[str, Any]:
     if channel not in CHANNELS:
         raise ValueError("unsupported channel")
     ensure_ai_bridge_schema(engine)
@@ -70,14 +71,14 @@ def create_job(engine: Engine, *, owner_user_id: int, channel: str, question: st
         "channel": channel,
         "question": question,
         "answer": None,
-        "status": "queued",
+        "status": "processing" if direct else "queued",
         "provider_attempt": None,
         "source": None,
         "source_label": None,
         "error_message": None,
-        "worker_id": None,
+        "worker_id": _DIRECT if direct else None,
         "attempts": 0,
-        "lease_expires_at": None,
+        "lease_expires_at": now + timedelta(seconds=120) if direct else None,
         "created_at": now,
         "started_at": None,
         "completed_at": None,
@@ -90,9 +91,19 @@ def create_job(engine: Engine, *, owner_user_id: int, channel: str, question: st
     return serialize_job(row)
 
 
+def _expire_direct(conn, now):
+    conn.execute(update(ai_bridge_job).where(
+        ai_bridge_job.c.status == "processing",
+        ai_bridge_job.c.worker_id == _DIRECT,
+        ai_bridge_job.c.lease_expires_at <= now,
+    ).values(status="failed", error_message="直答任务超时，请重新提问", lease_expires_at=None,
+             updated_at=now, completed_at=now))
+
+
 def get_job(engine: Engine, *, owner_user_id: int, request_uid: str) -> dict[str, Any] | None:
     ensure_ai_bridge_schema(engine)
-    with engine.connect() as conn:
+    with engine.begin() as conn:
+        _expire_direct(conn, utcnow())
         row = conn.execute(
             select(ai_bridge_job).where(
                 and_(
@@ -125,7 +136,8 @@ def list_jobs(
         .order_by(ai_bridge_job.c.id.desc())
         .limit(max(1, min(int(limit), 50)))
     )
-    with engine.connect() as conn:
+    with engine.begin() as conn:
+        _expire_direct(conn, utcnow())
         rows = conn.execute(statement).mappings().all()
     return [serialize_job(row) for row in rows]
 
@@ -133,7 +145,10 @@ def list_jobs(
 def claim_job(engine: Engine, *, worker_id: str, lease_seconds: int) -> dict[str, Any] | None:
     ensure_ai_bridge_schema(engine)
     now = utcnow()
+    if worker_id == _DIRECT:
+        raise ValueError("reserved worker identifier")
     expired = and_(
+        or_(ai_bridge_job.c.worker_id.is_(None), ai_bridge_job.c.worker_id != _DIRECT),
         ai_bridge_job.c.status == "processing",
         ai_bridge_job.c.lease_expires_at.is_not(None),
         ai_bridge_job.c.lease_expires_at < now,
@@ -150,6 +165,7 @@ def claim_job(engine: Engine, *, worker_id: str, lease_seconds: int) -> dict[str
     # keeps claiming atomic on both MySQL and SQLite-backed tests.
     statement = statement.with_for_update()
     with engine.begin() as conn:
+        _expire_direct(conn, now)
         row = conn.execute(statement).mappings().first()
         if row is None:
             return None
@@ -198,6 +214,7 @@ def update_progress(
                     ai_bridge_job.c.channel.in_(("stock", "general")),
                     ai_bridge_job.c.status == "processing",
                     ai_bridge_job.c.worker_id == worker_id,
+                    ai_bridge_job.c.lease_expires_at > now,
                 )
             )
             .values(
@@ -233,6 +250,7 @@ def complete_job(
                     ai_bridge_job.c.channel.in_(("stock", "general")),
                     ai_bridge_job.c.status == "processing",
                     ai_bridge_job.c.worker_id == worker_id,
+                    ai_bridge_job.c.lease_expires_at > now,
                 )
             )
             .values(
@@ -256,11 +274,12 @@ def answer_job_with_gemini(
     request_uid: str,
     model: str | None = None,
     client: Any | None = None,
+    allow_local: bool = False,
 ) -> dict[str, Any]:
-    """Answer an owner's queued AI bridge job directly via the Gemini Interactions API."""
+    """Claim a reserved direct request once. Ordinary workers never own this job."""
     ensure_ai_bridge_schema(engine)
     now = utcnow()
-    worker_id = "gemini-api-direct"
+    worker_id = _DIRECT
     with engine.begin() as conn:
         row = conn.execute(
             select(ai_bridge_job)
@@ -268,13 +287,16 @@ def answer_job_with_gemini(
                 and_(
                     ai_bridge_job.c.request_uid == request_uid,
                     ai_bridge_job.c.owner_user_id == int(owner_user_id),
-                    ai_bridge_job.c.status == "queued",
+                    ai_bridge_job.c.status == "processing",
+                    ai_bridge_job.c.worker_id == _DIRECT,
+                    ai_bridge_job.c.attempts == 0,
+                    ai_bridge_job.c.lease_expires_at > now,
                 )
             )
             .with_for_update()
         ).mappings().first()
         if row is None:
-            raise ValueError("queued job not found for owner")
+            raise ValueError("reserved direct job not found for owner")
         conn.execute(
             update(ai_bridge_job)
             .where(ai_bridge_job.c.id == row["id"])
@@ -307,18 +329,22 @@ def answer_job_with_gemini(
             system_instruction=_GEMINI_SYSTEM_INSTRUCTIONS.get(channel, _GEMINI_SYSTEM_INSTRUCTIONS["general"]),
             model=model,
             client=client,
+            timeout_seconds=40,
+            _allow_local_agy=allow_local,
         )
+        source = result.get("source", "gemini_api")
+        provider = {"gemini_api": "Gemini API", "antigravity_agy": "Antigravity CLI"}[source]
         complete_job(
             engine,
             request_uid=request_uid,
             worker_id=worker_id,
             status="completed",
             answer=result["text"],
-            source="gemini_api",
-            source_label=f"Gemini API ({result['model']})",
+            source=source,
+            source_label=f"{provider} ({result['model']})",
             error_message=None,
         )
-    except (GeminiNotConfiguredError, GeminiAPIError, ValueError) as exc:
+    except Exception as exc:
         complete_job(
             engine,
             request_uid=request_uid,
@@ -327,7 +353,7 @@ def answer_job_with_gemini(
             answer=None,
             source=None,
             source_label=None,
-            error_message=str(exc)[:1000],
+            error_message=str(exc)[:1000] if isinstance(exc, ValueError) else f"Gemini 直答失败 ({type(exc).__name__})",
         )
 
     updated = get_job(engine, owner_user_id=owner_user_id, request_uid=request_uid)

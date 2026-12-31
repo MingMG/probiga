@@ -177,6 +177,19 @@ def test_daily_stop_does_not_create_same_day_exit(rule, replay_data):
     assert result["trades"][0]["exit_reason"] == "保护止损"
 
 
+def test_rejected_buy_keeps_side_and_missing_close_never_creates_a_position(rule, replay_data):
+    days, bars, signals = replay_data
+    bars[21]["close"] = None
+    signals.extend([dict(signals[0], industry=None, rank=2),
+                    dict(signals[0], signal_known_at=days[-1] + " 16:00:00")])
+    report = replay_rule(rule, signals, bars, days)
+    assert not report["trades"]
+    assert [(d["side"], d["status"]) for d in report["dispositions"]] == [
+        ("BUY", "RIGHT_CENSORED"), ("BUY", "DATA_BLOCKED"), ("BUY", "DATA_BLOCKED")
+    ]
+    assert report["dispositions"][-1]["reason"] == "INVALID_DAILY_PRICE"
+
+
 def test_locked_limit_is_unfilled_not_an_invented_trade(rule, replay_data):
     days, bars, signals = replay_data
     bars[21].update(open=11, high=11, low=11, close=11)
@@ -193,10 +206,57 @@ def test_order_is_not_resized_using_future_session_turnover(rule, replay_data):
     assert any("未来成交额" in d["reason"] for d in report["dispositions"])
 
 
-def test_unknown_corporate_action_does_not_create_fake_loss(rule, replay_data):
+def test_all_opening_orders_ignore_later_fills_in_the_same_industry(rule, replay_data):
+    days, sample, signals = replay_data
+    codes = [f"{i:06d}" for i in range(1, 5)]
+    bars = [dict(bar, stock_code=code) for code in codes for bar in sample]
+    picks = [dict(signals[0], stock_code=code, rank=i) for i, code in enumerate(codes, 1)]
+    rule.update(top_n=4, holding_days=1)
+    bars[21].update(volume=240_000, amount=2_405_000)
+    filled = replay_rule(rule, picks, bars, days)
+    bars[21]["amount"] = 2_395_000
+    refused = replay_rule(rule, picks, bars, days)
+    assert filled["status"] == refused["status"] == "COMPLETE"
+    assert [t["quantity"] for t in filled["trades"]] == [2400, 2400, 2400, 200]
+    assert [(t["stock_code"], t["quantity"]) for t in refused["trades"]] == list(zip(codes[1:], [2400, 2400, 200]))
+    assert refused["dispositions"][0]["quantity"] == 2400
+    assert refused["nav"][-1]["nav_cny"] == pytest.approx(
+        250000 - sum(t["estimated_fee_cny"] for t in refused["trades"]))
+
+
+@pytest.mark.parametrize("amounts", [[], [2_399_999], [1_000_000, 1_000_000]])
+def test_exit_above_capacity_waits_without_fees_until_one_percent_boundary(rule, replay_data, amounts):
     days, bars, signals = replay_data
     rule["holding_days"] = 1
-    bars[22].update(open=5, high=5.1, low=4.9, close=5, pre_close=5)
+    for i, amount in enumerate([*amounts, 2_400_000], 22):
+        bars[i].update(amount=amount, volume=amount / 10)
+    report = replay_rule(rule, signals, bars, days)
+    assert report["status"] == "COMPLETE"
+    trade, = report["trades"]
+    assert trade["exit_at"] == days[22 + len(amounts)] + " 09:30:00"
+    assert trade["quantity"] == 2400
+    assert [d["trade_date"] for d in report["dispositions"] if d["side"] == "SELL"
+            and d["status"] == "KNOWN_UNFILLED"] == days[22:22 + len(amounts)]
+    assert all(row["return_pct"] == 0 for row in report["nav"][22:22 + len(amounts)])
+    assert report["nav"][-1]["nav_cny"] == pytest.approx(250000 - trade["estimated_fee_cny"])
+
+
+def test_unknown_corporate_action_on_resumption_keeps_returns_unknown(rule, replay_data):
+    days, bars, signals = replay_data
+    rule["holding_days"] = 1
+    bars[23]["pre_close"] = 9.99
+    del bars[22]
+    report = replay_rule(rule, signals, bars, days)
+    assert report["status"] == "BLOCKED" and report["net_return_pct"] is None
+    assert any(d["trade_date"] == days[23] and "公司行动" in d["reason"] for d in report["dispositions"])
+    assert report["trades"][0]["net_pnl_cny"] is None
+
+
+@pytest.mark.parametrize("reference", [5, 9.99, 10.01, None])
+def test_unknown_corporate_action_does_not_create_fake_loss(rule, replay_data, reference):
+    days, bars, signals = replay_data
+    rule["holding_days"] = 1
+    bars[22].update(open=5, high=5.1, low=4.9, close=5, pre_close=reference)
     report = replay_rule(rule, signals, bars, days)
     assert report["status"] == "BLOCKED"
     assert report["net_return_pct"] is None
@@ -204,7 +264,8 @@ def test_unknown_corporate_action_does_not_create_fake_loss(rule, replay_data):
     assert report["nav"][22]["nav_cny"] is None
 
 
-def test_price_research_runs_shared_inputs_and_resumes_from_real_audit_partitions(ledger, rule, monkeypatch):
+@pytest.mark.parametrize("change_formula", [False, True])
+def test_price_research_runs_shared_inputs_and_resumes_from_real_audit_partitions(ledger, rule, monkeypatch, change_formula):
     from server.engine import strategy_price_backtest as price
     import pandas as pd
     dates = [d.date().isoformat() for d in pd.bdate_range('2026-06-01', periods=32)]
@@ -236,23 +297,38 @@ def test_price_research_runs_shared_inputs_and_resumes_from_real_audit_partition
                   "rule_hash": str(i) * 64, "validation": {"status": "NOT_STARTED"}, "registration": {"status": "COMPLETE"}}
                  for i in (1, 2)]
     proposals[1]['rule']['holding_days'] = 3
+    feature = deepcopy(proposals[0])
+    feature["rule"]["entry_all"][0]["field"] = "capital_score"
+    feature.update(strategy_key="other_rule", rule_hash="3" * 64, validation={"status": "COMPLETE", "receipt": "feature"})
+    proposals.append(deepcopy(feature))
     state = {"schema": research.SCHEMA, "run_id": 'a' * 64, "trade_date": dates[-1], "stage": "VALIDATE",
              "analysis_run_uid": 'b' * 32, "analysis_payload_hash": 'c' * 64, "status": "NOT_STARTED",
              "proposal_generated_at": '2026-11-21 20:00:00', "decision_known_at": '2026-11-21 20:00:00',
-             "completed_units": 3, "total_units": 5, "proposals": proposals}
+             "completed_units": 5, "total_units": 7, "proposals": proposals}
     with ledger.connect() as c:
         owner = research._owner(c)
-        for _ in range(8):
+        for step in range(8):
             research._step(c, state, owner)
             state = research._read_states(c)[0]
+            if change_formula and step == 1:
+                old = state["price_backtest"]
+                assert old["phase"] == "PRICES"
+                monkeypatch.setattr(price, "replay_contract", lambda: "f" * 64)
             if state['stage'] == 'FINISHED':
                 break
         assert len(calls) == 1
-        assert state['stage'] == 'FINISHED' and state['completed_units'] == 5
-        assert all(p['validation']['report']['completed_trade_count'] > 0 for p in state['proposals'])
-        assert all(p['validation']['status'] == 'PARTIAL' for p in state['proposals'])
-        assert len({p['validation']['source_input_sha256'] for p in state['proposals']}) == 1
-        assert c.execute(text("SELECT COUNT(*) FROM st_strategy_governance_audit WHERE entity_type='AUTO_REPLAY_PART'")).scalar() == 45
+        assert state['stage'] == 'FINISHED' and state['completed_units'] == 7
+        assert state["proposals"][2] == feature
+        evaluated = state["proposals"][:2]
+        assert all(p['validation']['report']['completed_trade_count'] > 0 for p in evaluated)
+        assert all(p['validation']['status'] == 'PARTIAL' for p in evaluated)
+        assert len({p['validation']['source_input_sha256'] for p in evaluated}) == 1
+        if change_formula:
+            assert state["price_backtest"]["run_id"] != old["run_id"]
+            assert state["price_backtest"]["reused_input_sessions"] == len(dates)
+            assert all(p["validation"]["backtest_contract"] == "f" * 64 for p in evaluated)
+        expected = 45 + (len(dates[20:]) if change_formula else 0)
+        assert c.execute(text("SELECT COUNT(*) FROM st_strategy_governance_audit WHERE entity_type='AUTO_REPLAY_PART'")).scalar() == expected
 
 
 @pytest.mark.parametrize('failure', ['source', 'timeout_once', 'timeout_repeated', 'saved_timeout'])

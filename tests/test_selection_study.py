@@ -141,6 +141,35 @@ def test_omitting_top_profit_frees_next_day_slot_and_replays_cash(tmp_path):
         replay_costs(DAYS, [signal(code="688001")], daily, bars)
 
 
+@pytest.mark.parametrize("excluded", [True, False])
+def test_exit_only_limits_cannot_admit_new_opening_buys(excluded):
+    daily, dates = example()
+    # Keep the original signal and shift the sessions beyond the rule change.
+    days = pd.bdate_range(end="2026-08-14", periods=len(dates)).strftime("%Y-%m-%d").tolist()
+    daily.dates = dict(zip(days, range(len(days))))
+    daily.data["unknown_name"][-1] = True
+    daily.data["excluded"][-1] = excluded
+    day = days[-1]
+    picks, _ = choose(daily, days, day, days[-2], opening_filter=False)
+    pick = next(p for p in picks if p["weapon"] == "JOINT")
+    row = daily[pick["code"], day]
+    assert row["unknown_name"] and row["limit_down"] < row["open"] < row["limit_up"]
+    blocked = _account(daily, [day], {(day, "JOINT"): pick}, "JOINT", .005)
+    assert not blocked["holding"] and not blocked["trades"]
+    assert blocked["orders"][0]["status"] == "EXCLUDED_OR_UNKNOWN_NAME"
+    assert blocked["missing"] and blocked["cash"] == 50000
+    # An earlier holding with a pending stop can still exit on that same bar.
+    prior = days[-2]
+    daily.data["open"][-2] = 10.
+    daily.data["pre_close"][-2] = 10.
+    daily.data["close"][-2] = 9.2
+    daily.data["pre_close"][-1] = 9.2
+    daily.data["open"][-1] = daily.data["close"][-1] = 9.1
+    existing = dict(pick, signal_date=days[-3], reference=10.)
+    exited = _account(daily, [prior, day], {(prior, "JOINT"): existing}, "JOINT", .005)
+    assert exited["trades"][0]["exit"] == day and not exited["missing"]
+
+
 def test_close_order_does_not_use_future_high_or_reuse_proceeds():
     daily, _ = data(DAYS)
     d0, d1, d2, d3 = DAYS

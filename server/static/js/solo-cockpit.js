@@ -76,7 +76,10 @@
     function renderLiveBrokerCard(st, box, rootEl) {
         if (!st || !box) return;
         var on = !!st.live_switch_enabled;
-        var rl = st.risk_limits || {}, acc = st.account || {}, orders = st.orders_today || [];
+        var rl = st.risk_limits || {}, acc = st.account || {}, unresolved = st.unresolved_orders || [];
+        var orders = unresolved.concat((st.orders_today || []).filter(function (o) {
+            return !unresolved.some(function (pending) { return pending.order_uid === o.order_uid; });
+        }));
         var switchBtnStyle = on
             ? 'padding:7px 14px;border:none;border-radius:8px;background:#dc2626;color:#fff;font-weight:700;cursor:pointer;font-size:12.5px'
             : 'padding:7px 14px;border:1px solid #475569;border-radius:8px;background:#0f172a;color:#f8fafc;font-weight:700;cursor:pointer;font-size:12.5px';
@@ -114,10 +117,10 @@
                     var isSell = t.side === 'SELL';
                     return '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;padding:5px 0;border-top:1px dashed #fed7aa;font-size:12px">' +
                         '<div>' + badge(isSell ? '🟢 止损卖出' : '🔴 绿灯买入', isSell ? 'safe' : 'danger') +
-                        ' <b>' + esc(t.stock_code + ' ' + t.stock_name) + '</b> · 建议 ¥' + fmtNum(t.suggested_price, 2) + ' × ' + esc(t.suggested_qty) + '股' +
+                        ' <b>' + esc(t.stock_code + ' ' + t.stock_name) + '</b> · 建议 ¥' + fmtNum(t.suggested_price, 3) + ' × ' + esc(t.suggested_qty) + '股' +
                         ' <span style="color:#7c2d12">｜' + esc(t.reason || '') + '</span></div>' +
                         '<div style="display:flex;gap:6px">' +
-                        '<button type="button" data-sc-trig-confirm="' + esc(t.trigger_uid) + '" data-sc-trig-summary="' + esc((isSell ? '卖出 ' : '买入 ') + t.stock_code + ' ' + t.stock_name + ' | 限价 ¥' + fmtNum(t.suggested_price, 2) + ' × ' + t.suggested_qty + ' 股 | 触发时间 ' + (t.created_at || '未知') + ' | 理由：' + (t.reason || '')) + '" style="padding:3px 9px;border:none;border-radius:6px;background:#dc2626;color:#fff;font-weight:700;cursor:pointer;font-size:11.5px">✅ 一键确认报送</button>' +
+                        '<button type="button" data-sc-trig-confirm="' + esc(t.trigger_uid) + '" data-sc-trig-summary="' + esc((isSell ? '卖出 ' : '买入 ') + t.stock_code + ' ' + t.stock_name + ' | 限价 ¥' + fmtNum(t.suggested_price, 3) + ' × ' + t.suggested_qty + ' 股 | 触发时间 ' + (t.created_at || '未知') + ' | 理由：' + (t.reason || '')) + '" style="padding:3px 9px;border:none;border-radius:6px;background:#dc2626;color:#fff;font-weight:700;cursor:pointer;font-size:11.5px">✅ 一键确认报送</button>' +
                         '<button type="button" data-sc-trig-dismiss="' + esc(t.trigger_uid) + '" style="padding:3px 8px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;color:#475569;cursor:pointer;font-size:11.5px">忽略</button>' +
                         '</div></div>';
                 }).join('') + '</div>';
@@ -127,12 +130,12 @@
             h += '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr style="border-bottom:1px solid #e2e8f0;color:#64748b">' +
                 '<th style="text-align:left;padding:4px">时间</th><th style="text-align:left;padding:4px">方向/标的</th><th style="text-align:left;padding:4px">价格×股数</th><th style="text-align:left;padding:4px">状态/回执</th><th style="text-align:left;padding:4px">操作</th></tr></thead><tbody>' +
                 orders.slice(0, 8).map(function (o) {
-                    var tone = o.status === 'SUBMITTED' || o.status === 'FILLED' ? 'safe' : (o.status === 'QUEUED' ? 'warning' : 'danger');
-                    return '<tr style="border-bottom:1px solid #f1f5f9"><td style="padding:4px">' + esc(String(o.created_at || '').slice(11, 19)) + '</td>' +
+                    var tone = o.status === 'SUBMITTED' || o.status === 'FILLED' ? 'safe' : (o.status === 'AWAITING_RECHECK' ? 'warning' : 'danger');
+                    return '<tr style="border-bottom:1px solid #f1f5f9"><td style="padding:4px">' + esc(String(o.created_at || '').slice(5, 19)) + '</td>' +
                         '<td style="padding:4px"><b>' + esc(o.side === 'BUY' ? '买' : '卖') + ' ' + esc(o.stock_code + ' ' + o.stock_name) + '</b></td>' +
-                        '<td style="padding:4px">¥' + fmtNum(o.limit_price) + ' × ' + esc(o.quantity) + ' (¥' + fmtNum(o.est_amount, 0) + ')</td>' +
+                        '<td style="padding:4px">¥' + fmtNum(o.limit_price, 3) + ' × ' + esc(o.quantity) + ' (¥' + fmtNum(o.est_amount, 0) + ')</td>' +
                         '<td style="padding:4px">' + badge(o.status, tone) + ' <span style="color:#475569">' + esc(o.broker_msg || '') + '</span></td>' +
-                        '<td style="padding:4px">' + (o.status === 'QUEUED' ? '<button type="button" data-sc-cancel-uid="' + esc(o.order_uid) + '" style="padding:2px 8px;border:1px solid #ef4444;border-radius:4px;background:#fff;color:#dc2626;cursor:pointer;font-size:11px">撤单</button>' : '—') + '</td></tr>';
+                        '<td style="padding:4px">' + (o.status === 'AWAITING_RECHECK' ? '<button type="button" data-sc-cancel-uid="' + esc(o.order_uid) + '" style="padding:2px 8px;border:1px solid #ef4444;border-radius:4px;background:#fff;color:#dc2626;cursor:pointer;font-size:11px">撤单</button>' : '—') + '</td></tr>';
                 }).join('') + '</tbody></table></div>';
         }
         box.innerHTML = h;
@@ -141,7 +144,7 @@
         if (swBtn) {
             swBtn.addEventListener('click', function () {
                 var target = !on;
-                if (target && !window.confirm('确认开启【国金证券实盘总开关】？\n开启后仅在你二次确认下单、且本机 MiniQMT 桥接以 -ArmLive 启动时才会报送真实委托。')) {
+                if (target && !window.confirm('确认开启【国金证券实盘总开关】？\n开启后仍须你逐笔确认，由已解锁的同账户 QMT 桥接复核后才会报送真实委托。')) {
                     return;
                 }
                 swBtn.disabled = true;
@@ -198,7 +201,7 @@
         box.querySelectorAll('[data-sc-trig-confirm]').forEach(function (btn) {
             btn.addEventListener('click', function () {
                 var uid = btn.getAttribute('data-sc-trig-confirm');
-                var summary = btn.getAttribute('data-sc-trig-summary') || uid;
+                var summary = '账户 ' + (st.account_mask || '未知') + ' | ' + (btn.getAttribute('data-sc-trig-summary') || uid);
                 if (!window.confirm('确认向国金证券实盘报送以下委托？\n\n' + summary + '\n\n请核对标的、方向、数量与限价后再确认！')) return;
                 btn.disabled = true;
                 fetch('/api/live-broker/triggers/' + encodeURIComponent(uid) + '/confirm', { method: 'POST' })
@@ -237,15 +240,24 @@
             return;
         }
         var px = Number(price || 0);
+        var accountRef = liveBrokerState.account_ref;
+        var accountMask = liveBrokerState.account_mask;
+        if (!accountRef || !accountMask) {
+            window.alert('缺少实盘账户绑定，请刷新账户后再核对');
+            return;
+        }
+        var confirmationId = Array.from(crypto.getRandomValues(new Uint8Array(16)), function (v) {
+            return v.toString(16).padStart(2, '0');
+        }).join('');
         var planQty = parseInt(suggestedShares || '0', 10);
         var defaultQty = (planQty >= 100 && planQty % 100 === 0)
             ? planQty
             : (side === 'BUY' ? Math.max(100, Math.floor((10000 / Math.max(px, 1)) / 100) * 100) : 100);
         box.style.display = 'block';
         box.innerHTML = '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">' +
-            '<div><b>' + (side === 'BUY' ? '🔴 国金实盘买入确认' : '🟢 国金实盘卖出确认') + '：' + esc(code + ' ' + name) + '</b></div>' +
+            '<div><b>' + (side === 'BUY' ? '🔴 国金实盘买入确认' : '🟢 国金实盘卖出确认') + '：' + esc(code + ' ' + name + ' · 账户 ' + accountMask) + '</b></div>' +
             '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
-            '限价¥<input id="scOrdPx" type="number" step="0.01" value="' + fmtNum(px, 2) + '" style="width:74px;padding:3px 6px;border:1px solid #cbd5e1;border-radius:4px">' +
+            '限价¥<input id="scOrdPx" type="number" step="0.001" value="' + px.toFixed(3) + '" style="width:74px;padding:3px 6px;border:1px solid #cbd5e1;border-radius:4px">' +
             '股数<input id="scOrdQty" type="number" step="100" value="' + defaultQty + '" style="width:74px;padding:3px 6px;border:1px solid #cbd5e1;border-radius:4px">' +
             '<button type="button" id="scOrdSubmit" style="padding:5px 12px;border:none;border-radius:6px;background:#dc2626;color:#fff;font-weight:700;cursor:pointer">✅ 二次确认报送国金</button>' +
             '<button type="button" id="scOrdCancel" style="padding:5px 10px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;cursor:pointer">取消</button>' +
@@ -256,14 +268,14 @@
             var subBtn = box.querySelector('#scOrdSubmit');
             var msgEl = box.querySelector('#scOrdMsg');
             var lp = Number((box.querySelector('#scOrdPx') || {}).value || 0);
-            var qt = parseInt((box.querySelector('#scOrdQty') || {}).value || '0', 10);
+            var qt = Number((box.querySelector('#scOrdQty') || {}).value || 0);
             subBtn.disabled = true;
             fetch('/api/live-broker/order', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ stock_code: code, stock_name: name, side: side, quantity: qt, limit_price: lp, price_type: 'LIMIT', source_track: track || 'COCKPIT' })
+                body: JSON.stringify({ account_ref: accountRef, confirmation_id: confirmationId, stock_code: code, stock_name: name, side: side, quantity: qt, limit_price: lp, price_type: 'LIMIT', source_track: track || 'COCKPIT' })
             }).then(function (r) { return r.json(); }).then(function (d) {
-                subBtn.disabled = false;
+                subBtn.disabled = !!(d && d.accepted);
                 if (d && d.accepted) {
                     msgEl.innerHTML = '<span style="color:#15803d;font-weight:600">✅ ' + esc(d.message) + '</span>';
                     loadLiveBrokerCard(rootEl);
@@ -271,8 +283,7 @@
                     msgEl.innerHTML = '<span style="color:#b91c1c;font-weight:600">⛔ 风控拦截：' + esc((d && d.message) || '提交失败') + '</span>';
                 }
             }).catch(function () {
-                subBtn.disabled = false;
-                msgEl.innerHTML = '<span style="color:#b91c1c">网络请求失败</span>';
+                msgEl.innerHTML = '<span style="color:#b91c1c">未收到确认结果，请先核对委托记录，勿重复报送</span>';
             });
         });
     }
@@ -974,6 +985,7 @@
             '</div>' +
             '<p style="margin:0 0 10px;font-size:12px;color:#475569">支持直接上传东财「当日成交 / 历史成交 / 资金持仓」导出的 CSV/TXT/XLS/XLSX，或直接复制表格粘贴到下方。先预览核对无重复后再写入「我的实盘持仓」，绝不触发真实下单。</p>' +
             '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">' +
+            '<label>无日期列时请指定成交日 <input type="date" id="emImpDate"></label>' +
             '<input type="file" id="emImpFile" accept=".csv,.txt,.xls,.xlsx,.tsv" style="font-size:12px">' +
             '<span id="emImpFileHint" style="font-size:11.5px;color:#64748b">或直接粘贴在下方文本框</span>' +
             '</div>' +
@@ -996,6 +1008,13 @@
         var applyBtn = wrap.querySelector('#emImpApplyBtn');
         var pendingBody = null;
         var pendingName = '';
+        var pendingDate = '';
+        ['#emImpFile', '#emImpDate', '#emImpText'].forEach(function(selector) {
+            wrap.querySelector(selector).addEventListener('input', function() {
+                pendingBody = null;
+                applyBtn.disabled = true;
+            });
+        });
 
         function resolvePayload() {
             if (fileEl && fileEl.files && fileEl.files[0]) {
@@ -1009,13 +1028,19 @@
         prevBtn.addEventListener('click', function () {
             var pl = resolvePayload();
             if (!pl) { outEl.innerHTML = '<div style="color:#b91c1c">请先选择导出文件或粘贴成交内容。</div>'; return; }
+            applyBtn.disabled = true;
             pendingBody = pl.body; pendingName = pl.filename;
+            pendingDate = wrap.querySelector('#emImpDate').value;
             prevBtn.disabled = true; prevBtn.textContent = '解析中…';
             outEl.innerHTML = '<div style="color:#2563eb">正在解析并比对已导入记录…</div>';
-            fetch('/api/portfolio/import-statement?preview=true&filename=' + encodeURIComponent(pendingName), {
+            fetch('/api/portfolio/import-statement?preview=true&filename=' + encodeURIComponent(pendingName) + '&statement_date=' + encodeURIComponent(pendingDate), {
                 method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: pendingBody
             }).then(function (r) { return r.json(); }).then(function (d) {
                 prevBtn.disabled = false; prevBtn.textContent = '🔍 解析并预览';
+                if (!pendingBody) {
+                    outEl.textContent = '内容已更改，请重新预览';
+                    return;
+                }
                 if (!d || d.status !== 'ok') {
                     applyBtn.disabled = true; applyBtn.style.opacity = '.5';
                     outEl.innerHTML = '<div style="color:#b91c1c;background:#fef2f2;padding:8px 10px;border-radius:8px">解析失败：' + esc((d && d.error) || '格式不识别') + '</div>';
@@ -1034,7 +1059,7 @@
                         if (isTrades) {
                             var sideTxt = r.trans_type === 'buy' ? '<b style="color:#dc2626">买入</b>' : '<b style="color:#16a34a">卖出</b>';
                             var stTxt = r.duplicate ? '<span style="color:#64748b">已导入跳过</span>' : '<span style="color:#15803d;font-weight:600">待写入</span>';
-                            return '<tr style="border-top:1px solid #f1f5f9;' + muted + '"><td style="padding:4px 6px">' + esc(r.trans_date + ' ' + (r.trans_time || '')) + '</td><td style="padding:4px 6px">' + esc(r.stock_code + ' ' + (r.short_name || '')) + '</td><td style="padding:4px 6px">' + sideTxt + '</td><td style="padding:4px 6px;text-align:right">' + fmtNum(r.price, 3) + '</td><td style="padding:4px 6px;text-align:right">' + esc(r.shares) + '</td><td style="padding:4px 6px;font-family:monospace">' + esc(r.deal_id || '—') + '</td><td style="padding:4px 6px">' + stTxt + '</td></tr>';
+                            return '<tr style="border-top:1px solid #f1f5f9;' + muted + '"><td style="padding:4px 6px">' + esc(r.trans_date + ' ' + (r.trans_time_full || r.trans_time || '')) + '</td><td style="padding:4px 6px">' + esc(r.stock_code + ' ' + (r.short_name || '')) + '</td><td style="padding:4px 6px">' + sideTxt + '</td><td style="padding:4px 6px;text-align:right">' + fmtNum(r.price, 3) + '</td><td style="padding:4px 6px;text-align:right">' + esc(r.shares) + '</td><td style="padding:4px 6px;font-family:monospace">' + esc(r.deal_id || '—') + '</td><td style="padding:4px 6px">' + stTxt + '</td></tr>';
                         }
                         return '<tr style="border-top:1px solid #f1f5f9"><td style="padding:4px 6px">' + esc(r.stock_code + ' ' + (r.short_name || '')) + '</td><td style="padding:4px 6px;text-align:right">' + esc(r.shares) + '</td><td style="padding:4px 6px;text-align:right">' + fmtNum(r.cost_price, 4) + '</td></tr>';
                     }).join('') + '</tbody></table></div>';
@@ -1051,7 +1076,7 @@
         applyBtn.addEventListener('click', function () {
             if (!pendingBody) return;
             applyBtn.disabled = true; applyBtn.textContent = '导入中…';
-            fetch('/api/portfolio/import-statement?filename=' + encodeURIComponent(pendingName), {
+            fetch('/api/portfolio/import-statement?filename=' + encodeURIComponent(pendingName) + '&statement_date=' + encodeURIComponent(pendingDate), {
                 method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: pendingBody
             }).then(function (r) { return r.json(); }).then(function (d) {
                 if (d && d.status === 'ok') {

@@ -343,9 +343,9 @@ def _random_intraday_time(seed: str, session: str = "any") -> str:
     return f"{h:02d}:{m:02d}:{s:02d}"
 
 
-def _read_sql(sql: str, params: dict = None) -> list[dict]:
+def _read_sql(sql: str, params: dict = None, *, connection=None) -> list[dict]:
     import numpy as np
-    df = pd.read_sql(text(sql), get_engine(), params=params)
+    df = pd.read_sql(text(sql), connection if connection is not None else get_engine(), params=params)
     if df.empty:
         return []
     df = df.replace({np.nan: None, pd.NA: None, pd.NaT: None})
@@ -637,7 +637,7 @@ def _fetch_qmt_snapshot_prices(stock_codes: list[str]) -> dict[str, dict]:
             SELECT stock_code, short_name, price, change_pct, volume, amount, snapshot_at
             FROM sm_rt_quote_snapshot
             WHERE stock_code IN ({placeholders})
-              AND snapshot_at >= NOW() - INTERVAL {SNAPSHOT_FALLBACK_MAX_AGE_MINUTES} MINUTE
+              AND snapshot_at BETWEEN NOW() - INTERVAL {SNAPSHOT_FALLBACK_MAX_AGE_MINUTES} MINUTE AND NOW()
             ORDER BY snapshot_at DESC
         """, params)
         result: dict[str, dict] = {}
@@ -693,6 +693,49 @@ def _fetch_live_prices_batch(stock_codes: list[str], *, sell_now: datetime | Non
     except Exception as e:
         logger.warning("Realtime fallback batch quote failed: %s", e)
         return result
+
+
+def _portfolio_valuation_view(state: dict, missing_codes: list[str]) -> dict:
+    """Expose unknown marks without changing the engine's cash accounting."""
+    state = dict(state)
+    state["accounting_basis"] = "CURRENT_POSITION_LEDGER"
+    missing = set(state.get("missing_prices") or ()) | {str(code).zfill(6) for code in missing_codes}
+    state["missing_prices"] = sorted(missing)
+    state["valuation_status"] = "MISSING_HOLDING_PRICES" if missing else "AVAILABLE"
+    if not missing:
+        return state
+    for key in (
+        "unrealized_profit", "total_equity", "holding_value", "cash_buffer_amount",
+        "cash_available_after_buffer", "max_total_position_amount",
+        "total_available_for_position", "position_usage_rate",
+    ):
+        state[key] = None
+    unvalued_strategies = set()
+    holdings = []
+    for original in state.get("holdings") or []:
+        row = dict(original)
+        if str(row.get("stock_code") or "").zfill(6) in missing:
+            unvalued_strategies.add(str(row.get("strategy_type") or ""))
+            row.update(cur_price=None, market_value=None, unrealized_profit=None)
+        holdings.append(row)
+    state["holdings"] = holdings
+    state["used_by_stock"] = {**(state.get("used_by_stock") or {}), **dict.fromkeys(missing)}
+    state["used_by_strategy"] = {key: None if key in unvalued_strategies else value for key, value in (state.get("used_by_strategy") or {}).items()}
+    return state
+
+
+def _portfolio_quotes(trade_mode: str, extra_codes=()) -> dict[str, dict]:
+    holdings = _read_sql("""
+        SELECT DISTINCT stock_code FROM st_sim_position
+        WHERE status='holding' AND COALESCE(trade_mode, 'live')=:mode
+    """, {"mode": trade_mode})
+    codes = set(extra_codes) | {row["stock_code"] for row in holdings}
+    quotes = _fetch_live_prices_batch(sorted(codes)) if codes else {}
+    now = _sell_now()
+    return {
+        code: quote for code, quote in quotes.items()
+        if quote.get("source") != "sina_live_fallback" or _sell_quote_is_fresh(quote, now)
+    }
 
 
 def _sell_now() -> datetime:
@@ -1151,9 +1194,12 @@ class SimTradeEngine:
         trade_mode: str = "live",
         trade_date: str = "",
         price_map: dict[str, dict] | None = None,
+        *,
+        connection=None,
     ) -> dict:
         """Return current simulated portfolio state used by risk budgeting."""
-        _ensure_tables()
+        if connection is None:
+            _ensure_tables()
         trade_mode = trade_mode or "live"
         trade_date = (trade_date or date.today().isoformat())[:10]
         price_map = price_map or {}
@@ -1164,20 +1210,20 @@ class SimTradeEngine:
             FROM st_sim_position
             WHERE status = 'holding'
               AND COALESCE(trade_mode, 'live') = :mode
-        """, {"mode": trade_mode})
+        """, {"mode": trade_mode}, connection=connection)
         closed_rows = _read_sql("""
             SELECT SUM(profit) AS realized_profit, SUM(fee_total) AS realized_fee
             FROM st_sim_position
             WHERE status = 'sold'
               AND COALESCE(trade_mode, 'live') = :mode
-        """, {"mode": trade_mode})
+        """, {"mode": trade_mode}, connection=connection)
         order_rows = _read_sql("""
             SELECT side, strategy_type, stock_code, limit_price, target_price,
                    requested_shares, remaining_shares, filled_shares
             FROM st_sim_order
             WHERE COALESCE(trade_mode, 'live') = :mode
               AND status IN ('PENDING', 'PARTIAL')
-        """, {"mode": trade_mode})
+        """, {"mode": trade_mode}, connection=connection)
 
         realized_profit = _safe_float((closed_rows[0] if closed_rows else {}).get("realized_profit"))
         realized_fee = _safe_float((closed_rows[0] if closed_rows else {}).get("realized_fee"))
@@ -1194,17 +1240,18 @@ class SimTradeEngine:
             buy_price = _safe_float(h.get("buy_price"))
             shares = int(h.get("buy_shares") or 0)
             price_info = price_map.get(code)
-            cur_price = _safe_float((price_info or {}).get("price"), buy_price)
-            if cur_price <= 0:
-                missing_prices.append(code)
-                cur_price = buy_price
-            value = round(cur_price * shares, 2)
+            cur_price = _safe_float((price_info or {}).get("price"))
             cost = round(buy_price * shares, 2)
-            holding_value += value
             holding_cost += cost
             stype = str(h.get("strategy_type") or "")
-            used_by_strategy[stype] = used_by_strategy.get(stype, 0.0) + value
-            used_by_stock[code] = used_by_stock.get(code, 0.0) + value
+            if not isfinite(cur_price) or cur_price <= 0:
+                missing_prices.append(code)
+                cur_price = value = None
+            else:
+                value = round(cur_price * shares, 2)
+                holding_value += value
+                used_by_strategy[stype] = used_by_strategy.get(stype, 0.0) + value
+                used_by_stock[code] = used_by_stock.get(code, 0.0) + value
             holding_details.append({
                 "id": h.get("id"),
                 "stock_code": code,
@@ -1215,7 +1262,7 @@ class SimTradeEngine:
                 "shares": shares,
                 "market_value": value,
                 "cost": cost,
-                "unrealized_profit": round(value - cost, 2),
+                "unrealized_profit": round(value - cost, 2) if value is not None else None,
             })
 
         pending_buy_amount = 0.0
@@ -1250,7 +1297,7 @@ class SimTradeEngine:
         )
         cash_available_after_buffer = max(0.0, cash_available - cash_buffer_amount)
 
-        return {
+        return _portfolio_valuation_view({
             "trade_mode": trade_mode,
             "trade_date": trade_date,
             "initial_capital": round(SIM_INITIAL_CAPITAL, 2),
@@ -1273,12 +1320,13 @@ class SimTradeEngine:
             "used_by_stock": {k: round(v, 2) for k, v in used_by_stock.items()},
             "pending_by_stock": {k: round(v, 2) for k, v in pending_by_stock.items()},
             "holdings": holding_details,
-            "missing_prices": missing_prices,
-        }
+        }, missing_prices)
 
     def _save_risk_budget_snapshot(self, state: dict, trade_date: str) -> None:
+        if state.get("missing_prices") or state.get("total_equity") is None:
+            return
         for stype in STRATEGY_CONFIG:
-            equity = _safe_float(state.get("total_equity"), SIM_INITIAL_CAPITAL)
+            equity = _safe_float(state["total_equity"])
             max_strategy_amount = equity * SIM_RISK_CONFIG["strategy_budget_pct"].get(stype, 0.25)
             used = _safe_float((state.get("used_by_strategy") or {}).get(stype))
             pending = _safe_float((state.get("pending_by_strategy") or {}).get(stype))
@@ -1339,7 +1387,9 @@ class SimTradeEngine:
         stype = str(signal.get("strategy_type") or "")
         cfg = STRATEGY_CONFIG.get(stype) or {}
         code = str(signal.get("stock_code") or "").zfill(6)
-        equity = max(_safe_float(state.get("total_equity")), SIM_INITIAL_CAPITAL)
+        equity = _safe_float(state.get("total_equity"))
+        if state.get("missing_prices") or not isfinite(equity) or equity <= 0:
+            return {"allowed": False, "reason": "持仓估值不完整或权益不足", "shares": 0, "amount": 0}
         risk_level = str(signal.get("event_risk_level") or "LOW").upper()
         risk_multiplier = SIM_RISK_CONFIG["risk_multiplier"].get(risk_level, 0.5)
         if risk_multiplier <= 0:
@@ -1682,7 +1732,7 @@ class SimTradeEngine:
             )
         return {"status": "created", "order_id": order_id, "position_id": position_id}
 
-    def _match_buy_order(self, order: dict, price_info: dict, state: dict) -> dict:
+    def _match_buy_order(self, order: dict, price_info: dict, price_map: dict) -> dict:
         price = _safe_float(price_info.get("price"))
         if price <= 0:
             self._mark_order_waiting(order["id"], "未获取到可用实时价格")
@@ -1705,84 +1755,100 @@ class SimTradeEngine:
             self._mark_order_waiting(order["id"], "可模拟流动性不足100股")
             return {"order_id": order["id"], "status": "waiting", "reason": "liquidity"}
 
-        # Exclude this order's own reserved notional from available cash to avoid double-reserving.
-        self_reserved = _safe_float(order.get("remaining_shares")) * _safe_float(order.get("limit_price"), _safe_float(order.get("target_price")))
-        usable_cash = _safe_float(state.get("cash_available_after_buffer")) + max(0.0, self_reserved)
-        shares = int(liquidity_shares / 100) * 100
-        amount = round(fill_price * shares, 2)
-        buy_fee_est = portfolio_trade_fee("buy", fill_price, shares)
-        if amount + buy_fee_est > usable_cash:
-            affordable = int(usable_cash / (fill_price * 1.001) / 100) * 100
-            shares = max(0, min(shares, affordable))
-            amount = round(fill_price * shares, 2)
-        if shares < 100:
-            self._mark_order_waiting(order["id"], "现金缓冲后可用资金不足")
-            return {"order_id": order["id"], "status": "waiting", "reason": "cash"}
-
-        # Serialize BUY order fill against concurrent scans/ticks via row lock.
-        with _get_engine().begin() as conn:
-            locked = conn.execute(
-                text("SELECT status, remaining_shares FROM st_sim_order WHERE id = :id FOR UPDATE"),
-                {"id": order["id"]},
-            ).mappings().first()
-            if not locked or str(locked.get("status") or "") not in ("PENDING", "PARTIAL"):
+        mode = order.get("trade_mode") or "live"
+        # All pending BUYs draw on the same portfolio. Lock them in one order
+        # before reading current positions and reservations in this transaction.
+        with get_engine().begin() as conn:
+            rows = conn.execute(text("""
+                SELECT id, remaining_shares FROM st_sim_order
+                WHERE side='BUY' AND status IN ('PENDING','PARTIAL')
+                  AND COALESCE(trade_mode, 'live')=:mode
+                ORDER BY id FOR UPDATE
+            """), {"mode": mode}).mappings()
+            locked = next((row for row in rows if row["id"] == order["id"]), None)
+            if not locked:
                 return {"order_id": order["id"], "status": "skipped", "reason": "already_processed"}
             rem = int(locked.get("remaining_shares") or 0)
-            if rem < 100:
-                return {"order_id": order["id"], "status": "skipped", "reason": "no_remaining_shares"}
-            shares = min(shares, (rem // 100) * 100)
+            if rem < 100 or rem != order["remaining_shares"]:
+                return {"order_id": order["id"], "status": "skipped", "reason": "remaining_changed"}
+            state = self.portfolio_state(mode, price_map=price_map, connection=conn)
+            equity = _safe_float(state.get("total_equity"))
+            if state.get("missing_prices") or not isfinite(equity) or equity <= 0:
+                self._mark_order_waiting(order["id"], "持仓估值不完整或权益不足，等待下一tick", connection=conn)
+                return {"order_id": order["id"], "status": "waiting", "reason": "valuation"}
+
+            # Remove only this order's own reservation from each exposure.
+            reserved = round(rem * limit_price, 2)
+            code, strategy = str(order["stock_code"]).zfill(6), order["strategy_type"]
+            others = max(0.0, state["pending_buy_amount"] - reserved)
+            usable_cash = state["cash_before_pending"] - state["cash_buffer_amount"] - others
+            available = min(
+                state["max_total_position_amount"] - state["holding_value"] - others,
+                equity * SIM_RISK_CONFIG["max_single_stock_pct"] - state["used_by_stock"].get(code, 0)
+                - max(0.0, state["pending_by_stock"].get(code, 0) - reserved),
+                equity * SIM_RISK_CONFIG["strategy_budget_pct"].get(strategy, 0.25)
+                - state["used_by_strategy"].get(strategy, 0)
+                - max(0.0, state["pending_by_strategy"].get(strategy, 0) - reserved),
+                usable_cash,
+            )
+            shares = int(min(rem, liquidity_shares, max(0, available) / fill_price) / 100) * 100
+            while shares >= 100 and fill_price * shares + portfolio_trade_fee("buy", fill_price, shares) > usable_cash:
+                shares -= 100
+            if shares < 100:
+                self._mark_order_waiting(order["id"], "按当前权益复核仓位或可用现金不足", connection=conn)
+                return {"order_id": order["id"], "status": "waiting", "reason": "budget"}
             amount = round(fill_price * shares, 2)
 
-        buy_signal = {
-            "stock_code": order["stock_code"],
-            "short_name": order.get("short_name") or order["stock_code"],
-            "strategy_type": order["strategy_type"],
-            "trade_mode": order.get("trade_mode") or "live",
-            "buy_date": str(order.get("order_date") or date.today().isoformat())[:10],
-            "buy_time": datetime.now().strftime("%H:%M:%S"),
-            "price": fill_price,
-            "shares": shares,
-            "amount": amount,
-            "ai_score": _safe_float(order.get("ai_score")),
-            "reason": (order.get("reason") or "") + f"；撮合成交价{fill_price:.2f}",
-            "price_source": price_info.get("source", ""),
-            "signal_id": order.get("signal_id"),
-            "order_id": order["id"],
-        }
-        ret = self.execute_buy(buy_signal)
-        self._fill_order(order["id"], fill_price, shares, ret.get("amount", amount), ret.get("fee", 0), ret.get("position_id", 0))
-        if order.get("signal_id"):
-            order_after = _read_sql("SELECT status FROM st_sim_order WHERE id = :id", {"id": order["id"]})
-            final_status = str((order_after[0] if order_after else {}).get("status") or "")
-            _exec_sql("""
-                UPDATE st_sim_signal
-                SET status = CASE WHEN :order_status = 'FILLED' THEN 'FILLED' ELSE 'ORDERED' END,
-                    filled_order_id = :order_id,
-                    filled_position_id = :position_id,
-                    last_check_reason = :reason,
-                    last_check_at = NOW(),
-                    updated_at = NOW()
-                WHERE id = :signal_id
-            """, {
-                "order_status": final_status,
-                "order_id": order["id"],
-                "position_id": ret.get("position_id", 0),
-                "reason": f"模拟订单撮合{final_status}",
+            buy_signal = {
+                "stock_code": order["stock_code"],
+                "short_name": order.get("short_name") or order["stock_code"],
+                "strategy_type": order["strategy_type"],
+                "trade_mode": order.get("trade_mode") or "live",
+                "buy_date": str(order.get("order_date") or date.today().isoformat())[:10],
+                "buy_time": datetime.now().strftime("%H:%M:%S"),
+                "price": fill_price,
+                "shares": shares,
+                "amount": amount,
+                "ai_score": _safe_float(order.get("ai_score")),
+                "reason": (order.get("reason") or "") + f"；撮合成交价{fill_price:.2f}",
+                "price_source": price_info.get("source", ""),
                 "signal_id": order.get("signal_id"),
-            })
-        self._log_event(
-            "ORDER_FILLED",
-            trade_mode=order.get("trade_mode") or "live",
-            signal_id=order.get("signal_id"),
-            order_id=order["id"],
-            position_id=ret.get("position_id", 0),
-            stock_code=order["stock_code"],
-            strategy_type=order["strategy_type"],
-            message=f"BUY {shares} @ {fill_price:.2f}",
-            payload={**ret, "price_source": price_info.get("source", "")},
-            event_date=str(order.get("order_date") or date.today().isoformat())[:10],
-        )
-        return {"order_id": order["id"], "status": "filled", "side": "BUY", **ret}
+                "order_id": order["id"],
+            }
+            ret = self.execute_buy(buy_signal, connection=conn)
+            self._fill_order(order["id"], fill_price, shares, ret.get("amount", amount), ret.get("fee", 0), ret.get("position_id", 0), connection=conn)
+            if order.get("signal_id"):
+                final_status = "FILLED" if shares == rem else "PARTIAL"
+                _exec_sql("""
+                    UPDATE st_sim_signal
+                    SET status = CASE WHEN :order_status = 'FILLED' THEN 'FILLED' ELSE 'ORDERED' END,
+                        filled_order_id = :order_id,
+                        filled_position_id = :position_id,
+                        last_check_reason = :reason,
+                        last_check_at = NOW(),
+                        updated_at = NOW()
+                    WHERE id = :signal_id
+                """, {
+                    "order_status": final_status,
+                    "order_id": order["id"],
+                    "position_id": ret.get("position_id", 0),
+                    "reason": f"模拟订单撮合{final_status}",
+                    "signal_id": order.get("signal_id"),
+                }, connection=conn)
+            self._log_event(
+                "ORDER_FILLED",
+                trade_mode=order.get("trade_mode") or "live",
+                signal_id=order.get("signal_id"),
+                order_id=order["id"],
+                position_id=ret.get("position_id", 0),
+                stock_code=order["stock_code"],
+                strategy_type=order["strategy_type"],
+                message=f"BUY {shares} @ {fill_price:.2f}",
+                payload={**ret, "price_source": price_info.get("source", "")},
+                connection=conn,
+                event_date=str(order.get("order_date") or date.today().isoformat())[:10],
+            )
+            return {**ret, "order_id": order["id"], "status": "filled", "side": "BUY"}
 
     def close_live_position(self, position_id: int) -> dict:
         """Submit a manual simulated market sell to the same matcher as risk sells."""
@@ -1947,10 +2013,9 @@ class SimTradeEngine:
         now = _sell_now()
         sell_prices = (
             _fetch_live_prices_batch(sorted(sell_codes), sell_now=now)
-            if _sell_execution_session(now) is not None else {}
+            if sell_codes and _sell_execution_session(now) is not None else {}
         )
-        price_map = _fetch_live_prices_batch([o["stock_code"] for o in orders]) if buy_codes else {}
-        state = self.portfolio_state(trade_mode, trade_date, price_map) if buy_codes else {}
+        price_map = _portfolio_quotes(trade_mode, buy_codes) if buy_codes else {}
         matched = []
         for order in orders:
             code = str(order.get("stock_code") or "").zfill(6)
@@ -1959,15 +2024,10 @@ class SimTradeEngine:
                 continue
             price_info = price_map.get(code)
             if not price_info:
-                price_info = _get_current_price(code)
-            if not price_info:
                 self._mark_order_waiting(order["id"], "未获取到行情，等待下一tick")
                 matched.append({"order_id": order["id"], "status": "waiting", "reason": "no_quote"})
                 continue
-            ret = self._match_buy_order(order, price_info, state)
-            if ret.get("status") == "filled":
-                state = self.portfolio_state(trade_mode, trade_date, price_map)
-            matched.append(ret)
+            matched.append(self._match_buy_order(order, price_info, price_map))
         return matched
 
     # ────────────────────────────────────────
@@ -2037,7 +2097,7 @@ class SimTradeEngine:
                 ORDER BY final_trade_score DESC, ai_score DESC, id ASC
                 LIMIT 200
             """, {"trade_date": trade_date})
-            live_prices = _fetch_live_prices_batch([r["stock_code"] for r in rows]) if rows else {}
+            live_prices = _portfolio_quotes("live", (r["stock_code"] for r in rows))
             state = self.portfolio_state("live", trade_date, live_prices)
             self._save_risk_budget_snapshot(state, trade_date)
             holding_count_cache: dict[str, int] = {}
@@ -2062,8 +2122,6 @@ class SimTradeEngine:
 
                 price_info = live_prices.get(row["stock_code"])
                 if not price_info or price_info.get("price", 0) <= 0:
-                    price_info = _get_current_price(row["stock_code"])
-                if not price_info or price_info.get("price", 0) <= 0:
                     self._mark_signal_check(row["id"], "未获取到可用实时价格")
                     continue
                 if price_info.get("source") == "kline_close":
@@ -2080,6 +2138,9 @@ class SimTradeEngine:
                     self._mark_signal_check(row["id"], f"当前价{price:.2f}不在买入区间{entry_low:.2f}~{entry_high:.2f}")
                     continue
 
+                if state.get("missing_prices"):
+                    self._mark_signal_check(row["id"], "持仓缺少报价，等待下一tick")
+                    continue
                 budget = self._risk_budget_for_signal(row, price, state)
                 if not budget.get("allowed"):
                     self._mark_signal_check(row["id"], budget.get("reason", "组合风险预算不足"), "RISK_BLOCKED")
@@ -2150,7 +2211,7 @@ class SimTradeEngine:
         result["match_results"] = self.match_open_orders(trade_date, "live")
         result["signal_counts"] = self.signal_pool_counts(trade_date)
         result["order_counts"] = self.order_counts(trade_date)
-        result["portfolio_state"] = self.portfolio_state("live", trade_date)
+        result["portfolio_state"] = self.portfolio_state("live", trade_date, _portfolio_quotes("live"))
         self._save_risk_budget_snapshot(result["portfolio_state"], trade_date)
         return result
 
@@ -2417,9 +2478,12 @@ class SimTradeEngine:
     # 交易执行
     # ────────────────────────────────────────
 
-    def execute_buy(self, signal: dict) -> dict:
+    def execute_buy(self, signal: dict, *, connection=None) -> dict:
         """执行模拟买入"""
-        _ensure_tables()
+        if connection is None:
+            _ensure_tables()
+            with get_engine().begin() as connection:
+                return self.execute_buy(signal, connection=connection)
         now = datetime.now()
         trade_mode = signal.get("trade_mode") or "live"
         if trade_mode not in VALID_TRADE_MODES:
@@ -2460,7 +2524,7 @@ class SimTradeEngine:
             "ts": signal.get("technical_score", 0),
             "fs": signal.get("fundamental_score", 0),
             "risk": signal.get("event_risk_level", "LOW"),
-        })
+        }, connection=connection)
 
         # 写入流水表
         flow_id = _exec_insert_get_id("""
@@ -2484,7 +2548,7 @@ class SimTradeEngine:
             "ai": signal.get("ai_score", 0),
             "date": buy_date,
             "time": buy_time,
-        })
+        }, connection=connection)
 
         return {"status": "ok", "stock_code": signal["stock_code"], "price": price,
                 "shares": shares, "amount": amount, "fee": round(fee, 2),

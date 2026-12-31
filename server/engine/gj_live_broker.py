@@ -17,7 +17,9 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
+import re
 import uuid
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -25,6 +27,8 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import text
+
+from server.common.authoritative_market_clock import is_trade_day
 
 _LOG = logging.getLogger(__name__)
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -35,6 +39,10 @@ KEY_SNAPSHOT = "_gj_qmt_snapshot"
 KEY_ORDERS = "_gj_qmt_orders"
 KEY_TRIGGERS = "_gj_qmt_triggers"
 HEARTBEAT_STALE_SECONDS = 45
+# Legacy MiniQMT consumes every QUEUED ticket directly. Only the central
+# transaction below can claim a new, account-bound ticket.
+PENDING = "AWAITING_RECHECK"
+COUNTED = {PENDING, "DISPATCHED", "SUBMITTED", "FILLED", "UNKNOWN"}
 _LAST_SEMI_SCAN_TS = 0.0
 # Safety redline: NEVER route unified strategy_four_lanes signals into auto/semi-auto buy execution
 # until the user explicitly reviews OOS & paper results and grants live-order authorization.
@@ -157,8 +165,12 @@ def evaluate_order_risk_gate(
         reasons.append("委托数量必须大于 0")
     elif sd == "BUY" and (quantity % 100 != 0):
         reasons.append("A股买入数量必须为 100 股整数倍")
-    if limit_price <= 0:
-        reasons.append("委托价格必须大于 0")
+    if not math.isfinite(limit_price) or limit_price <= 0 or round(limit_price, 3) != limit_price:
+        reasons.append("委托价格必须是大于 0 的有效限价，最多三位小数")
+    if not all(math.isfinite(v) and v >= 0 for v in (
+        max_single_order_yuan, max_daily_buy_yuan, today_buy_yuan, max_daily_loss_pct, current_drawdown_pct,
+    )):
+        reasons.append("风控金额或回撤无效")
     est_amount = round(float(quantity) * float(limit_price), 2)
     if sd == "BUY":
         if est_amount > max_single_order_yuan:
@@ -192,6 +204,7 @@ def get_live_broker_status(engine) -> dict[str, Any]:
     pending_triggers = [
         t for t in all_triggers
         if str(t.get("trade_date") or "") == today_str and str(t.get("status") or "") == "PENDING_CONFIRM"
+        and t.get("account_ref") == snap.get("account_ref")
     ]
 
     hb = cfg.get("bridge_heartbeat_at")
@@ -206,7 +219,7 @@ def get_live_broker_status(engine) -> dict[str, Any]:
     today_buy_yuan = sum(
         float(o.get("est_amount") or 0)
         for o in orders
-        if str(o.get("side") or "").upper() == "BUY" and str(o.get("status") or "") in ("QUEUED", "SUBMITTED", "FILLED")
+        if o.get("side") == "BUY" and o.get("status") in COUNTED
     )
 
     return {
@@ -214,7 +227,8 @@ def get_live_broker_status(engine) -> dict[str, Any]:
         "broker_id": BROKER_ID,
         "broker_name": str(cfg.get("broker_name") or "国金证券 QMT"),
         "account_mask": str(cfg.get("account_mask") or snap.get("account_mask") or ""),
-        "live_switch_enabled": bool(cfg.get("live_switch_enabled")),
+        "account_ref": snap.get("account_ref") or "",
+        "live_switch_enabled": bool(cfg.get("live_switch_enabled")) and is_live_broker_enabled(),
         "execution_mode": "SEMI_AUTO",
         "bridge_online": bridge_online,
         "bridge_status": str(cfg.get("bridge_status") or "OFFLINE") if bridge_online else "OFFLINE",
@@ -240,6 +254,7 @@ def get_live_broker_status(engine) -> dict[str, Any]:
             "positions": positions,
         },
         "orders_today": orders[:30],
+        "unresolved_orders": [o for o in all_orders if o.get("status") in {"DISPATCHED", "UNKNOWN"}],
         "pending_triggers": pending_triggers[:20],
     }
 
@@ -274,6 +289,57 @@ def update_live_broker_switch(
     return get_live_broker_status(engine)
 
 
+def _order_rejection(conn, ticket, cfg, snap, orders, now):
+    """Check the same locked facts at confirmation and at the sole handoff."""
+    code, side, qty, price = (ticket[k] for k in ("stock_code", "side", "quantity", "limit_price"))
+    current = now.replace(tzinfo=SHANGHAI).timestamp()
+    if (not is_live_broker_enabled() or not cfg.get("live_switch_enabled")
+            or cfg.get("execution_mode") != "SEMI_AUTO" or cfg.get("bridge_mode") != "LIVE_ARMED"
+            or cfg.get("bridge_status") != "CONNECTED"):
+        return "实盘开关、执行模式或本地安全锁不满足"
+    if (not re.fullmatch(r"[a-f0-9]{64}", str(ticket.get("account_ref") or ""))
+            or ticket["account_ref"] != snap.get("account_ref")
+            or not ticket.get("bridge_instance") or ticket["bridge_instance"] != snap.get("bridge_instance")
+            or not snap.get("account_mask")):
+        return "实盘账户或桥接实例不符，请刷新后重新核对"
+    if (not 0 <= current - float(snap.get("source_at") or 0) <= HEARTBEAT_STALE_SECONDS
+            or not math.isfinite(snap["total_asset"]) or snap["total_asset"] <= 0
+            or not math.isfinite(snap["cash"]) or snap["cash"] < 0):
+        return "账户快照过期或资产无效"
+    hhmm = now.hour * 100 + now.minute
+    if (now.weekday() >= 5 or not (926 <= hhmm <= 1130 or 1300 <= hhmm <= 1455)
+            or not is_trade_day(conn, now.date())):
+        return "不在交易日允许报送的时段"
+    if ticket.get("price_type") != "LIMIT" or not ticket.get("confirmation_id"):
+        return "缺少逐单确认或限价信息"
+    peers = [o for o in orders if o is not ticket and o.get("status") in COUNTED
+             and str(o.get("created_at") or "")[:10] == now.date().isoformat()]
+    active = [o for o in peers if o["status"] != "FILLED"]
+    _, reasons = evaluate_order_risk_gate(
+        live_switch_enabled=True, stock_code=code, side=side, quantity=qty, limit_price=price,
+        max_single_order_yuan=float(cfg["max_single_order_yuan"]),
+        max_daily_buy_yuan=float(cfg["max_daily_buy_yuan"]),
+        today_buy_yuan=sum(o["est_amount"] for o in peers if o["side"] == "BUY"),
+        max_daily_loss_pct=float(cfg["max_daily_loss_pct"]), current_drawdown_pct=float(snap["drawdown_pct"]),
+        has_recent_duplicate=any(
+            o["stock_code"] == code and o["side"] == side
+            and datetime.fromisoformat(o["created_at"]) >= now - timedelta(seconds=30) for o in peers
+        ),
+    )
+    if reasons:
+        return "；".join(reasons)
+    if side == "BUY":
+        reserved = sum(o["est_amount"] for o in active if o["side"] == "BUY")
+        if reserved + qty * price > snap["cash"]:
+            return "可用资金不足"
+    else:
+        reserved = sum(o["quantity"] for o in active if o["side"] == "SELL" and o["stock_code"] == code)
+        sellable = sum(min(p["qty"], p["can_use_qty"]) for p in snap["positions"] if p["stock_code"] == code)
+        if reserved + qty > sellable:
+            return "持仓可卖数量不足"
+    return ""
+
+
 def submit_semi_auto_order(
     engine,
     *,
@@ -284,6 +350,8 @@ def submit_semi_auto_order(
     limit_price: float,
     price_type: str = "LIMIT",
     source_track: str = "COCKPIT",
+    account_ref: str = "",
+    confirmation_id: str = "",
 ) -> dict[str, Any]:
     """Validate against all risk locks and enqueue a semi-auto order ticket for Windows QMT bridge."""
     if not is_live_broker_enabled():
@@ -300,88 +368,49 @@ def submit_semi_auto_order(
             "reasons": ["安全风控仅允许 LIMIT 限价单，禁止 LATEST 市价单绕过金额上限"],
             "message": "安全风控仅允许 LIMIT 限价单，禁止 LATEST 市价单绕过金额上限",
         }
-    code = str(stock_code or "").strip()[:6]
+    if (type(quantity) is not int or not 0 < quantity <= 1000000
+            or type(limit_price) not in (int, float) or not 0 < limit_price <= 200000
+            or not math.isfinite(limit_price)):
+        reason = "委托数量或限价无效"
+        return {"status": "blocked", "accepted": False, "reasons": [reason], "message": reason}
+    code = str(stock_code or "").strip()
     sd = str(side or "").strip().upper()
-    est_amount = round(float(quantity) * float(limit_price), 2)
-    order_uid = uuid.uuid4().hex[:24]
-    now = _now_shanghai()
-    now_str = now.strftime("%Y-%m-%d %H:%M:%S")
-    today_str = now.strftime("%Y-%m-%d")
-    dup_cutoff = now - timedelta(seconds=30)
-
     with engine.begin() as conn:
         cfg = {**_default_config(), **(_kv_get(conn, KEY_CONFIG, {}, for_update=True) or {})}
-        snap = _kv_get(conn, KEY_SNAPSHOT, {}) or {}
-        all_orders = list(_kv_get(conn, KEY_ORDERS, [], for_update=True) or [])
-
-        today_buy = sum(
-            float(o.get("est_amount") or 0)
-            for o in all_orders
-            if str(o.get("created_at") or "").startswith(today_str)
-            and str(o.get("side") or "").upper() == "BUY"
-            and str(o.get("status") or "") in ("QUEUED", "SUBMITTED", "FILLED")
-        )
-        has_dup = False
-        for o in all_orders:
-            if (
-                str(o.get("stock_code")) == code
-                and str(o.get("side") or "").upper() == sd
-                and str(o.get("status") or "") in ("QUEUED", "SUBMITTED", "FILLED")
-            ):
-                try:
-                    if datetime.fromisoformat(str(o.get("created_at") or "")[:19]) >= dup_cutoff:
-                        has_dup = True
-                        break
-                except Exception:
-                    pass
-
-        ok, reasons = evaluate_order_risk_gate(
-            live_switch_enabled=bool(cfg.get("live_switch_enabled")),
-            stock_code=code,
-            side=sd,
-            quantity=int(quantity),
-            limit_price=float(limit_price),
-            max_single_order_yuan=float(cfg.get("max_single_order_yuan") or 20000.0),
-            max_daily_buy_yuan=float(cfg.get("max_daily_buy_yuan") or 50000.0),
-            today_buy_yuan=today_buy,
-            max_daily_loss_pct=float(cfg.get("max_daily_loss_pct") or 2.0),
-            current_drawdown_pct=float(snap.get("drawdown_pct") or 0.0),
-            has_recent_duplicate=has_dup,
-        )
-        if not ok:
-            return {
-                "status": "blocked",
-                "accepted": False,
-                "reasons": reasons,
-                "message": "；".join(reasons),
-            }
-
-        expires_str = (now_dt + timedelta(minutes=3)).strftime("%Y-%m-%d %H:%M:%S")
+        snap = _kv_get(conn, KEY_SNAPSHOT, {}, for_update=True) or {}
+        orders = list(_kv_get(conn, KEY_ORDERS, [], for_update=True) or [])
+        now = _now_shanghai()
+        now_str = now.isoformat(sep=" ", timespec="seconds")
+        order_uid = uuid.uuid4().hex[:24]
         ticket = {
-            "order_uid": order_uid,
-            "stock_code": code,
-            "stock_name": str(stock_name or code)[:60],
-            "side": sd,
-            "price_type": "LIMIT",
-            "limit_price": round(float(limit_price), 3),
-            "quantity": int(quantity),
-            "est_amount": est_amount,
-            "source_track": str(source_track or "COCKPIT")[:30],
-            "status": "QUEUED",
-            "broker_order_id": "",
-            "broker_msg": "已入队等待本机国金QMT桥接执行（3分钟内有效）",
-            "created_at": now_str,
-            "expires_at": expires_str,
-            "updated_at": now_str,
+            "order_uid": order_uid, "confirmation_id": confirmation_id,
+            "account_ref": account_ref, "bridge_instance": snap.get("bridge_instance"),
+            "stock_code": code, "stock_name": str(stock_name or code)[:60], "side": sd,
+            "price_type": "LIMIT", "limit_price": limit_price, "quantity": quantity,
+            "est_amount": round(quantity * limit_price, 2), "source_track": str(source_track or "COCKPIT")[:30],
+            "status": PENDING, "broker_order_id": "", "broker_msg": "已确认，等待同账户复核，3分钟有效",
+            "created_at": now_str, "updated_at": now_str,
+            "expires_at": (now + timedelta(minutes=3)).isoformat(sep=" ", timespec="seconds"),
         }
-        all_orders.insert(0, ticket)
-        _kv_set(conn, KEY_ORDERS, all_orders[:100], updated_by="web_order")
+        if not re.fullmatch(r"[a-f0-9]{20,64}", confirmation_id):
+            reason = "缺少有效的逐单确认编号，请刷新页面后重新核对"
+        elif any(o.get("confirmation_id") == confirmation_id for o in orders):
+            reason = "本次确认已处理，禁止重复提交"
+        elif any(o.get("status") in {"DISPATCHED", "UNKNOWN"} for o in orders):
+            reason = "存在待核对的委托回执，禁止重复报送"
+        elif len(orders) >= 100 and str(orders[-1].get("created_at", ""))[:10] == now_str[:10]:
+            reason = "当日订单记录已满，禁止覆盖风控记录"
+        else:
+            reason = _order_rejection(conn, ticket, cfg, snap, orders, now)
+        if reason:
+            return {"status": "blocked", "accepted": False, "reasons": [reason], "message": reason}
+        _kv_set(conn, KEY_ORDERS, [ticket, *orders[:99]], updated_by="web_order")
 
     return {
         "status": "ok",
         "accepted": True,
         "order_uid": order_uid,
-        "message": f"实盘委托已入队（{sd} {code} {quantity}股 @ {limit_price:.2f}），等待本机国金 MiniQMT 桥接执行",
+        "message": f"实盘委托已入队（{sd} {code} {quantity}股 @ {limit_price:.3f}），等待同账户桥接复核",
     }
 
 
@@ -391,7 +420,7 @@ def cancel_queued_order(engine, order_uid: str) -> dict[str, Any]:
     with engine.begin() as conn:
         all_orders = list(_kv_get(conn, KEY_ORDERS, [], for_update=True) or [])
         for o in all_orders:
-            if str(o.get("order_uid")) == uid and str(o.get("status")) == "QUEUED":
+            if str(o.get("order_uid")) == uid and o.get("status") == PENDING:
                 o["status"] = "CANCELLED"
                 o["broker_msg"] = "用户已取消排队委托"
                 o["updated_at"] = _now_shanghai().strftime("%Y-%m-%d %H:%M:%S")
@@ -417,17 +446,34 @@ def sync_from_bigqmt_bridge(
     positions: list[dict[str, Any]],
     bridge_mode: str = "READONLY_SYNC",
     bridge_note: str = "",
+    account_ref: str = "",
+    bridge_instance: str = "",
+    source_at: float = 0.0,
 ) -> dict[str, Any]:
-    """Receive real Guojin Big-QMT account/holdings snapshot and return any QUEUED semi-auto orders."""
+    """Atomically recheck and hand a confirmed ticket to its exact bridge once."""
     now_dt = _now_shanghai()
     now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
     today_str = now_str[:10]
     mode = "LIVE_ARMED" if str(bridge_mode).upper() == "LIVE_ARMED" else "READONLY_SYNC"
 
     with engine.begin() as conn:
+        cfg = {**_default_config(), **(_kv_get(conn, KEY_CONFIG, {}, for_update=True) or {})}
         prev_snap = _kv_get(conn, KEY_SNAPSHOT, {}, for_update=True) or {}
-        prev_peak = float(prev_snap.get("peak_asset") or 0.0)
-        peak = max(prev_peak, float(total_asset or 0.0))
+        current = _now_shanghai().replace(tzinfo=SHANGHAI).timestamp()
+        if (not re.fullmatch(r"[a-f0-9]{64}", account_ref or "")
+                or not re.fullmatch(r"[a-f0-9]{32}", bridge_instance or "") or not account_mask
+                or not 0 <= current - source_at <= HEARTBEAT_STALE_SECONDS
+                or source_at < (prev_snap.get("source_at") or 0)
+                or not all(math.isfinite(v) and v >= 0 for v in (total_asset, cash, market_value, frozen_cash))
+                or total_asset <= 0):
+            return {"status": "blocked", "message": "桥接身份、快照时间或资产无效，未更新账户",
+                    "account_ref": account_ref, "bridge_instance": bridge_instance,
+                    "live_switch_enabled": False, "queued_orders": [], "active_uid": ""}
+        peaks = prev_snap.get("account_peaks") or {}
+        if prev_snap.get("account_ref"):
+            peaks[prev_snap["account_ref"]] = prev_snap["peak_asset"]
+        peak = max(peaks.get(account_ref, 0), total_asset)
+        peaks[account_ref] = peak
         dd_pct = round(max(0.0, (1.0 - float(total_asset or 0.0) / peak) * 100.0), 2) if peak > 0 else 0.0
 
         clean_pos = []
@@ -445,24 +491,22 @@ def sync_from_bigqmt_bridge(
                     "pnl_pct": p.get("pnl_pct"),
                 })
 
-        _kv_set(
-            conn,
-            KEY_SNAPSHOT,
-            {
-                "account_mask": str(account_mask or "")[:32],
-                "total_asset": round(float(total_asset or 0), 2),
-                "cash": round(float(cash or 0), 2),
-                "market_value": round(float(market_value or 0), 2),
-                "frozen_cash": round(float(frozen_cash or 0), 2),
-                "peak_asset": round(peak, 2),
-                "drawdown_pct": dd_pct,
-                "positions": clean_pos,
-                "synced_at": now_str,
-            },
-            updated_by="bigqmt_bridge",
-        )
-
-        cfg = {**_default_config(), **(_kv_get(conn, KEY_CONFIG, {}, for_update=True) or {})}
+        snap = {
+            "account_ref": account_ref,
+            "bridge_instance": bridge_instance,
+            "source_at": source_at,
+            "account_mask": str(account_mask or "")[:32],
+            "total_asset": round(float(total_asset or 0), 2),
+            "cash": round(float(cash or 0), 2),
+            "market_value": round(float(market_value or 0), 2),
+            "frozen_cash": round(float(frozen_cash or 0), 2),
+            "account_peaks": peaks,
+            "peak_asset": round(peak, 2),
+            "drawdown_pct": dd_pct,
+            "positions": clean_pos,
+            "synced_at": now_str,
+        }
+        _kv_set(conn, KEY_SNAPSHOT, snap, updated_by="bigqmt_bridge")
         cfg.update({
             "account_mask": str(account_mask or cfg.get("account_mask") or "")[:32],
             "bridge_status": "CONNECTED",
@@ -475,37 +519,41 @@ def sync_from_bigqmt_bridge(
         all_orders = list(_kv_get(conn, KEY_ORDERS, [], for_update=True) or [])
         hhmm = now_dt.hour * 100 + now_dt.minute
         in_live_window = (now_dt.weekday() < 5) and ((926 <= hhmm <= 1130) or (1300 <= hhmm <= 1455))
-        orders_dirty = False
-        fresh_queued: list[dict[str, Any]] = []
-        for o in all_orders:
-            if str(o.get("status")) != "QUEUED":
+        dirty = False
+        queued = []
+        active_uid = ""
+        outstanding = next((o for o in all_orders if o["status"] in {"DISPATCHED", "UNKNOWN"}), None)
+        for o in reversed(all_orders):
+            if o.get("status") not in {PENDING, "QUEUED", "DISPATCHED"}:
                 continue
-            created_s = str(o.get("created_at") or "")[:19]
-            expires_s = str(o.get("expires_at") or "")[:19]
-            expired = not created_s.startswith(today_str)
-            if not expired:
-                try:
-                    if expires_s:
-                        expired = now_dt > datetime.fromisoformat(expires_s)
-                    elif created_s:
-                        expired = (now_dt - datetime.fromisoformat(created_s)).total_seconds() > 180.0
-                except Exception:
-                    expired = True
+            if o.get("status") == "QUEUED":
+                o.update(status="BLOCKED", broker_msg="旧委托缺少账户绑定，须重新确认", updated_at=now_str)
+                dirty = True
+                continue
+            now = _now_shanghai()
+            expiry = datetime.fromisoformat(o["expires_at"])
+            expired = expiry <= now or o["created_at"][:10] != now.date().isoformat()
+            if o["status"] == "DISPATCHED":
+                # No acknowledgement is not proof that the broker never received it.
+                if not expired and not _order_rejection(conn, o, cfg, snap, all_orders, now):
+                    active_uid = o["order_uid"]
+                continue
             if expired:
-                o["status"] = "EXPIRED"
-                o["broker_msg"] = "排队委托已超过3分钟有效期，自动失效（防止陈旧意图成交）"
-                o["updated_at"] = now_str
-                orders_dirty = True
+                o.update(status="EXPIRED", broker_msg="超过3分钟有效期", updated_at=now_str)
+            elif outstanding is not None:
+                continue
             else:
-                fresh_queued.append(o)
-        if orders_dirty:
-            _kv_set(conn, KEY_ORDERS, all_orders[:100], updated_by="bigqmt_bridge_expire")
-        # FULL_AUTO is permanently disabled: real orders dispatch ONLY inside live trading hours, non-expired, and switch armed.
-        queued = (
-            fresh_queued
-            if (in_live_window and is_live_broker_enabled() and bool(cfg.get("live_switch_enabled")))
-            else []
-        )
+                reason = _order_rejection(conn, o, cfg, snap, all_orders, now)
+                if reason:
+                    o.update(status="BLOCKED", broker_msg=reason, updated_at=now_str)
+                else:
+                    o.update(status="DISPATCHED", broker_msg="桥接已领取，待核对回执，禁止重报", updated_at=now_str)
+                    outstanding = o
+                    active_uid = o["order_uid"]
+                    queued.append(dict(o, expires_ts=expiry.replace(tzinfo=SHANGHAI).timestamp()))
+            dirty = True
+        if dirty:
+            _kv_set(conn, KEY_ORDERS, all_orders, updated_by="bridge_recheck")
 
     # In SEMI_AUTO mode during live trading hours, scan once every 5 min for stop-loss triggers + WeCom alert
     global _LAST_SEMI_SCAN_TS
@@ -531,6 +579,12 @@ def sync_from_bigqmt_bridge(
             "max_daily_loss_pct": float(cfg.get("max_daily_loss_pct") or 2.0),
         },
         "drawdown_pct": dd_pct,
+        "peak_asset": peak,
+        "account_ref": account_ref,
+        "bridge_instance": bridge_instance,
+        "active_uid": active_uid,
+        "today_buy_yuan": sum(o["est_amount"] for o in all_orders if o["status"] in COUNTED
+                              and o["side"] == "BUY" and o["created_at"][:10] == today_str),
         "queued_orders": queued,
     }
 
@@ -542,17 +596,22 @@ def ack_bridge_order(
     status: str,
     broker_order_id: str = "",
     broker_msg: str = "",
+    account_ref: str = "",
+    bridge_instance: str = "",
 ) -> dict[str, Any]:
-    """Update a QUEUED order ticket with execution result from Big-QMT strategy."""
+    """Bind acknowledgement to its dispatch. Do not retry an unknown outcome."""
     uid = str(order_uid or "").strip()
     st = str(status or "").upper()
-    if st not in ("SUBMITTED", "FILLED", "BLOCKED", "REJECTED", "CANCELLED"):
+    if st not in ("SUBMITTED", "FILLED", "BLOCKED", "REJECTED", "CANCELLED", "UNKNOWN"):
         return {"status": "error", "updated": False, "message": "invalid status"}
     updated = False
     with engine.begin() as conn:
         all_orders = list(_kv_get(conn, KEY_ORDERS, [], for_update=True) or [])
         for o in all_orders:
-            if str(o.get("order_uid")) == uid:
+            if (o.get("order_uid") == uid and account_ref and o.get("account_ref") == account_ref
+                    and bridge_instance and o.get("bridge_instance") == bridge_instance
+                    and (o.get("status") in {"DISPATCHED", "UNKNOWN"}
+                         or (o.get("status") == "SUBMITTED" and st in {"FILLED", "REJECTED", "CANCELLED"}))):
                 o["status"] = st
                 if broker_order_id:
                     o["broker_order_id"] = str(broker_order_id)[:64]
@@ -626,7 +685,7 @@ def scan_live_triggers(
         seen_keys = {
             (str(t.get("stock_code") or ""), str(t.get("side") or "").upper())
             for t in existing
-            if str(t.get("trade_date") or "") == today_str
+            if str(t.get("trade_date") or "") == today_str and t.get("account_ref") == snap.get("account_ref")
         }
         positions = [p for p in (snap.get("positions") or []) if int(p.get("qty") or 0) > 0]
         pos_by_code = {str(p.get("stock_code") or "")[:6]: p for p in positions}
@@ -638,7 +697,7 @@ def scan_live_triggers(
 
         # 1. Holding hard stop-loss / danger breakdown SELL triggers
         for code, p in pos_by_code.items():
-            sellable = int(p.get("can_use_qty") or p.get("qty") or 0)
+            sellable = int(p.get("can_use_qty") or 0)
             if sellable <= 0 or (code, "SELL") in seen_keys:
                 continue
             avg_px = float(p.get("avg_price") or 0)
@@ -658,6 +717,7 @@ def scan_live_triggers(
                 reason_parts.append(f"持仓体检预警：{h.get('label') or '破位风险'}")
             trig = {
                 "trigger_uid": uuid.uuid4().hex[:20],
+                "account_ref": snap.get("account_ref") or "",
                 "trade_date": today_str,
                 "stock_code": code,
                 "stock_name": str(p.get("stock_name") or h.get("stock_name") or code)[:60],
@@ -714,6 +774,7 @@ def scan_live_triggers(
     pending = [
         t for t in existing
         if str(t.get("trade_date") or "") == today_str and str(t.get("status") or "") == "PENDING_CONFIRM"
+        and t.get("account_ref") == snap.get("account_ref")
     ]
     return {
         "status": "ok",
@@ -741,11 +802,9 @@ def confirm_live_trigger(engine, trigger_uid: str) -> dict[str, Any]:
         return {"status": "error", "accepted": False, "message": f"该提醒已处理（{target.get('status')}）"}
     now_sh = _now_shanghai()
     created_s = str(target.get("created_at") or "")[:19]
-    is_stale_trig = False
     try:
-        if created_s and (now_sh - datetime.fromisoformat(created_s)).total_seconds() > 600.0:
-            is_stale_trig = True
-    except Exception:
+        is_stale_trig = not 0 <= (now_sh - datetime.fromisoformat(created_s)).total_seconds() <= 600
+    except ValueError:
         is_stale_trig = True
     if is_stale_trig:
         with engine.begin() as conn:
@@ -767,6 +826,7 @@ def confirm_live_trigger(engine, trigger_uid: str) -> dict[str, Any]:
         limit_price=float(target["suggested_price"]),
         price_type="LIMIT",
         source_track=str(target.get("trigger_type") or "TRIGGER_CONFIRM"),
+        confirmation_id=uid, account_ref=str(target.get("account_ref") or ""),
     )
     if order_res.get("accepted"):
         with engine.begin() as conn:
