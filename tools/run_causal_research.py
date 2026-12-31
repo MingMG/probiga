@@ -5,12 +5,14 @@ import argparse
 from collections import Counter
 from datetime import date, datetime, timedelta
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import sys
 import time
 
+import numpy as np
 import pandas as pd
 from sqlalchemy import bindparam, text
 
@@ -70,7 +72,7 @@ def root():
 
 
 def request_for(start, end, last_signal, history_from=None, archive_digest=None, flow_digest=None,
-                reference_digest=None):
+                reference_digest=None, auction_digest=None):
     if not (date.fromisoformat(start) < date.fromisoformat(last_signal) < date.fromisoformat(end)
             < date.today() and (date.fromisoformat(end) - date.fromisoformat(start)).days <= 366):
         raise ValueError("expected closed historical range of at most one year")
@@ -101,9 +103,14 @@ def request_for(start, end, last_signal, history_from=None, archive_digest=None,
             raise ValueError("expected SHA256 flow receipt")
         opts["flow_digest"] = flow_digest
     if reference_digest:
+        files.append("server/engine/replay_names.py")
         if len(reference_digest) != 64 or len(bytes.fromhex(reference_digest)) != 32:
             raise ValueError("expected SHA256 share evidence")
         opts["reference_digest"] = reference_digest
+    if auction_digest is not None:
+        if len(auction_digest) != 64 or len(bytes.fromhex(auction_digest)) != 32:
+            raise ValueError("expected SHA256 auction receipt")
+        opts["auction_digest"] = auction_digest
     return dict(start=start, end=end, last_signal=last_signal, capital=50000, costs=list(COSTS), **opts,
                 protocol=_hash(b"".join((ROOT / path).read_bytes().replace(b"\r\n", b"\n") for path in files)))
 
@@ -249,6 +256,21 @@ def archive_matches(row):
                                for k in ("open","high","low","close","pre_close","volume","amount")))
 
 
+def restore_ex_reference(part):
+    # Legacy QMT stored yesterday's actual close on this ex-date. Both native
+    # day bars publish 28.47. Do not infer an opening reference from a payment.
+    day, code = "2025-12-17", "600887"
+    if day not in part.trade_date.values:
+        return
+    hit = (part.trade_date.eq(day) & part.stock_code.eq(code)
+           & part.data_source.eq("gj_big_qmt_inner") & part.pre_close.eq(28.95))
+    if hit.any():
+        record = archive_daily(code, day)
+        if not record or record["pre_close"] != 28.47:
+            raise ValueError("unverified QMT reference for 600887 on 2025-12-17")
+        part.loc[hit, "pre_close"] = record["pre_close"]
+
+
 _GRID = frozenset(t[:5] for t in minute_time_grid() if t > "09:30:00")
 
 
@@ -328,15 +350,48 @@ def flow_receipts(folder, digest, dates, hashes):
     return batches
 
 
-def verified_shares(folder, digest, shares, hashes):
-    header, path = folder / "reference_evidence.json", folder / "shares_receipts.csv.gz"
+def opening_prints(folder, digest, frame, sessions, hashes):
+    """Match separate pre-continuous prints to the daily opening field, never a 09:31 bar."""
+    path = folder / "auction_0930.npz"
+    raw = path.read_bytes()
+    if _hash(raw) != digest:
+        raise ValueError("auction digest mismatch")
+    with np.load(io.BytesIO(raw), allow_pickle=False) as data:
+        days, codes = pd.Index(data["days"]), pd.Index(data["codes"])
+        price, volume, amount = (data[k] for k in ("open", "volume", "amount"))
+    if (not days.is_unique or not codes.is_unique or not set(sessions).issubset(days)
+            or not codes.str.fullmatch(r"[0-9]{6}").all()
+            or any(a.shape != (len(days),len(codes)) for a in (price,volume,amount))):
+        raise ValueError("invalid auction axes")
+    absent = np.isnan(price) & np.isnan(volume) & np.isnan(amount)
+    valid = (np.isfinite(price) & np.isfinite(volume) & np.isfinite(amount)
+             & (price > 0) & (volume > 0) & (amount > 0)
+             & (np.abs(price*volume-amount) <= price*100+1))
+    if not (absent | valid).all():
+        raise ValueError("invalid auction print or turnover")
+    i, j = days.get_indexer(frame.trade_date), codes.get_indexer(frame.stock_code)
+    observed = price[i,j]
+    match = (i >= 0) & (j >= 0) & (np.abs(frame.open.to_numpy()-observed) < .005)
+    frame["auction_open"] = np.where(match, observed, np.nan)
+    hashes[path.name] = digest
+
+
+def reference_header(folder, digest):
+    header = folder / "reference_evidence.json"
     raw = header.read_bytes()
     if _hash(raw) != digest:
         raise ValueError("share receipt digest mismatch")
     doc = json.loads(raw)
+    if doc["schema"] != "probiga.reference-receipts.v1" or doc["timezone"] != "Asia/Shanghai":
+        raise ValueError("invalid share evidence")
+    return doc
+
+
+def verified_shares(folder, digest, shares, hashes):
+    header, path = folder / "reference_evidence.json", folder / "shares_receipts.csv.gz"
+    doc = reference_header(folder, digest)
     meta = doc["shares"]
-    if (doc["schema"] != "probiga.reference-receipts.v1" or doc["timezone"] != "Asia/Shanghai"
-            or meta["file"] != path.name or meta["field"] != "total_shares"
+    if (meta["file"] != path.name or meta["field"] != "total_shares"
             or meta["sha256"] != _hash(path.read_bytes())):
         raise ValueError("invalid share evidence")
     rows = pd.read_csv(path, dtype={"stock_code":str})
@@ -434,12 +489,17 @@ class Market:
             raise ValueError("insufficient calendar warmup or end is not a session")
         receipts = (flow_receipts(self.folder, request["flow_digest"], dates, self.hashes)
                     if request.get("flow_digest") else {})
+        names = (reference_header(self.folder, request["reference_digest"]).get("name_evidence")
+                 if request.get("reference_digest") else None)
         parts, batch = [], 10
         for i in range(0, len(dates), batch):
             days = dates[i:i+batch]
             self.progress("daily " + days[0], i, len(dates))
             part = self.cached("daily-" + days[0], DAILY_SQL, dict(a=days[0], b=days[-1]))
             apply_receipts(part, receipts)
+            if names:
+                from server.engine.replay_names import apply_names
+                apply_names(part, self.folder, names, self.hashes)
             if set(part.trade_date) != set(days):
                 raise ValueError(f"daily coverage differs from calendar {days[0]}")
             supported = part.permission_status.eq("SUPPORTED") & part.quality_status.isin(
@@ -453,6 +513,7 @@ class Market:
             for row in part[legacy].itertuples():
                 verified_local.at[row.Index] = archive_matches(row)
             verified |= verified_local
+            restore_ex_reference(part)
             invalid_flow = ((part.flow_permission.notna() & part.flow_permission.ne("SUPPORTED"))
                             | (part.flow_quality.notna() & ~part.flow_quality.isin(
                                 ["QMT_ATTESTED", "VERIFIED", "SOURCE_VERIFIED"]))
@@ -475,6 +536,9 @@ class Market:
             shares = verified_shares(self.folder, request["reference_digest"], shares, self.hashes)
         frame = pd.concat(parts, ignore_index=True)
         parts.clear()
+        if request.get("auction_digest"):
+            opening_prints(self.folder, request["auction_digest"], frame,
+                           [d for d in dates if d >= start], self.hashes)
         signals, daily, coverage = build_signals(frame, dates, sectors, shares, start, request["last_signal"])
         self.daily = daily
         self.calendar = dates
@@ -490,7 +554,7 @@ class Market:
             if len(daily.actions) != len(actions):
                 raise ValueError("ambiguous distribution")
         if request.get("history_from") is not None:
-            from server.engine.selection_study import choose
+            from server.engine.selection_study import minute_selections
             from server.engine.registry_research import registry_signals
             from server.engine.paper_research import paper_signals
             index = {row["date"]:row for row in coverage}
@@ -500,8 +564,7 @@ class Market:
                         raise ValueError("unexpected research date")
                     index[c["date"]].update({k:v for k,v in c.items() if k not in ("signal_date","date")})
                 signals.extend(picks)
-            cutoff = min(request["last_signal"],dates[-22])
-            attach(*choose(daily, dates, start, cutoff, opening_filter=True, auctions=index))
+            attach(*minute_selections(daily, dates, start, request["last_signal"], index))
             for fn in (registry_signals, paper_signals):
                 name = fn.__name__
                 self.progress(name, 0, len(index))
@@ -709,7 +772,7 @@ def _without_top3(result, summary, market, dates, signals, rules, coverage, *, b
         reasons = []
         for day, code, weapon in targets:
             matches = [o for o in orders if o["side"] == "BUY"
-                       and o.get("reserved_at", o["decision_at"]) == day + " 09:26"
+                       and o.get("reserved_at", o["decision_at"]) == day + " " + getattr(market.daily, "open_time", "09:26")
                        and o["code"] == code and o["weapon"] == weapon]
             if (not matches and book["equity"] is None
                     and any(g["date"] <= day for g in book["missing"])):
@@ -833,7 +896,7 @@ def worker(engine):
         request = json.loads(job.request_json)
         if request != request_for(request["start"], request["end"], request["last_signal"],
                                   request.get("history_from"),request.get("archive_digest"),request.get("flow_digest"),
-                                  request.get("reference_digest")):
+                                  request.get("reference_digest"), request.get("auction_digest")):
             raise ValueError("research protocol changed after registration")
         folder = root() / job.job_id
         folder.mkdir(parents=True, exist_ok=True)
@@ -913,14 +976,15 @@ def main():
     parser.add_argument("--history-from",type=int,help="Expand selection studies and test independent close rules from this year")
     parser.add_argument("--archive-digest",help="SHA-256 of newly reconciled market evidence")
     parser.add_argument("--flow-digest",help="SHA-256 of staged verified close-flow receipts")
-    parser.add_argument("--reference-digest",help="SHA-256 of verified point-in-time share capital")
+    parser.add_argument("--reference-digest",help="SHA-256 of verified share and pre-open name evidence")
+    parser.add_argument("--auction-digest",help="SHA-256 of the independent 09:30 opening print archive")
     args = parser.parse_args()
     load_project_env()
     engine = create_batch_engine(pool_timeout=5, connect_args=dict(connect_timeout=5,read_timeout=24,write_timeout=15))
     try:
         if args.submit:
             submit_and_review(engine, request_for(*args.submit, args.history_from, args.archive_digest,
-                                                   args.flow_digest, args.reference_digest))
+                                                   args.flow_digest, args.reference_digest, args.auction_digest))
         else:
             print(json.dumps(worker(engine)))
     finally:

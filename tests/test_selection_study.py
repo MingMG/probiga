@@ -5,7 +5,7 @@ import pytest
 from server.engine.causal_replay import audit_book, replay_costs, _trigger
 from server.engine.causal_research import build_signals
 from server.engine.close_study import _account
-from server.engine.selection_study import IDEAS, budget_fraction, choose, entry_policy, policies
+from server.engine.selection_study import IDEAS, budget_fraction, choose, entry_policy, minute_selections, policies
 from tests.test_causal_replay import DAYS, A, data, signal
 from tools import run_causal_research as job
 from tools import cross_review_replay as reviewer
@@ -58,15 +58,20 @@ def test_pullback_controls_do_not_change_rank_or_use_future_bars():
     assert names(False) == original & IDEAS.keys()
     assert original >= {"CG_TRAIL","CG_SMOOTH","CG_FAST","CG_BRAKE","CG_STOP","CG_GAP"}
     assert not {"CG_COLD","CG_EDGE","CG_LOW","CG_TILT"} & original
-    assert names(ratio=1/3)-original == {"CG_COLD","CG_EDGE","CG_EDGE_GAP","CG_TILT"}
-    assert names(ratio=2/3)-original == {"CG_EDGE","CG_EDGE_GAP","CG_TILT"}
-    assert names(ratio=.5)-original == {"CG_TILT"}
+    sized = {"CG_TILT","GW_BODY","GW_REL","GW_REL40","GW_REL60","GW_MILD","GW_MA","GW_VOL",
+             "GW_RANK","GW_SELECT","GW_CONFIRM","GW_CLOSE","GW_VWAP","GW_TAKE"}
+    assert names(ratio=1/3)-original == sized | {"CG_COLD","CG_EDGE","CG_EDGE_GAP"}
+    assert names(ratio=2/3)-original == sized | {"CG_EDGE","CG_EDGE_GAP"}
+    assert names(ratio=.5)-original == sized
     for ratio in (np.nextafter(2/3, 0.), np.nextafter(1/3, 1.)):
-        assert names(ratio=ratio)-original == {"CG_TILT"}
+        assert names(ratio=ratio)-original == sized
     assert names(ratio=float("nan")) == original
     assert "CG_EXTREME" in names(ratio=.25)
     data["open"][-1] = 10.98
     assert names(ratio=.25) >= {"CG_EDGE_LOW","CG_LOW"}
+    assert "GW_BODY" not in names(ratio=.25)
+    data["open"][-1] = 10.99
+    assert "GW_BODY" in names(ratio=.25)
     data["open"][-1] = 11.06
     assert not {"CG_GAP","CG_EDGE_GAP"} & names(ratio=.25)
     high_open = names(ratio=.25)
@@ -91,9 +96,52 @@ def test_cg_allocation_and_trailing_prices():
         assert budget_fraction(frozen, 50000, 50000) == pytest.approx(size)
     with pytest.raises(ValueError):
         entry_policy(rule, dict(open_breadth=np.nan))
+    for name, expected in (("GW_MILD",.15),("GW_FIX15",.15),("GW_FIX20",.20),("GW_SELECT",.15)):
+        assert entry_policy(policies()[name], dict(open_breadth=.5))["weight"] == expected
     pos = dict(entry_price=10., policy=IDEAS["CG_TRAIL"], weapon="CG_TRAIL")
     assert _trigger(pos, 1, "10:31", 10.5, None, 11.) is None
     assert _trigger(pos, 1, "10:32", 10.23, None, 11.) == "trailing_stop"
+
+
+def test_relative_open_uses_eligible_auction_only_and_respects_strict_gap():
+    daily, days = example()
+    daily.codes = {code:i for i, code in enumerate((A,"600002","600003","688001","688002","600004"))}
+    for k, v in daily.data.items():
+        daily.data[k] = np.repeat(v, len(daily.codes), axis=1)
+    d = daily.data
+    c = np.linspace(9., 10.5, len(days))
+    c[-21:] = np.r_[np.linspace(10.7, 11.2, 16), 11.24, 11.25, 10.96, 11., 11.01]
+    d["close"][:,0] = c
+    d["pre_close"][1:,0] = c[:-1]
+    d["open"][:,0] = c-.02
+    d["low"][:,0], d["high"][:,0] = c-.06,c+.04
+    d["amount"][-2,0] = 1.2e8
+    d["open"][-1] = d["pre_close"][-1]
+    d["open"][-1,3:] *= .93
+    d["excluded"][-1,5] = True
+    def selected(gap):
+        d["open"][-1,0] = 11*(1+gap)
+        picks,_ = choose(daily, days, days[-1], days[-2], opening_filter=True,
+                         auctions={days[-1]:dict(red_open=.5)})
+        return {v["weapon"]:v for v in picks}
+    assert selected(-.005)["GW_REL"]["median_open_gap"] == 0
+    assert "GW_REL40" not in selected(-.005)
+    assert "GW_REL" not in selected(-.006)
+    assert "GW_REL60" in selected(-.006)
+    d["amount"][-1], d["close"][-1] = 0, 4
+    assert "GW_REL" not in selected(-.006)
+
+
+def test_entry_windows_reserve_each_actual_exit_horizon():
+    daily, days = example()
+    auctions = {d:dict(red_open=.5) for d in days}
+    picks, counts = minute_selections(daily, days, days[60], days[-2], auctions)
+    assert not picks
+    assert [d["date"] for d in counts if "CG_FAST" in d] == days[60:-3]
+    assert all("CG_TILT" not in d and "G_TREND" not in d for d in counts)
+    _, limited = minute_selections(daily, days, days[60], days[59], auctions)
+    assert [(x["signal_date"], x["date"]) for x in limited] == [(days[59], days[60])]
+    assert "CG_FAST" in limited[0] and "GW_CLOSE" not in limited[0]
 
 
 def test_box_only_uses_first_tradable_rank_and_a_narrower_opening_band():

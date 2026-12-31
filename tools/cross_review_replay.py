@@ -22,6 +22,7 @@ import time
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from tools.dual_ai import DENY
 from tools.run_agy_stock_bridge import find_agy_executable
 from server.engine.selection_study import IDEAS, policies
 from server.engine.solo_cockpit import _profit_diagnostics, _stress_tests, _TOP3_FIELDS
@@ -42,6 +43,9 @@ _SINGLE_WINNER_POLICIES = _ARCHIVED_POLICIES.union(
 _THREE_WINNER_POLICIES = _SINGLE_WINNER_POLICIES.union((
     "CT_ATR", "CT_GREEN", "CT_TAKE", "CT_HOLD", "CT_SIZE", "CT_GUARD", "CT_PLUS",
     "G_BOX", "C_STEADY", "C_SHAKE", "C_DIP60", "CT_UP", "CT_CONFIRM"))
+_HALF_WINNER_POLICIES = _THREE_WINNER_POLICIES.union((
+    "CG_SMOOTH", "CG_RECLAIM", "CG_TURN", "CG_FAST", "CG_STOP", "CG_TRAIL", "CG_GAP", "CG_LOW",
+    "CG_BRAKE", "CG_COLD", "CG_EDGE", "CG_EXTREME", "CG_TILT", "CG_EDGE_LOW", "CG_EDGE_GAP", "CG_GEM"))
 COSTS = (25, 50, 100)
 CHECKS = ("causality", "cash", "positions", "coverage", "out_of_sample")
 GEMINI = "Gemini Neon (Medium)"
@@ -52,7 +56,7 @@ RULES = """历史模拟研究，每组独立5万元现金，最多同时持有�
 检查最大单笔正盈利贡献 best_pnl_cny（元）及扣除此笔贡献后的净收益率 ex_best_pct（%），说明是否依赖单笔盈利。ex_best_pct 只做扣减，若有 omit_max 须另核对重算资金路径。缺字段、缺口、无交易或余仓时这两项未知，禁止反推。核验结果写入 evidence。
 summary 为全区间。first40_summary、middle40_summary、recent_summary 如有，为末120个交易日依次三段各40日，分别另起5万元诊断，和全区间重叠，非独立样本外。每段期末仍有持仓时不可当作完整退出。
 eligible_days 是各必需分支至少有一只有合格输入的证券的日期数，decision_days 为考察日数。即使二者相等也不代表全市场覆盖。覆盖不全时收益只代表可观察子集，未发生交易不得称为盈利。
-09:26按当时信息定股数，09:31分钟末价模拟成交。仅CT_CONFIRM须09:31分钟有量且收盘高于开盘和昨收，再取09:32分钟末价。封板逆向、超过10%成交量、超预算不成交。核查前视风险。
+09:26按当时信息定股数，09:31分钟末价模拟成交。CT_CONFIRM与GW_CONFIRM须09:31分钟有量且收盘高于开盘和昨收，再取09:32分钟末价。GW_CLOSE买入日15:00收盘低于买价则次日排队卖出。GW_VWAP次日10:30低于买价且低于当日累计均价则排队卖出，最早下一分钟成交。封板逆向、超过10%成交量、超预算不成交。核查前视风险。
 日线使用历史市场事件时间，资金流和行业按可用时间。缺失日期不参加依赖相应特征的选股。
 不得调用工具、读取文件、使用网络、访问既有聊天、建议实盘交易或声称稳定获利。
 只依据提供的聚合数据，不能假称验证过逐笔记录。未通过的检查与缺失样本须明确保留。null 表示未知，不能据此声称盈利。
@@ -105,7 +109,8 @@ def _freeze(data):
     if "history_from" in data.get("request", {}):
         recorded = data.get("policies")
         if not isinstance(recorded, dict) or recorded.keys() not in (
-                _ARCHIVED_POLICIES, _SINGLE_WINNER_POLICIES, _THREE_WINNER_POLICIES, policies().keys()):
+                _ARCHIVED_POLICIES, _SINGLE_WINNER_POLICIES, _THREE_WINNER_POLICIES,
+                _HALF_WINNER_POLICIES, policies().keys()):
             raise ValueError("unknown policy roster")
         expected.update(recorded)
     failures = [k for k, passed in checks.items() if not passed]
@@ -184,14 +189,47 @@ class _Reviewer(CodexResearchProvider):
         return _cli_environment(CodexResearchProvider.environment())
 
 
-def _gemini_command(prompt, timeout):
+def _gemini_command(timeout):
     args = [str(find_agy_executable()), "--mode", "plan", "--sandbox", "--disable-slash-commands",
             "--model", GEMINI, "--json-schema", _research_json(SCHEMA).decode(),
-            "--output-format", "json", "--print-timeout", f"{timeout - 5}s", "--print", prompt]
+            "--settings", _research_json({"toolPermission":"request-review", "permissions":{"deny":DENY}}).decode(),
+            "--input-format", "stream-json", "--output-format", "stream-json", "--print-timeout", f"{timeout - 5}s"]
     # CreateProcessW limits the entire escaped command, including the terminating NUL.
     if len(subprocess.list2cmdline(args).encode("utf-16-le")) // 2 >= 32767:
         raise ValueError("Gemini review exceeds Windows command limit")
     return args
+
+
+def _gemini_input(prompt):
+    # A single UTF-8 stdin event keeps the full precision grid out of CreateProcessW.
+    return _research_json({"event":"user", "message":{"content":prompt}}) + b"\n"
+
+
+def _gemini_result(stdout):
+    events = [json.loads(line) for line in stdout.splitlines() if line.strip()]
+    if len(events) < 4:
+        raise RuntimeError("agy failed or used extra turns")
+    first, *updates, last = events
+    init, session = first["init"], first["conversation_id"]
+    if (first["event"] != "init" or init["model"] != GEMINI or init["permission_mode"] != "request-review"
+            or not isinstance(session, str) or not session.strip()):
+        raise RuntimeError("agy invalid session")
+    completed = []
+    for event in updates:
+        step = event["step_update"]
+        if (event["event"] != "step_update" or step["conversation_id"] != session
+                or step["step_type"] not in ("user_input", "agent_response", "checkpoint", "finish")
+                or "tool_info" in step or "subagent_info" in step):
+            raise RuntimeError("agy unexpected step")
+        if step["state"] == "DONE" and step["step_type"] != "checkpoint":
+            completed.append(step["step_type"])
+    # Structured output adds a terminal finish step to the user/response pair.
+    result = last["result"]
+    if (last["event"] != "result" or result["conversation_id"] != session
+            or completed not in (["user_input", "agent_response"], ["user_input", "agent_response", "finish"])
+            or result["status"] != "SUCCESS" or type(result["num_turns"]) is not int or result["num_turns"] != 1):
+        raise RuntimeError("agy failed or used extra turns")
+    return result["response"], init["model"], session
 
 
 def _ask(provider, prompt, timeout):
@@ -206,19 +244,18 @@ def _ask(provider, prompt, timeout):
             result = _Reviewer(timeout).ask(payload, directory, threading.Event())
             return result["raw_response"], result["provider_receipt"]
         proc = subprocess.run(
-            _gemini_command(prompt, timeout),
+            _gemini_command(timeout), input=_gemini_input(prompt),
             cwd=directory, capture_output=True, timeout=timeout, env=_cli_environment(os.environ),
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if proc.returncode or len(proc.stdout) > 100_000:
             raise RuntimeError(f"agy exit={proc.returncode} or excess output")
-        message = json.loads(proc.stdout)
-        if message.get("status") != "SUCCESS" or message.get("num_turns") != 1:
-            raise RuntimeError("agy failed or used extra turns")
-        raw = message["response"]
+        raw, model, session = _gemini_result(proc.stdout)
         if isinstance(raw, dict):
             raw = _research_json(raw).decode()
-        return raw, {"requested_model": GEMINI, "model": message.get("model", "UNKNOWN"),
-                     "session_id": message.get("conversation_id", "UNKNOWN"), "raw_sha256": _sha256(raw.encode())}
+        if not isinstance(raw, str) or not raw.strip():
+            raise RuntimeError("agy invalid response")
+        return raw, {"requested_model": GEMINI, "model": model,
+                     "session_id": session, "raw_sha256": _sha256(raw.encode())}
 
 
 def _half_study(evidence, compact):
@@ -373,6 +410,9 @@ def review(source: Path, out: Path, timeout: int = 120):
             raise ValueError("invalid ETF evidence")
         public["etf_monthly"] = {k:etf[k] for k in fields}
         public["notes"] += " ETF月度另设5万，单独费率与收盘回撤，仅作背景，不适用股票持仓数和滑点假设。"
+    rules = RULES
+    if data.get("request", {}).get("auction_digest"):
+        rules = RULES.replace("09:26按当时信息", "09:30按独立开盘成交证据")
     lock = WorkerLock(out / "worker.lock")
     lock.acquire()
     try:
@@ -394,7 +434,7 @@ def review(source: Path, out: Path, timeout: int = 120):
                 key = f"{phase}_{name}"
                 # Exchange only verified categories. Freeform responses cannot inject peer instructions.
                 # Both providers already receive SCHEMA in their structured output argument.
-                task = {"rules": RULES, "round": phase, "evidence": public}
+                task = {"rules": rules, "round": phase, "evidence": public}
                 if phase == "cross":
                     other = units["blind_" + peer]["answer"]
                     task["objection"] = {k: other[k] for k in PEER_KEYS}

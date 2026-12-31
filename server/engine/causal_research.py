@@ -43,6 +43,9 @@ _RISK_WARNINGS = (
     ("003032", "2025-04-23", "2026-06-11"),  # AN202504211660111171 AN202606091823399275
     ("300159", "2025-03-20", "2026-06-22"),  # AN202503181644516718 AN202606171823640031
     ("300311", "2025-06-24", "2026-08-05"),  # AN202506201694517542 AN202608031827594576
+    # https://static.cninfo.com.cn/finalpage/2024-07-05/1220539838.PDF#page=2
+    # https://static.cninfo.com.cn/finalpage/2026-01-13/1224930762.PDF#page=1
+    ("300376", "2024-07-09", "2026-01-14"),
     ("300561", "2025-04-24", "2026-05-28"),  # AN202504221660671731 AN202605261822889429
     ("600358", "2025-03-18", "2026-04-20"),  # AN202503141644381420 AN202604161821267703
     ("600360", "2024-05-06", "2026-05-20"),  # AN202404291631677231 AN202605181822397818
@@ -93,6 +96,7 @@ class Daily:
         self.dates = {d: i for i, d in enumerate(dates)}
         self.codes = codes
         self.data = frame
+        self.open_time = "09:30" if "auction_open" in frame else "09:26"
         self.actions = {}
 
     def get(self, key, default=None):
@@ -114,6 +118,8 @@ class Daily:
         result["suspended"] = bool(data["suspended"][i, j])
         result["excluded"] = bool(data["excluded"][i, j])
         result["unknown_name"] = bool(data["unknown_name"][i, j])
+        if "auction_open" in data:
+            result["auction_open"] = float(data["auction_open"][i, j])
         if key in self.actions:
             result["dividend"] = self.actions[key]
         excluded = bool(data["excluded"][i, j])
@@ -160,6 +166,9 @@ def build_signals(frame, sessions, sectors, shares, start, last_signal):
     if "volume" in frame:
         data["volume"] = np.full(shape, np.nan)
         data["volume"][d, s] = frame.volume.to_numpy(dtype=float)
+    if "auction_open" in frame:
+        data["auction_open"] = np.full(shape, np.nan)
+        data["auction_open"][d, s] = frame.auction_open.to_numpy(dtype=float)
     for col in ("exists", "excluded", "suspended"):
         data[col] = np.zeros(shape, dtype=bool)
         data[col][d, s] = True if col == "exists" else frame[col].to_numpy(dtype=bool)
@@ -246,12 +255,16 @@ def build_signals(frame, sessions, sectors, shares, start, last_signal):
             bias = close[i-1] / close[i-20:i].mean(axis=0) - 1
             prior10 = close[i-1] / close[i-11] - 1
             ret20 = c / close[i-20] - 1
-            gap = op[i+1] / pre[i+1] - 1
+            opening = data.get("auction_open", op)[i+1]
+            gap = opening / pre[i+1] - 1
             flow_pct = f[-1] / a
         if entry < start or day > last_signal:
             continue
-        auction = stable & (op[i+1] > 0) & (pre[i+1] > 0) & ~data["excluded"][i+1]
-        breadth = (op[i+1, auction] > pre[i+1, auction]).mean() if auction.any() else np.nan
+        eligible_open = stable & (pre[i+1] > 0) & ~data["excluded"][i+1]
+        auction = eligible_open & (opening > 0)
+        # A watchlist-only capture cannot describe a market majority.
+        broad = 2 * auction.sum() > eligible_open.sum()
+        breadth = (opening[auction] > pre[i+1, auction]).mean() if broad else np.nan
         last_zt = r[zt[i-1] & stable]
         yzt = float(last_zt.mean()) if last_zt.size else np.nan
         auction &= permitted
@@ -283,7 +296,7 @@ def build_signals(frame, sessions, sectors, shares, start, last_signal):
                              auction=int(auction.sum()), W1=int((w1_known & auction).sum()),
                              W2=int((w2_known & auction).sum()), industry=int((inside & auction).sum()),
                              W3=int((auction & np.isfinite(v5)).sum()), W4=int(auction.sum()),
-                             down=down, red_open=float(breadth) if auction.any() else None))
+                             down=down, red_open=float(breadth) if broad and auction.any() else None))
         for weapon, (mask, score) in picks.items():
             for j in _leaders(mask, score):
                 signals.append(dict(date=entry, code=stocks[j], signal_date=day, weapon=weapon,

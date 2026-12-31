@@ -6,6 +6,14 @@ from server.engine.paper_research import PAPER_POLICIES, paper_signals
 from server.engine.causal_research import build_signals
 
 
+def test_partial_watchlist_does_not_replace_missing_market_auction():
+    frame, days, sectors = inputs()
+    frame["auction_open"] = frame.open.where(frame.stock_code == "600000")
+    report = run(frame, days, sectors)
+    assert report["signals"] == []
+    assert all(report["coverage"][0][name] == 0 for name in PAPER_POLICIES)
+
+
 def inputs(*, ice=False):
     days = pd.bdate_range("2026-01-05", periods=66).strftime("%Y-%m-%d").tolist()
     codes = [f"600{i:03d}" for i in range(12)]

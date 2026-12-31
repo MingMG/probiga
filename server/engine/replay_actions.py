@@ -31,6 +31,10 @@ class _Notice:
 # The last amount, where different, is the exchange price adjustment. An
 # ordinary investor receives the declared cash rate, not the diluted rate.
 _PAYMENTS = {
+    "56fce92c04f5ffd1893a9059655585777ea76e7fc0268f1380a7c8073f8285b0": _Notice(
+        "600887", "2025-09-30", "2025-12-16", "2025-12-17", "2025-12-17", "0.48",
+        "AN202512081796416438", "https://static.cninfo.com.cn/finalpage/2025-12-09/1224859455.PDF#page=1",
+        title="伊利股份:内蒙古伊利实业集团股份有限公司2025年中期权益分派实施公告"),
     "01f747231e6a8ebd334cd49494f626cb66686902689e4302ff4b4c2b07297f03": _Notice(
         "601398", "2025-12-31", "2026-05-12", "2026-05-13", "2026-05-13", "0.1689",
         "AN202605061821991182", "https://static.cninfo.com.cn/finalpage/2026-05-07/1225279750.PDF#page=1",

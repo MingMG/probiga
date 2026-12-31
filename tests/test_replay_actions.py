@@ -57,7 +57,7 @@ def test_exact_payment_scope_separate_exchange_price_and_gross_cash(code, gross,
     assert result[0]["reference_adjustment"] == adjustment
     assert result[0]["scope"] == "RETROSPECTIVE_SETTLEMENT_ONLY"
     assert result[0]["notice_url"] == proof.url
-    assert actions.load_actions(None, "2025-01-01", "2025-12-31") == []
+    assert actions.load_actions(None, "2025-01-01", "2025-12-16") == []
 
 
 @pytest.mark.parametrize("field,value", [
@@ -73,6 +73,7 @@ def test_changed_payload_never_creates_cash_even_if_hash_valid(field, value):
 
 
 @pytest.mark.parametrize("code,record,day,article,close,reference,gross,adjustment", [
+    ("600887", "2025-12-16", "2025-12-17", "AN202512081796416438", 28.95, 28.47, .48, .48),
     ("300057", "2026-05-25", "2026-05-26", "AN202605191822453301", 8.81, 8.80, .01, .01),
     ("300088", "2026-06-02", "2026-06-03", "AN202605261822885645", 7.23, 7.18, .05, .0495845),
     ("603687", "2026-06-18", "2026-06-22", "AN202606111823460717", 19.45, 19.41, .04244, .04),
