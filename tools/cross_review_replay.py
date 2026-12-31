@@ -210,6 +210,14 @@ def review(source: Path, out: Path, timeout: int = 120):
         if key in data:
             evidence[key] = _freeze(dict(data, summary=data[key]))["summary"]
     public = _compact_study(evidence, data["close_summary"]) if "close_summary" in data else evidence
+    if "etf_summary" in data:
+        etf = data["etf_summary"]
+        fields = ("return_pct","max_close_drawdown_pct","order_count","unfilled","open_positions","missing")
+        if any(etf[k] is not None and (type(etf[k]) not in (int,float) or not math.isfinite(etf[k]))
+               for k in fields):
+            raise ValueError("invalid ETF evidence")
+        public["etf_monthly"] = {k:etf[k] for k in fields}
+        public["notes"] += " ETF月度另设5万，单独费率与收盘回撤，仅作背景，不适用股票持仓数和滑点假设。"
     lock = WorkerLock(out / "worker.lock")
     lock.acquire()
     try:

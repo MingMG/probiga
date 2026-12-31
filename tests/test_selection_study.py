@@ -64,6 +64,12 @@ def test_close_order_does_not_use_future_high_or_reuse_proceeds():
     assert book["return_pct"]<0
     daily[A,d2]["pre_close"]=8.9
     assert _account(daily,DAYS,mapping,"JOINT",.005)["return_pct"] is None
+    daily[A,d2]["dividend"]=dict(event_id="announced",gross_per_share=.3,ex_date=d2,pay_date=d2)
+    revised = _account(daily,DAYS,mapping,"JOINT",.005)
+    credit = revised["trades"][0]["qty"]*.24
+    assert revised["dividends"][0]["net"] == pytest.approx(credit)
+    assert revised["cash"]-book["cash"] == pytest.approx(credit)
+    assert revised["trades"][0]["pnl"] == pytest.approx(book["trades"][0]["pnl"]+credit)
 
 
 def test_expanded_review_never_emits_identifiers():

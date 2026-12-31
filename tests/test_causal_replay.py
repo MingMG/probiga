@@ -33,6 +33,54 @@ def change(minutes, day, values, code=A):
                           for t, price, avg, vol in minutes[code, day]]
 
 
+@pytest.mark.parametrize("terms", [{}, {"reference_adjustment": .08}])
+def test_cash_dividend_follows_prior_holding_even_on_exit(terms):
+    daily, minutes = data(DAYS[:2])
+    event = dict(event_id="distribution", gross_per_share=.10, ex_date=D1, pay_date=D1, **terms)
+    daily[A, D1].update(pre_close=10 - terms.get("reference_adjustment", .10), open=9.5, dividend=event)
+    change(minutes, D1, {"09:31": 9.5})
+    book = replay(DAYS[:2], [signal()], daily, minutes)["W3"]
+    trade, = book["trades"]
+    receipt, = trade["dividends"]
+    assert receipt["gross"] == 190 and receipt["tax"] == 38
+    assert receipt["net"] == trade["net_dividends"] == book["net_dividends"] == 152
+    assert trade["exit_at"] < receipt["credit_at"] == D1 + " 15:00"
+    assert book["cash"] == round(book["orders"][-1]["cash_after"] + 152, 2)
+    assert book["equity"] == round(50_000 + trade["pnl"], 2)
+    assert all(audit_book(book).values())
+    for field in ("net", "tax", "reference_adjustment", "pre_close", "quantity"):
+        corrupt = deepcopy(book)
+        corrupt["equity_curve"][-1]["dividends"][0][field] += 1
+        corrupt["trades"][0]["dividends"][0][field] += 1
+        assert not all(audit_book(corrupt).values())
+
+
+@pytest.mark.parametrize("override", [
+    {"gross_per_share": .106}, {"reference_adjustment": None}, {"event_id": ""},
+    {"ex_date": D0}, {"pay_date": D2},
+])
+def test_unverified_cash_dividend_is_a_blocker(override):
+    daily, minutes = data(DAYS[:2])
+    event = dict(event_id="distribution", gross_per_share=.10, ex_date=D1, pay_date=D1)
+    daily[A, D1].update(pre_close=9.90, dividend=event | override)
+    book = replay(DAYS[:2], [signal()], daily, minutes)["W3"]
+    assert book["status"] == "BLOCKED" and book["return_pct"] is None and not book["net_dividends"]
+
+
+@pytest.mark.parametrize("buy_day", [D1, D2])
+def test_cash_dividend_funds_next_session_only(buy_day):
+    daily, minutes = data(DAYS[:3], (A, B))
+    daily[A, D1].update(pre_close=9.9, dividend=dict(
+        event_id="distribution", gross_per_share=.10, ex_date=D1, pay_date=D1))
+    picks = [signal(D0, A, "PROBE"), signal(buy_day, B, "PROBE", "b")]
+    book = replay_costs(DAYS[:3], picks, daily, minutes, slippages=(.005,), strategies=["PROBE"],
+                        policies={"PROBE": dict(weight=.90, stop=.05, take=None, days=9)})[.005]["PROBE"]
+    first, second = book["orders"]
+    assert book["net_dividends"] == 352.
+    assert second["budget"] == round(first["cash_after"] + (352 if buy_day == D2 else 0), 2)
+    assert all(audit_book(book).values())
+
+
 def test_different_future_closes_leave_morning_exit_identical():
     days = [D0, D1]
     daily, minutes = data(days)

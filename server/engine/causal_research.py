@@ -7,6 +7,15 @@ import pandas as pd
 from server.engine.causal_replay import daily_limits
 
 
+# Post-event matching evidence only. Never feed announcements or resumption
+# dates into the stock selector. Intervals end at the resumption auction.
+HALTS = {
+    "300087": [("2026-01-06", "2026-01-09", "2026-01-09/1224926091")],
+    "000973": [("2024-11-01", "2024-11-15", "2024-11-15/1221727075")],
+    "300137": [("2024-11-11", "2024-11-12", "2024-11-11/1221663468")],
+}
+
+
 def _asof_events(events, sessions, codes):
     """Apply the newest effective record already available before each decision."""
     events = events.sort_values(["available", "effective"])
@@ -40,28 +49,41 @@ class Daily:
         self.dates = {d: i for i, d in enumerate(dates)}
         self.codes = codes
         self.data = frame
+        self.actions = {}
 
     def get(self, key, default=None):
         code, day = key
         i, j = self.dates[day], self.codes[code]
         data = self.data
         if not data["exists"][i, j]:
+            for first, resume, notice in HALTS.get(code, ()):
+                if first <= day < resume:
+                    return dict(suspended=True, excluded=True,
+                                notice=f"https://static.cninfo.com.cn/finalpage/{notice}.PDF")
             return default
         result = {k: float(data[k][i, j]) for k in ("open", "pre_close", "close", "high", "low",
                                                       "amount", "volume") if k in data}
         result["suspended"] = bool(data["suspended"][i, j])
         result["excluded"] = bool(data["excluded"][i, j])
+        if key in self.actions:
+            result["dividend"] = self.actions[key]
         excluded = bool(data["excluded"][i, j])
         # SSE/SZSE 2026 trading rules, effective 6 July. Regular main-board
         # stocks and risk-warning stocks now have the same 10% band. For an
         # existing position, an absent name alone need not prevent an exit.
         # Never use this rule to qualify a new entry or infer a stock name.
         if (excluded and data["unknown_name"][i, j] and day >= "2026-07-06"
-                and code.startswith(("00","60")) and i >= 6
+                and code.startswith(("00","60","30")) and i >= 6
                 and data["regular_history"][i-6:i, j].all()
                 and abs(result["pre_close"] - data["close"][i-1, j]) < .005):
             excluded = False
-            result["limit_basis"] = "SSE_SZSE_20260706_MAIN_CONTINUOUS"
+            result["limit_basis"] = ("SZSE_20260706_CHINEXT_CONTINUOUS" if code.startswith("30")
+                                     else "SSE_SZSE_20260706_MAIN_CONTINUOUS")
+        if (code == "300137" and day >= "2024-11-12" and day <= "2024-12-31"
+                and excluded and not data["unknown_name"][i,j]):
+            # CNINFO 2024-081, ST implementation on resumption. Exit only.
+            excluded = False
+            result["limit_basis"] = "SZSE_CHINEXT_ST_CNINFO_1221663468"
         result.update(daily_limits(code, "ST" if excluded else "", day, result["pre_close"]))
         return result
 

@@ -153,6 +153,48 @@ def test_archive_cannot_override_conflicting_minutes(monkeypatch):
     assert len(resolved["bars"][code]) == 240
 
 
+def test_official_suspension_does_not_invent_bars_or_remove_other_gaps():
+    frame, dates, empty = inputs()
+    frame.loc[frame.stock_code=="000001","stock_code"] = "300087"
+    frame = frame[~(frame.stock_code.eq("300087") & frame.trade_date.between("2026-01-06","2026-01-09"))]
+    _, daily, _ = build_signals(frame,dates,empty,empty,dates[-1],dates[-2])
+    for day in dates[1:4]:
+        row = daily.get(("300087",day))
+        assert row["suspended"] and "close" not in row and "1224926091" in row["notice"]
+    assert daily.get(("300087","2026-01-09")) is None
+
+
+def test_chinext_limit_inference_for_existing_holder_only():
+    frame, old, empty = inputs()
+    dates = pd.bdate_range(end="2026-10-22", periods=len(old)).strftime("%Y-%m-%d").tolist()
+    frame["trade_date"] = frame.trade_date.map(dict(zip(old, dates)))
+    frame.loc[frame.stock_code=="000001","stock_code"] = "300581"
+    frame["unknown_name"] = frame.trade_date == dates[-1]
+    frame.loc[frame.unknown_name,"excluded"] = True
+    _,daily,coverage = build_signals(frame,dates,empty,empty,dates[-1],dates[-2])
+    bar = daily.get(("300581",dates[-1]))
+    assert bar["excluded"] and coverage[-1]["auction"] == 0
+    assert (bar["limit_up"],bar["limit_down"]) == (13.08,8.72)
+
+
+def test_share_time_recovery_requires_exact_event_and_never_anticipates_receipt(tmp_path):
+    shares = pd.DataFrame([dict(stock_code="000001", effective="2026-05-20",
+                                available="2026-08-18 05:20:22",value=8300000)])
+    path = tmp_path / "shares_receipts.csv.gz"
+    at = "2026-06-01 00:00:00"
+    etl = "2026-05-30 15:57:39"
+    shares.assign(available=at,etl_sync_at=etl,source="si_stock_shares",unit="股").to_csv(path,index=False)
+    header = tmp_path / "reference_evidence.json"
+    task.save(header,dict(schema="probiga.reference-receipts.v1", timezone="Asia/Shanghai",
+              available=at,etl_sync_at=etl,shares=dict(field="total_shares",file=path.name,rows=1,
+              sha256=task._hash(path.read_bytes()))))
+    digest=task._hash(header.read_bytes())
+    verified = task.verified_shares(tmp_path,digest,shares,{})
+    assert list(_asof_events(verified,["2026-05-29","2026-06-01"],{"000001":0})) == [1]
+    with pytest.raises(ValueError,match="mismatch"):
+        task.verified_shares(tmp_path,digest,shares.assign(value=8100000),{})
+
+
 def test_three_disjoint_slices_reconcile_without_combining_cash(tmp_path, monkeypatch):
     days = pd.bdate_range("2026-01-05", periods=120).strftime("%Y-%m-%d").tolist()
     monkeypatch.setattr(task.Market, "inputs", lambda self,req: (days, [], {}, []))

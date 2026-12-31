@@ -46,14 +46,16 @@ def root():
     return Path(os.environ["PROBIGA_JOB_LOG_ROOT"]) / "causal-research"
 
 
-def request_for(start, end, last_signal, history_from=None, archive_digest=None, flow_digest=None):
+def request_for(start, end, last_signal, history_from=None, archive_digest=None, flow_digest=None,
+                reference_digest=None):
     if not (date.fromisoformat(start) < date.fromisoformat(last_signal) < date.fromisoformat(end)
             < date.today() and (date.fromisoformat(end) - date.fromisoformat(start)).days <= 366):
         raise ValueError("expected closed historical range of at most one year")
     files = [SCRIPT, "server/engine/causal_replay.py", "server/engine/causal_research.py",
              "server/common/research_execution_math.py", "server/engine/strategy_rule_replay.py",
              "server/engine/strategy_four_lanes.py", "server/engine/replay_archive.py",
-             "integrations/qmt/datadir.py", "server/common/qmt_history_coverage.py"]
+             "integrations/qmt/datadir.py", "server/common/qmt_history_coverage.py",
+             "server/engine/replay_actions.py"]
     opts = {}
     if history_from is not None:
         year = date.fromisoformat(start).year
@@ -75,6 +77,10 @@ def request_for(start, end, last_signal, history_from=None, archive_digest=None,
         if len(flow_digest) != 64 or len(bytes.fromhex(flow_digest)) != 32:
             raise ValueError("expected SHA256 flow receipt")
         opts["flow_digest"] = flow_digest
+    if reference_digest:
+        if len(reference_digest) != 64 or len(bytes.fromhex(reference_digest)) != 32:
+            raise ValueError("expected SHA256 share evidence")
+        opts["reference_digest"] = reference_digest
     return dict(start=start, end=end, last_signal=last_signal, capital=50000, costs=list(COSTS), **opts,
                 protocol=_hash(b"".join((ROOT / path).read_bytes().replace(b"\r\n", b"\n") for path in files)))
 
@@ -299,6 +305,36 @@ def flow_receipts(folder, digest, dates, hashes):
     return batches
 
 
+def verified_shares(folder, digest, shares, hashes):
+    header, path = folder / "reference_evidence.json", folder / "shares_receipts.csv.gz"
+    raw = header.read_bytes()
+    if _hash(raw) != digest:
+        raise ValueError("share receipt digest mismatch")
+    doc = json.loads(raw)
+    meta = doc["shares"]
+    if (doc["schema"] != "probiga.reference-receipts.v1" or doc["timezone"] != "Asia/Shanghai"
+            or meta["file"] != path.name or meta["field"] != "total_shares"
+            or meta["sha256"] != _hash(path.read_bytes())):
+        raise ValueError("invalid share evidence")
+    rows = pd.read_csv(path, dtype={"stock_code":str})
+    if (len(rows) != meta["rows"] or rows.stock_code.duplicated().any()
+            or not (rows.source.eq("si_stock_shares") & rows.unit.eq("股") & rows.value.gt(0)
+                    & rows.available.eq(doc["available"]) & rows.etl_sync_at.eq(doc["etl_sync_at"])
+                    & (pd.to_datetime(rows.effective) <= pd.to_datetime(rows.etl_sync_at))
+                    & (pd.to_datetime(rows.etl_sync_at) <= pd.to_datetime(rows.available))).all()):
+        raise ValueError("invalid share publication time or size")
+    keys = ["stock_code","effective","value"]
+    matched = shares.reset_index().merge(rows[keys+["available"]], on=keys,
+                                        suffixes=("_stored","_receipt"), validate="one_to_one")
+    if len(matched) != len(rows):
+        raise ValueError("share value or effective date mismatch")
+    earlier = matched[matched.available_stored > matched.available_receipt]
+    result = shares.copy()
+    result.loc[earlier["index"],"available"] = earlier.available_receipt.to_numpy()
+    hashes[header.name], hashes[path.name] = digest, meta["sha256"]
+    return result
+
+
 def apply_receipts(part, batches):
     for day in set(part.trade_date) & batches.keys():
         rows = batches[day]
@@ -394,11 +430,24 @@ class Market:
         refs = dict(a=warm, b=request["end"])
         sectors = self.cached("sectors", SECTOR_SQL, refs)
         shares = self.cached("shares", SHARES_SQL, refs)
+        if request.get("reference_digest"):
+            shares = verified_shares(self.folder, request["reference_digest"], shares, self.hashes)
         frame = pd.concat(parts, ignore_index=True)
         parts.clear()
         signals, daily, coverage = build_signals(frame, dates, sectors, shares, start, request["last_signal"])
         self.daily = daily
         self.calendar = dates
+        if dates:
+            from server.engine.replay_actions import load_actions
+            path = self.folder / "dividends.json"
+            if not path.exists():
+                save(path, load_actions(self.engine, start, request["end"]))
+            raw = path.read_bytes()
+            self.hashes[path.name] = _hash(raw)
+            actions = json.loads(raw)
+            daily.actions = {(row["code"], row["ex_date"]):row for row in actions}
+            if len(daily.actions) != len(actions):
+                raise ValueError("ambiguous distribution")
         if request.get("history_from") is not None:
             from server.engine.selection_study import choose
             from server.engine.registry_research import registry_signals
@@ -559,6 +608,11 @@ def run(engine, folder, request):
                            gaps=[str(exc)[:180]] if isinstance(exc, ValueError) else [])
             save(path, etf)
             market.hashes[path.name] = _hash(path.read_bytes())
+            windows["etf_summary"] = dict(start=max("2026-07-27",request["start"]),
+                end=request["end"],complete=etf["status"]=="COMPLETE",
+                return_pct=etf.get("return_pct"),max_close_drawdown_pct=etf.get("max_close_drawdown_pct"),
+                unfilled=etf.get("unfilled"),order_count=len(etf.get("orders",[])),
+                open_positions=len(etf.get("open_positions",{})),missing=len(etf["gaps"]))
             for item in market.inventory:
                 if item["key"] == "etf_trend_risk":
                     item.update(variant="ETF_MONTHLY", variant_status=etf["status"],
@@ -595,7 +649,8 @@ def worker(engine):
     try:
         request = json.loads(job.request_json)
         if request != request_for(request["start"], request["end"], request["last_signal"],
-                                  request.get("history_from"),request.get("archive_digest"),request.get("flow_digest")):
+                                  request.get("history_from"),request.get("archive_digest"),request.get("flow_digest"),
+                                  request.get("reference_digest")):
             raise ValueError("research protocol changed after registration")
         folder = root() / job.job_id
         folder.mkdir(parents=True, exist_ok=True)
@@ -643,6 +698,8 @@ def submit_and_review(engine, request):
             print("Replay recorded", path, flush=True)
             if "close_summary" in report:
                 hashes = json.loads((folder / "sources.json").read_bytes())["hashes"]
+                if "etf_summary" in report and _hash((folder / "etf.json").read_bytes()) != hashes["etf.json"]:
+                    raise RuntimeError("ETF study digest mismatch")
                 for year in report["close_summary"]:
                     file = f"close-{int(year)}.json"
                     if _hash((folder / file).read_bytes()) != hashes[file]:
@@ -668,12 +725,14 @@ def main():
     parser.add_argument("--history-from",type=int,help="Expand selection studies and test independent close rules from this year")
     parser.add_argument("--archive-digest",help="SHA-256 of newly reconciled market evidence")
     parser.add_argument("--flow-digest",help="SHA-256 of staged verified close-flow receipts")
+    parser.add_argument("--reference-digest",help="SHA-256 of verified point-in-time share capital")
     args = parser.parse_args()
     load_project_env()
     engine = create_batch_engine(pool_timeout=5, connect_args=dict(connect_timeout=5,read_timeout=24,write_timeout=15))
     try:
         if args.submit:
-            submit_and_review(engine, request_for(*args.submit, args.history_from, args.archive_digest, args.flow_digest))
+            submit_and_review(engine, request_for(*args.submit, args.history_from, args.archive_digest,
+                                                   args.flow_digest, args.reference_digest))
         else:
             print(json.dumps(worker(engine)))
     finally:

@@ -33,6 +33,33 @@ def _positive(number):
     return number is not None and isfinite(number) and number > 0
 
 
+def cash_dividend(row, mark, qty, day):
+    """Payable today only. Apply 20% stress even to holdings older than a calendar month."""
+    if not row or row.get("action") or row.get("suspended") or not _positive(mark) or not _positive(qty):
+        return None
+    event, reference = row.get("dividend"), row.get("pre_close")
+    if not isinstance(event, dict) or not _positive(reference):
+        return None
+    amount, identity = event.get("gross_per_share"), event.get("event_id")
+    adjustment = event.get("reference_adjustment", amount)
+    if (not isinstance(identity, str) or not identity.strip()
+            or event.get("ex_date") != day or event.get("pay_date") != day
+            or any(type(v) not in (int, float) or not _positive(v) for v in (amount, adjustment))):
+        return None
+    previous, gross_per_share = Decimal(str(mark)), Decimal(str(amount))
+    drop = previous - Decimal(str(reference))
+    if drop < 0 or abs(drop - Decimal(str(adjustment))) > Decimal(".005"):
+        return None
+    gross = (gross_per_share * int(qty)).quantize(Decimal(".01"), rounding=ROUND_HALF_UP)
+    tax = (gross * Decimal(".20")).quantize(Decimal(".01"), rounding=ROUND_HALF_UP)
+    return {"event_id": identity, "quantity": qty,
+            "ex_date": day, "pay_date": day, "credit_at": day + " 15:00",
+            "previous_close": mark, "pre_close": reference, "gross_per_share": amount,
+            "reference_adjustment": adjustment,
+            "gross": float(gross), "tax": float(tax), "tax_policy": "FLAT_20PCT_STRESS",
+            "net": float(gross - tax)}
+
+
 def daily_limits(code, name, day, pre_close):
     """Regular trading sessions only. The caller must exclude unrestricted IPO days."""
     if not _positive(pre_close) or "ST" in (name or "").upper() or "退" in (name or ""):
@@ -160,8 +187,8 @@ class _Book:
         gap["last"] = hhmm
         gap["count"] += 1
 
-    def _mark(self):
-        value = self.cash + sum(p["quantity"] * p["mark"] for p in self.held.values())
+    def _mark(self, receivable=0.):
+        value = self.cash + receivable + sum(p["quantity"] * p["mark"] for p in self.held.values())
         self.peak = max(self.peak, value)
         self.drawdown = max(self.drawdown, (1 - value / self.peak) * 100)
         period = self.period
@@ -267,12 +294,14 @@ class _Book:
         order.update(status="MODELED_FILL", fill_at=stamp, price=price, fee=fee,
                      minute_volume=volume, cash_after=self.cash, fill_sequence=self.fill_count)
         basis = p["entry_price"] * size + p["entry_fee"]
-        pnl = round(value - fee - basis, 2)
+        income = round(sum(d["net"] for d in p.get("dividends", ())), 2)
+        pnl = round(value - fee - basis + income, 2)
         self.trades.append({k: p[k] for k in ("code", "industry", "weapon", "quantity", "entry_at",
                                                 "entry_decision_at", "signal_date", "entry_price", "entry_fee")} |
                            {"exit_at": stamp, "exit_price": price, "exit_fee": fee, "pnl": pnl,
                             "return_pct": round(pnl / basis * 100, 6), "exit_reason": order["reason"],
-                            "decision_at": order["decision_at"]})
+                            "decision_at": order["decision_at"], "dividends": p.get("dividends", []),
+                            "net_dividends": income})
         del self.held[p["code"]]
 
     def _queue_exit(self, p, stamp, price, reason):
@@ -316,18 +345,29 @@ class _Book:
             "start_date": day, "start_equity": self.equity, "peak": self.equity, "max_drawdown_pct": 0.,
             "first_trade": len(self.trades)})
         active = {}
+        dividends = []
         for code, p in self.held.items():
             row = daily.get((code, day))
-            if row and row.get("suspended"):
+            if row and row.get("suspended") and row.get("dividend") is None and not row.get("action"):
                 continue
             if not row or not _positive(row.get("pre_close")):
                 self._gap(code, day, "MISSING_DAILY", "09:26")
                 self.unknown_cashflow = True
                 return
-            if row.get("action") or abs(row["pre_close"] - p["mark"]) > .005:
+            event = row.get("dividend")
+            credit = cash_dividend(row, p["mark"], p["quantity"], day) if event is not None else None
+            if (row.get("action") or row.get("suspended")
+                    or (event is not None and credit is None)
+                    or (not credit and abs(row["pre_close"] - p["mark"]) > .005)
+                    or (credit and any(d["code"] == code and d["event_id"] == credit["event_id"]
+                                       for session in self.curve for d in session.get("dividends", ())))):
                 self._gap(code, day, "UNVERIFIED_CORPORATE_ACTION", "09:26")
                 self.unknown_cashflow = True
                 return
+            if credit:
+                credit.update(code=code, entry_at=p["entry_at"])
+                dividends.append(credit)
+                p.setdefault("dividends", []).append(dict(credit))
             if not _positive(row.get("limit_up")) or not _positive(row.get("limit_down")):
                 self._gap(code, day, "MISSING_LIMITS", "09:26")
                 continue
@@ -340,8 +380,10 @@ class _Book:
             else:
                 self._gap(code, day, "MISSING_OPEN", "09:26")
             active[code] = (row, frame(code))
+        # An entitlement is part of NAV at ex-open. It cannot finance any order this session.
+        receivable = round(sum(d["net"] for d in dividends), 2)
         if self.held:
-            self._mark()
+            self._mark(receivable)
         for order in self._reserve(day, picks, daily):
             code = order["code"]
             data = (daily[(code, day)], frame(code))
@@ -354,7 +396,7 @@ class _Book:
                     if code in active:
                         row, bars = active[code]
                         self._observe(day, index, hhmm, self.held[code], row, bars.get(hhmm))
-                self._mark()
+                self._mark(receivable)
                 if not self.held:
                     break
         # A close is usable for end-of-day valuation only, never intraday decisions.
@@ -369,6 +411,7 @@ class _Book:
             if code in active and "15:00" in active[code][1] and abs(row["close"] - p["mark"]) > .005:
                 self._gap(code, day, "CLOSE_MISMATCH", "15:00")
             p["mark"] = row["close"]
+        self.cash = round(self.cash + receivable, 2)
         value = self._mark()
         self.curve.append({"date": day, "cash": self.cash, "equity": value,
                            "return_pct": round(100 * (value / self.equity - 1), 6),
@@ -376,6 +419,8 @@ class _Book:
                            "position_count": len(self.held)})
         if limit_evidence:
             self.curve[-1]["limit_evidence"] = limit_evidence
+        if dividends:
+            self.curve[-1]["dividends"] = dividends
         self.equity = value
         self.period.update(end_date=day, end_equity=value, last_trade=len(self.trades),
                            has_gaps=bool(self.gaps))
@@ -403,6 +448,7 @@ class _Book:
                 "observed_return_pct": None if self.unknown_cashflow else ret,
                 "observed_max_drawdown_pct": None if self.unknown_cashflow else dd,
                 "orders": self.orders, "trades": self.trades, "open_positions": list(self.held.values()),
+                "net_dividends": round(sum(d["net"] for row in self.curve for d in row.get("dividends", ())), 2),
                 "missing": list(self.gaps.values()), "equity_curve": self.curve, "periods": periods,
                 "fees": self.account, "minute_participation_cap": .10, **_stats(self.trades),
                 "out_of_sample_status": "RETROSPECTIVE_NOT_PRISTINE",
@@ -575,7 +621,34 @@ def audit_book(report):
             elif status != "UNFILLED" or side != "BUY":
                 return failed
         trade_i = sequence = 0
+        prior, credited, paid = {}, set(), defaultdict(list)
+        total_income = 0.
         for row in curve:
+            # Reconstruct ex-date eligibility from the prior close, before processing any fills.
+            due = 0.
+            for d in row.get("dividends", ()):
+                code, day = d["code"], row["date"]
+                entry = held[code]
+                qty, mark = prior[code]
+                identity = code, d["event_id"]
+                if not isinstance(identity[1], str) or not identity[1].strip() or identity in credited:
+                    return failed
+                credited.add(identity)
+                positions &= qty == d["quantity"] == entry["quantity"]
+                timing &= d["entry_at"] == entry["fill_at"] and entry["fill_at"][:10] < day
+                timing &= d["ex_date"] == day == d["pay_date"] and d["credit_at"] == day + " 15:00"
+                gross_per_share = Decimal(str(d["gross_per_share"]))
+                adjustment = Decimal(str(d["reference_adjustment"]))
+                differential = Decimal(str(mark)) - Decimal(str(d["pre_close"]))
+                cash &= (d["previous_close"] == mark and d["pre_close"] > 0 and gross_per_share > 0
+                         and adjustment > 0 and differential >= 0 and abs(differential - adjustment) <= Decimal(".005"))
+                gross = (gross_per_share * qty).quantize(Decimal(".01"), rounding=ROUND_HALF_UP)
+                tax = (gross / 5).quantize(Decimal(".01"), rounding=ROUND_HALF_UP)
+                net = float(gross - tax)
+                cash &= d["tax_policy"] == "FLAT_20PCT_STRESS" and d["gross"] == float(gross)
+                cash &= d["tax"] == float(tax) and d["net"] == net
+                due = round(due + net, 2)
+                paid[code].append(d)
             events = sorted(fills.pop(row["date"], ()), key=lambda o: (
                 o["fill_at"], o["side"] == "SELL", o["fill_sequence"]))
             for order in events:
@@ -608,7 +681,15 @@ def audit_book(report):
                 positions &= trade["weapon"] == entry["weapon"] == order["weapon"]
                 cash &= trade["entry_price"] == entry["price"] and trade["exit_price"] == order["price"]
                 cash &= trade["entry_fee"] == entry["fee"] and trade["exit_fee"] == fee
-                cash &= trade["pnl"] == round(value - fee - qty * entry["price"] - entry["fee"], 2)
+                receipts = paid.pop(code, [])
+                income = round(sum(d["net"] for d in receipts), 2)
+                basis = qty * entry["price"] + entry["fee"]
+                pnl = round(value - fee - basis + income, 2)
+                cash &= trade.get("dividends", []) == receipts and trade.get("net_dividends", 0.) == income
+                cash &= trade["pnl"] == pnl and trade["return_pct"] == round(pnl / basis * 100, 6)
+            balance = round(balance + due, 2)
+            total_income = round(total_income + due, 2)
+            prior = row["holdings"]
             positions &= len(held) == row["position_count"]
             positions &= {c: o["quantity"] for c, o in held.items()} == {c: v[0] for c, v in row["holdings"].items()}
             value = sum(size * mark for size, mark in row["holdings"].values())
@@ -626,9 +707,11 @@ def audit_book(report):
             timing &= p["entry_at"] == entry["fill_at"]
             timing &= p["entry_decision_at"] == entry["decision_at"] and p["signal_date"] == entry["signal_date"]
             cash &= p["entry_price"] == entry["price"] and p["entry_fee"] == entry["fee"]
+            cash &= p.get("dividends", []) == paid.get(code, [])
             if p["pending"]:
                 timing &= p["pending"]["decision_at"] > entry["fill_at"]
                 positions &= p["pending"]["quantity"] == entry["quantity"]
+        cash &= report.get("net_dividends", 0.) == total_income
         cash &= report["cash"] == balance and report["equity"] == curve[-1]["equity"]
         return {"cash": bool(cash), "positions": bool(positions), "causality": bool(timing)}
     except (KeyError, TypeError, ValueError, IndexError, ArithmeticError, AttributeError):

@@ -53,6 +53,47 @@ def test_distribution_entitlement_checked_even_when_sold():
     assert result["max_close_drawdown_pct"] is None
 
 
+@pytest.mark.parametrize("record,ex,pay,drop,amount", [
+    ("2026-09-17", "2026-09-18", "2026-09-23", .620, .6204),
+    ("2026-12-21", "2026-12-22", "2026-12-25", 1.108, 1.1084),
+])
+def test_511010_dividends_use_record_date_units_and_settle_after_auction(record, ex, pay, drop, amount):
+    code = "511010"
+    calendar = pd.bdate_range(end=pd.Timestamp(pay) + pd.offsets.BDay(), periods=30)
+    dates = calendar[calendar.get_loc(record) - 1:]
+    codes = [code, "510300"]
+    data = SimpleNamespace(asset_classes={}, amount=pd.DataFrame(1e8, index=calendar, columns=codes))
+    raw = {(d, c): dict(open=p, close=p, pre_close=p)
+           for d in dates for c in codes for p in [10.-drop if c == code and d >= pd.Timestamp(ex) else 10.]}
+    schedule = {pd.Timestamp(record): pd.Series({code: 1.}),
+                pd.Timestamp(ex): pd.Series({code: 0.}),
+                pd.Timestamp(pay): pd.Series({"510300": 1.})}
+    assumptions = etf.ExecutionAssumptions(initial_capital=50_000.)
+    result = etf._account(data, schedule, raw, dates, assumptions)
+    event, = result["distributions"]
+    assert result["ledger_verified"] and event["credit_at"] == pay + " 15:00"
+    first, sale, buy, retry = result["orders"]
+    credit = round(first["filled_units"] * amount, 2)
+    assert event["amount"] == credit and event["source"].startswith("https://")
+    ex_row, pay_row = result["curve"][1], result["curve"][-2]
+    assert ex_row["date"] == ex and ex_row["dividend_receivable"] == credit
+    assert not ex_row["units"] and ex_row["raw_mark"] == pytest.approx(sale["cash_after"] + credit)
+    assert buy["trade_date"] == pay and buy["status"] == "PARTIAL"
+    assert pay_row["cash"] == pytest.approx(buy["cash_after"] + credit)
+    assert pay_row["dividend_receivable"] == 0 and pay_row["dividend_credit"] == credit
+    assert retry["trade_date"] > pay and retry["filled_units"] > 0
+    event["amount"] += .01
+    assert not etf._audit_ledger(result, raw, dates)
+    partial = etf._account(data, schedule, raw, dates[:-2], assumptions)
+    assert partial["distributions"][0]["credit_at"] is None
+    assert partial["curve"] == result["curve"][:-2]
+    raw[pd.Timestamp(ex), code]["pre_close"] += .001
+    assert etf._account(data, schedule, raw, dates, assumptions)["status"] == "BLOCKED"
+    schedule.pop(pd.Timestamp(record))
+    schedule[pd.Timestamp(ex)] = pd.Series({code: 1.})
+    assert not etf._account(data, schedule, raw, dates, assumptions)["distributions"]
+
+
 def test_outside_fee_coverage_fails_closed(monkeypatch):
     class Cursor:
         def mappings(self):

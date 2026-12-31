@@ -1,0 +1,77 @@
+"""Frozen issuer facts with synthetic database rows. No live cash movements."""
+from contextlib import nullcontext
+from dataclasses import replace
+from decimal import Decimal
+from hashlib import sha256
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from server.engine import replay_actions as actions
+
+
+def _rows(code="002823"):
+    event, proof = next((k,v) for k,v in actions._PAYMENTS.items() if v.code == code)
+    plan = "10派" + str(Decimal(proof.gross)*10) + "元"
+    payload = dict(SECURITY_CODE=code, SECUCODE=code+(".SH" if code.startswith("6") else ".SZ"),
+                   REPORT_DATE=proof.period, NOTICE_DATE=proof.record_date, EQUITY_RECORD_DATE=proof.record_date,
+                   EX_DIVIDEND_DATE=proof.ex_date, ASSIGN_PROGRESS="实施分配", IMPL_PLAN_PROFILE=plan,
+                   PRETAX_BONUS_RMB=str(Decimal(proof.gross)*10), BONUS_RATIO=None, BONUS_IT_RATIO=None, IT_RATIO=None)
+    row = dict(stock_code=code, event_id=event, ex_dividend_date=proof.ex_date, report_period=proof.period,
+               dividend_plan=plan, assign_progress="实施分配", data_source="eastmoney_stock_dividend",
+               quality_status="COMPLETE", received_at="2026-12-31", first_received_at="2026-12-01", batch_id="batch")
+    _sign(row, payload)
+    notice = dict(stock_code=code, art_code=proof.article, title="权益分派实施公告",
+                  notice_date=proof.record_date, display_time=proof.record_date+" 17:00:00",
+                  association_validated=1, quality_status="SOURCE_IDENTITY_VALIDATED",
+                  permission_status="PUBLIC", received_at="2026-12-28")
+    return row, notice, proof
+
+
+def _sign(row, payload):
+    row["source_payload_json"] = json.dumps(payload)
+    row["source_hash"] = row["data_version"] = sha256(row["source_payload_json"].encode()).hexdigest()
+
+
+def _mock(rows, notices):
+    source = iter([rows, notices])
+    def execute(stmt, args):
+        assert str(stmt).lstrip().startswith("SELECT /*+ MAX_EXECUTION_TIME(4000)")
+        return SimpleNamespace(mappings=lambda: SimpleNamespace(all=lambda: next(source)))
+    return SimpleNamespace(connect=lambda: nullcontext(SimpleNamespace(execute=execute)))
+
+
+def test_exact_payment_scope_separate_exchange_price_and_gross_cash():
+    row, notice, proof = _rows()
+    result = actions.load_actions(_mock([row], [notice]), proof.pay_date, proof.pay_date)
+    json.dumps(result, allow_nan=False)
+    assert len(result) == 1
+    assert result[0]["gross_per_share"] == .244276
+    assert result[0]["reference_adjustment"] == .2436283
+    assert result[0]["scope"] == "RETROSPECTIVE_SETTLEMENT_ONLY"
+    assert result[0]["notice_url"] == proof.url
+    assert actions.load_actions(None, "2025-01-01", "2025-12-31") == []
+
+
+@pytest.mark.parametrize("field,value", [
+    ("BONUS_IT_RATIO", 1), ("IT_RATIO", 2), ("BONUS_RATIO", 1),
+    ("SECURITY_CODE", "601318"), ("PRETAX_BONUS_RMB", .244276),
+    ("EX_DIVIDEND_DATE", "2026-05-19"), ("EQUITY_RECORD_DATE", "2026-05-14"),
+    ("ASSIGN_PROGRESS", "预案"), ("NOTICE_DATE", "2026-05-21"),
+])
+def test_changed_payload_never_creates_cash_even_if_hash_valid(field, value):
+    row, notice, proof = _rows()
+    _sign(row, {**json.loads(row["source_payload_json"]), field:value})
+    assert actions._verified(row, notice, proof) is None
+
+
+def test_unknown_payment_day_notice_or_duplicate_evidence_rejected():
+    row, notice, proof = _rows("601198")
+    assert actions._verified(row, notice, replace(proof, pay_date="2026-07-29")) is None
+    assert actions._verified({**row, "data_version": "wrong"}, notice, proof) is None
+    assert actions._verified(row, {**notice, "permission_status": "REJECTED"}, proof) is None
+    assert actions._verified(row, {**notice, "art_code": "different"}, proof) is None
+    for records, articles in (([row], []), ([row], [notice, notice]), ([row, row], [notice]),
+                                 ([row, {**row, "event_id": "conflict"}], [notice])):
+        assert not actions.load_actions(_mock(records, articles), "2026-01-01", "2026-12-30")
