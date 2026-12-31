@@ -212,17 +212,21 @@ def test_known_halt_with_zero_quote_is_not_a_tradable_bar():
         assert not daily.get(key)["suspended"]
 
 
-def test_current_name_cannot_override_then_effective_warning():
+@pytest.mark.parametrize("code,before,halt,normal", [
+    ("002721", "2025-06-12", "2025-06-13", "2025-06-16"),
+    ("603007", "2026-01-22", "2026-04-20", "2026-04-21"),
+])
+def test_current_name_cannot_override_then_effective_warning(code,before,halt,normal):
     frame, old, empty = inputs()
-    dates = pd.bdate_range(end="2025-06-16", periods=len(old)).strftime("%Y-%m-%d").tolist()
+    dates = pd.bdate_range(end=normal, periods=len(old)).strftime("%Y-%m-%d").tolist()
     frame["trade_date"] = frame.trade_date.map(dict(zip(old, dates)))
-    frame.loc[frame.stock_code == "000001", "stock_code"] = "002721"
-    frame = frame[~(frame.stock_code.eq("002721") & frame.trade_date.eq("2025-06-13"))]
+    frame.loc[frame.stock_code == "000001", "stock_code"] = code
+    frame = frame[~(frame.stock_code.eq(code) & frame.trade_date.eq(halt))]
     _, daily, _ = build_signals(frame, dates, empty, empty, dates[-1], dates[-2])
-    assert daily.get(("002721", "2025-06-12"))["excluded"]
-    assert daily.get(("002721", "2025-06-13"))["suspended"]
-    assert not daily.get(("002721", "2025-06-16"))["excluded"]
-    assert not daily.get(("000002", "2025-06-12"))["excluded"]
+    assert daily.get((code, before))["excluded"]
+    assert daily.get((code, halt))["suspended"]
+    assert not daily.get((code, normal))["excluded"]
+    assert not daily.get(("000002", before))["excluded"]
 
 
 def test_archived_ordinary_name_cannot_admit_st_before_halt_or_on_a_later_warning():
