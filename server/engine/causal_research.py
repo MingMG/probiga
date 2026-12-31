@@ -98,6 +98,8 @@ class Daily:
         self.data = frame
         self.open_time = "09:30" if "auction_open" in frame else "09:26"
         self.actions = {}
+        self.open_industries = {}
+        self.industry_publications = ()
 
     def get(self, key, default=None):
         code, day = key
@@ -216,6 +218,8 @@ def build_signals(frame, sessions, sectors, shares, start, last_signal):
         # Use the latest published classification within a prespecified one-week horizon.
         y = (pd.Timestamp(day) - pd.Timedelta(days=7)).date().isoformat()
         sectors_now = np.where(np.asarray(last_industry) >= y, industry, "")
+        if entry >= start and day <= last_signal and np.any(sectors_now != ""):
+            daily.open_industries[entry] = sectors_now
         c, a, r = close[i], amount[i], ret[i]
         stable = regular[i]
         prev2 = streak == 2

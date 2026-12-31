@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import os
+import re
 from pathlib import Path
 import sys
 import time
@@ -72,7 +73,7 @@ def root():
 
 
 def request_for(start, end, last_signal, history_from=None, archive_digest=None, flow_digest=None,
-                reference_digest=None, auction_digest=None):
+                reference_digest=None, auction_digest=None, industry_digest=None):
     if not (date.fromisoformat(start) < date.fromisoformat(last_signal) < date.fromisoformat(end)
             < date.today() and (date.fromisoformat(end) - date.fromisoformat(start)).days <= 366):
         raise ValueError("expected closed historical range of at most one year")
@@ -111,6 +112,10 @@ def request_for(start, end, last_signal, history_from=None, archive_digest=None,
         if len(auction_digest) != 64 or len(bytes.fromhex(auction_digest)) != 32:
             raise ValueError("expected SHA256 auction receipt")
         opts["auction_digest"] = auction_digest
+    if industry_digest is not None:
+        if history_from is None or not re.fullmatch("[0-9a-f]{64}", industry_digest):
+            raise ValueError("expected expanded study and SHA256 industry evidence")
+        opts["industry_digest"] = industry_digest
     return dict(start=start, end=end, last_signal=last_signal, capital=50000, costs=list(COSTS), **opts,
                 protocol=_hash(b"".join((ROOT / path).read_bytes().replace(b"\r\n", b"\n") for path in files)))
 
@@ -376,6 +381,37 @@ def opening_prints(folder, digest, frame, sessions, hashes):
     hashes[path.name] = digest
 
 
+def industry_publications(folder, digest, hashes):
+    """Replay public classification vintages. Local receipt is not the original publication."""
+    path = folder / "industry_evidence.json"
+    raw = path.read_bytes()
+    if _hash(raw) != digest:
+        raise ValueError("industry evidence digest mismatch")
+    doc = json.loads(raw)
+    if doc["schema"] != "probiga.capco-industry.v1" or not doc["snapshots"]:
+        raise ValueError("invalid industry archive")
+    result = []
+    previous = ""
+    for snapshot in doc["snapshots"]:
+        stamp = snapshot["published"]
+        period = snapshot["period_end"]
+        received = datetime.fromisoformat(snapshot["received_at"])
+        if (not previous < period or date.fromisoformat(period) >= date.fromisoformat(stamp)
+                or received.tzinfo is None or received.date() < date.fromisoformat(stamp)
+                or (result and stamp <= result[-1][0])
+                or not re.fullmatch("[0-9a-f]{64}", snapshot["sha256"])):
+            raise ValueError("invalid industry publication chronology")
+        members = snapshot["members"]
+        if not members or any(not re.fullmatch("[0-9]{6}", code)
+                              or not re.fullmatch("[A-Z][0-9]{2}", sector)
+                              for code, sector in members.items()):
+            raise ValueError("invalid industry membership")
+        result.append((stamp, {code: "CAPCO:" + sector for code, sector in members.items()}))
+        previous = period
+    hashes[path.name] = digest
+    return tuple(result)
+
+
 def reference_header(folder, digest):
     header = folder / "reference_evidence.json"
     raw = header.read_bytes()
@@ -541,6 +577,8 @@ class Market:
                            [d for d in dates if d >= start], self.hashes)
         signals, daily, coverage = build_signals(frame, dates, sectors, shares, start, request["last_signal"])
         self.daily = daily
+        if request.get("industry_digest"):
+            daily.industry_publications = industry_publications(self.folder, request["industry_digest"], self.hashes)
         self.calendar = dates
         if dates:
             from server.engine.replay_actions import load_actions
@@ -696,9 +734,12 @@ def _history(market, request):
                 source.progress = market.progress
                 source.inputs(dict(start=first, end=f"{year}-12-31", last_signal=f"{year}-12-01"),
                               historical_year=year)
+                source.daily.industry_publications = market.daily.industry_publications
             market.progress(f"close study {year}",year-request["history_from"],current-request["history_from"]+1)
             doc = daily_study(source.daily, source.calendar, first, source.calendar[-1], COSTS)
             doc["inputs"] = {k:v for k,v in source.hashes.items() if k.startswith("daily-") or k=="calendar"}
+            if request.get("industry_digest"):
+                doc["inputs"]["industry_evidence.json"] = request["industry_digest"]
             doc["quality"] = source.daily_counts
             save(path, doc)
             del source
@@ -896,7 +937,8 @@ def worker(engine):
         request = json.loads(job.request_json)
         if request != request_for(request["start"], request["end"], request["last_signal"],
                                   request.get("history_from"),request.get("archive_digest"),request.get("flow_digest"),
-                                  request.get("reference_digest"), request.get("auction_digest")):
+                                  request.get("reference_digest"), request.get("auction_digest"),
+                                  request.get("industry_digest")):
             raise ValueError("research protocol changed after registration")
         folder = root() / job.job_id
         folder.mkdir(parents=True, exist_ok=True)
@@ -978,13 +1020,15 @@ def main():
     parser.add_argument("--flow-digest",help="SHA-256 of staged verified close-flow receipts")
     parser.add_argument("--reference-digest",help="SHA-256 of verified share and pre-open name evidence")
     parser.add_argument("--auction-digest",help="SHA-256 of the independent 09:30 opening print archive")
+    parser.add_argument("--industry-digest", help="SHA-256 of staged historical CAPCO publications")
     args = parser.parse_args()
     load_project_env()
     engine = create_batch_engine(pool_timeout=5, connect_args=dict(connect_timeout=5,read_timeout=24,write_timeout=15))
     try:
         if args.submit:
             submit_and_review(engine, request_for(*args.submit, args.history_from, args.archive_digest,
-                                                   args.flow_digest, args.reference_digest, args.auction_digest))
+                                                   args.flow_digest, args.reference_digest, args.auction_digest,
+                                                   args.industry_digest))
         else:
             print(json.dumps(worker(engine)))
     finally:
