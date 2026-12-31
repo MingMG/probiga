@@ -208,6 +208,27 @@ def test_current_name_cannot_override_then_effective_warning():
     assert not daily.get(("000002", "2025-06-12"))["excluded"]
 
 
+def test_archived_ordinary_name_cannot_admit_st_before_halt_or_on_a_later_warning():
+    frame, old, empty = inputs()
+    dates = pd.bdate_range(end="2026-06-22", periods=len(old)).strftime("%Y-%m-%d").tolist()
+    frame["trade_date"] = frame.trade_date.map(dict(zip(old, dates)))
+    frame.loc[frame.stock_code == "000001", "stock_code"] = "300159"
+    frame = frame[~(frame.stock_code.eq("300159") & frame.trade_date.eq("2026-06-18"))]
+    _, daily, _ = build_signals(frame, dates, empty, empty, dates[-1], dates[-2])
+    assert daily.get(("300159", "2026-06-17"))["excluded"]
+    assert daily.get(("300159", "2026-06-18"))["suspended"]
+    assert not daily.get(("300159", "2026-06-22"))["excluded"]
+    from server.engine.causal_research import exclude_risk_warnings
+    import numpy as np
+    sessions = ["2025-03-28","2025-04-01","2026-06-26","2026-06-29","2026-11-02","2026-11-04"]
+    for n in range(1, len(sessions)+1):
+        excluded = np.zeros((n, 2), dtype=bool)
+        excluded[:, 1] = True
+        exclude_risk_warnings(excluded, sessions[:n], {"000972":0, "300159":1})
+        assert excluded[:, 0].tolist() == [False, True, True, False, False, True][:n]
+        assert excluded[:, 1].all()
+
+
 def test_chinext_limit_inference_for_existing_holder_only():
     frame, old, empty = inputs()
     dates = pd.bdate_range(end="2026-10-22", periods=len(old)).strftime("%Y-%m-%d").tolist()

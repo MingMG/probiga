@@ -42,13 +42,17 @@ def _mock(rows, notices):
     return SimpleNamespace(connect=lambda: nullcontext(SimpleNamespace(execute=execute)))
 
 
-def test_exact_payment_scope_separate_exchange_price_and_gross_cash():
-    row, notice, proof = _rows()
+@pytest.mark.parametrize("code,gross,adjustment", [
+    ("002823", .244276, .2436283),
+    ("301092", .26, .2591728),
+])
+def test_exact_payment_scope_separate_exchange_price_and_gross_cash(code, gross, adjustment):
+    row, notice, proof = _rows(code)
     result = actions.load_actions(_mock([row], [notice]), proof.pay_date, proof.pay_date)
     json.dumps(result, allow_nan=False)
     assert len(result) == 1
-    assert result[0]["gross_per_share"] == .244276
-    assert result[0]["reference_adjustment"] == .2436283
+    assert result[0]["gross_per_share"] == gross
+    assert result[0]["reference_adjustment"] == adjustment
     assert result[0]["scope"] == "RETROSPECTIVE_SETTLEMENT_ONLY"
     assert result[0]["notice_url"] == proof.url
     assert actions.load_actions(None, "2025-01-01", "2025-12-31") == []
@@ -66,7 +70,7 @@ def test_changed_payload_never_creates_cash_even_if_hash_valid(field, value):
     assert actions._verified(row, notice, proof) is None
 
 
-@pytest.mark.parametrize("code", ["600941", "002275", "000920"])
+@pytest.mark.parametrize("code", ["600941", "002275", "000920", "601398"])
 def test_payment_requires_issuer_specific_implementation_notice(code):
     row, notice, proof = _rows(code)
     notice["title"] = proof.title

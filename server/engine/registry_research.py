@@ -13,6 +13,7 @@ import pandas as pd
 from sqlalchemy import text
 
 from server.common.research_execution_math import can_buy
+from server.engine.causal_research import exclude_risk_warnings
 from server.engine.strategy_rule_language import select_rule_rows, validate_rule
 
 _RULES = {
@@ -121,12 +122,13 @@ def _panel(frame, days, stocks):
         data = np.full(shape, np.nan)
         data[d, j] = frame[key].to_numpy(float)
         panel[key] = data
-    allowed = np.zeros(shape, bool)
-    allowed[d, j] = ~(frame.excluded.astype(bool) | frame.suspended.astype(bool))
+    excluded = np.ones(shape, bool)
+    excluded[d, j] = frame.excluded.astype(bool) | frame.suspended.astype(bool)
+    exclude_risk_warnings(excluded, days, {c: idx for idx, c in enumerate(stocks)})
     c, p, op, h, low, a, v = (panel[k] for k in ("close", "pre_close", "open", "high", "low", "amount", "volume"))
     good = ((c > 0) & (p > 0) & (low > 0) & (op > 0) & (h >= np.maximum(c, op))
             & (low <= np.minimum(c, op)) & (a > 0) & (v > 0))
-    panel["allowed"] = allowed & good
+    panel["allowed"] = ~excluded & good
     panel["can_buy"] = np.array([can_buy(code) for code in stocks], dtype=bool)
     panel["good"] = good
     panel["change"] = np.divide(c, p, out=np.full(shape, np.nan), where=good) - 1
@@ -144,7 +146,7 @@ def _daily_rules(panel, i, stocks, rules, coverage):
     mean = sum(map(float, changes[indices])) / len(indices)
     market = dict(market_breadth_pct=float((changes[indices] > 0).mean() * 100), market_change_pct=mean)
     # Market statistics use the exchange universe. Rank only the account's universe.
-    indices = indices[panel["can_buy"][indices]]
+    indices = indices[panel["can_buy"][indices] & panel["allowed"][i, indices]]
     if not len(indices):
         return {}
     h, low = panel["high"][i], panel["low"][i]

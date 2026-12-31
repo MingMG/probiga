@@ -1,6 +1,8 @@
 """Point-in-time W1..W4 research signals. D closes and next-session auction only."""
 from __future__ import annotations
 
+from bisect import bisect_left
+
 import numpy as np
 import pandas as pd
 
@@ -11,6 +13,8 @@ from server.engine.causal_replay import daily_limits
 # Post-event matching evidence only. Never feed announcements or resumption
 # dates into the stock selector. Intervals end at the resumption auction.
 HALTS = {
+    "300159": [("2025-03-19", "2025-03-20", "2025-03-19/1222835433"),
+               ("2026-06-18", "2026-06-22", "2026-06-18/1225376763")],
     "300214": [("2026-06-29", "2026-07-13", "2026-07-11/1225419844")],
     "002721": [("2025-06-13", "2025-06-16", "2025-06-13/1223860917")],
     "603213": [("2025-08-20", "2025-09-03", "2025-09-03/1224635549")],
@@ -18,6 +22,37 @@ HALTS = {
     "000973": [("2024-11-01", "2024-11-15", "2024-11-15/1221727075")],
     "300137": [("2024-11-11", "2024-11-12", "2024-11-11/1221663468")],
 }
+
+
+# The daily archive can carry a later short name. These are verified exchange
+# status intervals [first effective session, first ordinary session) from the
+# issuers' implementation notices. Do not treat their later ingestion as a
+# historical alert. This mask can only remove eligibility, never restore it.
+_RISK_WARNINGS = (
+    ("002721", "2024-06-12", "2025-06-16"),  # 2024-049 CNINFO 1223860917
+    ("000595", "2025-04-29", "2026-07-02"),  # AN202504261662472495 AN202606301826606293
+    ("000697", "2025-04-21", "2026-05-06"),  # AN202504171658006166 AN202604291821772664
+    ("000972", "2025-04-01", "2026-06-29"),  # AN202503281648749874 AN202606251823862819
+    ("000972", "2026-11-04", None),  # AN202611021831333702
+    ("002047", "2025-04-28", "2026-05-21"),  # AN202504251661837386 AN202605191822454813
+    ("002529", "2025-04-29", "2026-06-15"),  # AN202504271663309618 AN202606111823465521
+    ("002693", "2025-04-30", "2026-05-25"),  # AN202504291664132943 AN202605211822654760
+    ("003032", "2025-04-23", "2026-06-11"),  # AN202504211660111171 AN202606091823399275
+    ("300159", "2025-03-20", "2026-06-22"),  # AN202503181644516718 AN202606171823640031
+    ("300311", "2025-06-24", "2026-08-05"),  # AN202506201694517542 AN202608031827594576
+    ("300561", "2025-04-24", "2026-05-28"),  # AN202504221660671731 AN202605261822889429
+    ("600358", "2025-03-18", "2026-04-20"),  # AN202503141644381420 AN202604161821267703
+    ("600777", "2024-04-30", "2026-06-23"),  # AN202404261631446381 AN202606181823669166
+    ("603268", "2025-04-29", "2026-04-20"),  # AN202504271663302795 AN202604161821271408
+    ("603389", "2025-05-06", "2026-07-01"),  # AN202504291664669171 AN202606291826548626
+)
+
+
+def exclude_risk_warnings(excluded, days, codes):
+    for code, first, normal in _RISK_WARNINGS:
+        if code in codes:
+            stop = bisect_left(days, normal) if normal else len(days)
+            excluded[bisect_left(days, first):stop, codes[code]] = True
 
 
 def _asof_events(events, sessions, codes):
@@ -123,11 +158,7 @@ def build_signals(frame, sessions, sectors, shares, start, last_signal):
     for col in ("exists", "excluded", "suspended"):
         data[col] = np.zeros(shape, dtype=bool)
         data[col][d, s] = True if col == "exists" else frame[col].to_numpy(dtype=bool)
-    # The archive backfilled the current name. ST 金一 continued under the
-    # 2024-049 notice until the 2025-06-16 reopening (CNINFO 1223860917).
-    if "002721" in codes:
-        warning = [("2024-06-12" <= day < "2025-06-16") for day in days]
-        data["excluded"][warning, codes["002721"]] = True
+    exclude_risk_warnings(data["excluded"], days, codes)
     data["unknown_name"] = np.zeros(shape, dtype=bool)
     if "unknown_name" in frame:
         data["unknown_name"][d, s] = frame.unknown_name.to_numpy(dtype=bool)
