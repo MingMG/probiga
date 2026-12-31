@@ -119,9 +119,16 @@ def main() -> int:
     try:
         while True:
             source_at = time.time()
-            asset = trader.query_stock_asset(acc)
-            raw_pos = trader.query_stock_positions(acc)
-            check_broker_account(account_id, asset, raw_pos)
+            try:
+                asset = trader.query_stock_asset(acc)
+                raw_pos = trader.query_stock_positions(acc)
+                check_broker_account(account_id, asset, raw_pos)
+            except Exception as exc:
+                print(f"[ERROR] MiniQMT账户或持仓查询失败（{type(exc).__name__}），本轮未同步、未领取委托")
+                if args.once:
+                    return 3
+                time.sleep(max(3, int(args.interval)))
+                continue
             total_asset = float(getattr(asset, "total_asset", 0.0) or 0.0)
             cash = float(getattr(asset, "cash", 0.0) or 0.0)
             mkt_val = float(getattr(asset, "market_value", 0.0) or 0.0)

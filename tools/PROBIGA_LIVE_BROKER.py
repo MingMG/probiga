@@ -45,6 +45,7 @@ def _load_account_id():
 ACCOUNT_ID = ""
 BRIDGE_INSTANCE = ""
 SOURCE_SHA256 = ""
+_READONLY_THROUGH = 0.0
 
 
 def account_reference(account_id):
@@ -89,7 +90,7 @@ def _mask_account(acc):
 
 def _is_local_armed():
     try:
-        if not os.path.exists(ARM_FLAG_PATH):
+        if not os.path.exists(ARM_FLAG_PATH) or os.path.getmtime(ARM_FLAG_PATH) <= _READONLY_THROUGH:
             return False
         with open(ARM_FLAG_PATH, "r", encoding="utf-8") as f:
             txt = f.read()
@@ -306,7 +307,7 @@ def sync_live_broker(ContextInfo):
 
 
 def init(ContextInfo):
-    global ACCOUNT_ID, BRIDGE_INSTANCE, SOURCE_SHA256
+    global ACCOUNT_ID, BRIDGE_INSTANCE, SOURCE_SHA256, _READONLY_THROUGH
     ACCOUNT_ID = _load_account_id()
     if not ACCOUNT_ID:
         print("[PROBIGA_LIVE_BROKER] account not configured")
@@ -316,7 +317,13 @@ def init(ContextInfo):
     _HANDLED_UIDS.update(_HANDLED_UID_LIST)
     _ORDER_ACKS.clear()
     previous = _read_json(STATE_OUT_PATH)
-    if previous.get("account_ref") == account_reference(ACCOUNT_ID):
+    # A stale file must not turn a running read-only instance into an armed one on reload.
+    same_account = previous.get("account_ref") == account_reference(ACCOUNT_ID)
+    if not same_account or previous.get("bridge_mode") != "LIVE_ARMED":
+        _READONLY_THROUGH = time.time()
+    else:
+        _READONLY_THROUGH = 0.0
+    if same_account:
         for ack in previous.get("order_acks", []):
             if ack.get("bridge_instance") and ack.get("order_uid"):
                 _ORDER_ACKS[ack["order_uid"]] = ack

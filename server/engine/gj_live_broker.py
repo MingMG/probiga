@@ -190,6 +190,12 @@ def evaluate_order_risk_gate(
     return (len(reasons) == 0), reasons
 
 
+def _account_orders(orders, account_ref, day):
+    # Unbound historical submissions cannot safely be attributed to another account.
+    return [o for o in orders if str(o.get("created_at") or "")[:10] == day
+            and (not o.get("account_ref") or o["account_ref"] == account_ref)]
+
+
 def get_live_broker_status(engine) -> dict[str, Any]:
     """Return Guojin QMT switch state, bridge heartbeat, synced real account/positions, and today's order queue."""
     with engine.connect() as conn:
@@ -200,7 +206,7 @@ def get_live_broker_status(engine) -> dict[str, Any]:
 
     now_sh = _now_shanghai()
     today_str = now_sh.strftime("%Y-%m-%d")
-    orders = [o for o in all_orders if str(o.get("created_at") or "").startswith(today_str)]
+    orders = _account_orders(all_orders, snap.get("account_ref"), today_str)
     pending_triggers = [
         t for t in all_triggers
         if str(t.get("trade_date") or "") == today_str and str(t.get("status") or "") == "PENDING_CONFIRM"
@@ -312,8 +318,10 @@ def _order_rejection(conn, ticket, cfg, snap, orders, now):
         return "不在交易日允许报送的时段"
     if ticket.get("price_type") != "LIMIT" or not ticket.get("confirmation_id"):
         return "缺少逐单确认或限价信息"
-    peers = [o for o in orders if o is not ticket and o.get("status") in COUNTED
-             and str(o.get("created_at") or "")[:10] == now.date().isoformat()]
+    peers = [o for o in _account_orders(orders, ticket["account_ref"], now.date().isoformat())
+             if o is not ticket and o.get("status") in COUNTED]
+    # Aggregate frozen cash cannot establish that a particular SUBMITTED order
+    # is already reflected in broker availability. Require its own receipt.
     active = [o for o in peers if o["status"] != "FILLED"]
     _, reasons = evaluate_order_risk_gate(
         live_switch_enabled=True, stock_code=code, side=side, quantity=qty, limit_price=price,
@@ -463,15 +471,18 @@ def sync_from_bigqmt_bridge(
         if (not re.fullmatch(r"[a-f0-9]{64}", account_ref or "")
                 or not re.fullmatch(r"[a-f0-9]{32}", bridge_instance or "") or not account_mask
                 or not 0 <= current - source_at <= HEARTBEAT_STALE_SECONDS
+                or datetime.fromtimestamp(source_at, SHANGHAI).date() != now_dt.date()
                 or source_at < (prev_snap.get("source_at") or 0)
                 or not all(math.isfinite(v) and v >= 0 for v in (total_asset, cash, market_value, frozen_cash))
                 or total_asset <= 0):
             return {"status": "blocked", "message": "桥接身份、快照时间或资产无效，未更新账户",
                     "account_ref": account_ref, "bridge_instance": bridge_instance,
                     "live_switch_enabled": False, "queued_orders": [], "active_uid": ""}
-        peaks = prev_snap.get("account_peaks") or {}
-        if prev_snap.get("account_ref"):
-            peaks[prev_snap["account_ref"]] = prev_snap["peak_asset"]
+        peaks = {}
+        if str(prev_snap.get("synced_at") or "")[:10] == today_str:
+            peaks = prev_snap.get("account_peaks") or {}
+            if prev_snap.get("account_ref"):
+                peaks[prev_snap["account_ref"]] = prev_snap["peak_asset"]
         peak = max(peaks.get(account_ref, 0), total_asset)
         peaks[account_ref] = peak
         dd_pct = round(max(0.0, (1.0 - float(total_asset or 0.0) / peak) * 100.0), 2) if peak > 0 else 0.0
@@ -583,8 +594,8 @@ def sync_from_bigqmt_bridge(
         "account_ref": account_ref,
         "bridge_instance": bridge_instance,
         "active_uid": active_uid,
-        "today_buy_yuan": sum(o["est_amount"] for o in all_orders if o["status"] in COUNTED
-                              and o["side"] == "BUY" and o["created_at"][:10] == today_str),
+        "today_buy_yuan": sum(o["est_amount"] for o in _account_orders(all_orders, account_ref, today_str)
+                              if o["status"] in COUNTED and o["side"] == "BUY"),
         "queued_orders": queued,
     }
 

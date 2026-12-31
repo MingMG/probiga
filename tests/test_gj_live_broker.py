@@ -1,6 +1,7 @@
 """Unit tests for Guojin QMT semi-auto live broker triple-lock risk gate."""
 
 import json
+import sys
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
@@ -148,6 +149,9 @@ def test_dispatch_revalidates_new_snapshot(account, change):
     assert confirm(engine, snapshot, side="SELL" if "positions" in change else "BUY")["accepted"]
     res = broker.sync_from_bigqmt_bridge(engine, **{**snapshot, **change})
     assert not res["queued_orders"]
+    if "account_ref" in change:
+        assert broker.get_live_broker_status(engine)["orders_today"] == []
+        assert not broker.sync_from_bigqmt_bridge(engine, **snapshot)["queued_orders"]
     assert broker.get_live_broker_status(engine)["orders_today"][0]["status"] == "BLOCKED"
 
 
@@ -289,3 +293,73 @@ def test_broker_returned_account_must_match():
 def test_mini_query_failure_is_definitive_non_execution():
     trader = SimpleNamespace(query_stock_asset=lambda _: None, query_stock_positions=lambda _: [])
     assert "未下单" in mini._recheck_order(trader, None, "fixture", {}, {}, 0, "instance", False)
+
+
+def test_peak_is_per_shanghai_day(account):
+    engine, snapshot, clock = account
+    snapshot["total_asset"] = 48000
+    assert broker.sync_from_bigqmt_bridge(engine, **snapshot)["drawdown_pct"] == 4
+    clock[0] += timedelta(days=1)
+    snapshot["source_at"] += 86400
+    result = broker.sync_from_bigqmt_bridge(engine, **snapshot)
+    assert result["peak_asset"] == 48000 and result["drawdown_pct"] == 0
+
+
+def test_submitted_order_is_reserved_only_for_its_account(account):
+    engine, snapshot, _ = account
+    uid = confirm(engine, snapshot, quantity=1500)["order_uid"]
+    broker.sync_from_bigqmt_bridge(engine, **snapshot)
+    identity = {key: snapshot[key] for key in ("account_ref", "bridge_instance")}
+    assert broker.ack_bridge_order(engine, order_uid=uid, status="SUBMITTED", **identity)["updated"]
+    snapshot.update(frozen_cash=15000)
+    assert broker.sync_from_bigqmt_bridge(engine, **snapshot)["today_buy_yuan"] == 15000
+    assert not confirm(engine, snapshot, confirmation_id="d"*32, stock_code="000002", quantity=600)["accepted"]
+    other = dict(snapshot, account_ref="b"*64, bridge_instance="c"*32)
+    assert broker.sync_from_bigqmt_bridge(engine, **other)["today_buy_yuan"] == 0
+    assert broker.get_live_broker_status(engine)["risk_limits"]["today_buy_yuan"] == 0
+    assert confirm(engine, other, confirmation_id="e"*32, quantity=1500)["accepted"]
+
+
+@pytest.mark.parametrize("once", [False, True])
+def test_mini_empty_query_skips_poll_without_claim(monkeypatch, once):
+    assets = iter([None, SimpleNamespace(account_id="fixture", total_asset=5000)])
+    synced, waits = [], []
+
+    def wait(seconds):
+        waits.append(seconds)
+        if len(waits) == 2:
+            raise KeyboardInterrupt
+
+    trader = SimpleNamespace(start=lambda: None, stop=lambda: None, connect=lambda: 0, subscribe=lambda _: 0,
+                             query_stock_asset=lambda _: next(assets), query_stock_positions=lambda _: [])
+    monkeypatch.setitem(sys.modules, "xtquant", SimpleNamespace(xtconstant=None))
+    monkeypatch.setitem(sys.modules, "xtquant.xttrader", SimpleNamespace(XtQuantTrader=lambda *_: trader))
+    monkeypatch.setitem(sys.modules, "xtquant.xttype", SimpleNamespace(StockAccount=lambda *_: None))
+    monkeypatch.setattr(sys, "argv", ["fixture"] + (["--once"] if once else []))
+    monkeypatch.setattr(mini, "_load_env", lambda: {"DATABASE_URL": "fixture", "GJ_QMT_ACCOUNT_ID": "fixture"})
+    monkeypatch.setattr(mini, "create_engine", lambda *args, **kwargs: None)
+    monkeypatch.setattr(mini, "time", SimpleNamespace(time=lambda: 1, sleep=wait))
+    monkeypatch.setattr(mini, "sync_from_bigqmt_bridge",
+                        lambda _, **state: synced.append(state["total_asset"]) or {"queued_orders": []})
+    assert mini.main() == (3 if once else 0)
+    assert synced == ([] if once else [5000])
+    assert waits == ([] if once else [10, 10])
+
+
+def test_readonly_reload_cannot_rearm_from_old_marker(tmp_path, monkeypatch):
+    import os
+    flag = tmp_path / "ARM_LIVE.flag"
+    flag.write_text("ARM_LIVE=1", encoding="utf8")
+    os.utime(flag, (1000, 1000))
+    for key, value in dict(
+        ARM_FLAG_PATH=str(flag), _READONLY_THROUGH=0, _load_account_id=lambda: "fixture",
+        _load_handled_uids=lambda: [], _read_json=lambda _: {"bridge_mode": "READONLY_SYNC"},
+        sync_live_broker=lambda _: None, _ORDER_ACKS={}, _HANDLED_UIDS=set(), _HANDLED_UID_LIST=[],
+        ACCOUNT_ID="", SOURCE_SHA256="", BRIDGE_INSTANCE="", IPC_DIR=str(tmp_path),
+        time=SimpleNamespace(time=lambda: 2000),
+    ).items():
+        monkeypatch.setattr(qmt, key, value)
+    qmt.init(SimpleNamespace(set_account=lambda _: None, run_time=lambda *a: None))
+    assert not qmt._is_local_armed()
+    os.utime(flag, (2001, 2001))
+    assert qmt._is_local_armed()
