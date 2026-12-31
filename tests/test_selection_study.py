@@ -58,7 +58,7 @@ def test_pullback_controls_do_not_change_rank_or_use_future_bars():
     assert names(False) == original & IDEAS.keys()
     assert original >= {"CG_TRAIL","CG_SMOOTH","CG_FAST","CG_BRAKE","CG_STOP","CG_GAP"}
     assert not {"CG_COLD","CG_EDGE","CG_LOW","CG_TILT"} & original
-    sized = {"CG_TILT","GW_BODY","GW_REL","GW_REL40","GW_REL60","GW_MILD","GW_MA","GW_VOL",
+    sized = {"SM_TILT","CG_TILT","GW_BODY","GW_REL","GW_REL40","GW_REL60","GW_MILD","GW_MA","GW_VOL",
              "GW_RANK","GW_SELECT","GW_CONFIRM","GW_CLOSE","GW_VWAP","GW_TAKE"}
     sized.update({"PB_FIRST", "PB_GAP", "PB_TREND", "PB_STABLE", "PB_LIQ", "PB_SPACE",
                   "PB_TIME", "PB_COST", "PB_LOCK", "PB_BRAKE", "PB_CAP", "PB_HALF"})
@@ -74,6 +74,7 @@ def test_pullback_controls_do_not_change_rank_or_use_future_bars():
     assert "CG_EXTREME" in names(ratio=.25)
     data["open"][-1] = 10.98
     assert names(ratio=.25) >= {"CG_EDGE_LOW","CG_LOW"}
+    assert "SM_LOW" in names() and "SM_LOW" not in original
     assert "GW_BODY" not in names(ratio=.25)
     data["open"][-1] = 10.99
     assert "GW_BODY" in names(ratio=.25)
@@ -137,6 +138,43 @@ def test_pullback_first_rank_and_signal_spacing_do_not_depend_on_fills():
     assert selected("CG_TILT") == [(days[64],"600002"), (days[68],A), (days[70],A)]
     assert selected("PB_FIRST") == [(days[68],A), (days[70],A)]
     assert selected("PB_SPACE") == [(days[64],"600002"), (days[70],A)]
+    assert selected("SM_FIRST") == selected("PB_FIRST")
+    assert selected("SM_SPACE") == selected("PB_SPACE")
+    for n in ("SM_15","SM_TILT","SM_UNCAP","SM_LONG","SM_CONFIRM","SM_BRAKE","SM_WEAK","SM_TRAIL"):
+        assert selected(n) == selected("CG_SMOOTH")
+
+
+def test_smooth_rank_and_market_filter_use_only_signal_close():
+    daily, days = example()
+    daily.codes = {A:0, "600002":1, "688001":2}
+    d = daily.data
+    for k, v in d.items():
+        d[k] = np.repeat(v, 3, axis=1)
+    c = np.r_[np.linspace(8.5, 10.4, 44), np.linspace(10.4, 11.2, 16),
+              11.24, 11.25, 10.96, 11., 11.]
+    d["close"][:] = c[:,None]
+    d["close"][-21:-1,1] = np.linspace(13.,10.,20)
+    d["pre_close"][1:] = d["close"][:-1]
+    d["open"][:] = d["close"]-.02
+    d["high"][:], d["low"][:] = d["close"]+.04,d["close"]-.06
+    d["amount"][-2] = 1.2e8
+    def selected():
+        picks,_ = choose(daily,days,days[-1],days[-2],opening_filter=True)
+        return {p["weapon"]:p["score"] for p in picks if p["weapon"].startswith("SM_")}
+    first = selected()
+    assert "SM_MARKET" not in first and "SM_FLOOR" in first
+    w = c[-22:-1]
+    assert first["SM_DD"] == pytest.approx(10.96/11.25-1)
+    ranges = np.maximum(w[1:]+.04,w[:-1]) - np.minimum(w[1:]-.06,w[:-1])
+    assert first["SM_RANGE"] == pytest.approx((w[-1]-w[0])/ranges.sum())
+    assert first["SM_15"] == pytest.approx((w[-1]-w[0])/abs(np.diff(w)).sum())
+    d["high"][-1],d["low"][-1],d["close"][-1],d["amount"][-1] = 99.,1.,5.,0.
+    assert selected() == first
+    d["excluded"][-1,1] = True
+    assert "SM_MARKET" not in selected()
+    d["regular_history"][-2,1] = False
+    d["low"][-2,0] = d["low"][-3,0]-.01
+    assert "SM_MARKET" in selected() and "SM_FLOOR" not in selected()
 
 
 def test_relative_open_uses_eligible_auction_only_and_respects_strict_gap():
