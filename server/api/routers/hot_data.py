@@ -2457,8 +2457,14 @@ def concept_stocks(concept_code: str = Query(), trade_date: str = Query(default_
         else:
             members = _read_sql("""
                 SELECT /*+ MAX_EXECUTION_TIME(4000) */ stock_code, MAX(short_name) AS short_name
-                FROM si_concept_constituent_ths
-                WHERE query_type IN ('index_code','concept_code','industry_code') AND query_key=:code
+                FROM si_concept_constituent_ths m
+                WHERE m.query_key=:code AND (
+                    m.query_type='industry_code'
+                    OR (m.query_type='index_code' AND EXISTS (
+                        SELECT 1 FROM si_concept_code_ths c WHERE c.index_code=:code))
+                    OR (m.query_type='concept_code' AND EXISTS (
+                        SELECT 1 FROM si_concept_code_ths c WHERE c.concept_code=:code))
+                )
                 GROUP BY stock_code LIMIT 7001
             """, params)
         if len(members) > 7000:

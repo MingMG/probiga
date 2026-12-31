@@ -1137,10 +1137,11 @@ def compute_hotspot_cluster_radar(
         with engine.connect() as conn:
             cmap = pd.read_sql(
                 text(
-                    "SELECT DISTINCT m.stock_code, COALESCE(c1.name, c2.name, m.query_key) AS concept_name "
+                    "SELECT DISTINCT m.stock_code, c.name AS concept_name "
                     "FROM si_concept_constituent_ths m "
-                    "LEFT JOIN si_concept_code_ths c1 ON c1.index_code = m.query_key "
-                    "LEFT JOIN si_concept_code_ths c2 ON c2.concept_code = m.query_key"
+                    "JOIN (SELECT 'index_code' AS kind, index_code AS code, name FROM si_concept_code_ths "
+                    "UNION ALL SELECT 'concept_code', concept_code, name FROM si_concept_code_ths) c "
+                    "ON c.kind = m.query_type AND c.code = m.query_key"
                 ),
                 conn,
             )
