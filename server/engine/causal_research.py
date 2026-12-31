@@ -50,7 +50,18 @@ class Daily:
         result = {k: float(data[k][i, j]) for k in ("open", "pre_close", "close", "high", "low",
                                                       "amount", "volume") if k in data}
         result["suspended"] = bool(data["suspended"][i, j])
-        result.update(daily_limits(code, "ST" if data["excluded"][i, j] else "", day, result["pre_close"]))
+        excluded = bool(data["excluded"][i, j])
+        # SSE/SZSE 2026 trading rules, effective 6 July. Regular main-board
+        # stocks and risk-warning stocks now have the same 10% band. For an
+        # existing position, an absent name alone need not prevent an exit.
+        # Never use this rule to qualify a new entry or infer a stock name.
+        if (excluded and data["unknown_name"][i, j] and day >= "2026-07-06"
+                and code.startswith(("00","60")) and i >= 6
+                and data["regular_history"][i-6:i, j].all()
+                and abs(result["pre_close"] - data["close"][i-1, j]) < .005):
+            excluded = False
+            result["limit_basis"] = "SSE_SZSE_20260706_MAIN_CONTINUOUS"
+        result.update(daily_limits(code, "ST" if excluded else "", day, result["pre_close"]))
         return result
 
     __getitem__ = get
@@ -80,6 +91,9 @@ def build_signals(frame, sessions, sectors, shares, start, last_signal):
     for col in ("exists", "excluded", "suspended"):
         data[col] = np.zeros(shape, dtype=bool)
         data[col][d, s] = True if col == "exists" else frame[col].to_numpy(dtype=bool)
+    data["unknown_name"] = np.zeros(shape, dtype=bool)
+    if "unknown_name" in frame:
+        data["unknown_name"][d, s] = frame.unknown_name.to_numpy(dtype=bool)
     daily = Daily(data, days, codes)
     industry_events = _asof_events(sectors, days, codes)
     share_events = _asof_events(shares, days, codes)
@@ -96,6 +110,7 @@ def build_signals(frame, sessions, sectors, shares, start, last_signal):
               & (hi >= np.maximum(close, op)) & (lo <= np.minimum(close, op)) & (lo > 0)
               & ~data["suspended"])
     valid = ~data["excluded"] & prices
+    data["regular_history"] = valid
     # A new listing must have five prior sessions before using normal price limits.
     regular = valid & (valid.cumsum(axis=0) > 5)
     zt = regular & (np.rint(close * 100) == np.floor(pre * (1 + band) * 100 + .5000001))

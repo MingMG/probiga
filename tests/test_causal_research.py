@@ -110,6 +110,26 @@ def test_unknown_name_blocks_auction_without_erasing_older_prices():
     assert counts() == (0, 0)
 
 
+@pytest.mark.parametrize("end,history,allowed", [
+    ("2026-07-03", True, False), ("2026-07-06", True, True),
+    ("2026-10-22", False, False), ("2026-10-22", True, True),
+])
+def test_missing_name_only_resolves_existing_mainboard_exit_after_rule_change(end, history, allowed):
+    frame, old, empty = inputs()
+    dates = pd.bdate_range(end=end, periods=len(old)).strftime("%Y-%m-%d").tolist()
+    frame["trade_date"] = frame.trade_date.map(dict(zip(old,dates)))
+    frame["unknown_name"] = frame.trade_date == end
+    frame.loc[frame.unknown_name,"excluded"] = True
+    if not history:
+        frame.loc[frame.trade_date == dates[-4],"suspended"] = True
+    signals, daily, coverage = build_signals(frame, dates, empty, empty, end, dates[-2])
+    assert not signals and coverage[-1]["auction"] == 0
+    bar = daily[("000001", end)]
+    assert bar["limit_down"] == (9.81 if allowed else None)
+    assert bar["limit_up"] == (11.99 if allowed else None)
+    assert ("limit_basis" in bar) == allowed
+
+
 def test_archive_cannot_override_conflicting_minutes(monkeypatch):
     day, code = "2026-11-30", "002144"
     def row(t, px):
