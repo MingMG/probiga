@@ -64,6 +64,9 @@ def test_local_agy_cli_copilot_invocation_and_fallback(monkeypatch):
 
 
 def test_challenger_arena_parallel_entries_t2_vs_intraday_and_self_review(monkeypatch):
+    from datetime import datetime as _dt
+    from tests.test_unified_paper_causality import seed_paper_minutes
+
     eng = _mem_db()
     with eng.begin() as conn:
         for i in range(6):
@@ -79,7 +82,13 @@ def test_challenger_arena_parallel_entries_t2_vs_intraday_and_self_review(monkey
     # Yesterday (2026-12-28) main pool was empty -> today 12-29 rallies +5% -> slap-face must log missed opportunity!
     _kv_write(eng, ACTION_POOL_KEY, {"schema": POOL_SCHEMA, "by_date": {"2026-12-28": {"status": "READY", "trade_date": "2026-12-28", "flat_items": []}}}, updated_by="test")
 
-    # 1. Auction entry opens Challenger A (fast T+2, MAX_PER_INDUSTRY=2 caps 3rd 计算机 stock)
+    seed_paper_minutes(eng, {
+        **{(sc, "2026-12-28"): (10, [10.01, 10]) for sc in ("600100", "600102")},
+        **{(sc, "2026-12-29"): (10, [10.1] * 45 + [10.21, 10.50]) for sc in ("600100", "600101", "600102")},
+        **{(sc, "2026-12-30"): (10.5, [10.52, 11.3]) for sc in ("600100", "600101", "600102")},
+        ("600100", "2026-12-31"): (11.3, [11.35]),
+    })
+    # 1. Auction entries reserve but never fill at a known opening price.
     #    + Challenger C (steady defense: rejects missing vol20 and high vol20=5.2, accepts only vol20=2.5!)
     pool_auc = {
         "flat_items": [
@@ -88,17 +97,19 @@ def test_challenger_arena_parallel_entries_t2_vs_intraday_and_self_review(monkey
             {"stock_code": "600103", "stock_name": "算力3缺波动", "industry": "计算机", "auction_status": "EXECUTABLE", "auction_open": 10.0},
         ]
     }
-    arena_evolution.sync_arena_challengers(
+    pending = arena_evolution.sync_arena_challengers(
         eng,
         mode="auction",
-        trade_date="2026-12-28",
+        trade_date="2026-12-25",
         execution_date="2026-12-28",
+        now_cn=_dt(2026, 12, 28, 9, 26, 20),
         action_pool=pool_auc,
         market_truth={"market_trend_20d": {"above_ma20": True}},
     )
+    first = {r["key"]: r for r in pending["rows"]}["challenger_fast_t2"]
+    assert len(first["pending_orders"]) == 2 and not first["open_count"] and first["cash"] == 100000
 
     # 2a. After-hours (18:08) intraday pulse MUST BE BLOCKED (zero look-ahead after 14:45!)
-    from datetime import datetime as _dt
     lb_after = arena_evolution.sync_arena_challengers(
         eng,
         mode="intraday",
@@ -131,28 +142,90 @@ def test_challenger_arena_parallel_entries_t2_vs_intraday_and_self_review(monkey
         now_cn=_dt(2026, 12, 29, 10, 15, 0),
     )
 
-    # 3. Day 2 review (2026-12-29): Challenger A exited 2 stocks capped by MAX_PER_INDUSTRY=2; Challenger C held ONLY 600100 (vol20=2.5)!
-    lb = arena_evolution.sync_arena_challengers(eng, mode="review", trade_date="2026-12-29")
+    # 3. The second close only sets a pending exit. It cannot sell at that same close.
+    lb = arena_evolution.sync_arena_challengers(eng, mode="review", trade_date="2026-12-29",
+                                                now_cn=_dt(2026, 12, 29, 18, 15))
     by_k = {r["key"]: r for r in lb["rows"]}
-    assert by_k["challenger_fast_t2"]["closed_count"] == 2
-    assert by_k["challenger_fast_t2"]["recent_closed"][0]["exit_reason"] == "T2_FAST_EXIT"
+    fast = by_k["challenger_fast_t2"]
+    assert fast["closed_count"] == 0 and fast["pending_exits"] == 2
+    assert fast["open_positions"][0]["entry_price"] == 10.01
     assert by_k["challenger_steady_defense"]["open_count"] == 1
     assert by_k["challenger_steady_defense"]["open_positions"][0]["stock_code"] == "600100"
-    assert by_k["challenger_intraday_rev"]["open_count"] == 1
+    rev = by_k["challenger_intraday_rev"]["open_positions"][0]
+    assert rev["entry_at"] == "2026-12-29 10:16:00" and rev["entry_price"] == 10.21
 
-    # 4. Day 3 (2026-12-30): 600100 rallies to 11.30 (+7.6% after Challenger A's exit at 10.50) -> sold_too_early detects it!
+    lb = arena_evolution.sync_arena_challengers(eng, mode="review", trade_date="2026-12-30",
+                                                now_cn=_dt(2026, 12, 30, 18, 15))
+    fast = {r["key"]: r for r in lb["rows"]}["challenger_fast_t2"]
+    assert fast["closed_count"] == 2
+    trade = fast["recent_closed"][0]
+    assert trade["exit_reason"] == "T2_FAST_EXIT" and trade["exit_price"] == 10.52
+    assert trade["exit_signal_at"] == "2026-12-29 15:00:00" and trade["exit_at"] == "2026-12-30 09:31:00"
+    assert fast["cash"] == round(100000 + sum(t["pnl_yuan"] for t in fast["recent_closed"]), 2)
+
+    # 4. The following session's close is for attribution only.
     monkeypatch.setattr(
         ai_copilot,
         "generate_local_llm_text",
         lambda prompt, **kw: ("【今日打脸复盘】检测踏空与卖飞。\n【暗病与数据体检】111号任务失败。\n【擂台对比观察】挑战者B捕捉盘中反转。\n【下一轮进化动作】继续跟踪。", "antigravity", "Gemini Hydrogen (Low)"),
     )
-    sr = arena_evolution.run_daily_self_review(eng, trade_date="2026-12-30", allow_llm=True, force=True)
+    sr = arena_evolution.run_daily_self_review(eng, trade_date="2026-12-31", allow_llm=True, force=True)
     assert sr["ai_source"] == "antigravity"
     assert any(x["stock_code"] == "600100" and x["missed_gain_pct"] >= 6.0 for x in sr["sold_too_early"])
 
     sr29 = arena_evolution.run_daily_self_review(eng, trade_date="2026-12-29", allow_llm=True, force=True)
     assert sr29["missed_opportunities"]  # Caught 12-28 empty -> 12-29 +5% rally!
     assert any("111" in d["area"] for d in sr29["health_defects"])
+
+
+def test_arena_hard_stop_persists_across_t1_and_locked_down_session():
+    from datetime import datetime
+    from tests.test_unified_paper_causality import seed_paper_minutes
+
+    eng = _mem_db()
+    seed_paper_minutes(eng, {
+        ("600100", "2026-12-28"): (10, [10, 9.3, 10]),
+        ("600100", "2026-12-29"): (10, [9]),
+        ("600100", "2026-12-30"): (9, [8.1, 8.2, 9]),
+    })
+    pool = {"flat_items": [{"stock_code": "600100", "auction_status": "EXECUTABLE", "auction_open": 10}]}
+    arena_evolution.sync_arena_challengers(
+        eng, mode="auction", trade_date="2026-12-25", execution_date="2026-12-28", action_pool=pool,
+        now_cn=datetime(2026, 12, 28, 9, 26, 30))
+
+    def review(day):
+        board = arena_evolution.sync_arena_challengers(
+            eng, mode="review", trade_date=f"2026-12-{day}", now_cn=datetime(2026, 12, day, 18))
+        return next(r for r in board["rows"] if r["key"] == "challenger_fast_t2")
+
+    assert review(28)["pending_exits"] == 1
+    locked = review(29)
+    assert locked["closed_count"] == 0 and locked["open_positions"][0]["pending_exit"]["last_reason"] == "LIMIT_DOWN"
+    closed = review(30)["recent_closed"][0]
+    assert closed["exit_signal_at"] == "2026-12-28 09:32:00"
+    assert closed["exit_at"] == "2026-12-30 09:32:00" and closed["exit_price"] == 8.2
+
+
+def test_arena_legacy_position_keeps_cash_and_original_snapshot_separate():
+    from datetime import datetime
+    from tests.test_unified_paper_causality import seed_paper_minutes
+
+    eng = _mem_db()
+    seed_paper_minutes(eng, {("600100", "2026-12-29"): (10, [10.1])})
+    key = "challenger_fast_t2"
+    previous = {
+        "initial_capital": 100000, "cash": 0, "closed_trades": [{"exit_price": 2}],
+        "last_trade_date": "2026-12-28", "last_review_date": "2026-12-28",
+        "open_positions": [{"stock_code": "600100", "entry_date": "2026-12-28", "shares": 8000,
+                            "entry_price": 9.8, "latest_price": 10, "hard_stop": 9, "cost_amount": 78458.8}],
+    }
+    _kv_write(eng, arena_evolution.KEY_ARENA_LEDGER, {"books": {key: previous}}, updated_by="test")
+    arena_evolution.sync_arena_challengers(
+        eng, mode="review", trade_date="2026-12-29", now_cn=datetime(2026, 12, 29, 18))
+    state = arena_evolution._kv_read(eng, arena_evolution.KEY_ARENA_LEDGER)["books"][key]
+    assert state["legacy_snapshot"] == previous
+    assert state["initial_capital"] == 80000 and state["cash"] == 0
+    assert not state["closed_trades"] and state["open_positions"][0]["inherited"]
 
 
 def test_windows_primary_scheduler_default_poll_seconds_is_60():
@@ -503,7 +576,7 @@ def test_p0_3_challenger_b_uses_diverged_from_plan_and_blocks_no_live_fills(monk
     saved = ae._kv_read(eng, ae.KEY_ARENA_LEDGER)
     assert saved["books"]["challenger_intraday_rev"]["open_positions"] == []
 
-    # 2. Valid WATCH_READY live candidate under diverged_from_plan=True DOES fill during live trading hours
+    # 2. A valid pulse queues an order. Only the subsequent minute can fill.
     pulse_ready = {
         **pulse_no_live,
         "watch_candidates": [
@@ -520,8 +593,22 @@ def test_p0_3_challenger_b_uses_diverged_from_plan_and_blocks_no_live_fills(monk
         now_cn=live_morning,
     )
     saved2 = ae._kv_read(eng, ae.KEY_ARENA_LEDGER)
-    assert len(saved2["books"]["challenger_intraday_rev"]["open_positions"]) == 1
-    assert saved2["books"]["challenger_intraday_rev"]["open_positions"][0]["stock_code"] == "600152"
+    book = saved2["books"]["challenger_intraday_rev"]
+    assert not book["open_positions"] and book["pending_orders"][0]["stock_code"] == "600152"
+    from tests.test_unified_paper_causality import seed_paper_minutes
+
+    seed_paper_minutes(eng, {("600152", "2026-12-29"): (7.02, [7.01] * 45 + [7.18, 7.20])})
+    with eng.begin() as conn:
+        conn.exec_driver_sql("UPDATE sm_stock_minute SET quality_status='BAD' WHERE trade_time LIKE '%10:16:00'")
+    def settle():
+        board = ae.sync_arena_challengers(eng, mode="review", trade_date="2026-12-29", now_cn=_dt(2026, 12, 29, 18))
+        return next(r for r in board["rows"] if r["key"] == "challenger_intraday_rev")
+    blocked = settle()
+    assert blocked["review_status"] == "BLOCKED" and blocked["pending_orders"] == book["pending_orders"]
+    with eng.begin() as conn:
+        conn.exec_driver_sql("UPDATE sm_stock_minute SET quality_status='VERIFIED'")
+    result = settle()
+    assert result["open_positions"][0]["entry_price"] == 7.18 and result == settle()
 
 
 def test_p0_4_arena_leaderboard_reads_champion_closed_trades_count(monkeypatch):

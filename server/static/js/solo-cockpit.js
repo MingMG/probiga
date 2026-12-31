@@ -640,18 +640,26 @@
         // Unified Main Paper Ledger (Adaptive-v2 with Dynamic MA5 Exit)
         var uplOpen = upl.open_positions || [];
         var uplClosed = upl.recent_closed_trades || [];
+        var pending = upl.pending_orders || [];
+        var blocked = upl.review_status === 'BLOCKED';
+        var paperStatus = blocked ? '待补齐 ' + upl.blocked_date + ' 行情' :
+            (pending.length ? pending.length + ' 笔待核成交' : (upl.review_status === 'COMPLETE' ? '已核至 ' + upl.last_trade_date : '等待复核'));
         html += '<section style="' + cardStyle + ';border-left:4px solid #0f766e">' +
             '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">' +
-            '<div><div style="font-size:11px;color:#0f766e;font-weight:700">🧪 唯一主模拟盘（Plan B 5万纯股最多2只 · 09:26 竞价确认建仓 · S4主力≤50%[-5%止损/+7.5%半仓提保本/MA5→MA10] + 驯化强龙头补1槽≤30%/弱12%[+4.5%快盈/T+3清]）</div>' +
-            '<h3 style="margin:2px 0 0;font-size:16px">模拟净值 <b>' + fmtNum(upl.nav || 1, 4) + '</b>（累计 ' + fmtPct(upl.cum_return_pct || 0) + '）· 最大回撤 ' + fmtNum(upl.max_drawdown_pct || 0, 2) + '% · 胜率 ' + (upl.win_rate_pct != null ? esc(upl.win_rate_pct) + '%' : '累积中') +
+            '<div><div style="font-size:11px;color:#0f766e;font-weight:700">主模拟盘 · Plan B 5万纯股最多2只 · ' + esc(upl.entry_timing_rule || '竞价登记模拟委托，成交按后续分钟行情复核。') + '</div>' +
+            '<h3 style="margin:2px 0 0;font-size:16px">' + (blocked || pending.length ? '上次核算净值' : '模拟净值') + ' <b>' + fmtNum(upl.nav, 4) + '</b>（累计 ' + fmtPct(upl.cum_return_pct) + '）· 收盘最大回撤 ' + fmtNum(upl.max_drawdown_pct, 2) + '% · 胜率 ' + (upl.win_rate_pct != null ? esc(upl.win_rate_pct) + '%' : '累积中') +
+            (upl.intraday_max_drawdown_pct != null ? ' · 分钟最大回撤 ' + fmtNum(upl.intraday_max_drawdown_pct, 2) + '%' : '') +
             (upl.verified_validation_target_days ? ' · 验证 ' + esc(upl.verified_validation_days || 0) + '/' + esc(upl.verified_validation_target_days) + '天' : '') + '</h3></div>' +
-            '<div>' + badge('SIMULATION_ONLY · ' + (upl.active ? ('盯市至 ' + esc(upl.last_trade_date)) : '待09:26建仓'), upl.active ? 'safe' : 'neutral') + '</div></div>' +
+            '<div>' + badge('SIMULATION_ONLY · ' + paperStatus, blocked ? 'warning' : 'neutral') + '</div></div>' +
+            (pending.length ? '<div>待核委托 · ' + pending.map(function (o) { return esc(o.signal_at + ' ' + o.stock_code + ' × ' + o.shares); }).join(' · ') + '</div>' : '') +
+            (blocked ? '<div>该日账目未结算，待核行情 · ' + esc((upl.missing_quotes || []).join('、')) + '</div>' : '') +
             (uplOpen.length ? '<div style="overflow-x:auto;margin-bottom:8px"><table style="width:100%;border-collapse:collapse"><thead><tr>' +
                 '<th style="' + thStyle + '">建仓日</th><th style="' + thStyle + '">轨道</th><th style="' + thStyle + '">标的</th><th style="' + thStyle + '">买入 / 现价</th><th style="' + thStyle + '">浮盈</th><th style="' + thStyle + '">硬止损 / 动态诊断</th><th style="' + thStyle + '">仓位</th>' +
                 '</tr></thead><tbody>' +
                 uplOpen.map(function (p) {
                     return '<tr><td style="' + tdStyle + '">' + esc(p.entry_date) + '</td><td style="' + tdStyle + '">' + esc(p.strategy_label || p.lane_name || '主仓') + '</td><td style="' + tdStyle + '">' + stockLink(p.stock_code, p.stock_name) + '</td><td style="' + tdStyle + '">' + fmtNum(p.entry_price) + ' / ' + fmtNum(p.latest_price) + '</td><td style="' + tdStyle + '">' + fmtPct(p.unrealized_pnl_pct) + '</td><td style="' + tdStyle + '">' + fmtNum(p.hard_stop) + ' · <span style="color:#475569;font-size:11.5px">' + esc(p.last_diagnosis || '动态跟踪') + '</span></td><td style="' + tdStyle + '">' + fmtNum(p.weight_pct, 1) + '%</td></tr>';
-                }).join('') + '</tbody></table></div>' : '<div style="font-size:12px;color:#475569;margin-bottom:6px">当前模拟空仓等待（次日 09:26 竞价确认后自动建仓，18:15 盘后按动态结构规则盯市/平仓）。</div>') +
+                }).join('') + '</tbody></table></div>' : '<div style="font-size:12px;color:#475569;margin-bottom:6px">暂无已确认的模拟持仓。收盘触发的退出指令等待下一可交易时点。</div>') +
+            ((upl.unfilled_orders || []).length ? '<div>近期未成交 · ' + upl.unfilled_orders.slice(0, 4).map(function (o) { return esc(o.attempt_at + ' ' + o.stock_code + ' ' + o.reason); }).join(' · ') + '</div>' : '') +
             (uplClosed.length ? '<div style="font-size:11.5px;color:#475569">最近平仓：' + uplClosed.slice(0, 4).map(function (c) { return esc(c.stock_code + ' ' + c.stock_name) + '(' + esc(c.exit_reason) + ' ' + fmtPct(c.net_ret_pct) + ')'; }).join(' · ') + '</div>' : '') +
             '</section>';
 
@@ -674,10 +682,10 @@
                     arenaRows.map(function (r) {
                         var bg = r.is_champion ? 'background:#f5f3ff;' : '';
                         return '<tr style="' + bg + '"><td style="' + tdStyle + '"><b>' + esc(r.name) + '</b><div style="font-size:11px;color:#64748b">' + esc(r.role || '') + '</div></td>' +
-                            '<td style="' + tdStyle + '"><b>' + fmtNum(r.nav, 4) + '</b> (' + fmtPct(r.cum_return_pct) + ')</td>' +
+                            '<td style="' + tdStyle + '"><b>' + fmtNum(r.nav, 4) + '</b> (' + fmtPct(r.cum_return_pct) + ')<br>本期基数 ' + fmtNum(r.initial_capital) + ' 元</td>' +
                             '<td style="' + tdStyle + ';color:#b91c1c">' + fmtNum(r.max_drawdown_pct, 2) + '%</td>' +
-                            '<td style="' + tdStyle + '">' + esc(r.open_count || 0) + ' / ' + esc(r.closed_count || 0) + ' 笔</td>' +
-                            '<td style="' + tdStyle + '">' + (r.is_champion ? '<span style="color:#64748b">基准</span>' : fmtPct(r.vs_champion_pct || 0)) + '</td>' +
+                            '<td style="' + tdStyle + '">' + esc(r.open_count || 0) + ' / ' + esc(r.closed_count || 0) + ' 笔' + ((r.pending_orders || []).length ? '<br>待核买单 ' + r.pending_orders.length : '') + (r.pending_exits ? '<br>待卖 ' + esc(r.pending_exits) : '') + '</td>' +
+                            '<td style="' + tdStyle + '">' + (r.is_champion ? '<span style="color:#64748b">基准</span>' : fmtPct(r.vs_champion_pct)) + '</td>' +
                             '<td style="' + tdStyle + '">' + badge(r.arena_badge || '打擂中', r.arena_status === 'PROMOTION_CANDIDATE' ? 'safe' : (r.arena_status === 'RETIRE_CANDIDATE' ? 'danger' : 'neutral')) + '</td></tr>';
                     }).join('') + '</tbody></table></div>' : '') +
                 '<div style="background:#fff;border:1px solid #e9d5ff;border-radius:10px;padding:10px 12px">' +

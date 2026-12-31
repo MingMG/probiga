@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from tests.test_unified_paper_causality import seed_paper_minutes
+
 from unittest.mock import patch
 
 from server.common.battle_chain_delivery import _build_playbook_scenarios
@@ -357,6 +359,10 @@ def test_paper_ledger_washout_hold_vs_heavy_vol_dump_and_trailing_lock():
             {"k": KEY_UNIFIED_PAPER_LEDGER, "v": json.dumps(init_state, ensure_ascii=False)},
         )
 
+    seed_paper_minutes(eng, {
+        ("600001", td): (10.25, [10.2, 10.1]), ("600002", td): (10, [10, 9.58]),
+        ("600003", td): (10, [10.2, 11, 10.9]),
+    })
     res = sync_unified_paper_ledger(
         eng,
         market_truth={"trade_date": td, "no_trade_gate": {"no_trade": False}, "metrics": {"return_median_pct": 0.2}},
@@ -369,7 +375,8 @@ def test_paper_ledger_washout_hold_vs_heavy_vol_dump_and_trailing_lock():
     assert "600001" in open_by_c, "Shrink-volume washout above MA20 must NOT be shaken out"
     assert "缩量洗盘" in open_by_c["600001"]["last_diagnosis"]
     assert open_by_c["600001"]["stop_price"] == open_by_c["600001"]["hard_stop"] == 9.4
-    assert "600002" in closed_by_c and closed_by_c["600002"]["exit_reason"] == "HEAVY_VOL_DUMP"
+    assert not closed_by_c
+    assert open_by_c["600002"]["pending_exit"]["reason"] == "HEAVY_VOL_DUMP"
     assert "600003" in open_by_c and open_by_c["600003"]["hard_stop"] >= 10.1 and open_by_c["600003"]["stop_price"] >= 10.1
 
 

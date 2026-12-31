@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+from tests.test_unified_paper_causality import freeze_paper, review, seed_paper_minutes
+
 from datetime import datetime
 from pathlib import Path
 
@@ -240,14 +242,18 @@ def test_unified_paper_ledger_0926_auction_only_and_cockpit_separation():
     after_review = sync_unified_paper_ledger(eng, market_truth=truth, action_pool=pool, effective_caps=caps, mode="review")
     assert after_review["open_positions_count"] == 0
 
-    # 09:26 auction window opens both EXECUTABLE targets at auction_open and skips INVALIDATED
-    after_auc = sync_unified_paper_ledger(eng, market_truth=truth, action_pool=pool, effective_caps=caps, mode="auction")
-    assert after_auc["open_positions_count"] == 2
-    by_code = {p["stock_code"]: p for p in after_auc["open_positions"]}
+    # Freeze both EXECUTABLE targets and skip INVALIDATED. Only review can settle at a later minute.
+    seed_paper_minutes(eng, {
+        ("002555", "2026-12-24"): (11, [11.28]), ("600501", "2026-12-24"): (20.3, [20.15]),
+    })
+    after_auc = freeze_paper(eng, market_truth=truth, action_pool=pool, effective_caps=caps, mode="auction")
+    assert not after_auc["open_positions"] and len(after_auc["pending_orders"]) == 2
+    after_fill = review(eng, "2026-12-24")
+    by_code = {p["stock_code"]: p for p in after_fill["open_positions"]}
     assert set(by_code.keys()) == {"002555", "600501"}
-    assert by_code["002555"]["entry_price"] == 11.25 and by_code["002555"]["entry_date"] == "2026-12-24"
+    assert by_code["002555"]["entry_price"] == 11.28 and by_code["002555"]["entry_date"] == "2026-12-24"
     assert by_code["002555"]["style_bucket"] == "ELASTIC"
-    assert by_code["600501"]["entry_price"] == 20.1 and by_code["600501"]["style_bucket"] == "STEADY"
+    assert by_code["600501"]["entry_price"] == 20.15 and by_code["600501"]["style_bucket"] == "STEADY"
 
     # Cockpit _with_live_quotes separates PAPER_V2 and attaches capital_flow_breakdown to candidates & real holdings
     raw_cockpit = {

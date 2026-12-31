@@ -2,6 +2,8 @@
 """Comprehensive regression tests for all 8 items of the 2026-12-21 full-system fix plan."""
 from __future__ import annotations
 
+from tests.test_unified_paper_causality import freeze_paper, review, seed_paper_minutes
+
 from datetime import datetime
 import hashlib
 import json
@@ -227,9 +229,9 @@ def test_item2_unified_paper_ledger_entry_mtm_stop_and_safety():
     eng = _make_sqlite_engine()
 
     # Day 1 18:15 review MUST NOT open new positions prematurely
-    truth_d1 = {"trade_date": "2026-12-18", "applicable_trade_date": "2026-12-18", "no_trade_gate": {"no_trade": False}, "metrics": {"return_median_pct": 0.6}}
+    truth_d1 = {"trade_date": "2026-12-17", "applicable_trade_date": "2026-12-18", "no_trade_gate": {"no_trade": False}, "metrics": {"return_median_pct": 0.6}}
     pool_d1 = {
-        "trade_date": "2026-12-18",
+        "trade_date": "2026-12-17",
         "execution_date": "2026-12-18",
         "flat_items": [{
             "stock_code": "300115",
@@ -249,25 +251,29 @@ def test_item2_unified_paper_ledger_entry_mtm_stop_and_safety():
     s_rev0 = sync_unified_paper_ledger(eng, market_truth=truth_d1, action_pool=pool_d1, effective_caps=caps_d1, mode="review")
     assert s_rev0["open_positions_count"] == 0
 
-    # Day 1 09:26 auction opens paper position on 300115 at auction_open=28.00 (hard_stop=26.50, tp=31.00)
-    s1 = sync_unified_paper_ledger(eng, market_truth=truth_d1, action_pool=pool_d1, effective_caps=caps_d1, mode="auction")
+    # Day 1 freezes a budget. Only the later minute can be modeled as a purchase.
+    seed_paper_minutes(eng, {("300115", "2026-12-18"): (27.5, [28])})
+    s1 = freeze_paper(eng, market_truth=truth_d1, action_pool=pool_d1, effective_caps=caps_d1, mode="auction")
     assert s1["mode"] == "SIMULATION_ONLY"
     assert s1["automatic_real_order_submission"] is False
     assert s1["real_order_authority"] is False
+    assert not s1["open_positions"] and len(s1["pending_orders"]) == 1
+    s1 = review(eng, "2026-12-18")
     assert s1["open_positions_count"] == 1
     assert s1["open_positions"][0]["stock_code"] == "300115"
     assert s1["open_positions"][0]["entry_price"] == 28.00
-    assert s1["open_positions"][0]["entry_mode"] == "auction_0926"
-    assert s1["open_positions"][0]["shares"] == 700  # floor(20000 / 2800) * 100
+    assert s1["open_positions"][0]["entry_mode"] == "qmt_minute_0931"
+    assert s1["open_positions"][0]["shares"] == 300  # 20% of 50,000
 
     # Day 2: Mark-to-market upward (close=29.40, low=27.50 > stop, high=29.60 < tp)
     with eng.begin() as conn:
         conn.execute(text("""
             INSERT INTO sm_stock_kline (stock_code, trade_date, open, high, low, close, volume, amount, change_pct)
-            VALUES ('300115', '2026-12-19', 28.20, 29.60, 27.50, 29.40, 100000, 2.9e8, 5.0)
+            VALUES ('300115', '2026-12-21', 28.20, 29.60, 27.50, 29.40, 100000, 2.9e8, 5.0)
         """))
-    truth_d2 = {"trade_date": "2026-12-19", "no_trade_gate": {"no_trade": False}, "metrics": {"return_median_pct": 0.8}}
-    s2 = sync_unified_paper_ledger(eng, market_truth=truth_d2, action_pool={"trade_date": "2026-12-19", "flat_items": []}, effective_caps=caps_d1, mode="review")
+    seed_paper_minutes(eng, {("300115", "2026-12-21"): (28, [28.20, 29.40])})
+    truth_d2 = {"trade_date": "2026-12-21", "no_trade_gate": {"no_trade": False}, "metrics": {"return_median_pct": 0.8}}
+    s2 = sync_unified_paper_ledger(eng, market_truth=truth_d2, action_pool={"trade_date": "2026-12-21", "flat_items": []}, effective_caps=caps_d1, mode="review")
     assert s2["open_positions_count"] == 1
     assert s2["open_positions"][0]["latest_price"] == 29.40
     assert s2["open_positions"][0]["unrealized_pnl_pct"] == 5.0
@@ -277,21 +283,22 @@ def test_item2_unified_paper_ledger_entry_mtm_stop_and_safety():
     with eng.begin() as conn:
         conn.execute(text("""
             INSERT INTO sm_stock_kline (stock_code, trade_date, open, high, low, close, volume, amount, change_pct)
-            VALUES ('300115', '2026-12-21', 27.00, 27.10, 26.10, 26.20, 120000, 3.1e8, -10.8)
+            VALUES ('300115', '2026-12-22', 27.00, 27.10, 26.10, 26.20, 120000, 3.1e8, -10.8)
         """))
-    truth_d3 = {"trade_date": "2026-12-21", "no_trade_gate": {"no_trade": True}, "metrics": {"return_median_pct": -1.4}}
-    s3 = sync_unified_paper_ledger(eng, market_truth=truth_d3, action_pool={"trade_date": "2026-12-21", "flat_items": []}, effective_caps={"effective_position_cap_pct": 0, "effective_single_cap_pct": 0}, mode="review")
+    seed_paper_minutes(eng, {("300115", "2026-12-22"): (29.40, [27, 26.10, 26.20])})
+    truth_d3 = {"trade_date": "2026-12-22", "no_trade_gate": {"no_trade": True}, "metrics": {"return_median_pct": -1.4}}
+    s3 = sync_unified_paper_ledger(eng, market_truth=truth_d3, action_pool={"trade_date": "2026-12-22", "flat_items": []}, effective_caps={"effective_position_cap_pct": 0, "effective_single_cap_pct": 0}, mode="review")
     assert s3["open_positions_count"] == 0
     assert s3["closed_trades_count"] == 1
     assert s3["recent_closed_trades"][0]["exit_reason"] == "STOP_LOSS"
-    assert s3["recent_closed_trades"][0]["exit_price"] == 26.50
-    assert s3["cash_defense_days"] == 1
+    assert s3["recent_closed_trades"][0]["exit_price"] == 26.20
+    assert s3["cash_defense_days"] == 0
     assert s3["nav"] < 1.0
     assert s3["max_drawdown_pct"] > 0.0
 
     with eng.connect() as conn:
         readback = get_unified_paper_ledger_summary(conn)
-    assert readback["last_trade_date"] == "2026-12-21"
+    assert readback["last_trade_date"] == "2026-12-22"
     assert readback["closed_trades_count"] == 1
 
 

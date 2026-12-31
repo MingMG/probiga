@@ -2,9 +2,9 @@
 """Parallel Champion-vs-Challenger Paper Arena & AI Daily Self-Review Engine.
 
 Runs 3 shadow challenger paper portfolios alongside the live champion (`unified_paper_ledger`)
-under identical real-market quotes, 0.15% round-trip friction, and zero real-order authority:
+using verified QMT minutes, their own 0.15% round-trip friction, and zero real-order authority:
   - champion_adaptive_v2       : live main paper ledger (icepoint + domestic mainline + dynamic MA5 exit)
-  - challenger_fast_t2         : same verified entries with strict T+2 close exit (13M backtest +36.3%)
+  - challenger_fast_t2         : second close triggers a subsequent executable exit
   - challenger_intraday_rev    : intraday volume-reversal leader entry (solves overnight-cash miss)
   - challenger_steady_defense  : low-volatility mainboard inflow strictly when equal-weight >= MA20
 
@@ -32,12 +32,14 @@ KEY_ARENA_LEDGER = "_arena_challenger_ledger_v1"
 KEY_DAILY_SELF_REVIEW = "_daily_self_review_v1"
 ARENA_INIT_CASH = 100_000.0
 ARENA_FRICTION_PCT = 0.15
+_ARENA_ACCOUNT = {"minimum_commission_cny": 0, "commission_rate": 0, "transfer_fee_rate": 0,
+                  "sell_stamp_duty_rate": 0, "default_slippage_rate": ARENA_FRICTION_PCT / 200}
 PROMOTION_MIN_DAYS = 15
 
 CHALLENGER_SPECS: dict[str, dict[str, Any]] = {
     "challenger_fast_t2": {
         "name": "挑战者A · 快周转T+2兑现",
-        "role": "同源选股，第2日收盘坚决兑现（历史13月 +36.3% / 低回撤）",
+        "role": "第2日收盘判断退出，后续可成交分钟模拟卖出",
         "stop_ratio": 0.935,
         "slots": 4,
         "cap_pct": 70.0,
@@ -45,7 +47,7 @@ CHALLENGER_SPECS: dict[str, dict[str, Any]] = {
     },
     "challenger_intraday_rev": {
         "name": "挑战者B · 盘中放量反转接力",
-        "role": "专治“昨晚看空、今早踏空”：盘中放量反攻自动抓领涨主线5日吸筹前排",
+        "role": "盘中放量反转信号，后续首个交易分钟模拟买入",
         "stop_ratio": 0.935,
         "slots": 2,
         "cap_pct": 35.0,
@@ -98,11 +100,29 @@ def _default_book(key: str) -> dict[str, Any]:
         "max_drawdown_pct": 0.0,
         "open_positions": [],
         "closed_trades": [],
+        "pending_orders": [],
+        "unfilled_orders": [],
+        "review_status": "NOT_STARTED",
         "equity_curve": [],
         "last_trade_date": "",
         "last_review_date": "",
         "updated_at": "",
     }
+
+
+def _causal_book(key, raw):
+    book = _default_book(key)
+    if not raw:
+        return book
+    if "pending_orders" in raw:
+        return dict(raw)
+    # Preserve the old ledger and actual exposure. Do not rank returns from the old fill model.
+    held = [dict(p, inherited=True) for p in raw["open_positions"]]
+    cash = float(raw["cash"])
+    basis = cash + sum(p["shares"] * (p.get("latest_price") or p["entry_price"]) for p in held)
+    book.update(legacy_snapshot=raw, initial_capital=round(basis, 2), cash=cash, open_positions=held,
+                last_review_date=raw.get("last_review_date", ""), last_trade_date=raw.get("last_trade_date", ""))
+    return book
 
 
 def _summarize_book(book: Mapping[str, Any], *, is_champion: bool = False) -> dict[str, Any]:
@@ -138,6 +158,16 @@ def _summarize_book(book: Mapping[str, Any], *, is_champion: bool = False) -> di
         "name": str(book.get("name") or ("🏆 擂主 · 自适应动态追踪" if is_champion else "")),
         "role": str(book.get("role") or ("冰点+国内主线+里应外合 · 动态5日线追踪" if is_champion else "")),
         "is_champion": is_champion,
+        "initial_capital": init_cap,
+        "original_capital": (book.get("legacy_snapshot") or {}).get("initial_capital", init_cap),
+        "review_status": book.get("review_status", "NOT_STARTED"),
+        "blocked_date": book.get("blocked_date"),
+        "missing_quotes": book.get("missing_quotes", []),
+        "pending_orders": book.get("pending_orders", []),
+        "unfilled_orders": (book.get("unfilled_orders") or [])[:12],
+        "pending_exits": sum(bool(p.get("pending_exit")) for p in open_pos),
+        "legacy_snapshot_preserved": bool(book.get("legacy_snapshot") or book.get("legacy_snapshot_preserved")),
+        "inherited_closed_trades": (book.get("inherited_closed_trades") or [])[:6],
         "nav": nav,
         "cum_return_pct": round((nav - 1.0) * 100.0, 2),
         "max_drawdown_pct": max_dd,
@@ -198,185 +228,211 @@ def _load_bars(conn_or_engine: Any, codes: Sequence[str], td: str) -> dict[str, 
     return out
 
 
-def _open_entries(book: dict[str, Any], candidates: Sequence[Mapping[str, Any]], *, exec_td: str, spec: Mapping[str, Any]) -> int:
-    open_pos = list(book.get("open_positions") or [])
-    if any(str(p.get("entry_date") or "")[:10] == exec_td for p in open_pos):
-        return 0
-    cash = float(book.get("cash") or 0.0)
-    mv = sum(float(p.get("shares") or 0) * float(p.get("latest_price") or p.get("entry_price") or 0.0) for p in open_pos)
-    eq = cash + mv
-    slots = int(spec["slots"])
-    cap_yuan = eq * float(spec["cap_pct"]) / 100.0
-    slot_budget = cap_yuan / max(1, slots)
-    used_yuan = mv
-    held = {str(p.get("stock_code") or "").zfill(6) for p in open_pos}
-    ind_counts: dict[str, int] = {}
-    for p in open_pos:
-        ind_p = str(p.get("industry") or "")
-        if ind_p:
-            ind_counts[ind_p] = ind_counts.get(ind_p, 0) + 1
-    half_fee = ARENA_FRICTION_PCT / 2.0 / 100.0
-    opened = 0
+def _freeze_entries(book, candidates, now, spec):
+    from server.engine.causal_replay import entry_quantity
+
+    day = now[:10]
+    if (book.get("pending_orders") or book.get("blocked_date") or day <= book["last_review_date"]
+            or day <= book.get("last_entry_signal_date", "") or day < book["last_trade_date"]):
+        return False
+    held = list(book["open_positions"])
+    if any(p["entry_date"] == day for p in held):
+        return False
+    invested = sum(p["shares"] * (p.get("latest_price") or p["entry_price"]) for p in held)
+    equity = book["cash"] + invested
+    cap = equity * spec["cap_pct"] / 100
+    available = min(book["cash"], cap - invested)
+    orders = []
     for it in candidates:
-        if len(open_pos) >= slots:
+        if len(held) >= spec["slots"] or available <= 0:
             break
-        code = str(it.get("stock_code") or "").zfill(6)
-        ind = str(it.get("industry") or "")
-        if not code or code in held:
+        code = str(it.get("stock_code") or "")
+        industry = it.get("industry") or ""
+        if (len(code) != 6 or not code.isdigit() or it.get("watch_only")
+                or any(p["stock_code"] == code for p in held)
+                or (industry and sum(p.get("industry") == industry for p in held) >= MAX_PER_INDUSTRY)):
             continue
-        if ind and ind_counts.get(ind, 0) >= MAX_PER_INDUSTRY:
+        reference = float(it.get("entry_px") or it.get("auction_open") or 0)
+        budget = round(min(available, cap / spec["slots"]), 2)
+        shares = entry_quantity(code, day, reference, budget, _ARENA_ACCOUNT)
+        if not shares:
             continue
-        px = float(it.get("entry_px") or it.get("auction_open") or it.get("live_price") or 0.0)
-        if px <= 0:
-            continue
-        avail = min(cash / (1.0 + half_fee), max(0.0, cap_yuan - used_yuan), slot_budget)
-        lots = int(avail // (px * 100.0))
-        if lots <= 0:
-            continue
-        shares = lots * 100
-        gross = round(shares * px, 2)
-        cost = round(gross * (1.0 + half_fee), 2)
-        if cost > cash:
-            continue
-        cash = round(cash - cost, 2)
-        used_yuan += gross
-        stop_px = round(px * float(spec["stop_ratio"]), 4)
-        open_pos.append({
-            "stock_code": code,
-            "stock_name": str(it.get("stock_name") or code),
-            "industry": ind,
-            "entry_date": exec_td,
-            "last_mark_date": exec_td,
-            "entry_price": round(px, 4),
-            "latest_price": round(px, 4),
-            "shares": shares,
-            "cost_amount": cost,
-            "weight_pct": round(gross / eq * 100.0, 1) if eq > 0 else 0.0,
-            "hard_stop": stop_px,
-            "holding_days": 1,
-            "unrealized_pnl_pct": 0.0,
-            "entry_reason": str(it.get("entry_reason") or spec["name"]),
-        })
-        held.add(code)
-        if ind:
-            ind_counts[ind] = ind_counts.get(ind, 0) + 1
-        opened += 1
-    book["open_positions"] = open_pos
-    book["cash"] = cash
-    book["last_trade_date"] = exec_td
-    book["updated_at"] = _now_str()
-    return opened
+        order = {"stock_code": code, "stock_name": it.get("stock_name") or code, "industry": industry,
+                 "signal_at": now, "shares": shares, "budget_yuan": budget, "reference_price": reference,
+                 "weight_pct": round(reference * shares / equity * 100, 1),
+                 "entry_reason": it.get("entry_reason") or spec["name"]}
+        held.append(order)
+        orders.append(order)
+        available -= budget
+    if orders:
+        book.update(last_entry_signal_date=day, pending_orders=orders, review_status="NOT_STARTED")
+    return bool(orders)
 
 
-def _mark_and_settle_book(book: dict[str, Any], bars: Mapping[str, Mapping[str, float]], *, td: str, spec: Mapping[str, Any]) -> None:
-    open_pos = list(book.get("open_positions") or [])
-    closed = list(book.get("closed_trades") or [])
-    cash = float(book.get("cash") or ARENA_INIT_CASH)
-    half_fee = ARENA_FRICTION_PCT / 2.0 / 100.0
-    remaining: list[dict[str, Any]] = []
+def _settle_entry(book, order, bar, day, spec):
+    from server.engine.causal_replay import fill_reason
 
-    for pos in open_pos:
-        code = str(pos.get("stock_code") or "").zfill(6)
-        entry_d = str(pos.get("entry_date") or "")[:10]
-        last_m = str(pos.get("last_mark_date") or entry_d)[:10]
-        entry_px = float(pos.get("entry_price") or 0.0)
-        stop_px = float(pos.get("hard_stop") or (entry_px * float(spec["stop_ratio"])))
-        bar = bars.get(code)
-        if not bar or bar["close"] <= 0 or entry_d > td:
-            remaining.append(pos)
-            continue
-        cl_v = float(bar["close"])
-        hi_v = float(bar.get("high") or cl_v)
-        lo_v = float(bar.get("low") or cl_v)
-        op_v = float(bar.get("open") or cl_v)
-        chg_v = float(bar.get("change_pct") or 0.0)
-        ma5_v = float(bar.get("ma5") or 0.0)
-        vr_v = float(bar.get("vol_ratio") or 1.0)
-        cls_pnl = ((cl_v / entry_px) - 1.0) * 100.0 if entry_px > 0 else 0.0
-
-        if last_m and td < last_m:
-            remaining.append(pos)
-            continue
-
-        if entry_d == td:
-            pos.update({"latest_price": round(cl_v, 4), "last_mark_date": td, "holding_days": 1, "unrealized_pnl_pct": round(cls_pnl, 2)})
-            remaining.append(pos)
-            continue
-
-        hold_days = max(2, int(pos.get("holding_days") or 1) + (1 if last_m < td else 0))
-        suspended = float(bar.get("volume") or 0.0) <= 0
-        board_limit = 19.5 if code.startswith(("30", "68")) else (29.5 if code.startswith(("8", "4", "92")) else 9.5)
-        limit_down = hi_v > 0 and abs(hi_v - lo_v) < 1e-6 and chg_v <= -board_limit
-        limit_up = hi_v > 0 and abs(cl_v - hi_v) < 1e-6 and chg_v >= board_limit
-        exit_reason = ""
-        exit_px = cl_v
-
-        if not suspended and not limit_down:
-            if stop_px > 0 and (lo_v <= stop_px or cl_v <= stop_px):
-                exit_reason = "HARD_STOP"
-                exit_px = min(op_v, stop_px) if (lo_v <= stop_px and op_v > 0) else cl_v
-            elif spec["exit_mode"] == "T2_CLOSE":
-                if hold_days >= 2 and not limit_up:
-                    exit_reason = "T2_FAST_EXIT"
-            else:
-                pb_hi = ((cl_v / hi_v - 1.0) * 100.0) if hi_v > 0 else 0.0
-                if limit_up:
-                    exit_reason = ""
-                elif hi_v >= entry_px * 1.06 and pb_hi <= -4.5 and vr_v >= 1.8:
-                    exit_reason = "CLIMAX_TAKE_PROFIT"
-                elif hold_days == 2 and (cls_pnl < 3.0 or (ma5_v > 0 and cl_v < ma5_v)):
-                    exit_reason = "T2_WEAK_ROTATE"
-                elif hold_days >= 3 and ((ma5_v > 0 and cl_v < ma5_v) or cl_v < entry_px):
-                    exit_reason = "MA5_TRAIL_EXIT"
-                elif hold_days >= 6:
-                    exit_reason = "TREND_CYCLE_EXIT"
-
-        if exit_reason:
-            shares = int(pos.get("shares") or 0)
-            proceeds = round(shares * exit_px * (1.0 - half_fee), 2)
-            cost_amt = float(pos.get("cost_amount") or shares * entry_px * (1.0 + half_fee))
-            net_ret = round((((exit_px / entry_px) - 1.0) * 100.0 if entry_px > 0 else 0.0) - ARENA_FRICTION_PCT, 2)
-            cash = round(cash + proceeds, 2)
-            closed.insert(0, {
-                "stock_code": code,
-                "stock_name": str(pos.get("stock_name") or code),
-                "industry": str(pos.get("industry") or ""),
-                "entry_date": entry_d,
-                "exit_date": td,
-                "entry_price": round(entry_px, 4),
-                "exit_price": round(exit_px, 4),
-                "shares": shares,
-                "holding_days": hold_days,
-                "exit_reason": exit_reason,
-                "net_ret_pct": net_ret,
-                "pnl_yuan": round(proceeds - cost_amt, 2),
-            })
-            continue
-
-        pos.update({"latest_price": round(cl_v, 4), "last_mark_date": td, "holding_days": hold_days, "unrealized_pnl_pct": round(cls_pnl, 2)})
-        remaining.append(pos)
-
-    init_cap = float(book.get("initial_capital") or ARENA_INIT_CASH)
-    mv = sum(float(p.get("shares") or 0) * float(p.get("latest_price") or p.get("entry_price") or 0.0) for p in remaining)
-    eq = round(cash + mv, 2)
-    nav = round(eq / init_cap, 4) if init_cap > 0 else 1.0
-    peak = max(float(book.get("peak_nav") or 1.0), nav)
-    dd = round(max(0.0, (1.0 - nav / peak) * 100.0), 2) if peak > 0 else 0.0
-    max_dd = round(max(float(book.get("max_drawdown_pct") or 0.0), dd), 2)
-    curve = [e for e in (book.get("equity_curve") or []) if str(e.get("trade_date") or "")[:10] != td]
-    curve.append({"trade_date": td, "nav": nav, "total_equity": eq, "open_positions": len(remaining)})
-    book.update({
-        "cash": cash,
-        "nav": nav,
-        "peak_nav": round(peak, 4),
-        "max_drawdown_pct": max_dd,
-        "open_positions": remaining,
-        "closed_trades": closed[:120],
-        "equity_curve": curve[-90:],
-        "last_trade_date": td,
-        "last_review_date": td,
-        "updated_at": _now_str(),
+    shares = order["shares"]
+    start = order["signal_at"]
+    if bar["suspended"]:
+        return "SUSPENDED"
+    # _paper_quotes has already checked the complete exchange grid and source stamps.
+    minute = next((q for q in bar["minutes"] if day + " " + q[0] + ":00" > start), None)
+    if not minute:
+        return "NO_LATER_MINUTE"
+    stamp, price, volume = minute
+    order.update(attempt_at=f"{day} {stamp}:00", minute_volume=volume, quote_price=price)
+    reason = fill_reason("BUY", price, volume, shares, bar)
+    if reason:
+        return reason
+    cost = round(price * shares * (1 + ARENA_FRICTION_PCT / 200), 2)
+    if cost > min(order["budget_yuan"], book["cash"]):
+        return "BUDGET_EXCEEDED"
+    book["cash"] = round(book["cash"] - cost, 2)
+    book["open_positions"].append({
+        **order, "entry_at": order["attempt_at"], "entry_date": day, "entry_price": price,
+        "cost_amount": cost, "entry_fee": round(cost - price * shares, 2),
+        "hard_stop": round(price * spec["stop_ratio"], 4), "holding_days": 0,
     })
+
+
+def _close_trigger(pos, bar, spec):
+    close = bar["close"]
+    entry = pos["entry_price"]
+    age = pos["holding_days"]
+    if close >= bar["limit_up"]:
+        return None
+    if spec["exit_mode"] == "T2_CLOSE":
+        return "T2_FAST_EXIT"
+    weak = bar["ma5"] and close < bar["ma5"]
+    if bar["high"] >= entry * 1.06 and close <= bar["high"] * .955 and (bar["vol_ratio"] or 0) >= 1.8:
+        return "CLIMAX_TAKE_PROFIT"
+    if age == 2 and (close < entry * 1.03 or weak):
+        return "T2_WEAK_ROTATE"
+    if age >= 3 and (weak or close < entry):
+        return "MA5_TRAIL_EXIT"
+    if age >= 6:
+        return "TREND_CYCLE_EXIT"
+
+
+def _position_day(book, pos, bar, day, spec):
+    from server.engine.causal_replay import fill_reason
+
+    if bar["suspended"]:
+        return False
+    bought = pos["entry_date"] == day
+    pos["holding_days"] = 1 if bought else int(pos.get("holding_days") or 1) + 1
+    for stamp, price, volume in bar["minutes"]:
+        at = f"{day} {stamp}:00"
+        if bought and at <= pos.get("entry_at", day + " 15:00:00"):
+            continue
+        pending = pos.get("pending_exit")
+        if pending and not bought and at > pending["signal_at"]:
+            reason = fill_reason("SELL", price, volume, pos["shares"], bar)
+            if reason:
+                pending.update(last_attempt_at=at, last_reason=reason)
+                continue
+            proceeds = round(price * pos["shares"] * (1 - ARENA_FRICTION_PCT / 200), 2)
+            cost = pos["cost_amount"]
+            book["cash"] = round(book["cash"] + proceeds, 2)
+            trades = book.setdefault("inherited_closed_trades", []) if pos.get("inherited") else book["closed_trades"]
+            trades.insert(0, {
+                **pos, "exit_date": day, "exit_at": at, "exit_price": price, "exit_volume": volume,
+                "exit_fee": round(price * pos["shares"] - proceeds, 2),
+                "exit_signal_at": pending["signal_at"], "exit_reason": pending["reason"],
+                "net_ret_pct": round((proceeds / cost - 1) * 100, 2), "pnl_yuan": round(proceeds - cost, 2),
+            })
+            trades[0].pop("pending_exit")
+            return True
+        if not pending and volume > 0 and price <= pos["hard_stop"]:
+            pos["pending_exit"] = {"signal_at": at, "reason": "HARD_STOP"}
+    pos.update(latest_price=bar["close"], last_mark_date=day,
+               unrealized_pnl_pct=round((bar["close"] / pos["entry_price"] - 1) * 100, 2))
+    if not bought and not pos.get("pending_exit"):
+        reason = _close_trigger(pos, bar, spec)
+        if reason:
+            pos["pending_exit"] = {"signal_at": day + " 15:00:00", "reason": reason}
+    return False
+
+
+def _settle_book(book, bars, day, spec):
+    # Freeze before exits, so later sales cannot finance or admit earlier entries.
+    for order in book["pending_orders"]:
+        reason = _settle_entry(book, order, bars[order["stock_code"]], day, spec)
+        if reason:
+            book["unfilled_orders"].insert(0, {**order, "reason": reason})
+    book["pending_orders"] = []
+    book["open_positions"] = [p for p in book["open_positions"]
+                              if not _position_day(book, p, bars[p["stock_code"]], day, spec)]
+    del book["closed_trades"][120:]
+    del book["unfilled_orders"][120:]
+    summary = _summarize_book(book)
+    nav = summary["nav"]
+    point = {"trade_date": day, "nav": nav, "total_equity": summary["total_equity"],
+             "open_positions": summary["open_count"]}
+    book.update(last_trade_date=day, last_review_date=day, updated_at=_now_str(),
+                nav=nav, peak_nav=max(book["peak_nav"], nav), max_drawdown_pct=summary["max_drawdown_pct"],
+                equity_curve=[*book["equity_curve"], point][-90:], review_status="COMPLETE",
+                blocked_date="", missing_quotes=[])
+
+
+def _review_through(conn, books, through, review):
+    from server.engine.solo_risk_guard import _paper_quotes
+
+    starts = {}
+    for key, book in books.items():
+        last = book["last_review_date"]
+        if last >= through:
+            continue
+        if book.get("blocked_date"):
+            start = book["blocked_date"]
+        elif book["pending_orders"]:
+            start = book["pending_orders"][0]["signal_at"][:10]
+        elif book["open_positions"]:
+            start = (datetime.fromisoformat(last) + timedelta(days=1)).date().isoformat() if last else book["last_trade_date"]
+        elif review:
+            start = through
+        else:
+            continue
+        if start and start <= through:
+            starts[key] = start
+    if not starts:
+        return False
+    sessions = {starts[k] for k in starts if books[k]["pending_orders"] or books[k].get("blocked_date")}
+    if min(starts.values()) < through or not review:
+        dates = conn.execute(text("""
+            SELECT /*+ MAX_EXECUTION_TIME(3000) */ DISTINCT trade_date FROM si_trade_calendar
+            WHERE trade_status=1 AND trade_date BETWEEN :start AND :end ORDER BY trade_date LIMIT 9
+        """), {"start": min(starts.values()), "end": through}).scalars()
+        sessions.update(str(d)[:10] for d in dates)
+    if review and (any(book["open_positions"] for book in books.values()) or conn.execute(
+            text("SELECT 1 FROM sm_stock_kline WHERE k_type=1 AND adjust_type=0 AND trade_date=:d LIMIT 1"),
+            {"d": through}).scalar()):
+        sessions.add(through)
+    for i, day in enumerate(sorted(sessions)):
+        due = {k: books[k] for k in starts if starts[k] <= day}
+        if i == 8:
+            for book in due.values():
+                book.update(review_status="BLOCKED", blocked_date=day)
+            break
+        names = {p["stock_code"]: p.get("stock_name") or p["stock_code"] for book in due.values()
+                 for p in [*book["pending_orders"], *book["open_positions"]]}
+        bars = _paper_quotes(conn, day, names)
+        for key, book in due.items():
+            missing = [p["stock_code"] for p in [*book["pending_orders"], *book["open_positions"]]
+                       if p["stock_code"] not in bars]
+            for pos in book["open_positions"]:
+                bar = bars.get(pos["stock_code"])
+                if (bar and not bar["suspended"] and pos.get("latest_price")
+                        and pos.get("last_mark_date", "") < day
+                        and abs(bar["pre_close"] - pos["latest_price"]) > .011):
+                    missing.append(pos["stock_code"])
+            if missing:
+                book.update(review_status="BLOCKED", blocked_date=day, missing_quotes=missing)
+                del starts[key]
+                continue
+            _settle_book(book, bars, day, CHALLENGER_SPECS[key])
+    return bool(sessions)
 
 
 def sync_arena_challengers(
@@ -395,10 +451,27 @@ def sync_arena_challengers(
 
     td = str(trade_date or "")[:10]
     exec_td = str(execution_date or td)[:10]
-
-    # Fast-path exit before acquiring DB lock when intraday pulse is outside live trading hours
+    dt = now_cn or datetime.now(_CN_TZ)
+    if dt.tzinfo:
+        dt = dt.astimezone(_CN_TZ)
+    now = dt.strftime("%Y-%m-%d %H:%M:%S")
+    if mode == "review":
+        if not td or now < td + " 15:00:00":
+            return build_arena_leaderboard(engine)
+        through = td
+    elif mode in ("auction", "intraday"):
+        if exec_td != now[:10] or dt.weekday() >= 5:
+            return build_arena_leaderboard(engine)
+        through = (dt.date() - timedelta(days=1)).isoformat()
+    else:
+        raise ValueError("invalid arena mode")
+    if mode == "auction":
+        confirmed = str((action_pool or {}).get("auction_confirmed_at") or now)
+        if not (td < exec_td and exec_td + " 09:25:00" <= confirmed <= now < exec_td + " 09:30:00"):
+            return build_arena_leaderboard(engine)
     if mode == "intraday":
-        if not (isinstance(intraday_pulse, Mapping) and intraday_pulse.get("active") and _is_intraday_entry_window(now_cn)):
+        if not (isinstance(intraday_pulse, Mapping) and intraday_pulse.get("active")
+                and intraday_pulse.get("trade_date") == exec_td and _is_intraday_entry_window(dt)):
             return build_arena_leaderboard(engine)
 
     with engine.begin() as conn:
@@ -407,17 +480,19 @@ def sync_arena_challengers(
         books: dict[str, dict[str, Any]] = {}
         for k in CHALLENGER_SPECS:
             raw_b = (doc.get("books") or {}).get(k)
-            books[k] = dict(raw_b) if isinstance(raw_b, dict) else _default_book(k)
+            books[k] = _causal_book(k, raw_b)
 
-        mutated = False
+        mutated = _review_through(conn, books, through, mode == "review")
+
+        def reserve(key, items):
+            return _freeze_entries(books[key], items, now, CHALLENGER_SPECS[key])
+
         if mode == "auction" and isinstance(action_pool, Mapping):
             exec_items = [
                 it for it in (action_pool.get("flat_items") or [])
                 if isinstance(it, Mapping) and str(it.get("auction_status") or "").upper() == "EXECUTABLE"
             ]
-            if exec_items:
-                if _open_entries(books["challenger_fast_t2"], exec_items, exec_td=exec_td, spec=CHALLENGER_SPECS["challenger_fast_t2"]) > 0:
-                    mutated = True
+            mutated |= reserve("challenger_fast_t2", exec_items)
             # Challenger C: fail-closed low-volatility <= 3.5% (missing/zero vol20 excluded) & equal-weight >= MA20
             ew_ok = bool(((market_truth or {}).get("market_trend_20d") or {}).get("above_ma20"))
             low_vol = [
@@ -425,8 +500,7 @@ def sync_arena_challengers(
                 if it.get("vol20") is not None and 0.0 < float(it.get("vol20") or 0.0) <= 3.5
             ]
             if ew_ok and low_vol:
-                if _open_entries(books["challenger_steady_defense"], low_vol, exec_td=exec_td, spec=CHALLENGER_SPECS["challenger_steady_defense"]) > 0:
-                    mutated = True
+                mutated |= reserve("challenger_steady_defense", low_vol)
 
         elif mode == "intraday" and isinstance(intraday_pulse, Mapping) and intraday_pulse.get("active"):
             m = intraday_pulse.get("metrics") or {}
@@ -455,40 +529,7 @@ def sync_arena_challengers(
                     and float(w.get("live_price") or 0.0) > 0
                     and 0.0 <= float(w.get("live_change_pct")) < 6.5
                 ]
-                if watch:
-                    if _open_entries(
-                        books["challenger_intraday_rev"],
-                        watch,
-                        exec_td=str(intraday_pulse.get("trade_date") or exec_td)[:10],
-                        spec=CHALLENGER_SPECS["challenger_intraday_rev"],
-                    ) > 0:
-                        mutated = True
-
-        elif mode == "review" and td:
-            # Skip already-reviewed or out-of-order earlier review dates to keep equity_curve monotonic.
-            pending_books = [
-                k for k in CHALLENGER_SPECS
-                if str(books[k].get("last_review_date") or "")[:10] < td
-            ]
-            if pending_books:
-                all_codes = [
-                    str(p.get("stock_code") or "").zfill(6)
-                    for k in pending_books
-                    for p in (books[k].get("open_positions") or [])
-                    if p.get("stock_code")
-                ]
-                # Verify td is an actual trading day with kline data before advancing equity_curve / days_tracked
-                has_td_bars = bool(
-                    conn.execute(
-                        text("SELECT 1 FROM sm_stock_kline WHERE k_type=1 AND adjust_type=0 AND trade_date=:d LIMIT 1"),
-                        {"d": td},
-                    ).scalar()
-                )
-                if has_td_bars:
-                    bars = _load_bars(conn, all_codes, td)
-                    for k in pending_books:
-                        _mark_and_settle_book(books[k], bars, td=td, spec=CHALLENGER_SPECS[k])
-                    mutated = True
+                mutated |= reserve("challenger_intraday_rev", watch)
 
         if mutated or not raw_doc:
             out_doc = {
@@ -521,7 +562,7 @@ def build_arena_leaderboard(engine: Engine, *, champion_ledger: Mapping[str, Any
     books = doc.get("books") if isinstance(doc.get("books"), Mapping) else {}
     rows = [champ]
     for k in CHALLENGER_SPECS:
-        raw = books.get(k) if isinstance(books.get(k), Mapping) else _default_book(k)
+        raw = _causal_book(k, books.get(k))
         rows.append(_summarize_book(raw, is_champion=False))
 
     # Objective promotion / demotion evaluation
@@ -530,7 +571,11 @@ def build_arena_leaderboard(engine: Engine, *, champion_ledger: Mapping[str, Any
     for r in rows[1:]:
         diff_ret = round(r["cum_return_pct"] - champ["cum_return_pct"], 2)
         r["vs_champion_pct"] = diff_ret
-        if r["days_tracked"] >= PROMOTION_MIN_DAYS:
+        if "BLOCKED" in (r["review_status"], champ["review_status"]):
+            r["arena_status"] = "BLOCKED"
+            r["arena_badge"] = "行情证据不足，暂停比较"
+            r["vs_champion_pct"] = None
+        elif r["days_tracked"] >= PROMOTION_MIN_DAYS:
             if diff_ret >= 2.0 and r["max_drawdown_pct"] <= champ["max_drawdown_pct"] + 1.5:
                 r["arena_status"] = "PROMOTION_CANDIDATE"
                 r["arena_badge"] = "🚀 达标晋升候选"
@@ -544,7 +589,7 @@ def build_arena_leaderboard(engine: Engine, *, champion_ledger: Mapping[str, Any
                 r["arena_badge"] = "⚔️ 同步打擂中"
         else:
             r["arena_status"] = "WARMING"
-            r["arena_badge"] = f"🧪 实盘PK {r['days_tracked']}/{PROMOTION_MIN_DAYS}天"
+            r["arena_badge"] = f"模拟观察 {r['days_tracked']}/{PROMOTION_MIN_DAYS}天"
     champ["vs_champion_pct"] = 0.0
     champ["arena_status"] = "CHAMPION"
     champ["arena_badge"] = "👑 当前主策略"
@@ -558,9 +603,9 @@ def build_arena_leaderboard(engine: Engine, *, champion_ledger: Mapping[str, Any
         "promotions": promotions,
         "demotions": demotions,
         "verdict": (
-            f"🚀 {promotions[0]['name']} 实盘模拟跑赢擂主 {promotions[0]['excess_pct']:+.2f}%，可核对交割单晋升"
+            f"{promotions[0]['name']} 模拟收益差 {promotions[0]['excess_pct']:+.2f}%，待按相同资金和费率复核"
             if promotions
-            else "👑 维持当前擂主主仓，3 个挑战者继续同步实盘模拟打擂（达15个交易日自动裁决优胜劣汰）"
+            else "模拟观察 · 挑战者原始本金10万，往返综合摩擦0.15%，与主账本口径不同"
         ),
     }
 
@@ -673,6 +718,7 @@ def run_daily_self_review(
     all_closed = list(champion.get("recent_closed_trades") or [])
     for r in arena["rows"][1:]:
         all_closed.extend(r.get("recent_closed") or [])
+    all_closed = [t for t in all_closed if t.get("exit_date") and str(t["exit_date"])[:10] <= td]
 
     loss_postmortem: list[dict[str, Any]] = []
     sold_too_early: list[dict[str, Any]] = []

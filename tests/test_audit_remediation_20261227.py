@@ -2,6 +2,8 @@
 """Comprehensive regression tests for the 2026-12-27 whole-repo audit remediation."""
 from __future__ import annotations
 
+from tests.test_unified_paper_causality import freeze_paper, review, seed_paper_minutes
+
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
@@ -305,37 +307,44 @@ def test_reaudit_fixes_notices_dual_wallet_suspension_auth_broker_calendar_and_q
         it["auction_status"] = "EXECUTABLE"
         it["auction_open"] = 10.0
         main_items.append(it)
-    st1 = sync_unified_paper_ledger(
+    st1 = freeze_paper(
         eng,
         market_truth={"trade_date": "2026-12-25", "no_trade_gate": {"no_trade": True, "light": "RED"}, "metrics": {"return_median_pct": -3.8}},
         action_pool={"trade_date": "2026-12-25", "execution_date": "2026-12-28", "verified_strategy_version": VERIFIED_STRATEGY_VERSION, "decision": {"status": "TRADE", "light": "GREEN"}, "flat_items": main_items},
         effective_caps={"effective_position_cap_pct": 100, "effective_single_cap_pct": 50.0, "binding_source": "action_policy"},
         mode="auction",
     )
-    assert len(st1["open_positions"]) == 1
+    assert not st1["open_positions"] and len(st1["pending_orders"]) == 1
     assert st1["last_review_date"] == ""  # 09:26 auction must NOT mark 18:15 review green!
+
+    with eng.begin() as conn:
+        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600201', '2026-12-29', 1, 0, 0, 0, 0, 10.0, 0, 0.0, 'SUSPENDED')"))
+        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600301', '2026-12-29', 1, 0, 10.0, 10.2, 9.95, 10.1, 50000, 1.0, 'VALIDATED')"))
+        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600201', '2026-12-30', 1, 0, 0, 0, 0, 10.0, 0, 0.0, 'SUSPENDED')"))
+        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600301', '2026-12-30', 1, 0, 9.8, 9.9, 9.40, 9.45, 80000, -6.4, 'VALIDATED')"))
+    seed_paper_minutes(eng, {
+        ("600201", "2026-12-28"): (10, [10]),
+        ("600301", "2026-12-29"): (10, [10, 10.1]),
+        ("600301", "2026-12-30"): (10.1, [9.4, 9.45]),
+    })
+    assert review(eng, "2026-12-28")["open_positions_count"] == 1
 
     # Day 2: Main wallet holds 1 slot (50%); 2nd slot takes confirmed domestic_mainline pick cleanly (max 2 slots total)
     pol_ml = {"action_level": "EXECUTABLE", "action_label": "国内主线", "position_cap_pct": 100, "single_stock_cap_pct": 50.0}
     ml_item = verified_pool_item({"stock_code": "600301", "stock_name": "主线1", "industry": "行业9", "close": 10.0}, vp_ml, pol_ml)
     ml_item["auction_status"] = "EXECUTABLE"
     ml_item["auction_open"] = 10.0
-    st2 = sync_unified_paper_ledger(
+    st2 = freeze_paper(
         eng,
         market_truth={"trade_date": "2026-12-28", "no_trade_gate": {"no_trade": False}, "metrics": {}},
         action_pool={"trade_date": "2026-12-28", "execution_date": "2026-12-29", "verified_strategy_version": VERIFIED_STRATEGY_VERSION, "decision": {"status": "TRADE", "light": "GREEN"}, "flat_items": [ml_item]},
         effective_caps={"effective_position_cap_pct": 100, "effective_single_cap_pct": 50.0, "binding_source": "action_policy"},
         mode="auction",
     )
-    assert len(st2["open_positions"]) == 2
-    assert any(p["stock_code"] == "600301" and p["wallet"] == "main" for p in st2["open_positions"])
+    assert len(st2["open_positions"]) == 1 and len(st2["pending_orders"]) == 1
+    assert any(p["stock_code"] == "600301" and p["wallet"] == "main" for p in st2["pending_orders"])
 
     # Day 2/3 review: 600201 suspended (vol=0, MUST stay open), 600301 hits -5% HARD_STOP on Day 3 -> ONLY 600301 sells!
-    with eng.begin() as conn:
-        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600201', '2026-12-29', 1, 0, 0, 0, 0, 10.0, 0, 0.0, 'SUSPENDED')"))
-        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600301', '2026-12-29', 1, 0, 10.0, 10.2, 9.95, 10.1, 50000, 1.0, 'VALIDATED')"))
-        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600201', '2026-12-30', 1, 0, 0, 0, 0, 10.0, 0, 0.0, 'SUSPENDED')"))
-        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600301', '2026-12-30', 1, 0, 9.8, 9.9, 9.40, 9.45, 80000, -6.4, 'VALIDATED')"))
     sync_unified_paper_ledger(
         eng,
         market_truth={"trade_date": "2026-12-29", "no_trade_gate": {"no_trade": False}, "metrics": {}},
@@ -358,7 +367,7 @@ def test_reaudit_fixes_notices_dual_wallet_suspension_auth_broker_calendar_and_q
     it_dt = verified_pool_item({"stock_code": "600202", "stock_name": "跌停锁定", "industry": "行业2", "close": 10.0}, vp_m, pol_m)
     it_dt["auction_status"] = "EXECUTABLE"
     it_dt["auction_open"] = 10.0
-    sync_unified_paper_ledger(
+    freeze_paper(
         eng_dt,
         market_truth={"trade_date": "2026-12-25", "no_trade_gate": {"no_trade": False}, "metrics": {}},
         action_pool={"trade_date": "2026-12-25", "execution_date": "2026-12-28", "verified_strategy_version": VERIFIED_STRATEGY_VERSION, "decision": {"status": "TRADE", "light": "GREEN"}, "flat_items": [it_dt]},
@@ -367,6 +376,10 @@ def test_reaudit_fixes_notices_dual_wallet_suspension_auth_broker_calendar_and_q
     )
     with eng_dt.begin() as conn:
         conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600202', '2026-12-29', 1, 0, 9.0, 9.0, 9.0, 9.0, 1000, -10.0, 'VALIDATED')"))
+    seed_paper_minutes(eng_dt, {
+        ("600202", "2026-12-28"): (10, [10]), ("600202", "2026-12-29"): (10, [9]),
+    })
+    review(eng_dt, "2026-12-28")
     st_dt = sync_unified_paper_ledger(
         eng_dt,
         market_truth={"trade_date": "2026-12-29", "no_trade_gate": {"no_trade": False}, "metrics": {}},

@@ -17,6 +17,7 @@ from server.common.release_data_readiness_contract import (
 )
 
 NO_DEFAULT_DATE_TASK_TYPES = {
+    "causal_replay_research",
     "early_briefing",
     "evening_review",
     "daily_data_closeout_repair",
