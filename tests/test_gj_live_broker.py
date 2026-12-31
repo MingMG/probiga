@@ -364,3 +364,38 @@ def test_readonly_reload_cannot_rearm_from_old_marker(tmp_path, monkeypatch, mod
     assert not qmt._is_local_armed()
     os.utime(flag, (2001, 2001))
     assert qmt._is_local_armed()
+
+
+def test_qmt_selected_stock_account_and_embedded_source_receipt(tmp_path, monkeypatch):
+    import hashlib
+    from pathlib import Path
+    from tools.render_live_broker import render_live_broker
+
+    src = Path(qmt.__file__).read_bytes().replace(b"\r\n", b"\n")
+    model = render_live_broker(src)
+    runtime = {"account": "00001234", "accountType": "STOCK"}
+    exec(compile(model, "PROBIGA_LIVE_BROKER.py", "exec"), runtime)
+    def restricted_open(path, *args, **kwargs):
+        if Path(path).exists():
+            raise PermissionError("existing file not available")
+        return open(path, *args, **kwargs)
+    assigned, states = [], []
+    runtime.update(open=restricted_open, IPC_DIR=str(tmp_path),
+                   STATE_OUT_PATH=str(tmp_path/"state_out.json"),
+                   HANDLED_UIDS_PATH=str(tmp_path/"handled_uids.json"),
+                   ARM_FLAG_PATH=str(tmp_path/"ARM_LIVE.flag"),
+                   ORDERS_IN_PATH=str(tmp_path/"orders_in.json"),
+                   _read_account_and_positions=lambda: (1, 1, 0, 0, []),
+                   _atomic_write_json=lambda _, state: states.append(state))
+    for name in ["state_out.json", "handled_uids.json", "ARM_LIVE.flag", "orders_in.json"]:
+        (tmp_path/name).write_text("{}", encoding="utf-8")
+    ctx = SimpleNamespace(set_account=assigned.append, run_time=lambda *a: None)
+    monkeypatch.setenv("PROBIGA_GJ_ACCOUNT_ID", "9999")
+    runtime["init"](ctx)
+    assert assigned == ["00001234"]
+    assert states[-1]["bridge_mode"] == "READONLY_SYNC" and not states[-1]["order_acks"]
+    assert states[-1]["source_sha256"] == hashlib.sha256(src).hexdigest()
+    runtime["accountType"] = "FUTURE"
+    assert runtime["_load_account_id"]() == ""
+    runtime.update(account="", accountType="STOCK")
+    assert runtime["_load_account_id"]() == ""
