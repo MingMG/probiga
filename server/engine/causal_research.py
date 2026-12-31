@@ -86,14 +86,18 @@ def build_signals(frame, sessions, sectors, shares, start, last_signal):
         ("open", "close", "high", "low", "pre_close", "amount", "flow", "available"))
     ordinary = np.array([c.startswith(("00", "60")) for c in stocks])
     band = np.where(ordinary, .1, .2)
-    valid = (~data["excluded"] & (close > 0) & (pre > 0) & (op > 0) & (amount > 0)
-             & (hi >= close) & (lo <= close) & (lo > 0))
+    # An unknown name precludes trading or inferring limits on that date. It does
+    # not erase a verified OHLC observation used in a later moving average.
+    prices = ((close > 0) & (pre > 0) & (op > 0) & (amount > 0)
+              & (hi >= np.maximum(close, op)) & (lo <= np.minimum(close, op)) & (lo > 0)
+              & ~data["suspended"])
+    valid = ~data["excluded"] & prices
     # A new listing must have five prior sessions before using normal price limits.
     regular = valid & (valid.cumsum(axis=0) > 5)
     zt = regular & (np.rint(close * 100) == np.floor(pre * (1 + band) * 100 + .5000001))
     dt = regular & (np.rint(close * 100) == np.floor(pre * (1 - band) * 100 + .5000001))
     # Preserve gaps in rolling windows. Never turn unavailable observations into zero flows.
-    ret = np.divide(close, pre, out=np.full(shape, np.nan), where=valid) * 100 - 100
+    ret = np.divide(close, pre, out=np.full(shape, np.nan), where=prices) * 100 - 100
     streak = np.zeros(len(stocks), int)
     counts, premiums = [], []
     lock = was_ready = False
@@ -165,8 +169,8 @@ def build_signals(frame, sessions, sectors, shares, start, last_signal):
         strong = np.isin(sectors_now, industries[size >= 3])
         cap = c * outstanding / 1e8
         w1_known = (np.isfinite(cap) & np.isfinite(f).all(axis=0)
-                    & valid[i-60:i+1].all(axis=0))
-        w2_known = inside & np.isfinite(flow5) & valid[i-20:i+1].all(axis=0)
+                    & prices[i-60:i+1].all(axis=0))
+        w2_known = inside & np.isfinite(flow5) & prices[i-20:i+1].all(axis=0)
         w4 = auction & (streak >= 3) & (a >= 3e8) & (gap >= .005) & (gap <= .065)
         picks = {
             "W1": (common & tw & w1_known & ignition[-1] & ~np.any(ignition[:-1], axis=0)

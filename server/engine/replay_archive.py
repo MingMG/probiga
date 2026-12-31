@@ -1,0 +1,99 @@
+"""Read-only research evidence from the local Guojin QMT binary archive."""
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import date
+from functools import lru_cache
+from math import isfinite
+import os
+from pathlib import Path
+
+from integrations.qmt.datadir import (
+    DAILY_PERIOD, MINUTE_PERIOD, LOT_TO_SHARES, DatadirError, dat_path,
+    iter_daily_rows, iter_minute_rows, load_dat, session_slice,
+)
+from server.common.qmt_history_coverage import minute_time_grid
+
+_GRID = minute_time_grid()
+_CLOCK = frozenset(_GRID)
+
+
+@lru_cache(maxsize=4)
+def _file(root, market, period, code, size, modified_ns):
+    # The two stat values invalidate a cached read when QMT refreshes a file.
+    return load_dat(root, market, period, code)
+
+
+def _session(code, day, period):
+    if len(code) != 6 or not code.isascii() or not code.isdigit() or code[:2] not in ("00", "30", "60", "68"):
+        return None
+    market = "SH" if code.startswith("6") else "SZ"
+    root = Path(os.getenv("QMT_DATADIR") or
+                Path(os.getenv("BIG_QMT_HOME") or r"D:\国金证券QMT交易端") / "datadir")
+    try:
+        stat = dat_path(root, market, period, code).stat()
+        dat = _file(root, market, period, code, stat.st_size, stat.st_mtime_ns)
+    except (OSError, DatadirError):
+        return None
+    if dat is None:
+        return None
+    return replace(dat, records=session_slice(dat.records, day))
+
+
+def archive_daily(code, day):
+    """One dated, unadjusted, traded bar. Absence never implies suspension."""
+    session = date.fromisoformat(day)
+    dat = _session(code, session, DAILY_PERIOD)
+    if dat is None or len(dat.records) != 1:
+        return None
+    _, row = next(iter_daily_rows(dat, [session]))
+    op, close, high, low, volume, amount, previous = row[3:10]
+    if not (0 < low <= min(op, close) <= max(op, close) <= high
+            and volume > 0 and amount > 0 and previous > 0):
+        return None
+    return dict(open=float(op), close=float(close), high=float(high), low=float(low),
+                volume=int(volume), amount=int(amount), pre_close=float(previous))
+
+
+def _reconciles(rows, daily):
+    # Native minute turnover is truncated to whole CNY independently on each bar.
+    residual = daily["amount"] - sum(row[4] for row in rows)
+    return (sum(row[3] for row in rows) == daily["volume"]
+            and 0 <= residual <= sum(row[4] > 0 for row in rows))
+
+
+def archive_minutes(code, day, expected_close):
+    """Return verified minute tuples in shares, or a reason for rejecting the session."""
+    daily = archive_daily(code, day)
+    if not daily:
+        return [], "MISSING_OR_INVALID_DAILY"
+    if not expected_close or not isfinite(expected_close) or abs(daily["close"] - float(expected_close)) > .0005:
+        return [], "DAILY_CLOSE_MISMATCH"
+    session = date.fromisoformat(day)
+    dat = _session(code, session, MINUTE_PERIOD)
+    if dat is None or not len(dat.records):
+        return [], "MISSING_MINUTE_SESSION"
+    rows = [(code, r[1], float(r[3]), int(r[6]) * LOT_TO_SHARES, int(r[7]), "qmt_datadir_local")
+            for _, r in iter_minute_rows(dat, dat.records, _CLOCK)]
+    if len(rows) != len(dat.records):
+        return [], "OFF_GRID_MINUTE"
+    # The auction is optional. Keep a real 09:30 print for VWAP, never for a fill.
+    while len(rows) > 240 and rows[0][1].strftime("%H:%M:%S") == _GRID[0] and (
+            rows[0][3:5] == (0, 0) or rows[0] == rows[1]):
+        rows.pop(0)
+    times = tuple(row[1].strftime("%H:%M:%S") for row in rows)
+    if times not in (_GRID, _GRID[1:]):
+        return [], "INCOMPLETE_OR_DUPLICATE_GRID"
+    if not _reconciles(rows, daily):
+        if times == _GRID and rows[0][2:5] == rows[1][2:5] and _reconciles(rows[1:], daily):
+            rows = rows[1:]
+        else:
+            return [], "DAILY_VOLUME_OR_AMOUNT_MISMATCH"
+    if rows[-1][2] != daily["close"]:
+        return [], "MINUTE_CLOSE_MISMATCH"
+    for _, _, price, shares, amount, _ in rows:
+        if not daily["low"] <= price <= daily["high"]:
+            return [], "PRICE_OUTSIDE_DAILY_RANGE"
+        if (not shares and amount) or (shares and not .65 < amount / shares / price < 1.55):
+            return [], "INVALID_MINUTE_TURNOVER"
+    return rows, None

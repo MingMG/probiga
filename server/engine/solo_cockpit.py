@@ -9,16 +9,24 @@ stock-selection or sentiment engine — and persists its rendered payload into
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+import math
+import os
+import re
 import threading
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 from server.engine.solo_risk_guard import (
+    _PAPER_SCHEMA,
     compute_atr_sizing,
     evaluate_account_drawdown_governor,
     evaluate_external_market_gate,
@@ -30,7 +38,6 @@ from server.engine.solo_risk_guard import (
 from server.engine.verified_strategy import (
     S4_HARD_STOP_PCT,
     S4_PARTIAL_TP_PCT,
-    VERIFIED_STRATEGY_VERSION,
 )
 
 _CACHE_TTL = 1800.0
@@ -91,53 +98,108 @@ def invalidate_solo_cockpit_cache(engine=None) -> None:
             _LOG.debug("solo_cockpit db cache invalidate skipped: %s", exc)
 
 
-# Verified Plan B 50k Pure-Stock Max-2 Scorecard (strict T+1 open real-lot buy, 0.20% base / 0.35% stress)
-BACKTEST_SCORECARD_2Y: dict[str, Any] = {
-    "period": "2025-12-01 ~ 2026-12-29",
-    "trading_days": 266,
-    "cost_model": "5万纯股极简最多2只（零ETF冗余）：S4主力优先（≤50%·2.5万·主线09:26红开50%~85%防高潮低走·-5%硬止损/+7.5%卖一半提保本/MA5→MA10）+ 驯化强龙头补1槽（强市≤30%/弱市12%·跌停≥50熔断·+4.5%快盈/封板锁仓/T+3清）· 双边扣0.20%（0.35%压测仍+104.3%）",
-    "rows": [
-        {
-            "key": "planb_max2_5w_verified",
-            "name": "Plan B 5万纯股极简最多2只（S4主力≤50%优先 + 驯化强龙头补1槽≤30%/弱12% · 零ETF）",
-            "win_rate": "53.1% · 金额盈亏比 1.55:1",
-            "avg_ret": "盈利因子 1.76 · 空仓率 3.8%(最长5天)",
-            "is_2025": "H1 +30.0% / H2 +63.0%",
-            "oos_2026": "5万13月 +120.5%",
-            "cum_2y": "卡玛 7.08（0.35%压测+104.3%）",
-            "max_dd": "-15.1%（总账户-12%熔断）",
-            "status": f"当前唯一实盘规则 · {VERIFIED_STRATEGY_VERSION}",
-            "tone": "safe",
-            "note": "5万真实整手实盘账本实测：不买多余ETF、同时最多只盯2只票；S4叠加1分钟主动领涨置顶排序(2026样本外+48.9%→+72.2% / PF 2.12)",
-        },
-        {
-            "key": "retired_raw_pb",
-            "name": "已淘汰对照 · 旧 0/80 反龙头与旧四赛道混跑规则",
-            "win_rate": "44.0% (64天/4960笔)",
-            "avg_ret": "1日均 -0.31%",
-            "is_2025": "高回撤",
-            "oos_2026": "-18.8%",
-            "cum_2y": "10日 -4.29%",
-            "max_dd": "-33.1%",
-            "status": "已彻底拆除",
-            "tone": "danger",
-            "note": "已由已验证双钱包规则取代",
-        },
-        {
-            "key": "benchmark_eq_a",
-            "name": "基准参照 · 等权全A指数（2026 样本外）",
-            "win_rate": "全市场等权",
-            "avg_ret": "—",
-            "is_2025": "—",
-            "oos_2026": "-24.4%",
-            "cum_2y": "防守日 -20.7%",
-            "max_dd": "-32.8%",
-            "status": "市场基准",
-            "tone": "neutral",
-            "note": "2026 盲测期 223 个交易日，其中防守弱市 109 天",
-        },
-    ],
-}
+_REPORT_ERRORS = (ValueError, KeyError, TypeError, AttributeError, OSError, RuntimeError, OverflowError)
+
+
+def _report_bytes(path: Path) -> bytes:
+    if path.resolve(strict=True) != path or not path.is_file():
+        raise ValueError("invalid report path")
+    with path.open("rb") as stream:
+        raw = stream.read(1_048_577)
+    if len(raw) > 1_048_576:
+        raise ValueError("report exceeds size limit")
+    return raw
+
+
+def _review_status(folder, digest, cutoff):
+    try:
+        receipt = json.loads(_report_bytes(folder / "review" / "receipt.json"))
+        seen = datetime.fromisoformat(receipt["last_progress_at"])
+        if seen > cutoff:
+            return "NOT_STARTED"
+        if receipt["input_sha256"] != digest or receipt["status"] not in ("COMPLETE", "RUNNING", "FAILED", "BLOCKED"):
+            return "BLOCKED"
+        if receipt["status"] == "COMPLETE":
+            for name in ("blind_codex", "blind_gemini", "cross_codex", "cross_gemini"):
+                unit = receipt["units"][name]
+                if (unit["status"] != "COMPLETE" or json.loads(unit["raw"]) != unit["answer"]
+                        or hashlib.sha256(unit["raw"].encode()).hexdigest() != unit["provider"]["raw_sha256"]):
+                    return "BLOCKED"
+        return receipt["status"]
+    except FileNotFoundError:
+        return "NOT_STARTED"
+    except _REPORT_ERRORS:
+        return "BLOCKED"
+
+
+def _report_rows(rows):
+    from server.engine.causal_replay import _STRATEGIES
+
+    result, seen = [], set()
+    for source in rows:
+        key = (source["strategy"], source["cost_bps"])
+        if (key[0] not in _STRATEGIES or type(key[1]) is not int or key[1] not in (25, 50, 100)
+                or key in seen):
+            raise ValueError("unknown scenario")
+        seen.add(key)
+        row = dict(strategy=key[0], cost_bps=key[1])
+        for k in ("trades", "open_positions", "missing"):
+            if type(source[k]) is not int or source[k] < 0:
+                raise ValueError("invalid count")
+            row[k] = source[k]
+        for k in ("return_pct", "max_drawdown_pct"):
+            n = source[k]
+            if n is not None and (type(n) not in (int, float) or not math.isfinite(n)):
+                raise ValueError("invalid metric")
+            row[k] = None if row["missing"] or not row["trades"] else n
+        result.append(row)
+    if len(seen) != len(_STRATEGIES) * 3:
+        raise ValueError("incomplete scenario grid")
+    return result
+
+
+def _replay_scorecard(engine, requested_date=None):
+    """Read the last completed job available at the requested time, without loading books or quotes."""
+    try:
+        now = datetime.now(timezone(timedelta(hours=8)))
+        cutoff = min(now, datetime.combine(date.fromisoformat(requested_date) + timedelta(days=1),
+                                           datetime.min.time(), now.tzinfo)) if requested_date else now
+        with engine.connect() as conn:
+            job = conn.execute(text("""
+                SELECT /*+ MAX_EXECUTION_TIME(1500) */ job_id,result_ref FROM st_job_v2
+                WHERE job_type='CAUSAL_REPLAY' AND status='COMPLETED' AND finished_at < :until
+                ORDER BY finished_at DESC, job_id DESC LIMIT 1
+            """), {"until": cutoff.replace(tzinfo=None)}).first()
+        if not job:
+            return {"status": "NOT_STARTED"}
+        root = Path(os.environ["PROBIGA_JOB_LOG_ROOT"])
+        if not root.is_absolute() or not re.fullmatch("[0-9a-f]{32}", job.job_id):
+            raise ValueError("bad job location")
+        folder = root.resolve(strict=True) / "causal-research" / job.job_id
+        raw = _report_bytes(folder / "replay.json")
+        if hashlib.sha256(raw).hexdigest() != job.result_ref:
+            raise ValueError("report digest mismatch")
+        report = json.loads(raw)
+        request = report["request"]
+        dates = [date.fromisoformat(d) for d in report["dates"]]
+        if (report["mode"] != "HISTORICAL_REPLAY" or request["capital"] != 50000
+                or hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()[:32] != job.job_id
+                or not dates or sorted(set(dates)) != dates or dates[-1] != date.fromisoformat(request["end"])
+                or dates[-1] >= cutoff.date()):
+            raise ValueError("report identity mismatch")
+        checks = {k: report["checks"][k] for k in ("cash", "positions", "causality", "coverage", "out_of_sample")}
+        if any(type(v) is not bool for v in checks.values()):
+            raise ValueError("bad checks")
+        card = dict(status="COMPLETE", mode="HISTORICAL_REPLAY", checks=checks, funding_eligible=False,
+                    performance_conclusion="UNKNOWN", real_order_authority=False,
+                    period=f"{dates[0]} ~ {dates[-1]}", trading_days=len(dates),
+                    summary=_report_rows(report["summary"]), review_status=_review_status(folder, job.result_ref, cutoff))
+        if len(dates) > 40:
+            card.update(recent_summary=_report_rows(report["recent_summary"]), recent_period=f"{dates[-40]} ~ {dates[-1]}")
+        return card
+    except _REPORT_ERRORS + (SQLAlchemyError,) as exc:
+        _LOG.warning("replay scorecard unavailable (%s)", type(exc).__name__)
+        return {"status": "BLOCKED"}
 
 
 def _load_ai_theme_radar(engine, trade_date: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -543,6 +605,12 @@ def _with_live_quotes(engine, payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: bool = False) -> dict[str, Any]:
+    # A completed replay or review can change independently of market data.
+    base = _cached_cockpit(engine, requested_date, _force=_force)
+    return dict(base, backtest_scorecard=_replay_scorecard(engine, requested_date))
+
+
+def _cached_cockpit(engine, requested_date, *, _force: bool) -> dict[str, Any]:
     """Build single-screen solo-trader cockpit strictly from the unified 4-lane chain (<1s cold, <50ms cached)."""
     from server.engine.market_truth import SCHEMA as MT_SCHEMA, read_unified_db_version, resolve_latest_trade_date
     from server.engine.verified_strategy import VERIFIED_STRATEGY_VERSION as _VER_VER
@@ -561,7 +629,8 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
         if isinstance(etf_w, dict) and etf_w.get("status") == "READY" and "rebalance_status_label" not in etf_w:
             return False
         upl_d = doc.get("unified_paper_ledger")
-        if isinstance(upl_d, dict) and "tri_wallet_summary" not in upl_d:
+        if (not isinstance(upl_d, dict) or upl_d.get("schema") != _PAPER_SCHEMA
+                or "tri_wallet_summary" not in upl_d or "backtest_scorecard" in doc):
             return False
         hg_items = ((doc.get("holdings_guard") or {}).get("items") or [])
         if hg_items and any("drive_nature" not in h for h in hg_items if isinstance(h, dict)):
@@ -592,7 +661,7 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
                     _REFRESHING.add(cache_key)
                     def _bg_db():
                         try:
-                            build_solo_cockpit(engine, requested_date=requested_date, _force=True)
+                            _cached_cockpit(engine, requested_date=requested_date, _force=True)
                         except Exception:
                             pass
                         finally:
@@ -1265,7 +1334,6 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
         "shadow_ledger": shadow_ledger,
         "unified_paper_ledger": unified_paper_ledger,
         "system_ops_health": system_ops_health,
-        "backtest_scorecard": BACKTEST_SCORECARD_2Y,
         "market": {
             "up_count": up_cnt,
             "down_count": down_cnt,

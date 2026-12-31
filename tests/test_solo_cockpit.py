@@ -1,6 +1,14 @@
 """Unit tests for the solo-trader A-share cockpit & holding guard engine."""
 
-from server.engine.solo_cockpit import BACKTEST_SCORECARD_2Y, diagnose_holding_bar, evaluate_auction_light
+import hashlib
+import json
+import time
+from datetime import date, timedelta
+
+from sqlalchemy import create_engine, text
+
+from server.engine import solo_cockpit as cockpit
+from server.engine.solo_cockpit import diagnose_holding_bar, evaluate_auction_light
 
 
 def test_diagnose_holding_limit_up_locks():
@@ -51,11 +59,67 @@ def test_auction_light_rules():
     assert evaluate_auction_light(track="DRAGON", prev_close=10.0, live_open=9.80, live_price=9.80, is_same_day_live=True, verified=True)["code"] == "GREEN"
 
 
-def test_backtest_scorecard_2y_contains_verified_and_retired():
-    rows = BACKTEST_SCORECARD_2Y["rows"]
-    keys = {r["key"] for r in rows}
-    assert {"planb_max2_5w_verified", "retired_raw_pb", "benchmark_eq_a"} <= keys
-    assert BACKTEST_SCORECARD_2Y["trading_days"] >= 240
+def test_completed_replay_is_redacted_date_bound_and_refreshed_without_reloading_market(tmp_path, monkeypatch):
+    engine = create_engine("sqlite://")
+    monkeypatch.setenv("PROBIGA_JOB_LOG_ROOT", str(tmp_path))
+    dates = [(date(2025, 1, 1) + timedelta(days=i)).isoformat() for i in range(41)]
+    request = dict(end=dates[-1], capital=50000)
+    job_id = hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()[:32]
+    folder = tmp_path / "causal-research" / job_id
+    (folder / "review").mkdir(parents=True)
+    rows = [dict(strategy=name, cost_bps=cost, trades=5, return_pct=-2, max_drawdown_pct=3,
+                 missing=0, open_positions=0, details="private")
+            for cost in (25, 50, 100) for name in ("W1", "W2", "W3", "W4", "W4_LOCK", "COMBO3", "COMBO4")]
+    checks = dict(coverage=False, cash=True, causality=True, positions=True, out_of_sample=False)
+    recent = [dict(row, return_pct=1) for row in rows]
+    rows[0]["missing"] = 1
+    recent[0]["trades"] = 0
+    raw = json.dumps(dict(mode="HISTORICAL_REPLAY", dates=dates, request=request, checks=checks,
+                          summary=rows, recent_summary=recent)).encode()
+    digest = hashlib.sha256(raw).hexdigest()
+    (folder / "replay.json").write_bytes(raw)
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE st_job_v2(job_type TEXT, job_id TEXT, status TEXT, result_ref TEXT, finished_at TEXT)"))
+        conn.execute(text("INSERT INTO st_job_v2 VALUES('CAUSAL_REPLAY', :id, 'COMPLETED', :d, '2025-02-11 10:00:00')"),
+                     dict(id=job_id, d=digest))
+    assert cockpit._replay_scorecard(engine, "2025-02-10") == {"status": "NOT_STARTED"}
+    base = {"unified_paper_ledger": {"schema": cockpit._PAPER_SCHEMA, "tri_wallet_summary": {}}}
+    monkeypatch.setattr(cockpit, "_CACHE", {"__LATEST__": (time.monotonic(), "v", base)})
+    monkeypatch.setattr("server.engine.market_truth.resolve_latest_trade_date", lambda e: "")
+    monkeypatch.setattr("server.engine.market_truth.read_unified_db_version", lambda e: "v")
+    monkeypatch.setattr(cockpit, "_with_live_quotes", lambda e, doc: doc)
+    card = cockpit.build_solo_cockpit(engine)["backtest_scorecard"]
+    assert card["status"] == "COMPLETE" and card["review_status"] == "NOT_STARTED"
+    assert card["performance_conclusion"] == "UNKNOWN" and not card["funding_eligible"]
+    assert card["checks"] == checks and "private" not in json.dumps(card)
+    assert card["summary"][0]["return_pct"] is None and card["recent_summary"][0]["return_pct"] is None
+    assert card["summary"][1]["return_pct"] == -2 and card["recent_summary"][1]["return_pct"] == 1
+    assert card["recent_period"].startswith(dates[1]) and "backtest_scorecard" not in base
+
+    receipt_path = folder / "review" / "receipt.json"
+    unit = dict(status="COMPLETE", raw="{}", answer={}, provider={"raw_sha256": hashlib.sha256(b"{}").hexdigest()})
+    receipt = dict(status="COMPLETE", last_progress_at="2025-02-11T16:01:00+00:00", input_sha256=digest,
+                   units={key: unit for key in ("blind_codex", "blind_gemini", "cross_codex", "cross_gemini")})
+    receipt_path.write_text(json.dumps(receipt))
+    assert cockpit._replay_scorecard(engine, "2025-02-11")["review_status"] == "NOT_STARTED"
+    assert cockpit.build_solo_cockpit(engine)["backtest_scorecard"]["review_status"] == "COMPLETE"
+    receipt_path.write_text(json.dumps(dict(receipt, input_sha256="unknown")))
+    assert cockpit._replay_scorecard(engine)["review_status"] == "BLOCKED"
+    (folder / "replay.json").write_bytes(raw + b" ")
+    assert cockpit._replay_scorecard(engine) == {"status": "BLOCKED"}
+
+
+def test_rejects_legacy_paper_cache_and_old_scorecard(monkeypatch):
+    legacy = {"unified_paper_ledger": {"schema": "probiga.unified-four-lane-paper-ledger.v1",
+                                       "tri_wallet_summary": {}}}
+    old = {"backtest_scorecard": {"rows": ["old"]},
+           "unified_paper_ledger": {"schema": cockpit._PAPER_SCHEMA, "tri_wallet_summary": {}}}
+    monkeypatch.setattr(cockpit, "_CACHE", {"__LATEST__": (time.monotonic(), "v", legacy)})
+    monkeypatch.setattr(cockpit, "_db_cache_read", lambda *a, **k: (time.time(), old))
+    monkeypatch.setattr("server.engine.market_truth.resolve_latest_trade_date", lambda e: "")
+    monkeypatch.setattr("server.engine.market_truth.read_unified_db_version", lambda e: "v")
+    monkeypatch.setattr("server.common.battle_chain_delivery.load_unified_battle_bundle", lambda *a, **k: {})
+    assert cockpit._cached_cockpit(None, None, _force=False)["status"] == "unavailable"
 
 
 def test_atr_sizing_scales_with_volatility_and_governor():
