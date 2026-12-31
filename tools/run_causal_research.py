@@ -665,9 +665,10 @@ def _summary(grouped, coverage):
     for cost, group in grouped.items():
         for name, book in group.items():
             book["checks"] = audit_book(book)
-            lanes = _STRATEGIES.get(name,(name,))
-            applicable = [item for item in coverage if all(w.removesuffix("_LOCK") in item for w in lanes)]
-            dates = sum(all(item[w.removesuffix("_LOCK")] > 0 for w in lanes) for item in applicable)
+            # Only W4_LOCK shares its underlying W4 eligibility count.
+            lanes = tuple("W4" if w == "W4_LOCK" else w for w in _STRATEGIES.get(name, (name,)))
+            applicable = [item for item in coverage if all(w in item for w in lanes)]
+            dates = sum(all(item[w] > 0 for w in lanes) for item in applicable)
             metrics = bool(book["trades"]) and all(book["checks"].values())
             rows.append(dict(strategy=name, cost_bps=round(cost*10000), trades=len(book["trades"]),
                              return_pct=book["return_pct"] if metrics else None,
