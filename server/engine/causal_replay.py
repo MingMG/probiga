@@ -114,6 +114,11 @@ def _hit_stop(p, price):
     return price <= p["entry_price"] * (1-stop) + 1e-8
 
 
+def _hit_target(p, price):
+    # Compare in price units just like the stop. 100 * .07 is slightly above 7.
+    return price >= p["entry_price"] * (1+p["policy"]["take"]) - 1e-8
+
+
 def _trigger(p, age, hhmm, price, avg, upper):
     """Use only data through this bar. Sale cannot occur on the triggering bar."""
     w = p["weapon"]
@@ -127,13 +132,13 @@ def _trigger(p, age, hhmm, price, avg, upper):
         if (policy.get("lock_arm") and high >= p["entry_price"] * (1+policy["lock_arm"]) - 1e-8
                 and change <= 100 * policy["lock_floor"]):
             return "profit_lock"
-        if policy.get("arm") and high >= p["entry_price"] * (1+policy["arm"]):
+        if policy.get("arm") and high >= p["entry_price"] * (1+policy["arm"]) - 1e-8:
             line = high * (1-policy["trail"])
             if policy.get("floor"):
                 line = max(line, p["entry_price"] * (1+policy["floor"]))
-            if price <= line:
+            if price <= line + 1e-8:
                 return "trailing_stop"
-        if policy.get("take") and change >= 100 * policy["take"]:
+        if policy.get("take") and _hit_target(p, price):
             return "target"
         if policy.get("weak_close") and age == 0 and hhmm == "15:00" and change < 0:
             return "weak_close"
@@ -459,8 +464,7 @@ class _Book:
                 p["mark"] = opening
                 if not p["pending"] and _hit_stop(p, opening):
                     self._queue_exit(p, day + " " + self.open_time, opening, "gap_stop")
-                elif (not p["pending"] and p.get("policy", {}).get("atr_exit")
-                      and opening >= p["entry_price"] * (1+p["policy"]["take"]) - 1e-8):
+                elif not p["pending"] and p.get("policy", {}).get("atr_exit") and _hit_target(p, opening):
                     self._queue_exit(p, day + " " + self.open_time, opening, "target")
             else:
                 self._gap(code, day, "MISSING_OPEN", self.open_time)
