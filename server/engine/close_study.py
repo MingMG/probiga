@@ -4,7 +4,7 @@ from __future__ import annotations
 from math import isfinite
 
 from server.common.research_execution_math import _execution_fee
-from server.engine.causal_replay import ACCOUNT, _trigger, entry_quantity
+from server.engine.causal_replay import ACCOUNT, _trigger, cash_dividend, entry_quantity
 from server.engine.selection_study import IDEAS, budget_fraction, choose
 
 
@@ -27,7 +27,7 @@ def _account(daily, dates, mapping, name, cost):
     cash = peak = equity = 50000.
     dd = 0.
     held = None
-    trades, orders, curve, gaps = [], [], [], []
+    trades, orders, curve, gaps, dividends = [], [], [], [], []
     for index, day in enumerate(dates):
         pick = mapping.get((day, name))
         if held:
@@ -37,12 +37,20 @@ def _account(daily, dates, mapping, name, cost):
                 gaps.append([day, code, "MISSING_HOLDING"])
                 break
             if not row.get("suspended"):
+                credit = cash_dividend(row, held["mark"], held["qty"], day)
                 if (not row.get("limit_down") or not row.get("limit_up")
-                        or not (abs(row["pre_close"]-held["mark"]) <= .005)
+                        or row.get("action")
+                        or (credit is None and (row.get("dividend") is not None
+                            or not abs(row["pre_close"]-held["mark"]) <= .005))
                         or not row["limit_down"] <= row["open"] <= row["limit_up"]
                         or not row["limit_down"] <= row["close"] <= row["limit_up"]):
                     gaps.append([day, code, "UNCONFIRMED_LIMITS_OR_ACTION"])
                     break
+                if credit:
+                    dividends.append(dict(credit, code=code, entry=held["day"]))
+                    held["net_dividend"] = round(held.get("net_dividend",0.) + credit["net"],2)
+                    # No same-auction purchase is possible on a day held overnight.
+                    cash = round(cash + credit["net"], 2)
                 if held.get("exit"):
                     price, qty = row["open"], held["qty"]
                     order = dict(code=code, side="SELL", signal=held["decision"], day=day, qty=qty)
@@ -54,7 +62,8 @@ def _account(daily, dates, mapping, name, cost):
                         order.update(price=price, fee=fee, status="MODELED_OPEN")
                         trades.append(dict(code=code, entry_signal=held["signal"], entry=held["day"],
                             exit_signal=held["decision"], exit=day, qty=qty, reason=held["exit"],
-                            pnl=round(gross-fee-held["basis"],2)))
+                            net_dividend=held.get("net_dividend",0.),
+                            pnl=round(gross-fee-held["basis"]+held.get("net_dividend",0.),2)))
                         held = None
                     else:
                         order["status"] = "SELL_LIMIT_DOWN"
@@ -103,10 +112,10 @@ def _account(daily, dates, mapping, name, cost):
         curve.append(dict(date=day,equity=equity,cash=cash,code=held["code"] if held else None))
     if any(not t["entry_signal"] < t["entry"] <= t["exit_signal"] < t["exit"] for t in trades):
         raise ValueError("invalid daily order timing")
-    basis = held["basis"] if held else 0.
+    basis = held["basis"]-held.get("net_dividend",0.) if held else 0.
     if abs(50000+sum(t["pnl"] for t in trades)-basis-cash) > .005:
         raise ValueError("daily book does not reconcile")
     known = not gaps and held is None and bool(trades)
     return dict(initial_cash=50000, cash=cash, fees=account, trades=trades, orders=orders, curve=curve,
-                missing=gaps, holding=held, return_pct=round(equity/500-100,6) if known else None,
+                dividends=dividends, missing=gaps, holding=held, return_pct=round(equity/500-100,6) if known else None,
                 max_close_drawdown_pct=round(dd,6) if known else None)

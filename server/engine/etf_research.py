@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from datetime import date
+from decimal import Decimal
 import json
 import math
 
@@ -19,14 +20,76 @@ _VERSION = "etf_trend_risk_v2.0.0"
 _FEE_KEYS = ("minimum_commission", "buy_commission_rate", "sell_commission_rate",
              "stamp_tax_sell_rate", "transfer_fee_buy_rate", "transfer_fee_sell_rate")
 
+# Announcement amounts are CNY per ten units. Neither notice withholds tax.
+_CASH_EVENTS = {
+    ("511010", "2026-09-18"): dict(record_date="2026-09-17", pay_date="2026-09-23",
+        announced="2026-09-15", per_ten="6.204",
+        source="https://vip.stock.finance.sina.com.cn/fund/go.php/vAkFundInfo_JJGKXX/q/5553062.phtml"),
+    ("511010", "2026-12-22"): dict(record_date="2026-12-21", pay_date="2026-12-25",
+        announced="2026-12-17", per_ten="11.084",
+        source="https://www.sse.com.cn/disclosure/fund/announcement/c/new/2026-12-17/511010_20261217_YRGD.pdf"),
+}
+
 
 def _date(stamp):
     return str(stamp)[:10]
 
 
+def _audit_ledger(book, raw, dates):
+    """Rebuild cash and outstanding entitlements from fills and record-date inventory."""
+    balance, holdings, due = book["initial_capital"], {}, {}
+    fills = iter(o for o in book["orders"] if o["filled_units"])
+    order = next(fills, None)
+    receipts = iter(book["distributions"])
+    for prev, day, row in zip(dates[:-1], dates[1:], book["curve"], strict=True):
+        stamp = _date(day)
+        if row["date"] != stamp:
+            return False
+        for code, qty in holdings.items():
+            notice = _CASH_EVENTS.get((code, stamp))
+            if not notice:
+                continue
+            event = next(receipts, None)
+            amount = round(float(notice["per_ten"]) * (qty // 10), 2)
+            expected_credit = notice["pay_date"] + " 15:00" if notice["pay_date"] <= _date(dates[-1]) else None
+            if (not event or _date(prev) != notice["record_date"]
+                    or event != dict(notice, code=code, units=qty, ex_date=stamp, amount=amount,
+                                     credit_at=expected_credit)
+                    or abs(raw[prev, code]["close"] - raw[day, code]["pre_close"]
+                           - float(notice["per_ten"]) / 10) > .0005000001):
+                return False
+            due[notice["pay_date"]] = due.get(notice["pay_date"], 0.) + amount
+        available = balance
+        while order and order["trade_date"] == stamp:
+            code, qty = order["etf_code"], order["filled_units"]
+            buy = order["side"] == "BUY"
+            cost = order["execution_price"] * qty
+            if buy:
+                available -= cost + order["commission"]
+            balance += (-cost if buy else cost) - order["commission"]
+            holdings[code] = holdings.get(code, 0) + (qty if buy else -qty)
+            if (available < -1e-8 or holdings[code] < 0 or qty % LOT_SIZE or
+                    abs(balance - order["cash_after"]) > 1e-8):
+                return False
+            if not holdings[code]:
+                del holdings[code]
+            order = next(fills, None)
+        paid = due.pop(stamp, 0.)
+        balance += paid
+        mark = balance + sum(due.values()) + sum(raw[day, c]["close"] * q for c, q in holdings.items())
+        if (holdings != row["units"] or abs(balance - row["cash"]) > 1e-8
+                or abs(mark - row["raw_mark"]) > 1e-8 or row["dividend_credit"] != paid
+                or abs(row["dividend_receivable"] - sum(due.values())) > 1e-8):
+            return False
+    return (order is None and next(receipts, None) is None and not any(d <= _date(dates[-1]) for d in due)
+            and abs(mark - book["final_equity_cny"]) < 1e-8)
+
+
 def _account(data, schedule, raw, dates, assumptions):
     """Use native prices for lots, cash and marks. No same-auction recycling."""
     units, orders, curve, gaps = {}, [], [], []
+    distributions = []
+    receivable = 0.
     capital = cash = peak = assumptions.initial_capital
     dd = 0.
     pending = target_signal = None
@@ -34,7 +97,7 @@ def _account(data, schedule, raw, dates, assumptions):
         if day in schedule:
             pending, target_signal = schedule[day], _date(prev)
         if pending is not None:
-            equity = cash + sum(q * raw[prev, c]["close"] for c,q in units.items())
+            equity = cash + receivable + sum(q * raw[prev, c]["close"] for c,q in units.items())
             reserved = available = cash
             frozen = []
             for code in sorted(set(units) | set(pending.index)):
@@ -108,18 +171,40 @@ def _account(data, schedule, raw, dates, assumptions):
         previous = curve[-1]["units"] if curve else {}
         for code, qty in previous.items():
             old, new = raw[prev, code]["close"], raw[day, code]["pre_close"]
-            if abs(old-new) > .0005:
+            notice = _CASH_EVENTS.get((code, _date(day)))
+            delta = Decimal(str(old)) - Decimal(str(new))
+            if (notice and notice["record_date"] == _date(prev)
+                    and abs(delta - Decimal(notice["per_ten"]) / 10) <= Decimal(".0005")):
+                amount = float(Decimal(notice["per_ten"]) * qty / 10)
+                distributions.append(dict(notice, code=code, units=qty, ex_date=_date(day),
+                                          amount=amount, credit_at=None))
+                receivable = round(receivable + amount, 2)
+            elif notice or abs(delta) > Decimal(".0005"):
                 gaps.append(dict(date=_date(day), code=code, units=qty, prior_close=old, pre_close=new,
                                  reason="UNVERIFIED_DISTRIBUTION_OR_SPLIT"))
-        mark = cash + sum(q * raw[day, code]["close"] for code,q in units.items())
+        paid = 0.
+        for event in distributions:
+            if event["pay_date"] == _date(day):
+                event["credit_at"] = _date(day) + " 15:00"
+                paid += event["amount"]
+        cash += paid
+        receivable = round(receivable - paid, 2)
+        mark = cash + receivable + sum(q * raw[day, code]["close"] for code,q in units.items())
         peak = max(peak, mark)
         dd = max(dd, 1-mark/peak)
-        curve.append(dict(date=_date(day), cash=cash, units=dict(units), raw_mark=mark))
-    return dict(status="BLOCKED" if gaps else "COMPLETE", initial_capital=capital,
+        curve.append(dict(date=_date(day), cash=cash, units=dict(units), raw_mark=mark,
+                          dividend_receivable=receivable, dividend_credit=paid))
+    result = dict(status="BLOCKED" if gaps else "COMPLETE", initial_capital=capital,
+                distributions=distributions, ledger_verified=False,
                 final_equity_cny=None if gaps else mark, return_pct=None if gaps else (mark/capital-1)*100,
                 max_close_drawdown_pct=None if gaps else dd*100, orders=orders, curve=curve, gaps=gaps,
                 open_positions=units, unfilled=sum(x["status"] == "UNFILLED" for x in orders),
                 partial=sum(x["status"] == "PARTIAL" for x in orders))
+    if not gaps:
+        if not _audit_ledger(result, raw, dates):
+            raise ValueError("ETF ledger reconciliation failed")
+        result["ledger_verified"] = True
+    return result
 
 
 def etf_study(engine, start, end):
