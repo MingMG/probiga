@@ -13,6 +13,36 @@ from server.api.routers import hot_data
 DAY = "2026-12-31"
 
 
+def test_ranking_uses_common_fresh_minute_and_lookup_is_symbol_specific(monkeypatch):
+    import sqlite3
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    db.execute("""CREATE TABLE sm_stock_capital_flow_min(stock_code, trade_date, trade_time,
+        main_net_inflow, max_net_inflow, lg_net_inflow, mid_net_inflow, sm_net_inflow, data_source)""")
+    for clock, codes in [("11:30", ["000001","000002","000938","600519"]),
+                         ("14:02", ["000002","000938","600519"]),
+                         ("14:03", ["000938","600519"]), ("14:09", ["600519"]),
+                         ("14:16", ["000002","600519","000938","300115"])]:
+        for i, code in enumerate(codes):
+            db.execute("INSERT INTO sm_stock_capital_flow_min VALUES (?,?,?,?,0,0,0,0,'observed')",
+                       (code, DAY, DAY+" "+clock+":00", i))
+    def read(sql, params):
+        if "sm_stock_capital_flow_min" not in sql:
+            return []
+        return [dict(row) for row in db.execute(sql,params)]
+    monkeypatch.setattr(hot_data, "_read_sql", read)
+    monkeypatch.setattr(hot_data, "_now_shanghai_naive", lambda: datetime(2026,12,31,14,15))
+    lookup = hot_data._capital_flow_intraday_min_rows
+    rows, stamp = lookup(DAY,"desc",10)
+    assert stamp == DAY+" 14:02:00" and [r["stock_code"] for r in rows] == ["600519","000938","000002"]
+    assert lookup(DAY,"asc",1,"000938")[1] == DAY+" 14:03:00"
+    assert lookup(DAY,"desc",1,"000001")[1] == DAY+" 11:30:00"
+    assert lookup(DAY,"desc",1,"300115") == ([], "")
+    monkeypatch.setattr(hot_data, "_now_shanghai_naive", lambda: datetime(2026,12,31,14,40))
+    assert lookup(DAY,"asc",1)[1] == DAY+" 14:16:00"
+    db.close()
+
+
 def _read(monkeypatch, clock, snapshot):
     instant = datetime.fromisoformat(DAY + " " + clock)
     monkeypatch.setattr(hot_data, "_now_shanghai_naive", lambda: instant)
