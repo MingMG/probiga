@@ -25,6 +25,33 @@ from server.common.authoritative_market_clock import authoritative_closed_trade_
 THS_RUN_LOCK_NAME = "probiga.ths.members.run"
 
 
+def history_receipt(result):
+    """Keep resumable partition identities in history and archive oversized evidence."""
+    def wire(value):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+    raw = wire(result)
+    if len(raw.encode("utf-8")) <= 24_000:
+        return raw
+    details = dict(result)
+    digest = details.pop("result_sha256")
+    if digest != result_hash(details):
+        raise ValueError("THS member receipt checksum mismatch")
+    shards = AcquisitionShards("ths_native_members", {
+        "source_trade_date": details["source_trade_date"], "catalog_sha256": details["catalog_sha256"]})
+    shards.save(digest, result)
+    if shards.load(digest) != result:
+        raise RuntimeError("THS member receipt archive readback mismatch")
+    for key in ("duplicate_indices", "reused_indices", "reused_published_indices", "source_proven_indices"):
+        details[key + "_count"] = len(details.pop(key))
+    details["failed_indices"] = [{"index_code": row["index_code"]} for row in details["failed_indices"]]
+    details["full_receipt_sha256"] = digest
+    compact = wire({**details, "result_sha256": result_hash(details)})
+    if len(compact.encode("utf-8")) > 24_000:
+        raise RuntimeError("THS member partition identities exceed scheduler history limit")
+    return compact
+
+
 def resume_catalog(engine):
     """Reuse the catalog already bound by this trade date's member run."""
     as_of = authoritative_closed_trade_date(engine)
@@ -108,7 +135,7 @@ def main():
         )
         with lock_ctx:
             result = run_sync(engine)
-        print(json.dumps(result, ensure_ascii=False, separators=(",", ":")), flush=True)
+        print(history_receipt(result), flush=True)
         return 0 if result["status"] == "COMPLETE" else 2
     except TimeoutError:
         print(f"THS acquisition skipped: another instance holds {THS_RUN_LOCK_NAME}", file=sys.stderr, flush=True)

@@ -87,14 +87,23 @@ def parse_full_members(content: str, index_code: str, *, as_of: str):
     return expected, rows, proof
 
 
-def collect_members(index_code: str, *, as_of: str, fetch=None) -> dict[str, Any]:
+def collect_members(index_code: str, *, as_of: str, fetch=None, directory_fetch=None) -> dict[str, Any]:
     if not INDEX_PATTERN.fullmatch(index_code):
         raise ValueError("THS member index must be one native six-digit index")
+    directory_url = f"https://basic.10jqka.com.cn/48/{index_code}/"
+    directory = None
+    if directory_fetch is not None:
+        directory = parse_full_members(directory_fetch(directory_url), index_code, as_of=as_of)
+        total, full, proof = directory
+        if proof["raw_record_count"] == total and not proof["duplicate_record_count"]:
+            return _collection(index_code, as_of, total, full, proof, [proof])
     fetch = fetch or PublicReader()
     def page(order, limit):
         url = f"https://d.10jqka.com.cn/v2/blockrank/{index_code}/8/{order}{limit}.js"
         return parse_rank_page(fetch(url), index_code, order, limit)
     expected, initial, primary = page("d", 15)
+    if directory is not None and directory[0] != expected:
+        raise RuntimeError(f"THS native member totals disagree: {index_code}")
     rows = initial
     if expected > 15:
         pages = [("d", min(3000, ((expected + 14) // 15) * 15))]
@@ -108,13 +117,12 @@ def collect_members(index_code: str, *, as_of: str, fetch=None) -> dict[str, Any
                     raise RuntimeError(f"THS native member changed across pages: {index_code}:{code}")
                 rows[code] = row
     proofs = [primary]
-    if primary["raw_record_count"] < expected or primary["duplicate_record_count"]:
+    if directory is not None or primary["raw_record_count"] < expected or primary["duplicate_record_count"]:
         # The native quote ranking excludes members without quotations and
         # caps large lists. The provider's dated F10 directory covers these
         # identities. Both native totals must agree; the exact union, never a
         # row threshold or an assumed missing stock, controls publication.
-        total, full, proof = parse_full_members(fetch(f"https://basic.10jqka.com.cn/48/{index_code}/"),
-                                                index_code, as_of=as_of)
+        total, full, proof = directory or parse_full_members(fetch(directory_url), index_code, as_of=as_of)
         if total != expected:
             raise RuntimeError(f"THS native member totals disagree: {index_code}")
         proofs.append(proof)
@@ -149,11 +157,17 @@ def collect_members(index_code: str, *, as_of: str, fetch=None) -> dict[str, Any
                 # inventory when it independently agrees with the bulk list.
                 if full and set(full) == set(rows):
                     primary = proof
+                else:
+                    raise RuntimeError(f"THS native member unique inventories disagree: {index_code}")
         for code, row in full.items():
             # F10 retains the close's short name (including XD/XR prefixes).
             # The native stock code binds membership; use the current quote
             # name where present, and the directory name for unquoted members.
             rows.setdefault(code, row)
+    return _collection(index_code, as_of, expected, rows, primary, proofs)
+
+
+def _collection(index_code, as_of, expected, rows, primary, proofs):
     if (not rows and expected > 0
             or len(rows) != primary["unique_security_count"]):
         raise RuntimeError(f"THS native members incomplete: {index_code}: expected={expected}, received={len(rows)}")
@@ -205,7 +219,13 @@ def validate_collection(collection):
     proofs, verified = collection.get("source_proofs"), []
     if not isinstance(proofs, list) or not proofs:
         raise RuntimeError("THS member source inventory proof missing")
+    index = collection["index_code"]
+    directory = f"dated_f10:{index}:{collection['source_trade_date']}"
     for proof in proofs:
+        source = proof["source"]
+        if (source != directory and not re.fullmatch(rf"native_rank:{re.escape(index)}:8:[ad]\d+", source)
+                or proof["expected_raw_record_count"] != collection["expected_raw_record_count"]):
+            raise RuntimeError("THS member source identity or total differs")
         records = proof.get("raw_inventory")
         if not isinstance(records, list):
             raise RuntimeError("THS raw member inventory missing")
@@ -218,6 +238,11 @@ def validate_collection(collection):
     if primary is None:
         raise RuntimeError("THS complete raw member inventory missing")
     proof, rows = primary
+    if proof["raw_record_count"] < proof["expected_raw_record_count"]:
+        if (not rows or proof["source"] != directory
+                or not any(p["source"].startswith("native_rank:") and set(r) == set(rows)
+                           for p, r in verified)):
+            raise RuntimeError("THS short directory lacks independent ranking confirmation")
     members = collection["members"]
     known_rows = {(code, name) for item, _ in verified for code, name in item["raw_inventory"]}
     if (collection.get("expected_raw_record_count") != proof["expected_raw_record_count"]
@@ -388,7 +413,8 @@ def sync_member_partitions(engine, catalog, *, deadline_seconds: int = 1800):
     as_of = authoritative_closed_trade_date(engine)
     if not as_of:
         raise RuntimeError("THS completed source trade date unavailable")
-    reader = PublicReader()
+    # Each THS host has its own pacing and refusal cooldown.
+    directory_reader, reader = PublicReader(), PublicReader()
     complete, failed, empty, reused, reused_published = [], [], [], [], []
     written = 0
     records = sorted(catalog.to_dict("records"), key=lambda row: str(row["index_code"]))
@@ -464,7 +490,8 @@ def sync_member_partitions(engine, catalog, *, deadline_seconds: int = 1800):
         retry = []
         pool = ThreadPoolExecutor(max_workers=4)
         try:
-            futures = {pool.submit(collect_members, str(row["index_code"]), as_of=as_of, fetch=reader): row
+            futures = {pool.submit(collect_members, str(row["index_code"]), as_of=as_of,
+                                   fetch=reader, directory_fetch=directory_reader): row
                        for row in pending}
             handled: set[str] = set()
             for progress, future in enumerate(as_completed(futures), start=1):
