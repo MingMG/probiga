@@ -6,6 +6,7 @@ import hashlib
 import json
 import sys
 import re
+import threading
 import time
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -16,7 +17,8 @@ import requests
 from bs4 import BeautifulSoup
 from sqlalchemy import bindparam, text
 
-from biz.stock_info.ths_catalog import PublicReader, INDEX_PATTERN, _valid_text, identity_hash
+from biz.stock_info.ths_catalog import (PublicReader, INDEX_PATTERN, STOCK_CONCEPT_URL, _valid_text,
+                                        identity_hash, parse_stock_concept_bindings)
 from server.common.mysql_lock import mysql_named_lock
 from server.common.authoritative_market_clock import authoritative_closed_trade_date
 from server.common.acquisition_shards import AcquisitionShards
@@ -95,6 +97,10 @@ def parse_full_members(content: str, index_code: str, *, as_of: str, allow_heade
     return expected, rows, proof
 
 
+class _StaleRanking(RuntimeError):
+    pass
+
+
 def _confirm_live_close(prices, as_of):
     """An undated live ranking needs the current closed session's exact price vector."""
     with get_kline_engine().connect() as conn:
@@ -111,10 +117,62 @@ def _confirm_live_close(prices, as_of):
         raise RuntimeError("THS incomplete quote in native live ranking") from exc
     if (not supplied or len(rows) != len(supplied)
             or supplied != {row[0]: tuple(Decimal(str(v)) for v in row[1:]) for row in rows}):
-        raise RuntimeError("THS native ranking date lacks exact official daily prices")
+        raise _StaleRanking("THS native ranking date lacks exact official daily prices")
 
 
-def collect_members(index_code: str, *, as_of: str, fetch=None, directory_fetch=None) -> dict[str, Any]:
+def _unquoted_candidates(engine, saved, day):
+    """Only verified sibling partitions can identify a bounded set of unquoted candidates."""
+    if not saved:
+        return {}
+    with engine.connect() as conn:
+        codes = set(conn.execute(text(
+            "SELECT /*+ MAX_EXECUTION_TIME(4000) */ DISTINCT c.stock_code FROM si_concept_constituent_ths c "
+            "LEFT JOIN si_all_code a ON a.stock_code=c.stock_code WHERE c.query_type='index_code' "
+            "AND c.query_key IN :keys AND c.etl_sync_at>=:day AND a.stock_code IS NULL LIMIT 9"
+        ).bindparams(bindparam("keys", expanding=True)), {"keys": sorted(saved), "day":day}).scalars())
+    if not codes or len(codes) > 8:
+        return {}
+    with get_kline_engine().connect() as conn:
+        codes -= set(conn.execute(text(
+            "SELECT /*+ MAX_EXECUTION_TIME(3000) */ stock_code FROM sm_stock_kline WHERE stock_code IN :codes "
+            "AND trade_date=:day AND k_type=1 AND adjust_type=0"
+        ).bindparams(bindparam("codes", expanding=True)), {"codes":sorted(codes), "day":day}).scalars())
+    found = {}
+    for idx, part in sorted(saved.items()):
+        if part["source_trade_date"] != day or str(part["observed_at"])[:10] != day:
+            continue
+        for member in part["members"]:
+            code = member["stock_code"]
+            if code in codes:
+                found.setdefault(code, (idx, member["short_name"], part["raw_inventory_sha256"]))
+    return found
+
+
+def _stock_bindings(content, code, name):
+    doc = BeautifulSoup(content, "html.parser")
+    if (not doc.title or not doc.title.get_text().startswith(f"{name}({code}) ")
+            or not doc.select_one('#F001[value="A"]') or not doc.select_one("#stockName")
+            or doc.select_one("#stockName").get("value") != name
+            or not re.search(r"最新价[：:]\s*--\s*涨跌幅[：:]\s*--", doc.get_text(" ", strip=True))):
+        return {}
+    return parse_stock_concept_bindings(content, code)
+
+
+def _linked_members(index, day, expected, full, dated, links):
+    records = dated["raw_inventory"] + [[item["code"], item["name"]] for item in links]
+    if len(records) != expected:
+        raise RuntimeError(f"THS stock links do not complete the native total: {index}")
+    members, proof = _source_inventory(records, expected, source=f"linked_f10:{index}:{day}")
+    if len(members) != expected or not set(full) < set(members):
+        raise RuntimeError(f"THS conflicting stock links: {index}")
+    proof.pop("raw_inventory_sha256")
+    proof["links"] = links
+    proof["raw_inventory_sha256"] = result_hash(proof)
+    return _collection(index, day, expected, members, proof, [dated, proof])
+
+
+def collect_members(index_code: str, *, as_of: str, fetch=None, directory_fetch=None,
+                    stock_links=None) -> dict[str, Any]:
     if not INDEX_PATTERN.fullmatch(index_code):
         raise ValueError("THS member index must be one native six-digit index")
     directory_url = f"https://basic.10jqka.com.cn/48/{index_code}/"
@@ -125,6 +183,10 @@ def collect_members(index_code: str, *, as_of: str, fetch=None, directory_fetch=
         total, full, proof = directory
         if proof and proof["raw_record_count"] == total and not proof["duplicate_record_count"]:
             return _collection(index_code, as_of, total, full, proof, [proof])
+        if full and stock_links and not proof["duplicate_record_count"] and 0 < total-len(full) <= 8:
+            links = stock_links(index_code, full)
+            if links:
+                return _linked_members(index_code, as_of, total, full, proof, links)
     fetch = fetch or PublicReader()
     prices = {}
     def page(order, limit, *, capture=False):
@@ -149,18 +211,29 @@ def collect_members(index_code: str, *, as_of: str, fetch=None, directory_fetch=
             raise RuntimeError("THS undated ranking is not historical evidence")
         full = directory[1]
         unquoted = {code for code, values in prices.items() if values[1:] == [""] * 4}
+        stale = False
         if full is None:
-            _confirm_live_close(prices, as_of)
+            try:
+                _confirm_live_close(prices, as_of)
+            except _StaleRanking:
+                stale = True
         elif (full and not directory[2]["duplicate_record_count"] and set(full) < set(rows)
               and set(rows) - set(full) <= unquoted):
             proofs.append(directory[2])
         else:
             raise RuntimeError(f"THS native member unique inventories disagree: {index_code}")
-        if unquoted:
+        if stale or unquoted:
             limit = min(3000, ((expected + 14) // 15) * 15)
-            total, alternate, proof = page("a", limit)
+            total, alternate, proof = page("a", limit, capture=stale)
             if total != expected or alternate != rows:
                 raise RuntimeError(f"THS native unquoted member identities differ: {index_code}")
+            if stale:
+                # A cached ranking may still reflect intraday prices. Its ordering
+                # corroborates identities only; the selected snapshot must match every close.
+                if unquoted != {code for code, values in prices.items() if values[1:] == [""] * 4}:
+                    raise RuntimeError(f"THS native ranking quote coverage differs: {index_code}")
+                _confirm_live_close(prices, as_of)
+                primary = proof
             proofs.append(proof)
         evidence = {"trade_date": as_of, "header_total": expected, "index_code": index_code,
                     "directory_sha256": hashlib.sha256(content.encode("utf8", "surrogatepass")).hexdigest(),
@@ -275,18 +348,23 @@ def validate_collection(collection):
     directory = f"dated_f10:{index}:{collection['source_trade_date']}"
     for proof in proofs:
         source = proof["source"]
-        if (source != directory and not re.fullmatch(rf"native_rank:{re.escape(index)}:8:[ad]\d+", source)
+        if (source not in (directory, f"linked_f10:{index}:{collection['source_trade_date']}")
+                and not re.fullmatch(rf"native_rank:{re.escape(index)}:8:[ad]\d+", source)
                 or proof["expected_raw_record_count"] != collection["expected_raw_record_count"]):
             raise RuntimeError("THS member source identity or total differs")
         records = proof.get("raw_inventory")
         if not isinstance(records, list):
             raise RuntimeError("THS raw member inventory missing")
         rows, observed = _source_inventory(records, proof["expected_raw_record_count"], source=proof["source"])
+        if source.startswith("linked_f10:"):
+            observed.pop("raw_inventory_sha256")
+            observed["links"] = proof["links"]
+            observed["raw_inventory_sha256"] = result_hash(observed)
         if "rank_evidence" in proof:
             evidence = proof["rank_evidence"]
             if (evidence["trade_date"] != collection["source_trade_date"] or evidence["index_code"] != index
                     or evidence["header_total"] != len(rows) or len(rows) != proof["expected_raw_record_count"]
-                    or not source.startswith(f"native_rank:{index}:8:d")
+                    or not source.startswith(f"native_rank:{index}:8:")
                     or not re.fullmatch(r"[a-f0-9]{64}", evidence["directory_sha256"])
                     or type(evidence["header_only"]) is not bool
                     or any(not isinstance(v,list) or len(v) != 5 for v in evidence["prices"].values())
@@ -304,9 +382,25 @@ def validate_collection(collection):
     if primary is None:
         raise RuntimeError("THS complete raw member inventory missing")
     proof, rows = primary
+    if proof["source"].startswith("linked_f10:"):
+        links = proof["links"]
+        dated = [p for p,r in verified if p["source"] == directory and r and not p["duplicate_record_count"]]
+        if (len(dated) != 1 or not 1 <= len(links) <= 8 or len(rows) != proof["expected_raw_record_count"]
+                or proof["raw_inventory"] != dated[0]["raw_inventory"] + [[v["code"], v["name"]] for v in links]
+                or len({v["cid"] for v in links}) != 1 or any(
+                    v["index"] != index or not re.fullmatch(r"\d{6}", v["cid"])
+                    or v["anchor"] == index or not INDEX_PATTERN.fullmatch(v["anchor"])
+                    or not re.fullmatch(r"[0-9a-f]{64}", v["anchor_sha256"])
+                    or not re.fullmatch(r"[0-9a-f]{64}", v["page_sha256"])
+                    or v["received"][:10] != collection["source_trade_date"]
+                    or v["received"] > datetime.fromisoformat(str(collection["observed_at"])).isoformat()
+                    for v in links)):
+            raise RuntimeError("THS stock profile identity or coverage differs")
     if evidence := proof.get("rank_evidence"):
-        if evidence["unquoted"] and not any(p["source"].startswith(f"native_rank:{index}:8:a")
-                                            and r == rows for p,r in verified):
+        ascending = proof["source"].startswith(f"native_rank:{index}:8:a")
+        opposite = "d" if ascending else "a"
+        if (ascending or evidence["unquoted"]) and not any(
+                p["source"].startswith(f"native_rank:{index}:8:{opposite}") and r == rows for p,r in verified):
             raise RuntimeError("THS unquoted members lack an independent native ranking")
         observed = datetime.fromisoformat(str(collection["observed_at"]))
         if observed.date().isoformat() != evidence["trade_date"] or observed.hour < 15:
@@ -501,6 +595,30 @@ def sync_member_partitions(engine, catalog, *, deadline_seconds: int = 1800):
         "catalog_sha256": catalog_hash,
     })
     collections, partitions, saved, pending, last_progress_at = {}, {}, {}, [], None
+    concepts = {str(r["index_code"]): str(r["concept_code"]) for r in records}
+    profiles, profile_lock = None, threading.Lock()
+
+    def stock_links(index, members):
+        nonlocal profiles
+        if datetime.now().date().isoformat() != as_of or datetime.now().hour < 15:
+            return []
+        with profile_lock:
+            if profiles is None:
+                profiles = []
+                for code, (anchor, name, digest) in sorted(_unquoted_candidates(engine, saved, as_of).items()):
+                    try:
+                        page = directory_reader(STOCK_CONCEPT_URL.format(stock_code=code))
+                    except RuntimeError as exc:
+                        if getattr(getattr(exc.__cause__, "response", None), "status_code", None) == 404:
+                            continue
+                        raise
+                    received = datetime.now().replace(microsecond=0).isoformat()
+                    bindings = _stock_bindings(page, code, name)
+                    if bindings:
+                        profiles.append((bindings, dict(code=code, name=name, anchor=anchor, anchor_sha256=digest,
+                            received=received, page_sha256=hashlib.sha256(page.encode("utf8","surrogatepass")).hexdigest())))
+        return [dict(item, index=index, cid=concepts[index]) for mapping, item in profiles
+                if item["code"] not in members and mapping.get(index) == concepts[index]]
 
     def remember(index, collection, *, published_reuse=False):
         nonlocal last_progress_at
@@ -527,6 +645,15 @@ def sync_member_partitions(engine, catalog, *, deadline_seconds: int = 1800):
                     or collection.get("source_trade_date") != as_of):
                 raise ValueError("THS source shard identity differs")
             validate_collection(collection)
+            for proof in collection["source_proofs"]:
+                if any(v["cid"] != concepts[index] for v in proof.get("links", ())):
+                    raise ValueError("THS stock link catalog identity differs")
+                for link in proof.get("links", ()):
+                    anchor = shards.load(link["anchor"])
+                    if (not anchor or anchor["index_code"] != link["anchor"] or anchor["source_trade_date"] != as_of
+                            or anchor["raw_inventory_sha256"] != link["anchor_sha256"]
+                            or {"stock_code": link["code"], "short_name": link["name"]} not in anchor["members"]):
+                        raise ValueError("THS stock link reference missing")
         except (ValueError, RuntimeError, KeyError, TypeError):
             continue
         saved[index] = collection
@@ -568,7 +695,7 @@ def sync_member_partitions(engine, catalog, *, deadline_seconds: int = 1800):
         pool = ThreadPoolExecutor(max_workers=4)
         try:
             futures = {pool.submit(collect_members, str(row["index_code"]), as_of=as_of,
-                                   fetch=reader, directory_fetch=directory_reader): row
+                                   fetch=reader, directory_fetch=directory_reader, stock_links=stock_links): row
                        for row in pending}
             handled: set[str] = set()
             for progress, future in enumerate(as_completed(futures), start=1):

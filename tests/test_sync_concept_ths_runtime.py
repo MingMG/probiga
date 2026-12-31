@@ -289,7 +289,7 @@ def test_saved_short_directory_requires_matching_dated_proof_and_independent_ran
         members.validate_collection(dict(result, source_proofs=result["source_proofs"][1:]))
 
 
-@pytest.mark.parametrize("case", ["live", "short", "bad_quote", "wrong_day", "without_price", "quoted_extra",
+@pytest.mark.parametrize("case", ["live", "short", "bad_quote", "cached_quote", "wrong_day", "without_price", "quoted_extra",
                                   "reverse_changed", "header_rank_short"])
 def test_native_complete_live_members_and_unquoted_identity(member_db, monkeypatch, case):
     class Clock(datetime):
@@ -308,6 +308,8 @@ def test_native_complete_live_members_and_unquoted_identity(member_db, monkeypat
         first = {"5":"002371", "55":"北方华创", "6":"507.68", "7":"502.00", "8":"522.33",
                  "9":"495.80", "10":"517" if case == "bad_quote" else "518.60"}
         second = {"5":"301700", "55":"季丰电子", "6":"", "7":"", "8":"", "9":"", "10":""}
+        if case == "cached_quote" and order == "d":
+            first["10"] = "512.34"
         if case == "quoted_extra":
             second["8"] = "9"
         if order == "a" and case == "reverse_changed":
@@ -324,16 +326,57 @@ def test_native_complete_live_members_and_unquoted_identity(member_db, monkeypat
     def collect():
         return members.collect_members("885897", as_of="2026-12-30" if case=="wrong_day" else "2026-12-31",
                                        fetch=rank, directory_fetch=lambda _:html)
-    if case not in {"live","short"}:
+    if case not in {"live","short","cached_quote"}:
         with pytest.raises(RuntimeError, match="THS "):
             collect()
         return
     result = collect()
     members.validate_collection(result)
+    if case == "cached_quote":
+        chosen = next(p for p in result["source_proofs"] if p["raw_inventory_sha256"] == result["raw_inventory_sha256"])
+        assert chosen["source"].endswith(":a15")
+        assert chosen["rank_evidence"]["prices"]["002371"][-1] == "518.60"
     assert result["members"][-1] == {"stock_code":"301700", "short_name":"季丰电子"}
     assert members.publish_members(member_db, result, concept_code="300007") == 2
     with pytest.raises(RuntimeError, match="independent native ranking"):
-        members.validate_collection(dict(result, source_proofs=result["source_proofs"][:-1]))
+        kept = result["source_proofs"][1:] if case == "cached_quote" else result["source_proofs"][:-1]
+        members.validate_collection(dict(result, source_proofs=kept))
+
+
+def test_verified_sibling_and_native_stock_link_complete_short_f10(member_db, monkeypatch):
+    class Clock(datetime):
+        @classmethod
+        def now(cls):
+            return cls(2026, 9, 11, 17)
+    monkeypatch.setattr(members, "datetime", Clock)
+    catalog = pd.DataFrame([{"index_code": "885772", "concept_code": "300917"},
+                            {"index_code": "885956", "concept_code": "308606"}])
+    identity = members.result_hash([["885772","300917"],["885956","308606"]])
+    store = members.AcquisitionShards("ths_native_members",dict(source_trade_date="2026-09-11", catalog_sha256=identity))
+    store.save("885772", collection("885772", ("603295",)))
+    calls = []
+    def request(self, url):
+        calls.append(url)
+        if url.endswith("/48/885956/"):
+            return _dated_members("885956", 2, ["600001"], "2026-09-11")
+        if url.endswith("/603295/concept.html"):
+            return ('<title>股票(603295) 概念题材_F10_同花顺金融服务网</title>'
+                    '<input id="stockCode" value="603295"><input id="stockName" value="股票">'
+                    '<input id="F001" value="A">最新价： -- 涨跌幅： --'
+                    '<table><tr><td class="gnName" clid="885956">智慧政务</td>'
+                    '<td class="retractCon" cid="308606"></td></tr></table>')
+        raise AssertionError("no blocked rank request")
+    monkeypatch.setattr(members.PublicReader, "__call__", request)
+    monkeypatch.setattr(members,"_unquoted_candidates",lambda engine,saved,day:{
+        "603295":("885772","股票",saved["885772"]["raw_inventory_sha256"])})
+    result = members.sync_member_partitions(member_db, catalog)
+    assert result["status"] == "COMPLETE" and result["published_row_count"] == 3
+    part = store.load("885956")
+    members.validate_collection(part)
+    assert part["source_proofs"][-1]["links"][0]["cid"] == "308606"
+    assert members.sync_member_partitions(member_db, catalog)["rows_written"] == 0 and len(calls) == 2
+    with pytest.raises(RuntimeError, match="stock profile"):
+        members.validate_collection(dict(part,source_proofs=part["source_proofs"][1:]))
 
 
 @pytest.mark.parametrize("index,expected,duplicated", [
