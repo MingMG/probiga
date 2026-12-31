@@ -946,18 +946,19 @@
             return '<div style="margin-top:10px"><strong>单边滑点 0.50% · 往返 100 基点</strong>　' + rows.length +
                 ' 组独立账户，历史数值达标 ' + totals.PASS + ' 组，未达标 ' + totals.FAIL + ' 组，未知 ' + totals.UNKNOWN + ' 组。</div>' +
                 '<div>上、下半年收益均为正，原账户及重算最大回撤均不超过 10%，静态扣除和动态重算后收益均为正才算达标。少于 20 笔标为小样本，覆盖不足时仅代表合格日。</div>' +
-                '<div>静态计算从原账扣除净盈利最多的三笔。动态计算跳过对应买单，重算余额、持仓和后续成交。仅对静态扣除后为正的组和 C_TIME 对照组重算，盈利交易不足三笔时未知。事后选出的三笔不能用作买入信号，多组择优存在过拟合风险。</div>' +
+                '<div>静态计算从原账扣除净盈利最多的三笔。动态计算跳过对应买单，重算余额、持仓和后续成交。仅对有三笔盈利且静态扣除后为正的组和有三笔盈利的 C_TIME 对照组重算。事后选出的三笔不能用作买入信号，多组择优存在过拟合风险。</div>' +
+                '<div>任一账户缺证、余仓或因缺口未触及目标买单，初筛均为未知。其余组如已有亏损、回撤超限或半年、静态扣除后收益非正，即使盈利不足三笔也未达标。重算时因持仓或资金限制已受阻的买单单列。</div>' +
                 '<details><summary style="cursor:pointer;font-weight:600">查看逐组压力测试 · ' + esc(bt.period) + '</summary>' +
                 '<div style="overflow:auto;max-height:430px"><table class="sc-table" style="text-align:right;white-space:nowrap">' +
                 '<thead style="position:sticky;top:0;background:white"><tr><th>策略</th><th>初筛</th><th>原账成交</th><th>收益 / 回撤</th><th>上半年</th><th>下半年</th>' +
-                '<th>前三笔合计（元）</th><th>静态扣除后</th><th>主动跳过 / 已受阻</th><th>重算成交</th><th>重算收益 / 回撤</th><th>合格日</th></tr></thead><tbody>' +
+                '<th>前三笔合计（元）</th><th>静态扣除后</th><th>主动跳过 / 已受阻 / 未触及</th><th>重算成交</th><th>重算收益 / 回撤</th><th>合格日</th></tr></thead><tbody>' +
                 rows.sort(function (a,b) { return Number(b.strategy === 'C_TIME') - Number(a.strategy === 'C_TIME'); }).map(function (row) {
                     var rerun = tests.get(row.strategy);
                     var amount = row.top3_count === 3 ? fmtNum(row.top3_pnl_cny) : row.top3_count == null ? '未知' : '仅 ' + esc(row.top3_count) + ' 笔盈利';
                     return '<tr><td>' + esc(row.strategy) + '</td><td>' + esc(status[bt.stress_100[row.strategy]]) +
                         '</td><td>' + trades(row.trades) + '</td><td>' + result(row) + '</td><td>' + half(row, 'h1') +
                         '</td><td>' + half(row, 'h2') + '</td><td>' + amount + '</td><td>' + (row.ex_top3_pct == null ? '未知' : fmtPct(row.ex_top3_pct)) +
-                        '</td><td>' + (rerun ? esc(rerun.omitted_count) + ' / ' + esc(rerun.blocked_count) : '—') +
+                        '</td><td>' + (rerun ? esc(rerun.omitted_count) + ' / ' + esc(rerun.blocked_count) + ' / ' + esc(rerun.unreached_count) : '—') +
                         '</td><td>' + (rerun ? trades(rerun.trades) : '—') + '</td><td>' + result(rerun) +
                         '</td><td>' + esc(row.eligible_days) + '/' + esc(row.decision_days) + '</td></tr>';
                 }).join('') + '</tbody></table></div></details>';

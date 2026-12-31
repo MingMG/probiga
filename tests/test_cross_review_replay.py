@@ -211,7 +211,7 @@ def test_full_stress_review_redacts_orders_and_fits_windows(tmp_path, monkeypatc
                 first40_summary=rows, middle40_summary=rows, recent_summary=rows, excluded_buy_prefixes=["688"],
                 close_summary={str(y): [r for r in rows if r["strategy"] in review.IDEAS] for y in range(2024, 2027)},
                 without_winner_summary=[dict(r, omitted_entry="NEVER_SEND") for r in rows if r["cost_bps"] >= 50],
-                without_top3_summary=[dict(r, omitted_count=2, blocked_count=1,
+                without_top3_summary=[dict(r, omitted_count=2, blocked_count=1, unreached_count=0,
                                            omitted_entries=["NEVER_SEND"] * 3, omission_reasons=["NEVER_SEND"] * 3)
                                       for r in rows if r["cost_bps"] == 100],
                 etf_summary=dict(return_pct=12.345678, max_close_drawdown_pct=12.345678,
@@ -233,7 +233,8 @@ def test_full_stress_review_redacts_orders_and_fits_windows(tmp_path, monkeypatc
         assert "NEVER_SEND" not in prompt and "09:32" in task["rules"]
         assert len(public["stress_100"]) == len(review.STUDY_NAMES)
         assert public["stress_100"]["C_TIME"] == [63,h1,60,h2,3,34567.89,rows[0]["ex_top3_pct"],"PASS"]
-        assert public["omit_top3"]["C_TIME"] == [123,annual,9.987654,0,0,2,1]
+        assert public["omit_top3"]["C_TIME"] == [123,annual,9.987654,0,0,2,1,0]
+        assert "因缺口未触及数" in public["notes"] and "未触及买单均未知" in task["rules"]
         assert [r[0] for r in public["omit_max"]["C_TIME"]] == [50,100]
         assert "CT_CONFIRM" in public["minute_order"] and "CT_CONFIRM" not in public["close_order"]
     _check_windows(prompts)

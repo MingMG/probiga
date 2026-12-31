@@ -677,7 +677,9 @@ def _without_top3(result, summary, market, dates, signals, rules, coverage):
         if (len(targets) != 3 or count == 0
                 or count != sum(o.get("reason") == "OMITTED_WINNER_STRESS" for o in orders)):
             raise ValueError("top3 omission count mismatch")
-        row.update(omitted_entries=targets, omission_reasons=reasons, omitted_count=count, blocked_count=3-count)
+        unreached = reasons.count("UNREACHED_AFTER_GAP")
+        row.update(omitted_entries=targets, omission_reasons=reasons, omitted_count=count,
+                   blocked_count=3-count-unreached, unreached_count=unreached)
     path = market.folder / "without-top3.json"
     save(path, stress)
     market.hashes[path.name] = _hash(path.read_bytes())

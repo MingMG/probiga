@@ -44,7 +44,7 @@ CHECKS = ("causality", "cash", "positions", "coverage", "out_of_sample")
 GEMINI = "Gemini Neon (Medium)"
 RULES = """历史模拟研究，每组独立5万元现金，最多同时持有两只。cost_bps 为往返滑点合计，另收手续费。
 首轮与双方交叉轮都必须核对最大回撤，比较往返0.50%和1.00%压力（50/100bps），核实交易笔数，少于20笔标注小样本。
-如有stress_100，两轮均须复核C_TIME及全部100bps（单边0.50%）初筛，核对未知组数。原账户回撤≤10%、H1/H2均正、静态扣掉最大三笔净盈利仍正，动态跳过这三笔重算收益>0且回撤≤10%才达标。三笔来自事后排序，不可用作事前信号。缺证或不足三笔盈利须保留未知。多策略择优有过拟合风险，验证须冻结规则并向前检验。
+如有stress_100，两轮均须复核C_TIME及全部100bps（单边0.50%）初筛，核对未知组数。原账户回撤≤10%、H1/H2均正、静态扣掉最大三笔净盈利仍正，动态跳过这三笔重算收益>0且回撤≤10%才达标。任一账户缺口、余仓或缺口后未触及买单均未知。否则已知亏损、回撤超限或已知半年、静扣收益非正优先判未达标，其余证据不足才未知。三笔来自事后排序，不可用作事前信号。多策略择优有过拟合风险，验证须冻结规则并向前检验。
 检查最大单笔正盈利贡献 best_pnl_cny（元）及扣除此笔贡献后的净收益率 ex_best_pct（%），说明是否依赖单笔盈利。ex_best_pct 只做扣减，若有 omit_max 须另核对重算资金路径。缺字段、缺口、无交易或余仓时这两项未知，禁止反推。核验结果写入 evidence。
 summary 为全区间。first40_summary、middle40_summary、recent_summary 如有，为末120个交易日依次三段各40日，分别另起5万元诊断，和全区间重叠，非独立样本外。每段期末仍有持仓时不可当作完整退出。
 eligible_days 是各必需分支至少有一只有合格输入的证券的日期数，decision_days 为考察日数。即使二者相等也不代表全市场覆盖。覆盖不全时收益只代表可观察子集，未发生交易不得称为盈利。
@@ -285,10 +285,10 @@ def _compact_study(evidence, historical):
             for row in evidence["summary"] if row["cost_bps"] == 100}
         compact["omit_top3"] = {
             row["strategy"]:[row[k] for k in ("trades","return_pct","max_drawdown_pct","missing",
-                                               "open_positions","omitted_count","blocked_count")]
+                                               "open_positions","omitted_count","blocked_count","unreached_count")]
             for row in evidence["without_top3_summary"]}
         compact["notes"] += (" stress_100按stress_columns，screen仅为历史数值初筛。omit_top3是100档重算"
-                             "[笔数,收益%,回撤%,缺口,余仓,主动跳过数,路径调整后已受阻数]。"
+                             "[笔数,收益%,回撤%,缺口,余仓,主动跳过数,路径调整后已受阻数,因缺口未触及数]，后三项合计3。"
                              "仅静态扣三笔为正及C_TIME且有三笔盈利时重算，未列出表示未测。")
     return compact
 

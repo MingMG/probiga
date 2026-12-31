@@ -243,14 +243,17 @@ def _stress_tests(report, summary):
     raw = report["without_top3_summary"]
     reruns = _report_rows(raw, True, policy_snapshot=snapshot, expected_pairs=targets)
     dynamic = {}
-    for row, source in zip(reruns, raw):
-        omitted, blocked = source["omitted_count"], source["blocked_count"]
+    by_name = {r["strategy"]:r for r in raw}
+    for row in reruns:
         name = row["strategy"]
-        if (type(omitted) is not int or type(blocked) is not int or not 1 <= omitted <= 3
-                or omitted + blocked != 3
+        source = by_name[name]
+        counts = {k:source[k] for k in ("omitted_count","blocked_count","unreached_count")}
+        if (any(type(n) is not int or n < 0 for n in counts.values())
+                or not counts["omitted_count"] or sum(counts.values()) != 3
+                or (counts["unreached_count"] and not row["missing"])
                 or any(row[k] != full[name][k] for k in ("eligible_days", "decision_days"))):
             raise ValueError("invalid omission accounting")
-        row.update(omitted_count=omitted, blocked_count=blocked)
+        row.update(counts)
         dynamic[name] = row
 
     def known(row):
@@ -262,13 +265,13 @@ def _stress_tests(report, summary):
                 and 0 <= row["max_drawdown_pct"] <= 100 and row["eligible_days"])
 
     def screen(row, rerun):
-        if (not known(row) or row["top3_count"] != 3
-                or row["h1_return_pct"] is None or row["h2_return_pct"] is None):
+        if not known(row) or (rerun and (rerun["missing"] or rerun["open_positions"])):
             return "UNKNOWN"
-        if (row["max_drawdown_pct"] > 10 or row["ex_top3_pct"] <= 0
-                or row["h1_return_pct"] <= 0 or row["h2_return_pct"] <= 0):
+        # Missing a third winner cannot erase an observed loss or drawdown.
+        returns = (row["return_pct"], row["h1_return_pct"], row["h2_return_pct"], row["ex_top3_pct"])
+        if row["max_drawdown_pct"] > 10 or any(value is not None and value <= 0 for value in returns):
             return "FAIL"
-        if not known(rerun):
+        if None in returns or not known(rerun):
             return "UNKNOWN"
         return "PASS" if rerun["return_pct"] > 0 and rerun["max_drawdown_pct"] <= 10 else "FAIL"
 

@@ -302,7 +302,7 @@ def test_top3_replays_freed_slot_preserves_later_blocks_and_cash(tmp_path):
     assert progress[-1] == ("without top3 " + days[-1], len(days), len(days))
     assert {(s["strategy"], s["cost_bps"]) for s in stress} == {("C_TIME", 100), ("W3", 100)}
     ct = next(row for row in stress if row["strategy"] == "C_TIME")
-    assert ct["omitted_count"] == 1 and ct["blocked_count"] == 2
+    assert ct["omitted_count"] == 1 and ct["blocked_count"] == 2 and ct["unreached_count"] == 0
     assert ct["omission_reasons"] == ["OMITTED_WINNER_STRESS", "INDUSTRY_OCCUPIED", "INDUSTRY_OCCUPIED"]
     assert ct["return_pct"] < 0 and ct["trades"] == 1
     raw = (tmp_path / "without-top3.json").read_bytes()
@@ -321,7 +321,10 @@ def test_top3_replays_freed_slot_preserves_later_blocks_and_cash(tmp_path):
     blocked = task._without_top3(original, rows, market, days, picks, rules, [])
     gap = next(s for s in blocked if s["strategy"] == "C_TIME")
     assert gap["missing"] and gap["return_pct"] is None
-    assert gap["omission_reasons"].count("UNREACHED_AFTER_GAP") == 2
+    assert gap["omission_reasons"].count("UNREACHED_AFTER_GAP") == gap["unreached_count"] == 2
+    assert gap["omitted_count"] == 1 and gap["blocked_count"] == 0
+    assert all(s["omitted_count"] + s["blocked_count"] + s["unreached_count"] == 3
+               for s in stress + blocked)
 
 
 def test_reuse_market_minutes_for_a_subset_and_fetch_only_new_codes(tmp_path):

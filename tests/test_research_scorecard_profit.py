@@ -182,7 +182,7 @@ def _stress_report():
     report["without_winner_summary"] = [dict(r, omitted_entry="omit this")
                                          for r in report["summary"] if r["cost_bps"] >= 50]
     report["without_top3_summary"] = [
-        dict(r, trades=17, h1_trades=5, omitted_count=2, blocked_count=1,
+        dict(r, trades=17, h1_trades=5, omitted_count=2, blocked_count=1, unreached_count=0,
              omitted_entries=["omit this"] * 3, omission_reasons=["omit this"] * 3)
         for r in report["summary"] if r["cost_bps"] == 100]
     return report
@@ -199,7 +199,9 @@ def test_screen_is_per_book_and_never_a_strategy_approval(tmp_path, monkeypatch)
     reruns["COMBO3"].update(return_pct=0., best_pnl_cny=2000., ex_best_pct=-4.,
                             h1_return_pct=0., h2_return_pct=0., ex_top3_pct=-10.)
     reruns["COMBO4"].update(missing=1, top3_count=None, top3_pnl_cny=None, ex_top3_pct=None,
+                            omitted_count=1, blocked_count=1, unreached_count=1,
                             h1_return_pct=None, h2_return_pct=None)
+    report["without_top3_summary"].reverse()
     card = _read(tmp_path, monkeypatch, report)
     assert card["status"] == "COMPLETE"
     assert card["stress_100"] == {"W1":"PASS", "W2":"FAIL", "W3":"FAIL", "W4":"UNKNOWN",
@@ -211,12 +213,15 @@ def test_screen_is_per_book_and_never_a_strategy_approval(tmp_path, monkeypatch)
     assert "omit this" not in json.dumps(card)
     html = _render(card)
     assert "历史数值达标 2 组，未达标 5 组，未知 2 组" in html
-    assert "17 笔 · 小样本" in html and "2 / 1" in html
+    assert "17 笔 · 小样本" in html and "2 / 1 / 0" in html and "1 / 1 / 1" in html
+    assert "因缺口未触及目标买单" in html
     assert "09:32" in html and "单边滑点 0.50%" in html and "过拟合" in html
 
 
 @pytest.mark.parametrize("bad", [{"top3_pnl_cny":4500.}, {"top3_count":2}, {"h1_trades":False},
                                  {"h1_return_pct":3.}, {"omitted_count":0}, {"blocked_count":0},
+                                 {"unreached_count":False}, {"unreached_count":1, "blocked_count":0},
+                                 {"unreached_count":-1, "blocked_count":2},
                                  {"h2_return_pct":float("nan")}, {"cost_bps":50}])
 def test_contradictory_top_three_evidence_is_rejected(tmp_path, monkeypatch, bad):
     report = _stress_report()
@@ -232,3 +237,31 @@ def test_short_positive_history_is_unknown_and_c_time_requires_control(tmp_path,
     assert _read(tmp_path, monkeypatch, report)["stress_100"]["W1"] == "UNKNOWN"
     report["without_top3_summary"] = [r for r in report["without_top3_summary"] if r["strategy"] != "C_TIME"]
     assert _read(tmp_path, monkeypatch, report) == {"status":"BLOCKED"}
+
+
+def test_known_adverse_evidence_precedes_small_sample_but_not_gaps_or_open_positions(tmp_path, monkeypatch):
+    report = _stress_report()
+    main = {r["strategy"]:r for r in report["summary"] if r["cost_bps"] == 100}
+    for r in main.values():
+        r.update(trades=5, h1_trades=5, h2_trades=None, h2_return_pct=None,
+                 h1_return_pct=10.25, top3_count=2, top3_pnl_cny=None, ex_top3_pct=None)
+    report["without_top3_summary"] = []
+    main["W1"].update(return_pct=-3., h1_return_pct=None, ex_best_pct=-7.)
+    main["W2"]["max_drawdown_pct"] = 35.
+    main["W3"]["h1_return_pct"] = 0.
+    main["W4"].update(top3_count=3, top3_pnl_cny=5125., ex_top3_pct=0.)
+    for name, reason in (("COMBO3","missing"), ("COMBO4","open_positions")):
+        main[name].update({reason:1}, max_drawdown_pct=35., h1_return_pct=None, top3_count=None,
+                          best_pnl_cny=None, ex_best_pct=None)
+    card = _read(tmp_path, monkeypatch, report)
+    assert card["stress_100"] == {name:"FAIL" if name in ("W1","W2","W3","W4") else "UNKNOWN"
+                                   for name in main}
+
+
+def test_gap_in_c_time_rerun_takes_priority_over_static_failure(tmp_path, monkeypatch):
+    report = _stress_report()
+    row = next(r for r in report["without_top3_summary"] if r["strategy"] == "C_TIME")
+    row.update(missing=1, omitted_count=1, blocked_count=0, unreached_count=2,
+               top3_count=None, top3_pnl_cny=None, ex_top3_pct=None, h1_return_pct=None, h2_return_pct=None)
+    card = _read(tmp_path, monkeypatch, report)
+    assert card["stress_100"]["C_TIME"] == "UNKNOWN"
