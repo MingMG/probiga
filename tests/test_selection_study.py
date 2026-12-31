@@ -37,6 +37,20 @@ def test_close_and_morning_are_distinct_information_sets():
     assert early == picks(False) and not picks(True)
 
 
+def test_restricted_shares_can_describe_the_market_but_never_occupy_a_rank():
+    from server.common.research_execution_math import can_buy
+    assert all(not can_buy(c) for c in ("688001","688999.SH","sh688321","SH.688688"))
+    assert all(can_buy(c) for c in ("600688","300688","000688"))
+    daily, dates = example()
+    daily.codes = {"688001":0,"688002":1,"600688":2}
+    for key, value in daily.data.items():
+        daily.data[key] = np.repeat(value, 3, axis=1)
+    for opening in (True, False):
+        picks, coverage = choose(daily, dates, dates[-1], dates[-2], opening_filter=opening)
+        assert picks and {p["code"] for p in picks} == {"600688"}
+        assert coverage[0]["G_TREND"] == 1
+
+
 def test_same_signal_risk_sizing_and_trailing_stop():
     daily, bars = data(DAYS)
     picks = [signal(weapon=name) for name in ("G_TREND","JOINT")]
@@ -99,6 +113,32 @@ def test_remove_one_net_winner_only_with_complete_book():
     for issue in (dict(missing=["gap"]), dict(holding={"code":A}), dict(trades=[]),
                   dict(open_positions=[A]), dict(checks={"cash":False})):
         assert job.contribution(book | issue) == dict(ex_best_pct=None, best_pnl_cny=None)
+
+
+def test_omitting_top_profit_frees_next_day_slot_and_replays_cash(tmp_path):
+    from tests.test_causal_replay import change, B
+    daily, bars = data(DAYS, (A,B))
+    change(bars, DAYS[1], {"09:31":10.71, "09:32":10.42})
+    change(bars, DAYS[2], {"09:31":9.5, "09:32":9.6}, B)
+    picks = [signal(), signal(day=DAYS[1], code=B)]
+    original = replay_costs(DAYS, picks, daily, bars, slippages=(.005,.01), strategies=["W3"])
+    rows = job._summary(original, [])
+    assert all(row["return_pct"]>0 and row["ex_best_pct"] == 0 for row in rows)
+    # Force the stress branch separately from its strict positive-contribution filter.
+    class Data(dict):
+        def progress(self,*args):
+            pass
+    market = Data(bars)
+    market.daily, market.folder, market.hashes = daily, tmp_path, {}
+    assert job._without_winner(original, rows, market, DAYS, picks, {}, []) == []
+    rerun = job._without_winner(original, [dict(row, ex_best_pct=.1) for row in rows],
+                               market, DAYS, picks, {}, [])
+    assert len(rerun)==2 and all(row["return_pct"]<0 for row in rerun)
+    book = job.json.loads((tmp_path/"without-winner.json").read_bytes())["0.005"]["W3"]
+    assert book["trades"][0]["code"] == B and book["orders"][0]["reason"] == "OMITTED_WINNER_STRESS"
+    assert all(book["checks"].values())
+    with pytest.raises(ValueError, match="restricted"):
+        replay_costs(DAYS, [signal(code="688001")], daily, bars)
 
 
 def test_close_order_does_not_use_future_high_or_reuse_proceeds():

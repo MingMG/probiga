@@ -22,10 +22,12 @@ from typing import Any, Mapping, Sequence
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
-from server.common.research_execution_math import _execution_fee
+from server.common.research_execution_math import _execution_fee, can_buy
 from server.engine.causal_replay import ACCOUNT, entry_quantity, fill_reason
 from server.engine.market_truth import _kv_read, _kv_write
-from server.engine.solo_risk_guard import UNIFIED_PAPER_INITIAL_CASH, _auction_evidence, _confirmed_auction
+from server.engine.solo_risk_guard import (
+    UNIFIED_PAPER_INITIAL_CASH, _auction_evidence, _confirmed_auction, _reject_restricted_buys,
+)
 from server.engine.verified_strategy import MAX_PER_INDUSTRY, VERIFIED_STRATEGY_VERSION
 
 _LOG = logging.getLogger(__name__)
@@ -247,7 +249,7 @@ def _freeze_entries(book, candidates, now, spec):
             break
         code = str(it.get("stock_code") or "")
         industry = it.get("industry") or ""
-        if (len(code) != 6 or not code.isdigit() or it.get("watch_only")
+        if (len(code) != 6 or not code.isdigit() or not can_buy(code) or it.get("watch_only")
                 or any(p["stock_code"] == code for p in held)
                 or (industry and sum(p.get("industry") == industry for p in held) >= MAX_PER_INDUSTRY)):
             continue
@@ -269,6 +271,8 @@ def _freeze_entries(book, candidates, now, spec):
 
 
 def _settle_entry(book, order, bar, day, spec):
+    if not can_buy(order["stock_code"]):
+        return "BUY_NOT_PERMITTED"
     shares = order["shares"]
     start = order["signal_at"]
     if bar["suspended"]:
@@ -420,6 +424,8 @@ def _review_through(conn, books, through, review):
             for book in due.values():
                 book.update(review_status="BLOCKED", blocked_date=day)
             break
+        for book in due.values():
+            _reject_restricted_buys(book)
         names = {p["stock_code"]: p.get("stock_name") or p["stock_code"] for book in due.values()
                  for p in [*book["pending_orders"], *book["open_positions"]]}
         bars = _paper_quotes(conn, day, names)

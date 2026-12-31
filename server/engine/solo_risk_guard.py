@@ -15,6 +15,8 @@ from zoneinfo import ZoneInfo
 import numpy as np
 from sqlalchemy import text
 
+from server.common.research_execution_math import can_buy
+
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 
@@ -784,7 +786,8 @@ def _freeze_paper_buys(state, pool, truth, caps, now):
         return (vp.get("strategy_key") or it.get("strategy_key")) == "tamed_leader" or (
             vp.get("exit_profile") or it.get("exit_profile")) == "au_quick"
 
-    for item in sorted(candidates, key=quick):
+    eligible = (it for it in candidates if can_buy(it.get("stock_code")))
+    for item in sorted(eligible, key=quick):
         if len(held) >= WALLETS["main"]["slots"] or remaining <= 0:
             break
         code = str(item.get("stock_code") or "").strip()
@@ -835,11 +838,21 @@ def _freeze_paper_buys(state, pool, truth, caps, now):
     return orders
 
 
+def _reject_restricted_buys(book):
+    """Archive excluded pending entries before requiring quotes. Existing positions still need marks."""
+    for order in list(book.get("pending_orders") or []):
+        if not can_buy(order["stock_code"]):
+            book["pending_orders"].remove(order)
+            book.setdefault("unfilled_orders", []).insert(0, {**order, "reason": "BUY_NOT_PERMITTED"})
+
+
 def _paper_buy(state, order, bar, day):
     from server.common.research_execution_math import _execution_fee
     from server.engine.causal_replay import ACCOUNT, fill_reason
     from server.engine.verified_strategy import S4_PARTIAL_TP_PCT, TAMED_LEADER_QUICK_TP_PCT
 
+    if not can_buy(order["stock_code"]):
+        return "BUY_NOT_PERMITTED"
     if bar["suspended"]:
         return "SUSPENDED"
     stamp, price, volume = bar["minutes"][0]
@@ -1056,6 +1069,7 @@ def _mark_minute_drawdown(state, at):
 
 
 def _review_paper_day(conn, state, day, truth):
+    _reject_restricted_buys(state)
     orders = state.get("pending_orders", [])
     evidence = _auction_evidence(state, day)
     frozen = evidence["status"] == "COMPLETE"
@@ -1212,11 +1226,10 @@ def record_shadow_snapshot(engine, cockpit_payload: dict[str, Any]) -> dict[str,
     if not td:
         return {"recorded": 0, "trade_date": "", "status": "empty"}
     pb = cockpit_payload.get("playbooks") or {}
-    items: list[tuple[str, dict[str, Any]]] = [
-        ("TRACK_A_DRAGON", x) for x in (pb.get("dragons") or [])[:3]
-    ] + [
-        ("TRACK_B_ALL_WEATHER", x) for x in (pb.get("pullbacks") or [])[:3]
-    ]
+    items = []
+    for key, track in (("dragons", "TRACK_A_DRAGON"), ("pullbacks", "TRACK_B_ALL_WEATHER")):
+        eligible = [x for x in pb.get(key) or [] if can_buy(x.get("stock_code"))]
+        items.extend((track, x) for x in eligible[:3])
     recorded = 0
     now_str = _now_shanghai_str()
     with engine.begin() as conn:

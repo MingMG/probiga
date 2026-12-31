@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 from sqlalchemy import text
 
+from server.common.research_execution_math import can_buy
 from server.engine.strategy_rule_language import select_rule_rows, validate_rule
 
 _RULES = {
@@ -126,6 +127,7 @@ def _panel(frame, days, stocks):
     good = ((c > 0) & (p > 0) & (low > 0) & (op > 0) & (h >= np.maximum(c, op))
             & (low <= np.minimum(c, op)) & (a > 0) & (v > 0))
     panel["allowed"] = allowed & good
+    panel["can_buy"] = np.array([can_buy(code) for code in stocks], dtype=bool)
     panel["good"] = good
     panel["change"] = np.divide(c, p, out=np.full(shape, np.nan), where=good) - 1
     return panel
@@ -141,6 +143,10 @@ def _daily_rules(panel, i, stocks, rules, coverage):
         return {}
     mean = sum(map(float, changes[indices])) / len(indices)
     market = dict(market_breadth_pct=float((changes[indices] > 0).mean() * 100), market_change_pct=mean)
+    # Market statistics use the exchange universe. Rank only the account's universe.
+    indices = indices[panel["can_buy"][indices]]
+    if not len(indices):
+        return {}
     h, low = panel["high"][i], panel["low"][i]
     location = np.divide(c[-1]-low, h-low, out=np.full(len(stocks), .5), where=h > low)
     values = dict(close=c[-1], change_pct=changes, previous_change_pct=r[-2]*100,
@@ -159,7 +165,7 @@ def _daily_rules(panel, i, stocks, rules, coverage):
         complete = np.logical_and.reduce([np.isfinite(values[k]) for k in fields])
         if any(np.isfinite(values[k][indices]).mean() < .9 for k in fields):
             continue
-        coverage[weapon] = int((complete & panel["allowed"][i]).sum())
+        coverage[weapon] = int((complete & panel["allowed"][i] & panel["can_buy"]).sum())
         picks[weapon] = [(row["stock_code"], row["research_rule_score"]) for row in select_rule_rows(rule, rows, market)]
     return picks
 
@@ -239,6 +245,7 @@ def _sleeve_picks(panel, i, days, stocks, industry, sleeves, coverage, native):
     members, stats = {}, {}
     if set(sleeves)-{"V3R_PRICE"} and (eligible & (industry != "")).any():
         members, stats = _industry_stats(panel, i, days, stocks, industry, eligible, f)
+    eligible = eligible & panel["can_buy"]
     has_group = np.isin(industry, list(stats)) if stats else np.zeros(len(stocks), bool)
     # A sector-wide rejection cannot be rescued by per-stock leadership.
     # Avoid expanding all theme memberships on dates the sleeve disallows.

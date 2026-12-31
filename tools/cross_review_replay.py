@@ -41,7 +41,7 @@ CHECKS = ("causality", "cash", "positions", "coverage", "out_of_sample")
 GEMINI = "Gemini Neon (Medium)"
 RULES = """历史模拟研究，5万元现金，最多同时持有两只。cost_bps 为往返滑点合计，另收手续费。
 首轮与双方交叉轮都必须核对最大回撤，比较往返0.50%和1.00%压力（50/100bps），核实交易笔数，少于20笔标注小样本。
-检查最大单笔正盈利贡献 best_pnl_cny（元）及扣除此笔贡献后的净收益率 ex_best_pct（%），说明是否依赖单笔盈利。只是扣减，并未重新回放。缺字段、缺口、无交易或余仓时这两项未知，禁止反推。核验结果写入 evidence。
+检查最大单笔正盈利贡献 best_pnl_cny（元）及扣除此笔贡献后的净收益率 ex_best_pct（%），说明是否依赖单笔盈利。ex_best_pct 只做扣减，若有 omit_max 须另核对重算资金路径。缺字段、缺口、无交易或余仓时这两项未知，禁止反推。核验结果写入 evidence。
 summary 为全区间。first40_summary、middle40_summary、recent_summary 如有，为末120个交易日依次三段各40日，分别另起5万元诊断，和全区间重叠，非独立样本外。每段期末仍有持仓时不可当作完整退出。
 eligible_days 是各必需分支至少有一只有合格输入的证券的日期数，decision_days 为考察日数。即使二者相等也不代表全市场覆盖。覆盖不全时收益只代表可观察子集，未发生交易不得称为盈利。
 09:26按当时信息定委托股数，09:31成交代理取分钟末价，封板逆向、超过10%成交量、超预算不成交。
@@ -271,6 +271,17 @@ def review(source: Path, out: Path, timeout: int = 120):
         if key in data:
             evidence[key] = _freeze(dict(data, summary=data[key]))["summary"]
     public = _compact_study(evidence, data["close_summary"]) if "close_summary" in data else evidence
+    if data.get("excluded_buy_prefixes") == ["688"] and "close_summary" in data:
+        public["notes"] += " 选股排名前排除688。omit_max按策略列出事后跳过最大盈利买入、重算资金路径的[基点,笔数,收益%,回撤%,缺口数,余仓数]，与静态扣减分开判断。"
+        reruns = {}
+        for row in data["without_winner_summary"]:
+            name = row["strategy"]
+            values = [row[k] for k in ("cost_bps","trades","return_pct","max_drawdown_pct","missing","open_positions")]
+            if (name not in STUDY_NAMES or values[0] not in (50,100)
+                    or any(x is not None and (type(x) not in (int,float) or not math.isfinite(x)) for x in values)):
+                raise ValueError("invalid winner omission metrics")
+            reruns.setdefault(name, []).append(values)
+        public["omit_max"] = reruns
     if "etf_summary" in data:
         etf = data["etf_summary"]
         fields = ("return_pct","max_close_drawdown_pct","order_count","unfilled","open_positions","missing")

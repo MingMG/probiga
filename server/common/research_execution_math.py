@@ -7,6 +7,12 @@ from server.common.pit_execution_guard import nonlinear_impact_rate
 from server.trading_v2.config import canonical_json_hash
 RULE_VERSION = "instrument_rules_qmt_v2.0.0"
 
+def can_buy(code: str) -> bool:
+    """The 50k paper account cannot buy 688 shares. Keep them in market statistics."""
+    symbol = str(code).strip().upper().removeprefix("SH.").removeprefix("SH")
+    return not symbol.startswith("688")
+
+
 def _execution_fee(
     value: float,
     *,

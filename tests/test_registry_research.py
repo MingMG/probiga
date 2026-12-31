@@ -51,6 +51,45 @@ def test_wide_history_matches_registered_price_rule_and_native_rank():
     assert actual["A919"] == [(r["stock_code"], r["research_rule_score"]) for r in expected]
 
 
+def test_688_still_counts_for_market_breadth_and_cannot_be_the_only_candidate():
+    frame, days, codes, _ = _bars(n=2)
+    codes = ["600001", "688001.SH"]
+    frame["stock_code"] = np.tile(codes, len(days))
+    i = len(days) - 3
+    panel = rr._panel(frame, days, codes)
+    panel["change"][i] = [-.01, .01]
+    rule = dict(RULE, market_all=[dict(field="market_breadth_pct", op="gte", value=50)])
+    picks = rr._daily_rules(panel, i, codes, {"A919": rule}, {})
+    assert [code for code, _ in picks["A919"]] == ["600001"]
+    panel["good"][i, 0] = False
+    assert not rr._daily_rules(panel, i, codes, {"A919": rule}, {})
+
+
+def test_unbuyable_leaders_do_not_take_registered_or_v3_slots(monkeypatch):
+    frame, days, _, sectors = _bars(n=60)
+    monkeypatch.setattr(rr, "_registry", lambda engine: ([], {"A919": RULE}, _sleeves()))
+
+    def evaluate():
+        return rr.registry_signals(None, frame, days, sectors, None, days[-2], days[-3])
+
+    original = evaluate()
+    blocked = {next(s["code"] for s in original["signals"] if s["weapon"] == key)
+               for key in ("A919", "V3R_PRICE")}
+    renamed = {code: f"688{n:03d}" for n, code in enumerate(sorted(blocked))}
+    for table in (frame, sectors):
+        table["stock_code"] = table.stock_code.replace(renamed)
+    result = evaluate()
+    assert not any(s["code"].startswith("688") for s in result["signals"])
+    for key in ("A919", "V3R_PRICE"):
+        assert result["coverage"][0][key] == 60 - len(blocked)
+        assert len([s for s in result["signals"] if s["weapon"] == key]) == 3
+    source = technical_history(frame)
+    rows, market = feature_frame(source.loc[source.trade_date == days[-3]].to_dict("records"), days[-3])
+    expected = select_rule_rows(RULE, [r for r in rows if not r["stock_code"].startswith("688")], market)
+    assert [(s["code"], s["score"]) for s in result["signals"] if s["weapon"] == "A919"] == [
+        (r["stock_code"], r["research_rule_score"]) for r in expected]
+
+
 def test_past_candidates_immutable_and_industry_cutoff(monkeypatch):
     frame, days, _, sectors = _bars(n=60)
     monkeypatch.setattr(rr, "_registry", lambda engine: ([], {"A919": RULE}, _sleeves()))

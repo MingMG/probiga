@@ -15,6 +15,7 @@ from server.trading_v2.execution_buy_gate import (
     GATE_MODULE,
     evaluate_buy_gate,
     load_current_buy_gate,
+    paper_buy_restricted,
 )
 from server.trading_v2.legacy_strategy_account_boundary import (
     require_legacy_strategy_account,
@@ -1228,6 +1229,10 @@ def materialize_dynamic_shadow_bootstrap_orders(
                         "reason": "BOOTSTRAP_RISK_REJECTED_PREVIOUSLY",
                     })
                 continue
+            code = str(authorization["stock_code"])
+            if paper_buy_restricted(account_id, code):
+                skipped.append({"plan_id": plan_id, "reason": "PAPER_ACCOUNT_BUY_RESTRICTED"})
+                continue
             trade_date = date.fromisoformat(str(authorization["trade_date"])[:10])
             equity_rows = connection.execute(text("""
                 SELECT total_equity
@@ -1261,7 +1266,6 @@ def materialize_dynamic_shadow_bootstrap_orders(
                 minimum_commission_cny=minimum_commission_cny,
                 transfer_fee_rate=transfer_fee_rate,
             )
-            code = str(authorization["stock_code"])
             if (
                 code in state["position_codes"]
                 or code in state["reservation_codes"]
@@ -2334,6 +2338,14 @@ def materialize_internal_paper_orders(
                 skipped.append({
                     "stock_code": code,
                     "reason": "V3_INTENT_ALREADY_MATERIALIZED",
+                })
+                continue
+            if paper_buy_restricted(account_id, code):
+                skipped.append({
+                    "stock_code": code,
+                    "side": "BUY",
+                    "status": "BLOCKED",
+                    "reason": "PAPER_ACCOUNT_BUY_RESTRICTED",
                 })
                 continue
             try:

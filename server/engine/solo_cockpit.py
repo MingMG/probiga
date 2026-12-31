@@ -132,7 +132,7 @@ def _review_status(folder, digest, cutoff):
         return "BLOCKED"
 
 
-def _report_rows(rows, expanded=False, *, policy_snapshot=None):
+def _report_rows(rows, expanded=False, *, policy_snapshot=None, expected_pairs=None):
     from server.engine.causal_replay import _STRATEGIES
     allowed = set(_STRATEGIES)
     if expanded:
@@ -176,7 +176,9 @@ def _report_rows(rows, expanded=False, *, policy_snapshot=None):
         elif best < 0 or abs(row["return_pct"] - 100 * best / 50_000 - remainder) > 1.1e-6:
             raise ValueError("inconsistent profit contribution")
         result.append(row)
-    if len(seen) != len(allowed) * 3:
+    if expected_pairs is None:
+        expected_pairs = {(name,cost) for name in allowed for cost in (25,50,100)}
+    if seen != expected_pairs:
         raise ValueError("incomplete scenario grid")
     return result
 
@@ -225,6 +227,15 @@ def _replay_scorecard(engine, requested_date=None):
                     performance_conclusion="UNKNOWN", real_order_authority=False,
                     period=f"{dates[0]} ~ {dates[-1]}", trading_days=len(dates),
                     summary=rows("summary"), review_status=_review_status(folder, job.result_ref, cutoff))
+        if report.get("excluded_buy_prefixes") == ["688"]:
+            card["excluded_buy_prefixes"] = ["688"]
+            if expanded:
+                names = {r["strategy"] for r in card["summary"]
+                         if r["cost_bps"] in (50,100) and (r["ex_best_pct"] or 0) > 0}
+                stress = _report_rows(report["without_winner_summary"], True, policy_snapshot=snapshot,
+                                      expected_pairs={(name,cost) for name in names for cost in (50,100)})
+                card["without_winner_summary"] = [
+                    {k:v for k,v in r.items() if k not in ("best_pnl_cny", "ex_best_pct")} for r in stress]
         if len(dates) > 40:
             card.update(recent_summary=rows("recent_summary"), recent_period=f"{dates[-40]} ~ {dates[-1]}")
         for field in ("first40_summary", "middle40_summary"):

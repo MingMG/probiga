@@ -41,6 +41,7 @@ from .execution_buy_gate import (
     bound_buy_gate,
     evaluate_buy_gate,
     load_current_buy_gate,
+    paper_buy_restricted,
 )
 from .paper_configuration import is_internal_paper_configuration
 from .policy import load_portfolio_policy
@@ -714,6 +715,8 @@ def _execution_buy_gate_decision(
 
     if str(order.get("side") or "").upper() != OrderSide.BUY.value:
         return BuyGateDecision(True)
+    if paper_buy_restricted(order.get("account_id"), order.get("stock_code")):
+        return BuyGateDecision(False, "PAPER_ACCOUNT_BUY_RESTRICTED", "Paper account cannot buy this security")
     lock_clause = (
         " FOR UPDATE"
         if connection.dialect.name.lower() in {"mysql", "mariadb"}

@@ -567,6 +567,37 @@ def _history(market, request):
     return historical
 
 
+def _without_winner(result, summary, market, dates, signals, rules, coverage):
+    """Post-hoc stress only. Replay the changed cash, occupancy and drawdown path."""
+    costs = (.005, .01)
+    names = sorted({r["strategy"] for r in summary if r["cost_bps"] in (50,100)
+                    and (r["ex_best_pct"] or 0) > 0})
+    if not names:
+        return []
+    omit = {}
+    for cost in costs:
+        for name in names:
+            trades = result[cost][name]["trades"]
+            top = max(trades, key=lambda t: t["pnl"], default=None)
+            if top and top["pnl"] > 0:
+                omit[cost,name] = (top["entry_at"][:10], top["code"], top["weapon"])
+    stress = replay_costs(dates, signals, market.daily, market, strategies=names, policies=rules,
+                          slippages=costs, omit_entries=omit,
+                          progress=lambda n,t,d: market.progress("without winner "+d,n,t),
+                          checkpoint=market.folder / "without-winner-progress.json")
+    rows = _summary(stress, coverage)
+    for row in rows:
+        key = row["cost_bps"]/10000, row["strategy"]
+        row["omitted_entry"] = omit.get(key)
+        book = stress[key[0]][key[1]]
+        if sum(o.get("reason") == "OMITTED_WINNER_STRESS" for o in book["orders"]) != int(key in omit):
+            raise ValueError("winner omission mismatch")
+    path = market.folder / "without-winner.json"
+    save(path, stress)
+    market.hashes[path.name] = _hash(path.read_bytes())
+    return rows
+
+
 def run(engine, folder, request):
     market = Market(engine, folder, time.monotonic() + 1200)
     dates, signals, daily, coverage = market.inputs(request)
@@ -605,6 +636,7 @@ def run(engine, folder, request):
         windows[key + "_hash"] = _hash(path.read_bytes())
         windows[key + "_summary"] = rows
     if expanded:
+        windows["without_winner_summary"] = _without_winner(result, summary, market, dates, signals, rules, coverage)
         windows.update(close_summary=_history(market, request), inventory=market.inventory, policies=rules)
         if request["end"] >= "2026-07-27":
             from server.engine.etf_research import etf_study
@@ -629,6 +661,7 @@ def run(engine, folder, request):
                                 reason="月度目标独立账户，前收冻量，卖款次日可用。详见 etf.json")
     save(folder / "sources.json", dict(hashes=market.hashes, minutes=market.sources, daily=market.daily_counts))
     report = dict(mode="HISTORICAL_REPLAY", request=request, dates=dates, checks=checks, summary=summary,
+                  excluded_buy_prefixes=["688"],
                   source_hash=_hash((folder / "sources.json").read_bytes()),
                   books_hash=_hash((folder / "books.json").read_bytes()),
                   selection_hash=_hash((folder / "selection.json").read_bytes()),
@@ -708,6 +741,8 @@ def submit_and_review(engine, request):
             print("Replay recorded", path, flush=True)
             if "close_summary" in report:
                 hashes = json.loads((folder / "sources.json").read_bytes())["hashes"]
+                if report.get("without_winner_summary") and _hash((folder / "without-winner.json").read_bytes()) != hashes["without-winner.json"]:
+                    raise RuntimeError("winner stress digest mismatch")
                 if "etf_summary" in report and _hash((folder / "etf.json").read_bytes()) != hashes["etf.json"]:
                     raise RuntimeError("ETF study digest mismatch")
                 for year in report["close_summary"]:

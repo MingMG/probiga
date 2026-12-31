@@ -117,6 +117,19 @@ def test_invalid_or_unreconciled_contribution_rejected(change):
         solo_cockpit._report_rows(rows)
 
 
+def test_account_filter_and_recomputed_cash_require_both_costs(tmp_path,monkeypatch):
+    report = _report()
+    report["excluded_buy_prefixes"] = ["688"]
+    rerun = [row for row in report["summary"] if row["strategy"] == "W1" and row["cost_bps"] in (50,100)]
+    rerun[0].update(best_pnl_cny=500., ex_best_pct=1.)
+    report["without_winner_summary"] = [dict(row, omitted_entry=["private"]) for row in rerun]
+    card = _read(tmp_path, monkeypatch, report)
+    assert card["excluded_buy_prefixes"] == ["688"]
+    assert len(card["without_winner_summary"]) == 2 and "private" not in json.dumps(card)
+    report["without_winner_summary"].pop()
+    assert _read(tmp_path, monkeypatch, report)["status"] == "BLOCKED"
+
+
 def test_cockpit_displays_counterexample_zero_and_unknown():
     node = shutil.which("node")
     if not node:
@@ -126,6 +139,7 @@ def test_cockpit_displays_counterexample_zero_and_unknown():
     rows[2].update(open_positions=1)
     rows[3].pop("best_pnl_cny")
     data = dict(status="COMPLETE", summary=solo_cockpit._report_rows(rows)[:4], checks={},
+                excluded_buy_prefixes=["688"], without_winner_summary=rows[:1],
                 period="2026", trading_days=40, review_status="NOT_STARTED")
     script = """
 const payload = JSON.parse(require('fs').readFileSync(0, 'utf8'));
@@ -141,6 +155,7 @@ window.SoloCockpit.mountBacktestScorecard({
     html = subprocess.run([node, "-e", script], cwd=ROOT, input=json.dumps(data), encoding="utf8",
                           capture_output=True, check=True, timeout=10).stdout
     assert "后续仓位保持不变" in html and "扣除后不再盈利" in html
+    assert "排除 688" in html and "重算收益" in html
     assert "1250.00" in html and "-0.50%" in html
     assert "<td>0.00</td>" in html and html.count("<td>未知</td>") == 4
     assert "仍有持仓" in html and "报告未提供反证" in html

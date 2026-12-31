@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from server.common.research_execution_math import can_buy
+
 _TREND = dict(stop=.07, take=None, arm=.08, trail=.06, floor=.02, days=20, gap=.03)
 IDEAS = {
     "G_TREND": dict(**_TREND, weight=.95),
@@ -55,6 +57,7 @@ def choose(daily, days, start, last_signal, *, opening_filter):
     """For daily diagnostics use no entry-session observations for ranking, size or limits."""
     data = daily.data
     stocks = list(daily.codes)
+    permitted = np.array([can_buy(c) for c in stocks])
     op, c, h, l, pre, amount, valid = (data[k] for k in
         ("open","close","high","low","pre_close","amount","regular_history"))
     adv = ((c > pre) & valid).sum(axis=1)
@@ -66,7 +69,7 @@ def choose(daily, days, start, last_signal, *, opening_filter):
         day, entry = days[i], days[i+1]
         if entry < start or day > last_signal:
             continue
-        eligible = data["price_history"][i-59:i+1].all(axis=0) & valid[i]
+        eligible = data["price_history"][i-59:i+1].all(axis=0) & valid[i] & permitted
         # Do not rank a stock on an unadjusted discontinuity.
         eligible &= (abs(c[i-59:i] - pre[i-58:i+1]) <= .005).all(axis=0)
         row = dict(date=entry, signal_date=day)

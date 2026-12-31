@@ -10,6 +10,7 @@ from collections import Counter
 import numpy as np
 import pandas as pd
 
+from server.common.research_execution_math import can_buy
 from server.engine import verified_strategy as plan
 
 
@@ -155,6 +156,7 @@ def paper_signals(engine, daily, sessions, sectors, shares, start, last_signal):
         return dict(signals=[], coverage=[], inventory=_inventory([], []))
     codes, data = daily.codes, daily.data
     names = np.asarray(list(codes), dtype=str)
+    buyable = np.array([can_buy(code) for code in names], dtype=bool)
     op, high, low, close, previous, amount, flow, available = (data[k] for k in
         ("open", "high", "low", "close", "pre_close", "amount", "flow", "available"))
     valid = data["price_history"]
@@ -190,7 +192,8 @@ def paper_signals(engine, daily, sessions, sectors, shares, start, last_signal):
         bench = market[n - 20:n, 0]
         ready = sufficient and np.isfinite(bench).all()
         base = known & np.isfinite(flows).all(axis=0) & ready
-        leader = (known & valid[n - 22:n].all(axis=0) & continuous[n - 22:i].all(axis=0)
+        # The other tracks already require main-board codes. Keep all codes in the radar.
+        leader = (buyable & known & valid[n - 22:n].all(axis=0) & continuous[n - 22:i].all(axis=0)
                   & np.isfinite(flows[-1]) & ready)
         thematic = base & classified
         mixed = (base & main) | leader

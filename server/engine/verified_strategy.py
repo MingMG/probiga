@@ -36,6 +36,8 @@ import pandas as pd
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
+from server.common.research_execution_math import can_buy
+
 VERIFIED_STRATEGY_VERSION = "planb-max2-5w-20261230"
 PLAN_SCHEMA = "probiga.adaptive-v2-plan.v1"
 FLOW_AUDIT_KEY = "_verified_flow_audit_log"
@@ -1397,6 +1399,8 @@ def build_post_close_plan(
             & (s0["close"] > s0["ma20"])
         ].copy()
         if not tl_sub.empty:
+            # Keep market breadth and industry medians intact. Only score eligible buys.
+            tl_sub = tl_sub.loc[tl_sub.index.map(can_buy)].copy()
             tl_sub["_flow_r"] = (tl_sub["main_net_inflow"] / tl_sub["amount"].replace(0, np.nan) * 100.0).fillna(0.0)
             has_flow_today = bool((s0["main_net_inflow"].abs() > 0).any())
             if has_flow_today:
@@ -1697,7 +1701,8 @@ def build_operation_plan(cand: Mapping[str, Any], *, signal_date: str, buy_date:
     limit_px = math.floor((close * (1.0 + gap_up / 100.0) - 1e-9) * 100.0) / 100.0
     floor_px = round(close * (1.0 + gap_down / 100.0), 2)
     size_px = ref if entry_price else limit_px
-    shares = int(budget // (size_px * 100.0)) * 100 if size_px > 0 else 0
+    permitted = can_buy(sc_str)
+    shares = int(budget // (size_px * 100.0)) * 100 if size_px > 0 and permitted else 0
     stop_px = round(ref * stop_ratio, 2)
     partial_tp_px = round(ref * (1.0 + (TAMED_LEADER_QUICK_TP_PCT if is_tl else S4_PARTIAL_TP_PCT) / 100.0), 2)
     be_stop_px = round(ref * (1.0 + S4_BREAKEVEN_BUFFER_PCT / 100.0), 2)
@@ -1718,7 +1723,9 @@ def build_operation_plan(cand: Mapping[str, Any], *, signal_date: str, buy_date:
     if max_open_up is not None and max_open_up <= 0:
         max_open_up = None
 
-    if shares <= 0:
+    if not permitted:
+        buy_txt = "账户无此证券买入权限，跳过换下一只"
+    elif shares <= 0:
         buy_txt = f"{cap_lbl}账户买一手需 {size_px * 100:.0f} 元，超过单只预算 {budget:.0f} 元，跳过换下一只"
     elif is_tl:
         regime_tag = f"上限{weight:g}%={budget / 10000:.2f}万"

@@ -4,6 +4,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from server.common.research_execution_math import can_buy
 from server.engine.causal_replay import daily_limits
 
 
@@ -126,6 +127,7 @@ def build_signals(frame, sessions, sectors, shares, start, last_signal):
     op, close, hi, lo, pre, amount, flow, available = (data[k] for k in
         ("open", "close", "high", "low", "pre_close", "amount", "flow", "available"))
     ordinary = np.array([c.startswith(("00", "60")) for c in stocks])
+    permitted = np.array([can_buy(c) for c in stocks])
     band = np.where(ordinary, .1, .2)
     # An unknown name precludes trading or inferring limits on that date. It does
     # not erase a verified OHLC observation used in a later moving average.
@@ -203,6 +205,7 @@ def build_signals(frame, sessions, sectors, shares, start, last_signal):
         breadth = (op[i+1, auction] > pre[i+1, auction]).mean() if auction.any() else np.nan
         last_zt = r[zt[i-1] & stable]
         yzt = float(last_zt.mean()) if last_zt.size else np.nan
+        auction &= permitted
         common = auction & (a >= 2e8)
         tw = .50 <= breadth <= .85 and down < 60
         ma20 = close[i-19:i+1].mean(axis=0)
@@ -227,7 +230,7 @@ def build_signals(frame, sessions, sectors, shares, start, last_signal):
             "W4": (w4, a),
             "W4_LOCK": (w4 & lock & (.45 <= breadth <= .80), a),
         }
-        coverage.append(dict(date=entry, signal_date=day, universe=int(stable.sum()),
+        coverage.append(dict(date=entry, signal_date=day, universe=int((stable & permitted).sum()),
                              auction=int(auction.sum()), W1=int((w1_known & auction).sum()),
                              W2=int((w2_known & auction).sum()), industry=int((inside & auction).sum()),
                              W3=int((auction & np.isfinite(v5)).sum()), W4=int(auction.sum()),

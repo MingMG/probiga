@@ -30,6 +30,7 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 from server.common.analysis_pool_receipt import DEFAULT_RECOMMEND_TOP_N
+from server.common.research_execution_math import can_buy
 from server.engine.market_truth import (
     STYLE_BUCKET_LABELS,
     _kv_read,
@@ -1637,6 +1638,10 @@ def _pool_edition_summary(doc: Mapping[str, Any] | None) -> dict[str, Any] | Non
     }
 
 
+def has_restricted_picks(pool: Mapping[str, Any]) -> bool:
+    return any(not can_buy(x.get("stock_code")) for x in pool.get("flat_items") or [])
+
+
 def build_four_lane_pool(
     engine: Engine,
     market_truth: Mapping[str, Any] | None = None,
@@ -1674,6 +1679,7 @@ def build_four_lane_pool(
         and existing.get("status") == "READY"
         and existing.get("truth_hash") == truth.get("truth_hash")
         and existing.get("verified_strategy_version") == VERIFIED_STRATEGY_VERSION
+        and (existing.get("auction_confirmed_at") or not has_restricted_picks(existing))
         and isinstance(existing.get("etf_trend_wallet"), dict)
         and isinstance((existing.get("mainline_radar") or {}).get("hot_clusters"), list)
     ):
@@ -1751,7 +1757,7 @@ def build_four_lane_pool(
             if key_cnt >= max_picks:
                 break
             sc_k = str(cand["stock_code"]).zfill(6)
-            if sc_k in seen_pick_codes:
+            if not can_buy(sc_k) or sc_k in seen_pick_codes:
                 continue
             if sc_k in critical:
                 vetoed.append({"stock_code": sc_k, "stock_name": cand["stock_name"], "reason": "近期重大风险公告（立案/退市/造假等）一票否决"})
@@ -1787,6 +1793,7 @@ def build_four_lane_pool(
     existing_premarket = (
         raw_existing_pm
         if isinstance(raw_existing_pm, dict)
+        and not has_restricted_picks(raw_existing_pm)
         and (not truth.get("truth_hash") or raw_existing_pm.get("truth_hash") == truth.get("truth_hash"))
         else None
     )
@@ -1904,6 +1911,20 @@ def confirm_auction_pool(
             for x in (ls or [])
             if isinstance(x, dict)
         ]
+    # A previously frozen shortlist may predate this account restriction. Do not
+    # introduce new candidates at confirmation, after the auction is observable.
+    eligible = [it for it in items if can_buy(it.get("stock_code"))]
+    if len(eligible) != len(items):
+        items = eligible
+        updated.update(total_candidates=len(items), top_n=len(items))
+        for rank, it in enumerate(items, 1):
+            if it.get("verified_plan"):
+                it["verified_plan"]["rank"] = rank
+        if not any(not it.get("watch_only") for it in items):
+            decision = decision_summary(status="READY", counts={}, plan_reasons=["账户买入范围内无可用候选"])
+            updated.update(no_trade=True, decision=decision, light=decision["light"],
+                           style_mix_label=decision["headline"], action_policy=verified_action_policy({}, decision),
+                           position_cap_pct=0, single_stock_cap_pct=0)
     all_codes = sorted({str(it.get("stock_code") or "").zfill(6) for it in items if it.get("stock_code")})
     qmap: dict[str, dict[str, Any]] = {str(k): dict(v) for k, v in (quotes_by_code or {}).items()}
     td = str(updated.get("trade_date") or "")[:10]

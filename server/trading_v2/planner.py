@@ -25,6 +25,7 @@ from .execution_buy_gate import (
     append_buy_gate_binding,
     evaluate_buy_gate,
     load_current_buy_gate,
+    paper_buy_restricted,
 )
 from .legacy_strategy_account_boundary import require_legacy_strategy_account
 from .oms import order_idempotency_key
@@ -427,6 +428,13 @@ def persist_portfolio_competition(
     order_count = 0
     for candidate in ordered:
         code = str(candidate["stock_code"])
+        if paper_buy_restricted(account["account_id"], code):
+            rejected.append({
+                "stock_code": code,
+                "strategy_version": candidate["strategy_version"],
+                "rejection_code": "PAPER_ACCOUNT_BUY_RESTRICTED",
+            })
+            continue
         if code in pending_codes:
             rejected.append(
                 {

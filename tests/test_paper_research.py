@@ -46,6 +46,27 @@ def test_auction_and_daily_selection_are_separate_from_registered_strategies():
     assert next(s["code"] for s in result["signals"] if s["weapon"] == "PLANB_TAMED_R") == "600000"
 
 
+@pytest.mark.parametrize("blocked", ["688001", "688001.SH", "SH.688001"])
+def test_688_leader_stays_in_industry_but_cannot_take_the_tamed_slot(blocked):
+    frame, days, sectors = inputs()
+    for table in (frame, sectors):
+        table["stock_code"] = table.stock_code.replace({"600000": "300001"})
+    leader = frame.stock_code == "300001"
+    frame.loc[leader & (frame.trade_date == days[-2]), ["high", "close", "amount", "flow"]] = [
+        12., 12., 2e9, 2e8]
+    frame.loc[leader & (frame.trade_date == days[-1]), ["pre_close", "open", "high", "low", "close"]] = [
+        12., 12.24, 12.24, 12.24, 12.24]
+    control = run(frame, days, sectors)
+    assert [s["code"] for s in control["signals"] if s["weapon"] == "PLANB_TAMED_R"] == ["300001"]
+    for table in (frame, sectors):
+        table["stock_code"] = table.stock_code.replace({"300001": blocked})
+    result = run(frame, days, sectors)
+    assert result["coverage"][0]["PLANB_TAMED_R"] == 11
+    assert not any(s["code"] == blocked for s in result["signals"])
+    assert [s["code"] for s in result["signals"] if s["weapon"] == "PLANB_TAMED_R"] == ["600001"]
+    assert any(s["weapon"] == "PLANB_MAIN_R" for s in result["signals"])
+
+
 def test_next_session_changes_after_open_cannot_affect_signals():
     f, days, refs = inputs()
     frozen = run(f, days, refs)

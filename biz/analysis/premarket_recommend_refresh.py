@@ -26,11 +26,13 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
+from server.common.research_execution_math import can_buy
 from server.engine.market_truth import load_market_truth
 from server.engine.strategy_four_lanes import (
     LANE_ORDER,
     POOL_SCHEMA,
     build_four_lane_pool,
+    has_restricted_picks,
     load_action_pool,
     load_stock_risk_flags,
     save_premarket_action_pool,
@@ -151,10 +153,17 @@ def refresh_premarket_recommend_pool(
         or not isinstance(base_pool.get("etf_trend_wallet"), dict)
         or not isinstance((base_pool.get("mainline_radar") or {}).get("hot_clusters"), list)
     )
-    if need_rebuild:
+    # Refill only before today's auction. Keep the prior close's archived edition intact.
+    restricted = has_restricted_picks(base_pool)
+    if restricted and (base_pool.get("auction_confirmed_at") or exec_d < now.date().isoformat()):
+        persist = False
+    refresh_scope = (restricted and is_live_morning and now.strftime("%H:%M") < "09:26"
+                     and not base_pool.get("auction_confirmed_at"))
+    if need_rebuild or refresh_scope:
         truth = load_market_truth(engine, trade_date=prev_td, auto_build=True)
         if truth.get("status") == "READY":
-            base_pool = build_four_lane_pool(engine, truth, trade_date=prev_td, persist=persist, force=True)
+            base_pool = build_four_lane_pool(engine, truth, trade_date=prev_td,
+                                             persist=persist and not refresh_scope, force=True)
 
     if base_pool.get("status") == "WAITING_DATA":
         waiting_doc = {
@@ -220,7 +229,8 @@ def refresh_premarket_recommend_pool(
     global_panorama = build_global_macro_panorama(engine, cutoff_at=effective_cutoff)
 
     # 1. Re-evaluate post-close verified picks against pre-08:30 critical notices & overseas bearish block
-    base_items = [json.loads(json.dumps(x, ensure_ascii=False, default=str)) for x in (base_pool.get("flat_items") or [])]
+    base_items = [json.loads(json.dumps(x, ensure_ascii=False, default=str))
+                  for x in (base_pool.get("flat_items") or []) if can_buy(x.get("stock_code"))]
     res_cands = select_resonance(plan, overseas) if overseas.get("status") == "READY" else []
     check_codes = sorted({
         str(x.get("stock_code") or "").zfill(6) for x in base_items if x.get("stock_code")

@@ -15,7 +15,7 @@ from pathlib import Path
 
 from server.common.knowledge_base import _atomic_write_json
 from server.common.qmt_history_coverage import minute_time_grid
-from server.common.research_execution_math import _execution_fee, _stock_rule
+from server.common.research_execution_math import _execution_fee, _stock_rule, can_buy
 from server.engine.strategy_four_lanes import _limit_ratio
 from server.engine.strategy_rule_replay import ACCOUNT as _BASE_ACCOUNT
 from server.trading_v2.config import canonical_json_hash
@@ -172,8 +172,9 @@ def _stats(trades):
 
 
 class _Book:
-    def __init__(self, strategy, capital, slippage, policy=None):
+    def __init__(self, strategy, capital, slippage, policy=None, omit_entry=None):
         self.policy = policy
+        self.omit_entry = omit_entry
         self.weapons = (strategy,) if policy else _STRATEGIES[strategy]
         self.account = {**ACCOUNT, "default_slippage_rate": slippage / 2}
         self.capital = self.equity = self.cash = self.peak = capital
@@ -256,6 +257,10 @@ class _Book:
 
     def _enter(self, day, index, order, row, frame):
         code, size = order["code"], order["quantity"]
+        if self.omit_entry == (day, code, order["weapon"]):
+            # A post-hoc stress test cannot free a slot for another 09:26 order.
+            order["reason"] = "OMITTED_WINNER_STRESS"
+            return
         quote = frame.get("09:31")
         if quote is None:
             self._gap(code, day, "MISSING_0931", "09:31")
@@ -476,7 +481,8 @@ class _Checkpoint:
         self.dates = dates
         self.identity = canonical_json_hash({
             "schema": "causal-ledger-v1", "dates": dates, "signals": signals,
-            "books": [(s, name, b.capital, b.account, b.policy) for s, group in books.items() for name, b in group.items()]})
+            "books": [(s, name, b.capital, b.account, b.policy, b.omit_entry)
+                      for s, group in books.items() for name, b in group.items()]})
         self.digests = []
 
     def resume(self):
@@ -526,7 +532,7 @@ class _Checkpoint:
 
 
 def replay_costs(dates, signals, daily, minutes, *, slippages=(.0025, .005, .01),
-                 capital=50_000., strategies=None, progress=None, checkpoint=None, policies=None):
+                 capital=50_000., strategies=None, progress=None, checkpoint=None, policies=None, omit_entries=None):
     """Replay all cost scenarios together. Each (code, day) frame is read at most once.
 
     Dates are ordered ISO exchange sessions. Signals contain date (entry day),
@@ -546,11 +552,15 @@ def replay_costs(dates, signals, daily, minutes, *, slippages=(.0025, .005, .01)
     names = tuple(allowed if strategies is None else strategies)
     if not names or set(names) - allowed.keys() or not slippages or any(not 0 <= s < 1 for s in slippages):
         raise ValueError("invalid strategies or round-trip slippage")
-    books = {s: {name: _Book(name, capital, s, policies.get(name)) for name in names} for s in slippages}
+    omitted = omit_entries or {}
+    books = {s: {name: _Book(name, capital, s, policies.get(name), omitted.get((s, name)))
+                 for name in names} for s in slippages}
     picks = defaultdict(lambda: defaultdict(list))
     sessions = set(dates)
     for signal in signals:
         day, weapon = signal["date"], signal["weapon"]
+        if not can_buy(signal["code"]):
+            raise ValueError("restricted security in research selection")
         if day not in sessions or (weapon not in _HORIZONS and weapon not in policies) or (signal.get("signal_date") or "") >= day:
             raise ValueError("invalid entry session or non-causal signal")
         picks[day][weapon].append(signal)
