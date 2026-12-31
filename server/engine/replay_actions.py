@@ -31,6 +31,12 @@ class _Notice:
 # The last amount, where different, is the exchange price adjustment. An
 # ordinary investor receives the declared cash rate, not the diluted rate.
 _PAYMENTS = {
+    "51733c9ca653945499d139cc9b7faa2f85d9ecafea677569fd85422c41f88b1b": _Notice(
+        "000811", "2025-12-31", "2026-06-24", "2026-06-25", "2026-06-25", "0.10",
+        "AN202606161823603639", "https://static.cninfo.com.cn/finalpage/2026-06-17/1225373097.PDF#page=1"),
+    "f475317b9d2d555bf958af51c75adf47bbb7a13a81dc56f8a80f6b63e4a924fb": _Notice(
+        "600900", "2025-12-31", "2026-07-16", "2026-07-17", "2026-07-17", "0.79",
+        "AN202607091826845795", "https://static.cninfo.com.cn/finalpage/2026-07-10/1225416894.PDF#page=1"),
     "24b49b0a0485375eefbd66e4a2a8feedcd8da976c28dc6180f7159d3cf0b4adc": _Notice(
         "002823", "2025-12-31", "2026-05-15", "2026-05-18", "2026-05-18", "0.244276",
         "AN202605111822166270",
