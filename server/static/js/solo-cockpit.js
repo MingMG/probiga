@@ -934,6 +934,9 @@
                 }).join('') + '</tbody></table></div></details>';
         }
         return heading +
+            (bt.excluded_buy_prefixes && bt.excluded_buy_prefixes.includes('688') ?
+                '<div>已在候选排序前排除 688 开头的股票。市场统计仍保留这些股票。</div>' :
+                '<div>旧报告未核验 688 买入限制，不能用于本账户筛选。</div>') +
             (failed.length ? badge('全区间未通过 · ' + failed.map(function (key) { return labels[key]; }).join('、'), 'danger') : '') +
             '<div>稳定性与风险结论未知。Codex × Gemini CLI 交叉审查' + esc(review[bt.review_status] || '状态未知') + '，审查完成不代表策略通过。</div>' +
             '<div style="color:#475569">每组初始 5 万元，最多两只。滑点按买卖合计，另计税费。近 40 日重新起算，与全区间重叠，不可拼接或充当样本外验证。</div>' +
@@ -943,6 +946,16 @@
             (bt.summary.some(function (r) {return r.strategy === 'G_REVERT';}) ?
                 '<div>G_REVERT 为均值回归，C_RESILIENT 为弱市抗跌，C_TIGHT 为窄幅收敛，C_FLUSH 为放量长下影，C_TIME 为缩量回踩的短持有对照，MIX_RISK 为多信号分散组合。</div>' : '') +
             table('全区间 · ' + bt.trading_days + ' 个交易日', bt.period, bt.summary) +
+            (bt.without_winner_summary && bt.without_winner_summary.length ?
+                '<div>以下压力测试跳过原账户最大盈利的买单，重新计算后续余额和持仓。无正盈利的档位保留原路径。缺证、余仓或无成交时结果未知。</div>' +
+                '<div style="overflow-x:auto"><table class="sc-table"><thead><tr><th>策略</th><th>往返滑点</th><th>重算笔数</th><th>重算收益</th><th>重算回撤</th></tr></thead><tbody>' +
+                bt.without_winner_summary.map(function (row) {
+                    var known = row.trades && !row.missing && !row.open_positions &&
+                        Number.isFinite(row.return_pct) && Number.isFinite(row.max_drawdown_pct);
+                    return '<tr><td>' + esc(row.strategy) + '</td><td>' + fmtNum(row.cost_bps / 100) +
+                        '%</td><td>' + esc(row.trades) + '</td><td>' + (known ? fmtPct(row.return_pct) : '未知') +
+                        '</td><td>' + (known ? fmtNum(row.max_drawdown_pct) + '%' : '未知') + '</td></tr>';
+                }).join('') + '</tbody></table></div>' : '') +
             table('近 40 个交易日 · 独立账户', bt.recent_period, bt.recent_summary) + '</section>';
     }
 

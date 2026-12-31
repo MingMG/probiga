@@ -25,6 +25,7 @@ from .execution_buy_gate import (
     append_buy_gate_binding,
     evaluate_buy_gate,
     load_current_buy_gate,
+    paper_buy_restricted,
 )
 from .legacy_strategy_account_boundary import require_legacy_strategy_account
 from .oms import order_idempotency_key
@@ -417,6 +418,8 @@ def _persist_add_chain(
     signal: dict[str, Any] | None,
     now: datetime,
 ) -> dict[str, Any]:
+    if paper_buy_restricted(account["account_id"], stock_code):
+        return {"status": "BLOCKED", "reason_code": "PAPER_ACCOUNT_BUY_RESTRICTED"}
     if signal is None:
         return {
             "status": "BLOCKED",

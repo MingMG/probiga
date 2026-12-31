@@ -18,6 +18,8 @@ from typing import Any, Mapping, Sequence
 from sqlalchemy import inspect, text
 from sqlalchemy.engine import Connection
 
+from server.common.research_execution_math import can_buy
+
 from .config import canonical_json_hash
 
 
@@ -95,6 +97,10 @@ class BuyGateLoad:
     binding: dict[str, Any] | None
     reason_code: str = ""
     detail: str = ""
+
+
+def paper_buy_restricted(account_id: str, code: str) -> bool:
+    return account_id == "paper-main-v2" and not can_buy(code)
 
 
 def explicit_database_true(value: Any) -> bool:

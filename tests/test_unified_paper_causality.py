@@ -84,6 +84,45 @@ def book():
     engine.dispose()
 
 
+def test_buy_exclusion_precedes_slot_and_shadow_limits(book):
+    from server.engine import arena_evolution as arena
+    from server.engine.gj_live_broker import _kv_get
+
+    codes = ["688001", "600001", "300001", "600002", "600003"]
+    rows = [dict(stock_code=code, industry=code, wallet="main", auction_status="EXECUTABLE",
+                 auction_open=10) for code in codes]
+    pool = dict(flat_items=rows, decision={"status": "TRADE"}, execution_date=DAY)
+    frozen = freeze_paper(book, market_truth={"trade_date": "2026-12-21"}, action_pool=pool,
+                          effective_caps=CAPS)
+    assert [o["stock_code"] for o in frozen["pending_orders"]] == codes[1:3]
+    for key, spec in arena.CHALLENGER_SPECS.items():
+        ledger = arena._default_book(key)
+        assert arena._freeze_entries(ledger, rows, DAY + " 09:26:20", spec)
+        assert [o["stock_code"] for o in ledger["pending_orders"]] == codes[1:1 + spec["slots"]]
+    guard.record_shadow_snapshot(book, dict(trade_date=DAY, playbooks=dict(dragons=rows, pullbacks=rows)))
+    with book.connect() as conn:
+        shadow = _kv_get(conn, guard.KEY_SHADOW_LEDGER, [])
+    assert len(shadow) == 6 and {r["stock_code"] for r in shadow} == set(codes[1:4])
+
+
+def test_legacy_restricted_entry_archived_without_blocking_exits():
+    from server.engine import arena_evolution as arena
+    spec = arena.CHALLENGER_SPECS["challenger_fast_t2"]
+    order = dict(stock_code="688001", shares=200, signal_at=DAY + " 09:26:20")
+    ledger = dict(cash=1000, pending_orders=[order], closed_trades=[])
+    guard._reject_restricted_buys(ledger)
+    assert not ledger["pending_orders"] and ledger["unfilled_orders"] == [dict(order, reason="BUY_NOT_PERMITTED")]
+    assert guard._paper_buy(ledger, order, {}, DAY) == "BUY_NOT_PERMITTED"
+    assert arena._settle_entry(ledger, order, {}, DAY, spec) == "BUY_NOT_PERMITTED"
+    assert ledger["cash"] == 1000
+    bar = dict(limit_up=12., limit_down=8., suspended=False, minutes=[("09:31", 10., 10_000)])
+    position = dict(order, entry_date=DAY, entry_price=10., cost_amount=2000.,
+                    pending_exit=dict(signal_at=DAY + " 15:00:00", shares=200, reason="stop"))
+    assert arena._position_day(ledger, dict(position), bar, NEXT, spec)
+    assert guard._paper_sell(ledger, position, bar, NEXT + " 09:31:00", 10., 10_000)
+    assert len(ledger["closed_trades"]) == 2
+
+
 @pytest.mark.parametrize("timestamp", [None, "", DAY + " 09:25:59", DAY + " 09:26:21",
                                        DAY + " 09:26:1x", "2026-12-21 09:26:00"])
 def test_no_unconfirmed_auction_fill_or_defense_day(book, timestamp):

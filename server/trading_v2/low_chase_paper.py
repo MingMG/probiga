@@ -32,6 +32,7 @@ from server.engine.short_term_strategies import (
 )
 from server.trading_v2.config import canonical_json_hash
 from server.trading_v2.domain import OrderSide, adverse_price, decimal_value
+from server.trading_v2.execution_buy_gate import paper_buy_restricted
 from server.trading_v2.oms import order_idempotency_key
 
 PAPER_ACCOUNT_ID = "paper-main-v2"
@@ -226,7 +227,7 @@ def _stage_validated_paper_buy_orders(
         candidates: list[dict[str, Any]] = []
         for r in pool_rows:
             code = str(r.get("stock_code") or "").strip().zfill(6)
-            if not code or code in vetoed_codes:
+            if not code or code in vetoed_codes or paper_buy_restricted(account_id, code):
                 continue
             payload = {}
             if r.get("payload_json"):
