@@ -124,6 +124,9 @@ def _trigger(p, age, hhmm, price, avg, upper):
         return "stop"
     if policy := p.get("policy"):
         high = p["high_water"] = max(p.get("high_water", p["entry_price"]), price)
+        if (policy.get("lock_arm") and high >= p["entry_price"] * (1+policy["lock_arm"]) - 1e-8
+                and change <= 100 * policy["lock_floor"]):
+            return "profit_lock"
         if policy.get("arm") and high >= p["entry_price"] * (1+policy["arm"]):
             line = high * (1-policy["trail"])
             if policy.get("floor"):
@@ -349,6 +352,14 @@ class _Book:
             from server.engine.selection_study import entry_policy
             self.held[code]["policy"] = entry_policy(self.policy, order)
 
+    def _sale(self, p, price):
+        size = p["quantity"]
+        value = round(price * size, 2)
+        fee = round(_execution_fee(value, account=self.account, sell=True), 2)
+        basis = p["entry_price"] * size + p["entry_fee"]
+        income = round(sum(d["net"] for d in p.get("dividends", ())), 2)
+        return value, fee, basis, income, round(value - fee - basis + income, 2)
+
     def _exit(self, p, stamp, price, volume, row):
         order, size = p["pending"], p["quantity"]
         reason = fill_reason("SELL", price, volume, size, row)
@@ -356,15 +367,11 @@ class _Book:
             order["unfilled"][reason] += 1
             order["last_unfilled_at"] = stamp
             return
-        value = round(price * size, 2)
-        fee = round(_execution_fee(value, account=self.account, sell=True), 2)
+        value, fee, basis, income, pnl = self._sale(p, price)
         self.cash = round(self.cash + value - fee, 2)
         self.fill_count += 1
         order.update(status="MODELED_FILL", fill_at=stamp, price=price, fee=fee,
                      minute_volume=volume, cash_after=self.cash, fill_sequence=self.fill_count)
-        basis = p["entry_price"] * size + p["entry_fee"]
-        income = round(sum(d["net"] for d in p.get("dividends", ())), 2)
-        pnl = round(value - fee - basis + income, 2)
         self.trades.append({k: p[k] for k in ("code", "industry", "weapon", "quantity", "entry_at",
                                                 "entry_decision_at", "signal_date", "entry_price", "entry_fee")} |
                            {"exit_at": stamp, "exit_price": price, "exit_fee": fee, "pnl": pnl,
@@ -403,6 +410,9 @@ class _Book:
         if age == 1 and check_avg and price < p["entry_price"] and not _positive(avg):
             self._gap(code, day, "MISSING_VWAP", hhmm)
         reason = _trigger(p, age, hhmm, price, avg, row["limit_up"])
+        if (not reason and age == 1 and hhmm == "14:50" and p.get("policy", {}).get("cost_check")
+                and self._sale(p, price)[-1] <= 0):
+            reason = "below_net_cost"
         if reason:
             self._queue_exit(p, stamp, price, reason)
 

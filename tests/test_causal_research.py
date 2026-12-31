@@ -486,7 +486,7 @@ def test_half_winners_use_half_opening_nav_and_one_continuous_replay(tmp_path):
         return task._without_top3(original, rows, market, days, picks, rules, [], by_half=True)
     stress = run()
     assert progress[-1] == ("without half-top3 "+days[-1], 16, 16)
-    assert {(r["strategy"], r["cost_bps"]) for r in stress} == {(s, 100) for s in ("W3", *controls)}
+    assert {(r["strategy"], r["cost_bps"]) for r in stress} == {(s, 100) for s in ("W3", *controls, "CT_SIZE")}
     raw = (tmp_path / "without-half-top3.json").read_bytes()
     assert market.hashes["without-half-top3.json"] == task._hash(raw)
     replayed = task.json.loads(raw)["0.01"]

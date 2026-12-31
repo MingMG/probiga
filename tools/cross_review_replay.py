@@ -49,6 +49,14 @@ _THREE_WINNER_POLICIES = _SINGLE_WINNER_POLICIES.union((
 _HALF_WINNER_POLICIES = _THREE_WINNER_POLICIES.union((
     "CG_SMOOTH", "CG_RECLAIM", "CG_TURN", "CG_FAST", "CG_STOP", "CG_TRAIL", "CG_GAP", "CG_LOW",
     "CG_BRAKE", "CG_COLD", "CG_EDGE", "CG_EXTREME", "CG_TILT", "CG_EDGE_LOW", "CG_EDGE_GAP", "CG_GEM"))
+_BREADTH_POLICIES = _HALF_WINNER_POLICIES.union((
+    "GW_FIX15", "GW_FIX20", "GW_MILD", "GW_BODY", "GW_REL", "GW_REL40", "GW_REL60", "GW_REL20",
+    "GW_HIGH", "GW_MA", "GW_VOL", "GW_RANK", "GW_WICK", "GW_GAIN", "GW_CONFIRM", "GW_CLOSE",
+    "GW_VWAP", "GW_TAKE", "GW_BALANCE", "GW_SELECT"))
+_PULLBACK_NAMES = frozenset((
+    "PB_FIRST", "PB_GAP", "PB_LIQ", "PB_STABLE", "PB_TREND", "PB_SPACE", "PB_COST", "PB_LOCK",
+    "PB_TIME", "PB_CAP", "PB_HALF", "PB_BRAKE"))
+_PULLBACK_POLICIES = _BREADTH_POLICIES | _PULLBACK_NAMES
 COSTS = (25, 50, 100)
 CHECKS = ("causality", "cash", "positions", "coverage", "out_of_sample")
 GEMINI = "Gemini Neon (Medium)"
@@ -67,6 +75,12 @@ eligible_days 是各必需分支至少有一只有合格输入的证券的日期
 独立轮 reply 填 BLIND。交叉轮 reply 填 SUPPORTED、REFUTED 或 UNRESOLVED，evidence 中回应 objection。
 给出具体数字及可证伪的新假设和预先约定的判废条件，禁止事后挑参数。只输出符合 schema 的 JSON，
 evidence、hypothesis 用中文各不超过180字。"""
+PULLBACK_RULES = """
+ALL_ELIGIBLE 是六单重算范围。100bps原账两个半年各自静扣前三笔后的收益均有数值就重算，即使静扣后亏损或持平也要列出。请区分仅重算通过与全部通过，替补单是事后归因，禁止用作信号。
+以下12组各只改CG_TILT一项，须与同窗基准比较，核查重复择优和小样本风险。
+PB_FIRST只选前收第1名不递补。PB_GAP开盘相对昨收限±1%。PB_LIQ按前20日平均成交额降序。PB_STABLE按20日ATR占收价比例升序。PB_TREND另需MA10>MA20。PB_SPACE发出合格信号后5个交易日不发信号，不看成交或跳单。
+PB_COST在T+1日14:50按当分钟收价计入净分红、扣精确双边费用仍未盈利则排队卖。PB_LOCK分钟收价峰值达买价+3%后回到买价+1.5%及以下排队卖，保留5%止盈。触发后最早下一可交易分钟模拟成交，须受T+1约束。
+PB_TIME持有期缩至3个交易日。PB_CAP、PB_HALF权重上限分别为20%、12.5%，市场宽度在中间区间时取上限的三分之一。PB_BRAKE已结算净亏后预算减半，连续两亏及以上降至四分之一，盈利后恢复。"""
 FIELDS = {
     "reply": {"type": "string", "enum": ["BLIND", "SUPPORTED", "REFUTED", "UNRESOLVED"]},
     "strategy": {"type": "string", "enum": list(STUDY_NAMES)},
@@ -121,9 +135,14 @@ def _freeze(data):
         recorded = data.get("policies")
         if not isinstance(recorded, dict) or recorded.keys() not in (
                 _ARCHIVED_POLICIES, _SINGLE_WINNER_POLICIES, _THREE_WINNER_POLICIES,
-                _HALF_WINNER_POLICIES, policies().keys()):
+                _HALF_WINNER_POLICIES, _BREADTH_POLICIES, _PULLBACK_POLICIES):
             raise ValueError("unknown policy roster")
         expected.update(recorded)
+    if _PULLBACK_NAMES <= expected:
+        if data.get("half_top3_scope") != "ALL_ELIGIBLE" or not isinstance(data.get("without_half_top3_summary"), list):
+            raise ValueError("missing all-eligible half-year replay")
+    elif "half_top3_scope" in data:
+        raise ValueError("unexpected half-year scope in archived replay")
     failures = [k for k, passed in checks.items() if not passed]
     for source in data["summary"]:
         row = {k: source[k] for k in ("strategy", "cost_bps", "trades", "return_pct",
@@ -474,6 +493,10 @@ def review(source: Path, out: Path, timeout: int = 120):
             raise ValueError("incomplete top three conditions")
         stress = _stress_tests(data, evidence["summary"])
         evidence.update(stress)
+    if "half_top3_scope" in data:
+        if "half_stress_100" not in stress:
+            raise ValueError("missing validated half-year stress tests")
+        evidence["half_top3_scope"] = "ALL_ELIGIBLE"
     public = _compact_study(evidence, data["close_summary"]) if "close_summary" in data else evidence
     if "half_stress_100" not in evidence and data.get("excluded_buy_prefixes") == ["688"] and "close_summary" in data:
         public["notes"] += " 选股排名前排除688。omit_max按策略列出事后跳过最大盈利买入、重算资金路径的[基点,笔数,收益%,回撤%,缺口数,余仓数]，与静态扣减分开判断。"
@@ -481,7 +504,7 @@ def review(source: Path, out: Path, timeout: int = 120):
         for row in (stress or data)["without_winner_summary"]:
             name = row["strategy"]
             values = [row[k] for k in ("cost_bps","trades","return_pct","max_drawdown_pct","missing","open_positions")]
-            if (name not in STUDY_NAMES or values[0] not in (50,100)
+            if (name not in public["summary"] or values[0] not in (50,100)
                     or any(x is not None and (type(x) not in (int,float) or not math.isfinite(x)) for x in values)):
                 raise ValueError("invalid winner omission metrics")
             reruns.setdefault(name, []).append(values)
@@ -497,12 +520,24 @@ def review(source: Path, out: Path, timeout: int = 120):
     rules = RULES
     if data.get("request", {}).get("auction_digest"):
         rules = RULES.replace("09:26按当时信息", "09:30按独立开盘成交证据")
+    if "half_top3_scope" in evidence:
+        public["half_top3_scope"] = evidence["half_top3_scope"]
+        rules += PULLBACK_RULES
     return _review_rounds(raw, out, timeout, evidence, public, rules)
 
 
 def _review_rounds(raw, out, timeout, evidence, public, rules):
     simulation = evidence.get("mode") == "SIMULATION_ONLY"
-    schema = SIMULATION_SCHEMA if simulation else SCHEMA
+    if simulation:
+        schema = SIMULATION_SCHEMA
+    else:
+        # Bind the answer choices to this frozen experiment, never a newer policy catalogue.
+        names = {row["strategy"] for row in evidence["summary"]}
+        choices = {**FIELDS["strategy"], "enum": [k for k in STUDY_NAMES if k in names]}
+        properties = {**FIELDS, "strategy": choices}
+        if "half_stress_100" in evidence:
+            properties["cost_bps"] = {**FIELDS["cost_bps"], "enum": [50, 100]}
+        schema = {**SCHEMA, "properties": properties}
     peer_keys = ("risk", "test") if simulation else PEER_KEYS
     # agy 1.6.7 --json-schema can consume an extra turn. Send the contract in
     # the single user event, then enforce it on the untouched response locally.

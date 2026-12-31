@@ -73,6 +73,18 @@ _MORNING = {
     "GW_TAKE": dict(_TILT, take=.08),
     "GW_BALANCE": dict(_TIME, weight=.20),
     "GW_SELECT": dict(_TILT, lag=.005, middle_weight=.15),
+    "PB_FIRST": dict(_TILT, leaders=1),
+    "PB_GAP": dict(_TILT, gap=.01, min_gap=-.01),
+    "PB_LIQ": dict(_TILT),
+    "PB_STABLE": dict(_TILT),
+    "PB_TREND": dict(_TILT),
+    "PB_SPACE": dict(_TILT, cooldown=5),
+    "PB_COST": dict(_TILT, cost_check=True),
+    "PB_LOCK": dict(_TILT, lock_arm=.03, lock_floor=.015),
+    "PB_TIME": dict(_TILT, days=3),
+    "PB_CAP": dict(_TILT, weight=.20),
+    "PB_HALF": dict(_TILT, weight=.125),
+    "PB_BRAKE": dict(_TILT, loss_brake=True),
 }
 
 CONFIRM_OPEN = frozenset(k for k,v in _MORNING.items() if v.get("confirm_open"))
@@ -140,6 +152,7 @@ def choose(daily, days, start, last_signal, *, opening_filter, auctions=None):
     breadth = np.divide(adv, moves, out=np.full(len(days), np.nan), where=moves > 0)
     tr = np.maximum(h-l, np.maximum(abs(h-pre), abs(l-pre)))
     picks, counts = [], []
+    next_signal = {}
     rules = {**IDEAS, **_MORNING} if opening_filter else IDEAS
     for i in range(59, len(days)-1):
         day, entry = days[i], days[i+1]
@@ -220,6 +233,9 @@ def choose(daily, days, start, last_signal, *, opening_filter, auctions=None):
                      "C_FLUSH": (flush, wick),
                      "CT_ATR": (dip & (volatility < _TIME["stop"]), mom/volatility),
                      "CT_GREEN": (green, mom/volatility),
+                     "PB_LIQ": (green, prior_amt),
+                     "PB_STABLE": (green, -volatility),
+                     "PB_TREND": (green & (ma10 > ma20), mom/volatility),
                      "GW_HIGH": (green & (3*(price-l[i]) >= 2*span-1e-8), mom/volatility),
                      "GW_MA": (green & (price >= ma20-1e-8), mom/volatility),
                      "GW_VOL": (green & (amount[i] >= .5*amount[i-5:i].mean(axis=0)), mom/volatility),
@@ -238,7 +254,7 @@ def choose(daily, days, start, last_signal, *, opening_filter, auctions=None):
         for name in ("C_TIME", "CT_TAKE", "CT_HOLD", "CT_SIZE", "CT_UP", "CT_CONFIRM"):
             ranks[name] = ranks["C_PULLBACK"]
         for name in rules:
-            if name.startswith(("CG_", "GW_")):
+            if name.startswith(("CG_", "GW_", "PB_")):
                 ranks.setdefault(name, ranks["CT_GREEN"])
         ranks["CG_GEM"] = ranks["CG_TURN"]
         ranks["CT_GUARD"], ranks["CT_PLUS"] = ranks["CT_ATR"], ranks["CT_GREEN"]
@@ -261,10 +277,12 @@ def choose(daily, days, start, last_signal, *, opening_filter, auctions=None):
                     continue
                 if edge and ratio > edge and ("hot_min" not in policy or ratio < policy["hot_min"]):
                     continue
+            if i < next_signal.get(name, 0):
+                continue
             ranked = np.flatnonzero(mask & np.isfinite(score))
             order = (np.lexsort((-prior_amt[ranked], -score[ranked])) if name == "G_REVERT"
                      else np.argsort(-score[ranked], kind="stable"))
-            leaders = ranked[order[:1 if name == "G_BOX" else 2]]
+            leaders = ranked[order[:1 if name == "G_BOX" else policy.get("leaders", 2)]]
             if name in ("G_REVERT", "C_RESILIENT", "C_TIGHT", "C_FLUSH", "C_TIME"):
                 votes[leaders] += (1., .5)[:len(leaders)]
             for j in leaders[:2 if opening_filter else 1]:
@@ -290,6 +308,9 @@ def choose(daily, days, start, last_signal, *, opening_filter, auctions=None):
                     picks[-1]["open_breadth"] = ratio
                 if "lag" in policy:
                     picks[-1]["median_open_gap"] = float(median_gap)
+                if "cooldown" in policy:
+                    # A skipped or rejected buy cannot create another signal.
+                    next_signal[name] = i + policy["cooldown"] + 1
                 break
         counts.append(row)
     return picks, counts
