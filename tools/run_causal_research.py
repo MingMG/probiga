@@ -488,7 +488,7 @@ class Market:
                     index[c["date"]].update({k:v for k,v in c.items() if k not in ("signal_date","date")})
                 signals.extend(picks)
             cutoff = min(request["last_signal"],dates[-22])
-            attach(*choose(daily, dates, start, cutoff, opening_filter=True))
+            attach(*choose(daily, dates, start, cutoff, opening_filter=True, auctions=index))
             for fn in (registry_signals, paper_signals):
                 name = fn.__name__
                 self.progress(name, 0, len(index))
@@ -543,10 +543,14 @@ def contribution(book):
     return dict(best_pnl_cny=best, ex_best_pct=round(book["return_pct"] - best/500, 6))
 
 
-def _top3(book):
+def _half(stamp):
+    return "h1" if stamp[5:7] <= "06" else "h2"
+
+
+def _top3(book, half=None):
     # Stable sort resolves equal profits in the original ledger's exit order.
-    return sorted((t for t in book["trades"] if t["pnl"] > 0),
-                  key=lambda t: -t["pnl"])[:3]
+    return sorted((t for t in book["trades"] if t["pnl"] > 0
+                   and (half is None or _half(t["exit_at"]) == half)), key=lambda t: -t["pnl"])[:3]
 
 
 def _diagnostics(book):
@@ -558,11 +562,24 @@ def _diagnostics(book):
                   ex_top3_pct=round(book["return_pct"] - amount/500, 6) if count == 3 else None)
     periods = book["periods"]
     years = {key[:4] for key in periods}
+    # An exit across the boundary mixes the prior period's unrealized gain into this period.
+    cross = len(years) == 1 and len(periods) > 1 and (
+        any(_half(t["entry_at"]) != _half(t["exit_at"]) for t in book["trades"])
+        or any(_half(p["entry_at"]) == "h1" for p in book.get("open_positions", ())))
+    values["cross_half_position"] = cross
     for half in ("h1", "h2"):
         period = periods.get(next(iter(years)) + "-" + half.upper()) if len(years) == 1 else None
         values[half + "_trades"] = period["trades"] if period else None
         values[half + "_return_pct"] = (period["return_pct"] if period and period["trades"]
                                         and all(book["checks"].values()) and not book["missing"] else None)
+        start = period["start_equity"] if period else None
+        best = _top3(book, half) if period and winners is not None and not cross else None
+        amount = round(sum(t["pnl"] for t in best), 2) if best and len(best) == 3 else None
+        values[half + "_start_equity"] = start
+        values[half + "_top3_count"] = len(best) if best is not None else None
+        values[half + "_top3_pnl_cny"] = amount
+        values[half + "_ex_top3_pct"] = (round(round(period["end_equity"] - start - amount, 2) * 100 / start, 6)
+                                         if amount is not None and start > 0 else None)
     return values
 
 
@@ -649,19 +666,27 @@ def _without_winner(result, summary, market, dates, signals, rules, coverage):
     return rows
 
 
-def _without_top3(result, summary, market, dates, signals, rules, coverage):
+def _without_top3(result, summary, market, dates, signals, rules, coverage, *, by_half=False):
     """Counterfactual full-window replay. Target the original fills, never the rerun winners."""
     cost = .01
-    names = sorted(r["strategy"] for r in summary if r["cost_bps"] == 100 and r["top3_count"] == 3
-                   and (r["ex_top3_pct"] > 0 or r["strategy"] == "C_TIME"))
+    if by_half:
+        names = sorted(r["strategy"] for r in summary if r["cost_bps"] == 100
+                       and r["h1_ex_top3_pct"] is not None and r["h2_ex_top3_pct"] is not None
+                       and (min(r["h1_ex_top3_pct"], r["h2_ex_top3_pct"]) > 0
+                            or r["strategy"] in {"CT_GREEN", "CT_TAKE", "C_TIME"}))
+        halves, tag = ("h1", "h2"), "half-top3"
+    else:
+        names = sorted(r["strategy"] for r in summary if r["cost_bps"] == 100 and r["top3_count"] == 3
+                       and (r["ex_top3_pct"] > 0 or r["strategy"] == "C_TIME"))
+        halves, tag = (None,), "top3"
     omit = {(cost, name): [(t["entry_at"][:10], t["code"], t["weapon"])
-                            for t in _top3(result[cost][name])] for name in names}
+                            for half in halves for t in _top3(result[cost][name], half)] for name in names}
     stress = {}
     if names:
         stress = replay_costs(dates, signals, market.daily, market, strategies=names, policies=rules,
                               slippages=(cost,), omit_entries=omit,
-                              progress=lambda n,t,d: market.progress("without top3 "+d,n,t),
-                              checkpoint=market.folder / "without-top3-progress.json")
+                              progress=lambda n,t,d: market.progress(f"without {tag} {d}",n,t),
+                              checkpoint=market.folder / f"without-{tag}-progress.json")
     rows = _summary(stress, coverage)
     for row in rows:
         name = row["strategy"]
@@ -684,13 +709,13 @@ def _without_top3(result, summary, market, dates, signals, rules, coverage):
                 raise ValueError("top3 omission mismatch")
             reasons.append(matches[0]["reason"])
         count = reasons.count("OMITTED_WINNER_STRESS")
-        if (len(targets) != 3 or count == 0
+        if (len(targets) != 3 * len(halves) or count == 0
                 or count != sum(o.get("reason") == "OMITTED_WINNER_STRESS" for o in orders)):
             raise ValueError("top3 omission count mismatch")
         unreached = reasons.count("UNREACHED_AFTER_GAP")
         row.update(omitted_entries=targets, omission_reasons=reasons, omitted_count=count,
-                   blocked_count=3-count-unreached, unreached_count=unreached)
-    path = market.folder / "without-top3.json"
+                   blocked_count=len(targets)-count-unreached, unreached_count=unreached)
+    path = market.folder / f"without-{tag}.json"
     save(path, stress)
     market.hashes[path.name] = _hash(path.read_bytes())
     return rows
@@ -736,6 +761,8 @@ def run(engine, folder, request):
     if expanded:
         windows["without_winner_summary"] = _without_winner(result, summary, market, dates, signals, rules, coverage)
         windows["without_top3_summary"] = _without_top3(result, summary, market, dates, signals, rules, coverage)
+        windows["without_half_top3_summary"] = _without_top3(
+            result, summary, market, dates, signals, rules, coverage, by_half=True)
         windows.update(close_summary=_history(market, request), inventory=market.inventory, policies=rules)
         if request["end"] >= "2026-07-27":
             from server.engine.etf_research import etf_study
@@ -843,8 +870,10 @@ def submit_and_review(engine, request):
                 hashes = json.loads((folder / "sources.json").read_bytes())["hashes"]
                 if report.get("without_winner_summary") and _hash((folder / "without-winner.json").read_bytes()) != hashes["without-winner.json"]:
                     raise RuntimeError("winner stress digest mismatch")
-                if "without_top3_summary" not in report or _hash((folder / "without-top3.json").read_bytes()) != hashes["without-top3.json"]:
-                    raise RuntimeError("top3 stress digest mismatch")
+                for field, file in (("without_top3_summary", "without-top3.json"),
+                                    ("without_half_top3_summary", "without-half-top3.json")):
+                    if field not in report or _hash((folder / file).read_bytes()) != hashes[file]:
+                        raise RuntimeError(f"{file} stress digest mismatch")
                 if "etf_summary" in report and _hash((folder / "etf.json").read_bytes()) != hashes["etf.json"]:
                     raise RuntimeError("ETF study digest mismatch")
                 for year in report["close_summary"]:

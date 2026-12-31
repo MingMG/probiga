@@ -5,7 +5,7 @@ import pytest
 from server.engine.causal_replay import audit_book, replay_costs, _trigger
 from server.engine.causal_research import build_signals
 from server.engine.close_study import _account
-from server.engine.selection_study import IDEAS, budget_fraction, choose, policies
+from server.engine.selection_study import IDEAS, budget_fraction, choose, entry_policy, policies
 from tests.test_causal_replay import DAYS, A, data, signal
 from tools import run_causal_research as job
 from tools import cross_review_replay as reviewer
@@ -47,14 +47,31 @@ def test_pullback_controls_do_not_change_rank_or_use_future_bars():
     data["open"][:, 0] = close-.02
     data["low"][:, 0], data["high"][:, 0] = close-.06, close+.04
     data["amount"][-2], data["open"][-1] = 1.2e8, 11.01
-    def names(morning=True):
-        picked, _ = choose(daily, dates, dates[-1], dates[-2], opening_filter=morning)
+    def names(morning=True, ratio=None):
+        picked, _ = choose(daily, dates, dates[-1], dates[-2], opening_filter=morning,
+                           auctions={dates[-1]:dict(red_open=ratio)})
         return {s["weapon"] for s in picked}
     original = names()
     controls = {"C_TIME", "CT_HOLD", "CT_TAKE", "CT_SIZE", "CT_GREEN", "CT_PLUS",
                 "CT_ATR", "CT_GUARD", "CT_CONFIRM", "CT_UP"}
     assert original >= controls
-    assert names(False) == original - {"CT_UP", "CT_CONFIRM"}
+    assert names(False) == original & IDEAS.keys()
+    assert original >= {"CG_TRAIL","CG_SMOOTH","CG_FAST","CG_BRAKE","CG_STOP","CG_GAP"}
+    assert not {"CG_COLD","CG_EDGE","CG_LOW","CG_TILT"} & original
+    assert names(ratio=1/3)-original == {"CG_COLD","CG_EDGE","CG_EDGE_GAP","CG_TILT"}
+    assert names(ratio=2/3)-original == {"CG_EDGE","CG_EDGE_GAP","CG_TILT"}
+    assert names(ratio=.5)-original == {"CG_TILT"}
+    for ratio in (np.nextafter(2/3, 0.), np.nextafter(1/3, 1.)):
+        assert names(ratio=ratio)-original == {"CG_TILT"}
+    assert names(ratio=float("nan")) == original
+    assert "CG_EXTREME" in names(ratio=.25)
+    data["open"][-1] = 10.98
+    assert names(ratio=.25) >= {"CG_EDGE_LOW","CG_LOW"}
+    data["open"][-1] = 11.06
+    assert not {"CG_GAP","CG_EDGE_GAP"} & names(ratio=.25)
+    high_open = names(ratio=.25)
+    data["amount"][-1], data["high"][-1], data["close"][-1] = 0, 20., 8.
+    assert names(ratio=.25) == high_open
     data["open"][-1] = 11.
     data["close"][-1], data["low"][-1] = 9.95, 9.9
     assert names() == original - {"CT_UP"}
@@ -65,6 +82,18 @@ def test_pullback_controls_do_not_change_rank_or_use_future_bars():
     assert budget_fraction(IDEAS["CT_PLUS"], 45000, 50000) == 0
     assert _trigger(dict(entry_price=10., policy=IDEAS["CT_TAKE"], weapon="CT_TAKE"),
                     4, "14:50", 10.5, None, 11.) is None
+
+
+def test_cg_allocation_and_trailing_prices():
+    rule = policies()["CG_TILT"]
+    for ratio, size in ((1/3, .25), (.5, .25/3), (2/3, .25)):
+        frozen = entry_policy(rule, dict(open_breadth=ratio))
+        assert budget_fraction(frozen, 50000, 50000) == pytest.approx(size)
+    with pytest.raises(ValueError):
+        entry_policy(rule, dict(open_breadth=np.nan))
+    pos = dict(entry_price=10., policy=IDEAS["CG_TRAIL"], weapon="CG_TRAIL")
+    assert _trigger(pos, 1, "10:31", 10.5, None, 11.) is None
+    assert _trigger(pos, 1, "10:32", 10.23, None, 11.) == "trailing_stop"
 
 
 def test_box_only_uses_first_tradable_rank_and_a_narrower_opening_band():

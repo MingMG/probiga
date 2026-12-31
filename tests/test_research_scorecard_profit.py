@@ -265,3 +265,81 @@ def test_gap_in_c_time_rerun_takes_priority_over_static_failure(tmp_path, monkey
                top3_count=None, top3_pnl_cny=None, ex_top3_pct=None, h1_return_pct=None, h2_return_pct=None)
     card = _read(tmp_path, monkeypatch, report)
     assert card["stress_100"]["C_TIME"] == "UNKNOWN"
+
+
+def _half_report():
+    report = _stress_report()
+    for field in ("recent_summary", "first40_summary", "middle40_summary"):
+        report[field] = [dict(row) for row in report["summary"]]
+    for field in ("summary", "recent_summary", "first40_summary", "middle40_summary",
+                  "without_winner_summary", "without_top3_summary"):
+        rows = report[field]
+        for name in ("CT_GREEN", "CT_TAKE"):
+            report["policies"][name] = {}
+            rows.extend(dict(r, strategy=name) for r in rows if r["strategy"] == "W1")
+        for r in rows:
+            r.update(h1_start_equity=50000., h2_start_equity=52500., cross_half_position=False,
+                     h1_top3_count=3, h1_top3_pnl_cny=2400., h1_ex_top3_pct=.2,
+                     h2_top3_count=3, h2_top3_pnl_cny=2600., h2_ex_top3_pct=round(5.-2600/525,6))
+    report["without_half_top3_summary"] = [
+        dict(r, omitted_count=5, blocked_count=1, omitted_entries=["omit this"] * 6,
+             omission_reasons=["omit this"] * 6) for r in reversed(report["without_top3_summary"])]
+    return report
+
+
+def _crossing(row):
+    row["cross_half_position"] = True
+    for half in ("h1", "h2"):
+        row.update({half+k:None for k in ("_top3_count","_top3_pnl_cny","_ex_top3_pct")})
+
+
+def test_halves_separate_static_deduction_and_two_replayed_paths(tmp_path, monkeypatch):
+    report = _half_report()
+    full = {r["strategy"]:r for r in report["summary"] if r["cost_bps"] == 100}
+    three = {r["strategy"]:r for r in report["without_top3_summary"]}
+    six = {r["strategy"]:r for r in report["without_half_top3_summary"]}
+    # Removing the year's three winners can hurt H1 more than removing six orders.
+    three["CT_GREEN"].update(h1_return_pct=0., h2_return_pct=10.25, h2_start_equity=50000.,
+                             h1_ex_top3_pct=-4.8, h2_ex_top3_pct=5.05)
+    full["CT_TAKE"].update(h2_top3_pnl_cny=2625., h2_ex_top3_pct=0.)
+    full["C_TIME"].update(h1_top3_pnl_cny=2600., h1_ex_top3_pct=-.2)
+    six["W1"].update(h2_return_pct=0., h1_return_pct=10.25, h2_start_equity=55125.,
+                     h1_ex_top3_pct=5.45, h2_ex_top3_pct=round(-2600/551.25,6))
+    six["W2"]["max_drawdown_pct"] = 10.000001
+    _crossing(six["W3"])
+    _crossing(full["W4"])
+    del six["W4"]
+    full["COMBO3"].update(h1_top3_count=2, h1_top3_pnl_cny=None, h1_ex_top3_pct=None)
+    del six["COMBO3"]
+    report["without_half_top3_summary"] = list(six.values())
+    card = _read(tmp_path, monkeypatch, report)
+    assert card["status"] == "COMPLETE"
+    assert card["stress_100"]["W2"] == card["stress_100"]["CT_TAKE"] == "PASS"
+    assert card["half_stress_100"] == {
+        "CT_GREEN":"PASS", "C_TIME":"FAIL", "CT_TAKE":"FAIL", "W1":"FAIL", "W2":"FAIL",
+        "W3":"UNKNOWN", "W4":"UNKNOWN", "W4_LOCK":"PASS", "COMBO3":"UNKNOWN", "COMBO4":"PASS",
+        "CT_CONFIRM":"PASS"}
+    assert "omit this" not in json.dumps(card)
+    html = _render(card)
+    assert "各半年扣除三笔" in html and "跳过全年前三笔后收益" in html
+    assert "半年小样本" in html and "跨半年持仓" in html and "5 / 1 / 0" in html
+    assert "2600.00 元" in html and "仅 2 笔盈利" in html
+
+
+@pytest.mark.parametrize("bad", [{"h2_start_equity":50000.}, {"h1_top3_count":False},
+                                  {"h2_ex_top3_pct":-.2}, {"cross_half_position":True},
+                                  {"cross_half_position":0}, {"h2_top3_pnl_cny":None},
+                                  {"omitted_count":2}, {"unreached_count":1, "blocked_count":0}])
+def test_half_diagnostics_reject_misbound_or_contradictory_evidence(tmp_path, monkeypatch, bad):
+    report = _half_report()
+    report["without_half_top3_summary"][0].update(bad)
+    assert _read(tmp_path, monkeypatch, report) == {"status":"BLOCKED"}
+
+
+def test_halves_require_controls_and_archived_reports_keep_original_scope(tmp_path, monkeypatch):
+    report = _half_report()
+    report["without_half_top3_summary"] = [r for r in report["without_half_top3_summary"]
+                                           if r["strategy"] != "CT_GREEN"]
+    assert _read(tmp_path, monkeypatch, report) == {"status":"BLOCKED"}
+    card = _read(tmp_path, monkeypatch, _stress_report())
+    assert "half_stress_100" not in card and "半年检验未知" in _render(card)

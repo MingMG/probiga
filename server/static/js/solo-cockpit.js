@@ -943,7 +943,46 @@
                     return '未知 · ' + (row.missing ? '缺证' : row.open_positions ? '余仓' : row.trades ? '待核验' : '无成交');
                 return fmtPct(row.return_pct) + ' / ' + fmtNum(row.max_drawdown_pct) + '%';
             }
-            return '<div style="margin-top:10px"><strong>单边滑点 0.50% · 往返 100 基点</strong>　' + rows.length +
+            function byHalf() {
+                if (!bt.half_stress_100) return '<div>本报告未逐半年扣除前三笔盈利，半年检验未知。</div>';
+                var six = new Map(bt.without_half_top3_summary.map(function (r) { return [r.strategy,r]; }));
+                var counts = {PASS:0, FAIL:0, UNKNOWN:0};
+                var priority = ['CT_GREEN','C_TIME','CT_TAKE'];
+                rows.forEach(function (r) { counts[bt.half_stress_100[r.strategy]]++; });
+                function order(r) {
+                    var i = priority.indexOf(r.strategy);
+                    return i >= 0 ? i : bt.half_stress_100[r.strategy] === 'PASS' ? 3 : 4;
+                }
+                function performance(r) {
+                    if (!r) return '未重算';
+                    if (r.missing || r.open_positions || !r.trades) return result(r);
+                    return half(r,'h1') + '<br>' + half(r,'h2') +
+                        (r.cross_half_position ? '<br>跨半年持仓' : '') +
+                        ([r.h1_trades, r.h2_trades].some(function (n) { return n > 0 && n < 20; }) ? '<br>半年小样本' : '');
+                }
+                function cut(r,key) {
+                    var pct = r[key + '_ex_top3_pct'], n = r[key + '_top3_count'];
+                    if (pct == null) return n == null ? '未知' : '仅 ' + esc(n) + ' 笔盈利';
+                    return fmtNum(r[key + '_top3_pnl_cny']) + ' 元 / ' + fmtPct(pct);
+                }
+                return '<div style="margin-top:10px"><strong>各半年扣除三笔 · 单边滑点 0.50%</strong>　历史数值达标 ' +
+                    counts.PASS + ' 组，未达标 ' + counts.FAIL + ' 组，未知 ' + counts.UNKNOWN + ' 组。</div>' +
+                    '<div>按平仓日分组，从每半年的净收益中扣除当期盈利最多的三笔，再除以该半年期初权益。另从年初开始跳过这六笔买单，沿用同一账户重算。原账、静扣和跳过六笔后，上下半年都须盈利，原账与六笔重算的全期最大分钟回撤均须不超过 10%。</div>' +
+                    '<div>跨半年持仓会混入上期浮盈亏，无法通过半年检验。任一半年成交少于 20 笔标为小样本。跳过全年前三笔的半年收益仅供对照。多组反复比较可能挑中偶然赢家，仍需新数据验证。</div>' +
+                    '<details><summary style="cursor:pointer;font-weight:600">查看 ' + rows.length + ' 组半年对照 · 每列先上半年、后下半年</summary>' +
+                    '<div style="overflow:auto;max-height:430px"><table class="sc-table" style="text-align:right;white-space:nowrap">' +
+                    '<thead style="position:sticky;top:0;background:white"><tr><th>策略</th><th>半年初筛</th><th>原账收益 / 笔数</th><th>三笔合计 / 静扣后</th>' +
+                    '<th>跳过六笔后收益 / 笔数</th><th>原账全期收益 / 回撤</th><th>跳过六笔全期收益 / 回撤</th><th>主动跳过 / 已受阻 / 未触及</th><th>跳过全年前三笔后收益 / 笔数</th></tr></thead><tbody>' +
+                    rows.slice().sort(function (a,b) { return order(a)-order(b); }).map(function (r) {
+                        var rerun = six.get(r.strategy);
+                        return '<tr><td>' + esc(r.strategy) + '</td><td>' + esc(status[bt.half_stress_100[r.strategy]]) +
+                            '</td><td>' + performance(r) + '</td><td>' + cut(r,'h1') + '<br>' + cut(r,'h2') +
+                            '</td><td>' + performance(rerun) + '</td><td>' + result(r) + '</td><td>' + result(rerun) +
+                            '</td><td>' + (rerun ? esc(rerun.omitted_count) + ' / ' + esc(rerun.blocked_count) + ' / ' + esc(rerun.unreached_count) : '—') +
+                            '</td><td>' + performance(tests.get(r.strategy)) + '</td></tr>';
+                    }).join('') + '</tbody></table></div></details>';
+            }
+            return byHalf() + '<div style="margin-top:10px"><strong>全期扣除三笔 · 单边滑点 0.50% · 往返 100 基点</strong>　' + rows.length +
                 ' 组独立账户，历史数值达标 ' + totals.PASS + ' 组，未达标 ' + totals.FAIL + ' 组，未知 ' + totals.UNKNOWN + ' 组。</div>' +
                 '<div>上、下半年收益均为正，原账户及重算最大回撤均不超过 10%，静态扣除和动态重算后收益均为正才算达标。少于 20 笔标为小样本，覆盖不足时仅代表合格日。</div>' +
                 '<div>静态计算从原账扣除净盈利最多的三笔。动态计算跳过对应买单，重算余额、持仓和后续成交。仅对有三笔盈利且静态扣除后为正的组和有三笔盈利的 C_TIME 对照组重算。事后选出的三笔不能用作买入信号，多组择优存在过拟合风险。</div>' +

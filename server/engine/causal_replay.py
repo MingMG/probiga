@@ -206,6 +206,15 @@ class _Book:
         taken = set(self.held)
         sectors = {p["industry"] for p in self.held.values()}
         available = self.cash
+        brake = self.policy and self.policy.get("loss_brake")
+        if brake:
+            # Prior sessions' settled trades are already part of the checkpoint.
+            losses = 0
+            for trade in reversed(self.trades):
+                if trade["pnl"] > 0:
+                    break
+                losses += trade["pnl"] < 0
+            factor = (1., .5, .25)[min(losses, 2)]
         for w in self.weapons:
             for pick in picks.get(w, ()):
                 code, sector = pick["code"], pick.get("industry") or None
@@ -215,7 +224,7 @@ class _Book:
                 order = {"side": "BUY", "code": code, "industry": sector, "weapon": w,
                          "signal_date": pick.get("signal_date"), "decision_at": day + " 09:26",
                          "quantity": 0, "status": "UNFILLED"}
-                if len(self.omit_entries) == 3 and (day, code, w) in self.omit_entries:
+                if len(self.omit_entries) in (3, 6) and (day, code, w) in self.omit_entries:
                     order["top3_target"] = True
                 self.orders.append(order)
                 if code in taken:
@@ -240,11 +249,18 @@ class _Book:
                         policy = entry_policy(self.policy, pick)
                         if policy.get("atr_exit"):
                             order["atr_fraction"] = pick["atr_fraction"]
+                        if policy.get("breadth_size"):
+                            order["open_breadth"] = pick["open_breadth"]
                         weight = budget_fraction(policy, self.equity, self.prior_peak)
                         if weight <= 0:
                             order["reason"] = "DRAWDOWN_PAUSE"
                             continue
                     budget = round(min(self.equity * weight, available), 2)
+                    if brake:
+                        order["loss_brake"] = dict(prior_losses=losses, factor=factor, base_budget=budget,
+                                                   prior_peak=self.prior_peak)
+                        budget = round(budget * factor, 2)
+                        order["budget"] = budget
                     size = entry_quantity(code, day, row["open"], budget, self.account)
                     if not size:
                         order["reason"] = "LOT_OR_CASH"
@@ -509,6 +525,7 @@ class _Book:
                 "net_dividends": round(sum(d["net"] for row in self.curve for d in row.get("dividends", ())), 2),
                 "missing": list(self.gaps.values()), "equity_curve": self.curve, "periods": periods,
                 "fees": self.account, "minute_participation_cap": .10, **_stats(self.trades),
+                **({"loss_brake_policy": self.policy} if self.policy and self.policy.get("loss_brake") else {}),
                 "out_of_sample_status": "RETROSPECTIVE_NOT_PRISTINE",
                 "funding_eligible": False, "real_order_authority": False}
 
@@ -603,7 +620,7 @@ def replay_costs(dates, signals, daily, minutes, *, slippages=(.0025, .005, .01)
         if isinstance(entries[0], str):
             entries = (entries,)
         keys = tuple(tuple(entry) for entry in entries)
-        if len(keys) not in (1, 3) or len(set(keys)) != len(keys):
+        if len(keys) not in (1, 3, 6) or len(set(keys)) != len(keys):
             raise ValueError("invalid winner omission count")
         omitted[cost, name] = keys
     books = {s: {name: _Book(name, capital, s, policies.get(name), omitted.get((s, name), ()))
@@ -677,6 +694,8 @@ def audit_book(report):
         balance = report["initial_cash"]
         cash = positions = timing = True
         held, pending, fills = {}, {}, defaultdict(list)
+        brake = report.get("loss_brake_policy")
+        sized = defaultdict(list)
         curve = report["equity_curve"]
         days = [row["date"] for row in curve]
         timing &= days == sorted(set(days))
@@ -686,6 +705,10 @@ def audit_book(report):
             timing &= day in days and hhmm in ("09:26", *_GRID)
             if side == "BUY":
                 timing &= (o.get("signal_date") or "") < day
+                if "loss_brake" in o or (brake and "budget" in o):
+                    if not brake or not brake["loss_brake"] or "loss_brake" not in o:
+                        return failed
+                    sized[day].append(o)
                 if o["weapon"] == "CT_CONFIRM" and o.get("reserved_at"):
                     timing &= o["reserved_at"] == day + " 09:26" and hhmm == "09:31"
                     timing &= (_positive(o["previous_close"]) and _positive(o["pre_close"])
@@ -715,8 +738,27 @@ def audit_book(report):
                 return failed
         trade_i = sequence = 0
         prior, credited, paid = {}, set(), defaultdict(list)
+        losses = 0
+        prior_equity = prior_peak = balance
         total_income = 0.
         for row in curve:
+            # Rebuild 09:26 reservations before any of today's exits or dividend credits.
+            if row["date"] in sized:
+                from server.engine.selection_study import budget_fraction, entry_policy
+                available = balance
+                factor = 1. if not losses else .5 if losses == 1 else .25
+                for order in sized[row["date"]]:
+                    evidence = order["loss_brake"]
+                    timing &= evidence["prior_losses"] == losses and evidence["factor"] == factor
+                    peak = evidence["prior_peak"]
+                    timing &= peak >= prior_peak and peak + 1e-6 >= prior_equity
+                    prior_peak = peak
+                    weight = budget_fraction(entry_policy(brake, order), prior_equity, peak)
+                    base = round(min(prior_equity * weight, available), 2)
+                    cash &= evidence["base_budget"] == base and order["budget"] == round(base * factor, 2)
+                    if order["quantity"] and order.get("reason") != "INVALID_PREVIOUS_CLOSE":
+                        available -= order["budget"]
+            prior_equity = row["equity"]
             # Reconstruct ex-date eligibility from the prior close, before processing any fills.
             due = 0.
             for d in row.get("dividends", ()):
@@ -780,6 +822,7 @@ def audit_book(report):
                 income = round(sum(d["net"] for d in receipts), 2)
                 basis = qty * entry["price"] + entry["fee"]
                 pnl = round(value - fee - basis + income, 2)
+                losses = 0 if pnl > 0 else losses + (pnl < 0)
                 cash &= trade.get("dividends", []) == receipts and trade.get("net_dividends", 0.) == income
                 cash &= trade["pnl"] == pnl and trade["return_pct"] == round(pnl / basis * 100, 6)
             balance = round(balance + due, 2)
