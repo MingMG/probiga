@@ -37,6 +37,53 @@ def test_close_and_morning_are_distinct_information_sets():
     assert early == picks(False) and not picks(True)
 
 
+def test_pullback_controls_do_not_change_rank_or_use_future_bars():
+    daily, dates = example()
+    data = daily.data
+    close = np.linspace(9., 10.5, len(dates))
+    close[-21:] = np.r_[np.linspace(10.7, 11.2, 16), 11.24, 11.25, 10.96, 11., 11.01]
+    data["close"][:, 0] = close
+    data["pre_close"][1:, 0] = close[:-1]
+    data["open"][:, 0] = close-.02
+    data["low"][:, 0], data["high"][:, 0] = close-.06, close+.04
+    data["amount"][-2], data["open"][-1] = 1.2e8, 11.01
+    def names(morning=True):
+        picked, _ = choose(daily, dates, dates[-1], dates[-2], opening_filter=morning)
+        return {s["weapon"] for s in picked}
+    original = names()
+    controls = {"C_TIME", "CT_HOLD", "CT_TAKE", "CT_SIZE", "CT_GREEN", "CT_PLUS",
+                "CT_ATR", "CT_GUARD", "CT_CONFIRM", "CT_UP"}
+    assert original >= controls
+    assert names(False) == original - {"CT_UP", "CT_CONFIRM"}
+    data["open"][-1] = 11.
+    data["close"][-1], data["low"][-1] = 9.95, 9.9
+    assert names() == original - {"CT_UP"}
+    data["low"][-21:-1] -= .55
+    assert names() & controls == controls - {"CT_ATR", "CT_GUARD", "CT_UP"}
+    assert budget_fraction(IDEAS["CT_SIZE"], 50000, 50000) == pytest.approx(.20)
+    assert budget_fraction(IDEAS["CT_GUARD"], 47500, 50000) == pytest.approx(.10)
+    assert budget_fraction(IDEAS["CT_PLUS"], 45000, 50000) == 0
+    assert _trigger(dict(entry_price=10., policy=IDEAS["CT_TAKE"], weapon="CT_TAKE"),
+                    4, "14:50", 10.5, None, 11.) is None
+
+
+def test_box_only_uses_first_tradable_rank_and_a_narrower_opening_band():
+    daily, dates = example()
+    daily.codes = {"688001": 0, "600688": 1, "000688": 2}
+    for k, v in daily.data.items():
+        daily.data[k] = np.repeat(v, 3, axis=1)
+    d = daily.data
+    d["amount"][-2] = 4e8
+    d["low"][-2] -= .1
+    d["open"][-1] = d["close"][-2]
+    def leaders():
+        picks, _ = choose(daily, dates, dates[-1], dates[-2], opening_filter=True)
+        return [p["code"] for p in picks if p["weapon"] == "G_BOX"]
+    assert leaders() == ["600688"]
+    d["open"][-1,1] *= .985
+    assert not leaders()
+
+
 def test_restricted_shares_can_describe_the_market_but_never_occupy_a_rank():
     from server.common.research_execution_math import can_buy
     assert all(not can_buy(c) for c in ("688001","688999.SH","sh688321","SH.688688"))

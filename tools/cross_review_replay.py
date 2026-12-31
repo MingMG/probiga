@@ -24,6 +24,7 @@ if __package__ in {None, ""}:
 
 from tools.run_agy_stock_bridge import find_agy_executable
 from server.engine.selection_study import IDEAS, policies
+from server.engine.solo_cockpit import _profit_diagnostics, _stress_tests, _TOP3_FIELDS
 from tools.run_codex_web_bridge import (
     CodexResearchProvider, ResearchTerminationUnconfirmed, WorkerLock, _research_checkpoint,
     _research_json, _sha256, _utc_iso,
@@ -36,15 +37,18 @@ _ARCHIVED_POLICIES = frozenset((
     "PLANB_TAMED_R", "PLANB_BLEND_R", "ARENA_A_R", "ARENA_B_WATCH_R", "ARENA_C_R",
     "A919", "AB34", "AB7A", "ACD3", "V3R_PRICE", "V3D_SW", "V3I_SW", "V3O_SW",
 ))
+_SINGLE_WINNER_POLICIES = _ARCHIVED_POLICIES.union(
+    ("G_REVERT", "C_RESILIENT", "C_TIGHT", "C_FLUSH", "C_TIME", "MIX_RISK"))
 COSTS = (25, 50, 100)
 CHECKS = ("causality", "cash", "positions", "coverage", "out_of_sample")
 GEMINI = "Gemini Neon (Medium)"
-RULES = """历史模拟研究，5万元现金，最多同时持有两只。cost_bps 为往返滑点合计，另收手续费。
+RULES = """历史模拟研究，每组独立5万元现金，最多同时持有两只。cost_bps 为往返滑点合计，另收手续费。
 首轮与双方交叉轮都必须核对最大回撤，比较往返0.50%和1.00%压力（50/100bps），核实交易笔数，少于20笔标注小样本。
+如有stress_100，两轮均须复核C_TIME及全部100bps（单边0.50%）初筛，核对未知组数。原账户回撤≤10%、H1/H2均正、静态扣掉最大三笔净盈利仍正，动态跳过这三笔重算收益>0且回撤≤10%才达标。三笔来自事后排序，不可用作事前信号。缺证或不足三笔盈利须保留未知。多策略择优有过拟合风险，验证须冻结规则并向前检验。
 检查最大单笔正盈利贡献 best_pnl_cny（元）及扣除此笔贡献后的净收益率 ex_best_pct（%），说明是否依赖单笔盈利。ex_best_pct 只做扣减，若有 omit_max 须另核对重算资金路径。缺字段、缺口、无交易或余仓时这两项未知，禁止反推。核验结果写入 evidence。
 summary 为全区间。first40_summary、middle40_summary、recent_summary 如有，为末120个交易日依次三段各40日，分别另起5万元诊断，和全区间重叠，非独立样本外。每段期末仍有持仓时不可当作完整退出。
 eligible_days 是各必需分支至少有一只有合格输入的证券的日期数，decision_days 为考察日数。即使二者相等也不代表全市场覆盖。覆盖不全时收益只代表可观察子集，未发生交易不得称为盈利。
-09:26按当时信息定委托股数，09:31成交代理取分钟末价，封板逆向、超过10%成交量、超预算不成交。
+09:26按当时信息定股数，09:31分钟末价模拟成交。仅CT_CONFIRM须09:31分钟有量且收盘高于开盘和昨收，再取09:32分钟末价。封板逆向、超过10%成交量、超预算不成交。核查前视风险。
 日线使用历史市场事件时间，资金流和行业按可用时间。缺失日期不参加依赖相应特征的选股。
 不得调用工具、读取文件、使用网络、访问既有聊天、建议实盘交易或声称稳定获利。
 只依据提供的聚合数据，不能假称验证过逐笔记录。未通过的检查与缺失样本须明确保留。null 表示未知，不能据此声称盈利。
@@ -96,7 +100,8 @@ def _freeze(data):
     expected = set(STRATEGIES)
     if "history_from" in data.get("request", {}):
         recorded = data.get("policies")
-        if not isinstance(recorded, dict) or recorded.keys() not in (_ARCHIVED_POLICIES, policies().keys()):
+        if not isinstance(recorded, dict) or recorded.keys() not in (
+                _ARCHIVED_POLICIES, _SINGLE_WINNER_POLICIES, policies().keys()):
             raise ValueError("unknown policy roster")
         expected.update(recorded)
     failures = [k for k, passed in checks.items() if not passed]
@@ -122,6 +127,7 @@ def _freeze(data):
                 raise ValueError("inconsistent coverage")
         ret, dd = row["return_pct"], row["max_drawdown_pct"]
         row.update(_contribution(source))
+        row.update(_profit_diagnostics(source, row))
         flags = {
             "accounting": row["open_positions"] > 2 or (dd is not None and abs(dd) > 100)
             or (ret is not None and ret < -100),
@@ -258,6 +264,32 @@ def _compact_study(evidence, historical):
                         "G_REVERT均值回归，C_RESILIENT弱市抗跌，C_TIGHT窄幅收敛，C_FLUSH放量长下影，"
                         "C_TIME缩量回踩短持有对照，MIX_RISK多信号分散。_R和V3开头仅是变体。"
                         "所有历史均非实盘或独立样本外。")
+    if "stress_100" in evidence or len(compact["summary"]) > len(_SINGLE_WINNER_POLICIES) + len(STRATEGIES):
+        # Preserve the primary grid at full precision. Auxiliary diagnostics share
+        # a single cost to fit both reviews into one bounded Windows process call.
+        compact["minute_order"] = sorted(compact["summary"])
+        compact["close_order"] = sorted({name for rows in years.values() for name in rows})
+        for key in ("first40_summary", "middle40_summary", "recent_summary"):
+            if key in compact:
+                if compact[key].keys() != compact["summary"].keys():
+                    raise ValueError("incomplete window scenarios")
+                compact[key] = [compact[key][name][:2] + compact[key][name][-1:] for name in compact["minute_order"]]
+        for year, group_rows in years.items():
+            years[year] = [group_rows[name][-1] if name in group_rows else None for name in compact["close_order"]]
+        compact["notes"] += (" 本轮辅助窗口仅发100档，三段40日按minute_order列出[eligible_days,decision_days,100档]，"
+                             "close_only各年按close_order仅列100档数值。")
+    if "stress_100" in evidence:
+        compact["stress_columns"] = [*_TOP3_FIELDS, "screen"]
+        compact["stress_100"] = {
+            row["strategy"]:[*(row[k] for k in _TOP3_FIELDS), evidence["stress_100"][row["strategy"]]]
+            for row in evidence["summary"] if row["cost_bps"] == 100}
+        compact["omit_top3"] = {
+            row["strategy"]:[row[k] for k in ("trades","return_pct","max_drawdown_pct","missing",
+                                               "open_positions","omitted_count","blocked_count")]
+            for row in evidence["without_top3_summary"]}
+        compact["notes"] += (" stress_100按stress_columns，screen仅为历史数值初筛。omit_top3是100档重算"
+                             "[笔数,收益%,回撤%,缺口,余仓,主动跳过数,路径调整后已受阻数]。"
+                             "仅静态扣三笔为正及C_TIME且有三笔盈利时重算，未列出表示未测。")
     return compact
 
 
@@ -270,11 +302,19 @@ def review(source: Path, out: Path, timeout: int = 120):
     for key in ("first40_summary", "middle40_summary", "recent_summary"):
         if key in data:
             evidence[key] = _freeze(dict(data, summary=data[key]))["summary"]
+    stress = {}
+    if "without_top3_summary" in data or ("history_from" in data.get("request", {})
+                                        and any("top3_count" in r for r in evidence["summary"])):
+        if (data.get("excluded_buy_prefixes") != ["688"] or "close_summary" not in data
+                or "incomplete_grid" in evidence["observations"]):
+            raise ValueError("incomplete top three conditions")
+        stress = _stress_tests(data, evidence["summary"])
+        evidence.update(stress)
     public = _compact_study(evidence, data["close_summary"]) if "close_summary" in data else evidence
     if data.get("excluded_buy_prefixes") == ["688"] and "close_summary" in data:
         public["notes"] += " 选股排名前排除688。omit_max按策略列出事后跳过最大盈利买入、重算资金路径的[基点,笔数,收益%,回撤%,缺口数,余仓数]，与静态扣减分开判断。"
         reruns = {}
-        for row in data["without_winner_summary"]:
+        for row in (stress or data)["without_winner_summary"]:
             name = row["strategy"]
             values = [row[k] for k in ("cost_bps","trades","return_pct","max_drawdown_pct","missing","open_positions")]
             if (name not in STUDY_NAMES or values[0] not in (50,100)

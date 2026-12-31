@@ -167,8 +167,12 @@ def test_expanded_dual_review_preserves_aggregate_precision_and_fits_windows(tmp
         assert public["summary"]["W1"][:2] == [153, 234]
         assert public["summary"]["W1"][-1][-4:] == [None, None, 1, 1]
         expected = [123, -12.345678, 32.321987, -37.037018, 12345.67]
-        assert public["recent_summary"]["MIX_RISK"][3] == expected
-        assert public["close_only"]["2024"]["G_REVERT"][2] == expected
+        assert public["recent_summary"][public["minute_order"].index("MIX_RISK")][2] == expected
+        assert public["close_only"]["2024"][public["close_order"].index("G_REVERT")] == expected
+    _check_windows(prompts)
+
+
+def _check_windows(prompts):
     args = review._gemini_command(max(prompts, key=len), 120)
     length = len(subprocess.list2cmdline(args).encode("utf-16-le")) // 2
     print("Gemini command UTF-16 units", length)
@@ -180,3 +184,56 @@ def test_expanded_dual_review_preserves_aggregate_precision_and_fits_windows(tmp
         assert int(proc.stdout) == len(args[-1])
     with pytest.raises(ValueError, match="Windows command limit"):
         review._gemini_command("😀" * 16_384, 120)
+
+
+def test_single_winner_roster_remains_readable():
+    data = replay()
+    data.update(request={"history_from": 2024}, policies=dict.fromkeys(review._SINGLE_WINNER_POLICIES))
+    data["summary"].extend(dict(row, strategy=name) for name in data["policies"] for row in data["summary"][:3])
+    evidence = review._freeze(data)
+    assert len(evidence["summary"]) == 96 and "incomplete_grid" not in evidence["observations"]
+    assert all("top3_count" not in row for row in evidence["summary"])
+
+
+def test_full_stress_review_redacts_orders_and_fits_windows(tmp_path, monkeypatch):
+    monkeypatch.setattr(review, "find_agy_executable", lambda: r"C:\Program Files\AGY\agy.exe")
+    h1, h2 = 30.123456, 37.144214
+    annual = round(h1 + h2 + h1*h2/100, 6)
+    rows = [dict(strategy=name, cost_bps=cost, trades=123, open_positions=0, missing=0,
+                 return_pct=annual, max_drawdown_pct=9.987654, max_close_drawdown_pct=9.987654,
+                 eligible_days=153, decision_days=234, best_pnl_cny=12345.67,
+                 ex_best_pct=round(annual-12345.67/500, 6), top3_count=3, top3_pnl_cny=34567.89,
+                 ex_top3_pct=round(annual-34567.89/500, 6), h1_trades=63, h1_return_pct=h1,
+                 h2_trades=60, h2_return_pct=h2, raw_data="NEVER_SEND")
+            for name in review.STUDY_NAMES for cost in review.COSTS]
+    data = replay()
+    data.update(request={"history_from":2024, "capital":50000}, policies=review.policies(), summary=rows,
+                first40_summary=rows, middle40_summary=rows, recent_summary=rows, excluded_buy_prefixes=["688"],
+                close_summary={str(y): [r for r in rows if r["strategy"] in review.IDEAS] for y in range(2024, 2027)},
+                without_winner_summary=[dict(r, omitted_entry="NEVER_SEND") for r in rows if r["cost_bps"] >= 50],
+                without_top3_summary=[dict(r, omitted_count=2, blocked_count=1,
+                                           omitted_entries=["NEVER_SEND"] * 3, omission_reasons=["NEVER_SEND"] * 3)
+                                      for r in rows if r["cost_bps"] == 100],
+                etf_summary=dict(return_pct=12.345678, max_close_drawdown_pct=12.345678,
+                                 order_count=120, unfilled=10, open_positions=0, missing=0))
+    source = tmp_path / "replay.json"
+    source.write_text(json.dumps(data))
+    prompts = []
+    def call(provider, prompt, timeout):
+        prompts.append(prompt)
+        return fake_answer(provider, prompt, timeout)
+    monkeypatch.setattr(review, "_ask", call)
+    outcome = review.review(source, tmp_path)
+    assert outcome["status"] == "COMPLETE" and len(prompts) == 4
+    assert "NEVER_SEND" not in json.dumps(outcome["evidence"])
+    assert outcome["strategy_approval"] == "NOT_GRANTED"
+    for prompt in prompts:
+        task = json.loads(prompt)
+        public = task["evidence"]
+        assert "NEVER_SEND" not in prompt and "09:32" in task["rules"]
+        assert len(public["stress_100"]) == len(review.STUDY_NAMES)
+        assert public["stress_100"]["C_TIME"] == [63,h1,60,h2,3,34567.89,rows[0]["ex_top3_pct"],"PASS"]
+        assert public["omit_top3"]["C_TIME"] == [123,annual,9.987654,0,0,2,1]
+        assert [r[0] for r in public["omit_max"]["C_TIME"]] == [50,100]
+        assert "CT_CONFIRM" in public["minute_order"] and "CT_CONFIRM" not in public["close_order"]
+    _check_windows(prompts)

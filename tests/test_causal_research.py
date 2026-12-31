@@ -253,3 +253,104 @@ def test_three_disjoint_slices_reconcile_without_combining_cash(tmp_path, monkey
         assert len(daily) == 40 and daily[0]["cash"] == 50000
         dates.extend(row["date"] for row in daily)
     assert dates == days
+
+
+def test_top3_only_counts_positive_closed_net_profits():
+    book = dict(trades=[{"pnl": p} for p in (300, 0, 800, -200, 500, 100)],
+                return_pct=3., checks={"cash": True}, missing=[], periods={})
+    diag = task._diagnostics(book)
+    assert diag["top3_count"] == 3 and diag["top3_pnl_cny"] == 1600
+    assert diag["ex_top3_pct"] == -.2 and diag["ex_best_pct"] == 1.4
+    few = task._diagnostics(book | {"trades": book["trades"][:4]})
+    assert few["top3_count"] == 2 and few["ex_top3_pct"] is None and few["top3_pnl_cny"] is None
+    for issue in (dict(missing=["hole"]), dict(open_positions=["unsettled"]),
+                  dict(trades=[]), dict(checks={"cash": False}), dict(return_pct=None)):
+        d = task._diagnostics(book | issue)
+        assert d["top3_count"] is d["ex_top3_pct"] is d["top3_pnl_cny"] is None
+
+
+def test_top3_replays_freed_slot_preserves_later_blocks_and_cash(tmp_path):
+    from tests.test_causal_replay import A, B, signal, data, change
+    from server.engine.selection_study import policies
+
+    days = pd.bdate_range("2026-06-26", periods=9).strftime("%Y-%m-%d").tolist()
+    daily, bars = data(days, (A, B))
+    rules = policies()
+    picks = []
+    for i in (0, 2, 4, 6):
+        change(bars, days[i+1], {"09:31": 10.71, "09:32": 10.42})
+        picks.append(signal(days[i]))
+        if i < 6:
+            picks.append(signal(days[i], weapon="C_TIME"))
+    for weapon in ("C_TIME", "W3"):
+        picks.append(signal(days[1], B, weapon))
+    original = task.replay_costs(days, picks, daily, bars, strategies=["W3", "C_TIME"], policies=rules)
+    rows = task._summary(original, [])
+    base = {row["strategy"]: row for row in rows if row["cost_bps"] == 100}
+    assert base["C_TIME"]["ex_top3_pct"] == 0 and base["W3"]["ex_top3_pct"] > 0
+    assert base["W3"]["h1_trades"] == 1 and base["W3"]["h2_trades"] == 3
+    assert base["W3"]["h1_return_pct"] == original[.01]["W3"]["periods"]["2026-H1"]["return_pct"]
+    progress = []
+
+    class Market(dict):
+        def progress(self, unit, count, total):
+            progress.append((unit, count, total))
+
+    market = Market(bars)
+    market.daily, market.folder, market.hashes = daily, tmp_path, {}
+    stress = task._without_top3(original, rows, market, days, picks, rules, [])
+    assert progress[-1] == ("without top3 " + days[-1], len(days), len(days))
+    assert {(s["strategy"], s["cost_bps"]) for s in stress} == {("C_TIME", 100), ("W3", 100)}
+    ct = next(row for row in stress if row["strategy"] == "C_TIME")
+    assert ct["omitted_count"] == 1 and ct["blocked_count"] == 2
+    assert ct["omission_reasons"] == ["OMITTED_WINNER_STRESS", "INDUSTRY_OCCUPIED", "INDUSTRY_OCCUPIED"]
+    assert ct["return_pct"] < 0 and ct["trades"] == 1
+    raw = (tmp_path / "without-top3.json").read_bytes()
+    assert market.hashes["without-top3.json"] == task._hash(raw)
+    stress_book = task.json.loads(raw)["0.01"]["C_TIME"]
+    assert all(stress_book["checks"].values()) and stress_book["trades"][0]["code"] == B
+    assert sum(o.get("top3_target", False) for o in stress_book["orders"]) == 3
+    assert all(trade["code"] == A for trade in original[.01]["C_TIME"]["trades"])
+    progress.clear()
+    assert task._without_top3(original, rows, market, days, picks, rules, []) == stress
+    assert not progress
+    # The new path can hold an unobserved security when the original account was flat.
+    market.folder = tmp_path / "blocked"
+    market.folder.mkdir()
+    market.daily = {k:v for k,v in daily.items() if k != (B, days[2])}
+    blocked = task._without_top3(original, rows, market, days, picks, rules, [])
+    gap = next(s for s in blocked if s["strategy"] == "C_TIME")
+    assert gap["missing"] and gap["return_pct"] is None
+    assert gap["omission_reasons"].count("UNREACHED_AFTER_GAP") == 2
+
+
+def test_reuse_market_minutes_for_a_subset_and_fetch_only_new_codes(tmp_path):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    day, a, b, c = "2026-06-30", "600001", "600002", "600003"
+    calls = []
+
+    def query(sql, args):
+        calls.append(args["codes"])
+        rows = [(code, datetime.fromisoformat(day+" "+t), 10., 1000, 1e6, "qmt_datadir")
+                for code in args["codes"] for t in sorted(task._GRID)]
+        return SimpleNamespace(all=lambda: rows)
+
+    engine = SimpleNamespace(connect=lambda: nullcontext(SimpleNamespace(execute=query)))
+    market = task.Market(engine, tmp_path, 0)
+    market.daily = {}
+    market.prepare(day, [a, b])
+    market.prepare(day, [a, c])
+    assert calls == [[a, b], [c]]
+    assert market.sources["qmt_datadir"] == 720
+    resumed = task.Market(None, tmp_path, 0)
+    resumed.prepare(day, [b, c])
+    assert resumed.get((c, day)) == market.get((c, day))
+    assert market.sources == resumed.sources and market.hashes == resumed.hashes
+    conflict = tmp_path / (day + "-duplicate.json")
+    task.save(conflict, {"bars": {b: []}, "sources": {}})
+    with pytest.raises(ValueError, match="conflicting minute input"):
+        task.Market(None, tmp_path, 0)
+    resumed.minute_files[day, b].write_bytes(b"{}")
+    with pytest.raises(ValueError, match="minute input changed"):
+        resumed.prepare(day, [b])

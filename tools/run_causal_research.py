@@ -351,10 +351,28 @@ class Market:
         self.engine, self.folder, self.deadline = engine, folder, deadline
         self.sources, self.hashes, self.daily_counts = Counter(), {}, {}
         self.inventory = []
+        self.minute_files = {}
         for p in sorted(folder.glob("????-??-??-*.json")):
-            raw = p.read_bytes()
-            self.hashes[p.stem] = _hash(raw)
-            self.sources.update(json.loads(raw)["sources"])
+            self._read_minutes(p)
+
+    def _read_minutes(self, path):
+        raw = path.read_bytes()
+        key, digest = path.stem, _hash(raw)
+        if key in self.hashes and self.hashes[key] != digest:
+            raise ValueError(f"minute input changed {key[:10]}")
+        doc = json.loads(raw)
+        if key not in self.hashes:
+            self.sources.update(doc["sources"])
+            self.hashes[key] = digest
+            prior = {}
+            for code, bars in doc["bars"].items():
+                original = self.minute_files.setdefault((key[:10], code), path)
+                if original != path:
+                    if original not in prior:
+                        prior[original] = self._read_minutes(original)
+                    if prior[original][code] != bars:
+                        raise ValueError(f"conflicting minute input {key[:10]} {code}")
+        return doc["bars"]
 
     def progress(self, unit, count, total):
         if time.monotonic() >= self.deadline:
@@ -480,6 +498,14 @@ class Market:
 
     def prepare(self, day, codes):
         self.day, self.data = day, {}
+        # A changed holding path can request a subset or add positions. Use the
+        # same captured tape per stock/session and fetch only the new securities.
+        paths = {self.minute_files[day, code] for code in codes if (day, code) in self.minute_files}
+        for path in sorted(paths):
+            for code, bars in self._read_minutes(path).items():
+                if self.minute_files[day, code] == path:
+                    self.data[code] = bars
+        codes = sorted(set(codes) - self.data.keys())
         if not codes:
             return
         key = day + "-" + _hash(",".join(codes).encode())[:16]
@@ -488,15 +514,7 @@ class Market:
             with self.engine.connect() as conn:
                 rows = conn.execute(MINUTE_SQL, dict(codes=codes, a=day+" 09:30:00", b=day+" 15:00:00")).all()
             save(path, minute_snapshot(rows, codes, day, self.daily))
-        raw = path.read_bytes()
-        digest = _hash(raw)
-        if key not in self.hashes:
-            self.sources.update(json.loads(raw)["sources"])
-        elif self.hashes[key] != digest:
-            raise ValueError(f"minute input changed {day}")
-        self.hashes[key] = digest
-        doc = json.loads(raw)
-        self.data = doc["bars"]
+        self.data.update(self._read_minutes(path))
 
     def get(self, key):
         code, day = key
@@ -515,6 +533,29 @@ def contribution(book):
     return dict(best_pnl_cny=best, ex_best_pct=round(book["return_pct"] - best/500, 6))
 
 
+def _top3(book):
+    # Stable sort resolves equal profits in the original ledger's exit order.
+    return sorted((t for t in book["trades"] if t["pnl"] > 0),
+                  key=lambda t: -t["pnl"])[:3]
+
+
+def _diagnostics(book):
+    values = contribution(book)
+    winners = _top3(book) if values["best_pnl_cny"] is not None else None
+    count = len(winners) if winners is not None else None
+    amount = round(sum(t["pnl"] for t in winners), 2) if count == 3 else None
+    values.update(top3_count=count, top3_pnl_cny=amount,
+                  ex_top3_pct=round(book["return_pct"] - amount/500, 6) if count == 3 else None)
+    periods = book["periods"]
+    years = {key[:4] for key in periods}
+    for half in ("h1", "h2"):
+        period = periods.get(next(iter(years)) + "-" + half.upper()) if len(years) == 1 else None
+        values[half + "_trades"] = period["trades"] if period else None
+        values[half + "_return_pct"] = (period["return_pct"] if period and period["trades"]
+                                        and all(book["checks"].values()) and not book["missing"] else None)
+    return values
+
+
 def _summary(grouped, coverage):
     from server.engine.causal_replay import _STRATEGIES
     rows = []
@@ -529,7 +570,7 @@ def _summary(grouped, coverage):
                              return_pct=book["return_pct"] if metrics else None,
                              max_drawdown_pct=book["max_drawdown_pct"] if metrics else None,
                              open_positions=len(book["open_positions"]), missing=len(book["missing"]),
-                             eligible_days=dates, decision_days=len(applicable), **contribution(book)))
+                             eligible_days=dates, decision_days=len(applicable), **_diagnostics(book)))
     return rows
 
 
@@ -598,6 +639,51 @@ def _without_winner(result, summary, market, dates, signals, rules, coverage):
     return rows
 
 
+def _without_top3(result, summary, market, dates, signals, rules, coverage):
+    """Counterfactual full-window replay. Target the original fills, never the rerun winners."""
+    cost = .01
+    names = sorted(r["strategy"] for r in summary if r["cost_bps"] == 100 and r["top3_count"] == 3
+                   and (r["ex_top3_pct"] > 0 or r["strategy"] == "C_TIME"))
+    omit = {(cost, name): [(t["entry_at"][:10], t["code"], t["weapon"])
+                            for t in _top3(result[cost][name])] for name in names}
+    stress = {}
+    if names:
+        stress = replay_costs(dates, signals, market.daily, market, strategies=names, policies=rules,
+                              slippages=(cost,), omit_entries=omit,
+                              progress=lambda n,t,d: market.progress("without top3 "+d,n,t),
+                              checkpoint=market.folder / "without-top3-progress.json")
+    rows = _summary(stress, coverage)
+    for row in rows:
+        name = row["strategy"]
+        targets = omit[cost, name]
+        book = stress[cost][name]
+        orders = book["orders"]
+        reasons = []
+        for day, code, weapon in targets:
+            matches = [o for o in orders if o["side"] == "BUY"
+                       and o.get("reserved_at", o["decision_at"]) == day + " 09:26"
+                       and o["code"] == code and o["weapon"] == weapon]
+            if (not matches and book["equity"] is None
+                    and any(g["date"] <= day for g in book["missing"])):
+                reasons.append("UNREACHED_AFTER_GAP")
+                continue
+            if (len(matches) != 1 or matches[0]["status"] != "UNFILLED"
+                    or not matches[0].get("top3_target") or matches[0].get("reason") not in {
+                        "OMITTED_WINNER_STRESS", "SLOTS_FULL", "INDUSTRY_OCCUPIED", "DUPLICATE_POSITION",
+                        "UNKNOWN_INDUSTRY_SINGLE_POSITION", "DRAWDOWN_PAUSE", "LOT_OR_CASH"}):
+                raise ValueError("top3 omission mismatch")
+            reasons.append(matches[0]["reason"])
+        count = reasons.count("OMITTED_WINNER_STRESS")
+        if (len(targets) != 3 or count == 0
+                or count != sum(o.get("reason") == "OMITTED_WINNER_STRESS" for o in orders)):
+            raise ValueError("top3 omission count mismatch")
+        row.update(omitted_entries=targets, omission_reasons=reasons, omitted_count=count, blocked_count=3-count)
+    path = market.folder / "without-top3.json"
+    save(path, stress)
+    market.hashes[path.name] = _hash(path.read_bytes())
+    return rows
+
+
 def run(engine, folder, request):
     market = Market(engine, folder, time.monotonic() + 1200)
     dates, signals, daily, coverage = market.inputs(request)
@@ -637,6 +723,7 @@ def run(engine, folder, request):
         windows[key + "_summary"] = rows
     if expanded:
         windows["without_winner_summary"] = _without_winner(result, summary, market, dates, signals, rules, coverage)
+        windows["without_top3_summary"] = _without_top3(result, summary, market, dates, signals, rules, coverage)
         windows.update(close_summary=_history(market, request), inventory=market.inventory, policies=rules)
         if request["end"] >= "2026-07-27":
             from server.engine.etf_research import etf_study
@@ -659,7 +746,8 @@ def run(engine, folder, request):
                 if item["key"] == "etf_trend_risk":
                     item.update(variant="ETF_MONTHLY", variant_status=etf["status"],
                                 reason="月度目标独立账户，前收冻量，卖款次日可用。详见 etf.json")
-    save(folder / "sources.json", dict(hashes=market.hashes, minutes=market.sources, daily=market.daily_counts))
+    save(folder / "sources.json", dict(hashes=dict(sorted(market.hashes.items())),
+                                       minutes=dict(sorted(market.sources.items())), daily=market.daily_counts))
     report = dict(mode="HISTORICAL_REPLAY", request=request, dates=dates, checks=checks, summary=summary,
                   excluded_buy_prefixes=["688"],
                   source_hash=_hash((folder / "sources.json").read_bytes()),
@@ -743,6 +831,8 @@ def submit_and_review(engine, request):
                 hashes = json.loads((folder / "sources.json").read_bytes())["hashes"]
                 if report.get("without_winner_summary") and _hash((folder / "without-winner.json").read_bytes()) != hashes["without-winner.json"]:
                     raise RuntimeError("winner stress digest mismatch")
+                if "without_top3_summary" not in report or _hash((folder / "without-top3.json").read_bytes()) != hashes["without-top3.json"]:
+                    raise RuntimeError("top3 stress digest mismatch")
                 if "etf_summary" in report and _hash((folder / "etf.json").read_bytes()) != hashes["etf.json"]:
                     raise RuntimeError("ETF study digest mismatch")
                 for year in report["close_summary"]:

@@ -131,9 +131,6 @@ def test_account_filter_and_recomputed_cash_require_both_costs(tmp_path,monkeypa
 
 
 def test_cockpit_displays_counterexample_zero_and_unknown():
-    node = shutil.which("node")
-    if not node:
-        pytest.skip("Node is required for the cockpit rendering check")
     rows = _rows()
     rows[1].update(return_pct=-1.5, best_pnl_cny=0., ex_best_pct=-1.5)
     rows[2].update(open_positions=1)
@@ -141,6 +138,19 @@ def test_cockpit_displays_counterexample_zero_and_unknown():
     data = dict(status="COMPLETE", summary=solo_cockpit._report_rows(rows)[:4], checks={},
                 excluded_buy_prefixes=["688"], without_winner_summary=rows[:1],
                 period="2026", trading_days=40, review_status="NOT_STARTED")
+    html = _render(data)
+    assert "后续仓位保持不变" in html and "扣除后不再盈利" in html
+    assert "排除 688" in html and "重算收益" in html
+    assert "1250.00" in html and "-0.50%" in html
+    assert "<td>0.00</td>" in html and html.count("<td>未知</td>") == 4
+    assert "仍有持仓" in html and "报告未提供反证" in html
+    assert "未提供完整的三笔盈利压力测试" in html
+
+
+def _render(data):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node is required for the cockpit rendering check")
     script = """
 const payload = JSON.parse(require('fs').readFileSync(0, 'utf8'));
 global.window = {};
@@ -152,10 +162,73 @@ window.SoloCockpit.mountBacktestScorecard({
   insertBefore: html => process.stdout.write(html)
 }).catch(e => {console.error(e); process.exitCode=1;});
 """
-    html = subprocess.run([node, "-e", script], cwd=ROOT, input=json.dumps(data), encoding="utf8",
+    return subprocess.run([node, "-e", script], cwd=ROOT, input=json.dumps(data), encoding="utf8",
                           capture_output=True, check=True, timeout=10).stdout
-    assert "后续仓位保持不变" in html and "扣除后不再盈利" in html
-    assert "排除 688" in html and "重算收益" in html
-    assert "1250.00" in html and "-0.50%" in html
-    assert "<td>0.00</td>" in html and html.count("<td>未知</td>") == 4
-    assert "仍有持仓" in html and "报告未提供反证" in html
+
+
+def _stress_report():
+    report = _report()
+    report["checks"].update(cash=False, positions=False, causality=False)
+    report["excluded_buy_prefixes"] = ["688"]
+    report["policies"] = {"C_TIME":{}, "CT_CONFIRM":{}}
+    for field in ("summary", "first40_summary", "middle40_summary", "recent_summary"):
+        report[field] = _rows(*report["policies"])
+    for r in report["summary"]:
+        r.update(trades=24, h1_trades=12, h2_trades=12, h1_return_pct=5., h2_return_pct=5.,
+                 return_pct=10.25, best_pnl_cny=2000., ex_best_pct=6.25,
+                 top3_count=3, top3_pnl_cny=5000., ex_top3_pct=.25, max_drawdown_pct=10.)
+        if r["strategy"] == "C_TIME":
+            r.update(top3_pnl_cny=5125., ex_top3_pct=0.)
+    report["without_winner_summary"] = [dict(r, omitted_entry="omit this")
+                                         for r in report["summary"] if r["cost_bps"] >= 50]
+    report["without_top3_summary"] = [
+        dict(r, trades=17, h1_trades=5, omitted_count=2, blocked_count=1,
+             omitted_entries=["omit this"] * 3, omission_reasons=["omit this"] * 3)
+        for r in report["summary"] if r["cost_bps"] == 100]
+    return report
+
+
+def test_screen_is_per_book_and_never_a_strategy_approval(tmp_path, monkeypatch):
+    report = _stress_report()
+    main = {r["strategy"]:r for r in report["summary"] if r["cost_bps"] == 100}
+    reruns = {r["strategy"]:r for r in report["without_top3_summary"]}
+    main["W2"]["max_drawdown_pct"] = 10.000001
+    main["W3"].update(h1_return_pct=0., h2_return_pct=10.25)
+    main["W4"].update(h1_trades=0, h2_trades=24, h1_return_pct=None)
+    reruns["W4_LOCK"]["max_drawdown_pct"] = 10.000001
+    reruns["COMBO3"].update(return_pct=0., best_pnl_cny=2000., ex_best_pct=-4.,
+                            h1_return_pct=0., h2_return_pct=0., ex_top3_pct=-10.)
+    reruns["COMBO4"].update(missing=1, top3_count=None, top3_pnl_cny=None, ex_top3_pct=None,
+                            h1_return_pct=None, h2_return_pct=None)
+    card = _read(tmp_path, monkeypatch, report)
+    assert card["status"] == "COMPLETE"
+    assert card["stress_100"] == {"W1":"PASS", "W2":"FAIL", "W3":"FAIL", "W4":"UNKNOWN",
+                                   "W4_LOCK":"FAIL", "COMBO3":"FAIL", "COMBO4":"UNKNOWN",
+                                   "C_TIME":"FAIL", "CT_CONFIRM":"PASS"}
+    assert len(card["without_winner_summary"]) == 18 and len(card["without_top3_summary"]) == 9
+    assert card["performance_conclusion"] == "UNKNOWN"
+    assert not card["funding_eligible"] and not card["real_order_authority"]
+    assert "omit this" not in json.dumps(card)
+    html = _render(card)
+    assert "历史数值达标 2 组，未达标 5 组，未知 2 组" in html
+    assert "17 笔 · 小样本" in html and "2 / 1" in html
+    assert "09:32" in html and "单边滑点 0.50%" in html and "过拟合" in html
+
+
+@pytest.mark.parametrize("bad", [{"top3_pnl_cny":4500.}, {"top3_count":2}, {"h1_trades":False},
+                                 {"h1_return_pct":3.}, {"omitted_count":0}, {"blocked_count":0},
+                                 {"h2_return_pct":float("nan")}, {"cost_bps":50}])
+def test_contradictory_top_three_evidence_is_rejected(tmp_path, monkeypatch, bad):
+    report = _stress_report()
+    report["without_top3_summary"][0].update(bad)
+    assert _read(tmp_path, monkeypatch, report) == {"status":"BLOCKED"}
+
+
+def test_short_positive_history_is_unknown_and_c_time_requires_control(tmp_path, monkeypatch):
+    report = _stress_report()
+    row = next(r for r in report["summary"] if r["strategy"] == "W1" and r["cost_bps"] == 100)
+    row.update(top3_count=2, top3_pnl_cny=None, ex_top3_pct=None)
+    report["without_top3_summary"].pop(0)
+    assert _read(tmp_path, monkeypatch, report)["stress_100"]["W1"] == "UNKNOWN"
+    report["without_top3_summary"] = [r for r in report["without_top3_summary"] if r["strategy"] != "C_TIME"]
+    assert _read(tmp_path, monkeypatch, report) == {"status":"BLOCKED"}
