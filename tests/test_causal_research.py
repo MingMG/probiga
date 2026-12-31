@@ -164,6 +164,50 @@ def test_official_suspension_does_not_invent_bars_or_remove_other_gaps():
     assert daily.get(("300087","2026-01-09")) is None
 
 
+def test_rike_restructuring_halt_preserves_return_auction():
+    frame, old, empty = inputs()
+    dates = pd.bdate_range(end="2026-07-13", periods=len(old)).strftime("%Y-%m-%d").tolist()
+    frame["trade_date"] = frame.trade_date.map(dict(zip(old, dates)))
+    frame.loc[frame.stock_code == "000001", "stock_code"] = "300214"
+    held = frame.stock_code.eq("300214")
+    frame.loc[held & frame.trade_date.eq("2026-07-13"), ["open", "pre_close"]] = [12.30, 10.25]
+    frame = frame[~(held & frame.trade_date.between("2026-06-29", "2026-07-10"))]
+    _, daily, _ = build_signals(frame, dates, empty, empty, dates[-1], dates[-2])
+    for date in dates[-11:-1]:
+        row = daily.get(("300214", date))
+        assert row["suspended"] and "1225419844" in row["notice"] and "close" not in row
+    assert daily.get(("300214", "2026-07-13"))["open"] == 12.30
+
+
+def test_known_halt_with_zero_quote_is_not_a_tradable_bar():
+    frame, old, empty = inputs()
+    dates = pd.bdate_range(end="2025-09-03", periods=len(old)).strftime("%Y-%m-%d").tolist()
+    frame["trade_date"] = frame.trade_date.map(dict(zip(old, dates)))
+    frame.loc[frame.stock_code == "000001", "stock_code"] = "603213"
+    frame["volume"] = 10000
+    zero = frame.trade_date.isin(["2025-08-20", "2025-09-03"])
+    frame.loc[zero, ["open", "high", "low", "close", "amount", "volume", "pre_close"]] = [
+        15.29, 15.29, 15.29, 15.29, 0, 0, 0]
+    _, daily, _ = build_signals(frame, dates, empty, empty, dates[-1], dates[-2])
+    row = daily.get(("603213", "2025-08-20"))
+    assert row["suspended"] and "close" not in row and "1224635549" in row["notice"]
+    for key in [("603213", "2025-09-03"), ("000002", "2025-08-20"), ("603213", "2025-08-21")]:
+        assert not daily.get(key)["suspended"]
+
+
+def test_current_name_cannot_override_then_effective_warning():
+    frame, old, empty = inputs()
+    dates = pd.bdate_range(end="2025-06-16", periods=len(old)).strftime("%Y-%m-%d").tolist()
+    frame["trade_date"] = frame.trade_date.map(dict(zip(old, dates)))
+    frame.loc[frame.stock_code == "000001", "stock_code"] = "002721"
+    frame = frame[~(frame.stock_code.eq("002721") & frame.trade_date.eq("2025-06-13"))]
+    _, daily, _ = build_signals(frame, dates, empty, empty, dates[-1], dates[-2])
+    assert daily.get(("002721", "2025-06-12"))["excluded"]
+    assert daily.get(("002721", "2025-06-13"))["suspended"]
+    assert not daily.get(("002721", "2025-06-16"))["excluded"]
+    assert not daily.get(("000002", "2025-06-12"))["excluded"]
+
+
 def test_chinext_limit_inference_for_existing_holder_only():
     frame, old, empty = inputs()
     dates = pd.bdate_range(end="2026-10-22", periods=len(old)).strftime("%Y-%m-%d").tolist()

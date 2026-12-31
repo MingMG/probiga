@@ -66,6 +66,15 @@ def test_changed_payload_never_creates_cash_even_if_hash_valid(field, value):
     assert actions._verified(row, notice, proof) is None
 
 
+@pytest.mark.parametrize("code", ["600941", "002275", "000920"])
+def test_payment_requires_issuer_specific_implementation_notice(code):
+    row, notice, proof = _rows(code)
+    notice["title"] = proof.title
+    assert actions._verified(row, notice, proof)["notice_id"] == proof.article
+    for wrong in ("分红预案", "权益分派实施公告", None, proof.title + "更正"):
+        assert actions._verified(row, {**notice, "title": wrong}, proof) is None
+
+
 def test_unknown_payment_day_notice_or_duplicate_evidence_rejected():
     row, notice, proof = _rows("601198")
     assert actions._verified(row, notice, replace(proof, pay_date="2026-07-29")) is None
