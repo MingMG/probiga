@@ -788,16 +788,33 @@ def test_database_publication_time_is_not_charged_to_collection_window(
         c.validate_result(c._seal_result(result))
 
 
-@pytest.mark.parametrize("kind", ["stock", "flow"])
-def test_future_same_day_source_minutes_remain_missing(monkeypatch, kind):
+@pytest.mark.parametrize(("kind","count"), [("stock",3),("flow",4)])
+def test_future_same_day_source_minutes_remain_missing(monkeypatch, kind, count):
     c = _crawler()
     result, rows, _, _ = _collection(monkeypatch, kind, {
         "000001": [_line(kind)],
-        "600000": [_line(kind, minute=minute) for minute in c.MINUTE_GRID[:3]],
+        "600000": [_line(kind, minute=minute) for minute in c.MINUTE_GRID[:count]],
     })
     assert result["missing_codes_csv"] == "600000"
     assert result["failure_reason_counts"] == {"FUTURE_MINUTE": 1}
     assert len(rows) == 1
+
+
+def test_live_flow_excludes_only_the_end_labelled_open_minute(monkeypatch):
+    c = _crawler()
+    values = [_line("flow", minute=m) for m in c.MINUTE_GRID[:178]]
+    assert c.MINUTE_GRID[177] == "13:58"
+    result, rows, _, _ = _collection(monkeypatch,"flow",{
+        "000001": values, "600519": values[:-1], "300750": values[:120]+values[121:]
+    }, context=_context(clock="13:57:26"))
+    assert result["failure_reason_counts"] == {"INCOMPLETE_MINUTE_GRID":1}
+    assert result["missing_codes_csv"] == "300750"
+    assert result["written_rows"] == len(rows) == 354
+    for code in ("000001","600519"):
+        times=[row["trade_time"].strftime("%H:%M") for row in rows if row["stock_code"]==code]
+        assert times == list(c.MINUTE_GRID[:177])
+    assert max(row["trade_time"] for row in rows) < min(row["received_at"] for row in rows)
+    assert c.validate_result(result) == "degraded"
 
 
 def test_stock_trade_date_column_is_independently_replayed(monkeypatch):

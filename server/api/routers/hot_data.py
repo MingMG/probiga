@@ -2220,6 +2220,32 @@ def _capital_flow_intraday_min_rows(
     return rows, latest_time
 
 
+def _capital_flow_snapshot_status(stamp: str, now: datetime) -> dict:
+    """Count only elapsed A-share bars. A source bar is due after its delay budget."""
+    from bisect import bisect_right
+    from tools.crawl_minute_kline import MINUTE_GRID, SOURCE_DELAY_BUDGET_SECONDS
+
+    refresh_minutes = 15  # intraday_minute_flow scheduler cadence
+    clock = stamp[11:16]
+    if (stamp[:10] != now.date().isoformat() or clock not in MINUTE_GRID
+            or stamp != f"{stamp[:10]} {clock}:00" or stamp > now.strftime("%Y-%m-%d %H:%M:%S")):
+        return {"mode_label": "快照时间异常，无法判断延迟", "flow_status": "unknown",
+                "delay_trading_minutes": None}
+    seen = bisect_right(MINUTE_GRID, clock)
+    age = bisect_right(MINUTE_GRID, now.strftime("%H:%M")) - seen
+    cutoff = now - timedelta(seconds=SOURCE_DELAY_BUDGET_SECONDS)
+    due = bisect_right(MINUTE_GRID, cutoff.strftime("%H:%M"))
+    stale = due - seen > refresh_minutes
+    return {
+        "mode_label": "资金流快照已过期" if stale else "盘中分钟快照",
+        "flow_status": "stale" if stale else "fresh",
+        "delay_trading_minutes": age,
+        "refresh_minutes": refresh_minutes,
+        "source_delay_seconds": SOURCE_DELAY_BUDGET_SECONDS,
+        "checked_at": now.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
 @router.get("/hot-data/capital-flow")
 def capital_flow(
     trade_date: str = Query(default_factory=lambda: date.today().isoformat()),
@@ -2230,7 +2256,7 @@ def capital_flow(
     try:
         mode = _portfolio_market_mode()
         live_error = ""
-        today_str = date.today().isoformat()
+        today_str = _now_shanghai_naive().date().isoformat()
         if mode == "intraday" and (not trade_date or str(trade_date)[:10] == today_str):
             try:
                 db_rows, db_time = _capital_flow_intraday_min_rows(today_str, sort, top, stock_code)
@@ -2242,7 +2268,7 @@ def capital_flow(
                         "sort": sort,
                         "top": top,
                         "mode": "intraday",
-                        "mode_label": "盘中实时",
+                        **_capital_flow_snapshot_status(db_time, _now_shanghai_naive()),
                         "source": "intraday_flow_min",
                         "snapshot_at": db_time,
                         "data_time": db_time,
@@ -2252,7 +2278,7 @@ def capital_flow(
             try:
                 rows = _fetch_live_capital_flow_rank(sort, top, stock_code)
                 if rows:
-                    snapshot_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    # The rank API returns no source timestamp. Receipt time cannot stand in for it.
                     return {
                         "date": today_str,
                         "data": rows,
@@ -2260,10 +2286,13 @@ def capital_flow(
                         "sort": sort,
                         "top": top,
                         "mode": "intraday",
-                        "mode_label": "盘中实时",
+                        "mode_label": "备用排行，源端时间未知",
+                        "flow_status": "unknown",
+                        "delay_trading_minutes": None,
                         "source": "eastmoney_live",
-                        "snapshot_at": snapshot_at,
-                        "data_time": snapshot_at,
+                        "received_at": _now_shanghai_naive().strftime("%Y-%m-%d %H:%M:%S"),
+                        "snapshot_at": None,
+                        "data_time": None,
                     }
             except Exception as e:
                 live_error = str(e)[:200]

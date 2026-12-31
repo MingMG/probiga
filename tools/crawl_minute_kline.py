@@ -108,6 +108,9 @@ RETRY_DELAY = _env_float("MINUTE_RETRY_DELAY", "1.0")
 # Each lane retains bounded request retries and its own request/batch pacing.
 # Receipt validity follows actual source times and writes, not elapsed runtime.
 FETCH_WORKERS = 6
+# Six paced lanes took 18+ minutes per 15-minute intraday refresh, before
+# publication. Keep per-lane pacing and a bounded queue for the live sweep.
+INTRADAY_FLOW_WORKERS = 12
 
 FLOW_TABLE = "sm_stock_capital_flow_min"
 FLOW_PUBLISH_CODES = 64
@@ -436,7 +439,12 @@ def fetch_with_retries(fetcher, code: str, market: int):
     """Retry one stock without turning a transient source miss into stale data."""
     attempts = max(1, int(FETCH_ATTEMPTS))
     for attempt in range(attempts):
-        rows = fetcher(code, market)
+        try:
+            rows = fetcher(code, market)
+        except MinuteSourceError as exc:
+            if str(exc) != "SOURCE_UNAVAILABLE" or attempt + 1 == attempts:
+                raise
+            rows = None
         if rows:
             return rows
         if attempt < attempts - 1:
@@ -445,7 +453,7 @@ def fetch_with_retries(fetcher, code: str, market: int):
 
 
 @contextmanager
-def _minute_fetch_workers(codes: list[tuple[str, int]], fetcher):
+def _minute_fetch_workers(codes: list[tuple[str, int]], fetcher, workers=FETCH_WORKERS):
     """Bound HTTP work and result memory; the consumer alone stages/publishes."""
     local = threading.local()
     stop = threading.Event()
@@ -476,13 +484,13 @@ def _minute_fetch_workers(codes: list[tuple[str, int]], fetcher):
             stop.wait(BATCH_PAUSE + random.uniform(0, 5))
         return code, rows, captured_at
 
-    pool = ThreadPoolExecutor(max_workers=FETCH_WORKERS, thread_name_prefix="minute-http")
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="minute-http")
     pending = set()
     remaining = iter(codes)
 
     def results():
         while True:
-            while len(pending) < FETCH_WORKERS * 2:
+            while len(pending) < workers * 2:
                 item = next(remaining, None)
                 if item is None:
                     break
@@ -1057,6 +1065,20 @@ def _parse_codes_csv(value):
     return codes
 
 
+def _seal_failure(result):
+    """Keep failed full-market sweeps within the scheduler's replay budget."""
+    sealed = _seal_result(result)
+    if sealed["status"] != "coverage_failed" or len(_result_json(sealed).encode()) <= RESULT_REPLAY_BUDGET:
+        return sealed
+    # The original counts and digests still bind both full sets. Samples
+    # are only diagnostics and cannot validate as a publication receipt.
+    for group in ("missing", "no_trade"):
+        codes = _parse_codes_csv(sealed.pop(f"{group}_codes_csv"))
+        sealed[f"{group}_codes_sample"] = codes[:20]
+    sealed["compacted_csv"] = True
+    return _seal_result(sealed)
+
+
 def _seal_result(result):
     result = dict(result)
     result.pop("receipt_sha256", None)
@@ -1159,6 +1181,15 @@ def _required_grid(trade_date, captured_at):
     cutoff = captured_at - timedelta(seconds=SOURCE_DELAY_BUDGET_SECONDS)
     return tuple(minute for minute in MINUTE_GRID
                  if datetime.fromisoformat(f"{trade_date} {minute}") <= cutoff)
+
+
+def _closed_flow_prefix(rows, trade_date, captured_at):
+    """Exclude the live provider's in-progress, end-labelled minute only."""
+    if (rows and captured_at.date().isoformat() == trade_date
+            and rows[-1]["trade_time"] == captured_at.replace(second=0, microsecond=0) + timedelta(minutes=1)
+            and rows[-1]["trade_time"].strftime("%H:%M") == MINUTE_GRID[len(rows)-1]):
+        return rows[:-1]
+    return rows
 
 
 def _validate_grid(rows, *, trade_date, captured_at):
@@ -1396,6 +1427,8 @@ def _collect_minutes(engine, codes, *, kind, table, trade_date, min_coverage,
             if not captured_at <= _now() or (
                     captured_at < datetime.fromisoformat(context["started_at"]) and not restored):
                 raise MinuteSourceError("INVALID_CAPTURE_TIME")
+            if is_flow and not restored:
+                rows = _closed_flow_prefix(rows, trade_date, captured_at)
             _validate_grid(rows, trade_date=trade_date, captured_at=captured_at)
             if not rows:
                 raise MinuteSourceError("NO_TARGET_BARS")
@@ -1434,7 +1467,8 @@ def _collect_minutes(engine, codes, *, kind, table, trade_date, min_coverage,
                 pending.append((code, market))
             else:
                 consume(code, cached[0]["native"], cached[1], restored=True)
-        with _minute_fetch_workers(pending, fetcher) as fetches:
+        workers = INTRADAY_FLOW_WORKERS if is_flow and store is None else FETCH_WORKERS
+        with _minute_fetch_workers(pending, fetcher, workers) as fetches:
             visited = set()
             for index, (code, native, captured_at) in enumerate(fetches, 1):
                 if code not in missing or code in visited:
@@ -1477,7 +1511,7 @@ def _collect_minutes(engine, codes, *, kind, table, trade_date, min_coverage,
         # publication. No truncated output can authorize a successful write.
         if not proofs or coverage < min_coverage:
             result.update(status="coverage_failed", acquisition_status="FAILED", written_rows=0)
-            return _seal_result(result)
+            return _seal_failure(result)
         validate_result(_seal_result(result))
         published = (_publish_flow_stage(engine, connection, stage, trade_date,
                                         proofs=proofs, progress=published_progress) if is_flow
