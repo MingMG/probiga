@@ -16,34 +16,28 @@ import time
 import uuid
 
 IPC_DIR = r"D:\国金证券QMT交易端\userdata\probiga_live_broker"
-ACCOUNT_CFG_PATH = os.path.join(IPC_DIR, "account_config.json")
 ARM_FLAG_PATH = os.path.join(IPC_DIR, "ARM_LIVE.flag")
 STATE_OUT_PATH = os.path.join(IPC_DIR, "state_out.json")
 ORDERS_IN_PATH = os.path.join(IPC_DIR, "orders_in.json")
 HANDLED_UIDS_PATH = os.path.join(IPC_DIR, "handled_uids.json")
-MODEL_VERSION = "gj-live-bound-v2.20261231.1"
+MODEL_VERSION = "gj-live-bound-v2.20261231.2"
 SYNC_INTERVAL_SEC = 10
 HARD_MAX_SINGLE_ORDER_YUAN = 200000.0
 
 
 def _load_account_id():
-    env_acc = str(os.environ.get("PROBIGA_GJ_ACCOUNT_ID") or "").strip()
-    if env_acc:
-        return env_acc
-    try:
-        if os.path.exists(ACCOUNT_CFG_PATH):
-            with open(ACCOUNT_CFG_PATH, "r", encoding="utf-8") as f:
-                cfg = json.load(f) or {}
-            acc = str(cfg.get("account_id") or "").strip()
-            if acc:
-                return acc
-    except Exception:
-        pass
-    return ""
+    # QMT supplies the selected model instance's account in live mode. Never
+    # substitute a machine-wide account for a different UI selection.
+    selected = str(globals().get("account") or "").strip()
+    kind = str(globals().get("accountType") or "").strip().upper()
+    if kind != "STOCK" or not selected or not selected.isdigit():
+        return ""
+    return selected
 
 
 ACCOUNT_ID = ""
 BRIDGE_INSTANCE = ""
+# Populated by the GBK release renderer, using the exact Git source bytes.
 SOURCE_SHA256 = ""
 _READONLY_THROUGH = 0.0
 
@@ -215,7 +209,7 @@ def execution_rejection(order, inbox, account_ref, instance, armed, now, total_a
 def sync_live_broker(ContextInfo):
     try:
         if not ACCOUNT_ID:
-            print("[PROBIGA_LIVE_BROKER] missing PROBIGA_GJ_ACCOUNT_ID or account_config.json; refusing live sync")
+            print("[PROBIGA_LIVE_BROKER] no model stock account; refusing live sync")
             return
         armed = _is_local_armed()
         mode = "LIVE_ARMED" if armed else "READONLY_SYNC"
@@ -307,10 +301,10 @@ def sync_live_broker(ContextInfo):
 
 
 def init(ContextInfo):
-    global ACCOUNT_ID, BRIDGE_INSTANCE, SOURCE_SHA256, _READONLY_THROUGH
+    global ACCOUNT_ID, BRIDGE_INSTANCE, _READONLY_THROUGH
     ACCOUNT_ID = _load_account_id()
     if not ACCOUNT_ID:
-        print("[PROBIGA_LIVE_BROKER] account not configured")
+        print("[PROBIGA_LIVE_BROKER] no stock account selected on the model instance")
         return
     BRIDGE_INSTANCE = uuid.uuid4().hex
     _HANDLED_UID_LIST[:] = _load_handled_uids()
@@ -330,10 +324,6 @@ def init(ContextInfo):
         for ack in previous.get("order_acks", []):
             if ack.get("bridge_instance") and ack.get("order_uid"):
                 _ORDER_ACKS[ack["order_uid"]] = ack
-    source = os.path.join(os.path.dirname(os.path.dirname(IPC_DIR)), "python", "PROBIGA_LIVE_BROKER.py")
-    if os.path.isfile(source):
-        with open(source, "rb") as script:
-            SOURCE_SHA256 = hashlib.sha256(script.read()).hexdigest()
     ContextInfo.set_account(ACCOUNT_ID)
     print("[PROBIGA_LIVE_BROKER] local-IPC initialized for", _mask_account(ACCOUNT_ID), "armed=", _is_local_armed())
     sync_live_broker(ContextInfo)
