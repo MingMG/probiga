@@ -7,6 +7,23 @@ from server.engine.causal_research import build_signals, _asof_events
 from tools import run_causal_research as task
 
 
+@pytest.mark.skipif(task.os.name != "nt", reason="Windows reader sharing violation")
+def test_progress_can_advance_while_previous_receipt_is_briefly_open(tmp_path):
+    import json
+    from threading import Timer
+    path = tmp_path / "progress.json"
+    task.save(path, dict(completed=107))
+    with path.open("rb") as reader:
+        release = Timer(.1, reader.close)
+        release.start()
+        try:
+            task.save(path, dict(completed=108))
+        finally:
+            release.join(timeout=1)
+    assert json.loads(path.read_bytes()) == {"completed":108}
+    assert not path.with_suffix(".tmp").exists()
+
+
 def inputs():
     dates = pd.bdate_range("2026-01-05", periods=70).strftime("%Y-%m-%d").tolist()
     frame = pd.DataFrame([

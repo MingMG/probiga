@@ -39,7 +39,17 @@ def _hash(blob):
 def save(path, data):
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False, default=str), encoding="utf8")
-    tmp.replace(path)
+    # On Windows the progress reader can briefly hold the previous file
+    # without FILE_SHARE_DELETE. Keep the prior receipt intact until replace.
+    deadline = time.monotonic() + 2
+    while True:
+        try:
+            tmp.replace(path)
+            return
+        except OSError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32, 33) or time.monotonic() >= deadline:
+                raise
+            time.sleep(.02)
 
 
 def root():
