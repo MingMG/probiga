@@ -307,6 +307,22 @@ def mutate_checklist(
     return {"status": "ok", "session": detail}
 
 
+@router.post("/deliveries/{delivery_id}/cancel")
+def cancel_queued_delivery(
+    delivery_id: Annotated[str, Path(pattern=r"^[A-Za-z0-9_.:-]{1,96}$")],
+    response: Response,
+):
+    response.headers.update(_NO_CACHE)
+    try:
+        detail = store.cancel_delivery(None, delivery_id=delivery_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="未找到该投递记录", headers=_NO_CACHE) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc), headers=_NO_CACHE) from exc
+    aggregator.invalidate_overview_cache()
+    return {"status": "ok", "session": detail}
+
+
 @router.post("/desktop-sessions/attach", status_code=201)
 def attach_desktop_session(payload: DesktopSessionAttachRequest, response: Response):
     response.headers.update(_NO_CACHE)

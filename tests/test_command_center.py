@@ -783,3 +783,28 @@ def test_run_gpt_delivery_auto_forks_on_active_writer_conflict(monkeypatch, tmp_
     assert res["provider_session_id"] == "01a2fork-9999"
     assert res["stop_reason"] == "continue_safe"
     assert ("已自动分叉全量上下文续跑线程", "01a2fork-9999") in progress_steps
+
+
+def test_parallel_session_claims_and_cancel_queued_delivery(cc_env):
+    now = 1_798_781_000.0
+    s1 = store.create_session(cc_env, title="会话一", goal="g1", mode="gpt", now=now)
+    s2 = store.create_session(cc_env, title="会话二", goal="g2", mode="gpt", now=now)
+    store.post_message(cc_env, session_id=s1["id"], content="任务1A", target="gpt", idempotency_key="p-1a", now=now)
+    m1b = store.post_message(cc_env, session_id=s1["id"], content="任务1B", target="gpt", idempotency_key="p-1b", now=now + 1)
+    store.post_message(cc_env, session_id=s2["id"], content="任务2A", target="gpt", idempotency_key="p-2a", now=now + 2)
+
+    # Worker 1 claims s1, Worker 2 immediately claims s2 in parallel (no head-of-line blocking!),
+    # while s1's second message stays single-flight QUEUED.
+    c1 = store.claim_next_delivery(cc_env, worker_id="w-gpt-1", providers=["gpt"], lease_seconds=120, now=now + 3)
+    c2 = store.claim_next_delivery(cc_env, worker_id="w-gpt-2", providers=["gpt"], lease_seconds=120, now=now + 3)
+    c3 = store.claim_next_delivery(cc_env, worker_id="w-gpt-3", providers=["gpt"], lease_seconds=120, now=now + 3)
+    assert c1 is not None and c1["session_id"] == s1["id"]
+    assert c2 is not None and c2["session_id"] == s2["id"]
+    assert c3 is None  # s1 already has an active delivery
+
+    # User cancels the duplicate QUEUED delivery in s1 cleanly; cannot cancel an already-CLAIMED one.
+    queued_dlv_id = m1b["deliveries"][0]["id"]
+    det = store.cancel_delivery(cc_env, delivery_id=queued_dlv_id, now=now + 4)
+    assert det["messages"][-1]["deliveries"][0]["status"] == "CANCELED"
+    with pytest.raises(ValueError):
+        store.cancel_delivery(cc_env, delivery_id=c1["delivery_id"], now=now + 5)
