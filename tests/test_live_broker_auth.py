@@ -119,3 +119,26 @@ def test_gj_live_relay_sends_bridge_token(monkeypatch):
     out = gj_live_relay._post_json("https://example.invalid/api/live-broker/bridge/sync", {"cash": 1.0})
     assert out == {"ok": True}
     assert captured["headers"].get("X-probiga-live-broker-token") == "live-br-tok-999"
+
+
+def test_full_app_middleware_allows_live_broker_token_only_on_bridge_routes(monkeypatch):
+    from server.api.main import app as prod_app
+    from server.common.config import Settings, get_settings
+
+    monkeypatch.setitem(Settings.model_config, "env_file", None)
+    monkeypatch.setenv("PROBIGA_ADMIN_AUTH_ENABLED", "true")
+    monkeypatch.setenv("PROBIGA_ADMIN_TOKEN", "op-prod-123")
+    monkeypatch.setenv("PROBIGA_LIVE_BROKER_TOKEN", "relay-prod-456")
+    monkeypatch.setenv("PROBIGA_AI_BRIDGE_TOKEN", "ai-prod-789")
+    get_settings.cache_clear()
+    monkeypatch.setattr(live_broker, "get_engine", lambda: object())
+    monkeypatch.setattr(live_broker, "sync_from_bigqmt_bridge", lambda _e, **kw: {"status": "synced", "live_switch_enabled": False})
+    monkeypatch.setattr(live_broker, "get_live_broker_status", lambda _e: {"status": "ok", "live_switch_enabled": False})
+    try:
+        client = TestClient(prod_app)
+        assert client.post("/api/live-broker/bridge/sync", json={"account_mask": "1234"}).status_code == 401
+        assert client.post("/api/live-broker/bridge/sync", json={"account_mask": "1234"}, headers={"X-ProBigA-Live-Broker-Token": "ai-prod-789"}).status_code == 401
+        assert client.post("/api/live-broker/bridge/sync", json={"account_mask": "1234"}, headers={"X-ProBigA-Live-Broker-Token": "relay-prod-456"}).status_code == 200
+        assert client.get("/api/live-broker/status", headers={"X-ProBigA-Live-Broker-Token": "relay-prod-456"}).status_code == 401
+    finally:
+        get_settings.cache_clear()

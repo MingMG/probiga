@@ -38,6 +38,7 @@ PUBLIC_API_PREFIXES = (
     "/api/auth",
     "/api/ai-bridge/worker",
     "/api/command-center/worker",
+    "/api/live-broker/bridge",
     "/api/qmt-ingest",
     "/api/briefing-tools",
 )

@@ -217,6 +217,25 @@ def _probe_qmt_bridge() -> dict[str, Any]:
     big_qmt_enabled = str(os.environ.get("BIG_QMT_BRIDGE_ENABLED", "false")).strip().lower() in (
         "1", "true", "yes", "on",
     )
+    # Read ONLY non-sensitive bridge liveness metadata from Big-QMT live relay (never balances/positions/account_mask).
+    lb_online = False
+    lb_status = ""
+    lb_mode = ""
+    lb_hb_at = None
+    lb_switch = False
+    try:
+        from server.api.routers._engine import get_engine
+        from server.engine.gj_live_broker import get_live_broker_status
+
+        lb = get_live_broker_status(get_engine())
+        if isinstance(lb, dict):
+            lb_online = bool(lb.get("bridge_online"))
+            lb_status = str(lb.get("bridge_status") or "").upper()
+            lb_mode = str(lb.get("bridge_mode") or "")
+            lb_hb_at = lb.get("bridge_heartbeat_at")
+            lb_switch = bool(lb.get("live_switch_enabled"))
+    except Exception:
+        pass
     return {
         "available": True,
         "status": overall,
@@ -237,6 +256,11 @@ def _probe_qmt_bridge() -> dict[str, Any]:
         "sdk_connected": sdk.get("connected"),
         "sdk_error_code": sdk.get("error_code"),
         "big_qmt_enabled": big_qmt_enabled,
+        "live_broker_online": lb_online,
+        "live_broker_status": lb_status,
+        "live_broker_mode": lb_mode,
+        "live_broker_heartbeat_at": lb_hb_at,
+        "live_switch_enabled": lb_switch,
         "model_instance_id": gj.get("model_instance_id") or res.get("model_instance_id"),
         "automatic_real_order_submission": False,
         "real_order_authority": False,
@@ -342,14 +366,21 @@ def _build_qmt_summary(
 
     miniqmt_running = bool(q.get("client_running"))
     win_qmt_running = bool(win_online and qmt_proc and qmt_proc.get("running"))
-    bigqmt_only = bool(win_qmt_running and not miniqmt_running)
+    lb_online = bool(q.get("live_broker_online"))
+    lb_mode = str(q.get("live_broker_mode") or "READONLY_SYNC")
+    lb_hb = str(q.get("live_broker_heartbeat_at") or "").strip()
+    lb_switch = bool(q.get("live_switch_enabled"))
+    bigqmt_only = bool((win_qmt_running or lb_online) and not miniqmt_running)
     client_ver = f" v{q['client_version']}" if q.get("client_version") else ""
-    if miniqmt_running:
+    if miniqmt_running and lb_online:
+        c1_state = "PASS"
+        c1_detail = f"大 QMT + 极简 MiniQMT (v{q.get('client_version') or '?'}) 均在线"
+    elif miniqmt_running:
         c1_state = "PASS"
         c1_detail = f"极简 MiniQMT (XtMiniQmt{client_ver}) 进程在线"
     elif bigqmt_only:
         c1_state = "PASS"
-        c1_detail = str(qmt_proc.get("detail") or "大 QMT (XtItClient.exe) 进程在线")
+        c1_detail = str((qmt_proc or {}).get("detail") or "大 QMT (XtItClient.exe) 进程在线")
         if c1_detail == "进程在线":
             c1_detail = "大 QMT (XtItClient.exe) 进程在线"
     elif off_market and q.get("client_installed"):
@@ -368,10 +399,18 @@ def _build_qmt_summary(
     mode_tag = str(q.get("collector_mode") or "unknown")
     if q_status == "ok" or sdk_connected:
         c2_state = "PASS"
-        c2_detail = f"SDK 已连通（{mode_tag}）"
+        c2_detail = (
+            f"MiniQMT SDK 与大 QMT 桥接双在线（{lb_mode}）"
+            if lb_online
+            else f"SDK 已连通（{mode_tag}）"
+        )
     elif q_status == "error":
         c2_state = "ERROR"
         c2_detail = q.get("status_reason") or (f"探测失败（{sdk_err}）" if sdk_err else "桥接探测错误")
+    elif lb_online:
+        c2_state = "PASS"
+        hb_suffix = f" · 心跳 {lb_hb[11:] if len(lb_hb) >= 19 else lb_hb}" if lb_hb else ""
+        c2_detail = f"大 QMT 安全文件桥接在线（{lb_mode}{hb_suffix}）"
     elif off_market and not miniqmt_running and sdk_configured:
         c2_state = "IDLE"
         c2_detail = (
@@ -382,7 +421,7 @@ def _build_qmt_summary(
     elif q_status == "warn":
         c2_state = "WARN"
         c2_detail = (
-            f"大 QMT 运行中但 MiniQMT SDK 未连通（{sdk_err or 'CLIENT_NOT_RUNNING'}）"
+            f"大 QMT 运行中但桥接与 MiniQMT SDK 均未连通（{sdk_err or 'CLIENT_NOT_RUNNING'}）"
             if bigqmt_only
             else (q.get("status_reason") or (f"SDK 未连通：{sdk_err}" if sdk_err else f"状态=warn（{mode_tag}）"))
         )
@@ -411,7 +450,10 @@ def _build_qmt_summary(
         c3_detail = f"表状态：{stock_status}"
 
     big_enabled = q.get("big_qmt_enabled")
-    if q.get("model_instance_id"):
+    if lb_online:
+        c4_state = "PASS"
+        c4_detail = f"大 QMT 只读桥接在线（{lb_mode} · 实盘开关={'开' if lb_switch else '关'}）"
+    elif q.get("model_instance_id"):
         c4_state = "PASS"
         c4_detail = f"BigQMT 实例 {q['model_instance_id']}"
     elif big_enabled is False:
@@ -432,7 +474,7 @@ def _build_qmt_summary(
         {
             "label": "网页只读下单门禁",
             "state": "PASS" if (q.get("automatic_real_order_submission") is False and q.get("real_order_authority") is False) else "UNKNOWN",
-            "detail": "本看板无下单接口（real_order_authority=false）",
+            "detail": f"本看板无下单接口（real_order_authority=false · live_switch={'true' if lb_switch else 'false'}）",
         },
     ]
 
@@ -442,7 +484,7 @@ def _build_qmt_summary(
         overall = "WARN"
     elif any(c["state"] == "IDLE" for c in checks):
         overall = "IDLE"
-    elif q_status == "ok":
+    elif all(c["state"] == "PASS" for c in checks) or q_status == "ok":
         overall = "OK"
     else:
         overall = "UNKNOWN"
