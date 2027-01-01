@@ -447,12 +447,17 @@ def collect_cc_switch_usage(db_path: Path | None = None) -> tuple[list[dict[str,
         con = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=3.0)
         con.row_factory = sqlite3.Row
         try:
-            # Prefer proxy_request_logs recent 7 active days; fall back to usage_daily_rollups.
+            # Use actual last 7 calendar days (never treat stale historical archive as recent 7d).
             max_ts_row = con.execute("SELECT MAX(created_at) AS mx FROM proxy_request_logs").fetchone()
             max_ts = float(max_ts_row["mx"] or 0) if max_ts_row else 0.0
             if max_ts > 0:
-                meta["as_of"] = datetime.fromtimestamp(max_ts, tz=CHINA).strftime("%Y-%m-%d %H:%M")
-                cutoff = max_ts - 7 * 86400
+                latest_str = datetime.fromtimestamp(max_ts, tz=CHINA).strftime("%Y-%m-%d %H:%M")
+                cutoff = time.time() - 7 * 86400
+                if max_ts < cutoff:
+                    meta["ok"] = True
+                    meta["as_of"] = f"{latest_str}（近7日无记录）"
+                    return [], [], meta
+                meta["as_of"] = latest_str
                 d_cur = con.execute(
                     """
                     SELECT strftime('%Y-%m-%d', created_at, 'unixepoch', '+8 hours') AS day,
@@ -544,17 +549,35 @@ def collect_cc_switch_usage(db_path: Path | None = None) -> tuple[list[dict[str,
     return daily_rows, model_rows, meta
 
 
-def collect_codex_local_usage(sessions_root: Path | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Read ONLY numeric token_count counters from last 7 days of Codex session JSONL files."""
+def _recent_7_days(now_dt: datetime | None = None) -> list[str]:
+    dt = now_dt or datetime.now(CHINA)
+    return [(dt - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(6, -1, -1)]
+
+
+def _iso_to_china_day(ts_str: str | None) -> str | None:
+    if not ts_str or not isinstance(ts_str, str):
+        return None
+    try:
+        return datetime.fromisoformat(ts_str.replace("Z", "+00:00")).astimezone(CHINA).strftime("%Y-%m-%d")
+    except ValueError:
+        return None
+
+
+def collect_codex_local_usage(
+    sessions_root: Path | None = None,
+) -> tuple[dict[str, dict[str, int]], list[dict[str, Any]], dict[str, Any]]:
+    """Read ONLY numeric per-model token counters from last 7 calendar days of Codex JSONL."""
     root = sessions_root or (Path.home() / ".codex" / "sessions")
     meta: dict[str, Any] = {"name": "codex_local_sessions", "ok": False, "as_of": None}
     if not root.is_dir():
         meta["error"] = "not_found"
-        return [], meta
+        return {}, [], meta
 
     now_dt = datetime.now(CHINA)
+    valid_days = _recent_7_days(now_dt)
+    valid_set = set(valid_days)
     daily: dict[str, dict[str, int]] = {}
-    total_in = total_cached = total_out = reqs = 0
+    by_model: dict[str, list[int]] = {}  # model -> [reqs, input_denom, cached, total_tokens]
     latest_mtime = 0.0
 
     for delta in range(7):
@@ -563,78 +586,253 @@ def collect_codex_local_usage(sessions_root: Path | None = None) -> tuple[list[d
         if not day_dir.is_dir():
             continue
         day_key = d.strftime("%Y-%m-%d")
-        for fp in list(day_dir.glob("*.jsonl"))[:60]:
+        files = sorted(day_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime if p.exists() else 0.0, reverse=True)[:200]
+        for fp in files:
             try:
-                st = fp.stat()
-                latest_mtime = max(latest_mtime, st.st_mtime)
-                last_usage: dict[str, Any] | None = None
+                latest_mtime = max(latest_mtime, fp.stat().st_mtime)
+                has_tur = False
+                cur_model: str | None = None
+                last_total: dict[str, Any] | None = None
                 with fp.open("r", encoding="utf-8", errors="ignore") as fh:
                     for line in fh:
-                        if '"token_count"' not in line:
-                            continue
-                        try:
-                            obj = json.loads(line)
-                        except json.JSONDecodeError:
-                            continue
-                        p = obj.get("payload") if isinstance(obj, dict) else None
-                        if isinstance(p, dict) and p.get("type") == "token_count":
-                            info = p.get("info") if isinstance(p.get("info"), dict) else {}
-                            tu = info.get("total_token_usage")
-                            if isinstance(tu, dict):
-                                last_usage = tu
-                if last_usage:
-                    i_tok = int(last_usage.get("input_tokens") or 0)
-                    c_tok = int(last_usage.get("cached_input_tokens") or 0)
-                    o_tok = int(last_usage.get("output_tokens") or 0)
-                    total_in += i_tok
-                    total_cached += c_tok
-                    total_out += o_tok
-                    reqs += 1
-                    slot = daily.setdefault(day_key, {"tokens": 0, "reqs": 0})
-                    slot["tokens"] += i_tok + o_tok
-                    slot["reqs"] += 1
+                        if '"token_usage_record"' in line:
+                            try:
+                                obj = json.loads(line)
+                            except json.JSONDecodeError:
+                                continue
+                            if not isinstance(obj, dict) or obj.get("type") != "token_usage_record":
+                                continue
+                            p = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+                            u = p.get("usage") if isinstance(p.get("usage"), dict) else {}
+                            m = str(p.get("model") or cur_model or "codex-unknown").strip() or "codex-unknown"
+                            inp = int(u.get("input_tokens") or 0)
+                            cached = int(u.get("cached_input_tokens") or 0)
+                            out = int(u.get("output_tokens") or 0)
+                            tot = int(u.get("total_tokens") or (inp + out))
+                            dk = _iso_to_china_day(obj.get("timestamp")) or day_key
+                            if dk in valid_set and tot > 0:
+                                has_tur = True
+                                rec = by_model.setdefault(m, [0, 0, 0, 0])
+                                rec[0] += 1
+                                rec[1] += inp
+                                rec[2] += cached
+                                rec[3] += tot
+                                slot = daily.setdefault(dk, {"codex": 0, "reqs": 0})
+                                slot["codex"] += tot
+                                slot["reqs"] += 1
+                        elif not has_tur and ('"turn_context"' in line or '"token_count"' in line):
+                            try:
+                                obj = json.loads(line)
+                            except json.JSONDecodeError:
+                                continue
+                            if not isinstance(obj, dict):
+                                continue
+                            t = obj.get("type")
+                            p = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+                            if t == "turn_context" and p.get("model"):
+                                cur_model = str(p["model"]).strip() or cur_model
+                            elif t == "event_msg" and p.get("type") == "token_count":
+                                info = p.get("info") if isinstance(p.get("info"), dict) else {}
+                                tu = info.get("total_token_usage")
+                                if isinstance(tu, dict):
+                                    last_total = tu
+                if not has_tur and last_total and day_key in valid_set:
+                    m = cur_model or "codex-session"
+                    inp = int(last_total.get("input_tokens") or 0)
+                    cached = int(last_total.get("cached_input_tokens") or 0)
+                    out = int(last_total.get("output_tokens") or 0)
+                    tot = int(last_total.get("total_tokens") or (inp + out))
+                    if tot > 0:
+                        rec = by_model.setdefault(m, [0, 0, 0, 0])
+                        rec[0] += 1
+                        rec[1] += inp
+                        rec[2] += cached
+                        rec[3] += tot
+                        slot = daily.setdefault(day_key, {"codex": 0, "reqs": 0})
+                        slot["codex"] += tot
+                        slot["reqs"] += 1
             except OSError:
                 continue
 
     models: list[dict[str, Any]] = []
-    if reqs > 0:
-        hit_pct = round((total_cached / total_in) * 100.0, 1) if total_in > 0 else None
+    for mname, (reqs, in_denom, cached, tot) in sorted(by_model.items(), key=lambda kv: kv[1][3], reverse=True):
+        hit_pct = round(min(100.0, (cached / in_denom) * 100.0), 1) if in_denom > 0 else None
         models.append({
             "group": "codex",
-            "model": "Codex 本机近7日会话汇总",
+            "model": mname,
             "source": "codex_sessions",
             "requests": reqs,
             "success_pct": None,
             "equivalent_cost_usd": None,
-            "tokens": total_in + total_out,
+            "tokens": tot,
             "cache_hit_pct": hit_pct,
             "avg_tps": None,
             "avg_ttft_sec": None,
+            "_cache_denom": in_denom,
+            "_cache_read": cached,
         })
+    if models:
         meta["ok"] = True
         if latest_mtime > 0:
             meta["as_of"] = datetime.fromtimestamp(latest_mtime, tz=CHINA).strftime("%Y-%m-%d %H:%M")
-    return models, meta
+    return daily, models, meta
+
+
+def collect_antigravity_local_usage(
+    brain_root: Path | None = None,
+) -> tuple[dict[str, dict[str, int]], list[dict[str, Any]], dict[str, Any]]:
+    """Read ONLY PLANNER_RESPONSE numeric token counters from last 7d Antigravity transcripts."""
+    root = brain_root or (Path.home() / ".gemini" / "antigravity" / "brain")
+    meta: dict[str, Any] = {"name": "antigravity_logs", "ok": False, "as_of": None}
+    if not root.is_dir():
+        meta["error"] = "not_found"
+        return {}, [], meta
+
+    now_dt = datetime.now(CHINA)
+    valid_days = _recent_7_days(now_dt)
+    valid_set = set(valid_days)
+    cutoff_ts = (now_dt - timedelta(days=7)).timestamp()
+    daily: dict[str, dict[str, int]] = {}
+    by_model: dict[str, list[int]] = {}  # model -> [reqs, denom(in+cache), cache_read, total]
+    latest_mtime = 0.0
+
+    candidates: list[tuple[float, Path]] = []
+    for child in root.iterdir():
+        tp = child / ".system_generated" / "logs" / "transcript.jsonl"
+        try:
+            if tp.is_file():
+                mt = tp.stat().st_mtime
+                if mt >= cutoff_ts:
+                    candidates.append((mt, tp))
+        except OSError:
+            continue
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+
+    for mt, fp in candidates[:120]:
+        latest_mtime = max(latest_mtime, mt)
+        try:
+            with fp.open("r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    if '"PLANNER_RESPONSE"' not in line or '"output_tokens"' not in line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(obj, dict) or obj.get("type") != "PLANNER_RESPONSE":
+                        continue
+                    dk = _iso_to_china_day(obj.get("created_at"))
+                    if dk not in valid_set:
+                        continue
+                    mname = str(obj.get("model") or "gemini-unknown").strip() or "gemini-unknown"
+                    inp = int(obj.get("input_tokens") or 0)
+                    out = int(obj.get("output_tokens") or 0)
+                    cr = int(obj.get("cache_read_tokens") or 0)
+                    tot = inp + out + cr
+                    if tot <= 0:
+                        continue
+                    denom = inp + cr
+                    rec = by_model.setdefault(mname, [0, 0, 0, 0])
+                    rec[0] += 1
+                    rec[1] += denom
+                    rec[2] += cr
+                    rec[3] += tot
+                    slot = daily.setdefault(dk, {"gemini": 0, "claude": 0, "reqs": 0})
+                    if "claude" in mname.lower():
+                        slot["claude"] += tot
+                    else:
+                        slot["gemini"] += tot
+                    slot["reqs"] += 1
+        except OSError:
+            continue
+
+    models: list[dict[str, Any]] = []
+    for mname, (reqs, denom, cr, tot) in sorted(by_model.items(), key=lambda kv: kv[1][3], reverse=True):
+        hit_pct = round(min(100.0, (cr / denom) * 100.0), 1) if denom > 0 else None
+        low = mname.lower()
+        grp = "claude" if "claude" in low else ("codex" if ("gpt" in low or "codex" in low) else "gemini")
+        models.append({
+            "group": grp,
+            "model": mname,
+            "source": "antigravity_logs",
+            "requests": reqs,
+            "success_pct": None,
+            "equivalent_cost_usd": None,
+            "tokens": tot,
+            "cache_hit_pct": hit_pct,
+            "avg_tps": None,
+            "avg_ttft_sec": None,
+            "_cache_denom": denom,
+            "_cache_read": cr,
+        })
+    if models:
+        meta["ok"] = True
+        if latest_mtime > 0:
+            meta["as_of"] = datetime.fromtimestamp(latest_mtime, tz=CHINA).strftime("%Y-%m-%d %H:%M")
+    return daily, models, meta
 
 
 def collect_usage_snapshot() -> dict[str, Any]:
     quotas, agy_meta = collect_agy_quotas()
-    daily_rows, cc_models, cc_meta = collect_cc_switch_usage()
-    codex_models, codex_meta = collect_codex_local_usage()
-    models = [*codex_models, *cc_models]
+    cc_daily_rows, cc_models, cc_meta = collect_cc_switch_usage()
+    codex_daily, codex_models, codex_meta = collect_codex_local_usage()
+    ag_daily, ag_models, ag_meta = collect_antigravity_local_usage()
 
-    total_reqs = sum(int(m.get("requests") or 0) for m in cc_models) or sum(int(m.get("requests") or 0) for m in models)
-    total_tokens = sum(int(m.get("tokens") or 0) for m in cc_models) or sum(int(m.get("tokens") or 0) for m in models)
+    valid_days = _recent_7_days()
+    merged_days: dict[str, dict[str, Any]] = {
+        d: {"day": d[5:], "date": d, "all": 0, "gemini": 0, "codex": 0, "claude": 0, "reqs": 0}
+        for d in valid_days
+    }
+    for row in cc_daily_rows:
+        dk = str(row.get("date") or "")
+        if dk in merged_days:
+            slot = merged_days[dk]
+            slot["all"] += int(row.get("all") or 0)
+            slot["gemini"] += int(row.get("gemini") or 0)
+            slot["codex"] += int(row.get("codex") or 0)
+            slot["claude"] += int(row.get("claude") or 0)
+            slot["reqs"] += int(row.get("reqs") or 0)
+    for dk, vals in codex_daily.items():
+        if dk in merged_days:
+            slot = merged_days[dk]
+            tok = int(vals.get("codex") or 0)
+            slot["codex"] += tok
+            slot["all"] += tok
+            slot["reqs"] += int(vals.get("reqs") or 0)
+    for dk, vals in ag_daily.items():
+        if dk in merged_days:
+            slot = merged_days[dk]
+            g_tok = int(vals.get("gemini") or 0)
+            c_tok = int(vals.get("claude") or 0)
+            slot["gemini"] += g_tok
+            slot["claude"] += c_tok
+            slot["all"] += g_tok + c_tok
+            slot["reqs"] += int(vals.get("reqs") or 0)
+
+    daily_rows = [merged_days[d] for d in valid_days]
+    raw_models = [*codex_models, *ag_models, *cc_models]
+    raw_models.sort(key=lambda m: int(m.get("tokens") or 0), reverse=True)
+
+    total_reqs = sum(int(m.get("requests") or 0) for m in raw_models)
+    total_tokens = sum(int(m.get("tokens") or 0) for m in raw_models)
     total_cost = round(sum(float(m.get("equivalent_cost_usd") or 0.0) for m in cc_models), 2) if cc_models else None
-    hits = [float(m["cache_hit_pct"]) for m in models if m.get("cache_hit_pct") is not None]
-    avg_hit = round(sum(hits) / len(hits), 1) if hits else None
+
+    w_denom = sum(int(m.get("_cache_denom") or 0) for m in raw_models)
+    w_read = sum(int(m.get("_cache_read") or 0) for m in raw_models)
+    if w_denom > 0:
+        avg_hit: float | None = round(min(100.0, (w_read / w_denom) * 100.0), 1)
+    else:
+        hits = [float(m["cache_hit_pct"]) for m in raw_models if m.get("cache_hit_pct") is not None]
+        avg_hit = round(sum(hits) / len(hits), 1) if hits else None
+
+    models = [{k: v for k, v in m.items() if not k.startswith("_")} for m in raw_models[:20]]
 
     return {
         "collected_at": time.time(),
-        "sources": [agy_meta, codex_meta, cc_meta],
+        "sources": [agy_meta, codex_meta, ag_meta, cc_meta],
         "quotas": quotas,
         "daily_tokens": daily_rows,
-        "models": models[:20],
+        "models": models,
         "summary": {
             "total_requests": total_reqs,
             "total_tokens": total_tokens,
@@ -642,6 +840,7 @@ def collect_usage_snapshot() -> dict[str, Any]:
             "avg_cache_hit_pct": avg_hit,
             "cc_switch_as_of": cc_meta.get("as_of"),
             "codex_as_of": codex_meta.get("as_of"),
+            "antigravity_as_of": ag_meta.get("as_of"),
         },
     }
 

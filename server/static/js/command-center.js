@@ -373,10 +373,10 @@
 
         var kpis =
             '<div class="cc-grid-4">' +
-            '  <div class="cc-card"><span class="cc-sub">折算等效成本（按官方API单价）</span><strong style="font-size:18px;font-family:monospace">' + esc(sum.equivalent_cost_usd != null && Number.isFinite(Number(sum.equivalent_cost_usd)) ? ('$' + Number(sum.equivalent_cost_usd).toFixed(2)) : '—') + '</strong><span class="cc-sub">CC Switch 截至 ' + esc(sum.cc_switch_as_of || '未启用') + '</span></div>' +
-            '  <div class="cc-card"><span class="cc-sub">汇总请求数</span><strong style="font-size:18px;font-family:monospace">' + esc(sum.total_requests || 0) + '</strong><span class="cc-sub">Codex 日志截至 ' + esc(sum.codex_as_of || '—') + '</span></div>' +
-            '  <div class="cc-card"><span class="cc-sub">真实消耗 Tokens</span><strong style="font-size:18px;font-family:monospace">' + esc(fmtTokens(sum.total_tokens)) + '</strong><span class="cc-sub">含缓存读写归一化</span></div>' +
-            '  <div class="cc-card"><span class="cc-sub">平均缓存命中率</span><strong style="font-size:18px;font-family:monospace">' + esc(sum.avg_cache_hit_pct != null && Number.isFinite(Number(sum.avg_cache_hit_pct)) ? (Number(sum.avg_cache_hit_pct).toFixed(1) + '%') : '—') + '</strong><span class="cc-sub">高于 90% 属高效缓存</span></div>' +
+            '  <div class="cc-card"><span class="cc-sub">折算等效成本（CC Switch 代理）</span><strong style="font-size:18px;font-family:monospace">' + esc(sum.equivalent_cost_usd != null && Number.isFinite(Number(sum.equivalent_cost_usd)) ? ('$' + Number(sum.equivalent_cost_usd).toFixed(2)) : '—') + '</strong><span class="cc-sub">' + esc(sum.equivalent_cost_usd != null ? ('CC Switch 截至 ' + (sum.cc_switch_as_of || '—')) : ('官方直连不编造美元账单 · CC Switch ' + (sum.cc_switch_as_of || '未启用'))) + '</span></div>' +
+            '  <div class="cc-card"><span class="cc-sub">近 7 日汇总请求数</span><strong style="font-size:18px;font-family:monospace">' + esc(sum.total_requests || 0) + '</strong><span class="cc-sub">Codex ' + esc(sum.codex_as_of || '—') + ' · AGY ' + esc(sum.antigravity_as_of || '—') + '</span></div>' +
+            '  <div class="cc-card"><span class="cc-sub">近 7 日真实消耗 Tokens</span><strong style="font-size:18px;font-family:monospace">' + esc(fmtTokens(sum.total_tokens)) + '</strong><span class="cc-sub">Codex + Antigravity + 近7日代理</span></div>' +
+            '  <div class="cc-card"><span class="cc-sub">加权缓存命中率</span><strong style="font-size:18px;font-family:monospace">' + esc(sum.avg_cache_hit_pct != null && Number.isFinite(Number(sum.avg_cache_hit_pct)) ? (Number(sum.avg_cache_hit_pct).toFixed(1) + '%') : '—') + '</strong><span class="cc-sub">高于 90% 属高效缓存</span></div>' +
             '</div>';
 
         var quotaHtml = '';
@@ -394,14 +394,14 @@
 
         var maxBar = 1;
         daily.forEach(function (d) {
-            var v = Number(d[state.usageFilter] || d.all || 0);
+            var v = Number(d[state.usageFilter] != null ? d[state.usageFilter] : 0);
             if (v > maxBar) maxBar = v;
         });
         var barsHtml = daily.length
-            ? '<div class="cc-card"><strong>近 7 日 Tokens 柱状图（CC Switch 只读汇总）</strong><div class="cc-usage-bars">' +
+            ? '<div class="cc-card"><strong>近 7 日 Tokens 柱状图（本机 Codex / Antigravity + CC Switch）</strong><div class="cc-usage-bars">' +
               daily.map(function (d) {
-                  var v = Number(d[state.usageFilter] || 0);
-                  var h = Math.max(6, Math.round((v / maxBar) * 100));
+                  var v = Number(d[state.usageFilter] != null ? d[state.usageFilter] : 0);
+                  var h = v > 0 ? Math.max(6, Math.round((v / maxBar) * 100)) : 2;
                   return '<div class="cc-usage-col"><span class="cc-usage-lbl">' + esc(fmtTokens(v)) + '</span><div class="cc-usage-bar" style="height:' + h + '%"></div><span class="cc-usage-lbl">' + esc(d.day) + '</span></div>';
               }).join('') +
               '</div></div>'

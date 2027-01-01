@@ -13,7 +13,9 @@ from server.command_center import aggregator, store
 from server.common.config import Settings, get_settings
 from tools.run_command_center_bridge import (
     _verify_managed_write_worktree,
+    collect_antigravity_local_usage,
     collect_cc_switch_usage,
+    collect_codex_local_usage,
     parse_aliyun_probe_output,
     parse_structured_reply,
 )
@@ -415,3 +417,59 @@ def test_aliyun_edge_probe_parser_and_windows_hosted_overview(cc_env, monkeypatc
     assert aliyun["platform"] == "linux"
     assert win["version_sha"] == "ade1b370"
     assert any("Web API" in p["name"] for p in win["processes"])
+
+
+def test_real_7d_usage_excludes_stale_cc_switch_and_splits_live_models(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    # 1. Stale CC Switch (>7 days old, e.g. 49 days old gpt-6.1-sol) must NOT pollute 7d usage
+    stale_db = tmp_path / "stale-cc.db"
+    con = sqlite3.connect(str(stale_db))
+    con.execute("""
+        CREATE TABLE proxy_request_logs (
+            request_id TEXT, app_type TEXT, model TEXT, request_model TEXT,
+            input_tokens INT, output_tokens INT, cache_read_tokens INT, cache_creation_tokens INT,
+            total_cost_usd REAL, first_token_ms REAL, duration_ms REAL, status_code INT, created_at REAL
+        )
+    """)
+    old_ts = time.time() - 49 * 86400
+    con.execute(
+        "INSERT INTO proxy_request_logs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        ("old1", "codex", "gpt-6.1-sol", "gpt-6.1-sol", 10000, 500, 5000, 0, 5.0, 2000.0, 4000.0, 200, old_ts),
+    )
+    con.commit()
+    con.close()
+    s_daily, s_models, s_meta = collect_cc_switch_usage(stale_db)
+    assert s_meta["ok"] is True and "近7日无记录" in str(s_meta["as_of"])
+    assert s_daily == [] and s_models == []
+
+    # 2. Codex per-model token_usage_record splits gpt-6.3-astra accurately
+    china = timezone(timedelta(hours=8))
+    now_cn = datetime.now(china)
+    day_dir = tmp_path / "codex_sessions" / f"{now_cn.year:04d}" / f"{now_cn.month:02d}" / f"{now_cn.day:02d}"
+    day_dir.mkdir(parents=True)
+    ts_iso = now_cn.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    (day_dir / "s1.jsonl").write_text(
+        '{"timestamp":"' + ts_iso + '","type":"token_usage_record","payload":{"model":"gpt-6.3-astra","usage":{"input_tokens":100000,"cached_input_tokens":98000,"output_tokens":500,"total_tokens":100500}}}\n',
+        encoding="utf-8",
+    )
+    c_daily, c_models, c_meta = collect_codex_local_usage(tmp_path / "codex_sessions")
+    assert c_meta["ok"] is True and len(c_models) == 1
+    assert c_models[0]["model"] == "gpt-6.3-astra" and c_models[0]["cache_hit_pct"] == 98.0
+    assert c_daily[now_cn.strftime("%Y-%m-%d")]["codex"] == 100500
+
+    # 3. Antigravity transcripts split Gemini and Claude models cleanly
+    ag_dir = tmp_path / "brain" / "conv-1" / ".system_generated" / "logs"
+    ag_dir.mkdir(parents=True)
+    (ag_dir / "transcript.jsonl").write_text(
+        '{"type":"PLANNER_RESPONSE","created_at":"' + ts_iso + '","model":"gemini-4-neon-xhigh","input_tokens":4000,"output_tokens":1000,"cache_read_tokens":96000}\n'
+        '{"type":"PLANNER_RESPONSE","created_at":"' + ts_iso + '","model":"claude-opus-5-5-high","input_tokens":1000,"output_tokens":500,"cache_read_tokens":19000}\n',
+        encoding="utf-8",
+    )
+    a_daily, a_models, a_meta = collect_antigravity_local_usage(tmp_path / "brain")
+    assert a_meta["ok"] is True and len(a_models) == 2
+    by_m = {m["model"]: m for m in a_models}
+    assert by_m["gemini-4-neon-xhigh"]["group"] == "gemini" and by_m["gemini-4-neon-xhigh"]["cache_hit_pct"] == 96.0
+    assert by_m["claude-opus-5-5-high"]["group"] == "claude" and by_m["claude-opus-5-5-high"]["cache_hit_pct"] == 95.0
+    assert a_daily[now_cn.strftime("%Y-%m-%d")]["gemini"] == 101000
+    assert a_daily[now_cn.strftime("%Y-%m-%d")]["claude"] == 20500
