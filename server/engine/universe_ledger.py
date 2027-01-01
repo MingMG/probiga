@@ -9,7 +9,7 @@ from decimal import Decimal, ROUND_HALF_UP
 import numpy as np
 
 from server.common.research_execution_math import _execution_fee, can_buy
-from server.engine import dislocation, issuer_events
+from server.engine import dislocation, issuer_events, multiweek
 from server.engine.medium_horizon import HOLD, METHODS
 from server.engine.causal_replay import ACCOUNT, daily_limits, entry_quantity, fill_reason
 
@@ -21,12 +21,18 @@ SCENARIOS = {"PRIMARY": (50, 0, False), "EARLY": (50, -1, False), "DELAY": (50, 
              "HIGHCOST": (75, 0, False), "WEIGHTED": (50, 0, False)}
 GRID = tuple("%02d%02d" % divmod(i, 60) for i in (*range(570, 691), *range(781, 901)))
 # Company notices. Do not use a subsequent risk warning to veto the previous day's plan.
-HALTS = {("600301", "2026-09-14"): "CNINFO:1225564724",
+HALTS = {("000612", "2025-03-03"): "CNINFO:1222688105",
+         ("600301", "2026-09-14"): "CNINFO:1225564724",
          ("600301", "2026-09-15"): "CNINFO:1225564724",
          ("300561", "2025-04-23"): "SZSE:823be058-a353-44dc-80e1-b1896a9ccb64",
          ("002693", "2025-04-29"): "CNINFO:1223384524"}
 HALTS.update({("601969", "2026-" + d): "CNINFO:1224954261/1224972609"
               for d in ("01-29", "01-30", "02-02", "02-03", "02-04", "02-05", "02-06")})
+
+HALTS.update({("600863", "2025-02-" + d): "CNINFO:1222593821"
+              for d in ("11", "12", "13", "14", "17", "18", "19", "20")})
+HALTS.update({("002036", "2026-07-" + d): "SZSE:ac259ebb-da9b-4db5-97c0-0a390a2b9e41/1225440686"
+              for d in ("23", "24", "27", "28", "29")})
 
 
 def fen(x):
@@ -73,22 +79,25 @@ def order(pick, sessions, market, rule, scenario):
     medium = rule in METHODS
     horizon, maturity = (HOLD, 10) if medium else (7, 5)
     dislocated = rule in dislocation.METHODS
+    weeks = rule in multiweek.METHODS
+    if weeks:
+        horizon, maturity = multiweek.HOLD, (10 if rule == "FORTNIGHT" else 20)
     notice_rule = rule in issuer_events.METHODS
     if notice_rule:
         horizon = issuer_events.HOLD
         maturity = 1 if rule in ("AMAM", "PMAM", "PMPM") else 5
     if dislocated:
         horizon, maturity = dislocation.HOLD, (3 if rule == "QUICK" else 7)
-    morning, afternoon = (55 if medium or dislocated or notice_rule else 25)+offset, 220+offset
+    morning, afternoon = (55 if weeks or medium or dislocated or notice_rule else 25)+offset, 220+offset
     absorption = rule in ("ABSORB", "BUDGET")
-    obs = afternoon if absorption or rule in ("LATE", "JOINT", "CLOSE", "PMAM", "PMPM", "PRESS") else morning
+    obs = afternoon if absorption or rule in ("LATE", "JOINT", "CLOSE", "PMAM", "PMPM", "PRESS", "DUSK") else morning
     code, i = pick["code"], pick["index"]
     day = sessions[i]
     if not can_buy(code) or day != pick["date"] or not pick["signal_date"] < day or pick["published"] >= day:
         raise ValueError("not a dated tradable leader")
     account = dict(ACCOUNT, default_slippage_rate=bps / 10000)
-    budget = 5000 if dislocated or notice_rule else 7500 if medium else 10000
-    if rule in ("RISK", "JOINT", "OPEN_RISK", "SIZED", "CLOSE", "BUDGET", "SCALE", "PRESS"):
+    budget = 5000 if weeks or dislocated or notice_rule else 7500 if medium else 10000
+    if rule in ("RISK", "JOINT", "OPEN_RISK", "SIZED", "CLOSE", "BUDGET", "SCALE", "PRESS", "FLEX", "DUSK"):
         budget = pick["risk"]
     log = dict(id=day + "/" + code, code=code, industry=pick["industry"], family=pick["family"],
                signal=pick["signal_date"], decision=day+" "+GRID[obs], expiry=sessions[i+horizon-1], budget=budget)
@@ -109,7 +118,7 @@ def order(pick, sessions, market, rule, scenario):
         if prior < .10 or current < prior*1.1 - 1e-10:
             return finish("INSUFFICIENT_REVISION")
     row = market.get((code, day))
-    if not row:
+    if not row or row.get("unavailable"):
         return finish("MISSING", date=day)
     if row.get("notice"):
         return finish("HALT", notice=row["notice"])
@@ -182,7 +191,7 @@ def order(pick, sessions, market, rule, scenario):
     for age in range(1, horizon):
         date = sessions[i+age]
         row = market.get((code, date))
-        if not row:
+        if not row or row.get("unavailable") or row.get("distribution"):
             return finish("MISSING", date=date)
         if row.get("notice"):
             if age == maturity and pending is None:
@@ -192,7 +201,7 @@ def order(pick, sessions, market, rule, scenario):
                            trigger=None, reason=pending)
             log["blocked"].append([date, "SUSPENDED", row["notice"]])
             continue
-        if (row.get("distribution") or abs(row["pre_close"]-mark) > .005 or
+        if (abs(row["pre_close"]-mark) > .005 or
                 (not auction and row.get("frame") is None) or not row.get("exit_verified")):
             return finish("MISSING", date=date)
         frame = row.get("frame")
@@ -204,18 +213,20 @@ def order(pick, sessions, market, rule, scenario):
                 if not auction and GRID[check] in row.get("excluded_decisions", ()):
                     return finish("MISSING", date=date, detail="UNVERIFIED_OBSERVATION")
                 price = fen(mark) if auction else int(frame[at,3])
-                if (medium or dislocated or notice_rule) and any(public < date < ex for ex, public in upcoming):
+                if (weeks or medium or dislocated or notice_rule) and any(public < date < ex for ex, public in upcoming):
                     pending = "ACTION"
-                elif price*100 <= (94 if medium else 96)*buy:
+                elif price*100 <= (94 if weeks or medium else 96)*buy:
                     pending = "STOP"
                 elif rule == "FLOOR" and price < fen(pick["floor"]):
                     pending = "STRUCTURE"
-                elif rule in ("TRAIL", "JOINT", "RUN", "SIZED", "CLOSE"):
-                    threshold, distance = (112, 5) if medium else (107, 3)
+                elif rule in ("TRAIL", "JOINT", "RUN", "SIZED", "CLOSE", "FOLLOW", "FLEX", "DUSK"):
+                    threshold, distance = (112, 5) if weeks or medium else (107, 3)
                     if peak*100 >= threshold*buy and (peak-price)*100 >= distance*buy:
                         pending = "TRAIL"
+                elif rule == "CEILING" and price*100 >= 110*buy:
+                    pending = "TARGET"
                 elif (rule in ("HARVEST", "ABSORB", "BUDGET") or
-                      not (medium or dislocated)) and price*100 >= 107*buy:
+                      not (weeks or medium or dislocated)) and price*100 >= 107*buy:
                     pending = "TARGET"
                 if pending is None and age >= maturity and (auction or check == afternoon or rule in ("AMAM", "PMAM")):
                     pending = "TIME"
