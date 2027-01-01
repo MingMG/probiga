@@ -9,6 +9,7 @@ from decimal import Decimal, ROUND_HALF_UP
 import numpy as np
 
 from server.common.research_execution_math import _execution_fee, can_buy
+from server.engine import dislocation
 from server.engine.medium_horizon import HOLD, METHODS
 from server.engine.causal_replay import ACCOUNT, daily_limits, entry_quantity, fill_reason
 
@@ -71,15 +72,19 @@ def order(pick, sessions, market, rule, scenario):
     auction = rule in AUCTION
     medium = rule in METHODS
     horizon, maturity = (HOLD, 10) if medium else (7, 5)
-    morning, afternoon = (55 if medium else 25)+offset, 220+offset
-    obs = afternoon if rule in ("LATE", "JOINT", "CLOSE") else morning
+    dislocated = rule in dislocation.METHODS
+    if dislocated:
+        horizon, maturity = dislocation.HOLD, (3 if rule == "QUICK" else 7)
+    morning, afternoon = (55 if medium or dislocated else 25)+offset, 220+offset
+    absorption = rule in ("ABSORB", "BUDGET")
+    obs = afternoon if absorption or rule in ("LATE", "JOINT", "CLOSE") else morning
     code, i = pick["code"], pick["index"]
     day = sessions[i]
     if not can_buy(code) or day != pick["date"] or not pick["signal_date"] < day or pick["published"] >= day:
         raise ValueError("not a dated tradable leader")
     account = dict(ACCOUNT, default_slippage_rate=bps / 10000)
-    budget = 7500 if medium else 10000
-    if rule in ("RISK", "JOINT", "OPEN_RISK", "SIZED", "CLOSE"):
+    budget = 5000 if dislocated else 7500 if medium else 10000
+    if rule in ("RISK", "JOINT", "OPEN_RISK", "SIZED", "CLOSE", "BUDGET"):
         budget = pick["risk"]
     log = dict(id=day + "/" + code, code=code, industry=pick["industry"], family=pick["family"],
                signal=pick["signal_date"], decision=day+" "+GRID[obs], expiry=sessions[i+horizon-1], budget=budget)
@@ -123,8 +128,19 @@ def order(pick, sessions, market, rule, scenario):
         return finish("NO_PRINT")
     last = ref if auction else int(frame[pos, 3])
     log.update(observed=last)
-    if not 97*ref <= 100*last <= 103*ref:
+    if not 97*ref <= 100*last <= (101 if dislocated else 103)*ref:
         return finish("PRICE_FILTER")
+    if absorption:
+        at = morning-row.get("offset", 0)
+        if GRID[morning] in row.get("excluded_decisions", ()):
+            return finish("MISSING", date=day, detail="UNVERIFIED_OBSERVATION")
+        if frame[at, 4] <= 0:
+            return finish("NO_PRINT")
+        high, low = int(frame[:pos+1, 1].max()), int(frame[:pos+1, 2].min())
+        am, opening = int(frame[at, 3]), int(frame[0, 0])
+        log.update(am=am, opening=opening, high=high, low=low)
+        if last < max(am, opening) or 2*last < high+low:
+            return finish("NO_ABSORPTION")
     cap = last*101//100
     qty = entry_quantity(code, day, cap/100, budget, account)
     if not qty:
@@ -178,7 +194,7 @@ def order(pick, sessions, market, rule, scenario):
                 if not auction and GRID[check] in row.get("excluded_decisions", ()):
                     return finish("MISSING", date=date, detail="UNVERIFIED_OBSERVATION")
                 price = fen(mark) if auction else int(frame[at,3])
-                if medium and any(public < date < ex for ex, public in upcoming):
+                if (medium or dislocated) and any(public < date < ex for ex, public in upcoming):
                     pending = "ACTION"
                 elif price*100 <= (94 if medium else 96)*buy:
                     pending = "STOP"
@@ -188,7 +204,8 @@ def order(pick, sessions, market, rule, scenario):
                     threshold, distance = (112, 5) if medium else (107, 3)
                     if peak*100 >= threshold*buy and (peak-price)*100 >= distance*buy:
                         pending = "TRAIL"
-                elif not medium and price*100 >= 107*buy:
+                elif (rule in ("HARVEST", "ABSORB", "BUDGET") or
+                      not (medium or dislocated)) and price*100 >= 107*buy:
                     pending = "TARGET"
                 if pending is None and age >= maturity and (auction or check == afternoon):
                     pending = "TIME"
