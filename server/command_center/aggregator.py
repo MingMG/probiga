@@ -340,11 +340,18 @@ def _build_qmt_summary(
     off_market = trading_now is False
     holiday_label = "休市日" if is_trading_day is False else "非盘中"
 
-    client_running = bool((win_online and qmt_proc and qmt_proc.get("running")) or q.get("client_running"))
+    miniqmt_running = bool(q.get("client_running"))
+    win_qmt_running = bool(win_online and qmt_proc and qmt_proc.get("running"))
+    bigqmt_only = bool(win_qmt_running and not miniqmt_running)
     client_ver = f" v{q['client_version']}" if q.get("client_version") else ""
-    if client_running:
+    if miniqmt_running:
         c1_state = "PASS"
-        c1_detail = f"XtMiniQmt{client_ver} 进程在线"
+        c1_detail = f"极简 MiniQMT (XtMiniQmt{client_ver}) 进程在线"
+    elif bigqmt_only:
+        c1_state = "PASS"
+        c1_detail = str(qmt_proc.get("detail") or "大 QMT (XtItClient.exe) 进程在线")
+        if c1_detail == "进程在线":
+            c1_detail = "大 QMT (XtItClient.exe) 进程在线"
     elif off_market and q.get("client_installed"):
         c1_state = "IDLE"
         c1_detail = f"{holiday_label}未启动（已装 XtMiniQmt{client_ver}）"
@@ -365,12 +372,20 @@ def _build_qmt_summary(
     elif q_status == "error":
         c2_state = "ERROR"
         c2_detail = q.get("status_reason") or (f"探测失败（{sdk_err}）" if sdk_err else "桥接探测错误")
-    elif off_market and not client_running and sdk_configured:
+    elif off_market and not miniqmt_running and sdk_configured:
         c2_state = "IDLE"
-        c2_detail = f"{holiday_label}客户端未开，SDK 运行时已就绪（{mode_tag}）"
+        c2_detail = (
+            f"{holiday_label}当前运行大 QMT（MiniQMT 极简端未开，SDK 运行时已就绪）"
+            if bigqmt_only
+            else f"{holiday_label}客户端未开，SDK 运行时已就绪（{mode_tag}）"
+        )
     elif q_status == "warn":
         c2_state = "WARN"
-        c2_detail = q.get("status_reason") or (f"SDK 未连通：{sdk_err}" if sdk_err else f"状态=warn（{mode_tag}）")
+        c2_detail = (
+            f"大 QMT 运行中但 MiniQMT SDK 未连通（{sdk_err or 'CLIENT_NOT_RUNNING'}）"
+            if bigqmt_only
+            else (q.get("status_reason") or (f"SDK 未连通：{sdk_err}" if sdk_err else f"状态=warn（{mode_tag}）"))
+        )
     else:
         c2_state = "UNKNOWN"
         c2_detail = "桥接探测不可用"

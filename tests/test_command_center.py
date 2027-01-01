@@ -540,3 +540,21 @@ def test_qmt_holiday_calendar_fast_diagnostics_and_clarity(monkeypatch):
     assert qmt_trading_warn["overall"] == "WARN"
     assert qmt_trading_warn["checks"][0]["state"] == "WARN"
     assert qmt_trading_warn["checks"][2]["state"] == "WARN"
+
+    # 5. Holiday with Big-QMT (XtItClient.exe) open while XtMiniQmt.exe is stopped -> PASS + IDLE (no contradiction!)
+    qmt_big_holiday = aggregator._build_qmt_summary(
+        True,
+        {
+            "available": True, "status": "warn", "collector_mode": "local_sdk_probe",
+            "is_trading_day": False, "trading_now": False, "stock_status": "ok",
+            "row_count": 0, "total_rows": 5182, "client_installed": True,
+            "client_version": "2.1.19.0", "client_running": False,
+            "sdk_configured": True, "sdk_connected": False, "sdk_error_code": "CLIENT_NOT_RUNNING",
+            "big_qmt_enabled": False, "model_instance_id": None,
+            "automatic_real_order_submission": False, "real_order_authority": False,
+        },
+        {"connection_state": "ONLINE", "processes": [{"name": "QMT 客户端", "running": True, "detail": "大 QMT (XtItClient.exe) 进程在线"}]},
+    )
+    assert qmt_big_holiday["overall"] == "IDLE"
+    assert qmt_big_holiday["checks"][0]["state"] == "PASS" and "XtItClient" in qmt_big_holiday["checks"][0]["detail"]
+    assert qmt_big_holiday["checks"][1]["state"] == "IDLE" and "大 QMT" in qmt_big_holiday["checks"][1]["detail"]
