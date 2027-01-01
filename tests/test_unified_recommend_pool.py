@@ -766,8 +766,8 @@ def test_bug_a_single_effective_position_cap_across_all_surfaces(monkeypatch):
         _kv_set(conn, KEY_SNAPSHOT, {
             "positions": [{
                 "stock_code": "588000", "stock_name": "科创50ETF华夏",
-                "qty": 600, "can_use_qty": 600, "avg_price": 1.754,
-                "market_value": 849.6, "pnl_pct": -19.28,
+                "qty": 25000, "can_use_qty": 25000, "avg_price": 1.754,
+                "market_value": 35400.0, "pnl_pct": -19.28,
             }],
         })
     raw_pol = {
