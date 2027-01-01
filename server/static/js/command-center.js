@@ -225,12 +225,52 @@
         el.querySelector('#ccBtnForceRefresh').addEventListener('click', function () { refreshOverview(true); });
     }
 
+    var DISMISSED_KEY = 'probiga_cc_dismissed_actions_v1';
+
+    function loadDismissedMap() {
+        try {
+            var raw = root.localStorage && root.localStorage.getItem(DISMISSED_KEY);
+            var parsed = raw ? JSON.parse(raw) : {};
+            return parsed && typeof parsed === 'object' ? parsed : {};
+        } catch (_e) {
+            return {};
+        }
+    }
+
+    function saveDismissedMap(map) {
+        try {
+            if (root.localStorage) root.localStorage.setItem(DISMISSED_KEY, JSON.stringify(map || {}));
+        } catch (_e) {}
+    }
+
+    function actionFingerprint(a) {
+        return String(a.id || '') + '|' + String(a.title || '') + '|' + String(a.impact || '').slice(0, 120);
+    }
+
+    function kindLabel(kind, level) {
+        if (kind === 'pipeline_issue') return '流水线异常';
+        if (kind === 'host_offline') return level === 'warning' ? '主机心跳延迟' : '主机失联';
+        if (kind === 'host_biz_alert') return '主机业务异常';
+        return String(kind || '待处理');
+    }
+
     function renderActions() {
-        var actions = (state.overview && state.overview.actions) || [];
+        var allActions = (state.overview && state.overview.actions) || [];
+        var dismissed = loadDismissedMap();
+        var hiddenCount = 0;
+        var actions = allActions.filter(function (a) {
+            if (a.kind === 'continue_suggestion' || a.kind === 'decision_required') return true;
+            if (dismissed[actionFingerprint(a)]) { hiddenCount += 1; return false; }
+            return true;
+        });
         var el = state.container.querySelector('#ccActionsSec');
         var body = '';
         if (!actions.length) {
-            body = '<div class="cc-empty">当前没有阻塞项、失联主机或等待续推的 AI 任务，全系统运行平稳。</div>';
+            body = '<div class="cc-empty">' +
+                (hiddenCount > 0
+                    ? ('当前优先待办均已标记已知晓（已暂隐 ' + hiddenCount + ' 条，出现新异常时会自动重新提示）。')
+                    : '当前没有阻塞项、失联主机或等待续推的 AI 任务，全系统运行平稳。') +
+                '</div>';
         } else {
             body = actions.map(function (a, idx) {
                 if (a.kind === 'continue_suggestion' || a.kind === 'decision_required') {
@@ -253,20 +293,46 @@
                         '</div>' +
                         '</div>';
                 }
+                var btns = [];
+                if (a.suggested_prompt || a.kind === 'pipeline_issue' || a.kind === 'host_biz_alert') {
+                    btns.push('<button type="button" class="cc-btn primary" data-act-triage="' + idx + '">🤖 交给双AI排查</button>');
+                }
+                if (a.target_tab) {
+                    btns.push('<button type="button" class="cc-btn" data-act-tab="' + esc(a.target_tab) + '">📊 去调度管理查看 →</button>');
+                }
+                if (a.host_id) {
+                    btns.push('<button type="button" class="cc-btn" data-open-host="' + esc(a.host_id) + '">查看主机详情</button>');
+                }
+                if (a.pipeline_id) {
+                    btns.push('<button type="button" class="cc-btn" data-open-pipe="' + esc(a.pipeline_id) + '">查看流程节点</button>');
+                }
+                btns.push('<button type="button" class="cc-btn" data-act-dismiss="' + idx + '">✓ 已知晓，暂隐本条</button>');
+                var rawBlock = a.raw_detail
+                    ? '<details style="margin-top:6px"><summary class="cc-sub" style="cursor:pointer;color:#475569">查看原始回执详情</summary><pre style="margin:6px 0 0;padding:8px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;white-space:pre-wrap;word-break:break-all;font-size:11px;max-height:180px;overflow:auto">' + esc(a.raw_detail) + '</pre></details>'
+                    : '';
                 return '<div class="cc-action-card ' + (a.level === 'error' ? 'err' : '') + '">' +
                     '<div class="cc-sec-head">' +
-                    '  <div class="cc-sec-title"><span class="cc-badge ' + (a.level === 'error' ? 'err' : 'warn') + '">' + esc(a.kind) + '</span><strong>' + esc(a.title) + '</strong></div>' +
-                    (a.host_id ? '<button type="button" class="cc-btn" data-open-host="' + esc(a.host_id) + '">查看主机详情</button>' : '') +
+                    '  <div class="cc-sec-title"><span class="cc-badge ' + (a.level === 'error' ? 'err' : 'warn') + '">' + esc(kindLabel(a.kind, a.level)) + '</span><strong>' + esc(a.title) + '</strong></div>' +
                     '</div>' +
-                    '<div class="cc-sub">' + esc(a.impact || '') + '</div>' +
+                    '<div class="cc-sub" style="color:#0f172a;line-height:1.55">' + esc(a.impact || '') + '</div>' +
+                    rawBlock +
+                    '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">' + btns.join('') + '</div>' +
                     '</div>';
             }).join('');
         }
         el.innerHTML =
             '<div class="cc-sec-head">' +
-            '  <div class="cc-sec-title"><h3>一、需要你处理（优先待办与一键续推）</h3><span class="cc-sub">AI 跑完一轮等待继续时，直接在这里一键 Tab+发送</span></div>' +
+            '  <div class="cc-sec-title"><h3>一、需要你处理（优先待办与一键续推）</h3><span class="cc-sub">AI 跑完一轮等待继续时，直接在这里一键 Tab+发送；异常告警可一键交双AI排查</span></div>' +
+            (hiddenCount > 0 ? '<button type="button" class="cc-btn" id="ccBtnRestoreDismissed">恢复已暂隐 (' + hiddenCount + ')</button>' : '') +
             '</div>' + body;
 
+        var restoreBtn = el.querySelector('#ccBtnRestoreDismissed');
+        if (restoreBtn) {
+            restoreBtn.addEventListener('click', function () {
+                saveDismissedMap({});
+                renderActions();
+            });
+        }
         el.querySelectorAll('[data-act-cont]').forEach(function (btn) {
             btn.addEventListener('click', function () {
                 var a = actions[Number(btn.dataset.actCont)];
@@ -290,6 +356,67 @@
         });
         el.querySelectorAll('[data-open-host]').forEach(function (btn) {
             btn.addEventListener('click', function () { openHostDrawer(btn.dataset.openHost); });
+        });
+        el.querySelectorAll('[data-open-pipe]').forEach(function (btn) {
+            btn.addEventListener('click', function () { openPipelineDrawer(btn.dataset.openPipe, 0); });
+        });
+        el.querySelectorAll('[data-act-tab]').forEach(function (btn) {
+            btn.addEventListener('click', function () {
+                if (typeof root.switchTab === 'function') {
+                    root.switchTab(btn.dataset.actTab);
+                } else {
+                    setPageStatus('请点击左侧导航切换至「调度管理」', false);
+                }
+            });
+        });
+        el.querySelectorAll('[data-act-dismiss]').forEach(function (btn) {
+            btn.addEventListener('click', function () {
+                var a = actions[Number(btn.dataset.actDismiss)];
+                if (!a) return;
+                var map = loadDismissedMap();
+                map[actionFingerprint(a)] = Date.now();
+                saveDismissedMap(map);
+                renderActions();
+                setPageStatus('已暂隐该告警；如后续出现新异常会自动重新提示', false);
+            });
+        });
+        el.querySelectorAll('[data-act-triage]').forEach(function (btn) {
+            btn.addEventListener('click', async function () {
+                var a = actions[Number(btn.dataset.actTriage)];
+                if (!a || state.busySend) return;
+                state.busySend = true;
+                btn.disabled = true;
+                btn.textContent = '正在创建双AI排查会话…';
+                try {
+                    var prompt = a.suggested_prompt || ('请只读排查以下异常并给出处理方案：\n' + a.title + '\n' + (a.impact || ''));
+                    var res = await apiFetch(API_BASE + '/sessions', {
+                        method: 'POST',
+                        body: {
+                            title: '排查：' + String(a.stage_name || a.title || '系统异常').slice(0, 48),
+                            goal: String(a.impact || a.title || '').slice(0, 220),
+                            mode: 'both',
+                            known_total: true,
+                            checklist: [
+                                { title: '核查原始异常回执与根因', owner: 'joint', state: 'ACTIVE' },
+                                { title: '评估对今日研究与数据的实际影响', owner: 'gemini', state: 'PENDING' },
+                                { title: '给出可执行修复或合法无数据处置方案', owner: 'gpt', state: 'PENDING' }
+                            ],
+                            initial_prompt: prompt,
+                            idempotency_key: makeIdemKey('triage')
+                        }
+                    });
+                    state.selectedSessionId = res.session.id;
+                    state.composerTarget = 'both';
+                    await refreshOverview(true);
+                    setPageStatus('已创建双AI只读排查会话并投递给 Gemini + GPT', false);
+                    var aiSec = state.container.querySelector('#ccAiSec');
+                    if (aiSec) aiSec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                } catch (err) {
+                    setPageStatus('创建双AI排查会话失败：' + err.message, true);
+                } finally {
+                    state.busySend = false;
+                }
+            });
         });
     }
 

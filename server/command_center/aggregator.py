@@ -9,8 +9,10 @@ the 900 MiB probiga.service budget.
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor, wait as wait_futures
+import json
 import os
 from pathlib import Path
+import re
 import shutil
 import threading
 import time
@@ -131,6 +133,39 @@ def _probe_linux_health() -> dict[str, Any]:
     }
 
 
+def _summarize_stage_error(raw_error: str, *, fallback_status: str = "FAILED") -> tuple[str, str]:
+    """Turn verbose/duplicated JSON machine receipts into a crisp Chinese summary + deduped raw text."""
+    text = str(raw_error or "").strip()
+    if not text:
+        return f"阶段状态异常（{fallback_status}）", fallback_status
+    # Strip duplicated ---STDERR--- / ---MACHINE-RECEIPTS--- blocks when both repeat the same JSON.
+    head = re.split(r"\s*---(?:STDERR|MACHINE-RECEIPTS)---\s*", text, maxsplit=1)[0].strip()
+    raw_clean = head or text
+    m = re.search(r"\{.*\}", raw_clean, re.DOTALL)
+    if m:
+        try:
+            obj = json.loads(m.group(0))
+        except ValueError:
+            obj = None
+        if isinstance(obj, dict):
+            st = str(obj.get("status") or fallback_status).strip()
+            reason = str(obj.get("reason") or obj.get("error") or obj.get("message") or "").strip()
+            sdate = str(obj.get("snapshot_date") or obj.get("trade_date") or "").strip()
+            if "QMT membership exact target snapshot is unavailable" in reason:
+                d_label = f"（{sdate}）" if sdate else ""
+                summary = (
+                    f"目标交易日{d_label}收盘未生成 QMT 板块成分快照（{st}）；"
+                    "历史交易日不可事后补造当日快照，请查看影响范围或在下个交易日收盘核验自动采集。"
+                )
+                return summary, raw_clean[:1200]
+            if reason:
+                d_label = f"（{sdate}）" if sdate else ""
+                return f"状态 {st}{d_label}：{reason[:180]}", raw_clean[:1200]
+    if len(raw_clean) > 200:
+        return raw_clean[:197] + "…", raw_clean[:1200]
+    return raw_clean, raw_clean[:1200]
+
+
 def _probe_daily_delivery() -> dict[str, Any]:
     from server.api.routers._engine import get_engine
     from server.common.daily_delivery_control import read_daily_delivery
@@ -181,7 +216,11 @@ def _probe_daily_delivery() -> dict[str, Any]:
             if failed_atts:
                 bad = failed_atts[0]
                 st_val = str(bad.get("status") or "FAILED")
-                det = f"{len(failed_atts)}/{len(shard_atts)} 分片异常：{bad.get('error_detail') or bad.get('error_code') or st_val}"
+                raw_err = str(bad.get("error_detail") or bad.get("error_code") or st_val)
+                human_err, raw_clean = _summarize_stage_error(raw_err, fallback_status=st_val)
+                det = f"{len(failed_atts)}/{len(shard_atts)} 分片异常：{human_err}"
+                stages.append({"label": sname, "status": st_val, "detail": det, "raw_detail": raw_clean})
+                continue
             elif running_atts:
                 st_val = "RUNNING"
                 det = f"{len(running_atts)}/{len(shard_atts)} 分片运行中"
@@ -519,6 +558,7 @@ def _build_pipelines(
                 "label": str(s.get("label") or s.get("name") or s.get("stage") or "阶段"),
                 "state": mapped,
                 "detail": str(s.get("detail") or s.get("code") or st or "待更新"),
+                "raw_detail": str(s.get("raw_detail") or "") or None,
             })
         any_stage_warn = any(n["state"] == "warn" for n in all_nodes)
         nodes = all_nodes[:16]
@@ -662,13 +702,26 @@ def _build_actions(
         if p.get("has_issue") and p["id"].startswith("pipeline-daily-delivery"):
             warn_nodes = [n for n in p.get("nodes", []) if n.get("state") == "warn"]
             if warn_nodes:
+                node0 = warn_nodes[0]
+                stage_lbl = str(node0.get("label") or "未知阶段")
+                detail_txt = str(node0.get("detail") or "")
+                raw_txt = str(node0.get("raw_detail") or "")
                 actions.append({
-                    "id": f"act-pipe-{p['id']}",
+                    "id": f"act-pipe-{p['id']}-{stage_lbl}",
                     "kind": "pipeline_issue",
                     "level": "warning",
                     "pipeline_id": p["id"],
-                    "title": f"{p['name']}：{warn_nodes[0]['label']}",
-                    "impact": warn_nodes[0]["detail"],
+                    "stage_name": stage_lbl,
+                    "title": f"{p['name']}：{stage_lbl}",
+                    "impact": detail_txt,
+                    "raw_detail": raw_txt if (raw_txt and raw_txt != detail_txt) else None,
+                    "target_tab": "scheduler",
+                    "suggested_prompt": (
+                        f"请协同排查 ProBigA 流水线异常「{p['name']} · {stage_lbl}」。\n"
+                        f"异常摘要：{detail_txt}\n"
+                        "请先只读核查根因、确认是否属于合法无数据或需要补采/修复，评估对策略与复盘的影响范围，"
+                        "并给出明确可执行的处置步骤（严禁伪造数据、严禁自动实盘下单）。"
+                    ),
                 })
 
     return actions
