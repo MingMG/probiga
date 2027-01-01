@@ -1546,6 +1546,7 @@ def _exec_codex_turn(
     watchdog.start()
     renewer = threading.Thread(target=_renew_loop, daemon=True)
     renewer.start()
+    last_live_push = 0.0
     try:
         for raw_bytes in proc.stdout:
             if timed_out.is_set() or lease_lost.is_set():
@@ -1563,10 +1564,38 @@ def _exec_codex_turn(
                 on_progress("GPT 托管线程已启动", None, tid, None, required=False)
             elif etype == "turn.started":
                 on_progress("GPT 正在思考与核查…", "GPT 开始执行本轮", tid, None, required=False)
+                last_live_push = time.monotonic()
+            elif etype == "item.started":
+                item = ev.get("item") if isinstance(ev.get("item"), dict) else {}
+                itype = str(item.get("type") or "")
+                now_m = time.monotonic()
+                if now_m - last_live_push >= 2.5:
+                    if itype == "command_execution":
+                        cmd_s = str(item.get("command") or "").strip().replace("\n", " ")[:64]
+                        on_progress(f"GPT 正在本机执行命令：{cmd_s or 'shell'}", None, tid, None, required=False)
+                        last_live_push = now_m
+                    elif itype in ("mcp_tool_call", "custom_tool_call", "function_call"):
+                        tool_nm = str(item.get("tool") or item.get("name") or itype)[:48]
+                        on_progress(f"GPT 正在调用工具：{tool_nm}", None, tid, None, required=False)
+                        last_live_push = now_m
+                    elif itype == "reasoning":
+                        on_progress("GPT 正在深度分析推理…", None, tid, None, required=False)
+                        last_live_push = now_m
             elif etype == "item.completed":
                 item = ev.get("item") if isinstance(ev.get("item"), dict) else {}
-                if item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+                itype = str(item.get("type") or "")
+                if itype == "agent_message" and isinstance(item.get("text"), str):
                     messages.append(item["text"])
+                    now_m = time.monotonic()
+                    if now_m - last_live_push >= 2.0:
+                        on_progress("GPT 已输出阶段结论，正在收尾…", None, tid, None, required=False)
+                        last_live_push = now_m
+                elif itype == "command_execution":
+                    now_m = time.monotonic()
+                    if now_m - last_live_push >= 2.5:
+                        cmd_s = str(item.get("command") or "").strip().replace("\n", " ")[:56]
+                        on_progress(f"GPT 命令执行完毕：{cmd_s or 'shell'}", None, tid, None, required=False)
+                        last_live_push = now_m
             elif etype == "turn.completed":
                 if isinstance(ev.get("usage"), dict):
                     usage = ev["usage"]
@@ -1791,7 +1820,7 @@ def _provider_worker_loop(
                 stop_event.wait(4.0)
                 continue
             if not delivery:
-                stop_event.wait(2.0)
+                stop_event.wait(0.8)
                 continue
 
             did = str(delivery["delivery_id"])

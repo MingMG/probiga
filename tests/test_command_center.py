@@ -808,3 +808,46 @@ def test_parallel_session_claims_and_cancel_queued_delivery(cc_env):
     assert det["messages"][-1]["deliveries"][0]["status"] == "CANCELED"
     with pytest.raises(ValueError):
         store.cancel_delivery(cc_env, delivery_id=c1["delivery_id"], now=now + 5)
+
+    # Anti-double-click dedup: sending identical content while already CLAIMED/RUNNING returns existing message
+    m_dup = store.post_message(cc_env, session_id=s1["id"], content="任务1A", target="gpt", idempotency_key="p-1a-dup", now=now + 6)
+    assert len(store.get_session_detail(cc_env, s1["id"])["messages"]) == 2 and m_dup["content"] == "任务1A"
+
+    # RUNNING delivery takes precedence over a newer QUEUED delivery in agent live state
+    store.update_delivery_progress(
+        cc_env, delivery_id=c1["delivery_id"], worker_id="w-gpt-1", generation=c1["generation"],
+        progress_text="GPT 正在本机执行命令：pytest", now=now + 7,
+    )
+    store.post_message(cc_env, session_id=s1["id"], content="任务1C不同内容", target="gpt", idempotency_key="p-1c", now=now + 8)
+    s1_det = store.get_session_detail(cc_env, s1["id"])
+    assert s1_det["agents"]["gpt"]["state"] == "RUNNING"
+    assert "pytest" in s1_det["agents"]["gpt"]["detail"]
+
+    # Desktop snapshot merges forked continuation card into original card (no duplicate) and surfaces attached_running
+    desk = store.attach_desktop_session(
+        cc_env, source="codex", external_id="orig-tid-1", title="策略研究",
+        mode="gpt", initial_prompt="继续跑", now=now + 9,
+    )
+    cd = store.claim_next_delivery(cc_env, worker_id="w-gpt-4", providers=["gpt"], lease_seconds=120, now=now + 10)
+    store.update_delivery_progress(
+        cc_env, delivery_id=cd["delivery_id"], worker_id="w-gpt-4", generation=cd["generation"],
+        progress_text="GPT 正在本机执行命令：backtest.py", provider_session_id="fork-tid-1", now=now + 11,
+    )
+    store.upsert_desktop_snapshot(
+        cc_env,
+        source_key="windows-local",
+        snapshot={
+            "collected_at": now + 12,
+            "sessions": [
+                {"source": "codex", "external_id": "orig-tid-1", "title": "策略研究", "state": "WAITING_CONTINUE", "updated_at_epoch": now + 5, "last_reply": "旧结论"},
+                {"source": "codex", "external_id": "fork-tid-1", "title": "策略研究 · 网页续跑", "state": "RUNNING", "updated_at_epoch": now + 12, "last_reply": "新结论"},
+            ],
+        },
+        now=now + 12,
+    )
+    merged_snap = store.get_desktop_snapshot(cc_env, now=now + 12)
+    assert len(merged_snap["sessions"]) == 1
+    assert merged_snap["sessions"][0]["external_id"] == "orig-tid-1"
+    assert merged_snap["sessions"][0]["attached_running"] is True
+    assert "backtest.py" in merged_snap["sessions"][0]["attached_progress"]
+    assert merged_snap["sessions"][0]["last_reply"] == "新结论"

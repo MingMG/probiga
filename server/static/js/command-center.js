@@ -100,7 +100,7 @@
     function scheduleEventPoll() {
         if (state.eventTimer) { clearTimeout(state.eventTimer); state.eventTimer = null; }
         if (!state.options || !state.options.isActive() || !state.container || !state.container.isConnected) return;
-        var eventInterval = document.hidden ? 15000 : (hasActiveDeliveries() ? 3000 : 10000);
+        var eventInterval = document.hidden ? 15000 : (hasActiveDeliveries() ? 1500 : 8000);
         state.eventTimer = setTimeout(function () {
             pollEvents();
         }, eventInterval);
@@ -451,8 +451,11 @@
         } else {
             var cards = list.map(function (item, idx) {
                 var isCodex = item.source === 'codex';
-                var stCls = item.state === 'RUNNING' ? 'ok' : (item.state === 'WAITING_CONTINUE' ? 'warn' : '');
-                var stLbl = item.state === 'RUNNING' ? '● 运行中' : (item.state === 'WAITING_CONTINUE' ? '待继续（可网页 Tab+发送）' : '空闲');
+                var isRunning = item.state === 'RUNNING' || Boolean(item.attached_running);
+                var stCls = isRunning ? 'ok' : (item.state === 'WAITING_CONTINUE' ? 'warn' : '');
+                var stLbl = isRunning
+                    ? (item.attached_running ? '● 电脑正在续跑中' : '● 运行中')
+                    : (item.attached_queued ? '排队中（即将开跑）' : (item.state === 'WAITING_CONTINUE' ? '待继续（可网页 Tab+发送）' : '空闲'));
                 var draftVal = state.desktopDrafts[item.external_id] != null
                     ? state.desktopDrafts[item.external_id]
                     : (item.suggested_next || '');
@@ -463,15 +466,18 @@
                     (item.subagent_count > 0 ? '<span class="cc-badge">' + esc(item.subagent_count) + ' 子代理</span>' : '') +
                     (item.has_dual_ai ? '<span class="cc-badge ok">双AI联审</span>' : '') +
                     (item.attached_session_id ? ('<span class="cc-badge ok">已接管' + (item.attached_auto_continue ? (' · 自动续跑 ' + esc(item.attached_auto_rounds || '')) : '') + '</span>') : '');
+                var liveProgressBar = (isRunning && item.attached_progress)
+                    ? '<div class="cc-sub" style="color:#1d4ed8;background:#eff6ff;border:1px solid #bfdbfe;border-radius:6px;padding:6px 8px;font-weight:500">⚡ 实时进展：' + esc(item.attached_progress) + '</div>'
+                    : '';
                 var replyPreview = item.last_reply
                     ? '<div class="cc-sub" style="color:#0f172a;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;padding:8px;line-height:1.5;max-height:92px;overflow:auto">' + esc(item.last_reply) + '</div>'
                     : '<div class="cc-sub">暂无最新回复摘要</div>';
                 var controls = isCodex
                     ? ('<textarea class="cc-textarea" style="min-height:54px;font-size:12px" data-desk-draft="' + esc(item.external_id) + '" placeholder="直接输入下一轮指令（留空或改写后点下方按钮，直接发进 Codex 桌面原线程继续跑）…">' + esc(draftVal) + '</textarea>' +
                        '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
-                       '  <button type="button" class="cc-btn primary" data-desk-send="' + idx + '"' + (item.state === 'RUNNING' ? ' disabled' : '') + '>⚡ 直接发给该 Codex 继续跑</button>' +
-                       '  <button type="button" class="cc-btn" data-desk-auto="' + idx + '"' + (item.state === 'RUNNING' ? ' disabled' : '') + '>🔁 接管并自动续跑 5 轮</button>' +
-                       '  <button type="button" class="cc-btn" data-desk-open="' + idx + '">' + (item.attached_session_id ? '💬 切到已接管对话' : '💬 接管并拉入双AI视图') + '</button>' +
+                       '  <button type="button" class="cc-btn primary" data-desk-send="' + idx + '"' + (isRunning ? ' disabled' : '') + '>' + (isRunning ? '⏳ 正在电脑上执行中…' : '⚡ 直接发给该 Codex 继续跑') + '</button>' +
+                       '  <button type="button" class="cc-btn" data-desk-auto="' + idx + '"' + (isRunning ? ' disabled' : '') + '>🔁 接管并自动续跑 5 轮</button>' +
+                       '  <button type="button" class="cc-btn" data-desk-open="' + idx + '">' + (item.attached_session_id ? '💬 查看实时进展' : '💬 接管并拉入双AI视图') + '</button>' +
                        '</div>')
                     : ('<div style="display:flex;gap:8px;flex-wrap:wrap">' +
                        '  <button type="button" class="cc-btn" data-desk-handoff="' + idx + '">📥 带最新结论转入托管双AI对话</button>' +
@@ -483,6 +489,7 @@
                     '</div>' +
                     '<div style="display:flex;gap:6px;flex-wrap:wrap">' + metaBadges + '</div>' +
                     (item.cwd ? '<div class="cc-sub">目录：<code>' + esc(item.cwd) + '</code> · 线程 <code>' + esc(item.external_id.slice(0, 8)) + '</code></div>' : '<div class="cc-sub">会话 <code>' + esc(item.external_id.slice(0, 8)) + '</code>（桌面端只读观测）</div>') +
+                    liveProgressBar +
                     replyPreview +
                     controls +
                     '</div>';
@@ -860,8 +867,15 @@
                 var quoteBtn = !isUser && detail.mode === 'both'
                     ? '<button type="button" class="cc-btn" data-quote-msg="' + esc(msg.id) + '">↗ 引用转给' + (msg.sender === 'gemini' ? 'GPT' : 'Gemini') + '</button>'
                     : '';
+                var provBusy = (detail.messages || []).some(function (m2) {
+                    return (m2.deliveries || []).some(function (d2) {
+                        return d2.provider === msg.sender && (d2.status === 'QUEUED' || d2.status === 'CLAIMED' || d2.status === 'RUNNING');
+                    });
+                });
                 var contBtn = !isUser && msg.next_action_suggestion
-                    ? '<button type="button" class="cc-btn primary" data-msg-cont="' + esc(msg.id) + '">⚡ 一键采用并继续（Tab+发送）</button>'
+                    ? (provBusy
+                        ? '<button type="button" class="cc-btn" disabled>⏳ 正在电脑上执行中…</button>'
+                        : '<button type="button" class="cc-btn primary" data-msg-cont="' + esc(msg.id) + '">⚡ 一键采用并继续（Tab+发送）</button>')
                     : '';
 
                 return '<div class="cc-msg ' + (isUser ? 'user' : '') + '">' +
