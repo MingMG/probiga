@@ -891,6 +891,10 @@ def _extract_next_step_from_reply(reply: str) -> str:
                 break
         if bullets:
             return "继续跑下一轮：重点推进 " + "；".join(bullets) + "。保持原风控约束不变，完成后给出量化对照结论和下一步建议，严禁自动实盘下单。"
+    m_inline = re.search(r"(下一步[^\n]{0,28}[，,：:][^\n]{8,220})", text)
+    if m_inline:
+        sent = m_inline.group(1).replace("**", "").strip().rstrip("。")
+        return f"继续跑下一轮：按本轮指出的「{sent}」推进验证，保持原风控和本金口径不变，完成后给出量化对照结论和下一步建议，严禁自动实盘下单。"
     if "全部淘汰" in text or "0 个方案达标" in text:
         return "别再围着当前已淘汰方案微调参数，换新思路探索盈利来源、选股逻辑与风控组合，继续按同口径全市场回测并做双AI审查，严禁自动实盘下单。"
     return "按本轮结论继续深入推进下一步研究与验证，补齐关键缺口并给出可复算的量化结果，严禁自动实盘下单。"
