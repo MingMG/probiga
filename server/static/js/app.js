@@ -669,7 +669,7 @@
         if (!window.history || !window.URL) return;
         try {
             var url = new URL(window.location.href);
-            if (tabId === 'frozen-forward' && url.searchParams.get('tab') !== tabId) {
+            if ((tabId === 'frozen-forward' || tabId === 'planb-auction') && url.searchParams.get('tab') !== tabId) {
                 url.searchParams.delete('trade_date');
             }
             url.searchParams.set('tab', tabId);
@@ -8107,6 +8107,9 @@
         trading: function (d, c) {
             return loadUnifiedPaperTab(c, d);
         },
+        'planb-auction': function (d, c) {
+            return window.PlanBAuction.load(c, routeDecisionDateFromLocation(), fetchRawJsonWithTimeout, escHtml);
+        },
         'frozen-forward': function (d, c) {
             return window.FrozenForward.load(c, routeDecisionDateFromLocation(), fetchRawJsonWithTimeout, escHtml);
         },
@@ -9728,6 +9731,7 @@
         {id:'accounts', group:'持仓与模拟盘', items:[
             {id:'portfolio', icon:'📈', label:'我的实盘持仓'},
             {id:'trading', icon:'🧪', label:'统一模拟盘'},
+            {id:'planb-auction', icon:'⇆', label:'Plan B 竞价对照'},
             {id:'frozen-forward', icon:'◫', label:'2027 冻结组合'}
         ]},
         {id:'reports', group:'复盘、早报与日志', items:[
