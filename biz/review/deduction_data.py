@@ -873,15 +873,26 @@ def build_deduction_plan(data: Mapping[str, Any]) -> dict[str, Any]:
         f"结论很清楚：今天不是高位趋势股继续主升，而是小盘超跌弹性品种的全面补涨修复。"
     )
 
+    rot_sentence = (
+        f"与上一交易日 {prev_date} 相比，前三领涨行业重合 {rot_overlap} 个，行业排名相关系数为 {rot_corr:.2f}。"
+        if rot_corr is not None and rot_overlap is not None
+        else f"与上一交易日 {prev_date} 相比，当日申万行业轮动快照暂缺，不以零值替代。"
+    )
+    top_ths_chg = (
+        f"{ths_sectors[0]['change_pct']:+.2f}%"
+        if ths_sectors and ths_sectors[0].get("change_pct") is not None
+        else "涨跌暂缺"
+    )
+    top_ths_name = str(ths_sectors[0].get("name") or "领涨概念") if ths_sectors else ""
     s2_narration = (
         f"第二看行业跷跷板与风格切换。"
         f"申万一级行业里，今天领涨前排是 {leader_text}；"
         f"而垫底的是 {laggard_text}。"
-        f"与上一交易日 {prev_date} 相比，前三领涨行业重合 {rot_overlap} 个，行业排名相关系数只有 {rot_corr if rot_corr is not None else 0:.2f}，属于非常剧烈的高低切换。"
-        f"概念热度榜上，人形机器人涨 {ths_sectors[0]['change_pct']:+.2f}%、商业航天和航空发动机涨幅居前，"
-        f"昨天靠消费避险和旧高标支撑的阵营，今天明显把资金让渡给了前期超跌的军工、有色、机械和半导体。"
+        f"{rot_sentence}"
+        f"概念热度榜上，{top_ths_name} {top_ths_chg} 居前，"
+        f"需对照昨日概念热度前排观察资金是延续接力还是高低切换。"
     ) if ths_sectors else (
-        f"第二看行业轮动。领涨申万行业为 {leader_text}，垫底为 {laggard_text}，与昨日重合 {rot_overlap} 个，排名相关系数 {rot_corr if rot_corr is not None else 0:.2f}。"
+        f"第二看行业轮动。领涨申万行业为 {leader_text}，垫底为 {laggard_text}。{rot_sentence}"
     )
 
     top3_up_txt = "；".join(
@@ -918,7 +929,7 @@ def build_deduction_plan(data: Mapping[str, Any]) -> dict[str, Any]:
     )
 
     c_txt = "；".join(
-        f"{c['role_label']}{c['short_name']}收 {c['change_pct']:+.2f}%，日内最低 {c['low_pct']:+.2f}%，客观失效参考{'MA5 ' + format(c['ma5'], '.2f') if c.get('ma5') else '日内低点'}"
+        f"{c['role_label']}{c['short_name']}收 {c['change_pct']:+.2f}%，日内最低 {(format(c['low_pct'], '+.2f') + '%') if c.get('low_pct') is not None else '暂缺'}，客观失效参考{'MA5 ' + format(c['ma5'], '.2f') if c.get('ma5') else '日内低点'}"
         for c in chart_cards[:4]
     )
     s5_narration = (
@@ -1035,8 +1046,12 @@ def build_deduction_plan(data: Mapping[str, Any]) -> dict[str, Any]:
             "id": "slide_2",
             "index": 2,
             "tag": "02 · 行业跷跷板与风格切换",
-            "title": f"行业排名相关性 {rot_corr if rot_corr is not None else 0:.2f} · 前三重合 {rot_overlap} 个",
-            "subtitle": f"昨日领涨避险阵营退坡，超跌成长与周期板块强势接棒（状态：{rot_state}）",
+            "title": (
+                f"行业排名相关性 {rot_corr:.2f} · 前三重合 {rot_overlap} 个"
+                if rot_corr is not None and rot_overlap is not None
+                else f"行业轮动快照暂缺 · 风格观察（{rot_state}）"
+            ),
+            "subtitle": f"对照申万一级行业强弱与概念热度前后排切换（状态：{rot_state}）",
             "narration": s2_narration,
         },
         {

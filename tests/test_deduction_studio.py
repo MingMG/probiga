@@ -418,3 +418,25 @@ def test_daily_deduction_video_script_defaults_to_local_api():
     )
     subprocess.check_call([pwsh, "-NoProfile", "-Command", parse_cmd])
 
+
+def test_render_deduction_handles_unavailable_industry_rotation():
+    data = _sample_data()
+    data["industry_rotation"] = {
+        "status": "unavailable",
+        "reason": "目标日QMT_VALIDATED申万一级行业快照不可用",
+        "industries": [],
+    }
+    data["ths_sectors"][0]["change_pct"] = None
+    data["chart_cards"][0]["low_pct"] = None
+
+    plan = build_deduction_plan(data)
+    html_doc = render_deduction_html(plan)
+
+    assert plan["summary_metrics"]["rot_corr"] is None
+    assert plan["summary_metrics"]["rot_overlap"] is None
+    assert "暂缺" in plan["slides"][1]["title"]
+    assert "None" not in plan["slides"][1]["title"]
+    assert "None" not in plan["slides"][1]["narration"]
+    assert "相关系数 <strong class=\"dn\">暂缺</strong>" in html_doc
+    assert "前三重合 <strong>暂缺</strong>" in html_doc
+
