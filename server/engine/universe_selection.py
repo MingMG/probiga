@@ -127,22 +127,18 @@ def _reserve(active, pick):
     return not any(p["code"] == pick["code"] or p["industry"] == pick["industry"] for p in active)
 
 
-def rank(panel, year):
+def sections(panel, year, lookback):
     days, codes, x, publications = panel
     op, high, low, close, prev, amount = [x[k] for k in ("open","high","low","close","pre_close","amount")]
     allowed = np.array([can_buy(c) and not c.startswith("689") for c in codes])
     price = ((prev > 0) & (low > 0) & (low <= np.minimum(op, close)) &
              (high >= np.maximum(op, close)) & (x["volume"] > 0) & (amount > 0) & (x["suspended"] == 0))
-    ordered = np.asarray(codes)
     with np.errstate(invalid="ignore", divide="ignore"):
         ret = close / prev - 1
     eligible = price & (x["excluded"] == 0) & (x["unknown_name"] == 0) & allowed
-    plans = {k: [] for k in (*FAMILIES, "MIX")}
-    coverage = []
-    raw = []
     vintage = None
     industries = np.full(len(codes), "", dtype=object)
-    for i in range(20, len(days)-1):
+    for i in range(lookback, len(days)-1):
         entry = days[i+1]
         if not entry.startswith(year):
             continue
@@ -162,6 +158,24 @@ def rank(panel, year):
         history = today & continuous & price[i-20:i+1].all(axis=0)
         liquid = history & (amount[i-19:i+1].mean(axis=0) >= 2e8) & (c >= 3) & (c <= 60)
         use = liquid & (industries != "")
+        detail = dict(date=entry, signal_date=days[i], market=market, rows=int(np.isfinite(c).sum()),
+                      eligible=int(today.sum()), history=int(history.sum()), liquid=int(liquid.sum()),
+                      classified=int(use.sum()), industry_date=vintage)
+        yield i, use, industries, detail
+
+
+def rank(panel, year):
+    days, codes, x, _ = panel
+    op, high, low, close, prev, amount = [x[k] for k in ("open","high","low","close","pre_close","amount")]
+    ordered = np.asarray(codes)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        ret = close / prev - 1
+    plans = {k: [] for k in (*FAMILIES, "MIX")}
+    coverage = []
+    raw = []
+    for i, use, industries, detail in sections(panel, year, 20):
+        c, entry = close[i], days[i+1]
+        market, vintage = detail["market"], detail["industry_date"]
         # Equal eligibility for all four rankings. Do not fill unknown industry or ex-dates.
         lag = np.full(len(codes), np.nan)
         with np.errstate(divide="ignore", invalid="ignore"):
@@ -181,9 +195,6 @@ def rank(panel, year):
                        (ret[i] <= .08+1e-10) & (c > op[i]) & (five <= .12+1e-10), ret[i]-market),
             "PEER": (peer, lag),
         }
-        detail = dict(date=entry, signal_date=days[i], market=market, rows=int(np.isfinite(c).sum()),
-                      eligible=int(today.sum()), history=int(history.sum()), liquid=int(liquid.sum()),
-                      classified=int(use.sum()), industry_date=vintage)
         coverage.append(detail)
         for family, (mask, score) in candidates.items():
             eligible_idx = np.flatnonzero(mask & np.isfinite(score))
@@ -207,11 +218,11 @@ def rank(panel, year):
     return dict(plans=plans, coverage=coverage, leaders=raw)
 
 
-def demand(panel, selection):
+def demand(panel, selection, horizon=7):
     days = panel[0]
     wanted = {}
     for picks in selection["plans"].values():
         for z in picks:
             i = z["index"]
-            wanted.setdefault(z["code"], set()).update(days[i:i+7])
+            wanted.setdefault(z["code"], set()).update(days[i:i+horizon])
     return {k: sorted(v) for k, v in sorted(wanted.items())}

@@ -14,7 +14,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from server.engine.universe_ledger import AUCTION, GRID, HALTS, RULES, SCENARIOS, evaluate, fen, limits, risk
+from server.engine.medium_horizon import HOLD, METHODS, NAMES, confirm_estimates, rank_medium, revisions
+from server.engine.universe_ledger import AUCTION, GRID, HALTS, RULES, SHORT_STRESS, evaluate, fen, limits, risk
 from server.engine.universe_selection import FAMILIES, checked, daily_panel, demand, rank
 
 YEARS = ("2025", "2026")
@@ -22,7 +23,10 @@ FILES = ("daily.csv.gz", "aliases.json", "actions.json", "rules.md", "auction.md
          "refs-2025.csv.gz", "refs-2026.csv.gz", "minutes-2025.json.gz", "minutes-2026.json.gz")
 CASES = [(family, rule, stress) for family in (*FAMILIES, "MIX")
          for rule in (*RULES, *AUCTION)
-         for stress in (("PRIMARY", "COST") if rule in AUCTION else SCENARIOS)]
+         for stress in (("PRIMARY", "COST") if rule in AUCTION else SHORT_STRESS)]
+MEDIUM_FILES = tuple(f for f in FILES if f != "auction.md") + ("reports.csv.gz", "printed-eps.json")
+MEDIUM_CASES = [(family, rule, stress) for family in (*NAMES, "MIX") for rule in METHODS
+                for stress in ("PRIMARY", "EARLY", "DELAY", "HIGHCOST", "WEIGHTED")]
 
 
 def digest(data):
@@ -31,7 +35,7 @@ def digest(data):
 
 def protocol():
     base = Path(__file__).resolve().parents[2]
-    modules = ("server/engine/universe_replay.py", "server/engine/universe_selection.py",
+    modules = ("server/engine/medium_horizon.py", "server/engine/universe_replay.py", "server/engine/universe_selection.py",
                "server/engine/universe_ledger.py", "server/engine/causal_research.py",
                "server/engine/causal_replay.py", "server/engine/market_truth.py",
                "server/engine/strategy_four_lanes.py", "server/engine/strategy_rule_replay.py",
@@ -41,9 +45,12 @@ def protocol():
 
 def validate_request(request):
     keys = {"study", "source_job", "source_receipt", "protocol", "files", "selections", "capital", "bps"}
+    medium = request.get("design") == "MEDIUM"
+    if medium:
+        keys.add("design")
     if (set(request) != keys or request["study"] != "UNIVERSE_REPLAY" or request["capital"] != 50000 or
             request["bps"] != 50 or not re.fullmatch("[0-9a-f]{32}", request["source_job"]) or
-            set(request["files"]) != set(FILES) or set(request["selections"]) != set(YEARS) or
+            set(request["files"]) != set(MEDIUM_FILES if medium else FILES) or set(request["selections"]) != set(YEARS) or
             request["protocol"] != protocol() or not all(re.fullmatch("[0-9a-f]{64}", h) for h in
             (request["source_receipt"], *request["files"].values(), *request["selections"].values()))):
         raise ValueError("invalid frozen universe study")
@@ -70,7 +77,8 @@ def verified_frame(record, row):
         raise ValueError("minute OHLCV does not reconcile")
     raw[:, 4] = qty
     row.update(offset=offset, frame=raw, basis=record["basis"],
-               excluded_decisions=record.get("excluded_decisions", ()))
+               excluded_decisions=record.get("excluded_decisions", ()),
+               excluded_windows=record.get("excluded_windows", ()))
     if labels != GRID:
         # Missing auction indications can only widen NAV risk. These bounds are never fill prices.
         bounds = np.empty((len(GRID), 4), dtype=np.int64)
@@ -124,12 +132,15 @@ def experiment(inputs, family, rule, stress):
         days, plans, market = inputs[year]
         results[year], paths = evaluate(plans[family], days, market, rule, stress, year)
         years.append(paths)
-    continuous = {key: risk([paths[key] for paths in years]) for key in years[0]}
+    # A deletion in either half of either year can change the next year's initial equity.
+    continuous = {(a if a == b else a+"-"+b): risk([left, right])
+                  for a, left in years[0].items() for b, right in years[1].items()
+                  if rule in METHODS or a == b}
     passed = (all(r["passed"] for r in results.values()) and
               all(r and r["passed"] for r in continuous.values()))
     return dict(family=family, rule=rule, scenario=stress, years=results, continuous=continuous,
                 complete=all(r is not None for r in continuous.values()), met_metrics=passed,
-                primary=rule not in AUCTION and stress == "PRIMARY")
+                primary=rule not in AUCTION and family != "FIXED" and stress == "PRIMARY")
 
 
 def run(engine, folder, request):
@@ -139,9 +150,11 @@ def run(engine, folder, request):
     identity = digest(json.dumps(request, sort_keys=True).encode())
     if folder.name != identity[:32]:
         raise ValueError("unexpected job directory")
+    medium = request.get("design") == "MEDIUM"
+    cases = MEDIUM_CASES if medium else CASES
     deadline = time.monotonic()+900
     progress = dict(pid=os.getpid(), run_uid=os.environ["PROBIGA_SCHEDULER_HISTORY_RUN_UID"],
-                    total=len(CASES)+len(YEARS), completed=0)
+                    total=len(cases)+len(YEARS), completed=0)
 
     def tick(name):
         if time.monotonic() > deadline:
@@ -157,22 +170,32 @@ def run(engine, folder, request):
 
     tick("verify")
     load("rules.md")
-    load("auction.md")
+    if not medium:
+        load("auction.md")
     source = folder.parent/request["source_job"]
     extras = csv("daily.csv.gz")
-    events = {(c, d): p for c, d, p, *_ in json.loads(load("actions.json"))}
+    actions = json.loads(load("actions.json"))
+    events = {(c, d): p for c, d, p, *_ in actions}
+    if medium:
+        docs = pd.read_csv(io.BytesIO(load("reports.csv.gz")), compression="gzip", dtype=str, keep_default_na=False)
+        earnings = revisions(docs, actions)
+        del docs
+        tick("reports")
     aliases = {c: v["previous"] for c, v in json.loads(load("aliases.json"))["mapping"].items()}
     inputs, coverage, summary, receipts = {}, {}, {}, {}
     for year in YEARS:
         panel = daily_panel(source, request["source_receipt"], extras, year, tick, aliases, events,
                             csv("refs-"+year+".csv.gz"))
-        selection = rank(panel, year)
+        selection = rank_medium(panel, year, earnings) if medium else rank(panel, year)
         raw = json.dumps(selection, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()
         if digest(raw) != request["selections"][year]:
             raise ValueError(f"selection changed: {year}")
         save(folder/f"selection-{year}.json", json.loads(raw))
+        if medium:
+            confirm_estimates(selection["plans"], json.loads(load("printed-eps.json")))
         tape = json.loads(gzip.decompress(load("minutes-"+year+".json.gz")))
-        market, detail = market_for(panel, demand(panel, selection), tape, events)
+        wanted = demand(panel, selection, HOLD if medium else 7)
+        market, detail = market_for(panel, wanted, tape, events)
         detail.update(sessions=len(selection["coverage"]), universe=len(panel[1]))
         coverage[year] = detail
         inputs[year] = panel[0], selection["plans"], market
@@ -185,7 +208,7 @@ def run(engine, folder, request):
         if prior["identity"] != identity:
             raise ValueError("wrong checkpoint identity")
         receipts = prior["receipts"]
-    for family, rule, stress in CASES:
+    for family, rule, stress in cases:
         key = "-".join((family, rule, stress))
         path = folder/(key+".json")
         if key in receipts:
