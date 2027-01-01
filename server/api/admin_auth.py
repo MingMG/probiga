@@ -37,6 +37,7 @@ OPERATOR_ROLE = "ADMIN"
 PUBLIC_API_PREFIXES = (
     "/api/auth",
     "/api/ai-bridge/worker",
+    "/api/command-center/worker",
     "/api/qmt-ingest",
     "/api/briefing-tools",
 )

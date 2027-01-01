@@ -1,0 +1,367 @@
+# -*- coding: utf-8 -*-
+"""Deterministic regression tests for ProBigA Panoramic Command Center."""
+from __future__ import annotations
+
+import sqlite3
+import time
+
+from fastapi.testclient import TestClient
+import pytest
+
+from server.api.main import app
+from server.command_center import aggregator, store
+from server.common.config import Settings, get_settings
+from tools.run_command_center_bridge import (
+    _verify_managed_write_worktree,
+    collect_cc_switch_usage,
+    parse_structured_reply,
+)
+
+
+@pytest.fixture()
+def cc_env(tmp_path, monkeypatch):
+    db_file = tmp_path / "command-center-test.sqlite3"
+    monkeypatch.setenv("PROBIGA_DEPLOYMENT_MODE", "development")
+    monkeypatch.setenv("PROBIGA_COMMAND_CENTER_DB", str(db_file))
+    monkeypatch.setenv("PROBIGA_AI_BRIDGE_TOKEN", "test-bridge-token-999")
+    monkeypatch.delenv("PROBIGA_ADMIN_TOKEN", raising=False)
+    monkeypatch.setenv("PROBIGA_ADMIN_AUTH_ENABLED", "false")
+    monkeypatch.setitem(Settings.model_config, "env_file", None)
+    get_settings.cache_clear()
+    aggregator.invalidate_overview_cache()
+    store.initialize(db_file)
+    yield db_file
+    get_settings.cache_clear()
+    aggregator.invalidate_overview_cache()
+
+
+def _mock_fast_probes(monkeypatch):
+    monkeypatch.setattr(aggregator, "_probe_linux_health", lambda: {
+        "ok": True, "deployment_mode": "production", "version_sha": "c473099d",
+        "version_match": True, "database_ok": True, "scheduler_active": True,
+        "scheduler_heartbeat_ready": True, "scheduler_heartbeat_age": 3.0,
+    })
+    monkeypatch.setattr(aggregator, "_probe_daily_delivery", lambda: {
+        "available": True, "trade_date": "2027-01-01", "status": "COMPLETE",
+        "stages": [{"label": "日线采集", "status": "COMPLETE", "detail": "5384/5384"}],
+    })
+    monkeypatch.setattr(aggregator, "_probe_qmt_bridge", lambda: {
+        "available": True, "status": "ok", "healthy": True, "stock_status": "ok",
+        "heartbeat_age_seconds": 4.0, "row_count": 5384, "model_instance_id": "mdl-test-1",
+        "automatic_real_order_submission": False, "real_order_authority": False,
+    })
+    monkeypatch.setattr(aggregator, "_probe_project_workflow", lambda: [])
+
+
+def test_multi_host_staleness_never_seen_and_online_biz_alert(cc_env, monkeypatch):
+    _mock_fast_probes(monkeypatch)
+    now = time.time()
+
+    # Newly registered host without heartbeat must remain NEVER_SEEN (not ONLINE!)
+    store.register_host_node(
+        cc_env, host_id="aliyun-extra-new", display_name="新登记节点", role="回测", platform="linux",
+    )
+    reg_host = next(h for h in store.list_hosts(cc_env, now=now) if h["host_id"] == "aliyun-extra-new")
+    assert reg_host["connection_state"] == "NEVER_SEEN"
+    assert reg_host["last_heartbeat_at"] is None
+
+    # Fresh Windows host with OK status
+    store.upsert_host_heartbeat(cc_env, {
+        "host_id": "windows-local",
+        "display_name": "我的电脑（Windows）",
+        "role": "QMT + 双AI",
+        "platform": "windows",
+        "biz_status": "OK",
+        "biz_summary": "5/5 正常",
+        "cpu_pct": 35.0,
+        "mem_pct": 62.0,
+        "disk_free_gb": 180.0,
+        "processes": [{"name": "QMT 客户端", "running": True, "detail": "在线"}],
+    }, now=now)
+    win = next(h for h in store.list_hosts(cc_env, now=now + 5) if h["host_id"] == "windows-local")
+    assert win["connection_state"] == "ONLINE"
+    assert win["biz_status"] == "OK"
+
+    # Lost >30s heartbeat -> STALE
+    win_stale = next(h for h in store.list_hosts(cc_env, now=now + 40) if h["host_id"] == "windows-local")
+    assert win_stale["connection_state"] == "STALE"
+    assert win_stale["biz_status"] == "ERROR"
+
+    # Online host with WARN biz_status -> host_biz_alert surfaces in overview actions
+    store.upsert_host_heartbeat(cc_env, {
+        "host_id": "aliyun-extra",
+        "display_name": "扩展算力机",
+        "role": "策略回测",
+        "platform": "linux",
+        "biz_status": "WARN",
+        "biz_summary": "回测进程 12 分钟无进展",
+    }, now=now)
+    ov = aggregator.build_overview(cc_env, bypass_cache=True)
+    assert any(a["kind"] == "host_biz_alert" and a["host_id"] == "aliyun-extra" for a in ov["actions"])
+    assert ov["automatic_real_order_submission"] is False
+    assert ov["real_order_authority"] is False
+
+
+def test_dual_ai_share_no_double_counting_and_unknown_total_preserved(cc_env):
+    sess = store.create_session(
+        cc_env,
+        title="量价策略样本外研究",
+        goal="筛选量价因子并防泄漏审计",
+        mode="both",
+        known_total=True,
+        checklist=[
+            {"title": "确定口径", "owner": "joint", "state": "DONE"},
+            {"title": "因子筛选", "owner": "gpt", "state": "DONE"},
+            {"title": "批量回测", "owner": "gpt", "state": "DONE"},
+            {"title": "回撤验证", "owner": "gpt", "state": "DONE"},
+            {"title": "未来函数审查", "owner": "gemini", "state": "DONE"},
+            {"title": "样本外复跑", "owner": "gpt", "state": "ACTIVE"},
+            {"title": "终审", "owner": "gemini", "state": "PENDING"},
+            {"title": "人工入池", "owner": "joint", "state": "PENDING"},
+        ],
+    )
+    m = sess["metrics"]
+    assert m["known_total"] is True
+    assert m["total_items"] == 8 and m["done_items"] == 5 and m["remaining_items"] == 3
+    ds = m["deliverable_share"]
+    assert (ds["gpt_done"], ds["gemini_done"], ds["joint_done"]) == (3, 1, 1)
+    assert ds["gpt_pct"] + ds["gemini_pct"] + ds["joint_pct"] == 100
+
+    # Open-ended exploration session -> adding one checklist note must NOT flip known_total to True!
+    explore = store.create_session(cc_env, title="延迟排障探索", goal="定位延迟环节", mode="both", known_total=False)
+    assert explore["metrics"]["known_total"] is False
+    updated = store.update_checklist(cc_env, session_id=explore["id"], action="add", title="核对源端时间戳", owner="gemini")
+    assert updated["metrics"]["known_total"] is False
+    assert updated["metrics"]["percentage_allowed"] is False
+
+
+def test_worktree_strict_locking_and_bridge_branch_guard(cc_env, tmp_path):
+    # P0-1: write_owner without worktree_path must be rejected
+    with pytest.raises(ValueError, match="requires an explicit dedicated worktree_path"):
+        store.create_session(cc_env, title="空路径写", goal="test", mode="gpt", write_owner="gpt", worktree_path=None)
+
+    wt_dir = tmp_path / "wt-ModuleA"
+    wt_dir.mkdir()
+    store.create_session(
+        cc_env, title="任务A", goal="修改模块A", mode="both", write_owner="gpt", worktree_path=str(wt_dir),
+    )
+    # Case-variant path must still trigger conflict!
+    with pytest.raises(ValueError, match="worktree write conflict"):
+        store.create_session(
+            cc_env, title="任务B", goal="大小写绕过", mode="both", write_owner="gemini",
+            worktree_path=str(wt_dir).upper(),
+        )
+    # Bridge refuses repo root, repo subdir, or non-codex branch for write mode
+    with pytest.raises(RuntimeError, match="不能是主仓库目录"):
+        _verify_managed_write_worktree(str(tmp_path), tmp_path)
+    with pytest.raises(RuntimeError, match="有效|codex/\\*"):
+        _verify_managed_write_worktree(str(wt_dir), tmp_path)
+
+    # Paused session must keep worktree lock (cannot start a second concurrent writer!)
+    s_first = store.list_sessions(cc_env)[0]
+    store.configure_auto_continue(cc_env, session_id=s_first["id"], enabled=False)
+    with pytest.raises(ValueError, match="worktree write conflict"):
+        store.create_session(
+            cc_env, title="任务C", goal="趁暂停抢写锁", mode="gpt", write_owner="gpt",
+            worktree_path=str(wt_dir),
+        )
+
+
+def test_lease_expiry_fail_closed_auto_continue_gates_and_manual_stop(cc_env):
+    now = time.time()
+    s1 = store.create_session(cc_env, title="研究任务", goal="策略因子", mode="both", now=now)
+
+    # Idempotent send to both creates 2 independent deliveries once
+    m1 = store.post_message(cc_env, session_id=s1["id"], content="开始", target="both", idempotency_key="idem-001", now=now)
+    m1_dup = store.post_message(cc_env, session_id=s1["id"], content="开始", target="both", idempotency_key="idem-001", now=now)
+    assert m1["id"] == m1_dup["id"] and len(m1["deliveries"]) == 2
+
+    # Claim gpt, move to RUNNING, then let lease expire -> stale complete rejected & RUNNING expires to FAILED (no duplicate claim!)
+    c_gpt = store.claim_next_delivery(cc_env, worker_id="w-1", providers=["gpt"], lease_seconds=60, now=now)
+    assert c_gpt is not None
+    assert store.update_delivery_progress(
+        cc_env, delivery_id=c_gpt["delivery_id"], worker_id="w-1", generation=c_gpt["generation"],
+        progress_text="执行中", lease_seconds=60, now=now + 5,
+    ) is True
+    # After lease expires at now + 100, stale worker complete MUST return None
+    assert store.complete_delivery(
+        cc_env, delivery_id=c_gpt["delivery_id"], worker_id="w-1", generation=c_gpt["generation"],
+        status="completed", reply_text="late reply", now=now + 100,
+    ) is None
+    # Another worker claiming after expiry sees FAILED (not re-queued!) so double execution cannot occur
+    assert store.claim_next_delivery(cc_env, worker_id="w-2", providers=["gpt"], lease_seconds=60, now=now + 101) is None
+
+    # Drain s1's gemini delivery before testing s2
+    c_s1_gem = store.claim_next_delivery(cc_env, worker_id="w-1", providers=["gemini"], lease_seconds=60, now=now)
+    assert c_s1_gem is not None and c_s1_gem["session_id"] == s1["id"]
+    store.complete_delivery(
+        cc_env, delivery_id=c_s1_gem["delivery_id"], worker_id="w-1", generation=c_s1_gem["generation"],
+        status="completed", reply_text="s1 gemini ok", now=now + 1,
+    )
+
+    # P1-2: Missing stop_reason must fail closed (never auto-continue when stop_reason is None!)
+    s2 = store.create_session(cc_env, title="自动续推门禁", goal="测试门禁", mode="both", now=now + 2)
+    store.configure_auto_continue(cc_env, session_id=s2["id"], enabled=True, max_rounds=3, budget_minutes=30, now=now + 2)
+    store.post_message(cc_env, session_id=s2["id"], content="双发任务", target="both", idempotency_key="idem-s2", now=now + 2)
+    cg = store.claim_next_delivery(cc_env, worker_id="w-1", providers=["gemini"], lease_seconds=120, now=now + 2)
+    assert cg is not None and cg["session_id"] == s2["id"]
+    store.complete_delivery(
+        cc_env, delivery_id=cg["delivery_id"], worker_id="w-1", generation=cg["generation"],
+        status="completed", reply_text="有建议但缺少安全标记",
+        next_action_suggestion="继续下一步", requires_decision=False, stop_reason=None, now=now + 3,
+    )
+    d2 = store.get_session_detail(cc_env, s2["id"])
+    assert d2["auto_continue"]["enabled"] is False
+    assert d2["status"] == "WAITING_USER"
+    # While session is WAITING_USER, queued GPT delivery must NOT be claimed!
+    assert store.claim_next_delivery(cc_env, worker_id="w-1", providers=["gpt"], lease_seconds=120, now=now + 2) is None
+
+    # Manual emergency stop cancels queued auto-continue deliveries AND late completion must not unpause!
+    s3 = store.create_session(cc_env, title="急停测试", goal="急停", mode="gpt", now=now)
+    store.configure_auto_continue(cc_env, session_id=s3["id"], enabled=True, max_rounds=3, budget_minutes=30, now=now)
+    store.post_message(cc_env, session_id=s3["id"], content="第1轮", target="gpt", idempotency_key="idem-s3", now=now)
+    c3 = store.claim_next_delivery(cc_env, worker_id="w-1", providers=["gpt"], lease_seconds=120, now=now)
+    res3 = store.complete_delivery(
+        cc_env, delivery_id=c3["delivery_id"], worker_id="w-1", generation=c3["generation"],
+        status="completed", reply_text="第1轮完成",
+        next_action_suggestion="第2轮建议", requires_decision=False, stop_reason="continue_safe", now=now + 1,
+    )
+    # Manual continue using same deterministic key as auto-continue must deduplicate (zero duplicate!)
+    dup_manual = store.post_message(
+        cc_env, session_id=s3["id"], content="第2轮建议", target="gpt",
+        is_continue_suggestion=True, idempotency_key=f"cont-{res3['reply_message_id']}-gpt", now=now + 1.5,
+    )
+    d3_mid = store.get_session_detail(cc_env, s3["id"])
+    assert sum(1 for m in d3_mid["messages"] if m["content"] == "第2轮建议") == 1
+    assert dup_manual["content"] == "第2轮建议"
+
+    store.configure_auto_continue(cc_env, session_id=s3["id"], enabled=False, now=now + 2)
+    assert store.claim_next_delivery(cc_env, worker_id="w-1", providers=["gpt"], lease_seconds=120, now=now + 3) is None
+
+    # Late completion on an already PAUSED session keeps status PAUSED
+    s4 = store.create_session(cc_env, title="迟到回执测试", goal="pause guard", mode="gpt", now=now)
+    store.post_message(cc_env, session_id=s4["id"], content="跑一轮", target="gpt", idempotency_key="idem-s4", now=now)
+    c4 = store.claim_next_delivery(cc_env, worker_id="w-1", providers=["gpt"], lease_seconds=120, now=now)
+    store.configure_auto_continue(cc_env, session_id=s4["id"], enabled=False, now=now + 1)
+    store.complete_delivery(
+        cc_env, delivery_id=c4["delivery_id"], worker_id="w-1", generation=c4["generation"],
+        status="completed", reply_text="迟到回复", next_action_suggestion="别唤醒", stop_reason="continue_safe", now=now + 2,
+    )
+    assert store.get_session_detail(cc_env, s4["id"])["status"] == "PAUSED"
+
+
+def test_real_upstream_contracts_xss_sanitization_and_auth(cc_env, monkeypatch):
+    # Test real health_qmt_bridge error shape -> overall MUST be ERROR (never OK!)
+    qmt_err = aggregator._build_qmt_summary(
+        True,
+        {"available": True, "status": "error", "stock_status": "error", "status_reason": "DB timeout",
+         "automatic_real_order_submission": False, "real_order_authority": False},
+        None,
+    )
+    assert qmt_err["overall"] == "ERROR"
+
+    # Test real daily_delivery_control shape with FAILED attempt -> has_issue MUST be True
+    pipes = aggregator._build_pipelines(
+        True,
+        {
+            "available": True, "trade_date": "2027-01-01", "status": "FAILED",
+            "stages": [{"label": "minute_ingest", "status": "FAILED", "detail": "missing_3_shards"}],
+        },
+        [],
+        [],
+    )
+    assert pipes[0]["has_issue"] is True
+    assert pipes[0]["nodes"][0]["state"] == "warn"
+
+    # Overflow timestamp (including 401-digit huge int!) rejected with ValueError instead of OverflowError
+    with pytest.raises(ValueError, match="timestamp out of valid range"):
+        store.upsert_usage_snapshot(cc_env, source_key="bad-ts", snapshot={"collected_at": 10**401})
+    assert store.iso_ts(1e18) is None
+
+    # TIMEOUT / STOPPED shards must surface as warn (never masked by sibling SUCCESS)
+    pipes_timeout = aggregator._build_pipelines(
+        True,
+        {
+            "available": True, "trade_date": "2027-01-01", "status": "RUNNING",
+            "stages": [{"label": "minute_ingest", "status": "TIMEOUT", "detail": "1/2 分片异常：TIMEOUT"}],
+        },
+        [],
+        [],
+    )
+    assert pipes_timeout[0]["has_issue"] is True
+    assert pipes_timeout[0]["nodes"][0]["state"] == "warn"
+
+    # Test XSS payload in usage snapshot numeric fields is rejected/nullified at store boundary
+    store.upsert_usage_snapshot(
+        cc_env,
+        source_key="windows-local",
+        snapshot={
+            "summary": {"avg_cache_hit_pct": "<img src=x onerror=alert(1)>", "total_requests": "100"},
+            "models": [{"model": "m1", "cache_hit_pct": "<svg/onload=1>", "requests": 5, "tokens": 1000}],
+        },
+    )
+    snap = store.get_usage_snapshot(cc_env)
+    assert snap["summary"]["avg_cache_hit_pct"] is None
+    assert snap["models"][0]["cache_hit_pct"] is None
+
+    # Auth boundary & secret redaction via FastAPI
+    _mock_fast_probes(monkeypatch)
+    monkeypatch.setattr(aggregator, "_probe_daily_delivery", lambda: (_ for _ in ()).throw(RuntimeError("db_slow")))
+    monkeypatch.setenv("PROBIGA_ADMIN_AUTH_ENABLED", "true")
+    monkeypatch.setenv("PROBIGA_ADMIN_TOKEN", "operator-secret-abc")
+    get_settings.cache_clear()
+
+    client = TestClient(app)
+    assert client.get("/api/command-center/overview").status_code == 401
+    assert client.post("/api/command-center/worker/heartbeat", json={
+        "host_id": "windows-local", "display_name": "PC", "role": "QMT", "platform": "windows",
+    }).status_code == 401
+
+    ok_hb = client.post(
+        "/api/command-center/worker/heartbeat",
+        json={
+            "host_id": "windows-local", "display_name": "我的电脑", "role": "QMT",
+            "platform": "windows", "biz_status": "OK",
+            "biz_summary": "token=sk-1234567890abcdef1234567890",
+        },
+        headers={"X-ProBigA-AI-Bridge-Token": "test-bridge-token-999"},
+    )
+    assert ok_hb.status_code == 200
+
+    op_headers = {"X-ProBigA-Admin-Token": "operator-secret-abc"}
+    ov_resp = client.get("/api/command-center/overview", headers=op_headers)
+    assert ov_resp.status_code == 200
+    assert "sk-1234567890abcdef" not in ov_resp.text
+    assert "[REDACTED]" in ov_resp.text
+
+
+def test_cc_switch_ro_collector_and_meta_parser(tmp_path):
+    db = tmp_path / "cc-switch.db"
+    con = sqlite3.connect(str(db))
+    con.execute("""
+        CREATE TABLE proxy_request_logs (
+            request_id TEXT, app_type TEXT, model TEXT, request_model TEXT,
+            input_tokens INT, output_tokens INT, cache_read_tokens INT, cache_creation_tokens INT,
+            total_cost_usd REAL, first_token_ms REAL, duration_ms REAL, status_code INT, created_at REAL
+        )
+    """)
+    now = time.time()
+    con.execute(
+        "INSERT INTO proxy_request_logs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        ("r1", "gemini", "gemini-4-neon", "gemini-4-neon", 1000, 500, 9000, 0, 1.25, 2500.0, 5000.0, 200, now),
+    )
+    con.commit()
+    con.close()
+
+    daily, models, meta = collect_cc_switch_usage(db)
+    assert meta["ok"] is True and daily[0]["gemini"] == 10500
+    assert models[0]["cache_hit_pct"] == 90.0 and models[0]["avg_ttft_sec"] == 2.5
+
+    raw = (
+        "已完成因子 IC 检验。\n\n"
+        "```probiga-cc-meta\n"
+        '{"next_action_suggestion": "继续跑样本外分层回测", "requires_decision": false, "stop_reason": "continue_safe"}\n'
+        "```"
+    )
+    clean, sug, dec, sr = parse_structured_reply(raw)
+    assert clean == "已完成因子 IC 检验。" and sug == "继续跑样本外分层回测" and dec is False and sr == "continue_safe"

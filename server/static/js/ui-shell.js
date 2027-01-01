@@ -12,7 +12,8 @@
     };
 
     var PINNED_ITEMS = [
-        { id: 'my-cockpit', label: '🎯 我的实战交易台', badge: '主控' },
+        { id: 'command-center', label: '🧭 全景指挥中心', badge: '总控' },
+        { id: 'my-cockpit', label: '🎯 我的实战交易台', badge: '交易' },
         { id: 'workbench', label: 'A股大看板', badge: '大盘' },
         { id: 'intraday-flow', label: '盘中资金轮动', badge: '资金' },
         { id: 'strategy-today', label: '票池', badge: '选股' },
@@ -21,7 +22,7 @@
     ];
     var MORE_WS_STORAGE_KEY = 'probiga_ui_more_ws_open_v1';
     var PINNED_IDS = {
-        'my-cockpit': true, workbench: true, 'intraday-flow': true,
+        'command-center': true, 'my-cockpit': true, workbench: true, 'intraday-flow': true,
         'strategy-today': true, portfolio: true, 'strategy-center': true
     };
 
@@ -151,6 +152,7 @@
             label: '系统运维',
             icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>',
             items: [
+                { id: 'command-center', label: '🧭 全景指挥中心', keywords: '全景 指挥中心 双AI Gemini GPT 阿里云 电脑 流程 续推 用量 缓存' },
                 { id: 'scheduler', label: '调度管理', keywords: '调度 定时任务 cron' },
                 { id: 'quant-workbench', label: '量化工作台', keywords: '量化 能力 证据' },
                 {
