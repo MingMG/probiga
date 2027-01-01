@@ -851,3 +851,10 @@ def test_parallel_session_claims_and_cancel_queued_delivery(cc_env):
     assert merged_snap["sessions"][0]["attached_running"] is True
     assert "backtest.py" in merged_snap["sessions"][0]["attached_progress"]
     assert merged_snap["sessions"][0]["last_reply"] == "新结论"
+
+    # Inline Chinese comma next-step paragraph extraction (no numbered list) must not fall back to generic text
+    from tools.run_command_center_bridge import _extract_next_step_from_reply
+    inline_sug = _extract_next_step_from_reply(
+        "本轮结论。\n\n下一步最有价值的方向，是研究如何保留强势股的盈利空间，同时限制预警解除后的仓位放大。\n\n本轮完整成果"
+    )
+    assert "保留强势股的盈利空间" in inline_sug and "限制预警解除后的仓位放大" in inline_sug
