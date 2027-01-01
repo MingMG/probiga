@@ -1,21 +1,28 @@
 """Fixed-reservation A-share research ledger. Prices are in fen and money is settled in fen."""
 from __future__ import annotations
 
+import hashlib
+import json
 from collections import Counter
 from decimal import Decimal, ROUND_HALF_UP
 
 import numpy as np
 
 from server.common.research_execution_math import _execution_fee, can_buy
+from server.engine.medium_horizon import HOLD, METHODS
 from server.engine.causal_replay import ACCOUNT, daily_limits, entry_quantity, fill_reason
 
 AUCTION = ("OPEN", "OPEN_RISK")
+SHORT_STRESS = ("PRIMARY", "EARLY", "DELAY", "COST", "TOUCH")
 RULES = ("BASE", "LATE", "RISK", "TRAIL", "JOINT")
 SCENARIOS = {"PRIMARY": (50, 0, False), "EARLY": (50, -1, False), "DELAY": (50, 1, False),
-             "COST": (70, 0, False), "TOUCH": (50, 0, True)}
+             "COST": (70, 0, False), "TOUCH": (50, 0, True),
+             "HIGHCOST": (75, 0, False), "WEIGHTED": (50, 0, False)}
 GRID = tuple("%02d%02d" % divmod(i, 60) for i in (*range(570, 691), *range(781, 901)))
 # Company notices. Do not use a subsequent risk warning to veto the previous day's plan.
-HALTS = {("300561", "2025-04-23"): "SZSE:823be058-a353-44dc-80e1-b1896a9ccb64",
+HALTS = {("600301", "2026-09-14"): "CNINFO:1225564724",
+         ("600301", "2026-09-15"): "CNINFO:1225564724",
+         ("300561", "2025-04-23"): "SZSE:823be058-a353-44dc-80e1-b1896a9ccb64",
          ("002693", "2025-04-29"): "CNINFO:1223384524"}
 HALTS.update({("601969", "2026-" + d): "CNINFO:1224954261/1224972609"
               for d in ("01-29", "01-30", "02-02", "02-03", "02-04", "02-05", "02-06")})
@@ -44,6 +51,14 @@ def window(frame, start, buy):
     return adverse, int(values[2:5, 4].sum())
 
 
+def weighted_close(frame, pos, buy):
+    """Diagnostic with bar closes, not tick VWAP. Keep the same limit and liquidity guards."""
+    block = frame[pos+5:pos+10]
+    value = int(block[:, 3] @ block[:, 4])
+    shares = int(block[:, 4].sum())
+    return (value + (shares-1 if buy else 0)) // shares
+
+
 def _reject(side, price, volume, qty, row, auction):
     reason = fill_reason(side, price/100, volume, qty, row)
     # Auction is a separate price-only experiment. Never assert volume or fill evidence.
@@ -54,16 +69,20 @@ def order(pick, sessions, market, rule, scenario):
     """One reserved seat. No other trade can fund it or change its exit."""
     bps, offset, touch = SCENARIOS[scenario]
     auction = rule in AUCTION
-    morning, afternoon = 25+offset, 220+offset
-    obs = afternoon if rule in ("LATE", "JOINT") else morning
+    medium = rule in METHODS
+    horizon, maturity = (HOLD, 10) if medium else (7, 5)
+    morning, afternoon = (55 if medium else 25)+offset, 220+offset
+    obs = afternoon if rule in ("LATE", "JOINT", "CLOSE") else morning
     code, i = pick["code"], pick["index"]
     day = sessions[i]
     if not can_buy(code) or day != pick["date"] or not pick["signal_date"] < day or pick["published"] >= day:
         raise ValueError("not a dated tradable leader")
     account = dict(ACCOUNT, default_slippage_rate=bps / 10000)
-    budget = pick["risk"] if rule in ("RISK", "JOINT", "OPEN_RISK") else 10000
+    budget = 7500 if medium else 10000
+    if rule in ("RISK", "JOINT", "OPEN_RISK", "SIZED", "CLOSE"):
+        budget = pick["risk"]
     log = dict(id=day + "/" + code, code=code, industry=pick["industry"], family=pick["family"],
-               signal=pick["signal_date"], decision=day+" "+GRID[obs], expiry=sessions[i+6], budget=budget)
+               signal=pick["signal_date"], decision=day+" "+GRID[obs], expiry=sessions[i+horizon-1], budget=budget)
 
     if auction:
         log.update(price_asof=pick["signal_date"]+" CLOSE", decision=day+" 0915")
@@ -71,6 +90,11 @@ def order(pick, sessions, market, rule, scenario):
     def finish(reason, **kwargs):
         return dict(log, status=reason, **kwargs)
 
+    if "confirmed_pair" in pick:
+        prior, current = pick["confirmed_pair"]
+        log.update(eps_pair=[prior, current], fiscal_period=pick["revision"]["period"])
+        if prior < .10 or current < prior*1.1 - 1e-10:
+            return finish("INSUFFICIENT_REVISION")
     row = market.get((code, day))
     if not row:
         return finish("MISSING", date=day)
@@ -79,8 +103,11 @@ def order(pick, sessions, market, rule, scenario):
     if row["excluded"]:
         return finish("RESTRICTED")
     # Implementation notice must already be public. No hindsight screen for later actions.
-    for session in sessions[i:i+7]:
+    upcoming = []
+    for session in sessions[i:i+horizon]:
         notice = market.get((code, session), {}).get("distribution")
+        if notice:
+            upcoming.append((session, notice))
         if notice and notice < day:
             return finish("ANNOUNCED_ACTION", public_date=notice, ex_date=session)
     if abs(row["pre_close"] - pick["reference"]) > .005:
@@ -102,6 +129,8 @@ def order(pick, sessions, market, rule, scenario):
     qty = entry_quantity(code, day, cap/100, budget, account)
     if not qty:
         return finish("NO_LOT")
+    if not auction and GRID[obs] in row.get("excluded_windows", ()):
+        return finish("MISSING", date=day, detail="UNVERIFIED_WINDOW")
     buy, volume = (fen(row["open"]), None) if auction else window(frame, pos+5, True)
     log.update(qty=qty, cap=cap, buy_volume=volume, buy_high=buy, buy_window="OPEN" if auction else GRID[obs+4])
     if auction and buy >= cap:
@@ -114,6 +143,8 @@ def order(pick, sessions, market, rule, scenario):
         if not touch or not log["straddled"]:
             return finish("ABOVE_CAP")
         buy = cap
+    if scenario == "WEIGHTED":
+        buy = weighted_close(frame, pos, True)
     fee = fen(_execution_fee(buy*qty/100, account=account, sell=False))
     debit = buy*qty + fee
     if debit > budget*100:
@@ -123,13 +154,13 @@ def order(pick, sessions, market, rule, scenario):
     mark = row["close"]
     pending = None
     marked_on = day
-    for age in range(1, 7):
+    for age in range(1, horizon):
         date = sessions[i+age]
         row = market.get((code, date))
         if not row:
             return finish("MISSING", date=date)
         if row.get("notice"):
-            if age == 5 and pending is None:
+            if age == maturity and pending is None:
                 pending = "TIME"
                 log.update(exit_decision=marked_on+" CLOSE" if auction else date+" "+GRID[afternoon],
                            trigger=None, reason=pending)
@@ -147,18 +178,25 @@ def order(pick, sessions, market, rule, scenario):
                 if not auction and GRID[check] in row.get("excluded_decisions", ()):
                     return finish("MISSING", date=date, detail="UNVERIFIED_OBSERVATION")
                 price = fen(mark) if auction else int(frame[at,3])
-                if price*100 <= 96*buy:
+                if medium and any(public < date < ex for ex, public in upcoming):
+                    pending = "ACTION"
+                elif price*100 <= (94 if medium else 96)*buy:
                     pending = "STOP"
-                elif rule in ("TRAIL", "JOINT"):
-                    if peak*100 >= 107*buy and (peak-price)*100 >= 3*buy:
+                elif rule == "FLOOR" and price < fen(pick["floor"]):
+                    pending = "STRUCTURE"
+                elif rule in ("TRAIL", "JOINT", "RUN", "SIZED", "CLOSE"):
+                    threshold, distance = (112, 5) if medium else (107, 3)
+                    if peak*100 >= threshold*buy and (peak-price)*100 >= distance*buy:
                         pending = "TRAIL"
-                elif price*100 >= 107*buy:
+                elif not medium and price*100 >= 107*buy:
                     pending = "TARGET"
-                if pending is None and age >= 5 and (auction or check == afternoon):
+                if pending is None and age >= maturity and (auction or check == afternoon):
                     pending = "TIME"
                 if pending is None:
                     continue
                 log.update(exit_decision=marked_on+" CLOSE" if auction else date+" "+GRID[check], trigger=price, reason=pending)
+            if not auction and GRID[check] in row.get("excluded_windows", ()):
+                return finish("MISSING", date=date, detail="UNVERIFIED_WINDOW")
             sell, volume = (fen(row["open"]), None) if auction else window(frame, at+5, False)
             start = "OPEN" if auction else GRID[check+4]
             reason = _reject("SELL", sell, volume, qty, row, auction)
@@ -167,6 +205,8 @@ def order(pick, sessions, market, rule, scenario):
                     return finish("MISSING", date=date, detail=reason)
                 log["blocked"].append([date, start, reason])
                 continue
+            if scenario == "WEIGHTED":
+                sell = weighted_close(frame, at, False)
             fee_out = fen(_execution_fee(sell*qty/100, account=account, sell=True))
             return finish("FILLED", exit=date+" "+("OPEN" if auction else GRID[check+10]), sell=sell, fee_out=fee_out,
                           sell_window=start, sell_volume=volume, net=qty*sell-fee_out-debit)
@@ -283,10 +323,13 @@ def evaluate(picks, sessions, market, rule, scenario, year):
                            rejected=dict(Counter(t["status"] for t in segment if t["status"] != "FILLED")),
                            original=verified, removed=sorted(removals[h]), removed_gain=gain, static=static))
     books["raw"] = book(original, days, market, auction)
+    regenerated_hashes = {}
     for label, omit in zip(("H1", "H2", "both"), (*removals, removals[0] | removals[1])):
         regenerated = replay(omit)
         if regenerated != [t for t in original if t["id"] not in omit]:
             raise ValueError("replacement or changed order")
+        regenerated_hashes[label] = hashlib.sha256(
+            json.dumps(regenerated, sort_keys=True, allow_nan=False).encode()).hexdigest()
         books[label] = book(regenerated, days, market, auction)
         if label != "both":
             h = int(label == "H2")
@@ -300,4 +343,5 @@ def evaluate(picks, sessions, market, rule, scenario, year):
     passed = (all(r and r["passed"] for r in risks.values()) and
               all(h["rerun"] and h["rerun"]["pnl"] > 0 and h["rerun"]["passed"] and
                   h["original"]["passed"] for h in halves))
-    return dict(halves=halves, annual=risks, passed=passed, orders=original), books
+    return dict(halves=halves, annual=risks, passed=passed, orders=original,
+                rerun_hashes=regenerated_hashes), books
