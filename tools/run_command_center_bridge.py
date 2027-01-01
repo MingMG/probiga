@@ -170,6 +170,19 @@ def collect_whitelisted_processes() -> list[dict[str, Any]]:
     def _has(*needles: str) -> bool:
         return any(any(n in name for n in needles) for name in names)
 
+    has_bigqmt = _has("xtitclient")
+    has_miniqmt = _has("xtminiqmt")
+    has_any_qmt = has_bigqmt or has_miniqmt or _has("qmt")
+    if has_bigqmt and has_miniqmt:
+        qmt_detail = "大 QMT (XtItClient) + 极简 MiniQMT 均在线"
+    elif has_bigqmt:
+        qmt_detail = "大 QMT (XtItClient.exe) 进程在线"
+    elif has_miniqmt:
+        qmt_detail = "极简 MiniQMT (XtMiniQmt.exe) 进程在线"
+    elif has_any_qmt:
+        qmt_detail = "QMT 进程在线"
+    else:
+        qmt_detail = "未检测到客户端进程"
     cc_db = Path.home() / ".cc-switch" / "cc-switch.db"
     return [
         {
@@ -179,8 +192,8 @@ def collect_whitelisted_processes() -> list[dict[str, Any]]:
         },
         {
             "name": "QMT 客户端",
-            "running": _has("xtitclient", "xtminiqmt", "qmt"),
-            "detail": "进程在线" if _has("xtitclient", "xtminiqmt", "qmt") else "未检测到客户端进程",
+            "running": has_any_qmt,
+            "detail": qmt_detail,
         },
         {
             "name": "Antigravity (Gemini)",
