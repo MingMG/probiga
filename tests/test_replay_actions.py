@@ -12,8 +12,9 @@ from server.engine import replay_actions as actions
 from server.engine.causal_replay import cash_dividend
 
 
-def _rows(code="002823"):
-    event, proof = next((k,v) for k,v in actions._PAYMENTS.items() if v.code == code)
+def _rows(code="002823", article=None):
+    event, proof = next((k,v) for k,v in actions._PAYMENTS.items()
+                        if v.code == code and (article is None or v.article == article))
     plan = "10派" + str(Decimal(proof.gross)*10) + "元"
     payload = dict(SECURITY_CODE=code, SECUCODE=code+(".SH" if code.startswith("6") else ".SZ"),
                    REPORT_DATE=proof.period, NOTICE_DATE=proof.record_date, EQUITY_RECORD_DATE=proof.record_date,
@@ -97,10 +98,24 @@ def test_changed_payload_never_creates_cash_even_if_hash_valid(field, value):
     ("002142", "2026-11-04", "2026-11-05", "AN202610291831173654", 33.88, 33.48, .40, .40),
     ("601328", "2026-12-10", "2026-12-11", "AN202612061832423474", 8.74, 8.57, .168, .168),
     ("601658", "2026-12-10", "2026-12-11", "AN202612031832346201", 5.74, 5.61, .133, .133),
+    ("600177", "2026-03-26", "2026-03-27", "AN202603201820672386", 7.78, 7.70, 0.08, 0.0779),
+    ("600398", "2026-05-08", "2026-05-11", "AN202604291821765172", 6.61, 6.20, 0.41, 0.41),
+    ("600845", "2026-05-14", "2026-05-15", "AN202605071822035375", 23.72, 23.49, 0.23, 0.23),
+    ("300739", "2026-06-05", "2026-06-08", "AN202606011823132817", 29.46, 29.39, 0.07, 0.07),
+    ("601166", "2026-06-11", "2026-06-12", "AN202606071823340949", 18.79, 18.29, 0.501, 0.501),
+    ("601916", "2026-06-25", "2026-06-26", "AN202606181823669690", 2.99, 2.86, 0.131, 0.131),
+    ("601108", "2026-07-03", "2026-07-06", "AN202606261824982614", 9.12, 9.07, 0.05, 0.05),
+    ("000750", "2026-07-09", "2026-07-10", "AN202607031826704941", 3.77, 3.74, 0.03, 0.03),
+    ("601156", "2026-07-15", "2026-07-16", "AN202607071826774102", 16.51, 15.83, 0.677, 0.677),
+    ("601186", "2026-07-27", "2026-07-28", "AN202607191827109091", 6.49, 6.19, 0.30, 0.30),
+    ("601555", "2026-08-06", "2026-08-07", "AN202607311827531090", 8.22, 8.00, 0.22, 0.22),
+    ("600177", "2026-09-17", "2026-09-18", "AN202609111829275880", 8.30, 8.10, 0.20, 0.20),
+    ("600312", "2026-10-14", "2026-10-15", "AN202610081830212364", 20.13, 19.89, 0.242, 0.242),
+    ("601128", "2026-11-12", "2026-11-13", "AN202611081831532375", 6.41, 6.28, 0.13, 0.13),
 ])
 def test_frozen_ex_date_close_gap_matches_issuer_cash(code, record, day, article, close, reference,
                                                       gross, adjustment):
-    row, notice, proof = _rows(code)
+    row, notice, proof = _rows(code, article)
     notice.update(art_code=article, title=proof.title or notice["title"])
     event, = actions.load_actions(_mock([row], [notice]), day, day)
     assert event["record_date"] == record
