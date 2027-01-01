@@ -50,7 +50,7 @@
     var MARKET_CLOCK_REFRESHED_AT = 0;
     var DATE_INDEPENDENT_TABS = {
         'stock-list': true, 'portfolio': true, 'news': true, 'notice': true,
-        'datasource': true, 'scheduler': true, 'engineering-acceptance': true,
+        'datasource': true, 'scheduler': true, 'engineering-acceptance': true, 'command-center': true,
         'ai-stock': true, 'ai-general': true, 'sim-trade': true
     };
     function stopBackgroundTabTimers(nextTab) {
@@ -72,6 +72,7 @@
         if (previousTab === 'market-context' && ACTIVE_TAB !== 'market-context' && window.MarketWorkbench) window.MarketWorkbench.stop();
         if (previousTab === 'trading-day' && ACTIVE_TAB !== 'trading-day' && window.TradingDayDesk) window.TradingDayDesk.stop();
         if (previousTab === 'qmt-strategy-results' && ACTIVE_TAB !== 'qmt-strategy-results' && window.QmtStrategyResults) window.QmtStrategyResults.stop();
+        if (previousTab === 'command-center' && ACTIVE_TAB !== 'command-center' && window.ProBigACommandCenter) window.ProBigACommandCenter.stop();
         if (previousTab === 'broad-etf-flow' && ACTIVE_TAB !== 'broad-etf-flow' && typeof window.stopBroadEtfFlow === 'function') {
             window.stopBroadEtfFlow();
         }
@@ -8071,6 +8072,12 @@
                 status:setStatus
             });
         },
+        'command-center': function (d, c) {
+            return window.ProBigACommandCenter.load(c, {
+                isActive:function(){return activeTabId() === 'command-center';},
+                status:setStatus
+            });
+        },
         'trading-day': function (d, c) {
             return window.TradingDayDesk.load(d, c, {
                 request:fetchRawJsonWithTimeout,
@@ -9730,6 +9737,7 @@
         {id:'ops', group:'调度、权限与部署', items:[
             {id:'scheduler', icon:'⚙️', label:'调度管理'},
             {id:'quant-workbench', icon:'🧪', label:'量化工作台'},
+            {id:'command-center', icon:'🧭', label:'全景指挥中心'},
             {id:'engineering-acceptance', icon:'✓', label:'工程验收'}
         ]}
     ];
