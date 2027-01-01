@@ -64,6 +64,9 @@ _SMOOTH_POLICIES = _PULLBACK_POLICIES | _SMOOTH_NAMES
 _COHORT_POLICIES = _SMOOTH_POLICIES | {
     "NC_" + family + variant for family in ("COIL", "WASH", "RS", "BREAK")
     for variant in ("", "_PAIR", "_TRAIL", "_HALF", "_GAP")}
+_BUDGET_POLICIES = _COHORT_POLICIES | {
+    "FB_" + family + variant for family in ("DRIFT", "FLOW", "RETEST", "ROTATE")
+    for variant in ("", "_FAST", "_SHORT", "_SMALL", "_TRAIL", "_CONFIRM", "_FLOAT")}
 COSTS = (25, 50, 100)
 CHECKS = ("causality", "cash", "positions", "coverage", "out_of_sample")
 GEMINI = "Gemini Neon (Medium)"
@@ -94,6 +97,13 @@ SM_RANGE改按20日收价净变化除以20日真实波幅之和排序。SM_DD优
 其余保留平滑排序。SM_FIRST只看第1名。SM_LOW要求开盘低于昨收。SM_CONFIRM须09:31有量且分钟收价高于开盘和昨收，最早09:32模拟成交。SM_SPACE发出合格信号后5个交易日不发信号，不看成交或跳单。
 SM_UNCAP取消固定止盈。SM_LONG持有期限10个交易日。SM_WEAK买入日收盘低于买价则次日排队卖出。SM_TRAIL改用跟踪止盈，峰值达买价上方3%后从峰值回落2.5%触发。禁止按触发当分钟回填卖价。
 SM_15权重上限15%。SM_TILT在市场宽度介于三分之一和三分之二之间时将权重降为原来的三分之一。SM_BRAKE已结算净亏后预算减半，连续两亏及以上降至四分之一，盈利后恢复。"""
+BUDGET_RULES = """
+两轮重点核查 FB_DRIFT、FB_FLOW、FB_RETEST、FB_ROTATE 的各七个版本，主档100bps即单边0.50%，另计费用。
+四族依次观察低波动缓涨、近10日涨跌日成交额中上涨日占比、突破后缩量回踩、行业内站上20日均线的比例改善。FB_FLOW只用量价，不能推断主力身份或资金净流入。
+每组单仓，按昨收信息锁定唯一首名，锁定后冷却9个交易日，不因未成交、提前卖出或跳单递补。基础每单固定预算10000元，持8日，止损4%、止盈10%。
+_FAST改持4日并冷却4日，_SHORT改持4日仍冷却9日，_SMALL改定额6500元。_TRAIL取消固定止盈，涨7%后回撤2.5%触发。
+_CONFIRM须09:31分钟有量且收价高于开盘和昨收，最早09:32模拟成交。_FLOAT按净值20%浮动，不做回撤调节，仅作对照。
+核对定额组两半静扣与跳六单重算、回撤和盈利集中度。其余成交不变时跳单后净损益应等于原净损益减去所删净盈利。H2期初权益会变，应对比金额，不能要求收益率相同。仅凭汇总无法证明无替补、预算或股数未变。"""
 FIELDS = {
     "reply": {"type": "string", "enum": ["BLIND", "SUPPORTED", "REFUTED", "UNRESOLVED"]},
     "strategy": {"type": "string", "enum": list(STUDY_NAMES)},
@@ -148,9 +158,10 @@ def _freeze(data):
         recorded = data.get("policies")
         if not isinstance(recorded, dict) or recorded.keys() not in (
                 _ARCHIVED_POLICIES, _SINGLE_WINNER_POLICIES, _THREE_WINNER_POLICIES,
-                _HALF_WINNER_POLICIES, _BREADTH_POLICIES, _PULLBACK_POLICIES, _SMOOTH_POLICIES, _COHORT_POLICIES):
+                _HALF_WINNER_POLICIES, _BREADTH_POLICIES, _PULLBACK_POLICIES, _SMOOTH_POLICIES,
+                _COHORT_POLICIES, _BUDGET_POLICIES):
             raise ValueError("unknown policy roster")
-        if recorded.keys() in (_SMOOTH_POLICIES, _COHORT_POLICIES):
+        if recorded.keys() in (_SMOOTH_POLICIES, _COHORT_POLICIES, _BUDGET_POLICIES):
             current = policies()
             if _research_json(recorded) != _research_json({k: current[k] for k in recorded}):
                 raise ValueError("research policy snapshot mismatch")
@@ -552,8 +563,10 @@ def review(source: Path, out: Path, timeout: int = 120):
 各族原名为单只，_PAIR 每次最多两只，_HALF 单票上限10%，_TRAIL 涨4%后回撤2.5%，_GAP 只接受高开0.5%到2.5%。
 每批事前固定，行业已知且不同，20日收益相关不超过0.6。信号后锁五个交易日，提前离场不解锁。通常止损4%、止盈7%、五日到期，单票预算上限15%。
 逐组检查两半静扣、跳六单重算和回撤。检查利润集中与重算变化，无法仅从汇总断言无替补。跨年代理不等于分钟样本外。"""
-            if data["request"].get("industry_digest"):
-                rules += "扩展选股按中上协行业大类整期公告次日可用建模，实际历史接收时间未知。"
+        elif data["policies"].keys() == _BUDGET_POLICIES:
+            rules += BUDGET_RULES
+        if data["policies"].keys() in (_COHORT_POLICIES, _BUDGET_POLICIES) and data["request"].get("industry_digest"):
+            rules += "扩展选股按中上协行业大类整期公告次日可用建模，实际历史接收时间未知。"
     return _review_rounds(raw, out, timeout, evidence, public, rules)
 
 

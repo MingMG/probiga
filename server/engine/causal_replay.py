@@ -244,7 +244,7 @@ class _Book:
                 self.orders.append(order)
                 if code in taken:
                     order["reason"] = "DUPLICATE_POSITION"
-                elif len(taken) >= (1 if self.confirm_open else 2):
+                elif len(taken) >= (1 if self.confirm_open or (self.policy or {}).get("single_slot") else 2):
                     order["reason"] = "SLOTS_FULL"
                 elif taken and (not sector or None in sectors):
                     order["reason"] = "UNKNOWN_INDUSTRY_SINGLE_POSITION"
@@ -270,7 +270,10 @@ class _Book:
                         if weight <= 0:
                             order["reason"] = "DRAWDOWN_PAUSE"
                             continue
-                    budget = round(min(self.equity * weight, available), 2)
+                    budget = (self.policy or {}).get("fixed_budget", round(min(self.equity * weight, available), 2))
+                    if budget > available:
+                        order["reason"] = "LOT_OR_CASH"
+                        continue
                     if brake:
                         order["loss_brake"] = dict(prior_losses=losses, factor=factor, base_budget=budget,
                                                    prior_peak=self.prior_peak)
@@ -712,7 +715,7 @@ def audit_book(report):
     This checks ledger timing, not the upstream availability of signal features.
     Unfilled and pending instructions never transfer shares or cash.
     """
-    from server.engine.selection_study import CONFIRM_OPEN
+    from server.engine.selection_study import CONFIRM_OPEN, SINGLE_SLOT
     failed = {"cash": False, "positions": False, "causality": False}
     try:
         if report["equity"] is None or not report["equity_curve"]:
@@ -733,6 +736,9 @@ def audit_book(report):
             timing &= day in days and hhmm in (opening_time, *_GRID)
             if side == "BUY":
                 timing &= (o.get("signal_date") or "") < day
+                fixed = SINGLE_SLOT.get(o["weapon"])
+                if fixed and (o["quantity"] or "budget" in o):
+                    cash &= o.get("budget") == fixed
                 if "loss_brake" in o or (brake and "budget" in o):
                     if not brake or not brake["loss_brake"] or "loss_brake" not in o:
                         return failed
@@ -826,7 +832,7 @@ def audit_book(report):
                 positions &= qty > 0 and order["minute_volume"] >= 10 * qty
                 if not sell:
                     sector = order["industry"]
-                    if order["weapon"] in CONFIRM_OPEN:
+                    if order["weapon"] in CONFIRM_OPEN or order["weapon"] in SINGLE_SLOT:
                         positions &= not prior and not held
                     cash &= value + fee <= order["budget"]
                     positions &= code not in held and len(held) < 2

@@ -70,8 +70,8 @@ def _account(daily, dates, mapping, name, cost):
             policy = entry_policy(IDEAS[name], pick)
             code, prev = pick["code"], pick["reference"]
             cap = round(prev*(1+policy["gap"]),2)
-            budget = round(cash*budget_fraction(policy, equity, peak),2)
-            qty = entry_quantity(code, day, cap, budget, account)
+            budget = policy.get("fixed_budget", round(cash*budget_fraction(policy, equity, peak),2))
+            qty = entry_quantity(code, day, cap, budget, account) if cash >= budget else 0
             order = dict(code=code, side="BUY", signal=pick["signal_date"], day=day,
                          budget=budget, qty=qty, limit=cap)
             orders.append(order)

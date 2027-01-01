@@ -84,6 +84,59 @@ def test_pair_omission_cannot_create_an_opening_substitute():
     assert run() == {A}
 
 
+def test_fixed_slot_locked_even_when_opening_fails():
+    daily, days = example()
+    daily.industry_publications = (("2025-12-01", {A:"CAPCO:C37"}),)
+    def select():
+        return choose(daily, days, days[60], days[-2], opening_filter=True)
+    before, _ = select()
+    name = "FB_DRIFT"
+    assert [p["date"] for p in before if p["weapon"] == name] == [days[60]]
+    daily.data.get("auction_open", daily.data["open"])[60,0] *= 1.05
+    after, coverage = select()
+    assert not [p for p in after if p["weapon"] == name]
+    planned = [r["fb_candidates"][name] for r in coverage if name in r.get("fb_candidates", {})]
+    assert len(planned) == 1 and planned[0]["reason"] == "OPEN_FILTER"
+    assert planned[0]["fixed_budget"] == 10000 and planned[0]["code"] == A
+    daily.industry_publications = ((days[60], {A:"CAPCO:C37"}),)
+    assert name not in select()[1][0].get("fb_candidates", {})
+
+
+def test_rotation_uses_same_observable_members_for_both_breadths():
+    from server.engine.selection_study import _rotation
+    close = np.full((26, 30), 10.)
+    close[19,:5] = 9.
+    close[24,:] = 11.
+    industries = np.repeat(["A","B"], 15)
+    members = np.ones(30, dtype=bool)
+    members[-1] = False
+    gain = _rotation(close, 24, industries, members, close[5:25].mean(axis=0))
+    assert np.allclose(gain[:15], 5/15) and np.isnan(gain[15:]).all()
+
+
+def test_fixed_budget_no_replacement_or_share_drift():
+    from tests.test_causal_replay import B, change
+    name = "FB_DRIFT"
+    days = pd.bdate_range("2026-01-05", periods=20).strftime("%Y-%m-%d").tolist()
+    daily, bars = data(days, (A, B))
+    change(bars, days[1], {"09:31":11., "09:32":10.9})
+    picks = [signal(days[0], A, name), signal(days[0], B, name, "b"), signal(days[10], A, name)]
+    def run(omit=None, capital=50000.):
+        book = replay_costs(days, picks, daily, bars, strategies=[name], capital=capital,
+                            slippages=(.01,), policies={name:policies()[name]}, omit_entries=omit)[.01][name]
+        assert all(audit_book(book).values())
+        return book
+    raw = run()
+    stress = run({(.01,name):(days[0],A,name)})
+    assert raw["orders"][1]["reason"] == stress["orders"][1]["reason"] == "SLOTS_FULL"
+    assert len(raw["trades"]) == 2 and raw["trades"][0]["pnl"] > 0
+    assert [raw["trades"][1]] == stress["trades"]
+    assert all(o["budget"] == 10000 for o in raw["orders"] if o["side"] == "BUY" and o["quantity"])
+    raw["orders"][0]["budget"] += .01
+    assert not audit_book(raw)["cash"]
+    assert all(o["reason"] == "LOT_OR_CASH" for o in run(capital=9500.)["orders"])
+
+
 def test_close_and_morning_are_distinct_information_sets():
     daily, dates = example()
     def picks(opening):
