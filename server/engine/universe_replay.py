@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from server.engine import dislocation
+from server.engine import dislocation, issuer_events
 from server.engine.medium_horizon import HOLD, METHODS, NAMES, confirm_estimates, rank_medium, revisions
 from server.engine.universe_ledger import AUCTION, GRID, HALTS, RULES, SHORT_STRESS, evaluate, fen, limits, risk
 from server.engine.universe_selection import FAMILIES, checked, daily_panel, demand, rank
@@ -26,8 +26,11 @@ CASES = [(family, rule, stress) for family in (*FAMILIES, "MIX")
          for rule in (*RULES, *AUCTION)
          for stress in (("PRIMARY", "COST") if rule in AUCTION else SHORT_STRESS)]
 PRICE_FILES = tuple(f for f in FILES if f != "auction.md")
+EVENT_FILES = PRICE_FILES + ("notices.json",)
 MEDIUM_FILES = PRICE_FILES + ("reports.csv.gz", "printed-eps.json")
 STRESS = ("PRIMARY", "EARLY", "DELAY", "HIGHCOST", "WEIGHTED")
+EVENT_CASES = [(family, rule, stress) for family in (*issuer_events.NAMES, "MIX")
+               for rule in issuer_events.METHODS for stress in STRESS]
 DISLOCATION_CASES = [(family, rule, stress) for family in (*dislocation.NAMES, "MIX")
                      for rule in dislocation.METHODS for stress in STRESS]
 MEDIUM_CASES = [(family, rule, stress) for family in (*NAMES, "MIX") for rule in METHODS
@@ -40,7 +43,8 @@ def digest(data):
 
 def protocol():
     base = Path(__file__).resolve().parents[2]
-    modules = ("server/engine/dislocation.py", "server/engine/medium_horizon.py", "server/engine/universe_replay.py", "server/engine/universe_selection.py",
+    modules = ("server/engine/issuer_events.py",
+               "server/engine/dislocation.py", "server/engine/medium_horizon.py", "server/engine/universe_replay.py", "server/engine/universe_selection.py",
                "server/engine/universe_ledger.py", "server/engine/causal_research.py",
                "server/engine/causal_replay.py", "server/engine/market_truth.py",
                "server/engine/strategy_four_lanes.py", "server/engine/strategy_rule_replay.py",
@@ -51,9 +55,10 @@ def protocol():
 def validate_request(request):
     keys = {"study", "source_job", "source_receipt", "protocol", "files", "selections", "capital", "bps"}
     medium = request.get("design") == "MEDIUM"
+    notices = request.get("design") == "EVENT"
     dislocated = request.get("design") == "DISLOCATION"
-    files = PRICE_FILES if dislocated else MEDIUM_FILES if medium else FILES
-    if medium or dislocated:
+    files = EVENT_FILES if notices else PRICE_FILES if dislocated else MEDIUM_FILES if medium else FILES
+    if notices or medium or dislocated:
         keys.add("design")
     if (set(request) != keys or request["study"] != "UNIVERSE_REPLAY" or request["capital"] != 50000 or
             request["bps"] != 50 or not re.fullmatch("[0-9a-f]{32}", request["source_job"]) or
@@ -142,7 +147,7 @@ def experiment(inputs, family, rule, stress):
     # A deletion in either half of either year can change the next year's initial equity.
     continuous = {(a if a == b else a+"-"+b): risk([left, right])
                   for a, left in years[0].items() for b, right in years[1].items()
-                  if rule in METHODS or rule in dislocation.METHODS or a == b}
+                  if rule in METHODS or rule in dislocation.METHODS or rule in issuer_events.METHODS or a == b}
     passed = (all(r["passed"] for r in results.values()) and
               all(r and r["passed"] for r in continuous.values()))
     return dict(family=family, rule=rule, scenario=stress, years=results, continuous=continuous,
@@ -158,9 +163,10 @@ def run(engine, folder, request):
     if folder.name != identity[:32]:
         raise ValueError("unexpected job directory")
     medium = request.get("design") == "MEDIUM"
+    notices = request.get("design") == "EVENT"
     dislocated = request.get("design") == "DISLOCATION"
-    cases = DISLOCATION_CASES if dislocated else MEDIUM_CASES if medium else CASES
-    horizon = dislocation.HOLD if dislocated else HOLD if medium else 7
+    cases = EVENT_CASES if notices else DISLOCATION_CASES if dislocated else MEDIUM_CASES if medium else CASES
+    horizon = issuer_events.HOLD if notices else dislocation.HOLD if dislocated else HOLD if medium else 7
     deadline = time.monotonic()+900
     progress = dict(pid=os.getpid(), run_uid=os.environ["PROBIGA_SCHEDULER_HISTORY_RUN_UID"],
                     total=len(cases)+len(YEARS), completed=0)
@@ -179,7 +185,7 @@ def run(engine, folder, request):
 
     tick("verify")
     load("rules.md")
-    if not medium and not dislocated:
+    if not (medium or dislocated or notices):
         load("auction.md")
     source = folder.parent/request["source_job"]
     extras = csv("daily.csv.gz")
@@ -195,7 +201,9 @@ def run(engine, folder, request):
     for year in YEARS:
         panel = daily_panel(source, request["source_receipt"], extras, year, tick, aliases, events,
                             csv("refs-"+year+".csv.gz"))
-        if dislocated:
+        if notices:
+            selection = issuer_events.rank_notices(panel, year, json.loads(load("notices.json")))
+        elif dislocated:
             selection = dislocation.rank_dislocations(panel, year, actions)
         else:
             selection = rank_medium(panel, year, earnings) if medium else rank(panel, year)

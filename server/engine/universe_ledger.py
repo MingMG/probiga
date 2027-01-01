@@ -9,7 +9,7 @@ from decimal import Decimal, ROUND_HALF_UP
 import numpy as np
 
 from server.common.research_execution_math import _execution_fee, can_buy
-from server.engine import dislocation
+from server.engine import dislocation, issuer_events
 from server.engine.medium_horizon import HOLD, METHODS
 from server.engine.causal_replay import ACCOUNT, daily_limits, entry_quantity, fill_reason
 
@@ -73,22 +73,30 @@ def order(pick, sessions, market, rule, scenario):
     medium = rule in METHODS
     horizon, maturity = (HOLD, 10) if medium else (7, 5)
     dislocated = rule in dislocation.METHODS
+    notice_rule = rule in issuer_events.METHODS
+    if notice_rule:
+        horizon = issuer_events.HOLD
+        maturity = 1 if rule in ("AMAM", "PMAM", "PMPM") else 5
     if dislocated:
         horizon, maturity = dislocation.HOLD, (3 if rule == "QUICK" else 7)
-    morning, afternoon = (55 if medium or dislocated else 25)+offset, 220+offset
+    morning, afternoon = (55 if medium or dislocated or notice_rule else 25)+offset, 220+offset
     absorption = rule in ("ABSORB", "BUDGET")
-    obs = afternoon if absorption or rule in ("LATE", "JOINT", "CLOSE") else morning
+    obs = afternoon if absorption or rule in ("LATE", "JOINT", "CLOSE", "PMAM", "PMPM", "PRESS") else morning
     code, i = pick["code"], pick["index"]
     day = sessions[i]
     if not can_buy(code) or day != pick["date"] or not pick["signal_date"] < day or pick["published"] >= day:
         raise ValueError("not a dated tradable leader")
     account = dict(ACCOUNT, default_slippage_rate=bps / 10000)
-    budget = 5000 if dislocated else 7500 if medium else 10000
-    if rule in ("RISK", "JOINT", "OPEN_RISK", "SIZED", "CLOSE", "BUDGET"):
+    budget = 5000 if dislocated or notice_rule else 7500 if medium else 10000
+    if rule in ("RISK", "JOINT", "OPEN_RISK", "SIZED", "CLOSE", "BUDGET", "SCALE", "PRESS"):
         budget = pick["risk"]
     log = dict(id=day + "/" + code, code=code, industry=pick["industry"], family=pick["family"],
                signal=pick["signal_date"], decision=day+" "+GRID[obs], expiry=sessions[i+horizon-1], budget=budget)
 
+    if notice_rule:
+        if not pick["disclosure"] < day:
+            raise ValueError("notice not public before order")
+        log.update(disclosure=pick["disclosure"], article=pick["article"])
     if auction:
         log.update(price_asof=pick["signal_date"]+" CLOSE", decision=day+" 0915")
 
@@ -128,7 +136,8 @@ def order(pick, sessions, market, rule, scenario):
         return finish("NO_PRINT")
     last = ref if auction else int(frame[pos, 3])
     log.update(observed=last)
-    if not 97*ref <= 100*last <= (101 if dislocated else 103)*ref:
+    lower, upper = (95, 98) if rule == "PRESS" else (97, 101 if dislocated else 103)
+    if not lower*ref <= 100*last <= upper*ref:
         return finish("PRICE_FILTER")
     if absorption:
         at = morning-row.get("offset", 0)
@@ -194,7 +203,7 @@ def order(pick, sessions, market, rule, scenario):
                 if not auction and GRID[check] in row.get("excluded_decisions", ()):
                     return finish("MISSING", date=date, detail="UNVERIFIED_OBSERVATION")
                 price = fen(mark) if auction else int(frame[at,3])
-                if (medium or dislocated) and any(public < date < ex for ex, public in upcoming):
+                if (medium or dislocated or notice_rule) and any(public < date < ex for ex, public in upcoming):
                     pending = "ACTION"
                 elif price*100 <= (94 if medium else 96)*buy:
                     pending = "STOP"
@@ -207,7 +216,7 @@ def order(pick, sessions, market, rule, scenario):
                 elif (rule in ("HARVEST", "ABSORB", "BUDGET") or
                       not (medium or dislocated)) and price*100 >= 107*buy:
                     pending = "TARGET"
-                if pending is None and age >= maturity and (auction or check == afternoon):
+                if pending is None and age >= maturity and (auction or check == afternoon or rule in ("AMAM", "PMAM")):
                     pending = "TIME"
                 if pending is None:
                     continue
