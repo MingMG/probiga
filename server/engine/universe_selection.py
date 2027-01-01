@@ -127,7 +127,7 @@ def _reserve(active, pick):
     return not any(p["code"] == pick["code"] or p["industry"] == pick["industry"] for p in active)
 
 
-def sections(panel, year, lookback):
+def sections(panel, year, lookback, *, cash_reset=False):
     days, codes, x, publications = panel
     op, high, low, close, prev, amount = [x[k] for k in ("open","high","low","close","pre_close","amount")]
     allowed = np.array([can_buy(c) and not c.startswith("689") for c in codes])
@@ -153,8 +153,9 @@ def sections(panel, year, lookback):
         if not today.any():
             raise ValueError(f"empty market on {days[i]}")
         market = float(np.median(ret[i, today & (industries != "") & ~x["ex_day"][i]]))
-        continuous = (np.abs(close[i-20:i] - prev[i-19:i+1]) <= .005).all(axis=0)
-        continuous &= ~x["ex_day"][i-19:i+1].any(axis=0)
+        end = i if cash_reset else i+1
+        continuous = (np.abs(close[i-20:end-1] - prev[i-19:end]) <= .005).all(axis=0)
+        continuous &= ~x["ex_day"][i-19:end].any(axis=0)
         history = today & continuous & price[i-20:i+1].all(axis=0)
         liquid = history & (amount[i-19:i+1].mean(axis=0) >= 2e8) & (c >= 3) & (c <= 60)
         use = liquid & (industries != "")
