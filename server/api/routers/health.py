@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import importlib.util
 import logging
 import os
@@ -882,9 +882,47 @@ def _serialize_ts(value) -> str | None:
     return None
 
 
+_TRADING_DAY_CACHE_LOCK = threading.Lock()
+_TRADING_DAY_CACHE: tuple[str, float, bool | None] | None = None
+_TRADING_DAY_CACHE_TTL = 60.0
+
+
+def _is_trading_day(day: date) -> bool | None:
+    global _TRADING_DAY_CACHE
+    day_iso = day.isoformat()
+    use_cache = not bool(os.environ.get("PYTEST_CURRENT_TEST"))
+    now_mono = monotonic()
+    if use_cache:
+        with _TRADING_DAY_CACHE_LOCK:
+            if (
+                _TRADING_DAY_CACHE is not None
+                and _TRADING_DAY_CACHE[0] == day_iso
+                and (now_mono - _TRADING_DAY_CACHE[1]) < _TRADING_DAY_CACHE_TTL
+            ):
+                return _TRADING_DAY_CACHE[2]
+    result: bool | None = None
+    try:
+        with get_engine().connect() as conn:
+            val = conn.execute(
+                text("SELECT trade_status FROM si_trade_calendar WHERE trade_date = :d LIMIT 1"),
+                {"d": day_iso},
+            ).scalar()
+        if val is not None:
+            result = bool(float(val) >= 0.5)
+    except Exception:
+        result = None
+    if use_cache:
+        with _TRADING_DAY_CACHE_LOCK:
+            _TRADING_DAY_CACHE = (day_iso, now_mono, result)
+    return result
+
+
 def _is_trading_time(now: datetime | None = None) -> bool:
     current = now or datetime.now()
     if current.weekday() >= 5:
+        return False
+    cal_open = _is_trading_day(current.date())
+    if cal_open is False:
         return False
     hhmm = current.hour * 100 + current.minute
     return (925 <= hhmm <= 1135) or (1255 <= hhmm <= 1505)
@@ -1591,11 +1629,29 @@ def health_qmt_bridge():
             break
         if item.get("status") == "warn" and overall_status == "ok":
             overall_status = item["status"]
+    now_dt = datetime.now()
+    cal_open = _is_trading_day(now_dt.date())
+    is_trading_day = (now_dt.weekday() < 5) if cal_open is None else bool(cal_open)
+    trading_now = _is_trading_time(now_dt)
+    if (
+        collector_mode == "local_sdk_probe"
+        and not trading_now
+        and overall_status == "warn"
+        and not bool((qmt.get("client") or {}).get("running"))
+        and table_status == "ok"
+        and not status_reason
+    ):
+        status_reason = (
+            "休市日或非交易时段，QMT 客户端未启动属正常待机。"
+            if not is_trading_day
+            else "非盘中时段，QMT 客户端未启动属正常待机。"
+        )
     return {
         "status": overall_status,
         "collector_mode": collector_mode,
-        "trading_now": _is_trading_time(),
-        "server_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "is_trading_day": is_trading_day,
+        "trading_now": trading_now,
+        "server_time": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
         "status_reason": status_reason,
         "mysql_target": _format_mysql_target(),
         "current_mysql_target": _format_mysql_target(get_current_mysql_url()),

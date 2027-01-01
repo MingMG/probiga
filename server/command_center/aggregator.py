@@ -211,17 +211,32 @@ def _probe_qmt_bridge() -> dict[str, Any]:
     # Matches actual health.py:1527 health_qmt_bridge() return shape.
     stock_cur = res.get("stock_current") if isinstance(res.get("stock_current"), dict) else {}
     gj = res.get("gj_qmt") if isinstance(res.get("gj_qmt"), dict) else {}
+    client = gj.get("client") if isinstance(gj.get("client"), dict) else {}
+    sdk = gj.get("sdk") if isinstance(gj.get("sdk"), dict) else {}
     overall = str(res.get("status") or "error").lower()
+    big_qmt_enabled = str(os.environ.get("BIG_QMT_BRIDGE_ENABLED", "false")).strip().lower() in (
+        "1", "true", "yes", "on",
+    )
     return {
         "available": True,
         "status": overall,
         "healthy": overall == "ok",
         "collector_mode": res.get("collector_mode"),
+        "is_trading_day": res.get("is_trading_day"),
+        "trading_now": res.get("trading_now"),
         "status_reason": res.get("status_reason") or "",
         "stock_status": str(stock_cur.get("status") or "unknown").lower(),
         "heartbeat_age_seconds": stock_cur.get("age_seconds", res.get("heartbeat_age_seconds")),
         "row_count": stock_cur.get("today_rows", stock_cur.get("row_count")),
+        "total_rows": stock_cur.get("total_rows"),
         "gj_status": str(gj.get("status") or "unknown").lower(),
+        "client_installed": client.get("installed"),
+        "client_version": client.get("client_version"),
+        "client_running": client.get("running"),
+        "sdk_configured": sdk.get("configured"),
+        "sdk_connected": sdk.get("connected"),
+        "sdk_error_code": sdk.get("error_code"),
+        "big_qmt_enabled": big_qmt_enabled,
         "model_instance_id": gj.get("model_instance_id") or res.get("model_instance_id"),
         "automatic_real_order_submission": False,
         "real_order_authority": False,
@@ -319,42 +334,99 @@ def _build_qmt_summary(
     stock_status = str(q.get("stock_status") or "unknown").lower()
     hb_age = q.get("heartbeat_age_seconds")
     row_cnt = q.get("row_count")
+    total_rows = q.get("total_rows")
+    trading_now = q.get("trading_now")
+    is_trading_day = q.get("is_trading_day")
+    off_market = trading_now is False
+    holiday_label = "休市日" if is_trading_day is False else "非盘中"
+
+    client_running = bool((win_online and qmt_proc and qmt_proc.get("running")) or q.get("client_running"))
+    client_ver = f" v{q['client_version']}" if q.get("client_version") else ""
+    if client_running:
+        c1_state = "PASS"
+        c1_detail = f"XtMiniQmt{client_ver} 进程在线"
+    elif off_market and q.get("client_installed"):
+        c1_state = "IDLE"
+        c1_detail = f"{holiday_label}未启动（已装 XtMiniQmt{client_ver}）"
+    elif not win_online and q.get("client_installed") is None:
+        c1_state = "UNKNOWN"
+        c1_detail = "Windows 主机未在线"
+    else:
+        c1_state = "WARN"
+        c1_detail = f"盘中未检测到 QMT 客户端进程（XtMiniQmt{client_ver}）"
+
+    sdk_connected = bool(q.get("sdk_connected"))
+    sdk_configured = q.get("sdk_configured")
+    sdk_err = str(q.get("sdk_error_code") or "").strip()
+    mode_tag = str(q.get("collector_mode") or "unknown")
+    if q_status == "ok" or sdk_connected:
+        c2_state = "PASS"
+        c2_detail = f"SDK 已连通（{mode_tag}）"
+    elif q_status == "error":
+        c2_state = "ERROR"
+        c2_detail = q.get("status_reason") or (f"探测失败（{sdk_err}）" if sdk_err else "桥接探测错误")
+    elif off_market and not client_running and sdk_configured:
+        c2_state = "IDLE"
+        c2_detail = f"{holiday_label}客户端未开，SDK 运行时已就绪（{mode_tag}）"
+    elif q_status == "warn":
+        c2_state = "WARN"
+        c2_detail = q.get("status_reason") or (f"SDK 未连通：{sdk_err}" if sdk_err else f"状态=warn（{mode_tag}）")
+    else:
+        c2_state = "UNKNOWN"
+        c2_detail = "桥接探测不可用"
+
+    total_txt = f"{int(total_rows):,}" if isinstance(total_rows, (int, float)) else "—"
+    today_txt = f"{int(row_cnt):,}" if isinstance(row_cnt, (int, float)) else "0"
+    if stock_status == "ok":
+        c3_state = "PASS"
+        if isinstance(hb_age, (int, float)):
+            c3_detail = f"{round(float(hb_age), 1)} 秒前更新（今日 {today_txt} / 存量 {total_txt}）"
+        elif off_market:
+            c3_detail = f"{holiday_label}正常（库内存量 {total_txt} 条，今日 0 条）"
+        else:
+            c3_detail = f"今日 {today_txt} 条 / 库内存量 {total_txt} 条"
+    elif stock_status == "error":
+        c3_state = "ERROR"
+        c3_detail = "实时快照表 sm_stock_current 探测失败"
+    elif stock_status == "warn":
+        c3_state = "WARN"
+        c3_detail = f"盘中快照滞后（今日 {today_txt} 条 / 存量 {total_txt} 条）"
+    else:
+        c3_state = "UNKNOWN"
+        c3_detail = f"表状态：{stock_status}"
+
+    big_enabled = q.get("big_qmt_enabled")
+    if q.get("model_instance_id"):
+        c4_state = "PASS"
+        c4_detail = f"BigQMT 实例 {q['model_instance_id']}"
+    elif big_enabled is False:
+        c4_state = "IDLE"
+        c4_detail = "国金 MiniQMT SDK 模式（BigQMT 策略通道已关闭）"
+    elif big_enabled is True:
+        c4_state = "WARN"
+        c4_detail = "BigQMT 已启用但未读到最新模型实例"
+    else:
+        c4_state = "UNKNOWN"
+        c4_detail = "未从桥接读到最新模型实例"
 
     checks = [
-        {
-            "label": "QMT 客户端进程",
-            "state": "PASS" if (win_online and qmt_proc and qmt_proc.get("running")) else ("UNKNOWN" if not win_online else "WARN"),
-            "detail": (qmt_proc.get("detail") if qmt_proc else "等待 Windows 心跳上报") if win_online else "Windows 主机未在线",
-        },
-        {
-            "label": "桥接总探测",
-            "state": "PASS" if q_status == "ok" else ("ERROR" if q_status == "error" else ("WARN" if q_status == "warn" else "UNKNOWN")),
-            "detail": q.get("status_reason") or (f"状态={q_status}" if q else "桥接探测不可用"),
-        },
-        {
-            "label": "实时快照新鲜度",
-            "state": "PASS" if stock_status == "ok" else ("ERROR" if stock_status == "error" else ("WARN" if stock_status == "warn" else "UNKNOWN")),
-            "detail": (
-                f"{round(float(hb_age), 1)} 秒前（{row_cnt or '—'} 条）"
-                if isinstance(hb_age, (int, float)) else f"表状态：{stock_status}"
-            ),
-        },
-        {
-            "label": "策略模型实例",
-            "state": "PASS" if q.get("model_instance_id") else "UNKNOWN",
-            "detail": f"instance={q['model_instance_id']}" if q.get("model_instance_id") else "未从桥接读到最新模型实例",
-        },
+        {"label": "QMT 客户端进程", "state": c1_state, "detail": c1_detail},
+        {"label": "桥接与 SDK 探测", "state": c2_state, "detail": c2_detail},
+        {"label": "实时快照新鲜度", "state": c3_state, "detail": c3_detail},
+        {"label": "策略通道模式", "state": c4_state, "detail": c4_detail},
         {
             "label": "网页只读下单门禁",
             "state": "PASS" if (q.get("automatic_real_order_submission") is False and q.get("real_order_authority") is False) else "UNKNOWN",
-            "detail": "本看板无下单接口（QMT 实盘无委托探测仍以工程验收为准）",
+            "detail": "本看板无下单接口（real_order_authority=false）",
         },
     ]
 
     if not qmt_ok or q_status == "error" or any(c["state"] == "ERROR" for c in checks):
         overall = "ERROR"
-    elif q_status == "warn" or any(c["state"] == "WARN" for c in checks):
+    elif any(c["state"] == "WARN" for c in checks):
         overall = "WARN"
+    elif any(c["state"] == "IDLE" for c in checks):
+        overall = "IDLE"
     elif q_status == "ok":
         overall = "OK"
     else:
