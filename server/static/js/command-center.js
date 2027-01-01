@@ -841,10 +841,18 @@
                     : (msg.sender === 'gemini' ? '◆ Gemini (Antigravity)' : '◉ GPT (Codex)');
                 var dlvs = msg.deliveries || [];
                 var receiptsHtml = dlvs.length ? '<div class="cc-receipts">' + dlvs.map(function (d) {
-                    var stCls = d.status === 'COMPLETED' ? 'ok' : (d.status === 'FAILED' ? 'err' : 'pri');
+                    var stCls = d.status === 'COMPLETED' ? 'ok' : (d.status === 'FAILED' ? 'err' : (d.status === 'CANCELED' ? '' : 'pri'));
+                    var active = d.status === 'QUEUED' || d.status === 'CLAIMED' || d.status === 'RUNNING';
+                    var cancelBtn = d.status === 'QUEUED'
+                        ? '<button type="button" class="cc-btn" style="padding:2px 8px;font-size:11px" data-cancel-dlv="' + esc(d.id) + '">✕ 取消排队</button>'
+                        : '';
+                    var liveNote = (active && d.progress_text)
+                        ? '<div class="cc-sub" style="color:#1d4ed8;font-weight:500">当前状态：' + esc(d.progress_text) + (d.updated_at ? (' · ' + esc(d.updated_at)) : '') + '</div>'
+                        : '';
                     return '<div class="cc-receipt-box">' +
-                        '<div class="cc-sec-head"><strong>' + (d.provider === 'gemini' ? '◆ Gemini 回执' : '◉ GPT 回执') + '</strong><span class="cc-badge ' + stCls + '">' + esc(d.status) + '</span></div>' +
+                        '<div class="cc-sec-head"><strong>' + (d.provider === 'gemini' ? '◆ Gemini 回执' : '◉ GPT 回执') + '</strong><div style="display:flex;gap:6px;align-items:center">' + cancelBtn + '<span class="cc-badge ' + stCls + '">' + esc(d.status) + '</span></div></div>' +
                         '<div class="cc-sub">' + esc((d.steps || []).join(' → ') || d.progress_text) + '</div>' +
+                        liveNote +
                         (d.error_message ? '<div class="cc-sub" style="color:#b91c1c">' + esc(d.error_message) + '</div>' : '') +
                         '</div>';
                 }).join('') + '</div>' : '';
@@ -877,7 +885,7 @@
                 return '<div class="cc-card" style="background:#ffffff">' +
                     '<div class="cc-sec-head"><strong>' + title + '</strong><span class="cc-badge ' + stCls + '">' + esc(a.state) + '</span></div>' +
                     '<div class="cc-kv"><span>本任务角色</span><span>' + esc(a.role) + '</span></div>' +
-                    '<div class="cc-kv"><span>会话形态</span><span>' + esc(a.session_mode === 'managed' ? '托管会话 · 双向直控' : '桌面只读镜像') + '</span></div>' +
+                    '<div class="cc-kv"><span>会话形态</span><span>' + esc(a.session_mode === 'desktop_attached' ? '桌面原生续跑 · 双向直控' : (a.session_mode === 'managed' ? '托管会话 · 双向直控' : '桌面只读镜像')) + '</span></div>' +
                     '<div class="cc-kv"><span>会话 ID</span><span>' + esc(a.provider_session_id || '首轮执行后绑定') + '</span></div>' +
                     '<div class="cc-kv"><span>写锁权限</span><span>' + (a.has_write_lock ? '独占写锁' : '只读/无写权') + '</span></div>' +
                     '<div class="cc-kv"><span>当前进展</span><span>' + esc(a.detail) + '</span></div>' +
@@ -990,6 +998,22 @@
                 var msg = (state.sessionDetail.messages || []).find(function (m) { return m.id === b.dataset.msgCont; });
                 if (msg && msg.next_action_suggestion) {
                     sendContinueAction(state.sessionDetail.id, msg.sender, msg.next_action_suggestion, msg.id);
+                }
+            });
+        });
+        el.querySelectorAll('[data-cancel-dlv]').forEach(function (b) {
+            b.addEventListener('click', async function () {
+                var did = b.dataset.cancelDlv;
+                if (!did) return;
+                b.disabled = true;
+                try {
+                    var res = await apiFetch(API_BASE + '/deliveries/' + encodeURIComponent(did) + '/cancel', { method: 'POST' });
+                    if (res && res.session) state.sessionDetail = res.session;
+                    await refreshOverview(true);
+                    setPageStatus('已取消该条排队任务', false);
+                } catch (err) {
+                    setPageStatus('取消排队失败：' + err.message, true);
+                    b.disabled = false;
                 }
             });
         });

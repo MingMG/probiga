@@ -1265,6 +1265,40 @@ def configure_auto_continue(
         return _session_detail_locked(con, session_id)
 
 
+def cancel_delivery(
+    path: str | Path | None,
+    *,
+    delivery_id: str,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Cancel a QUEUED delivery cleanly so accidental duplicates or unwanted queued turns stop immediately."""
+    initialize(path)
+    ts = now if now is not None else time.time()
+    did = _valid_id(delivery_id, "delivery_id")
+    with _connect(path, write=True) as con:
+        row = con.execute("SELECT * FROM cc_delivery WHERE id=?", (did,)).fetchone()
+        if not row:
+            raise KeyError("delivery not found")
+        if row["status"] != "QUEUED":
+            raise ValueError("仅排队中的任务可取消；已在执行中的轮次请等待结束或点击立即急停")
+        steps = _unpack(row["steps_json"], [])
+        steps.append("用户已取消排队")
+        con.execute(
+            "UPDATE cc_delivery SET status='CANCELED', progress_text='已手动取消排队', "
+            "steps_json=?, completed_at=?, updated_at=? WHERE id=? AND status='QUEUED'",
+            (_pack(steps[-12:]), ts, ts, did),
+        )
+        _emit(
+            con,
+            "delivery_canceled",
+            session_id=row["session_id"],
+            provider=row["provider"],
+            payload={"delivery_id": did},
+            now=ts,
+        )
+        return _session_detail_locked(con, row["session_id"])
+
+
 def update_checklist(
     path: str | Path | None,
     *,

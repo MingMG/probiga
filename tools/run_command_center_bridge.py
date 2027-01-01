@@ -1856,6 +1856,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--heartbeat-interval", type=float, default=10.0)
     parser.add_argument("--usage-interval", type=float, default=60.0)
     parser.add_argument("--aliyun-interval", type=float, default=20.0)
+    parser.add_argument("--gpt-concurrency", type=int, default=int(os.environ.get("PROBIGA_CC_GPT_CONCURRENCY", "4") or "4"))
+    parser.add_argument("--gemini-concurrency", type=int, default=int(os.environ.get("PROBIGA_CC_GEMINI_CONCURRENCY", "3") or "3"))
     parser.add_argument("--once", action="store_true", help="Send one heartbeat + usage snapshot and exit")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv)
@@ -1936,23 +1938,27 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 ali_client.close()
 
-        threads = [
-            threading.Thread(
-                target=_provider_worker_loop,
-                kwargs={
-                    "provider": prov,
-                    "server_url": args.server_url,
-                    "token": args.token,
-                    "worker_id": f"{worker_id}-{prov}",
-                    "repo_root": ROOT,
-                    "sandbox_dir": sandbox_dir,
-                    "stop_event": stop_event,
-                },
-                name=f"cc-worker-{prov}",
-                daemon=True,
-            )
-            for prov in ("gemini", "gpt")
-        ]
+        gpt_slots = max(1, min(int(args.gpt_concurrency), 6))
+        gemini_slots = max(1, min(int(args.gemini_concurrency), 4))
+        threads: list[threading.Thread] = []
+        for prov, count in (("gemini", gemini_slots), ("gpt", gpt_slots)):
+            for idx in range(1, count + 1):
+                threads.append(
+                    threading.Thread(
+                        target=_provider_worker_loop,
+                        kwargs={
+                            "provider": prov,
+                            "server_url": args.server_url,
+                            "token": args.token,
+                            "worker_id": f"{worker_id}-{prov}-{idx}",
+                            "repo_root": ROOT,
+                            "sandbox_dir": sandbox_dir,
+                            "stop_event": stop_event,
+                        },
+                        name=f"cc-worker-{prov}-{idx}",
+                        daemon=True,
+                    )
+                )
         threads.append(threading.Thread(target=_usage_collector_loop, name="cc-usage-collector", daemon=True))
         threads.append(threading.Thread(target=_desktop_collector_loop, name="cc-desktop-sync", daemon=True))
         if args.aliyun_interval > 0:
