@@ -558,3 +558,24 @@ def test_qmt_holiday_calendar_fast_diagnostics_and_clarity(monkeypatch):
     assert qmt_big_holiday["overall"] == "IDLE"
     assert qmt_big_holiday["checks"][0]["state"] == "PASS" and "XtItClient" in qmt_big_holiday["checks"][0]["detail"]
     assert qmt_big_holiday["checks"][1]["state"] == "IDLE" and "大 QMT" in qmt_big_holiday["checks"][1]["detail"]
+
+    # 6. Big-QMT live relay ONLINE -> all 5 QMT checks PASS and overall == OK (zero account balance leakage)
+    qmt_live_ok = aggregator._build_qmt_summary(
+        True,
+        {
+            "available": True, "status": "warn", "collector_mode": "local_sdk_probe",
+            "is_trading_day": False, "trading_now": False, "stock_status": "ok",
+            "row_count": 0, "total_rows": 5182, "client_installed": True,
+            "client_version": "2.1.19.0", "client_running": False,
+            "sdk_configured": True, "sdk_connected": False, "sdk_error_code": "CLIENT_NOT_RUNNING",
+            "big_qmt_enabled": False, "live_broker_online": True, "live_broker_status": "ONLINE",
+            "live_broker_mode": "READONLY_SYNC", "live_broker_heartbeat_at": "2027-01-01 13:35:00",
+            "live_switch_enabled": False, "model_instance_id": None,
+            "automatic_real_order_submission": False, "real_order_authority": False,
+        },
+        {"connection_state": "ONLINE", "processes": [{"name": "QMT 客户端", "running": True, "detail": "大 QMT (XtItClient.exe) 进程在线"}]},
+    )
+    assert qmt_live_ok["overall"] == "OK"
+    assert all(c["state"] == "PASS" for c in qmt_live_ok["checks"])
+    assert "READONLY_SYNC" in qmt_live_ok["checks"][1]["detail"]
+    assert "实盘开关=关" in qmt_live_ok["checks"][3]["detail"]
