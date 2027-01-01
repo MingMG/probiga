@@ -89,19 +89,34 @@ def _mainlines(snapshot, market_ret20, recent):
     return active
 
 
+# Frozen historical Plan B v1 tamed-leader parameters kept local for immutable selection study benchmarks.
+_HIST_TAMED_CRASH_DT_MIN = 45
+_HIST_TAMED_MIN_FLOW_RATIO_PCT = 3.0
+_HIST_TAMED_MIN_AMT_YUAN = 3.0e8
+_HIST_TAMED_MIN_VOL_RATIO5 = 1.5
+_HIST_TAMED_MIN_CLOSE_POS = 0.85
+_HIST_TAMED_MAX_RET20_PREV = 35.0
+_HIST_TAMED_20CM_MIN_CHG_PCT = 14.0
+_HIST_TAMED_MAX_WEIGHT_PCT = 30.0
+_HIST_TAMED_WEAK_WEIGHT_PCT = 12.0
+_HIST_TAMED_GAP_DOWN_PCT = -5.0
+_HIST_TAMED_GAP_UP_10_PCT = 7.5
+_HIST_TAMED_GAP_UP_20_PCT = 12.0
+
+
 def _tamed(s, above):
     strong = ((s.is_main & s.is_zt)
-              | (~s.is_main & (s.change_pct >= plan.TAMED_LEADER_20CM_MIN_CHG_PCT)))
+              | (~s.is_main & (s.change_pct >= _HIST_TAMED_20CM_MIN_CHG_PCT)))
     pool = s[strong & ~(s.is_zt & (s.high == s.low))
-             & (s.amount >= plan.TAMED_LEADER_MIN_AMT_YUAN)
-             & (s.vol_ratio5 >= plan.TAMED_LEADER_MIN_VOL_RATIO5)
-             & (s.close_pos >= plan.TAMED_LEADER_MIN_CLOSE_POS)
-             & (s.ret20_prev <= plan.TAMED_LEADER_MAX_RET20_PREV)
+             & (s.amount >= _HIST_TAMED_MIN_AMT_YUAN)
+             & (s.vol_ratio5 >= _HIST_TAMED_MIN_VOL_RATIO5)
+             & (s.close_pos >= _HIST_TAMED_MIN_CLOSE_POS)
+             & (s.ret20_prev <= _HIST_TAMED_MAX_RET20_PREV)
              & (s.close > s.ma20)
-             & (s.main_net_inflow / s.amount * 100 >= plan.TAMED_LEADER_MIN_FLOW_RATIO_PCT)]
+             & (s.main_net_inflow / s.amount * 100 >= _HIST_TAMED_MIN_FLOW_RATIO_PCT)]
     score = ((pool.main_net_inflow / pool.amount).rank(pct=True) * 40
              + pool.vol_ratio5.rank(pct=True) * 30 + pool.amount.rank(pct=True) * 30)
-    weight = plan.TAMED_LEADER_MAX_WEIGHT_PCT if above else plan.TAMED_LEADER_WEAK_WEIGHT_PCT
+    weight = _HIST_TAMED_MAX_WEIGHT_PCT if above else _HIST_TAMED_WEAK_WEIGHT_PCT
     return [dict(stock_code=code, strategy_key="tamed_leader", score=float(value),
                  close=float(pool.at[code, "close"]), slot_weight_pct=weight)
             for code, value in score.nlargest(8).items()]
@@ -109,25 +124,40 @@ def _tamed(s, above):
 
 def _auction(candidates, snapshot, day, entry, breadth):
     """Freeze the affordable short list first. An auction failure never promotes a reserve."""
+    import math
     passed = []
     for track in candidates:
         picked = 0
         for item in track:
             key, code = item["strategy_key"], item["stock_code"]
-            terms = plan.build_operation_plan(item, signal_date=day, buy_date=entry, sell_date="", rank=picked + 1)
-            if terms["shares"] <= 0:
-                continue
+            if key == "tamed_leader":
+                is20 = not bool(snapshot.at[code, "is_main"])
+                gap_up = _HIST_TAMED_GAP_UP_20_PCT if is20 else _HIST_TAMED_GAP_UP_10_PCT
+                gap_dn = _HIST_TAMED_GAP_DOWN_PCT
+                budget = plan.ACCOUNT_CAPITAL_YUAN * float(item.get("slot_weight_pct") or _HIST_TAMED_MAX_WEIGHT_PCT) / 100.0
+                limit_px = math.floor((float(item["close"]) * (1.0 + gap_up / 100.0) - 1e-9) * 100.0) / 100.0
+                shares = int(budget // (limit_px * 100.0)) * 100 if limit_px > 0 and can_buy(code) else 0
+                if shares <= 0:
+                    continue
+                req_up, max_up, max_picks = None, None, 1
+            else:
+                terms = plan.build_operation_plan(item, signal_date=day, buy_date=entry, sell_date="", rank=picked + 1)
+                if terms["shares"] <= 0:
+                    continue
+                req_up, max_up = terms["requires_market_open_up_pct"], terms["max_market_open_up_pct"]
+                gap_up, gap_dn = terms["gap_up_skip_pct"], terms["gap_down_skip_pct"]
+                max_picks = plan.STRATEGIES[key]["max_picks"]
             picked += 1
             gap = snapshot.at[code, "gap"]
             if np.isfinite(gap):
                 outcome, _ = plan.auction_gate(
                     round(float(gap), 8), at_limit=gap >= (9.5 if snapshot.at[code, "is_main"] else 19.5),
-                    requires_market_open_up_pct=terms["requires_market_open_up_pct"],
-                    max_market_open_up_pct=terms["max_market_open_up_pct"], market_open_up_pct=breadth,
-                    gap_up_skip_pct=terms["gap_up_skip_pct"], gap_down_skip_pct=terms["gap_down_skip_pct"])
+                    requires_market_open_up_pct=req_up,
+                    max_market_open_up_pct=max_up, market_open_up_pct=breadth,
+                    gap_up_skip_pct=gap_up, gap_down_skip_pct=gap_dn)
                 if outcome == "EXECUTABLE":
                     passed.append((key, code, item["score"]))
-            if picked >= plan.STRATEGIES[key]["max_picks"]:
+            if picked >= max_picks:
                 break
     return passed
 
@@ -253,7 +283,7 @@ def paper_signals(engine, daily, sessions, sectors, shares, start, last_signal):
             if active:
                 tracks.append(plan._ranked(plan._filter(s, 0, 6.5, 2e8, inds=active, ret10_hi=12),
                                            "domestic_mainline", 12))
-            if down < plan.TAMED_LEADER_CRASH_DT_MIN:
+            if down < _HIST_TAMED_CRASH_DT_MIN:
                 tracks.append(_tamed(s.loc[leader[selected]], above))
         passed = _auction(tracks, s, day, entry, breadth)
         picks = {"ARENA_B_WATCH_R": _opening_watch(sectors_today, breadth, np.median(gap[breadth_mask]))}

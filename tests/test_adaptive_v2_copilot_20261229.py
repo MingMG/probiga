@@ -367,14 +367,18 @@ def test_s4_50k_sizing_time_cut_indivisible_lot_and_drawdown_circuit_breaker():
     assert gov["position_scale"] == 0.0
 
 
-def test_plan_b_max2_tamed_leader_priority_au_quick_and_euphoric_ceiling():
-    """Verify Plan B (50k pure-stock max-2): >=85% euphoric mainline block, S4 priority, tamed_leader cap & au_quick exits."""
+def test_plan_b_s_tier_heavy_and_a_tier_first_dip_priority_and_exits():
+    """Verify two-tier 5w strategy: S-tier (60%=3w, cf5>=8%, 1m ACTIVE_LEAD) + A-tier first_dip (20%=1w, quick exits)."""
     from server.engine.verified_strategy import (
+        FIRST_DIP_WEIGHT_PCT,
         MAINLINE_MARKET_OPEN_UP_MAX_PCT,
         MAINLINE_MARKET_OPEN_UP_MIN_PCT,
-        TAMED_LEADER_WEAK_WEIGHT_PCT,
+        S_TIER_MIN_CF5_RATIO_PCT,
+        S_TIER_WEIGHT_PCT,
         auction_gate,
     )
+
+    assert S_TIER_WEIGHT_PCT == 60.0 and S_TIER_MIN_CF5_RATIO_PCT == 8.0 and FIRST_DIP_WEIGHT_PCT == 20.0
 
     # 1. Mainline 09:26 red-open window [50%, 85%): cold (<50%) and euphoric (>=85%) both rejected!
     st_cold, _ = auction_gate(1.0, at_limit=False, requires_market_open_up_pct=MAINLINE_MARKET_OPEN_UP_MIN_PCT, max_market_open_up_pct=MAINLINE_MARKET_OPEN_UP_MAX_PCT, market_open_up_pct=42.0)
@@ -384,83 +388,163 @@ def test_plan_b_max2_tamed_leader_priority_au_quick_and_euphoric_ceiling():
     assert st_ok == "EXECUTABLE"
     assert st_euph == "INVALIDATED" and "85%" in note_euph
 
-    # 2. Tamed Leader operation plan: 30% strong / 12% weak, -8% (10cm) / -11% (20cm), no broad open gate
-    vp_tl10 = build_operation_plan({"stock_code": "600888", "strategy_key": "tamed_leader", "close": 10.0, "slot_weight_pct": 30.0}, signal_date="2026-12-22", buy_date="2026-12-23", sell_date="2026-12-24", rank=2)
-    vp_tl20 = build_operation_plan({"stock_code": "300888", "strategy_key": "tamed_leader", "close": 10.0, "slot_weight_pct": TAMED_LEADER_WEAK_WEIGHT_PCT, "is_20cm": True}, signal_date="2026-12-22", buy_date="2026-12-23", sell_date="2026-12-24", rank=2)
-    assert vp_tl10["exit_profile"] == "au_quick" and vp_tl10["weight_pct"] == 30.0 and vp_tl10["stop_price"] == 9.20 and vp_tl10["requires_market_open_up_pct"] is None
-    assert vp_tl20["exit_profile"] == "au_quick" and vp_tl20["weight_pct"] == 12.0 and vp_tl20["stop_price"] == 8.90 and vp_tl20["gap_up_skip_pct"] == 12.0
-    st_tl_pass, _ = auction_gate(6.0, at_limit=False, gap_up_skip_pct=vp_tl10["gap_up_skip_pct"], gap_down_skip_pct=vp_tl10["gap_down_skip_pct"])
-    st_tl_hi, _ = auction_gate(8.0, at_limit=False, gap_up_skip_pct=vp_tl10["gap_up_skip_pct"], gap_down_skip_pct=vp_tl10["gap_down_skip_pct"])
-    assert st_tl_pass == "EXECUTABLE" and st_tl_hi == "INVALIDATED"
+    # 2. Operation plans: S-tier mainline = 60% (3w), A-tier first_dip = 20% (1w), gap [-3%, +1%], stop -4%, no broad gate
+    vp_s = build_operation_plan({"stock_code": "000938", "strategy_key": "domestic_mainline", "close": 25.0}, signal_date="2026-12-30", buy_date="2026-12-31", sell_date="2027-01-04", rank=1)
+    assert vp_s["action_tier"] == "S" and vp_s["weight_pct"] == 60.0 and vp_s["budget_yuan"] == 30000.0
+    assert vp_s["gap_up_skip_pct"] == 4.0 and vp_s["gap_down_skip_pct"] == -3.5 and vp_s["requires_market_open_up_pct"] == 50.0 and vp_s["max_market_open_up_pct"] == 85.0
+    vp_a = build_operation_plan({"stock_code": "300888", "strategy_key": "first_dip", "close": 10.0}, signal_date="2026-12-30", buy_date="2026-12-31", sell_date="2027-01-04", rank=2)
+    assert vp_a["action_tier"] == "A" and vp_a["exit_profile"] == "first_dip_quick" and vp_a["weight_pct"] == 20.0
+    assert vp_a["budget_yuan"] == 10000.0 and vp_a["stop_price"] == 9.60 and vp_a["requires_market_open_up_pct"] is None
+    assert vp_a["gap_down_skip_pct"] == -3.0 and vp_a["gap_up_skip_pct"] == 1.0 and "严禁亏损补仓" in vp_a["stop_instruction"]
+    st_fd_pass, _ = auction_gate(-1.5, at_limit=False, gap_up_skip_pct=vp_a["gap_up_skip_pct"], gap_down_skip_pct=vp_a["gap_down_skip_pct"])
+    st_fd_hi, _ = auction_gate(1.5, at_limit=False, gap_up_skip_pct=vp_a["gap_up_skip_pct"], gap_down_skip_pct=vp_a["gap_down_skip_pct"])
+    assert st_fd_pass == "EXECUTABLE" and st_fd_hi == "INVALIDATED"
 
-    # 3. Paper ledger: 1 S4 (50%) + 2 tamed_leaders -> opens S4 FIRST + AT MOST 1 tamed_leader (12% weak), total = 2!
+    # 3. Paper ledger: S-tier (60% = 30k) prioritizes BEFORE A-tier (20% = 10k), total 2 slots = 80%; A-tier takes +7% FIRST_DIP_TP!
     eng = _mem_db()
     with eng.begin() as conn:
         for d in ["2026-12-17", "2026-12-18", "2026-12-21", "2026-12-22"]:
             conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600201',:d,1,0,10.0,10.1,9.9,10.0,10.0,0.0,100000,1e8)"), {"d": d})
             conn.execute(text("INSERT INTO sm_stock_kline VALUES ('300202',:d,1,0,10.0,10.1,9.9,10.0,10.0,0.0,100000,4e8)"), {"d": d})
-        # Day 2 (12-23): 300202 (tamed_leader) spikes to 10.60 (+6% >= +4.5%) -> QUICK_TP!
         conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600201','2026-12-23',1,0,10.1,10.3,10.0,10.2,10.0,2.0,100000,1e8)"))
-        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('300202','2026-12-23',1,0,10.1,10.60,9.9,10.2,10.0,2.0,150000,5e8)"))
+        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('300202','2026-12-23',1,0,10.1,10.75,9.9,10.3,10.0,3.0,150000,5e8)"))
 
-    caps = {"effective_position_cap_pct": 100, "effective_single_cap_pct": 50.0, "binding_source": "action_policy"}
+    caps = {"effective_position_cap_pct": 80, "effective_single_cap_pct": 60.0, "binding_source": "action_policy"}
     pool_mix = {
         "trade_date": "2026-12-21",
         "execution_date": "2026-12-22",
         "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
         "decision": {"status": "TRADE"},
         "flat_items": [
-            # Intentionally place tamed_leaders BEFORE S4 to prove S4 priority sorting + max-1 tamed_leader cap!
-            {"stock_code": "300202", "stock_name": "强龙1", "industry": "计算机", "lane": "short_term", "wallet": "main", "strategy_key": "tamed_leader", "close": 10.0, "auction_open": 10.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "main", "strategy_key": "tamed_leader", "exit_profile": "au_quick", "max_slot_weight_pct": 12.0, "stop_ratio": 0.89}},
-            {"stock_code": "300203", "stock_name": "强龙2禁超1槽", "industry": "传媒", "lane": "short_term", "wallet": "main", "strategy_key": "tamed_leader", "close": 10.0, "auction_open": 10.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "main", "strategy_key": "tamed_leader", "exit_profile": "au_quick", "max_slot_weight_pct": 12.0, "stop_ratio": 0.89}},
-            {"stock_code": "600201", "stock_name": "S4主力优先", "industry": "电子", "lane": "mainline", "wallet": "main", "strategy_key": "domestic_mainline", "close": 10.0, "auction_open": 10.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "main", "strategy_key": "domestic_mainline", "exit_profile": "asymmetric_split", "max_slot_weight_pct": 50.0, "stop_ratio": 0.95}},
+            # Intentionally place A-tier BEFORE S-tier to prove S-tier priority sorting!
+            {"stock_code": "300202", "stock_name": "首阴A1", "industry": "计算机", "lane": "short_term", "wallet": "main", "strategy_key": "first_dip", "close": 10.0, "auction_open": 10.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "main", "strategy_key": "first_dip", "exit_profile": "first_dip_quick", "max_slot_weight_pct": 20.0, "stop_ratio": 0.96}},
+            {"stock_code": "300203", "stock_name": "首阴A2超2槽", "industry": "传媒", "lane": "short_term", "wallet": "main", "strategy_key": "first_dip", "close": 10.0, "auction_open": 10.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "main", "strategy_key": "first_dip", "exit_profile": "first_dip_quick", "max_slot_weight_pct": 20.0, "stop_ratio": 0.96}},
+            {"stock_code": "600201", "stock_name": "S级紫光优先", "industry": "电子", "lane": "mainline", "wallet": "main", "strategy_key": "domestic_mainline", "close": 10.0, "auction_open": 10.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "main", "strategy_key": "domestic_mainline", "exit_profile": "asymmetric_split", "max_slot_weight_pct": 60.0, "stop_ratio": 0.95}},
         ],
     }
     seed_paper_minutes(eng, {
         ("600201", "2026-12-22"): (10, [10]), ("300202", "2026-12-22"): (10, [10]),
-        ("600201", "2026-12-23"): (10, [10.2]), ("300202", "2026-12-23"): (10, [10.60, 10.40, 10.20]),
+        ("600201", "2026-12-23"): (10, [10.2]), ("300202", "2026-12-23"): (10, [10.75, 10.60, 10.30]),
     })
     s_auc = freeze_paper(eng, market_truth={"trade_date": "2026-12-21"}, action_pool=pool_mix, effective_caps=caps, mode="auction")
     assert not s_auc["open_positions"]
     filled = review(eng, "2026-12-22")
     by_open = {p["stock_code"]: p for p in filled["open_positions"]}
-    assert set(by_open) == {"600201", "300202"}  # S4 took slot 1 (50%), 300202 took slot 2 (12%), 300203 skipped!
-    assert by_open["600201"]["shares"] == 2400  # Fees are included within the 25k cap.
-    assert by_open["300202"]["shares"] == 500   # Fees are included within the 6k cap.
-    assert by_open["300202"]["hard_stop"] == 8.9
+    assert set(by_open) == {"600201", "300202"}  # S-tier took slot 1 (60%=30k), A-tier took slot 2 (20%=10k), 300203 skipped!
+    assert by_open["600201"]["shares"] == 2900   # 30k budget incl. fee -> 2900 shares
+    assert by_open["300202"]["shares"] == 900    # 10k budget incl. fee -> 900 shares
+    assert by_open["300202"]["hard_stop"] == 9.6
     assert s_auc["tri_wallet_summary"]["stock_weight_pct"] == 100 and s_auc["tri_wallet_summary"]["etf_weight_pct"] == 0
 
     empty_pool = lambda d: {"trade_date": d, "verified_strategy_version": VERIFIED_STRATEGY_VERSION, "flat_items": []}
-    sync_unified_paper_ledger(eng, market_truth={"trade_date": "2026-12-22"}, action_pool=empty_pool("2026-12-22"), effective_caps=caps, mode="review")
     s_d2 = sync_unified_paper_ledger(eng, market_truth={"trade_date": "2026-12-23"}, action_pool=empty_pool("2026-12-23"), effective_caps=caps, mode="review")
     assert {p["stock_code"] for p in s_d2["open_positions"]} == {"600201"}
     assert s_d2["recent_closed_trades"][0]["stock_code"] == "300202"
-    assert s_d2["recent_closed_trades"][0]["exit_reason"] == "QUICK_TP"
-    assert s_d2["recent_closed_trades"][0]["exit_price"] == 10.40
+    assert s_d2["recent_closed_trades"][0]["exit_reason"] == "FIRST_DIP_TP"
+    assert s_d2["recent_closed_trades"][0]["exit_price"] == 10.60
 
-    # 4. Tamed Leader Day-3 QUICK_TIME_EXIT when neither stopped nor +4.5% TP nor sealed ZT
+    # 4. First-Dip T+1 10:30 underwater < running VWAP -> FIRST_DIP_WEAK_CUT!
+    eng_w = _mem_db()
+    with eng_w.begin() as conn:
+        for d in ["2026-12-18", "2026-12-21", "2026-12-22"]:
+            conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600301',:d,1,0,10.0,10.1,9.9,10.0,10.0,0.0,100000,4e8)"), {"d": d})
+        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600301','2026-12-23',1,0,10.2,10.2,9.84,9.84,10.0,-1.6,100000,4e8)"))
+    pool_w = {
+        "trade_date": "2026-12-21", "execution_date": "2026-12-22",
+        "verified_strategy_version": VERIFIED_STRATEGY_VERSION, "decision": {"status": "TRADE"},
+        "flat_items": [{"stock_code": "600301", "stock_name": "首阴弱切", "industry": "电子", "lane": "short_term", "wallet": "main", "strategy_key": "first_dip", "close": 10.0, "auction_open": 10.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "main", "strategy_key": "first_dip", "exit_profile": "first_dip_quick", "max_slot_weight_pct": 20.0, "stop_ratio": 0.96}}],
+    }
+    # First 59 minutes @ 10.20 (above entry), then 10:30+ drops to 9.85 (< entry 10.0 and < running VWAP ~10.19)
+    day2_path = [10.20] * 59 + [9.85, 9.84]
+    seed_paper_minutes(eng_w, {("600301", "2026-12-22"): (10, [10]), ("600301", "2026-12-23"): (10, day2_path)})
+    freeze_paper(eng_w, market_truth={"trade_date": "2026-12-21"}, action_pool=pool_w, effective_caps=caps, mode="auction")
+    review(eng_w, "2026-12-22")
+    sw_d2 = review(eng_w, "2026-12-23")
+    assert sw_d2["open_positions_count"] == 0
+    assert sw_d2["recent_closed_trades"][0]["exit_reason"] == "FIRST_DIP_WEAK_CUT"
+    assert sw_d2["recent_closed_trades"][0]["exit_signal_at"] == "2026-12-23 10:30:00"
+
+    # 5. First-Dip T+2 (holding_days == 3) 14:50 non-ZT -> FIRST_DIP_TIME_EXIT!
     eng3 = _mem_db()
     with eng3.begin() as conn:
         for d in ["2026-12-18", "2026-12-21", "2026-12-22"]:
-            conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600301',:d,1,0,10.0,10.1,9.9,10.0,10.0,0.0,100000,4e8)"), {"d": d})
-        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600301','2026-12-23',1,0,10.0,10.30,9.80,10.10,10.0,1.0,100000,4e8)"))
-        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600301','2026-12-24',1,0,10.1,10.25,9.90,10.05,10.1,-0.5,100000,4e8)"))
+            conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600302',:d,1,0,10.0,10.1,9.9,10.0,10.0,0.0,100000,4e8)"), {"d": d})
+        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600302','2026-12-23',1,0,10.1,10.30,10.05,10.20,10.0,2.0,100000,4e8)"))
+        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('600302','2026-12-24',1,0,10.2,10.35,10.05,10.15,10.2,-0.5,100000,4e8)"))
     pool_t3 = {
         "trade_date": "2026-12-21", "execution_date": "2026-12-22",
         "verified_strategy_version": VERIFIED_STRATEGY_VERSION, "decision": {"status": "TRADE"},
-        "flat_items": [{"stock_code": "600301", "stock_name": "强龙平走", "industry": "电子", "lane": "short_term", "wallet": "main", "strategy_key": "tamed_leader", "close": 10.0, "auction_open": 10.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "main", "strategy_key": "tamed_leader", "exit_profile": "au_quick", "max_slot_weight_pct": 30.0, "stop_ratio": 0.92}}],
+        "flat_items": [{"stock_code": "600302", "stock_name": "首阴平走", "industry": "电子", "lane": "short_term", "wallet": "main", "strategy_key": "first_dip", "close": 10.0, "auction_open": 10.0, "auction_status": "EXECUTABLE", "verified_plan": {"wallet": "main", "strategy_key": "first_dip", "exit_profile": "first_dip_quick", "max_slot_weight_pct": 20.0, "stop_ratio": 0.96}}],
     }
     seed_paper_minutes(eng3, {
-        ("600301", "2026-12-22"): (10, [10]), ("600301", "2026-12-23"): (10, [10.10]),
-        ("600301", "2026-12-24"): (10.10, [10.05]), ("600301", "2026-12-25"): (10.05, [9.98]),
+        ("600302", "2026-12-22"): (10, [10]), ("600302", "2026-12-23"): (10, [10.20]),
+        ("600302", "2026-12-24"): (10.20, [10.15]),
     })
     freeze_paper(eng3, market_truth={"trade_date": "2026-12-21"}, action_pool=pool_t3, effective_caps=caps, mode="auction")
-    sync_unified_paper_ledger(eng3, market_truth={"trade_date": "2026-12-22"}, action_pool=empty_pool("2026-12-22"), effective_caps=caps, mode="review")
-    s3_d2 = sync_unified_paper_ledger(eng3, market_truth={"trade_date": "2026-12-23"}, action_pool=empty_pool("2026-12-23"), effective_caps=caps, mode="review")
-    assert s3_d2["open_positions_count"] == 1  # Day 2 stays open!
-    s3_d3 = sync_unified_paper_ledger(eng3, market_truth={"trade_date": "2026-12-24"}, action_pool=empty_pool("2026-12-24"), effective_caps=caps, mode="review")
-    assert s3_d3["open_positions"][0]["pending_exit"]["reason"] == "QUICK_TIME_EXIT"
-    assert review(eng3, "2026-12-25")["recent_closed_trades"][0]["exit_price"] == 9.98
+    review(eng3, "2026-12-22")
+    s3_d2 = review(eng3, "2026-12-23")
+    assert s3_d2["open_positions_count"] == 1  # T+1 above entry -> stays open!
+    s3_d3 = review(eng3, "2026-12-24")
+    assert s3_d3["open_positions_count"] == 0  # T+2 14:50 triggers FIRST_DIP_TIME_EXIT & fills at 14:51!
+    assert s3_d3["recent_closed_trades"][0]["exit_reason"] == "FIRST_DIP_TIME_EXIT"
+    assert s3_d3["recent_closed_trades"][0]["exit_signal_at"] == "2026-12-24 14:50:00"
+
+
+def test_s_tier_cf5_ratio_and_strict_active_lead_and_first_dip_emotion_gate(monkeypatch):
+    """Regression: S-tier rejects cf5_ratio<8% and ACTIVE_HOLD/FOLLOWER_UP; A-tier requires dt<=15 & yzt>=+1.5%."""
+    import pandas as pd
+    from server.engine import verified_strategy as plan
+
+    day = "2026-12-30"
+    frame = pd.DataFrame([
+        # S1: Ziguang-grade ACTIVE_LEAD + cf5_ratio 10.5% -> PASSES S-tier!
+        dict(name="紫光样本", industry="计算机", is_main=True, is_20cm=False, is_zt=False, is_dt=False, is_one_word_zt=False, prev_zt=False,
+             open=24.6, high=25.8, low=24.5, close=25.36, change_pct=4.5, amount=5e9, amt5=3e9, vol_ratio5=1.6, vol20=3.0,
+             ma5=23.6, ma20=24.7, ma60=23.0, ret10_prev=-2.0, ret20=15.0, ret20_prev=10.0, dist_hi20=-2.0, close_pos=0.8,
+             main_net_inflow=4.3e8, cf5=1.6e9, cf5_ratio=10.5),
+        # S2: Low cf5_ratio 5.2% (<8%) -> REJECTED from S-tier!
+        dict(name="资金不足", industry="计算机", is_main=True, is_20cm=False, is_zt=False, is_dt=False, is_one_word_zt=False, prev_zt=False,
+             open=10.1, high=10.6, low=10.0, close=10.5, change_pct=4.2, amount=5e8, amt5=4e8, vol_ratio5=1.2, vol20=2.5,
+             ma5=10.0, ma20=9.8, ma60=9.5, ret10_prev=1.0, ret20=12.0, ret20_prev=8.0, dist_hi20=-1.0, close_pos=0.85,
+             main_net_inflow=5e7, cf5=1.0e8, cf5_ratio=5.2),
+        # S3: High cf5_ratio 11% but only ACTIVE_HOLD (not ACTIVE_LEAD) -> REJECTED from S-tier!
+        dict(name="仅承接非领涨", industry="计算机", is_main=True, is_20cm=False, is_zt=False, is_dt=False, is_one_word_zt=False, prev_zt=False,
+             open=10.0, high=10.3, low=9.95, close=10.2, change_pct=2.0, amount=5e8, amt5=4e8, vol_ratio5=1.1, vol20=2.5,
+             ma5=10.0, ma20=9.8, ma60=9.5, ret10_prev=1.0, ret20=12.0, ret20_prev=8.0, dist_hi20=-1.0, close_pos=0.7,
+             main_net_inflow=6e7, cf5=2.2e8, cf5_ratio=11.0),
+        # A1: First-dip valid (prev_zt, -2.5%, vol_ratio5 0.9 <= 1.2, close >= ma5, amt 3.5e8)
+        dict(name="首阴样本", industry="电子", is_main=True, is_20cm=False, is_zt=False, is_dt=False, is_one_word_zt=False, prev_zt=True,
+             open=10.0, high=10.1, low=9.7, close=9.75, change_pct=-2.5, amount=3.5e8, amt5=3.9e8, vol_ratio5=0.9, vol20=4.0,
+             ma5=9.5, ma20=9.0, ma60=8.5, ret10_prev=8.0, ret20=15.0, ret20_prev=12.0, dist_hi20=-3.0, close_pos=0.2,
+             main_net_inflow=-1e7, cf5=1e7, cf5_ratio=0.5),
+    ], index=["000938", "000939", "000940", "002100"])
+
+    monkeypatch.setattr(plan, "flow_coverage", lambda *_: (5500, 5500))
+    monkeypatch.setattr(plan, "compute_etf_trend_wallet", lambda *_: {})
+    monkeypatch.setattr(plan, "compute_mainline_radar", lambda *a, **k: {"sectors": [{"industry": "计算机", "core_count": 5}]})
+    monkeypatch.setattr(plan, "classify_drive_nature", lambda *a, **k: {
+        "000938": {"code": "ACTIVE_LEAD", "label": "🔥 主动领涨", "tier": 2, "has_minute": True, "reason": "09:45 +2.9%"},
+        "000940": {"code": "ACTIVE_HOLD", "label": "🟢 主动承接", "tier": 1, "has_minute": True, "reason": "09:45 +0.2%"},
+        "002100": {"code": "PASSIVE_DOWN", "label": "🛡️ 被动抗跌", "tier": 1, "has_minute": True, "reason": "缩量回调"},
+    })
+
+    # Good emotion (dt=8 <= 15, yzt=+2.2% >= 1.5%) -> BOTH S-tier (only 000938!) and A-tier (002100) trigger!
+    monkeypatch.setattr(plan, "_load_frame", lambda *_: (frame, {day: {"zt_cnt": 50, "dt_cnt": 8, "yzt_avg_ret": 2.2, "up": 55.0, "hud_up": 60.0, "prev1_up": 55.0}}, {}, "fp"))
+    p_ok = plan.build_post_close_plan(None, day, record_audit=False)
+    assert [x["stock_code"] for x in p_ok["candidates"]["domestic_mainline"]] == ["000938"]
+    assert p_ok["candidates"]["domestic_mainline"][0]["slot_weight_pct"] == 60.0
+    assert any(d["stock_code"] == "000940" for d in p_ok["dropped_followers"])
+    assert [x["stock_code"] for x in p_ok["candidates"]["first_dip"]] == ["002100"]
+
+    # Bad emotion (dt=18 > 15 OR yzt=+0.8% < 1.5%) -> A-tier first_dip blocked, S-tier unaffected!
+    monkeypatch.setattr(plan, "_load_frame", lambda *_: (frame, {day: {"zt_cnt": 40, "dt_cnt": 18, "yzt_avg_ret": 2.2, "up": 55.0, "hud_up": 60.0, "prev1_up": 55.0}}, {}, "fp"))
+    p_dt = plan.build_post_close_plan(None, day, record_audit=False)
+    assert p_dt["market"]["first_dip_on"] is False and p_dt["candidates"]["first_dip"] == []
+    assert [x["stock_code"] for x in p_dt["candidates"]["domestic_mainline"]] == ["000938"]
+
+    monkeypatch.setattr(plan, "_load_frame", lambda *_: (frame, {day: {"zt_cnt": 40, "dt_cnt": 5, "yzt_avg_ret": 0.8, "up": 55.0, "hud_up": 60.0, "prev1_up": 55.0}}, {}, "fp"))
+    p_yzt = plan.build_post_close_plan(None, day, record_audit=False)
+    assert p_yzt["market"]["first_dip_on"] is False and p_yzt["candidates"]["first_dip"] == []
 
 
 def test_with_live_quotes_recomputes_s4_holding_stop_and_partial_tp(monkeypatch):

@@ -1131,7 +1131,11 @@ def _fmt_four_lanes(
         lines = [f"### Plan B 5万纯股极简操作名单（{ed_lbl} · 版本 `{ver}` · 最多2只 · 零ETF）"]
         if decision.get("headline"):
             lines.append(f"- **今日股票结论**：{decision['headline']}")
-        lines.append("- **5万资金分配**：最多同时拿 `2` 只纯股（零ETF）｜S4主力优先（单只≤50%=`2.5万`·剔除跟风杂毛·主线09:26红开50%~85%·-5%硬止损/+7.5%卖一半提保本/MA5→MA10）＋ 驯化强龙头补1槽（仅S4不足2只时用·需主力净流入≥3%·强市≤30%=`1.5万`/弱市自动缩12%=`6千`·非ST跌停≥45熔断·+4.5%快盈/封板锁仓/T+3清）")
+        lines.append(
+            "- **5万资金分配**：最多同时拿 `2` 只纯股（零ETF）｜"
+            "🔥 **S级重拳出击**（国内主线单只≤60%=`3.0万`·5日净流≥8%+1分钟主动领涨·09:26红开50%~85%·-5%硬止损/+7.5%卖一半提保本/MA5→MA10）＋ "
+            "⚡ **A级小仓解痒·首阴低吸**（单只≤20%=`1.0万`·**严禁亏损补仓**·跌停≤15且昨涨停均涨≥+1.5%·昨涨停缩量收阴站5日线·09:26平/低开[-3%,+1%]·-4%止损/+7%止盈/T+1 10:30弱切/T+2 14:50清）"
+        )
         data_parts: list[str] = []
         if flow_cov is not None:
             data_parts.append(f"资金流覆盖 `{flow_cov}` 只")
@@ -1162,9 +1166,10 @@ def _fmt_four_lanes(
                 auc = ""
                 if include_auction and it.get("auction_status"):
                     auc = f"｜09:26：`{it['auction_status']}` {it.get('auction_note', '')}"
+                tier_tag = f"{vp['tier_badge']} · " if vp.get("tier_badge") else ""
                 lines.append(
                     f"  - `{it['stock_code']} {it['stock_name']}`（{it.get('industry') or '—'}）"
-                    f"**【{vp.get('strategy_label') or it.get('strategy_label') or '主战'} · {vp.get('wallet_label') or ''} · {vp.get('rank_label') or ''}】**"
+                    f"**【{tier_tag}{vp.get('strategy_label') or it.get('strategy_label') or '主战'} · {vp.get('rank_label') or ''}】**"
                     f" 收 `{it.get('close')}` ({float(it.get('change_pct') or 0):+.1f}%){dn_txt}{ov_txt}"
                     f"｜{vp.get('buy_instruction') or it.get('entry_rule') or ''}"
                     f"｜止损参考 `{vp.get('stop_price') or it.get('stop_price')}`（最多亏约 `{int(round(float(vp.get('max_loss_yuan') or 0)))}` 元）"

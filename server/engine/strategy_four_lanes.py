@@ -1575,6 +1575,8 @@ def verified_pool_item(
     item.update({
         "strategy_key": key,
         "strategy_label": vp["strategy_label"],
+        "action_tier": vp.get("action_tier") or ("A" if key == "first_dip" else "S"),
+        "tier_badge": vp.get("tier_badge") or ("⚡ A级小仓解痒" if key == "first_dip" else "🔥 S级重拳出击"),
         "wallet": vp["wallet"],
         "wallet_label": vp["wallet_label"],
         "verified_plan": dict(vp),
@@ -1736,7 +1738,7 @@ def build_four_lane_pool(
 
     cand_codes = [
         str(c["stock_code"])
-        for key in ("icepoint", "domestic_mainline", "tamed_leader")
+        for key in ("domestic_mainline", "icepoint", "first_dip")
         for c in ((plan.get("candidates") or {}).get(key) or [])
     ]
     critical, flaw_map = load_stock_risk_flags(engine, td, stock_codes=cand_codes)
@@ -1745,12 +1747,9 @@ def build_four_lane_pool(
     picked: list[tuple[dict[str, Any], dict[str, Any]]] = []
     vetoed: list[dict[str, str]] = []
     seen_pick_codes: set[str] = set()
-    from server.engine.verified_strategy import (
-        STRATEGIES as _VER_STRATS,
-        TAMED_LEADER_MAX_WEIGHT_PCT as _TL_MAX_W,
-    )
+    from server.engine.verified_strategy import STRATEGIES as _VER_STRATS
     overall_rank = 0
-    for key in ("icepoint", "domestic_mainline", "tamed_leader"):
+    for key in ("domestic_mainline", "icepoint", "first_dip"):
         max_picks = int((_VER_STRATS.get(key) or {}).get("max_picks") or 2)
         key_cnt = 0
         for cand in (plan.get("candidates") or {}).get(key) or []:
@@ -1771,17 +1770,15 @@ def build_four_lane_pool(
             seen_pick_codes.add(sc_k)
             picked.append((cand, vp_try))
         counts[key] = key_cnt
-    tl_cap = float((plan.get("market") or {}).get("tamed_leader_weight_pct") or _TL_MAX_W)
     ew_above = bool((plan.get("market") or {}).get("ew_above_ma20", True))
     decision = decision_summary(
         status="READY",
         counts=counts,
         plan_reasons=plan.get("reasons") or [],
         crash_lock=bool((plan.get("market") or {}).get("crash_lock")),
-        tamed_leader_cap_pct=tl_cap,
         ew_above_ma20=ew_above,
     )
-    policy = verified_action_policy(counts, decision, tamed_leader_cap_pct=tl_cap)
+    policy = verified_action_policy(counts, decision)
     flat = [verified_pool_item(c, vp, policy, flaw=flaw_map.get(c["stock_code"])) for c, vp in picked]
     lanes: dict[str, list[dict[str, Any]]] = {k: [] for k in LANE_ORDER}
     for it in flat:
@@ -1825,10 +1822,10 @@ def build_four_lane_pool(
         "sector_concentration_cap_pct": SECTOR_CONCENTRATION_CAP_PCT,
         "intraday_time_windows": [],
         "lane_notes": {
-            "short_term": f"5万极简纯股主仓（最多2只 · S4主力≤2.5万 + 驯化强龙头补位≤1.5万弱缩6千 · {VERIFIED_STRATEGY_VERSION}）",
-            "swing": "已合并至5万极简纯股主仓（S4 -5%紧止损/+7.5%半仓提保本/MA5→MA10拿主升）",
+            "short_term": f"5万极简纯股主仓（最多2只 · 🔥 S级重拳≤60%=3万 + ⚡ A级首阴低吸≤20%=1万·严禁补仓 · {VERIFIED_STRATEGY_VERSION}）",
+            "swing": "已合并至5万极简纯股主仓（S级 -5%硬止损/+7.5%卖一半提保本/MA5→MA10；A级首阴低吸 -4%止损/+7%止盈/T+1 10:30弱切/T+2 14:50清）",
             "main_wave": "已合并至5万极简纯股主仓",
-            "mainline": "已合并至5万极简纯股主仓（国内主线 09:26 红开 50%~85% 确认，防≥85%一致高潮低走）",
+            "mainline": "🔥 S级重拳出击（5日净流≥8% + 1分钟主动领涨 + 次日09:26红开50%~85%确认，单笔≤3万）",
         },
         "lanes": lanes,
         "flat_items": flat,

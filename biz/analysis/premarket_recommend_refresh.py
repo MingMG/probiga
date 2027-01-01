@@ -302,7 +302,7 @@ def refresh_premarket_recommend_pool(
         "icepoint": sum(1 for x in kept_raw if x.get("strategy_key") == "icepoint"),
         "domestic_mainline": sum(1 for x in kept_raw if x.get("strategy_key") == "domestic_mainline"),
         "resonance": len(added_cands),
-        "tamed_leader": sum(1 for x in kept_raw if x.get("strategy_key") == "tamed_leader"),
+        "first_dip": sum(1 for x in kept_raw if x.get("strategy_key") == "first_dip"),
     }
     decision = decision_summary(
         status="READY",
@@ -310,14 +310,13 @@ def refresh_premarket_recommend_pool(
         plan_reasons=plan.get("reasons") or [],
         overseas_note=str(overseas.get("note") or ""),
         crash_lock=bool((plan.get("market") or {}).get("crash_lock")),
+        ew_above_ma20=bool((plan.get("market") or {}).get("ew_above_ma20", True)),
     )
-    from server.engine.verified_strategy import TAMED_LEADER_MAX_WEIGHT_PCT as _TL_MAX_W
-    tl_cap_pm = float((plan.get("market") or {}).get("tamed_leader_weight_pct") or _TL_MAX_W)
-    policy = verified_action_policy(counts, decision, tamed_leader_cap_pct=tl_cap_pm)
+    policy = verified_action_policy(counts, decision)
 
-    # Re-rank kept S4 items -> added resonance -> kept tamed_leader so S4 always gets slot priority
-    kept_s4 = [x for x in kept_raw if x.get("strategy_key") != "tamed_leader"]
-    kept_tl = [x for x in kept_raw if x.get("strategy_key") == "tamed_leader"]
+    # Re-rank kept S-tier items -> added resonance -> kept A-tier first_dip so S-tier always gets slot priority
+    kept_s = [x for x in kept_raw if x.get("strategy_key") != "first_dip"]
+    kept_a = [x for x in kept_raw if x.get("strategy_key") == "first_dip"]
     final_items: list[dict[str, Any]] = []
     wallet_rank = {"main": 0}
 
@@ -343,6 +342,8 @@ def refresh_premarket_recommend_pool(
                     rank=wallet_rank[w_key],
                 )
                 item["verified_plan"] = new_vp
+                item["action_tier"] = new_vp.get("action_tier")
+                item["tier_badge"] = new_vp.get("tier_badge")
                 item["stop_price"] = new_vp["stop_price"]
                 item["stop_loss_price"] = new_vp["stop_price"]
                 item["hard_stop_price"] = new_vp["stop_price"]
@@ -353,7 +354,7 @@ def refresh_premarket_recommend_pool(
             item["single_stock_cap_pct"] = policy["single_stock_cap_pct"]
             final_items.append(item)
 
-    _rerank_kept(kept_s4)
+    _rerank_kept(kept_s)
 
     added_items: list[dict[str, Any]] = []
     for c in added_cands:
@@ -365,7 +366,7 @@ def refresh_premarket_recommend_pool(
         final_items.append(it)
         added_items.append(it)
 
-    _rerank_kept(kept_tl)
+    _rerank_kept(kept_a)
 
     lanes_out: dict[str, list[dict[str, Any]]] = {k: [] for k in LANE_ORDER}
     for it in final_items:

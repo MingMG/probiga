@@ -585,7 +585,7 @@ def test_cross_surface_consistency_regime_living_pool_holdings_wecom_and_legacy_
     d_ice = decision_summary(status="READY", counts={"icepoint": 2, "domestic_mainline": 0, "resonance": 0}, plan_reasons=[])
     assert d_ice["regime_label"] == "冰点承接开放"
     d_ml = decision_summary(status="READY", counts={"icepoint": 0, "domestic_mainline": 2, "resonance": 0}, plan_reasons=[])
-    assert d_ml["regime_label"] == "主线就绪 · 待09:26确认"
+    assert d_ml["regime_label"] == "🔥 S级重拳就绪 · 待09:26确认"
     d_crash = decision_summary(status="READY", counts={"icepoint": 0, "domestic_mainline": 0, "resonance": 0}, plan_reasons=[], crash_lock=True)
     assert d_crash["regime_label"] == "暴跌熔断停买"
 
@@ -856,10 +856,13 @@ def test_living_pool_modal_does_not_swallow_delegated_button_clicks():
 
 
 def test_unified_market_view_and_champion_selection_coherence():
-    """Regression: market view, caps, overseas warnings, and verified Plan B selection stay 100% coherent."""
+    """Regression: market view, caps, overseas warnings, and verified S+A two-tier selection stay 100% coherent."""
     from server.engine.verified_strategy import (
-        TAMED_LEADER_CRASH_DT_MIN,
-        TAMED_LEADER_MIN_FLOW_RATIO_PCT,
+        FIRST_DIP_MAX_DT_CNT,
+        FIRST_DIP_MIN_YZT_RET_PCT,
+        FIRST_DIP_WEIGHT_PCT,
+        S_TIER_MIN_CF5_RATIO_PCT,
+        S_TIER_WEIGHT_PCT,
         VERIFIED_STRATEGY_VERSION,
         decision_summary,
         verified_action_policy,
@@ -871,36 +874,42 @@ def test_unified_market_view_and_champion_selection_coherence():
         render_battle_chain_markdown,
     )
 
-    assert TAMED_LEADER_CRASH_DT_MIN == 45
-    assert TAMED_LEADER_MIN_FLOW_RATIO_PCT == 3.0
+    assert S_TIER_WEIGHT_PCT == 60.0 and S_TIER_MIN_CF5_RATIO_PCT == 8.0
+    assert FIRST_DIP_WEIGHT_PCT == 20.0 and FIRST_DIP_MAX_DT_CNT == 15 and FIRST_DIP_MIN_YZT_RET_PCT == 1.5
 
-    # 1. Single S4 mainline candidate on weak market -> YELLOW conditional light, exact 50% cap (not 100%)
+    # 1. Single S-tier mainline candidate on weak market -> YELLOW conditional light, exact 60% cap (3w)
     dec = decision_summary(
         status="READY",
-        counts={"icepoint": 0, "domestic_mainline": 1, "resonance": 0, "tamed_leader": 0},
+        counts={"icepoint": 0, "domestic_mainline": 1, "resonance": 0, "first_dip": 0},
         plan_reasons=[
-            "国内主线候选就绪（计算机）：次日 09:26 全市场红开 50%~85% 确认转可执行",
-            "今日跌停 48 只（≥45只恐慌熔断），驯化强龙头补位暂停护盘",
+            "🔥 S级重拳出击（计算机）：5日主力净流入≥8% + 1分钟主动领涨，单笔≤60%(3万)，明早 09:26 全市场红开 50%~85% 确认",
+            "首阴低吸情绪门未开（今日跌停 48 只 / 昨涨停均涨 -0.8%）",
         ],
-        tamed_leader_cap_pct=12.0,
         ew_above_ma20=False,
     )
     assert dec["light"] == "YELLOW"
     assert "大盘20日线下弱市" in dec["headline"]
-    pol = verified_action_policy({"domestic_mainline": 1}, dec, tamed_leader_cap_pct=12.0)
-    assert pol["position_cap_pct"] == 50
-    assert pol["single_stock_cap_pct"] == 50.0
+    assert "S级重拳" in dec["headline"]
+    pol = verified_action_policy({"domestic_mainline": 1}, dec)
+    assert pol["position_cap_pct"] == 60
+    assert pol["single_stock_cap_pct"] == 60.0
 
-    # Dynamic weak-market TL headline shows 6千(12%), never hardcoded 1.5万
-    dec_weak_tl = decision_summary(
+    # Combined S-tier (60%) + A-tier first_dip (20%) -> 80% total cap, 60% single cap, clear S+A headline
+    dec_sa = decision_summary(
         status="READY",
-        counts={"icepoint": 0, "domestic_mainline": 1, "resonance": 0, "tamed_leader": 1},
+        counts={"icepoint": 0, "domestic_mainline": 1, "resonance": 0, "first_dip": 1},
         plan_reasons=[],
-        tamed_leader_cap_pct=12.0,
-        ew_above_ma20=False,
+        ew_above_ma20=True,
     )
-    assert "6千(12%)" in dec_weak_tl["headline"]
-    assert "1.5万" not in dec_weak_tl["headline"]
+    assert dec_sa["light"] == "GREEN"
+    assert "S级重拳" in dec_sa["headline"] and "A级" in dec_sa["headline"] and "严禁补仓" in dec_sa["headline"]
+    pol_sa = verified_action_policy({"domestic_mainline": 1, "first_dip": 1}, dec_sa)
+    assert pol_sa["position_cap_pct"] == 80 and pol_sa["single_stock_cap_pct"] == 60.0
+
+    # Pure A-tier first_dip only -> 20% single cap, 20% (1 pick) / 40% (2 picks) total cap
+    dec_a = decision_summary(status="READY", counts={"first_dip": 2}, plan_reasons=[])
+    pol_a = verified_action_policy({"first_dip": 2}, dec_a)
+    assert pol_a["position_cap_pct"] == 40 and pol_a["single_stock_cap_pct"] == 20.0
 
     # 2. _align_truth_with_verified_pool replaces legacy bear <=10%/ETF reasons & frozen mainline
     truth = {
@@ -927,10 +936,10 @@ def test_unified_market_view_and_champion_selection_coherence():
         "dormant_styles": ["short_term", "swing", "main_wave"],
         "mainline_radar": {"sectors": [{"industry": "计算机", "core_count": 5}], "hot_clusters": [{"concept_name": "钠离子电池", "zt_count": 5}]},
         "dropped_followers": [{"stock_code": "000948", "stock_name": "南天信息", "drive_label": "🟡 跟风涨"}],
-        "flat_items": [{"stock_code": "000938", "stock_name": "紫光股份", "industry": "计算机", "close": 25.36, "change_pct": 4.5, "verified_plan": {"strategy_label": "国内主线", "slot_weight_pct": 50}}],
+        "flat_items": [{"stock_code": "000938", "stock_name": "紫光股份", "industry": "计算机", "close": 25.36, "change_pct": 4.5, "verified_plan": {"strategy_label": "国内主线", "tier_badge": "🔥 S级重拳出击", "slot_weight_pct": 60}}],
         "lanes": {"mainline": [], "short_term": [], "swing": [], "main_wave": []},
     }
-    caps = {"effective_position_cap_pct": 50, "effective_single_cap_pct": 50, "binding_source": "action_policy", "binding_label": "国内主线"}
+    caps = {"effective_position_cap_pct": 60, "effective_single_cap_pct": 60, "binding_source": "action_policy", "binding_label": "国内主线"}
     _align_truth_with_verified_pool(truth, pool, caps)
     assert all("防御ETF" not in r for r in truth["no_trade_gate"]["reasons"])
     assert "mainline" in truth["no_trade_gate"]["allowed_lanes"]
@@ -949,13 +958,14 @@ def test_unified_market_view_and_champion_selection_coherence():
     assert "美股半导体ETF" in warn
     assert "美股汽车ETF" not in warn
 
-    # 4. Rendered markdown shows no duplicate yellow emoji, exact 50% conditional cap, dropped follower, and overseas warning
+    # 4. Rendered markdown shows no duplicate yellow emoji, exact 60% conditional cap, dropped follower, and overseas warning
     md = render_battle_chain_markdown("review", market_truth=truth, action_pool=pool)["markdown"]
     assert "🟡 **🟡" not in md
-    assert "条件预备（09:26达标才执行≤50%/单票≤50%" in md
+    assert "条件预备（09:26达标才执行≤60%/单票≤60%" in md
     assert "非ST涨/跌停 `42/48`" in md
     assert "000948南天信息" in md
     assert "美股半导体ETF" in md
+    assert "S级重拳出击" in md
 
 
 
