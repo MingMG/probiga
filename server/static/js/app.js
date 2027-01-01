@@ -669,6 +669,9 @@
         if (!window.history || !window.URL) return;
         try {
             var url = new URL(window.location.href);
+            if (tabId === 'frozen-forward' && url.searchParams.get('tab') !== tabId) {
+                url.searchParams.delete('trade_date');
+            }
             url.searchParams.set('tab', tabId);
             if (tabId === 'workbench' || tabId === 'market-overview' || tabId === 'market-context' || tabId === 'trading-day' || tabId === 'qmt-strategy-results' || isTradingDecisionTab(tabId)) {
                 var picker = el('datePicker');
@@ -7932,6 +7935,7 @@
             h += '<section style="' + card + ';border-left:4px solid #0f766e">' +
                 '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px">' +
                 '<div><div style="font-size:11.5px;color:#0f766e;font-weight:700">🧪 统一模拟盘（SIMULATION_ONLY · 与当前主票池 100% 对应 · 仅模拟不触碰实盘）</div>' +
+                '<a href="/?tab=frozen-forward">查看独立模拟账户 · 2027 冻结组合 →</a>' +
                 '<h2 style="margin:4px 0 2px;font-size:20px;color:#0f172a">模拟净值 <b>' + nav.toFixed(4) + '</b> <span style="color:' + cumColor + ';font-size:16px">(' + (cumRet >= 0 ? '+' : '') + cumRet.toFixed(2) + '%)</span></h2>' +
                 '<div style="font-size:12px;color:#64748b">' + escHtml(upl.entry_timing_rule || '09:26 竞价确认后按实时价统一建仓 · 18:15 仅收盘盯市与止损/止盈平仓') + '</div></div>' +
                 '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
@@ -8102,6 +8106,9 @@
         },
         trading: function (d, c) {
             return loadUnifiedPaperTab(c, d);
+        },
+        'frozen-forward': function (d, c) {
+            return window.FrozenForward.load(c, routeDecisionDateFromLocation(), fetchRawJsonWithTimeout, escHtml);
         },
         'trading-v3-positions': function (d, c) {
             return loadTradingModulePage(c, { id: 'trading-v3-positions', label: '旧V2 20万模拟盘持仓（归档）', tradingView: 'positions', modulePage: 'v3' }, d);
@@ -9720,7 +9727,8 @@
         ]},
         {id:'accounts', group:'持仓与模拟盘', items:[
             {id:'portfolio', icon:'📈', label:'我的实盘持仓'},
-            {id:'trading', icon:'🧪', label:'统一模拟盘'}
+            {id:'trading', icon:'🧪', label:'统一模拟盘'},
+            {id:'frozen-forward', icon:'◫', label:'2027 冻结组合'}
         ]},
         {id:'reports', group:'复盘、早报与日志', items:[
             {id:'review-deduction', icon:'🎬', label:'复盘演绎与视频'},

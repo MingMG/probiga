@@ -131,7 +131,8 @@
             icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="6" width="18" height="14" rx="2"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M15 13h3"/></svg>',
             items: [
                 { id: 'portfolio', label: '我的实盘持仓', keywords: '实盘 自选 真实持仓 盈亏 加减仓 5档资金流' },
-                { id: 'trading', label: '统一模拟盘', keywords: '统一模拟盘 模拟交易账本 净值 09:26 竞价建仓 模拟持仓' }
+                { id: 'trading', label: '统一模拟盘', keywords: '统一模拟盘 模拟交易账本 净值 09:26 竞价建仓 模拟持仓' },
+                { id: 'frozen-forward', label: '2027 冻结组合', keywords: '模拟盘 每日选股 买卖 收益 净值 B超短 平稳回踩 创业板ETF 159915' }
             ]
         },
         {
