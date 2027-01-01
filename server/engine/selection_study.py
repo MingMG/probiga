@@ -125,7 +125,31 @@ for _family in _FIXED_FAMILIES:
     _MORNING[_family + "_FAST"] = dict(_FIXED_BASE, take=.07, days=4)
     _MORNING[_family + "_FLOAT"] = {k: v for k, v in _FIXED_BASE.items() if k != "fixed_budget"}
 
+_FIXED = ("FB_DRIFT", "FB_FLOW", "FB_RETEST", "FB_ROTATE")
+for _family in _FIXED:
+    _float = dict(weight=.20, single_slot=True, lock_candidate=True, stop=.04, take=.10, days=8, gap=.02, cooldown=9, leaders=1)
+    _base = IDEAS[_family] = dict(_float, fixed_budget=10000.)
+    _MORNING[_family + "_FAST"] = dict(_base, days=4, cooldown=4)
+    _MORNING[_family + "_SHORT"] = dict(_base, days=4)
+    _MORNING[_family + "_SMALL"] = dict(_base, fixed_budget=6500., weight=.13)
+    _MORNING[_family + "_TRAIL"] = dict(_base, take=None, arm=.07, trail=.025)
+    _MORNING[_family + "_CONFIRM"] = dict(_base, confirm_open=True)
+    _MORNING[_family + "_FLOAT"] = _float
+
 CONFIRM_OPEN = frozenset(k for k,v in _MORNING.items() if v.get("confirm_open"))
+SINGLE_SLOT = {k:v.get("fixed_budget") for k,v in {**IDEAS, **_MORNING}.items() if v.get("single_slot")}
+
+
+def _rotation(close, i, industries, members, ma20):
+    """Compare both breadth readings on the same observable industry cohort."""
+    result = np.full(len(members), np.nan)
+    _, group, count = np.unique(industries[members], return_inverse=True, return_counts=True)
+    now = close[i, members] >= ma20[members]
+    then = close[i-5, members] >= close[i-24:i-4, members].mean(axis=0)
+    breadth = np.bincount(group, weights=now) / count
+    gain = breadth - np.bincount(group, weights=then) / count
+    result[members] = np.where((count >= 15) & (breadth >= .60), gain, np.nan)[group]
+    return result
 
 
 def _industries(daily, stocks, entry, opening_filter):
@@ -210,6 +234,7 @@ def minute_selections(daily, days, start, last_signal, auctions):
         for name, cutoff in last_entry.items():
             if row["date"] > cutoff:
                 del row[name]
+                row.get("fb_candidates", {}).pop(name, None)
     return [p for p in picks if p["date"] <= last_entry[p["weapon"]]], coverage
 
 
@@ -402,6 +427,23 @@ def choose(daily, days, start, last_signal, *, opening_filter, auctions=None):
                 "FB_PULL": (fb_pull, (week_hi / prior20_hi - 1) / (volatility * np.maximum(.3, shrink))),
                 "FB_DIFF": (fb_diff, fb_diff_score),
             }
+
+            # Only classifications published before entry can fix the prior-close shortlist.
+            members = eligible & known & (published is not None)
+            pool = liquid & members & (price <= 35) & (price > ma60) & (volatility <= .055)
+            drift = pool & (mom >= .02) & (mom <= .12) & (price >= ma20) & (abs(pct) <= .03)
+            up_share = ((amount[i-9:i+1] * (returns[-10:] > 0)).sum(axis=0)
+                        / (amount[i-9:i+1] * (returns[-10:] != 0)).sum(axis=0))
+            flow = pool & (up_share >= .65) & (abs(price/c[i-3]-1) <= .02) & (price >= ma20)
+            level = h[i-25:i-5].max(axis=0)
+            extension = c[i-5:i].max(axis=0) / level - 1
+            retest = (pool & (extension >= .03) & (abs(price/level-1) <= .02)
+                      & (price >= op[i]) & (multiple <= .85))
+            gain = _rotation(c, i, industries, members, ma20)
+            week = price/c[i-5]-1
+            rotate = pool & (gain >= .20-1e-10) & (price >= ma20) & (week >= 0) & (week <= .03)
+            fb_ranks.update(FB_DRIFT=(drift, mom/returns.std(axis=0)), FB_FLOW=(flow, up_share),
+                         FB_RETEST=(retest, extension/volatility), FB_ROTATE=(rotate, gain))
         ranks["JOINT"] = ranks["G_TREND"]
         ranks["GW_SELECT"], ranks["GW_BALANCE"] = ranks["GW_RANK"], ranks["GW_WICK"]
         for name in ("C_TIME", "CT_TAKE", "CT_HOLD", "CT_SIZE", "CT_UP", "CT_CONFIRM"):
@@ -424,7 +466,9 @@ def choose(daily, days, start, last_signal, *, opening_filter, auctions=None):
             else:
                 mask, score = (votes > 0, votes) if name == "MIX_RISK" else ranks[name]
             ok = eligible.copy()
-            if family or fb_family:
+            if name in SINGLE_SLOT:
+                ok &= members
+            elif family or fb_family:
                 ok &= known
             if not np.isfinite(breadth[i-(1 if name == "C_REPAIR" else 4):i+1]).all():
                 ok[:] = False
@@ -456,6 +500,11 @@ def choose(daily, days, start, last_signal, *, opening_filter, auctions=None):
             if name in ("G_REVERT", "C_RESILIENT", "C_TIGHT", "C_FLUSH", "C_TIME"):
                 votes[leaders] += (1., .5)[:len(leaders)]
             for j in leaders[:2 if opening_filter else 1]:
+                if name in SINGLE_SLOT:
+                    plan = dict(code=stocks[j], signal_date=day, reference=float(price[j]),
+                                score=float(score[j]), industry=str(industries[j]),
+                                fixed_budget=SINGLE_SLOT[name], reason="OPEN_FILTER" if ok[j] else "INELIGIBLE")
+                    row.setdefault("fb_candidates", {})[name] = plan
                 if not ok[j]:
                     continue
                 if opening_filter:
@@ -470,6 +519,8 @@ def choose(daily, days, start, last_signal, *, opening_filter, auctions=None):
                     if ("lag" in policy and opening[j] < price[j]
                             and opening[j]/price[j]-1 < median_gap-policy["lag"]-1e-10):
                         continue
+                if name in SINGLE_SLOT:
+                    plan["reason"] = "ELIGIBLE"
                 picks.append(dict(date=entry, signal_date=day, code=stocks[j], weapon=name,
                                   industry=str(industries[j]) if known[j] else "",
                                   score=float(score[j]), reference=float(price[j])))

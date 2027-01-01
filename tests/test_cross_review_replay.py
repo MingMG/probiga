@@ -296,6 +296,33 @@ def _check_windows(prompts):
             review._gemini_command(120)
 
 
+def _check_codex_windows(ask, prompt):
+    # Use the provider's actual command and stdin writer, with a local echo in place of the model.
+    from tools import run_codex_web_bridge as bridge
+    popen = subprocess.Popen
+    probe = """import json, pathlib, sys
+wire = sys.stdin.buffer.read()
+schema = json.loads(pathlib.Path(sys.argv[sys.argv.index('--output-schema')+1]).read_bytes())
+assert schema == json.loads(json.loads(wire)['messages'][0]['content'])['response_schema']
+pathlib.Path(sys.argv[sys.argv.index('-o')+1]).write_bytes(wire)
+"""
+
+    def command(args, **kw):
+        length = len(subprocess.list2cmdline(args).encode("utf-16-le")) // 2
+        print("Codex command UTF-16 units", length)
+        assert length < 32767 and args[-1] == "-" and prompt not in " ".join(args)
+        return popen([sys.executable, "-c", probe, *args], **kw)
+
+    with patch.object(bridge, "_find_codex_executable", return_value=r"C:\Program Files\Codex\codex.exe"), \
+            patch.object(review._Reviewer, "version", return_value="offline"), \
+            patch.object(review._Reviewer, "environment_with_route", return_value=(None, {})), \
+            patch.object(subprocess, "Popen", command):
+        wire, _ = ask("codex", prompt, 15)
+    print("Codex stdin bytes", len(wire.encode()))
+    assert len(wire.encode()) <= bridge.RESEARCH_MAX_INPUT_BYTES
+    assert json.loads(wire)["messages"] == [{"role":"user", "content":prompt}]
+
+
 def test_single_winner_roster_remains_readable():
     data = replay()
     data.update(request={"history_from": 2024}, policies=dict.fromkeys(review._SINGLE_WINNER_POLICIES))
@@ -305,13 +332,15 @@ def test_single_winner_roster_remains_readable():
     assert all("top3_count" not in row for row in evidence["summary"])
 
 
-@pytest.mark.parametrize("size", [45, 61, 81, 93, 108, 128, 156])
+@pytest.mark.parametrize("size", [45, 61, 81, 93, 108, 128, 156, 184])
 def test_full_stress_review_redacts_orders_and_fits_windows(tmp_path, monkeypatch, size):
+    ask = review._ask
     monkeypatch.setattr(review, "find_agy_executable", lambda: r"C:\Program Files\AGY\agy.exe")
     halves = size >= 61
     roster = {45:review._THREE_WINNER_POLICIES, 61:review._HALF_WINNER_POLICIES,
               81:review._BREADTH_POLICIES, 93:review._PULLBACK_POLICIES, 108:review._SMOOTH_POLICIES,
-              128:review._COHORT_POLICIES, 156:review._BUDGET_POLICIES}[size]
+              128:review._COHORT_POLICIES, 156:review._BUDGET_POLICIES,
+              184:review._SLOT_POLICIES}[size]
     snapshot = {n:p for n,p in review.policies().items() if n in roster}
     assert len(snapshot) + len(review.STRATEGIES) == size
     h1, h2 = 40.12346, 43.144214
@@ -377,7 +406,17 @@ def test_full_stress_review_redacts_orders_and_fits_windows(tmp_path, monkeypatc
         assert set(task["response_schema"]["properties"]["strategy"]["enum"]) == set(review.STRATEGIES) | roster
         if size == 156:
             assert all(n in task["rules"] for n in ("FB_STEADY", "FB_ASYM", "FB_PULL", "FB_DIFF", "定额", "中上协"))
+        elif size == 184:
+            names = roster - review._BUDGET_POLICIES
+            assert len(names) == 28
+            assert names & review.IDEAS.keys() == {"FB_DRIFT","FB_FLOW","FB_RETEST","FB_ROTATE"}
+            assert all(n in task["rules"] for n in (
+                "FB_DRIFT", "FB_FLOW", "FB_RETEST", "FB_ROTATE", "单仓", "不因", "递补", "10000元",
+                "_FAST", "_SHORT", "_SMALL", "6500元", "_TRAIL", "7%", "2.5%", "_CONFIRM",
+                "09:31", "09:32", "_FLOAT", "20%", "冷却9", "跳六单", "中上协"))
+            assert all(public["half_stress_100"][n] == public["half_stress_100"]["CT_GREEN"] for n in names)
         elif size == 128:
+            assert "FB_" not in prompt
             assert all(n in task["rules"] for n in ("NC_BREAK", "NC_RS", "跳六单", "中上协"))
         elif size == 108:
             assert all(n in task["rules"] for n in (*review._SMOOTH_NAMES, "CG_SMOOTH", "09:31", "09:32", "MA20"))
@@ -421,6 +460,11 @@ def test_full_stress_review_redacts_orders_and_fits_windows(tmp_path, monkeypatc
         assert [r[0] for r in public["omit_max"]["C_TIME"]] == [50,100]
         assert "CT_CONFIRM" in public["minute_order"] and "CT_CONFIRM" not in public["close_order"]
     _check_windows(prompts)
+    if size == 184:
+        _check_codex_windows(ask, max(prompts, key=len))
+        altered = dict(snapshot, FB_DRIFT_FAST=dict(snapshot["FB_DRIFT_FAST"], cooldown=9))
+        with pytest.raises(ValueError, match="research policy snapshot"):
+            review._freeze(dict(data, policies=altered))
     if size >= 93:
         # A daily-only substitution, or a lost cost slot in a diagnostic window,
         # must fail before either CLI receives the evidence.
@@ -461,6 +505,8 @@ def test_historical_half_roster_rejects_missing_or_replaced_groups():
     (review._PULLBACK_POLICIES, "PB_SPACE", "PB_OTHER"),
     (review._PULLBACK_POLICIES, "PB_SPACE", "SM_SPACE"),
     (review._SMOOTH_POLICIES, "SM_RANGE", "SM_OTHER"),
+    (review._COHORT_POLICIES, "NC_RS", "FB_DRIFT"),
+    (review._SLOT_POLICIES, "FB_ROTATE_FLOAT", "FB_ROTATE_OTHER"),
 ])
 def test_reject_mixed_policy_rosters(roster, bad, replacement):
     data = replay()
