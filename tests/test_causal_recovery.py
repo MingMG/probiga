@@ -1,4 +1,7 @@
 """Business checkpoints belong to the exact scheduler run, never to elapsed time."""
+import sys
+from types import SimpleNamespace
+
 import pytest
 from sqlalchemy import create_engine, event, text
 
@@ -55,6 +58,7 @@ def queue():
 
     @event.listens_for(engine, "before_cursor_execute", retval=True)
     def sqlite_syntax(conn, cursor, statement, params, context, many):
+        statement = statement.replace("NOW() - INTERVAL 5 MINUTE", "datetime('now','-5 minutes')")
         statement = statement.replace(" FOR UPDATE", "").replace("NOW()", "CURRENT_TIMESTAMP")
         return statement.replace("LAST_INSERT_ID()", "last_insert_rowid()"), params
 
@@ -70,7 +74,7 @@ def queue():
         conn.exec_driver_sql("""CREATE TABLE st_job_v2(
             job_id TEXT PRIMARY KEY,job_type TEXT,idempotency_key TEXT,request_json TEXT,
             status TEXT,requested_by TEXT,requested_at TEXT,started_at TEXT,finished_at TEXT,
-            scheduler_run_uid TEXT,error_code TEXT,error_message TEXT)""")
+            scheduler_run_uid TEXT,error_code TEXT,error_message TEXT,result_ref TEXT,next_run_at TEXT)""")
     job_id = research.enqueue(engine, REQUEST)
     with engine.begin() as conn:
         conn.execute(text("""UPDATE st_job_v2 SET status='RUNNING',scheduler_run_uid=:uid,
@@ -115,3 +119,71 @@ def test_unrelated_or_uncertain_history_cannot_unlock_the_job(queue, change):
     with pytest.raises(RuntimeError, match="termination not confirmed"):
         research.enqueue(engine, REQUEST)
     assert state(engine) == ("RUNNING", UID, "timeout")
+
+
+@pytest.fixture
+def shared_slot(queue, monkeypatch, tmp_path):
+    engine, _ = queue
+    monkeypatch.setenv("PROBIGA_JOB_LOG_ROOT", str(tmp_path))
+    monkeypatch.setenv("PROBIGA_SCHEDULER_HISTORY_RUN_UID", UID)
+    monkeypatch.setenv("PROBIGA_SCHEDULER_TASK_TYPE", research.TASK)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE st_job_v2 SET status='COMPLETED',finished_at='2026-12-31 11:45:00'")
+        conn.exec_driver_sql("""CREATE TABLE st_scheduler_runtime AS
+            SELECT scheduler_instance_id instance_id,build_sha,'linux_standalone' executor_role,
+                   'standalone' mode,CURRENT_TIMESTAMP heartbeat_at FROM st_scheduled_task_history""")
+        conn.exec_driver_sql("UPDATE st_scheduled_task_history SET status='running',finished_at=NULL")
+    def validate(request):
+        if request.get("capital") != 50000:
+            raise ValueError("invalid capital")
+    module = SimpleNamespace(validate_request=validate, run=lambda *_: "b" * 64)
+    monkeypatch.setitem(sys.modules, "server.engine.universe_replay", module)
+    monkeypatch.setattr(research, "run", lambda *_: "c" * 64)
+    return engine
+
+
+@pytest.mark.parametrize("universe", [True, False])
+def test_two_research_types_share_one_slot_and_keep_distinct_receipts(shared_slot, universe):
+    legacy = research.request_for("2024-01-02", "2024-12-31", "2024-12-10")
+    wide = dict(study=research.UNIVERSE, capital=50000)
+    first, other = (wide, legacy) if universe else (legacy, wide)
+    job = research.enqueue(shared_slot, first)
+    assert job == research.enqueue(shared_slot, first)
+    with pytest.raises(RuntimeError, match="another research scope"):
+        research.enqueue(shared_slot, other)
+    result = research.worker(shared_slot)
+    assert result["job_id"] == job and result["result_ref"] == ("b" if universe else "c") * 64
+    assert research.enqueue(shared_slot, first) == job
+    with shared_slot.connect() as conn:
+        assert conn.execute(text("SELECT job_type FROM st_job_v2 WHERE job_id=:id"),
+                            {"id":job}).scalar_one() == (research.UNIVERSE if universe else research.JOB)
+        assert conn.exec_driver_sql("""SELECT COUNT(*) FROM st_job_v2
+            WHERE job_type='CAUSAL_REPLAY' AND status='COMPLETED'""").scalar_one() == (1 if universe else 2)
+    assert research.enqueue(shared_slot, other) != job
+
+
+def test_universe_rejects_bad_request_and_stored_type_change(shared_slot):
+    with pytest.raises(ValueError, match="invalid capital"):
+        research.enqueue(shared_slot, dict(study=research.UNIVERSE, capital=1))
+    job = research.enqueue(shared_slot, dict(study=research.UNIVERSE, capital=50000))
+    with shared_slot.begin() as conn:
+        conn.execute(text("UPDATE st_job_v2 SET job_type='CAUSAL_REPLAY' WHERE job_id=:id"), {"id":job})
+    with pytest.raises(ValueError, match="identity mismatch"):
+        research.worker(shared_slot)
+    with shared_slot.connect() as conn:
+        assert conn.execute(text("SELECT status FROM st_job_v2 WHERE job_id=:id"), {"id":job}).scalar_one() == "FAILED"
+
+
+def test_generic_worker_cannot_claim_or_reclaim_universe(shared_slot):
+    from server.trading_v2.job_worker import _claim_job
+    job = research.enqueue(shared_slot, dict(study=research.UNIVERSE, capital=50000))
+    with shared_slot.begin() as conn:
+        db = conn.connection.driver_connection
+        db.create_function("GET_LOCK", 2, lambda *_: 1)
+        db.create_function("RELEASE_LOCK", 1, lambda *_: 1)
+    assert _claim_job(shared_slot) is None
+    with shared_slot.begin() as conn:
+        conn.execute(text("UPDATE st_job_v2 SET status='RUNNING',started_at='2000-01-01' WHERE job_id=:id"), {"id":job})
+    assert _claim_job(shared_slot) is None
+    with shared_slot.connect() as conn:
+        assert conn.execute(text("SELECT status FROM st_job_v2 WHERE job_id=:id"), {"id":job}).scalar_one() == "RUNNING"

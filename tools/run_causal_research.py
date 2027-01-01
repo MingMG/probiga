@@ -31,6 +31,7 @@ from tools.env_config import load_project_env
 
 TASK = "causal_replay_research"
 JOB = "CAUSAL_REPLAY"
+UNIVERSE = "UNIVERSE_REPLAY"
 SCRIPT = "tools/run_causal_research.py"
 COSTS = (.0025, .005, .01)
 
@@ -141,27 +142,39 @@ def _replay_owner_finished(conn, slot, job):
     return True
 
 
+def _job_type(request):
+    if "study" not in request:
+        return JOB
+    if request["study"] != UNIVERSE:
+        raise ValueError("unknown research study")
+    from server.engine.universe_replay import validate_request
+    validate_request(request)
+    return UNIVERSE
+
+
 def enqueue(engine, request):
     """Register the business queue consumer once. Never enable the disabled native worker."""
+    kind = _job_type(request)
     encoded = json.dumps(request, sort_keys=True)
     identity = _hash(encoded.encode())
     payload = dict(task_name="五万元因果回放", group_name="strategy_v2", task_type=TASK,
                    script_path=SCRIPT, script_args="", interval_minutes=0, cron_time="",
-                   enabled=1, description="仅处理已登记 CAUSAL_REPLAY 业务请求，无真实委托")
+                   enabled=1, description="仅处理已登记的因果回放和全市场研究，无真实委托")
     upsert_scheduler_task(engine, payload, lookup_where="task_type=:t", lookup_params={"t": TASK},
                           update_exclude=set(payload))
     with engine.begin() as conn:
         slot = conn.execute(text("SELECT id,enabled,script_path,script_args,date_param,last_run_status "
                                  "FROM st_scheduled_tasks WHERE task_type=:t FOR UPDATE"), {"t": TASK}).one()
-        job = conn.execute(text("SELECT job_id,status,scheduler_run_uid,started_at,idempotency_key,request_json "
-                                "FROM st_job_v2 WHERE job_type=:t AND "
+        job = conn.execute(text("SELECT job_id,job_type,status,scheduler_run_uid,started_at,idempotency_key,request_json "
+                                "FROM st_job_v2 WHERE job_type IN (:t,:u) AND "
                                 "(status IN ('PENDING','RUNNING') OR idempotency_key=:k) FOR UPDATE"),
-                           {"t": JOB, "k": identity}).all()
+                           {"t": JOB, "u": UNIVERSE, "k": identity}).all()
         job_id = identity[:32]
         if any(j.job_id != job_id for j in job):
             raise RuntimeError("another research scope is active")
         prior = job[0] if job else None
-        if prior and (prior.idempotency_key != identity or json.loads(prior.request_json) != request):
+        if prior and (prior.job_type != kind or prior.idempotency_key != identity
+                      or json.loads(prior.request_json) != request):
             raise RuntimeError("research request identity mismatch")
         if prior and prior.status == "COMPLETED":
             return job_id
@@ -180,13 +193,13 @@ def enqueue(engine, request):
         if not job:
             conn.execute(text("INSERT INTO st_job_v2 (job_id,job_type,idempotency_key,request_json,status,"
                               "requested_by,requested_at) VALUES (:id,:t,:k,:r,'PENDING','research',NOW())"),
-                         dict(id=job_id, t=JOB, k=identity, r=encoded))
+                         dict(id=job_id, t=kind, k=identity, r=encoded))
         elif prior.status in ("RUNNING", "FAILED"):
             resumed = conn.execute(text("""
                 UPDATE st_job_v2 SET status='PENDING',started_at=NULL,finished_at=NULL,
                     scheduler_run_uid=NULL,error_code=NULL,error_message=NULL
                 WHERE job_id=:id AND job_type=:task AND status=:prior AND scheduler_run_uid=:uid
-            """), dict(id=job_id, task=JOB, prior=prior.status, uid=prior.scheduler_run_uid))
+            """), dict(id=job_id, task=kind, prior=prior.status, uid=prior.scheduler_run_uid))
             if resumed.rowcount != 1:
                 raise RuntimeError("research job ownership changed")
         conn.execute(text("UPDATE st_scheduled_tasks SET last_run_status='queued',updated_at=NOW() "
@@ -927,24 +940,34 @@ def worker(engine):
             AND h.task_type=:task AND s.executor_role='linux_standalone' AND s.mode='standalone'
             AND s.heartbeat_at >= NOW() - INTERVAL 5 MINUTE
             """), dict(uid=uid, task=TASK)).one()
-        job = conn.execute(text("SELECT job_id,request_json FROM st_job_v2 WHERE job_type=:t "
-                                "AND status='PENDING' FOR UPDATE"), {"t": JOB}).one_or_none()
+        job = conn.execute(text("SELECT job_id,job_type,idempotency_key,request_json FROM st_job_v2 "
+                                "WHERE job_type IN (:t,:u) AND status='PENDING' FOR UPDATE"),
+                           {"t": JOB, "u": UNIVERSE}).one_or_none()
         if not job:
             return {"status":"idle"}
         conn.execute(text("UPDATE st_job_v2 SET status='RUNNING',started_at=NOW(),scheduler_run_uid=:uid "
                           "WHERE job_id=:id"), dict(uid=uid,id=job.job_id))
     try:
         request = json.loads(job.request_json)
-        if request != request_for(request["start"], request["end"], request["last_signal"],
+        key = _hash(json.dumps(request, sort_keys=True).encode())
+        if job.job_type != _job_type(request) or job.idempotency_key != key or job.job_id != key[:32]:
+            raise ValueError("research request identity mismatch")
+        if job.job_type == UNIVERSE:
+            from server.engine.universe_replay import run as execute
+        elif request != request_for(request["start"], request["end"], request["last_signal"],
                                   request.get("history_from"),request.get("archive_digest"),request.get("flow_digest"),
                                   request.get("reference_digest"), request.get("auction_digest"),
                                   request.get("industry_digest")):
             raise ValueError("research protocol changed after registration")
+        else:
+            execute = run
         folder = root() / job.job_id
         folder.mkdir(parents=True, exist_ok=True)
         save(folder / "run.json", dict(request=request, scheduler=identity.scheduler_instance_id,
              build=identity.build_sha, run_uid=uid, job_id=job.job_id, pid=os.getpid()))
-        receipt = run(engine, folder, request)
+        receipt = execute(engine, folder, request)
+        if not re.fullmatch("[0-9a-f]{64}", receipt):
+            raise ValueError("invalid research receipt")
     except Exception as exc:
         with engine.begin() as conn:
             conn.execute(text("UPDATE st_job_v2 SET status='FAILED',finished_at=NOW(),error_code=:code,"

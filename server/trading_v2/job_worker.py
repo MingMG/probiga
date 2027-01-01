@@ -103,7 +103,7 @@ def _reclaim_expired_running_jobs(
             """
             SELECT job_id FROM st_job_v2
             WHERE status = 'RUNNING'
-              AND job_type NOT IN ('NATIVE_REPLAY','CAUSAL_REPLAY')
+              AND job_type NOT IN ('NATIVE_REPLAY','CAUSAL_REPLAY','UNIVERSE_REPLAY')
               AND finished_at IS NULL
               AND started_at IS NOT NULL
               AND started_at < :cutoff
@@ -145,7 +145,7 @@ def _claim_job(engine: Engine) -> dict[str, Any] | None:
                 text(
                     """
                     SELECT * FROM st_job_v2
-                    WHERE status = 'PENDING' AND job_type NOT IN ('NATIVE_REPLAY','CAUSAL_REPLAY')
+                    WHERE status = 'PENDING' AND job_type NOT IN ('NATIVE_REPLAY','CAUSAL_REPLAY','UNIVERSE_REPLAY')
                       AND (next_run_at IS NULL OR next_run_at <= :now)
                     ORDER BY requested_at, job_id
                     LIMIT 1 FOR UPDATE
