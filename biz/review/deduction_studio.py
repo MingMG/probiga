@@ -54,6 +54,12 @@ def _fmt_pct(value: Any, digits: int = 2) -> str:
     return f"{v:+.{digits}f}%"
 
 
+def _fmt_num(value: Any, spec: str = ".2f", suffix: str = "", fallback: str = "—") -> str:
+    if value is None:
+        return fallback
+    return f"{float(value):{spec}}{suffix}"
+
+
 def _cls_chg(value: Any) -> str:
     if value is None:
         return "neu"
@@ -287,7 +293,7 @@ def _render_slide_body(plan: Mapping[str, Any], slide_idx: int) -> str:
             idx_cards.append(
                 f'<div class="mini-card"><div class="lbl">{_esc(it["name"])}</div>'
                 f'<div class="val {_cls_chg(chg)}">{_fmt_pct(chg)}</div>'
-                f'<div class="sub">{it.get("close", 0):.2f}</div></div>'
+                f'<div class="sub">{_fmt_num(it.get("close"), ".2f")}</div></div>'
             )
         factor_bars = []
         for f in plan.get("factors") or []:
@@ -303,7 +309,7 @@ def _render_slide_body(plan: Mapping[str, Any], slide_idx: int) -> str:
             )
         amt_str = f'{m["sh_sz_trillion"]:.2f}万亿' if m.get("sh_sz_trillion") else "—"
         diff_str = (
-            f'较前日{"+" if m["amt_diff_yi"] >= 0 else ""}{m["amt_diff_yi"]:.0f}亿 ({m["amt_diff_pct"]:+.2f}%)'
+            f'较前日{"+" if m["amt_diff_yi"] >= 0 else ""}{m["amt_diff_yi"]:.0f}亿 ({_fmt_num(m.get("amt_diff_pct"), "+.2f", "%")})'
             if m.get("amt_diff_yi") is not None
             else "对比暂缺"
         )
@@ -315,12 +321,12 @@ def _render_slide_body(plan: Mapping[str, Any], slide_idx: int) -> str:
             f'{_svg_turnover_bars(plan.get("turnover_series") or [])}</div>'
             f'<div class="panel"><h3>全市场广度与 T-1 冻结因子风格（Q5 - Q1）</h3>'
             f'<div class="kpi-grid">'
-            f'<div class="kpi"><div class="lbl">上涨覆盖率</div><div class="val up">{m["up_coverage_pct"]:.1f}%</div></div>'
-            f'<div class="kpi"><div class="lbl">个股中位数</div><div class="val {_cls_chg(m["median_pct"])}">{m["median_pct"]:+.2f}%</div></div>'
-            f'<div class="kpi"><div class="lbl">市值加权</div><div class="val {_cls_chg(m["cap_weighted_pct"])}">{m["cap_weighted_pct"]:+.2f}%</div></div>'
-            f'<div class="kpi"><div class="lbl">±7%极端家数</div><div class="val"><span class="up">{m["ext_up"]}</span> / <span class="dn">{m["ext_dn"]}</span></div></div>'
+            f'<div class="kpi"><div class="lbl">上涨覆盖率</div><div class="val up">{_fmt_num(m.get("up_coverage_pct"), ".1f", "%")}</div></div>'
+            f'<div class="kpi"><div class="lbl">个股中位数</div><div class="val {_cls_chg(m.get("median_pct"))}">{_fmt_pct(m.get("median_pct"))}</div></div>'
+            f'<div class="kpi"><div class="lbl">市值加权</div><div class="val {_cls_chg(m.get("cap_weighted_pct"))}">{_fmt_pct(m.get("cap_weighted_pct"))}</div></div>'
+            f'<div class="kpi"><div class="lbl">±7%极端家数</div><div class="val"><span class="up">{m.get("ext_up", "—")}</span> / <span class="dn">{m.get("ext_dn", "—")}</span></div></div>'
             f'</div>'
-            f'<div class="sub-note">昨日强势股(前10%)今日平均反馈：<strong class="{_cls_chg(m["prev_strength_mean_pct"])}">{m["prev_strength_mean_pct"]:+.2f}%</strong>（正收益 {m["prev_strength_pos_pct"]:.1f}%）</div>'
+            f'<div class="sub-note">昨日强势股(前10%)今日平均反馈：<strong class="{_cls_chg(m.get("prev_strength_mean_pct"))}">{_fmt_pct(m.get("prev_strength_mean_pct"))}</strong>（正收益 {_fmt_num(m.get("prev_strength_pos_pct"), ".1f", "%")}）</div>'
             f'<div class="factors-box">{"".join(factor_bars)}</div>'
             f'</div></div>'
         )
@@ -339,11 +345,13 @@ def _render_slide_body(plan: Mapping[str, Any], slide_idx: int) -> str:
             f'<span class="chip">昨日#{x["rank"]} {_esc(x["name"])} <b class="{_cls_chg(x["change_pct"])}">{_fmt_pct(x["change_pct"])}</b></span>'
             for x in (plan.get("prev_ths_concepts") or [])[:6]
         )
+        rot_overlap_txt = f'{int(m["rot_overlap"])} 个' if m.get("rot_overlap") is not None else "暂缺"
+        rot_corr_txt = _fmt_num(m.get("rot_corr"), ".2f", fallback="暂缺")
         return (
             f'<div class="grid-2">'
             f'<div class="panel"><h3>申万一级行业涨跌中位数（领涨 vs 垫底）</h3>'
             f'{_svg_industry_bars(plan.get("leaders") or [], plan.get("laggards") or [])}'
-            f'<div class="sub-note">轮动状态：<strong>{_esc(m["rot_state"])}</strong> · 与 {plan["prev_trade_date"]} 前三重合 <strong>{m["rot_overlap"]}</strong> 个 · 相关系数 <strong class="dn">{m["rot_corr"]:.2f}</strong></div></div>'
+            f'<div class="sub-note">轮动状态：<strong>{_esc(m.get("rot_state") or "—")}</strong> · 与 {plan["prev_trade_date"]} 前三重合 <strong>{rot_overlap_txt}</strong> · 相关系数 <strong class="dn">{rot_corr_txt}</strong></div></div>'
             f'<div class="panel"><h3>今日同花顺概念热度前排</h3>'
             f'<table class="tbl"><thead><tr><th>热度</th><th>概念</th><th>当日涨跌</th><th>5日累计</th></tr></thead>'
             f'<tbody>{"".join(ths_rows) or "<tr><td colspan=4>暂无热度概念数据</td></tr>"}</tbody></table>'
@@ -403,8 +411,8 @@ def _render_slide_body(plan: Mapping[str, Any], slide_idx: int) -> str:
                 f'<tr><td><strong>{_esc(g["short_name"])}</strong> <span class="code">{_esc(g["stock_code"])}</span></td>'
                 f'<td><span class="tag">{_esc(g["board_tag"])}</span></td>'
                 f'<td>{_esc(g.get("sw_industry") or "—")}</td>'
-                f'<td class="up">{g["change_pct"]:+.2f}%</td>'
-                f'<td>{g["amount_yi"]:.1f}亿</td>'
+                f'<td class="up">{_fmt_pct(g.get("change_pct"))}</td>'
+                f'<td>{_fmt_num(g.get("amount_yi"), ".1f", "亿")}</td>'
                 f'<td>{lhb_txt}</td>'
                 f'<td class="inv">{_esc(g["invalidation"])}</td></tr>'
             )
@@ -422,10 +430,10 @@ def _render_slide_body(plan: Mapping[str, Any], slide_idx: int) -> str:
             v_cls = "up" if "晋级" in h["verdict"] or "上板" in h["verdict"] or "反核" in h["verdict"] or "延续" in h["verdict"] else "dn"
             hot_rows.append(
                 f'<tr><td>#{h["prev_rank"]} <strong>{_esc(h["short_name"])}</strong> <span class="code">{_esc(h["stock_code"])}</span></td>'
-                f'<td class="{_cls_chg(h["prev_change_pct"])}">{h["prev_change_pct"]:+.2f}%</td>'
-                f'<td class="{_cls_chg(h["change_pct"])}">{h["change_pct"]:+.2f}%</td>'
-                f'<td class="{_cls_chg(h["low_pct"])}">{_fmt_pct(h.get("low_pct"))}</td>'
-                f'<td>{h["amount_yi"]:.1f}亿</td>'
+                f'<td class="{_cls_chg(h.get("prev_change_pct"))}">{_fmt_pct(h.get("prev_change_pct"))}</td>'
+                f'<td class="{_cls_chg(h.get("change_pct"))}">{_fmt_pct(h.get("change_pct"))}</td>'
+                f'<td class="{_cls_chg(h.get("low_pct"))}">{_fmt_pct(h.get("low_pct"))}</td>'
+                f'<td>{_fmt_num(h.get("amount_yi"), ".1f", "亿")}</td>'
                 f'<td class="{v_cls}"><strong>{_esc(h["verdict"])}</strong></td></tr>'
             )
         dec_rows = []
@@ -434,8 +442,8 @@ def _render_slide_body(plan: Mapping[str, Any], slide_idx: int) -> str:
             dec_rows.append(
                 f'<tr><td><strong>{_esc(d["short_name"])}</strong> <span class="code">{_esc(d["stock_code"])}</span></td>'
                 f'<td>{_esc(d.get("sw_industry") or "—")}</td>'
-                f'<td class="dn">{d["change_pct"]:+.2f}%</td>'
-                f'<td>{d["amount_yi"]:.1f}亿</td>'
+                f'<td class="dn">{_fmt_pct(d.get("change_pct"))}</td>'
+                f'<td>{_fmt_num(d.get("amount_yi"), ".1f", "亿")}</td>'
                 f'<td class="{"up" if d["above_ma5"] else "dn"}">{ma5_txt}</td></tr>'
             )
         return (
@@ -461,7 +469,7 @@ def _render_slide_body(plan: Mapping[str, Any], slide_idx: int) -> str:
                 f'<strong>{_esc(card["short_name"])}</strong> <span class="code">{_esc(card["stock_code"])}</span></div>'
                 f'<div class="{_cls_chg(chg)} cc-pct">{_fmt_pct(chg)} <span class="cc-sub">低 {_fmt_pct(card.get("low_pct"))} · {card.get("amount_yi") or 0:.1f}亿</span></div></div>'
                 f'{_svg_intraday_and_kline(card, idx_min)}'
-                f'<div class="cc-foot"><span>{_esc(card["board_tag"])} · 现价 {card["close"]:.2f}</span>'
+                f'<div class="cc-foot"><span>{_esc(card["board_tag"])} · 现价 {_fmt_num(card.get("close"), ".2f")}</span>'
                 f'<span class="inv">失效：{_esc(card["invalidation"])}</span></div></div>'
             )
         return f'<div class="grid-2-tight">{"".join(cards_html)}</div>'
