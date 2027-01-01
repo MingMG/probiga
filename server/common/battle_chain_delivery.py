@@ -472,24 +472,33 @@ def build_cool_off_guard(
         else:
             break
 
+    from server.engine.verified_strategy import ACCOUNT_CAPITAL_YUAN
+
     merged_holdings = list(holdings) if holdings is not None else _load_real_holdings_enriched(engine, td_resolved or _now_shanghai().date().isoformat())
     float_pnl, tot_mv, tot_cost, single_stops = _compute_weighted_holdings_pnl(merged_holdings)
     if float_pnl is None:
         float_pnl = (live_ledger or {}).get("live_execution", {}).get("floating_pnl_pct")
 
-    triggered = bool(consec_losses >= 3 or (float_pnl is not None and float(float_pnl) <= -8.0))
+    # Measure drawdown against at least the 5w account base so a tiny leftover test lot (<5k) cannot false-lock the cockpit.
+    if tot_cost > 0 and tot_mv > 0:
+        account_dd_pct = round((tot_mv - tot_cost) / max(tot_cost, ACCOUNT_CAPITAL_YUAN) * 100.0, 2)
+    else:
+        account_dd_pct = float_pnl
+
+    triggered = bool(consec_losses >= 3 or (account_dd_pct is not None and float(account_dd_pct) <= -8.0))
     if triggered:
         parts = []
         if consec_losses >= 3:
             parts.append(f"近期连续亏损 {consec_losses} 笔")
-        if float_pnl is not None and float(float_pnl) <= -8.0:
-            parts.append(f"合并总持仓市值加权浮亏 {float(float_pnl):+.2f}% 触发回撤刹车线(-8%)")
+        if account_dd_pct is not None and float(account_dd_pct) <= -8.0:
+            parts.append(f"合并账户浮亏 {float(account_dd_pct):+.2f}% 触发回撤刹车线(-8%)")
         return {
             "triggered": True,
             "cap_pct": 10,
             "cool_off_days": 2,
             "consecutive_losses": consec_losses,
             "floating_pnl_pct": float_pnl,
+            "account_drawdown_pct": account_dd_pct,
             "total_market_value": tot_mv,
             "total_cost_value": tot_cost,
             "holdings_count": len(merged_holdings),
@@ -499,18 +508,20 @@ def build_cool_off_guard(
         }
     single_desc = ", ".join(f"{s['stock_code']}({float(s['pnl_pct']):+.2f}%)" for s in single_stops)
     single_note = f"（注：个股 {single_desc} 仍触发单票 EXIT_STOP 红线）" if single_stops else ""
+    dd_txt = f"{float(account_dd_pct):+.2f}%" if account_dd_pct is not None else "—"
     return {
         "triggered": False,
         "cap_pct": None,
         "cool_off_days": 0,
         "consecutive_losses": consec_losses,
         "floating_pnl_pct": float_pnl,
+        "account_drawdown_pct": account_dd_pct,
         "total_market_value": tot_mv,
         "total_cost_value": tot_cost,
         "holdings_count": len(merged_holdings),
         "single_stop_alerts": single_stops,
-        "label": "冷静期未触发（按合并总持仓加权浮盈亏正常执行）",
-        "reason": f"合并总持仓加权浮盈亏 {f'{float_pnl:+.2f}%' if float_pnl is not None else '—'}，未触及连亏3笔或-8%全局刹车线{single_note}",
+        "label": "冷静期未触发（按账户基准浮盈亏正常执行）",
+        "reason": f"按账户基准浮盈亏 {dd_txt}（持仓市值 ¥{tot_mv:,.0f}），未触及连亏3笔或-8%全局刹车线{single_note}",
     }
 
 
@@ -1605,14 +1616,21 @@ def dispatch_battle_chain(
     )
     self_review_doc = None
     if window in {"auction", "review"}:
-        # Automatic simulation-only unified paper trading loop + parallel Challenger Arena (zero real orders)
+        # Automatic simulation-only unified paper trading loop + parallel Challenger Arena (zero real orders).
+        # Isolate simulation sizing from manual real-account cool_off_guard so paper ledger tracks true strategy caps.
+        paper_caps_live = resolve_effective_position_caps(
+            base_policy_live,
+            external_gate=ext_gate_live,
+            cool_off_guard=None,
+            has_candidates=bool(pool.get("flat_items")),
+        )
         try:
             from server.engine.solo_risk_guard import sync_unified_paper_ledger
             sync_unified_paper_ledger(
                 engine,
                 market_truth=truth,
                 action_pool=pool,
-                effective_caps=eff_caps_live,
+                effective_caps=paper_caps_live,
                 mode="auction" if window == "auction" else "review",
             )
         except Exception as exc:

@@ -220,6 +220,25 @@ def test_item1_weighted_cool_off_guard_and_single_exit_stop():
     stop_codes = {s["stock_code"]: s["verdict"] for s in guard["single_stop_alerts"]}
     assert stop_codes.get("588000") == "EXIT_STOP"
 
+    # Tiny leftover test residue alone (¥1,052 cost -> ¥774 mv, -¥278 = -0.56% of 5w account)
+    # must NOT false-lock the whole 5w cockpit to 10%/5%, while still flagging 588000 as EXIT_STOP!
+    tiny_guard = build_cool_off_guard(
+        eng,
+        holdings=[{"stock_code": "588000", "stock_name": "科创50ETF", "source": "GUOJIN_REAL", "cost_price": 1.754, "close": 1.29, "qty": 600, "market_value": 774.0, "pnl_pct": -26.45}],
+        trade_date="2026-12-31",
+    )
+    assert tiny_guard["triggered"] is False
+    assert tiny_guard["account_drawdown_pct"] == -0.56
+    assert tiny_guard["single_stop_alerts"][0]["stock_code"] == "588000"
+
+    # Genuine >=8% account drawdown (¥45,000 cost -> ¥40,500 mv, -¥4,500 = -9.0% of 5w account) MUST still trigger!
+    real_dd_guard = build_cool_off_guard(
+        eng,
+        holdings=[{"stock_code": "600100", "stock_name": "重仓亏", "source": "GUOJIN_REAL", "cost_price": 10.0, "close": 9.0, "qty": 4500, "market_value": 40500.0, "pnl_pct": -10.0}],
+        trade_date="2026-12-31",
+    )
+    assert real_dd_guard["triggered"] is True and real_dd_guard["cap_pct"] == 10 and real_dd_guard["account_drawdown_pct"] == -9.0
+
 
 # ---------------------------------------------------------------------------
 # Item 2: Unified four-lane automatic simulation paper ledger (SIMULATION_ONLY)
