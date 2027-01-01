@@ -545,7 +545,7 @@
         el.querySelectorAll('[data-desk-auto]').forEach(function (btn) {
             btn.addEventListener('click', function () {
                 var item = list[Number(btn.dataset.deskAuto)];
-                attachAndRun(item, { sendNow: false, autoContinue: true, mode: 'gpt', statusText: '已接管并启动有界自动续跑（最多 5 轮）：' + item.title });
+                attachAndRun(item, { sendNow: true, autoContinue: true, mode: 'gpt', statusText: '已立即发出本轮指令并开启有界自动续跑（最多 5 轮）：' + item.title });
             });
         });
         el.querySelectorAll('[data-desk-open]').forEach(function (btn) {
