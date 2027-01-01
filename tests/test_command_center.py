@@ -14,6 +14,7 @@ from server.common.config import Settings, get_settings
 from tools.run_command_center_bridge import (
     _verify_managed_write_worktree,
     collect_cc_switch_usage,
+    parse_aliyun_probe_output,
     parse_structured_reply,
 )
 
@@ -365,3 +366,52 @@ def test_cc_switch_ro_collector_and_meta_parser(tmp_path):
     )
     clean, sug, dec, sr = parse_structured_reply(raw)
     assert clean == "已完成因子 IC 检验。" and sug == "继续跑样本外分层回测" and dec is False and sr == "continue_safe"
+
+
+def test_aliyun_edge_probe_parser_and_windows_hosted_overview(cc_env, monkeypatch):
+    ok_raw = (
+        "HOST=iZwz9byapurj\n"
+        "LOAD=0.36 2\n"
+        "MEM=3664773120 2487222272\n"
+        "DISK=42949672960 17179869184\n"
+        "NGINX=active\n"
+        "PORTS=127.0.0.1:18000 127.0.0.1:18090 0.0.0.0:80 0.0.0.0:443\n"
+    )
+    parsed = parse_aliyun_probe_output(ok_raw, ssh_host="47.113.123.190")
+    assert parsed is not None
+    assert parsed["host_id"] == "aliyun-prod"
+    assert parsed["biz_status"] == "OK"
+    assert parsed["cpu_pct"] == 18.0
+    assert parsed["disk_free_gb"] == 16.0
+    assert all(p["running"] for p in parsed["processes"])
+
+    broken = parse_aliyun_probe_output(ok_raw.replace("127.0.0.1:18000 ", ""), ssh_host="47.113.123.190")
+    assert broken is not None and broken["biz_status"] == "ERROR"
+
+    store.upsert_host_heartbeat(cc_env, parsed)
+    store.upsert_host_heartbeat(cc_env, {
+        "host_id": "windows-local",
+        "display_name": "我的电脑（Windows 主机）",
+        "role": "主站 + QMT",
+        "platform": "windows",
+        "biz_status": "OK",
+        "cpu_pct": 12.0,
+        "mem_pct": 45.0,
+        "processes": [{"name": "QMT 客户端", "running": True, "detail": "在线"}],
+    })
+    monkeypatch.setattr(aggregator, "_probe_linux_health", lambda: {
+        "ok": True, "deployment_mode": "production", "version_sha": "ade1b370",
+        "version_match": True, "database_ok": True,
+    })
+    monkeypatch.setattr(aggregator, "_probe_daily_delivery", lambda: {"available": False})
+    monkeypatch.setattr(aggregator, "_probe_qmt_bridge", lambda: {"available": False})
+    monkeypatch.setattr(aggregator, "_probe_project_workflow", lambda: [])
+    monkeypatch.setattr(aggregator.os, "name", "nt")
+
+    ov = aggregator.build_overview(db_path=cc_env, bypass_cache=True)
+    aliyun = next(h for h in ov["hosts"] if h["host_id"] == "aliyun-prod")
+    win = next(h for h in ov["hosts"] if h["host_id"] == "windows-local")
+    assert aliyun["cpu_pct"] == 18.0 and aliyun["disk_free_gb"] == 16.0
+    assert aliyun["platform"] == "linux"
+    assert win["version_sha"] == "ade1b370"
+    assert any("Web API" in p["name"] for p in win["processes"])

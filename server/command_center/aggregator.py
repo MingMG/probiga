@@ -563,10 +563,34 @@ def build_overview(db_path: str | Path | None = None, *, bypass_cache: bool = Fa
             degraded.append(err)
     pw_tasks = pw_data if (pw_ok and isinstance(pw_data, list)) else []
 
-    aliyun_card = _build_aliyun_host_card(now, h_ok, h_data, h_err)
-    stored_hosts = [h for h in store.list_hosts(db_path, now=now) if h["host_id"] != "aliyun-prod"]
-    hosts = [aliyun_card, *stored_hosts]
-    windows_host = next((h for h in stored_hosts if h["platform"].startswith("win") or "windows" in h["host_id"]), None)
+    all_stored = store.list_hosts(db_path, now=now)
+    stored_aliyun = next((h for h in all_stored if h["host_id"] == "aliyun-prod"), None)
+    other_hosts = [h for h in all_stored if h["host_id"] != "aliyun-prod"]
+    windows_host = next((h for h in other_hosts if h["platform"].startswith("win") or "windows" in h["host_id"]), None)
+
+    if os.name == "nt" and stored_aliyun is not None and stored_aliyun.get("connection_state") != "NEVER_SEEN":
+        # Windows-hosted ProBigA + Alibaba Cloud edge gateway: use real SSH-probed Aliyun card
+        # and surface local Web API / MySQL health directly on the Windows ProBigA host card.
+        aliyun_card = stored_aliyun
+        if windows_host is not None:
+            h = h_data if isinstance(h_data, dict) else {}
+            db_ok = h.get("database_ok")
+            api_ok = bool(h_ok and h.get("ok") is not False)
+            extra_procs = [
+                {"name": "ProBigA Web API (:18000)", "running": api_ok, "detail": "主站响应正常" if api_ok else f"异常（{h_err or h.get('raw_status') or 'unhealthy'}）"},
+                {"name": "MySQL 连接探测", "running": bool(db_ok), "detail": "SELECT 1 正常" if db_ok else "未就绪/未连接"},
+            ]
+            existing_names = {str(p.get("name") or "") for p in (windows_host.get("processes") or []) if isinstance(p, dict)}
+            windows_host["processes"] = [p for p in extra_procs if p["name"] not in existing_names] + list(windows_host.get("processes") or [])
+            if h.get("version_sha"):
+                windows_host["version_sha"] = h["version_sha"]
+                windows_host["version_match"] = h.get("version_match")
+            if not api_ok or db_ok is False:
+                windows_host["biz_status"] = "ERROR"
+                windows_host["biz_summary"] = "Web API 或 MySQL 主库健康探测异常"
+    else:
+        aliyun_card = _build_aliyun_host_card(now, h_ok, h_data, h_err)
+    hosts = [aliyun_card, *other_hosts]
 
     sessions = store.list_sessions(db_path, limit=30)
     usage = store.get_usage_snapshot(db_path, now=now)
