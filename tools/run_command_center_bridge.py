@@ -63,6 +63,9 @@ def _configure_logging(state_dir: Path, verbose: bool = False) -> None:
         fh = RotatingFileHandler(log_path, maxBytes=2_000_000, backupCount=3, encoding="utf-8")
         fh.setFormatter(fmt)
         root.addHandler(fh)
+    if not verbose:
+        logging.getLogger("httpx").setLevel(logging.WARNING)
+        logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
 # ---------------------------------------------------------------------------
@@ -1374,7 +1377,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--display-name", default=os.environ.get("PROBIGA_CC_HOST_NAME", "我的电脑（Windows 主机）"))
     parser.add_argument("--heartbeat-interval", type=float, default=10.0)
     parser.add_argument("--usage-interval", type=float, default=60.0)
-    parser.add_argument("--aliyun-interval", type=float, default=30.0)
+    parser.add_argument("--aliyun-interval", type=float, default=20.0)
     parser.add_argument("--once", action="store_true", help="Send one heartbeat + usage snapshot and exit")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv)
@@ -1414,6 +1417,33 @@ def main(argv: list[str] | None = None) -> int:
                     logger.info("One-shot aliyun heartbeat ok")
             return 0
 
+        usage_lock = threading.Lock()
+        pending_usage: list[dict[str, Any] | None] = [None]
+
+        def _usage_collector_loop() -> None:
+            while not stop_event.is_set():
+                try:
+                    snap = collect_usage_snapshot()
+                    with usage_lock:
+                        pending_usage[0] = snap
+                except Exception as exc:
+                    logger.warning("Usage snapshot failed: %s", exc)
+                stop_event.wait(max(20.0, args.usage_interval))
+
+        def _aliyun_probe_loop() -> None:
+            ali_client = CommandCenterClient(args.server_url, args.token)
+            try:
+                while not stop_event.is_set():
+                    try:
+                        aliyun_hb = collect_aliyun_edge_heartbeat()
+                        if aliyun_hb:
+                            ali_client.heartbeat(aliyun_hb)
+                    except Exception as exc:
+                        logger.warning("Alibaba Cloud heartbeat failed: %s", exc)
+                    stop_event.wait(max(10.0, args.aliyun_interval))
+            finally:
+                ali_client.close()
+
         threads = [
             threading.Thread(
                 target=_provider_worker_loop,
@@ -1431,17 +1461,16 @@ def main(argv: list[str] | None = None) -> int:
             )
             for prov in ("gemini", "gpt")
         ]
+        threads.append(threading.Thread(target=_usage_collector_loop, name="cc-usage-collector", daemon=True))
+        if args.aliyun_interval > 0:
+            threads.append(threading.Thread(target=_aliyun_probe_loop, name="cc-aliyun-probe", daemon=True))
         for t in threads:
             t.start()
 
-        last_usage_at = 0.0
-        last_aliyun_at = 0.0
         while not stop_event.is_set():
-            now_m = time.monotonic()
-            usage_snap = None
-            if now_m - last_usage_at >= args.usage_interval:
-                usage_snap = collect_usage_snapshot()
-                last_usage_at = now_m
+            with usage_lock:
+                usage_snap = pending_usage[0]
+                pending_usage[0] = None
             hb = build_host_heartbeat(
                 host_id=args.host_id,
                 display_name=args.display_name,
@@ -1453,14 +1482,10 @@ def main(argv: list[str] | None = None) -> int:
                 client.heartbeat(hb)
             except Exception as exc:
                 logger.warning("Heartbeat failed: %s", exc)
-            if args.aliyun_interval > 0 and (now_m - last_aliyun_at >= args.aliyun_interval):
-                last_aliyun_at = now_m
-                aliyun_hb = collect_aliyun_edge_heartbeat()
-                if aliyun_hb:
-                    try:
-                        client.heartbeat(aliyun_hb)
-                    except Exception as exc:
-                        logger.warning("Alibaba Cloud heartbeat failed: %s", exc)
+                if usage_snap is not None:
+                    with usage_lock:
+                        if pending_usage[0] is None:
+                            pending_usage[0] = usage_snap
             stop_event.wait(max(5.0, args.heartbeat_interval))
     except KeyboardInterrupt:
         stop_event.set()

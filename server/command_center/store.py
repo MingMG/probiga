@@ -29,8 +29,8 @@ _ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,96}$")
 _MAX_EVENTS = 2000
 _MAX_HOSTS = 32
 _MAX_JSON_BYTES = 128_000
-_HOST_STALE_SECONDS = 30.0
-_HOST_OFFLINE_SECONDS = 90.0
+_HOST_STALE_SECONDS = 75.0
+_HOST_OFFLINE_SECONDS = 180.0
 
 VALID_MODES = frozenset({"both", "gemini", "gpt"})
 VALID_PROVIDERS = frozenset({"gemini", "gpt"})

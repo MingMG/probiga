@@ -85,10 +85,14 @@ def test_multi_host_staleness_never_seen_and_online_biz_alert(cc_env, monkeypatc
     assert win["connection_state"] == "ONLINE"
     assert win["biz_status"] == "OK"
 
-    # Lost >30s heartbeat -> STALE
-    win_stale = next(h for h in store.list_hosts(cc_env, now=now + 40) if h["host_id"] == "windows-local")
+    # 45s remains ONLINE (tolerates slow SSH/usage jitter without flapping); >75s -> STALE; >180s -> OFFLINE
+    win_ok = next(h for h in store.list_hosts(cc_env, now=now + 45) if h["host_id"] == "windows-local")
+    assert win_ok["connection_state"] == "ONLINE"
+    win_stale = next(h for h in store.list_hosts(cc_env, now=now + 80) if h["host_id"] == "windows-local")
     assert win_stale["connection_state"] == "STALE"
     assert win_stale["biz_status"] == "ERROR"
+    win_off = next(h for h in store.list_hosts(cc_env, now=now + 200) if h["host_id"] == "windows-local")
+    assert win_off["connection_state"] == "OFFLINE"
 
     # Online host with WARN biz_status -> host_biz_alert surfaces in overview actions
     store.upsert_host_heartbeat(cc_env, {
