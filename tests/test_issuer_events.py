@@ -65,3 +65,20 @@ def test_prior_release_time_t1_gap_protection_and_sizing():
     pick["disclosure"] = days[0]
     with pytest.raises(ValueError):
         run("AMAM")
+
+
+@pytest.mark.parametrize("rule,decision", [("AMAM", "1025"), ("PMAM", "1025"), ("PMPM", "1440")])
+def test_halted_maturity_retains_planned_clock_before_next_session(rule, decision):
+    days = list(map(str, np.busday_offset("2025-01-06", np.arange(8))))
+    pick = dict(code="600001", industry="B", date=days[0], signal_date="2025-01-03", index=0,
+                reference=10., published="2024-09-30", risk=2500, family="GUIDE",
+                disclosure="2025-01-05", article="AN20250105001234")
+    market = {("600001", d): dict(frame=np.tile([1000, 1000, 1000, 1000, 9000], (len(GRID), 1)),
+                                 excluded=False, exit_verified=True, pre_close=10., close=10.,
+                                 **limits("600001", d, 10.)) for d in days}
+    market["600001", days[1]] = {"notice": "TEST_HALT"}
+    t = order(pick, days, market, rule, "PRIMARY")
+    assert t["exit_decision"] == days[1]+" "+decision
+    assert t["reason"] == "TIME" and t["trigger"] is None
+    assert t["blocked"] == [[days[1], "SUSPENDED", "TEST_HALT"]]
+    assert t["exit"] == days[2]+" 1035"
