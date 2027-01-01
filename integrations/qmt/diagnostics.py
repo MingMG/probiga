@@ -191,7 +191,24 @@ def diagnostics(*, timeout: int = 8, cache_seconds: int = 15, force: bool = Fals
             return dict(_diagnostics_cache[1])
 
     client = client_status()
-    sdk = bridge_status(timeout=timeout)
+    if os.name == "nt" and not client["running"]:
+        # Avoid an 8s ping timeout hang when XtMiniQmt.exe is confirmed not running.
+        runtime_path = bridge.python_path()
+        configured = bridge.is_configured()
+        sdk = {
+            "configured": configured,
+            "python_path": str(runtime_path),
+            "python_exists": runtime_path.is_file(),
+            "connected": False,
+            "error_code": "CLIENT_NOT_RUNNING" if configured else "SDK_RUNTIME_MISSING",
+            "error": (
+                f"{CLIENT_PROCESS_NAME} is not running"
+                if configured
+                else "QMT Python runtime or worker is missing"
+            ),
+        }
+    else:
+        sdk = bridge_status(timeout=timeout)
     if not client["installed"]:
         status = "error"
     elif not client["running"] or not sdk["connected"]:

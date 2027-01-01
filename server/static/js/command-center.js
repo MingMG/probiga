@@ -316,14 +316,16 @@
                 '</button>';
         }).join('');
 
-        var qmtOverallCls = qmt.overall === 'OK' ? 'ok' : (qmt.overall === 'WARN' ? 'warn' : '');
+        var qmtOverallCls = qmt.overall === 'OK' ? 'ok' : (qmt.overall === 'ERROR' ? 'err' : (qmt.overall === 'WARN' ? 'warn' : ''));
+        var qmtOverallLabel = qmt.overall === 'IDLE' ? '休市待机' : qmt.overall;
         var qmtHtml =
             '<div class="cc-card" style="background:#ffffff">' +
-            '  <div class="cc-sec-head"><strong>QMT 与实盘只读通道（五项分项核验，互不冒充）</strong><span class="cc-badge ' + qmtOverallCls + '">' + esc(qmt.overall) + '</span></div>' +
+            '  <div class="cc-sec-head"><strong>QMT 与实盘只读通道（五项分项核验，互不冒充）</strong><span class="cc-badge ' + qmtOverallCls + '">' + esc(qmtOverallLabel) + '</span></div>' +
             '  <div class="cc-grid-4" style="grid-template-columns:repeat(auto-fit,minmax(160px,1fr))">' +
             (qmt.checks || []).map(function (c) {
-                var cls = c.state === 'PASS' ? 'ok' : (c.state === 'WARN' ? 'warn' : '');
-                return '<div class="cc-card"><div><span class="cc-badge ' + cls + '">' + esc(c.state) + '</span></div><strong>' + esc(c.label) + '</strong><span class="cc-sub">' + esc(c.detail) + '</span></div>';
+                var cls = c.state === 'PASS' ? 'ok' : (c.state === 'ERROR' ? 'err' : (c.state === 'WARN' ? 'warn' : ''));
+                var lbl = c.state === 'IDLE' ? '待机' : c.state;
+                return '<div class="cc-card"><div><span class="cc-badge ' + cls + '">' + esc(lbl) + '</span></div><strong>' + esc(c.label) + '</strong><span class="cc-sub">' + esc(c.detail) + '</span></div>';
             }).join('') +
             '  </div>' +
             '</div>';

@@ -473,3 +473,70 @@ def test_real_7d_usage_excludes_stale_cc_switch_and_splits_live_models(tmp_path)
     assert by_m["claude-opus-5-5-high"]["group"] == "claude" and by_m["claude-opus-5-5-high"]["cache_hit_pct"] == 95.0
     assert a_daily[now_cn.strftime("%Y-%m-%d")]["gemini"] == 101000
     assert a_daily[now_cn.strftime("%Y-%m-%d")]["claude"] == 20500
+
+
+def test_qmt_holiday_calendar_fast_diagnostics_and_clarity(monkeypatch):
+    from datetime import datetime
+    from sqlalchemy import create_engine, text
+    from integrations.qmt import diagnostics as qmt_diag
+    from server.api.routers import health as health_router
+
+    # 1. Trading calendar distinguishes Friday holiday (2027-01-01) vs trading day (2027-01-04)
+    cal_engine = create_engine("sqlite+pysqlite:///:memory:")
+    with cal_engine.begin() as conn:
+        conn.execute(text("CREATE TABLE si_trade_calendar (trade_date TEXT PRIMARY KEY, trade_status INT)"))
+        conn.execute(text("INSERT INTO si_trade_calendar VALUES ('2027-01-01', 0), ('2027-01-04', 1)"))
+    monkeypatch.setattr(health_router, "get_engine", lambda: cal_engine)
+    assert health_router._is_trading_time(datetime(2027, 1, 1, 13, 10)) is False
+    assert health_router._is_trading_time(datetime(2027, 1, 4, 10, 0)) is True
+    cal_engine.dispose()
+
+    # 2. diagnostics() skips 8s bridge.ping() timeout on Windows when XtMiniQmt.exe is not running
+    ping_called = []
+    monkeypatch.setattr(qmt_diag.os, "name", "nt")
+    monkeypatch.setattr(qmt_diag, "client_status", lambda: {
+        "provider": "gj_qmt", "installed": True, "client_path": r"D:\QMT\XtMiniQmt.exe",
+        "client_version": "2.1.19.0", "running": False, "processes": [],
+    })
+    monkeypatch.setattr(qmt_diag.bridge, "is_configured", lambda: True)
+    monkeypatch.setattr(qmt_diag.bridge, "ping", lambda **kw: ping_called.append(kw))
+    res = qmt_diag.diagnostics(force=True)
+    assert ping_called == []
+    assert res["sdk"]["error_code"] == "CLIENT_NOT_RUNNING"
+
+    # 3. Holiday off-market QMT summary reports IDLE with concrete Chinese details (never false WARN/UNKNOWN)
+    qmt_idle = aggregator._build_qmt_summary(
+        True,
+        {
+            "available": True, "status": "warn", "collector_mode": "local_sdk_probe",
+            "is_trading_day": False, "trading_now": False, "stock_status": "ok",
+            "row_count": 0, "total_rows": 5182, "client_installed": True,
+            "client_version": "2.1.19.0", "client_running": False,
+            "sdk_configured": True, "sdk_connected": False, "sdk_error_code": "CLIENT_NOT_RUNNING",
+            "big_qmt_enabled": False, "model_instance_id": None,
+            "automatic_real_order_submission": False, "real_order_authority": False,
+        },
+        {"connection_state": "ONLINE", "processes": [{"name": "QMT 客户端", "running": False, "detail": "未检测到客户端进程"}]},
+    )
+    assert qmt_idle["overall"] == "IDLE"
+    assert all(c["state"] in ("PASS", "IDLE") for c in qmt_idle["checks"])
+    assert "5,182" in qmt_idle["checks"][2]["detail"]
+    assert "MiniQMT SDK" in qmt_idle["checks"][3]["detail"]
+
+    # 4. Real trading hours with QMT not running MUST still fire WARN
+    qmt_trading_warn = aggregator._build_qmt_summary(
+        True,
+        {
+            "available": True, "status": "warn", "collector_mode": "local_sdk_probe",
+            "is_trading_day": True, "trading_now": True, "stock_status": "warn",
+            "row_count": 0, "total_rows": 5182, "client_installed": True,
+            "client_version": "2.1.19.0", "client_running": False,
+            "sdk_configured": True, "sdk_connected": False, "sdk_error_code": "CLIENT_NOT_RUNNING",
+            "big_qmt_enabled": False, "model_instance_id": None,
+            "automatic_real_order_submission": False, "real_order_authority": False,
+        },
+        {"connection_state": "ONLINE", "processes": [{"name": "QMT 客户端", "running": False, "detail": "未检测到客户端进程"}]},
+    )
+    assert qmt_trading_warn["overall"] == "WARN"
+    assert qmt_trading_warn["checks"][0]["state"] == "WARN"
+    assert qmt_trading_warn["checks"][2]["state"] == "WARN"
