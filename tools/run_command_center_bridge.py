@@ -862,12 +862,301 @@ def collect_usage_snapshot() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Read-Only Desktop Native Session Discovery (Codex Desktop + Antigravity)
+# ---------------------------------------------------------------------------
+
+_USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+
+
+def _extract_next_step_from_reply(reply: str) -> str:
+    text = (reply or "").strip()
+    if not text:
+        return "继续推进当前任务，给出下一阶段可验证结果与下一步建议，严禁自动实盘下单。"
+    # Prefer the assistant's own "下一步" / "最值得研究的方向" numbered bullets if present.
+    m = re.search(r"(?:下一步[^\n]{0,30}|最值得研究的方向[^\n]{0,20}|后续方向[^\n]{0,20})[\n:：]+(.*)", text, re.DOTALL)
+    if m:
+        body = m.group(1)
+        bullets = []
+        for ln in body.splitlines():
+            s = ln.strip()
+            if not s:
+                continue
+            if s.startswith("#") or s.startswith("八、") or s.startswith("四、"):
+                break
+            cleaned = re.sub(r"^\d+[\.、\)]\s*", "", s).replace("**", "").strip()
+            if len(cleaned) >= 8:
+                bullets.append(cleaned[:110])
+            if len(bullets) >= 3:
+                break
+        if bullets:
+            return "继续跑下一轮：重点推进 " + "；".join(bullets) + "。保持原风控约束不变，完成后给出量化对照结论和下一步建议，严禁自动实盘下单。"
+    if "全部淘汰" in text or "0 个方案达标" in text:
+        return "别再围着当前已淘汰方案微调参数，换新思路探索盈利来源、选股逻辑与风控组合，继续按同口径全市场回测并做双AI审查，严禁自动实盘下单。"
+    return "按本轮结论继续深入推进下一步研究与验证，补齐关键缺口并给出可复算的量化结果，严禁自动实盘下单。"
+
+
+def _read_codex_rollout_tail(rollout_path: str | None) -> tuple[str, str, bool]:
+    """Return (state, last_reply, has_dual_ai) by scanning ONLY the last 64KB of a Codex rollout."""
+    if not rollout_path:
+        return "IDLE", "", False
+    p = Path(rollout_path)
+    if not p.is_file():
+        return "IDLE", "", False
+    try:
+        st = p.stat()
+        age_sec = max(0.0, time.time() - st.st_mtime)
+        with p.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            sz = fh.tell()
+            fh.seek(max(0, sz - 65536))
+            raw = fh.read().decode("utf-8", errors="ignore")
+    except OSError:
+        return "IDLE", "", False
+
+    last_event_kind = ""
+    last_reply = ""
+    for line in raw.splitlines():
+        if not line.strip().startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        t = str(obj.get("type") or "")
+        payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+        pt = str(payload.get("type") or "")
+        if t == "event_msg" and pt in ("task_complete", "turn_aborted", "turn_started", "item_completed"):
+            last_event_kind = pt
+            if pt == "task_complete" and payload.get("last_agent_message"):
+                last_reply = str(payload["last_agent_message"]).strip()
+        elif t == "response_item" and pt == "message" and payload.get("role") == "assistant":
+            content = payload.get("content")
+            if isinstance(content, list):
+                chunks = [str(c.get("text") or "") for c in content if isinstance(c, dict) and c.get("text")]
+                joined = "\n".join(chunks).strip()
+                if joined:
+                    last_reply = joined
+        elif t == "response_item" and pt in ("custom_tool_call", "reasoning", "function_call"):
+            last_event_kind = pt
+
+    if last_event_kind == "task_complete":
+        state = "WAITING_CONTINUE"
+    elif last_event_kind and last_event_kind not in ("task_complete", "turn_aborted") and age_sec <= 90.0:
+        state = "RUNNING"
+    else:
+        state = "IDLE"
+    has_dual = ("Gemini" in last_reply) or ("dual_ai" in last_reply) or ("双AI" in last_reply)
+    return state, last_reply, has_dual
+
+
+def _is_codex_desktop_thread_busy(thread_id: str, codex_root: Path | None = None) -> bool:
+    base = codex_root or (Path.home() / ".codex")
+    cdb = base / "sqlite" / "codex.db"
+    if cdb.is_file():
+        try:
+            con = sqlite3.connect(cdb.as_uri() + "?mode=ro", uri=True, timeout=2.0)
+            try:
+                row = con.execute("SELECT 1 FROM active_chat_turns WHERE thread_id=? LIMIT 1", (thread_id,)).fetchone()
+                if row:
+                    return True
+            finally:
+                con.close()
+        except Exception:
+            pass
+    db5 = base / "state_5.sqlite"
+    if db5.is_file():
+        try:
+            con = sqlite3.connect(db5.as_uri() + "?mode=ro", uri=True, timeout=2.0)
+            try:
+                row = con.execute("SELECT rollout_path FROM threads WHERE id=? LIMIT 1", (thread_id,)).fetchone()
+                if row and row[0]:
+                    st, _, _ = _read_codex_rollout_tail(str(row[0]))
+                    if st == "RUNNING":
+                        return True
+            finally:
+                con.close()
+        except Exception:
+            pass
+    return False
+
+
+def collect_desktop_sessions(
+    codex_root: Path | None = None,
+    agy_brain_root: Path | None = None,
+) -> dict[str, Any]:
+    """Read-only snapshot of active Codex Desktop & Antigravity Desktop conversations."""
+    c_root = codex_root or (Path.home() / ".codex")
+    a_root = agy_brain_root or (Path.home() / ".gemini" / "antigravity" / "brain")
+    sessions: list[dict[str, Any]] = []
+
+    # 1. Codex Desktop threads (state_5.sqlite + sqlite/codex.db)
+    db5 = c_root / "state_5.sqlite"
+    cdb = c_root / "sqlite" / "codex.db"
+    catalog_titles: dict[str, str] = {}
+    active_tids: set[str] = set()
+    if cdb.is_file():
+        try:
+            con2 = sqlite3.connect(cdb.as_uri() + "?mode=ro", uri=True, timeout=2.0)
+            try:
+                for tid, title in con2.execute("SELECT thread_id, display_title FROM local_thread_catalog"):
+                    if tid and title:
+                        catalog_titles[str(tid)] = str(title).strip()
+                for (tid,) in con2.execute("SELECT thread_id FROM active_chat_turns"):
+                    if tid:
+                        active_tids.add(str(tid))
+            finally:
+                con2.close()
+        except Exception:
+            pass
+
+    if db5.is_file():
+        try:
+            con = sqlite3.connect(db5.as_uri() + "?mode=ro", uri=True, timeout=2.0)
+            con.row_factory = sqlite3.Row
+            try:
+                sub_counts: dict[str, int] = {}
+                for (src_val,) in con.execute("SELECT source FROM threads WHERE source LIKE '%parent_thread_id%'"):
+                    m = re.search(r'"parent_thread_id"\s*:\s*"([^"]+)"', str(src_val or ""))
+                    if m:
+                        pid = m.group(1)
+                        sub_counts[pid] = sub_counts.get(pid, 0) + 1
+
+                rows = con.execute(
+                    """
+                    SELECT id, name, title, source, model, updated_at, tokens_used, cwd, rollout_path
+                    FROM threads
+                    WHERE archived = 0
+                      AND attached_thread_parent_id IS NULL
+                      AND source = 'vscode'
+                      AND COALESCE(title, '') != 'Guardian review'
+                    ORDER BY updated_at DESC
+                    LIMIT 10
+                    """
+                ).fetchall()
+                for r in rows:
+                    tid = str(r["id"])
+                    raw_cwd = str(r["cwd"] or "")
+                    if raw_cwd.startswith("\\\\?\\"):
+                        raw_cwd = raw_cwd[4:]
+                    disp_title = (
+                        catalog_titles.get(tid)
+                        or str(r["name"] or "").strip()
+                        or str(r["title"] or "").strip().splitlines()[0][:80]
+                        or tid[:12]
+                    )
+                    tail_state, full_reply, has_dual = _read_codex_rollout_tail(r["rollout_path"])
+                    st_val = "RUNNING" if tid in active_tids else tail_state
+                    upd = float(r["updated_at"] or 0.0)
+                    upd_iso = datetime.fromtimestamp(upd, tz=CHINA).isoformat(timespec="seconds") if upd > 0 else None
+                    # Redact any embedded query keys from display titles (e.g. webhook URLs)
+                    clean_disp_title = re.sub(r"([?&](?:key|token|secret)=)[^&\s]+", r"\1[REDACTED]", disp_title, flags=re.IGNORECASE)
+                    sessions.append({
+                        "source": "codex",
+                        "external_id": tid,
+                        "title": clean_disp_title[:140],
+                        "cwd": raw_cwd[:260] or None,
+                        "model": str(r["model"] or "gpt-6.3-astra")[:80],
+                        "state": st_val,
+                        "updated_at": upd_iso,
+                        "updated_at_epoch": upd,
+                        "tokens_used": int(r["tokens_used"] or 0),
+                        "subagent_count": sub_counts.get(tid, 0),
+                        "has_dual_ai": has_dual,
+                        "last_reply": full_reply[:800],
+                        "suggested_next": _extract_next_step_from_reply(full_reply) if full_reply else "",
+                        "can_resume": True,
+                    })
+            finally:
+                con.close()
+        except Exception as exc:
+            logger.warning("Codex desktop session discovery failed: %s", exc)
+
+    # 2. Antigravity Desktop recent brain conversations (last 72h, read-only)
+    if a_root.is_dir():
+        cutoff = time.time() - 72 * 3600
+        cands: list[tuple[float, str, Path]] = []
+        for child in a_root.iterdir():
+            tp = child / ".system_generated" / "logs" / "transcript.jsonl"
+            try:
+                if tp.is_file():
+                    mt = tp.stat().st_mtime
+                    if mt >= cutoff:
+                        cands.append((mt, child.name, tp))
+            except OSError:
+                continue
+        cands.sort(key=lambda x: x[0], reverse=True)
+        for mt, cid, tp in cands[:6]:
+            first_req = ""
+            last_reply = ""
+            model_seen = None
+            try:
+                with tp.open("r", encoding="utf-8", errors="ignore") as fh:
+                    for idx, line in enumerate(fh):
+                        if idx < 20 and not first_req and '"USER_INPUT"' in line:
+                            try:
+                                obj = json.loads(line)
+                                txt = str(obj.get("text") or obj.get("content") or "")
+                                m = _USER_REQ_RE.search(txt)
+                                first_req = (m.group(1) if m else txt).strip().replace("\n", " ")[:120]
+                            except ValueError:
+                                pass
+                        elif '"PLANNER_RESPONSE"' in line:
+                            try:
+                                obj = json.loads(line)
+                                if obj.get("model"):
+                                    model_seen = str(obj["model"])
+                                body_txt = str(obj.get("text") or obj.get("content") or "").strip()
+                                if body_txt and not body_txt.startswith("{"):
+                                    last_reply = body_txt[:600]
+                            except ValueError:
+                                pass
+            except OSError:
+                continue
+            age = max(0.0, time.time() - mt)
+            sessions.append({
+                "source": "antigravity",
+                "external_id": cid,
+                "title": first_req or f"Antigravity 对话 {cid[:8]}",
+                "cwd": None,
+                "model": model_seen or "gemini",
+                "state": "RUNNING" if age <= 45.0 else "IDLE",
+                "updated_at": datetime.fromtimestamp(mt, tz=CHINA).isoformat(timespec="seconds"),
+                "updated_at_epoch": mt,
+                "tokens_used": 0,
+                "subagent_count": 0,
+                "has_dual_ai": False,
+                "last_reply": last_reply[:600],
+                "suggested_next": "",
+                "can_resume": False,
+            })
+
+    return {"collected_at": time.time(), "sessions": sessions[:18]}
+
+
+# ---------------------------------------------------------------------------
 # Managed Dual-AI Turn Executors (Gemini via agy CLI, GPT via Codex CLI)
 # ---------------------------------------------------------------------------
 
 
 def _build_managed_prompt(delivery: dict[str, Any]) -> str:
     provider = delivery["provider"]
+    if provider == "gpt" and delivery.get("is_desktop_attached"):
+        # Resuming a native Codex Desktop research thread: send user instruction cleanly
+        # without injecting restrictive read-only review boilerplate.
+        parts = [str(delivery["content"])]
+        if delivery.get("quote_preview"):
+            parts.insert(0, f"【参考上下文（脱敏）】\n{delivery['quote_preview']}")
+        parts.append(
+            "安全约束：严禁自动发送真实实盘委托，严禁直接修改 main 分支。\n"
+            "请在正常中文总结末尾附一段紧凑元信息块（供网页看板识别下一步续推）：\n"
+            "```probiga-cc-meta\n"
+            '{"next_action_suggestion": "如果还需要继续下一轮，写一句可直接发出的下一步指令；否则留空", '
+            '"requires_decision": false, "stop_reason": "continue_safe"}\n'
+            "```"
+        )
+        return "\n\n".join(parts)
     is_writer = delivery.get("write_owner") == provider
     parts = [
         f"你是 ProBigA 全景指挥中心托管会话中的 {'Gemini (Antigravity)' if provider == 'gemini' else 'GPT (Codex)'}。",
@@ -1098,8 +1387,16 @@ def run_gpt_delivery(
     exe = _find_codex_executable()
     prompt = _build_managed_prompt(delivery)
     bound_tid = delivery.get("provider_session_id")
+    is_desktop = bool(delivery.get("is_desktop_attached") and bound_tid)
     is_writer = delivery.get("write_owner") == "gpt"
-    if is_writer:
+    if is_desktop:
+        if _is_codex_desktop_thread_busy(str(bound_tid)):
+            raise RuntimeError("Codex 桌面端正在运行该线程当前轮次，请等待本轮结束后再续推（防冲突）")
+        d_cwd = Path(str(delivery.get("desktop_cwd") or "")).expanduser()
+        cwd = d_cwd if d_cwd.is_dir() else repo_root
+        timeout_seconds = max(timeout_seconds, 1800)
+        sandbox_mode = "workspace-write"
+    elif is_writer:
         cwd = _verify_managed_write_worktree(delivery.get("worktree_path"), repo_root)
         sandbox_mode = "workspace-write"
     else:
@@ -1107,8 +1404,8 @@ def run_gpt_delivery(
         sandbox_mode = "read-only"
 
     if bound_tid:
-        cmd = [str(exe), "exec", "resume", "-c", 'model_reasoning_effort="high"', "--json", str(bound_tid), "-"]
-        step_label = "已续接 Codex 原托管线程"
+        cmd = [str(exe), "exec", "resume", "--all", "-c", 'model_reasoning_effort="high"', "--json", str(bound_tid), "-"]
+        step_label = "已续接 Codex 桌面原线程" if is_desktop else "已续接 Codex 原托管线程"
     else:
         cmd = [str(exe), "exec", "-c", 'model_reasoning_effort="high"', "-s", sandbox_mode, "--json", "-C", str(cwd), "-"]
         step_label = "已创建 Codex 托管线程"
@@ -1265,6 +1562,7 @@ def build_host_heartbeat(
     cpu_sampler: CpuSampler,
     repo_root: Path,
     usage_snapshot: dict[str, Any] | None,
+    desktop_sessions: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     cpu = cpu_sampler.sample()
     mem = read_memory_pct()
@@ -1290,6 +1588,7 @@ def build_host_heartbeat(
         "worktrees": trees,
         "meta": {"hostname": socket.gethostname()},
         "usage_snapshot": usage_snapshot,
+        "desktop_sessions": desktop_sessions,
     }
 
 
@@ -1401,12 +1700,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.once:
             usage = collect_usage_snapshot()
+            desk = collect_desktop_sessions()
             hb = build_host_heartbeat(
                 host_id=args.host_id,
                 display_name=args.display_name,
                 cpu_sampler=cpu_sampler,
                 repo_root=ROOT,
                 usage_snapshot=usage,
+                desktop_sessions=desk,
             )
             res = client.heartbeat(hb)
             logger.info("One-shot heartbeat ok: %s", res)
@@ -1419,6 +1720,8 @@ def main(argv: list[str] | None = None) -> int:
 
         usage_lock = threading.Lock()
         pending_usage: list[dict[str, Any] | None] = [None]
+        desktop_lock = threading.Lock()
+        pending_desktop: list[dict[str, Any] | None] = [None]
 
         def _usage_collector_loop() -> None:
             while not stop_event.is_set():
@@ -1429,6 +1732,16 @@ def main(argv: list[str] | None = None) -> int:
                 except Exception as exc:
                     logger.warning("Usage snapshot failed: %s", exc)
                 stop_event.wait(max(20.0, args.usage_interval))
+
+        def _desktop_collector_loop() -> None:
+            while not stop_event.is_set():
+                try:
+                    snap = collect_desktop_sessions()
+                    with desktop_lock:
+                        pending_desktop[0] = snap
+                except Exception as exc:
+                    logger.warning("Desktop session discovery failed: %s", exc)
+                stop_event.wait(15.0)
 
         def _aliyun_probe_loop() -> None:
             ali_client = CommandCenterClient(args.server_url, args.token)
@@ -1462,6 +1775,7 @@ def main(argv: list[str] | None = None) -> int:
             for prov in ("gemini", "gpt")
         ]
         threads.append(threading.Thread(target=_usage_collector_loop, name="cc-usage-collector", daemon=True))
+        threads.append(threading.Thread(target=_desktop_collector_loop, name="cc-desktop-sync", daemon=True))
         if args.aliyun_interval > 0:
             threads.append(threading.Thread(target=_aliyun_probe_loop, name="cc-aliyun-probe", daemon=True))
         for t in threads:
@@ -1471,12 +1785,16 @@ def main(argv: list[str] | None = None) -> int:
             with usage_lock:
                 usage_snap = pending_usage[0]
                 pending_usage[0] = None
+            with desktop_lock:
+                desktop_snap = pending_desktop[0]
+                pending_desktop[0] = None
             hb = build_host_heartbeat(
                 host_id=args.host_id,
                 display_name=args.display_name,
                 cpu_sampler=cpu_sampler,
                 repo_root=ROOT,
                 usage_snapshot=usage_snap,
+                desktop_sessions=desktop_snap,
             )
             try:
                 client.heartbeat(hb)
@@ -1486,6 +1804,10 @@ def main(argv: list[str] | None = None) -> int:
                     with usage_lock:
                         if pending_usage[0] is None:
                             pending_usage[0] = usage_snap
+                if desktop_snap is not None:
+                    with desktop_lock:
+                        if pending_desktop[0] is None:
+                            pending_desktop[0] = desktop_snap
             stop_event.wait(max(5.0, args.heartbeat_interval))
     except KeyboardInterrupt:
         stop_event.set()
