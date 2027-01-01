@@ -65,6 +65,9 @@ _COHORT_POLICIES = _SMOOTH_POLICIES | {
     "NC_" + family + variant for family in ("COIL", "WASH", "RS", "BREAK")
     for variant in ("", "_PAIR", "_TRAIL", "_HALF", "_GAP")}
 _BUDGET_POLICIES = _COHORT_POLICIES | {
+    "FB_" + family + variant for family in ("STEADY", "ASYM", "PULL", "DIFF")
+    for variant in ("", "_WIDE", "_TRAIL", "_CONF", "_SMALL", "_FAST", "_FLOAT")}
+_SLOT_POLICIES = _BUDGET_POLICIES | {
     "FB_" + family + variant for family in ("DRIFT", "FLOW", "RETEST", "ROTATE")
     for variant in ("", "_FAST", "_SHORT", "_SMALL", "_TRAIL", "_CONFIRM", "_FLOAT")}
 COSTS = (25, 50, 100)
@@ -159,9 +162,9 @@ def _freeze(data):
         if not isinstance(recorded, dict) or recorded.keys() not in (
                 _ARCHIVED_POLICIES, _SINGLE_WINNER_POLICIES, _THREE_WINNER_POLICIES,
                 _HALF_WINNER_POLICIES, _BREADTH_POLICIES, _PULLBACK_POLICIES, _SMOOTH_POLICIES,
-                _COHORT_POLICIES, _BUDGET_POLICIES):
+                _COHORT_POLICIES, _BUDGET_POLICIES, _SLOT_POLICIES):
             raise ValueError("unknown policy roster")
-        if recorded.keys() in (_SMOOTH_POLICIES, _COHORT_POLICIES, _BUDGET_POLICIES):
+        if recorded.keys() in (_SMOOTH_POLICIES, _COHORT_POLICIES, _BUDGET_POLICIES, _SLOT_POLICIES):
             current = policies()
             if _research_json(recorded) != _research_json({k: current[k] for k in recorded}):
                 raise ValueError("research policy snapshot mismatch")
@@ -563,10 +566,18 @@ def review(source: Path, out: Path, timeout: int = 120):
 各族原名为单只，_PAIR 每次最多两只，_HALF 单票上限10%，_TRAIL 涨4%后回撤2.5%，_GAP 只接受高开0.5%到2.5%。
 每批事前固定，行业已知且不同，20日收益相关不超过0.6。信号后锁五个交易日，提前离场不解锁。通常止损4%、止盈7%、五日到期，单票预算上限15%。
 逐组检查两半静扣、跳六单重算和回撤。检查利润集中与重算变化，无法仅从汇总断言无替补。跨年代理不等于分钟样本外。"""
-        elif data["policies"].keys() == _BUDGET_POLICIES:
-            rules += BUDGET_RULES
-        if data["policies"].keys() in (_COHORT_POLICIES, _BUDGET_POLICIES) and data["request"].get("industry_digest"):
-            rules += "扩展选股按中上协行业大类整期公告次日可用建模，实际历史接收时间未知。"
+            if data["request"].get("industry_digest"):
+                rules += "扩展选股按中上协行业大类整期公告次日可用建模，实际历史接收时间未知。"
+        elif data["policies"].keys() in (_BUDGET_POLICIES, _SLOT_POLICIES):
+            rules += """
+本轮首要检查低频定额四族：FB_STEADY 低波稳升、FB_ASYM 10日涨跌成交额不对称、FB_PULL 前周突破后缩量回踩、FB_DIFF 行业扩散低位未追涨。
+各族取昨收后唯一首名、股价≤35元、20日均额≥2亿、排除688且行业已知。触发候选即锁9个交易日，跳过、开盘过滤或提前卖出均不解锁。
+原名固定单笔1万元（现金不足整单放弃）、8日持仓、止损4%/止盈10%；_WIDE 宽止损6%/止盈14%/12日；_TRAIL 止损5%/7%激活回撤2.5%/12日；_CONF 09:31确认09:32买；_SMALL 定额6500元；_FAST 4日快节奏对照；_FLOAT 20%浮动净值对照。
+逐组检查两半静扣、跳六单重算、最大回撤≤10%，并核对定额是否消除替补单与余单量价变动。跨年日线代理与38日分钟窗均非独立样本外。"""
+            if data["request"].get("industry_digest"):
+                rules += "扩展选股按中上协行业大类整期公告次日可用建模，实际历史接收时间未知。"
+            if data["policies"].keys() == _SLOT_POLICIES:
+                rules += BUDGET_RULES
     return _review_rounds(raw, out, timeout, evidence, public, rules)
 
 

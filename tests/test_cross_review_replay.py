@@ -332,14 +332,15 @@ def test_single_winner_roster_remains_readable():
     assert all("top3_count" not in row for row in evidence["summary"])
 
 
-@pytest.mark.parametrize("size", [45, 61, 81, 93, 108, 128, 156])
+@pytest.mark.parametrize("size", [45, 61, 81, 93, 108, 128, 156, 184])
 def test_full_stress_review_redacts_orders_and_fits_windows(tmp_path, monkeypatch, size):
     ask = review._ask
     monkeypatch.setattr(review, "find_agy_executable", lambda: r"C:\Program Files\AGY\agy.exe")
     halves = size >= 61
     roster = {45:review._THREE_WINNER_POLICIES, 61:review._HALF_WINNER_POLICIES,
               81:review._BREADTH_POLICIES, 93:review._PULLBACK_POLICIES, 108:review._SMOOTH_POLICIES,
-              128:review._COHORT_POLICIES, 156:review._BUDGET_POLICIES}[size]
+              128:review._COHORT_POLICIES, 156:review._BUDGET_POLICIES,
+              184:review._SLOT_POLICIES}[size]
     snapshot = {n:p for n,p in review.policies().items() if n in roster}
     assert len(snapshot) + len(review.STRATEGIES) == size
     h1, h2 = 40.12346, 43.144214
@@ -404,7 +405,9 @@ def test_full_stress_review_redacts_orders_and_fits_windows(tmp_path, monkeypatc
         assert "NEVER_SEND" not in prompt and "09:32" in task["rules"]
         assert set(task["response_schema"]["properties"]["strategy"]["enum"]) == set(review.STRATEGIES) | roster
         if size == 156:
-            names = roster - review._COHORT_POLICIES
+            assert all(n in task["rules"] for n in ("FB_STEADY", "FB_ASYM", "FB_PULL", "FB_DIFF", "定额", "中上协"))
+        elif size == 184:
+            names = roster - review._BUDGET_POLICIES
             assert len(names) == 28
             assert names & review.IDEAS.keys() == {"FB_DRIFT","FB_FLOW","FB_RETEST","FB_ROTATE"}
             assert all(n in task["rules"] for n in (
@@ -457,7 +460,7 @@ def test_full_stress_review_redacts_orders_and_fits_windows(tmp_path, monkeypatc
         assert [r[0] for r in public["omit_max"]["C_TIME"]] == [50,100]
         assert "CT_CONFIRM" in public["minute_order"] and "CT_CONFIRM" not in public["close_order"]
     _check_windows(prompts)
-    if size == 156:
+    if size == 184:
         _check_codex_windows(ask, max(prompts, key=len))
         altered = dict(snapshot, FB_DRIFT_FAST=dict(snapshot["FB_DRIFT_FAST"], cooldown=9))
         with pytest.raises(ValueError, match="research policy snapshot"):
@@ -503,7 +506,7 @@ def test_historical_half_roster_rejects_missing_or_replaced_groups():
     (review._PULLBACK_POLICIES, "PB_SPACE", "SM_SPACE"),
     (review._SMOOTH_POLICIES, "SM_RANGE", "SM_OTHER"),
     (review._COHORT_POLICIES, "NC_RS", "FB_DRIFT"),
-    (review._BUDGET_POLICIES, "FB_ROTATE_FLOAT", "FB_ROTATE_OTHER"),
+    (review._SLOT_POLICIES, "FB_ROTATE_FLOAT", "FB_ROTATE_OTHER"),
 ])
 def test_reject_mixed_policy_rosters(roster, bad, replacement):
     data = replay()

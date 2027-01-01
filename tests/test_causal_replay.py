@@ -594,3 +594,31 @@ def test_confirmation_failures_never_promote_a_substitute_or_use_a_later_quote(
     assert not book["open_positions"] and not book["trades"] and book["cash"] == 50000
     assert bool(book["missing"]) == reason.startswith(("MISSING", "INVALID"))
     assert all(audit_book(book).values())
+
+
+def test_fixed_budget_ignores_equity_abandons_short_cash_and_isolates_omission():
+    from server.engine.selection_study import policies
+
+    name = "FB_STEADY"
+    daily, bars = data(DAYS, (A, B))
+    change(bars, D1, {"09:31": 11.0, "09:32": 11.0}, A)
+    change(bars, D3, {"09:31": 11.0, "09:32": 11.0}, B)
+    picks = [signal(D0, A, name, "CAPCO:C39"), signal(D2, B, name, "CAPCO:J66")]
+    rules = {name: policies()[name]}
+    full = replay_costs(DAYS, picks, daily, bars, slippages=(.01,), strategies=[name], policies=rules)[.01][name]
+    assert full["fixed_budget"] == 10000. and all(audit_book(full).values())
+    assert len(full["trades"]) == 2 and full["trades"][0]["pnl"] > 0
+    buys = [o for o in full["orders"] if o["side"] == "BUY"]
+    assert [o["budget"] for o in buys] == [10000., 10000.]
+    omitted = replay_costs(DAYS, picks, daily, bars, slippages=(.01,), strategies=[name], policies=rules,
+                           omit_entries={(.01, name): (D0, A, name)})[.01][name]
+    assert all(audit_book(omitted).values()) and len(omitted["trades"]) == 1
+    assert omitted["trades"][0] == full["trades"][1]
+    assert omitted["orders"][0]["reason"] == "OMITTED_WINNER_STRESS"
+    bad = deepcopy(full)
+    bad["orders"][0]["budget"] = 9999.
+    assert not audit_book(bad)["cash"]
+    short = replay_costs([D0], picks[:1], daily, bars, slippages=(.01,), capital=9999.,
+                         strategies=[name], policies=rules)[.01][name]
+    assert short["orders"][0]["reason"] == "LOT_OR_CASH" and not short["open_positions"]
+    assert all(audit_book(short).values())
