@@ -751,35 +751,88 @@ def get_desktop_snapshot(path: str | Path | None, *, now: float | None = None) -
             "SELECT id, gpt_thread_id, source_external_id, status, auto_continue_enabled, auto_used_rounds, auto_max_rounds "
             "FROM cc_session WHERE gpt_thread_id IS NOT NULL OR source_external_id IS NOT NULL"
         ).fetchall()
+        active_dlv_rows = con.execute(
+            "SELECT session_id, status, progress_text, updated_at FROM cc_delivery "
+            "WHERE provider='gpt' AND status IN ('RUNNING','CLAIMED','QUEUED') "
+            "ORDER BY CASE status WHEN 'RUNNING' THEN 0 WHEN 'CLAIMED' THEN 1 ELSE 2 END, updated_at DESC"
+        ).fetchall()
+    active_by_session: dict[str, dict[str, Any]] = {}
+    for dr in active_dlv_rows:
+        sid_k = str(dr["session_id"])
+        if sid_k not in active_by_session:
+            active_by_session[sid_k] = {
+                "status": str(dr["status"]),
+                "progress_text": str(dr["progress_text"] or ""),
+            }
     attached_map: dict[str, dict[str, Any]] = {}
+    fork_to_source: dict[str, str] = {}
     for r in attached_rows:
+        act = active_by_session.get(str(r["id"]))
         info = {
             "session_id": r["id"],
             "status": r["status"],
             "auto_continue_enabled": bool(r["auto_continue_enabled"]),
             "auto_used_rounds": int(r["auto_used_rounds"]),
             "auto_max_rounds": int(r["auto_max_rounds"]),
+            "running": bool(act and act["status"] in ("RUNNING", "CLAIMED")),
+            "queued": bool(act and act["status"] == "QUEUED"),
+            "progress_text": act["progress_text"] if act else "",
+            "active_thread_id": str(r["gpt_thread_id"] or ""),
         }
         if r["gpt_thread_id"]:
             attached_map[str(r["gpt_thread_id"])] = info
         if r["source_external_id"]:
             attached_map[str(r["source_external_id"])] = info
+        if r["gpt_thread_id"] and r["source_external_id"] and str(r["gpt_thread_id"]) != str(r["source_external_id"]):
+            fork_to_source[str(r["gpt_thread_id"])] = str(r["source_external_id"])
     if not row:
         return {"collected_at": None, "stale": True, "sessions": []}
     collected = float(row["collected_at"] or 0.0)
     age = max(0.0, ts - collected) if collected > 0 else None
     items = _unpack(row["sessions_json"], [])
+    # Index forked continuation threads so we merge their fresher status/reply onto the original card without duplicating cards.
+    fork_items_by_source: dict[str, dict[str, Any]] = {}
+    present_ids = {str(it.get("external_id") or "") for it in items if isinstance(it, dict)}
+    for it in items:
+        if not isinstance(it, dict) or it.get("source") != "codex":
+            continue
+        eid = str(it.get("external_id") or "")
+        src_id = fork_to_source.get(eid)
+        if src_id and src_id in present_ids:
+            fork_items_by_source[src_id] = it
     enriched: list[dict[str, Any]] = []
     for it in items:
         if not isinstance(it, dict):
             continue
-        att = attached_map.get(str(it.get("external_id") or "")) if it.get("source") == "codex" else None
+        eid = str(it.get("external_id") or "")
+        if it.get("source") == "codex" and eid in fork_to_source and fork_to_source[eid] in present_ids:
+            continue  # Merged into the original desktop card below
+        merged = dict(it)
+        fork_it = fork_items_by_source.get(eid)
+        if fork_it:
+            if fork_it.get("state") == "RUNNING":
+                merged["state"] = "RUNNING"
+            if float(fork_it.get("updated_at_epoch") or 0) > float(merged.get("updated_at_epoch") or 0):
+                merged["updated_at"] = fork_it.get("updated_at") or merged.get("updated_at")
+                merged["updated_at_epoch"] = fork_it.get("updated_at_epoch") or merged.get("updated_at_epoch")
+                if fork_it.get("last_reply"):
+                    merged["last_reply"] = fork_it["last_reply"]
+                if fork_it.get("suggested_next"):
+                    merged["suggested_next"] = fork_it["suggested_next"]
+            if int(fork_it.get("tokens_used") or 0) > int(merged.get("tokens_used") or 0):
+                merged["tokens_used"] = fork_it["tokens_used"]
+        att = attached_map.get(eid) if merged.get("source") == "codex" else None
+        if att and att["running"]:
+            merged["state"] = "RUNNING"
         enriched.append({
-            **it,
+            **merged,
             "attached_session_id": att["session_id"] if att else None,
             "attached_status": att["status"] if att else None,
             "attached_auto_continue": att["auto_continue_enabled"] if att else False,
             "attached_auto_rounds": f"{att['auto_used_rounds']}/{att['auto_max_rounds']}" if att else None,
+            "attached_running": bool(att["running"]) if att else False,
+            "attached_queued": bool(att["queued"]) if att else False,
+            "attached_progress": att["progress_text"] if att else "",
         })
     return {
         "source_key": row["source_key"],
@@ -1082,6 +1135,21 @@ def _insert_user_message_locked(
         raise ValueError("single-AI Gemini session only accepts target=gemini")
     if sess["mode"] == "gpt" and tgt != "gpt":
         raise ValueError("single-AI GPT session only accepts target=gpt")
+
+    # Prevent accidental double-click duplicate sends while an identical prompt is already QUEUED/RUNNING in this session.
+    if sender == "user":
+        dup = con.execute(
+            """
+            SELECT m.* FROM cc_message m
+            JOIN cc_delivery d ON d.message_id = m.id
+            WHERE m.session_id=? AND m.sender='user' AND m.target=? AND m.content=?
+              AND d.status IN ('QUEUED','CLAIMED','RUNNING')
+            ORDER BY m.created_at DESC LIMIT 1
+            """,
+            (session_id, tgt, clean_content),
+        ).fetchone()
+        if dup:
+            return _message_view_locked(con, dup)
 
     quote_preview = None
     if quote_message_id:
@@ -1847,7 +1915,9 @@ def _agent_live_state_locked(con: sqlite3.Connection, sess: sqlite3.Row, provide
     if sess["mode"] != "both" and sess["mode"] != provider:
         return None
     latest_dlv = con.execute(
-        "SELECT * FROM cc_delivery WHERE session_id=? AND provider=? ORDER BY created_at DESC LIMIT 1",
+        "SELECT * FROM cc_delivery WHERE session_id=? AND provider=? "
+        "ORDER BY CASE status WHEN 'RUNNING' THEN 0 WHEN 'CLAIMED' THEN 1 WHEN 'QUEUED' THEN 2 ELSE 3 END, "
+        "created_at DESC LIMIT 1",
         (sess["id"], provider),
     ).fetchone()
     latest_reply = con.execute(
