@@ -8,6 +8,7 @@ inbound port, never touches QMT order paths, and never reads provider secrets.
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import csv
 import ctypes
 from datetime import datetime, timedelta, timezone
@@ -1377,43 +1378,121 @@ def run_gemini_delivery(
     }
 
 
-def run_gpt_delivery(
-    delivery: dict[str, Any],
-    on_progress,
+_ACTIVE_WRITER_RE = re.compile(r"already has an active writer|thread-store conflict", re.I)
+
+
+def _fork_codex_thread(
+    exe: str | Path,
+    source_thread_id: str,
     *,
-    repo_root: Path,
-    timeout_seconds: int = 240,
-) -> dict[str, Any]:
-    exe = _find_codex_executable()
-    prompt = _build_managed_prompt(delivery)
-    bound_tid = delivery.get("provider_session_id")
-    is_desktop = bool(delivery.get("is_desktop_attached") and bound_tid)
-    is_writer = delivery.get("write_owner") == "gpt"
-    if is_desktop:
-        if _is_codex_desktop_thread_busy(str(bound_tid)):
-            raise RuntimeError("Codex 桌面端正在运行该线程当前轮次，请等待本轮结束后再续推（防冲突）")
-        d_cwd = Path(str(delivery.get("desktop_cwd") or "")).expanduser()
-        cwd = d_cwd if d_cwd.is_dir() else repo_root
-        timeout_seconds = max(timeout_seconds, 1800)
-        sandbox_mode = "workspace-write"
-    elif is_writer:
-        cwd = _verify_managed_write_worktree(delivery.get("worktree_path"), repo_root)
-        sandbox_mode = "workspace-write"
-    else:
-        cwd = repo_root
-        sandbox_mode = "read-only"
+    cwd: Path,
+    title: str = "桌面续跑",
+    timeout_seconds: float = 60.0,
+) -> str:
+    """Create a persistent full-context fork via official `codex app-server` `thread/fork`.
 
-    if bound_tid:
-        cmd = [str(exe), "exec", "resume", "--all", "-c", 'model_reasoning_effort="high"', "--json", str(bound_tid), "-"]
-        step_label = "已续接 Codex 桌面原线程" if is_desktop else "已续接 Codex 原托管线程"
-    else:
-        cmd = [str(exe), "exec", "-c", 'model_reasoning_effort="high"', "-s", sandbox_mode, "--json", "-C", str(cwd), "-"]
-        step_label = "已创建 Codex 托管线程"
+    Used when Codex Desktop holds the exclusive active-writer lock on `source_thread_id`
+    so web-initiated turns continue seamlessly without violating or deleting locks.
+    """
+    proc = subprocess.Popen(
+        [str(exe), "-c", 'model_reasoning_effort="high"', "app-server", "--listen", "stdio://"],
+        cwd=str(cwd),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    stderr_lines: deque[str] = deque(maxlen=40)
+    timed_out = threading.Event()
 
+    def _drain_stderr() -> None:
+        if proc.stderr is None:
+            return
+        try:
+            for ln in proc.stderr:
+                stderr_lines.append(ln.rstrip())
+        except OSError:
+            pass
+
+    def _on_timeout() -> None:
+        timed_out.set()
+        _kill_process_tree(proc)
+
+    drainer = threading.Thread(target=_drain_stderr, daemon=True)
+    drainer.start()
+    watchdog = threading.Timer(timeout_seconds, _on_timeout)
+    watchdog.daemon = True
+    watchdog.start()
+
+    def _rpc(req_id: int, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}, ensure_ascii=False) + "\n")
+        proc.stdin.flush()
+        while True:
+            line = proc.stdout.readline()
+            if not line:
+                tail = " | ".join(list(stderr_lines)[-4:])
+                raise RuntimeError(f"codex app-server 意外退出：{tail or 'EOF'}")
+            line_s = line.strip()
+            if not line_s.startswith("{"):
+                continue
+            try:
+                msg = json.loads(line_s)
+            except ValueError:
+                continue
+            if msg.get("id") == req_id:
+                return msg
+
+    try:
+        r_init = _rpc(1, "initialize", {"clientInfo": {"name": "probiga-cc-bridge", "version": "1.0.0"}})
+        if "error" in r_init:
+            raise RuntimeError(f"app-server initialize 失败：{r_init['error']}")
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "initialized", "params": {}}) + "\n")
+        proc.stdin.flush()
+
+        r_fork = _rpc(2, "thread/fork", {"threadId": str(source_thread_id), "ephemeral": False, "cwd": str(cwd)})
+        if "error" in r_fork or not isinstance(r_fork.get("result"), dict):
+            raise RuntimeError(f"无损分叉原线程失败：{r_fork.get('error') or 'empty_result'}")
+        fork_tid = str(((r_fork["result"].get("thread") or {}).get("id")) or "").strip()
+        if not fork_tid:
+            raise RuntimeError("无损分叉成功但未返回新线程 ID")
+
+        clean_name = re.sub(r"\s+", " ", str(title or "").strip())[:60]
+        if clean_name:
+            try:
+                _rpc(3, "thread/name/set", {"threadId": fork_tid, "name": f"{clean_name} · 网页续跑"})
+            except Exception:
+                pass
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+        return fork_tid
+    finally:
+        watchdog.cancel()
+        _kill_process_tree(proc)
+        drainer.join(timeout=1.0)
+        if timed_out.is_set():
+            raise TimeoutError(f"无损分叉原线程超过 {int(timeout_seconds)}s 未完成")
+
+
+def _exec_codex_turn(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    prompt: str,
+    initial_tid: str | None,
+    timeout_seconds: int,
+    on_progress,
+) -> tuple[int, str | None, str, dict[str, Any], str, int]:
     t0 = time.monotonic()
-    # Transition CLAIMED -> RUNNING before spawning subprocess; fail closed if rejected!
-    if not on_progress("正在注入 GPT (Codex) 托管线程…", step_label, bound_tid, None, required=True):
-        raise RuntimeError("未能将任务推进至 RUNNING（租约冲突或桥接通信失败），已中止启动子进程")
     proc = subprocess.Popen(
         cmd,
         cwd=str(cwd),
@@ -1423,13 +1502,26 @@ def run_gpt_delivery(
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     assert proc.stdin is not None and proc.stdout is not None
+    stderr_lines: deque[str] = deque(maxlen=40)
+
+    def _drain_stderr() -> None:
+        if proc.stderr is None:
+            return
+        try:
+            for raw in proc.stderr:
+                stderr_lines.append(raw.decode("utf-8", errors="replace").rstrip())
+        except OSError:
+            pass
+
+    drainer = threading.Thread(target=_drain_stderr, daemon=True)
+    drainer.start()
     try:
         proc.stdin.write(prompt.encode("utf-8"))
         proc.stdin.close()
     except OSError:
         pass
 
-    tid = bound_tid
+    tid = initial_tid
     messages: list[str] = []
     usage: dict[str, Any] = {}
     timed_out = threading.Event()
@@ -1483,15 +1575,102 @@ def run_gpt_delivery(
         watchdog.cancel()
         stop_renew.set()
         _kill_process_tree(proc)
+        drainer.join(timeout=1.5)
     if lease_lost.is_set():
         raise RuntimeError("租约续期失败，已立即终止 Codex 子进程防重复执行")
     if timed_out.is_set():
         raise TimeoutError(f"GPT (Codex) 超过 {timeout_seconds}s 未完成（已强杀子进程树）")
-    stderr_tail = (proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else "").strip()[-240:]
+    stderr_text = "\n".join(stderr_lines).strip()
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     final_raw = messages[-1].strip() if messages else ""
-    if proc.returncode != 0 or not final_raw:
-        raise RuntimeError(f"GPT 执行失败：{stderr_tail or f'exit={proc.returncode}'}")
+    return int(proc.returncode or 0), tid, final_raw, usage, stderr_text, elapsed_ms
+
+
+def run_gpt_delivery(
+    delivery: dict[str, Any],
+    on_progress,
+    *,
+    repo_root: Path,
+    timeout_seconds: int = 240,
+) -> dict[str, Any]:
+    exe = _find_codex_executable()
+    prompt = _build_managed_prompt(delivery)
+    bound_tid = delivery.get("provider_session_id")
+    is_desktop = bool(delivery.get("is_desktop_attached") and bound_tid)
+    is_writer = delivery.get("write_owner") == "gpt"
+    if is_desktop:
+        if _is_codex_desktop_thread_busy(str(bound_tid)):
+            raise RuntimeError("Codex 桌面端正在运行该线程当前轮次，请等待本轮结束后再续推（防冲突）")
+        d_cwd = Path(str(delivery.get("desktop_cwd") or "")).expanduser()
+        cwd = d_cwd if d_cwd.is_dir() else repo_root
+        timeout_seconds = max(timeout_seconds, 1800)
+        sandbox_mode = "workspace-write"
+    elif is_writer:
+        cwd = _verify_managed_write_worktree(delivery.get("worktree_path"), repo_root)
+        sandbox_mode = "workspace-write"
+    else:
+        cwd = repo_root
+        sandbox_mode = "read-only"
+
+    if bound_tid:
+        cmd = [str(exe), "exec", "resume", "--all", "-c", 'model_reasoning_effort="high"', "--json", str(bound_tid), "-"]
+        step_label = "已续接 Codex 桌面原线程" if is_desktop else "已续接 Codex 原托管线程"
+    else:
+        cmd = [str(exe), "exec", "-c", 'model_reasoning_effort="high"', "-s", sandbox_mode, "--json", "-C", str(cwd), "-"]
+        step_label = "已创建 Codex 托管线程"
+
+    # Transition CLAIMED -> RUNNING before spawning subprocess; fail closed if rejected!
+    if not on_progress("正在注入 GPT (Codex) 托管线程…", step_label, bound_tid, None, required=True):
+        raise RuntimeError("未能将任务推进至 RUNNING（租约冲突或桥接通信失败），已中止启动子进程")
+
+    rc, tid, final_raw, usage, stderr_text, elapsed_ms = _exec_codex_turn(
+        cmd,
+        cwd=cwd,
+        prompt=prompt,
+        initial_tid=str(bound_tid) if bound_tid else None,
+        timeout_seconds=timeout_seconds,
+        on_progress=on_progress,
+    )
+
+    # If Codex Desktop holds the active-writer lock on bound_tid, fork full conversation
+    # history via official `codex app-server` `thread/fork` and immediately continue there.
+    if bound_tid and (rc != 0 or not final_raw) and _ACTIVE_WRITER_RE.search(f"{stderr_text}\n{final_raw}"):
+        logger.info("[gpt] thread %s locked by active writer; auto-forking full context", bound_tid)
+        on_progress(
+            "原线程正被 Codex 桌面端打开占用，正在无损分叉全量上下文续跑线程…",
+            "原线程被桌面占用 · 自动无损分叉全量上下文",
+            None,
+            None,
+            required=False,
+        )
+        fork_tid = _fork_codex_thread(
+            exe,
+            str(bound_tid),
+            cwd=cwd,
+            title=str(delivery.get("session_title") or "桌面续跑"),
+        )
+        on_progress(
+            f"已无损分叉全量上下文续跑线程 ({fork_tid[:8]})，正在继续执行本轮…",
+            "已自动分叉全量上下文续跑线程",
+            fork_tid,
+            None,
+            required=False,
+        )
+        fork_cmd = [str(exe), "exec", "resume", "--all", "-c", 'model_reasoning_effort="high"', "--json", fork_tid, "-"]
+        rc, tid, final_raw, usage, stderr_text, elapsed_ms2 = _exec_codex_turn(
+            fork_cmd,
+            cwd=cwd,
+            prompt=prompt,
+            initial_tid=fork_tid,
+            timeout_seconds=timeout_seconds,
+            on_progress=on_progress,
+        )
+        elapsed_ms += elapsed_ms2
+        tid = tid or fork_tid
+
+    stderr_tail = stderr_text[-400:]
+    if rc != 0 or not final_raw:
+        raise RuntimeError(f"GPT 执行失败：{stderr_tail or f'exit={rc}'}")
     reply_text, next_sug, req_dec, stop_reason = parse_structured_reply(final_raw)
     return {
         "reply_text": reply_text,
