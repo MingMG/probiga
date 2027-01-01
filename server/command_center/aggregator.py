@@ -785,12 +785,14 @@ def build_overview(db_path: str | Path | None = None, *, bypass_cache: bool = Fa
 
     sessions = store.list_sessions(db_path, limit=30)
     usage = store.get_usage_snapshot(db_path, now=now)
+    desktop_sessions = store.get_desktop_snapshot(db_path, now=now)
     qmt = _build_qmt_summary(q_ok, q_data, windows_host)
     pipelines = _build_pipelines(d_ok, d_data, pw_tasks, sessions)
     actions = _build_actions(hosts, sessions, pipelines)
     latest_events = store.list_events(db_path, after_seq=0, limit=1)
 
     online_count = sum(1 for h in hosts if h["connection_state"] == "ONLINE")
+    ds_list = desktop_sessions.get("sessions") or []
     payload = {
         "status": "ok",
         "generated_at": store.iso_ts(now),
@@ -802,8 +804,11 @@ def build_overview(db_path: str | Path | None = None, *, bypass_cache: bool = Fa
             "hosts_total": len(hosts),
             "active_sessions": sum(1 for s in sessions if s["status"] != "COMPLETE"),
             "pipelines_with_issues": sum(1 for p in pipelines if p["has_issue"]),
+            "desktop_running": sum(1 for d in ds_list if d.get("state") == "RUNNING"),
+            "desktop_waiting": sum(1 for d in ds_list if d.get("source") == "codex" and d.get("state") == "WAITING_CONTINUE"),
         },
         "actions": actions,
+        "desktop_sessions": desktop_sessions,
         "hosts": hosts,
         "qmt": qmt,
         "usage": usage,

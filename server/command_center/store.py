@@ -83,6 +83,13 @@ CREATE TABLE IF NOT EXISTS cc_usage_snapshot (
     updated_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS cc_desktop_snapshot (
+    source_key TEXT PRIMARY KEY,
+    collected_at REAL NOT NULL,
+    sessions_json TEXT NOT NULL DEFAULT '[]',
+    updated_at REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS cc_session (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
@@ -668,6 +675,242 @@ def get_usage_snapshot(path: str | Path | None, *, now: float | None = None) -> 
     }
 
 
+def upsert_desktop_snapshot(
+    path: str | Path | None,
+    *,
+    source_key: str,
+    snapshot: dict[str, Any],
+    now: float | None = None,
+) -> dict[str, Any]:
+    initialize(path)
+    ts = now if now is not None else time.time()
+    skey = _valid_id(source_key, "source_key")
+    collected_at = _safe_epoch(snapshot.get("collected_at"), ts)
+    raw_items = snapshot.get("sessions") if isinstance(snapshot.get("sessions"), list) else []
+    clean_items: list[dict[str, Any]] = []
+    for item in raw_items[:24]:
+        if not isinstance(item, dict):
+            continue
+        src = str(item.get("source") or "").lower()
+        if src not in ("codex", "antigravity"):
+            continue
+        ext_id = _clean_text(item.get("external_id"), 128)
+        if not ext_id:
+            continue
+        st = str(item.get("state") or "IDLE").upper()
+        if st not in ("RUNNING", "WAITING_CONTINUE", "IDLE"):
+            st = "IDLE"
+        upd_epoch = _safe_epoch(item.get("updated_at_epoch"), 0.0) if item.get("updated_at_epoch") else 0.0
+        clean_items.append({
+            "source": src,
+            "external_id": ext_id,
+            "title": _clean_text(item.get("title") or ext_id[:12], 140),
+            "cwd": _clean_text(item.get("cwd") or "", 260) or None,
+            "model": _clean_text(item.get("model") or "", 80) or None,
+            "state": st,
+            "updated_at": _clean_text(item.get("updated_at") or "", 40) or (iso_ts(upd_epoch) if upd_epoch > 0 else None),
+            "updated_at_epoch": upd_epoch,
+            "tokens_used": int(_opt_num(item.get("tokens_used")) or 0),
+            "subagent_count": int(_opt_num(item.get("subagent_count")) or 0),
+            "has_dual_ai": bool(item.get("has_dual_ai", False)),
+            "last_reply": _clean_text(item.get("last_reply") or "", 800),
+            "suggested_next": _clean_text(item.get("suggested_next") or "", 600),
+            "can_resume": bool(item.get("can_resume", src == "codex")),
+        })
+    with _connect(path, write=True) as con:
+        con.execute(
+            """
+            INSERT INTO cc_desktop_snapshot (source_key, collected_at, sessions_json, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(source_key) DO UPDATE SET
+                collected_at=excluded.collected_at,
+                sessions_json=excluded.sessions_json,
+                updated_at=excluded.updated_at
+            """,
+            (skey, collected_at, _pack(clean_items), ts),
+        )
+    return {"source_key": skey, "count": len(clean_items), "collected_at": iso_ts(collected_at)}
+
+
+def get_desktop_snapshot(path: str | Path | None, *, now: float | None = None) -> dict[str, Any]:
+    initialize(path)
+    ts = now if now is not None else time.time()
+    with _connect(path) as con:
+        row = con.execute(
+            "SELECT * FROM cc_desktop_snapshot ORDER BY collected_at DESC LIMIT 1"
+        ).fetchone()
+        attached_rows = con.execute(
+            "SELECT id, gpt_thread_id, status, auto_continue_enabled, auto_used_rounds, auto_max_rounds "
+            "FROM cc_session WHERE gpt_thread_id IS NOT NULL"
+        ).fetchall()
+    attached_map = {
+        str(r["gpt_thread_id"]): {
+            "session_id": r["id"],
+            "status": r["status"],
+            "auto_continue_enabled": bool(r["auto_continue_enabled"]),
+            "auto_used_rounds": int(r["auto_used_rounds"]),
+            "auto_max_rounds": int(r["auto_max_rounds"]),
+        }
+        for r in attached_rows
+    }
+    if not row:
+        return {"collected_at": None, "stale": True, "sessions": []}
+    collected = float(row["collected_at"] or 0.0)
+    age = max(0.0, ts - collected) if collected > 0 else None
+    items = _unpack(row["sessions_json"], [])
+    enriched: list[dict[str, Any]] = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        att = attached_map.get(str(it.get("external_id") or "")) if it.get("source") == "codex" else None
+        enriched.append({
+            **it,
+            "attached_session_id": att["session_id"] if att else None,
+            "attached_status": att["status"] if att else None,
+            "attached_auto_continue": att["auto_continue_enabled"] if att else False,
+            "attached_auto_rounds": f"{att['auto_used_rounds']}/{att['auto_max_rounds']}" if att else None,
+        })
+    return {
+        "source_key": row["source_key"],
+        "collected_at": iso_ts(collected),
+        "age_seconds": round(age, 1) if age is not None else None,
+        "stale": bool(age is None or age > 120.0),
+        "sessions": enriched,
+    }
+
+
+def attach_desktop_session(
+    path: str | Path | None,
+    *,
+    source: str,
+    external_id: str,
+    title: str,
+    cwd: str | None = None,
+    last_reply: str | None = None,
+    suggested_next: str | None = None,
+    mode: str = "gpt",
+    initial_prompt: str | None = None,
+    auto_continue: bool = False,
+    auto_max_rounds: int = 5,
+    auto_budget_minutes: int = 60,
+    idempotency_key: str | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    initialize(path)
+    ts = now if now is not None else time.time()
+    src = str(source or "codex").lower()
+    if src not in ("codex", "antigravity"):
+        raise ValueError("source must be codex or antigravity")
+    ext_id = _clean_text(external_id, 128, required=True)
+    clean_title = _clean_text(title or ext_id[:12], 160, required=True)
+    clean_cwd = _clean_text(cwd or "", 260) or None
+    clean_reply = _clean_text(last_reply or "", 8000) or None
+    clean_sug = _clean_text(suggested_next or "", 2000) or None
+    clean_prompt = _clean_text(initial_prompt or "", 20000) or None
+    mode_val = str(mode or ("gpt" if src == "codex" else "both")).lower()
+    if mode_val not in VALID_MODES:
+        mode_val = "gpt" if src == "codex" else "both"
+    max_r = max(1, min(int(auto_max_rounds), 10))
+    budget_m = max(5, min(int(auto_budget_minutes), 120))
+
+    session_id: str | None = None
+    with _connect(path, write=True) as con:
+        if src == "codex":
+            existing = con.execute(
+                "SELECT id FROM cc_session WHERE gpt_thread_id=? ORDER BY updated_at DESC LIMIT 1",
+                (ext_id,),
+            ).fetchone()
+            if existing:
+                session_id = str(existing["id"])
+                con.execute(
+                    "UPDATE cc_session SET title=?, worktree_path=COALESCE(?, worktree_path), "
+                    "gpt_session_mode='desktop_attached', updated_at=? WHERE id=?",
+                    (clean_title, clean_cwd, ts, session_id),
+                )
+        if session_id is None:
+            session_id = "cc-" + uuid.uuid4().hex[:12]
+            goal_txt = f"接管桌面 {('Codex' if src == 'codex' else 'Antigravity')} 原生会话（{ext_id[:8]}）继续推进"
+            g_role = "独立分析与双AI审查" if mode_val == "both" else "桌面结论续接分析"
+            c_role = "桌面原生研究线程（可继续执行脚本/回测/双AI审查）" if src == "codex" else "执行与验证"
+            con.execute(
+                """
+                INSERT INTO cc_session (
+                    id, title, goal, mode, known_total, stage_text, status,
+                    gemini_role, gpt_role, gemini_session_mode, gpt_session_mode,
+                    gemini_session_id, gpt_thread_id, write_owner, worktree_path,
+                    auto_continue_enabled, auto_max_rounds, auto_used_rounds, auto_budget_minutes,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, 'managed', ?, NULL, ?, 'none', ?, 0, ?, 0, ?, ?, ?)
+                """,
+                (
+                    session_id,
+                    clean_title,
+                    goal_txt,
+                    mode_val,
+                    "已接管桌面原线程" if src == "codex" else "已带入桌面上下文",
+                    "WAITING_CONTINUE" if clean_sug else "ACTIVE",
+                    g_role,
+                    c_role,
+                    "desktop_attached" if src == "codex" else "managed",
+                    ext_id if src == "codex" else None,
+                    clean_cwd,
+                    max_r,
+                    budget_m,
+                    ts,
+                    ts,
+                ),
+            )
+            if clean_reply:
+                seed_msg_id = "msg-" + uuid.uuid4().hex[:12]
+                con.execute(
+                    """
+                    INSERT INTO cc_message (
+                        id, session_id, sender, target, content, tag,
+                        is_continue_suggestion, next_action_suggestion,
+                        requires_decision, stop_reason, tokens_json, created_at
+                    ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, 0, ?, '{}', ?)
+                    """,
+                    (
+                        seed_msg_id,
+                        session_id,
+                        "gpt" if src == "codex" else "gemini",
+                        clean_reply,
+                        "桌面最新结论同步",
+                        1 if clean_sug else 0,
+                        clean_sug,
+                        "continue_safe" if clean_sug else None,
+                        ts,
+                    ),
+                )
+            _emit(con, "session_created", session_id=session_id, payload={"title": clean_title, "mode": mode_val, "attached_source": src}, now=ts)
+
+        if clean_prompt:
+            target = "gpt" if (src == "codex" and mode_val == "gpt") else mode_val
+            _insert_user_message_locked(
+                con,
+                session_id=session_id,
+                content=clean_prompt,
+                target=target,
+                tag="网页直发桌面原线程" if src == "codex" else "桌面上下文续接",
+                quote_message_id=None,
+                is_continue_suggestion=True,
+                idempotency_key=_clean_text(idempotency_key or "", 128) or None,
+                now=ts + 0.001,
+            )
+        detail = _session_detail_locked(con, session_id)
+
+    if auto_continue:
+        detail = configure_auto_continue(
+            path,
+            session_id=session_id,
+            enabled=True,
+            max_rounds=max_r,
+            budget_minutes=budget_m,
+            now=ts + 0.002,
+        )
+    return detail
+
+
 # ---------------------------------------------------------------------------
 # Managed Dual-AI / Single-AI Sessions, Checklists, Messages & Deliveries
 # ---------------------------------------------------------------------------
@@ -968,6 +1211,37 @@ def configure_auto_continue(
             """,
             (1 if enabled else 0, new_max, used_rounds, new_budget, started_at, reason, new_status, ts, session_id),
         )
+        # If enabling auto-continue while already waiting on a safe next-step suggestion (and no in-flight delivery),
+        # kick off the next round immediately instead of sitting idle at 0/N rounds!
+        if enabled and used_rounds < new_max:
+            inflight = con.execute(
+                "SELECT 1 FROM cc_delivery WHERE session_id=? AND status IN ('QUEUED','CLAIMED','RUNNING') LIMIT 1",
+                (session_id,),
+            ).fetchone()
+            pending = _pending_continue_locked(con, session_id) if not inflight else None
+            if (
+                pending
+                and not pending.get("requires_decision")
+                and pending.get("next_action_suggestion")
+                and pending.get("stop_reason") in ("continue_safe", "ready_next_step")
+            ):
+                new_used = used_rounds + 1
+                con.execute(
+                    "UPDATE cc_session SET auto_used_rounds=?, status='ACTIVE', updated_at=? WHERE id=?",
+                    (new_used, ts, session_id),
+                )
+                _insert_user_message_locked(
+                    con,
+                    session_id=session_id,
+                    content=pending["next_action_suggestion"],
+                    target=pending["provider"],
+                    tag=f"有界自动续推 ({new_used}/{new_max})",
+                    quote_message_id=None,
+                    is_continue_suggestion=True,
+                    idempotency_key=f"cont-{pending['message_id']}-{pending['provider']}",
+                    now=ts + 0.001,
+                    sender="user",
+                )
         _emit(
             con,
             "auto_continue_updated",
@@ -1159,6 +1433,8 @@ def claim_next_delivery(
             "session_mode": sess["mode"],
             "write_owner": sess["write_owner"],
             "worktree_path": sess["worktree_path"],
+            "is_desktop_attached": bool(sess["gpt_session_mode"] == "desktop_attached" and chosen["provider"] == "gpt"),
+            "desktop_cwd": sess["worktree_path"],
             "role": sess["gemini_role"] if chosen["provider"] == "gemini" else sess["gpt_role"],
             "content": msg["content"],
             "quote_preview": msg["quote_preview"],

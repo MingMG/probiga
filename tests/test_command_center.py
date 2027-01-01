@@ -16,6 +16,7 @@ from tools.run_command_center_bridge import (
     collect_antigravity_local_usage,
     collect_cc_switch_usage,
     collect_codex_local_usage,
+    collect_desktop_sessions,
     parse_aliyun_probe_output,
     parse_structured_reply,
 )
@@ -607,3 +608,68 @@ def test_qmt_holiday_calendar_fast_diagnostics_and_clarity(monkeypatch):
     assert all(c["state"] == "PASS" for c in qmt_live_ok["checks"])
     assert "READONLY_SYNC" in qmt_live_ok["checks"][1]["detail"]
     assert "实盘开关=关" in qmt_live_ok["checks"][3]["detail"]
+
+
+def test_auto_continue_enable_immediately_fires_pending_and_desktop_sync_attach(cc_env, tmp_path):
+    now = 1_798_780_000.0
+    # 1. Enabling bounded auto-continue while ALREADY in WAITING_CONTINUE must immediately enqueue Round 1/5
+    sess = store.create_session(cc_env, title="自动续跑立即点火", goal="auto fire", mode="gpt", now=now)
+    store.post_message(cc_env, session_id=sess["id"], content="跑第一轮", target="gpt", idempotency_key="af-1", now=now)
+    c1 = store.claim_next_delivery(cc_env, worker_id="w-1", providers=["gpt"], lease_seconds=120, now=now + 1)
+    store.complete_delivery(
+        cc_env, delivery_id=c1["delivery_id"], worker_id="w-1", generation=c1["generation"],
+        status="completed", reply_text="第一轮结束", next_action_suggestion="继续第二轮验证",
+        stop_reason="continue_safe", provider_session_id="tid-auto-1", now=now + 2,
+    )
+    assert store.get_session_detail(cc_env, sess["id"])["status"] == "WAITING_CONTINUE"
+
+    enabled_det = store.configure_auto_continue(cc_env, session_id=sess["id"], enabled=True, max_rounds=5, now=now + 5)
+    assert enabled_det["auto_continue"]["enabled"] is True
+    assert enabled_det["auto_continue"]["used_rounds"] == 1
+    c2 = store.claim_next_delivery(cc_env, worker_id="w-1", providers=["gpt"], lease_seconds=120, now=now + 6)
+    assert c2 is not None and c2["content"] == "继续第二轮验证" and c2["provider_session_id"] == "tid-auto-1"
+
+    # 2. Desktop Codex + Antigravity session discovery & 1-click attach + resume
+    codex_dir = tmp_path / ".codex"
+    (codex_dir / "sqlite").mkdir(parents=True)
+    rollout = codex_dir / "rollout-test.jsonl"
+    rollout.write_text(
+        '{"timestamp":"2027-01-01T06:00:00Z","type":"event_msg","payload":{"type":"task_complete","last_agent_message":"这轮跑完了。\\n下一步最值得研究的方向\\n1. 对比09:45与首次回踩买点。\\n2. 核查高波动减仓影响。"}}\n',
+        encoding="utf-8",
+    )
+    con5 = sqlite3.connect(str(codex_dir / "state_5.sqlite"))
+    con5.execute(
+        "CREATE TABLE threads (id TEXT PRIMARY KEY, name TEXT, title TEXT, source TEXT, model TEXT, "
+        "updated_at REAL, tokens_used INT, cwd TEXT, archived INT, attached_thread_parent_id TEXT, rollout_path TEXT)"
+    )
+    con5.execute(
+        "INSERT INTO threads VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ("01a2ca25-test-tid", "系统研究和自动审查", "raw", "vscode", "gpt-6.3-astra", now, 500000, str(tmp_path), 0, None, str(rollout)),
+    )
+    con5.commit()
+    con5.close()
+    conc = sqlite3.connect(str(codex_dir / "sqlite" / "codex.db"))
+    conc.execute("CREATE TABLE local_thread_catalog (thread_id TEXT, display_title TEXT)")
+    conc.execute("INSERT INTO local_thread_catalog VALUES ('01a2ca25-test-tid', '系统研究和自动审查')")
+    conc.execute("CREATE TABLE active_chat_turns (thread_id TEXT)")
+    conc.commit()
+    conc.close()
+
+    snap = collect_desktop_sessions(codex_root=codex_dir, agy_brain_root=tmp_path / "no-agy")
+    assert len(snap["sessions"]) == 1
+    item = snap["sessions"][0]
+    assert item["title"] == "系统研究和自动审查" and item["state"] == "WAITING_CONTINUE"
+    assert "09:45" in item["suggested_next"]
+
+    store.upsert_desktop_snapshot(cc_env, source_key="windows-local", snapshot=snap, now=now)
+    attached = store.attach_desktop_session(
+        cc_env, source="codex", external_id="01a2ca25-test-tid", title=item["title"],
+        cwd=item["cwd"], last_reply=item["last_reply"], suggested_next=item["suggested_next"],
+        mode="gpt", auto_continue=True, auto_max_rounds=5, now=now + 10,
+    )
+    assert attached["agents"]["gpt"]["provider_session_id"] == "01a2ca25-test-tid"
+    assert attached["auto_continue"]["enabled"] is True and attached["auto_continue"]["used_rounds"] == 1
+    c_desk = store.claim_next_delivery(cc_env, worker_id="w-desk", providers=["gpt"], lease_seconds=120, now=now + 11)
+    assert c_desk is not None and c_desk["is_desktop_attached"] is True and c_desk["provider_session_id"] == "01a2ca25-test-tid"
+    snap_after = store.get_desktop_snapshot(cc_env, now=now + 12)
+    assert snap_after["sessions"][0]["attached_session_id"] == attached["id"]

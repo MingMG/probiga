@@ -123,6 +123,23 @@ class WorkerHeartbeatRequest(BaseModel):
     worktrees: list[dict[str, Any]] = Field(default_factory=list, max_length=24)
     meta: dict[str, Any] = Field(default_factory=dict)
     usage_snapshot: dict[str, Any] | None = None
+    desktop_sessions: dict[str, Any] | None = None
+
+
+class DesktopSessionAttachRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source: Literal["codex", "antigravity"] = "codex"
+    external_id: str = Field(min_length=4, max_length=128)
+    title: str = Field(min_length=1, max_length=160)
+    cwd: str | None = Field(default=None, max_length=260)
+    last_reply: str | None = Field(default=None, max_length=8000)
+    suggested_next: str | None = Field(default=None, max_length=2000)
+    mode: Literal["both", "gemini", "gpt"] = "gpt"
+    initial_prompt: str | None = Field(default=None, max_length=20000)
+    auto_continue: bool = False
+    auto_max_rounds: int = Field(default=5, ge=1, le=10)
+    auto_budget_minutes: int = Field(default=60, ge=5, le=120)
+    idempotency_key: str | None = Field(default=None, max_length=128)
 
 
 class WorkerClaimRequest(BaseModel):
@@ -290,6 +307,31 @@ def mutate_checklist(
     return {"status": "ok", "session": detail}
 
 
+@router.post("/desktop-sessions/attach", status_code=201)
+def attach_desktop_session(payload: DesktopSessionAttachRequest, response: Response):
+    response.headers.update(_NO_CACHE)
+    try:
+        detail = store.attach_desktop_session(
+            None,
+            source=payload.source,
+            external_id=payload.external_id,
+            title=payload.title,
+            cwd=payload.cwd,
+            last_reply=payload.last_reply,
+            suggested_next=payload.suggested_next,
+            mode=payload.mode,
+            initial_prompt=payload.initial_prompt,
+            auto_continue=payload.auto_continue,
+            auto_max_rounds=payload.auto_max_rounds,
+            auto_budget_minutes=payload.auto_budget_minutes,
+            idempotency_key=payload.idempotency_key,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc), headers=_NO_CACHE) from exc
+    aggregator.invalidate_overview_cache()
+    return {"status": "ok", "session": detail}
+
+
 @router.post("/hosts/register", status_code=201)
 def register_host(payload: HostRegisterRequest, response: Response):
     response.headers.update(_NO_CACHE)
@@ -320,15 +362,19 @@ def worker_heartbeat(
     _require_worker_token(x_probiga_ai_bridge_token)
     data = payload.model_dump()
     usage_snap = data.pop("usage_snapshot", None)
+    desktop_snap = data.pop("desktop_sessions", None)
     try:
         host_res = store.upsert_host_heartbeat(None, data)
         usage_res = None
         if isinstance(usage_snap, dict) and usage_snap:
             usage_res = store.upsert_usage_snapshot(None, source_key=payload.host_id, snapshot=usage_snap)
+        desktop_res = None
+        if isinstance(desktop_snap, dict) and desktop_snap:
+            desktop_res = store.upsert_desktop_snapshot(None, source_key=payload.host_id, snapshot=desktop_snap)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     aggregator.invalidate_overview_cache()
-    return {"status": "ok", "host": host_res, "usage": usage_res}
+    return {"status": "ok", "host": host_res, "usage": usage_res, "desktop_sessions": desktop_res}
 
 
 @router.post("/worker/claim")

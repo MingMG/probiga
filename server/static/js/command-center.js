@@ -13,6 +13,8 @@
         sessionDetail: null,
         latestEventSeq: 0,
         usageFilter: 'all',
+        desktopFilter: 'codex',
+        desktopDrafts: {},
         flowFilter: 'all',
         aiSubView: 'unified',
         shareTab: 'deliverables',
@@ -171,6 +173,7 @@
             '<div class="cc-wrap">' +
             '  <div id="ccTopBar" class="cc-topbar"></div>' +
             '  <section id="ccActionsSec" class="cc-section"></section>' +
+            '  <section id="ccDesktopSec" class="cc-section"></section>' +
             '  <section id="ccHostsSec" class="cc-section"></section>' +
             '  <section id="ccUsageSec" class="cc-section"></section>' +
             '  <section id="ccPipelinesSec" class="cc-section"></section>' +
@@ -195,6 +198,7 @@
         ensureShell();
         renderTopBar();
         renderActions();
+        renderDesktopSessions();
         renderHostsAndQmt();
         renderUsage();
         renderPipelines();
@@ -416,6 +420,150 @@
                 } finally {
                     state.busySend = false;
                 }
+            });
+        });
+    }
+
+    function renderDesktopSessions() {
+        var ds = (state.overview && state.overview.desktop_sessions) || { sessions: [] };
+        var all = ds.sessions || [];
+        var codexList = all.filter(function (x) { return x.source === 'codex'; });
+        var agyList = all.filter(function (x) { return x.source === 'antigravity'; });
+        var list = state.desktopFilter === 'codex' ? codexList : (state.desktopFilter === 'antigravity' ? agyList : all);
+        var el = state.container.querySelector('#ccDesktopSec');
+        if (!el) return;
+
+        var header =
+            '<div class="cc-sec-head">' +
+            '  <div class="cc-sec-title">' +
+            '    <h3>🖥️ 电脑桌面正在跑的任务（Codex 双向续推 · Antigravity 实况）</h3>' +
+            '    <span class="cc-badge ' + (ds.stale ? 'warn' : 'ok') + '">同步于 ' + esc(ds.collected_at || '等待首次上报') + '</span>' +
+            '  </div>' +
+            '  <div class="cc-tabs">' +
+            '    <button type="button" class="cc-tab-btn ' + (state.desktopFilter === 'codex' ? 'active' : '') + '" data-df="codex">◉ Codex 桌面 (' + codexList.length + ')</button>' +
+            '    <button type="button" class="cc-tab-btn ' + (state.desktopFilter === 'antigravity' ? 'active' : '') + '" data-df="antigravity">◆ Antigravity 桌面 (' + agyList.length + ')</button>' +
+            '    <button type="button" class="cc-tab-btn ' + (state.desktopFilter === 'all' ? 'active' : '') + '" data-df="all">全部 (' + all.length + ')</button>' +
+            '  </div>' +
+            '</div>';
+
+        if (!list.length) {
+            el.innerHTML = header + '<div class="cc-empty">暂未同步到电脑桌面会话（等待本机桥接器 15 秒周期回报）。</div>';
+        } else {
+            var cards = list.map(function (item, idx) {
+                var isCodex = item.source === 'codex';
+                var stCls = item.state === 'RUNNING' ? 'ok' : (item.state === 'WAITING_CONTINUE' ? 'warn' : '');
+                var stLbl = item.state === 'RUNNING' ? '● 运行中' : (item.state === 'WAITING_CONTINUE' ? '待继续（可网页 Tab+发送）' : '空闲');
+                var draftVal = state.desktopDrafts[item.external_id] != null
+                    ? state.desktopDrafts[item.external_id]
+                    : (item.suggested_next || '');
+                var metaBadges =
+                    '<span class="cc-badge ' + stCls + '">' + esc(stLbl) + '</span>' +
+                    (item.model ? '<span class="cc-badge">' + esc(item.model) + '</span>' : '') +
+                    (item.tokens_used > 0 ? '<span class="cc-badge">' + esc(fmtTokens(item.tokens_used)) + ' tok</span>' : '') +
+                    (item.subagent_count > 0 ? '<span class="cc-badge">' + esc(item.subagent_count) + ' 子代理</span>' : '') +
+                    (item.has_dual_ai ? '<span class="cc-badge ok">双AI联审</span>' : '') +
+                    (item.attached_session_id ? ('<span class="cc-badge ok">已接管' + (item.attached_auto_continue ? (' · 自动续跑 ' + esc(item.attached_auto_rounds || '')) : '') + '</span>') : '');
+                var replyPreview = item.last_reply
+                    ? '<div class="cc-sub" style="color:#0f172a;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;padding:8px;line-height:1.5;max-height:92px;overflow:auto">' + esc(item.last_reply) + '</div>'
+                    : '<div class="cc-sub">暂无最新回复摘要</div>';
+                var controls = isCodex
+                    ? ('<textarea class="cc-textarea" style="min-height:54px;font-size:12px" data-desk-draft="' + esc(item.external_id) + '" placeholder="直接输入下一轮指令（留空或改写后点下方按钮，直接发进 Codex 桌面原线程继续跑）…">' + esc(draftVal) + '</textarea>' +
+                       '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+                       '  <button type="button" class="cc-btn primary" data-desk-send="' + idx + '"' + (item.state === 'RUNNING' ? ' disabled' : '') + '>⚡ 直接发给该 Codex 继续跑</button>' +
+                       '  <button type="button" class="cc-btn" data-desk-auto="' + idx + '"' + (item.state === 'RUNNING' ? ' disabled' : '') + '>🔁 接管并自动续跑 5 轮</button>' +
+                       '  <button type="button" class="cc-btn" data-desk-open="' + idx + '">' + (item.attached_session_id ? '💬 切到已接管对话' : '💬 接管并拉入双AI视图') + '</button>' +
+                       '</div>')
+                    : ('<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+                       '  <button type="button" class="cc-btn" data-desk-handoff="' + idx + '">📥 带最新结论转入托管双AI对话</button>' +
+                       '</div>');
+                return '<div class="cc-card" style="background:#ffffff;gap:8px">' +
+                    '<div class="cc-sec-head">' +
+                    '  <strong>' + (isCodex ? '◉ ' : '◆ ') + esc(item.title) + '</strong>' +
+                    '  <span class="cc-sub">' + esc(item.updated_at || '') + '</span>' +
+                    '</div>' +
+                    '<div style="display:flex;gap:6px;flex-wrap:wrap">' + metaBadges + '</div>' +
+                    (item.cwd ? '<div class="cc-sub">目录：<code>' + esc(item.cwd) + '</code> · 线程 <code>' + esc(item.external_id.slice(0, 8)) + '</code></div>' : '<div class="cc-sub">会话 <code>' + esc(item.external_id.slice(0, 8)) + '</code>（桌面端只读观测）</div>') +
+                    replyPreview +
+                    controls +
+                    '</div>';
+            }).join('');
+            el.innerHTML = header + '<div class="cc-grid-2">' + cards + '</div>';
+        }
+
+        el.querySelectorAll('[data-df]').forEach(function (btn) {
+            btn.addEventListener('click', function () {
+                state.desktopFilter = btn.dataset.df;
+                renderDesktopSessions();
+            });
+        });
+        el.querySelectorAll('[data-desk-draft]').forEach(function (ta) {
+            ta.addEventListener('input', function () {
+                state.desktopDrafts[ta.dataset.deskDraft] = ta.value;
+            });
+        });
+
+        async function attachAndRun(item, opts) {
+            if (!item || state.busySend) return;
+            state.busySend = true;
+            try {
+                var ta = el.querySelector('[data-desk-draft="' + item.external_id + '"]');
+                var draft = (ta ? ta.value : (state.desktopDrafts[item.external_id] || item.suggested_next || '')).trim();
+                var body = {
+                    source: item.source,
+                    external_id: item.external_id,
+                    title: item.title,
+                    cwd: item.cwd || null,
+                    last_reply: item.last_reply || null,
+                    suggested_next: draft || item.suggested_next || null,
+                    mode: opts.mode || (item.source === 'codex' ? 'gpt' : 'both'),
+                    initial_prompt: opts.sendNow ? (draft || item.suggested_next || '继续推进下一轮') : null,
+                    auto_continue: Boolean(opts.autoContinue),
+                    auto_max_rounds: 5,
+                    auto_budget_minutes: 60,
+                    idempotency_key: opts.sendNow ? makeIdemKey('desk') : null
+                };
+                var res = await apiFetch(API_BASE + '/desktop-sessions/attach', { method: 'POST', body: body });
+                state.selectedSessionId = res.session.id;
+                state.composerTarget = res.session.mode;
+                await refreshOverview(true);
+                setPageStatus(opts.statusText || ('已接管桌面会话：' + item.title), false);
+                var aiSec = state.container.querySelector('#ccAiSec');
+                if (aiSec) aiSec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            } catch (err) {
+                setPageStatus('接管/续推桌面会话失败：' + err.message, true);
+            } finally {
+                state.busySend = false;
+            }
+        }
+
+        el.querySelectorAll('[data-desk-send]').forEach(function (btn) {
+            btn.addEventListener('click', function () {
+                var item = list[Number(btn.dataset.deskSend)];
+                attachAndRun(item, { sendNow: true, autoContinue: false, mode: 'gpt', statusText: '已直接将指令发进 Codex 桌面原线程：' + item.title });
+            });
+        });
+        el.querySelectorAll('[data-desk-auto]').forEach(function (btn) {
+            btn.addEventListener('click', function () {
+                var item = list[Number(btn.dataset.deskAuto)];
+                attachAndRun(item, { sendNow: false, autoContinue: true, mode: 'gpt', statusText: '已接管并启动有界自动续跑（最多 5 轮）：' + item.title });
+            });
+        });
+        el.querySelectorAll('[data-desk-open]').forEach(function (btn) {
+            btn.addEventListener('click', function () {
+                var item = list[Number(btn.dataset.deskOpen)];
+                if (item.attached_session_id) {
+                    selectSession(item.attached_session_id);
+                    var aiSec = state.container.querySelector('#ccAiSec');
+                    if (aiSec) aiSec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                } else {
+                    attachAndRun(item, { sendNow: false, autoContinue: false, mode: 'both', statusText: '已接管至双AI协同视图：' + item.title });
+                }
+            });
+        });
+        el.querySelectorAll('[data-desk-handoff]').forEach(function (btn) {
+            btn.addEventListener('click', function () {
+                var item = list[Number(btn.dataset.deskHandoff)];
+                attachAndRun(item, { sendNow: false, autoContinue: false, mode: 'both', statusText: '已带入 Antigravity 最新结论至托管双AI对话：' + item.title });
             });
         });
     }
