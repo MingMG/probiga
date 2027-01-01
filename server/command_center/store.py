@@ -43,7 +43,7 @@ VALID_BIZ_STATUSES = frozenset({"OK", "WARN", "ERROR", "UNKNOWN"})
 # Secret scrubber applied to all persisted summaries/quotes/suggestions.
 _SECRET_RE = re.compile(
     r"-----BEGIN [\w ]*PRIVATE KEY-----"
-    r"|(?:gh[pousr]_|github_pat_|AIza|sk-)[\w-]{16,}"
+    r"|(?<![A-Za-z0-9_])(?:gh[pousr]_|github_pat_|AIza|sk-)[\w-]{16,}"
     r"|://[^/\s:@]+:[^/\s@]+@"
     r"|bearer\s+[\w./+=-]{8,}"
     r"|(?:password|passwd|api_key|token|client_secret)['\"]?\s*[:=]\s*['\"]?"
@@ -894,7 +894,7 @@ def attach_desktop_session(
                 tag="网页直发桌面原线程" if src == "codex" else "桌面上下文续接",
                 quote_message_id=None,
                 is_continue_suggestion=True,
-                idempotency_key=_clean_text(idempotency_key or "", 128) or None,
+                idempotency_key=(str(idempotency_key).strip() or None) if idempotency_key is not None else None,
                 now=ts + 0.001,
             )
         detail = _session_detail_locked(con, session_id)

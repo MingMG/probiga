@@ -673,3 +673,24 @@ def test_auto_continue_enable_immediately_fires_pending_and_desktop_sync_attach(
     assert c_desk is not None and c_desk["is_desktop_attached"] is True and c_desk["provider_session_id"] == "01a2ca25-test-tid"
     snap_after = store.get_desktop_snapshot(cc_env, now=now + 12)
     assert snap_after["sessions"][0]["attached_session_id"] == attached["id"]
+
+    # 3. Regression: words ending in "sk-" (e.g. "desk-<timestamp>-<rand>" idempotency_key) must NOT be corrupted by _SECRET_RE,
+    # while standalone "sk-..." API keys are still redacted; and attach(initial_prompt + auto_continue=True) sends exact prompt once.
+    assert store.redact_text("desk-1798784600-abcdef123456") == "desk-1798784600-abcdef123456"
+    assert "[REDACTED]" in store.redact_text("Bearer key sk-1234567890abcdef123456")
+    # Finish in-flight delivery first so re-attach with edited prompt + auto_continue=True queues cleanly
+    store.complete_delivery(
+        cc_env, delivery_id=c_desk["delivery_id"], worker_id="w-desk", generation=c_desk["generation"],
+        status="completed", reply_text="已跑完", next_action_suggestion="旧建议",
+        requires_decision=True, stop_reason="awaiting_user_decision", provider_session_id="01a2ca25-test-tid", now=now + 15,
+    )
+    reattached = store.attach_desktop_session(
+        cc_env, source="codex", external_id="01a2ca25-test-tid", title=item["title"],
+        cwd=item["cwd"], mode="gpt", initial_prompt="用户改写后的新指令",
+        auto_continue=True, auto_max_rounds=5, idempotency_key="desk-1798784600-abcdef123456", now=now + 20,
+    )
+    assert reattached["id"] == attached["id"]
+    assert reattached["auto_continue"]["enabled"] is True
+    c_re = store.claim_next_delivery(cc_env, worker_id="w-desk", providers=["gpt"], lease_seconds=120, now=now + 21)
+    assert c_re is not None and c_re["content"] == "用户改写后的新指令"
+    assert store.claim_next_delivery(cc_env, worker_id="w-desk", providers=["gpt"], lease_seconds=120, now=now + 22) is None
