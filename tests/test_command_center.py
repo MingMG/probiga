@@ -298,6 +298,30 @@ def test_real_upstream_contracts_xss_sanitization_and_auth(cc_env, monkeypatch):
     assert pipes_timeout[0]["has_issue"] is True
     assert pipes_timeout[0]["nodes"][0]["state"] == "warn"
 
+    # Verbose duplicated machine-receipt JSON in pipeline_issue is summarized into plain Chinese + actionable fields
+    dup_err = (
+        '{"proof":{},"read_only":true,"reason":"DATA_BLOCKED: RuntimeError: QMT membership exact target snapshot is unavailable",'
+        '"snapshot_date":"2026-12-31","status":"DATA_BLOCKED","task_type":"qmt_membership_snapshot"} '
+        '---STDERR--- ---MACHINE-RECEIPTS--- {"status":"DATA_BLOCKED"}'
+    )
+    summary, raw_clean = aggregator._summarize_stage_error(dup_err, fallback_status="DATA_BLOCKED")
+    assert "2026-12-31" in summary and "QMT 板块成分快照" in summary and "---STDERR---" not in summary
+    assert "---STDERR---" not in raw_clean
+    acts = aggregator._build_actions(
+        [],
+        [],
+        [{
+            "id": "pipeline-daily-delivery",
+            "name": "日常数据采集与每日交付（2026-12-31）",
+            "has_issue": True,
+            "nodes": [{"label": "qmt_membership_snapshot", "state": "warn", "detail": summary, "raw_detail": raw_clean}],
+        }],
+    )
+    assert len(acts) == 1 and acts[0]["target_tab"] == "scheduler"
+    assert acts[0]["stage_name"] == "qmt_membership_snapshot"
+    assert "qmt_membership_snapshot" in acts[0]["suggested_prompt"]
+    assert acts[0]["raw_detail"] == raw_clean
+
     # Test XSS payload in usage snapshot numeric fields is rejected/nullified at store boundary
     store.upsert_usage_snapshot(
         cc_env,
