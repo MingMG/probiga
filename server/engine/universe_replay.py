@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from server.engine import dislocation, issuer_events
+from server.engine import dislocation, issuer_events, multiweek
 from server.engine.medium_horizon import HOLD, METHODS, NAMES, confirm_estimates, rank_medium, revisions
 from server.engine.universe_ledger import AUCTION, GRID, HALTS, RULES, SHORT_STRESS, evaluate, fen, limits, risk
 from server.engine.universe_selection import FAMILIES, checked, daily_panel, demand, rank
@@ -29,6 +29,8 @@ PRICE_FILES = tuple(f for f in FILES if f != "auction.md")
 EVENT_FILES = PRICE_FILES + ("notices.json",)
 MEDIUM_FILES = PRICE_FILES + ("reports.csv.gz", "printed-eps.json")
 STRESS = ("PRIMARY", "EARLY", "DELAY", "HIGHCOST", "WEIGHTED")
+WEEK_CASES = [(family, rule, stress) for family in multiweek.NAMES
+              for rule in multiweek.METHODS for stress in STRESS]
 EVENT_CASES = [(family, rule, stress) for family in (*issuer_events.NAMES, "MIX")
                for rule in issuer_events.METHODS for stress in STRESS]
 DISLOCATION_CASES = [(family, rule, stress) for family in (*dislocation.NAMES, "MIX")
@@ -43,7 +45,7 @@ def digest(data):
 
 def protocol():
     base = Path(__file__).resolve().parents[2]
-    modules = ("server/engine/issuer_events.py",
+    modules = ("server/engine/multiweek.py", "server/engine/issuer_events.py",
                "server/engine/dislocation.py", "server/engine/medium_horizon.py", "server/engine/universe_replay.py", "server/engine/universe_selection.py",
                "server/engine/universe_ledger.py", "server/engine/causal_research.py",
                "server/engine/causal_replay.py", "server/engine/market_truth.py",
@@ -54,11 +56,12 @@ def protocol():
 
 def validate_request(request):
     keys = {"study", "source_job", "source_receipt", "protocol", "files", "selections", "capital", "bps"}
+    weeks = request.get("design") == "WEEKS"
     medium = request.get("design") == "MEDIUM"
     notices = request.get("design") == "EVENT"
     dislocated = request.get("design") == "DISLOCATION"
-    files = EVENT_FILES if notices else PRICE_FILES if dislocated else MEDIUM_FILES if medium else FILES
-    if notices or medium or dislocated:
+    files = EVENT_FILES if notices else PRICE_FILES if weeks or dislocated else MEDIUM_FILES if medium else FILES
+    if weeks or notices or medium or dislocated:
         keys.add("design")
     if (set(request) != keys or request["study"] != "UNIVERSE_REPLAY" or request["capital"] != 50000 or
             request["bps"] != 50 or not re.fullmatch("[0-9a-f]{32}", request["source_job"]) or
@@ -113,12 +116,14 @@ def market_for(panel, wanted, tape, events):
             if key in HALTS:
                 if rec:
                     raise ValueError("suspension conflicts with tape")
-                market[key] = dict(notice=HALTS[key])
+                market[key] = dict(notice=HALTS[key], distribution=events.get(key))
                 halts.append(key)
                 continue
             row = {k: float(fields[k][i, j]) for k in ("open", "high", "low", "close", "pre_close")}
             if (not all(np.isfinite(p) and p > 0 for p in row.values()) or
                     fields["suspended"][i, j] != 0 or fields["unknown_name"][i, j] != 0):
+                # Already-public actions remain known even if the later quote is unusable.
+                market[key] = dict(unavailable=True, distribution=events.get(key))
                 missing.append(key)
                 continue
             special = ((c == "300561" and "2025-04-24" <= d <= "2025-04-30") or
@@ -147,12 +152,13 @@ def experiment(inputs, family, rule, stress):
     # A deletion in either half of either year can change the next year's initial equity.
     continuous = {(a if a == b else a+"-"+b): risk([left, right])
                   for a, left in years[0].items() for b, right in years[1].items()
-                  if rule in METHODS or rule in dislocation.METHODS or rule in issuer_events.METHODS or a == b}
+                  if (rule in METHODS or rule in dislocation.METHODS or rule in issuer_events.METHODS
+                      or rule in multiweek.METHODS or a == b)}
     passed = (all(r["passed"] for r in results.values()) and
               all(r and r["passed"] for r in continuous.values()))
     return dict(family=family, rule=rule, scenario=stress, years=results, continuous=continuous,
                 complete=all(r is not None for r in continuous.values()), met_metrics=passed,
-                primary=rule not in AUCTION and family != "FIXED" and stress == "PRIMARY")
+                primary=rule not in AUCTION and family not in ("FIXED", "BLIND") and stress == "PRIMARY")
 
 
 def run(engine, folder, request):
@@ -162,11 +168,14 @@ def run(engine, folder, request):
     identity = digest(json.dumps(request, sort_keys=True).encode())
     if folder.name != identity[:32]:
         raise ValueError("unexpected job directory")
+    weeks = request.get("design") == "WEEKS"
     medium = request.get("design") == "MEDIUM"
     notices = request.get("design") == "EVENT"
     dislocated = request.get("design") == "DISLOCATION"
     cases = EVENT_CASES if notices else DISLOCATION_CASES if dislocated else MEDIUM_CASES if medium else CASES
     horizon = issuer_events.HOLD if notices else dislocation.HOLD if dislocated else HOLD if medium else 7
+    if weeks:
+        cases, horizon = WEEK_CASES, multiweek.HOLD
     deadline = time.monotonic()+900
     progress = dict(pid=os.getpid(), run_uid=os.environ["PROBIGA_SCHEDULER_HISTORY_RUN_UID"],
                     total=len(cases)+len(YEARS), completed=0)
@@ -185,7 +194,7 @@ def run(engine, folder, request):
 
     tick("verify")
     load("rules.md")
-    if not (medium or dislocated or notices):
+    if not (weeks or medium or dislocated or notices):
         load("auction.md")
     source = folder.parent/request["source_job"]
     extras = csv("daily.csv.gz")
@@ -201,7 +210,9 @@ def run(engine, folder, request):
     for year in YEARS:
         panel = daily_panel(source, request["source_receipt"], extras, year, tick, aliases, events,
                             csv("refs-"+year+".csv.gz"))
-        if notices:
+        if weeks:
+            selection = multiweek.rank_weeks(panel, year)
+        elif notices:
             selection = issuer_events.rank_notices(panel, year, json.loads(load("notices.json")))
         elif dislocated:
             selection = dislocation.rank_dislocations(panel, year, actions)
