@@ -132,6 +132,7 @@
             items: [
                 { id: 'portfolio', label: '我的实盘持仓', keywords: '实盘 自选 真实持仓 盈亏 加减仓 5档资金流' },
                 { id: 'trading', label: '统一模拟盘', keywords: '统一模拟盘 模拟交易账本 净值 09:26 竞价建仓 模拟持仓' },
+                { id: 'planb-auction', label: 'Plan B 竞价对照', keywords: '国内主线 模拟盘 竞价过滤 高开比例 收益 回撤' },
                 { id: 'frozen-forward', label: '2027 冻结组合', keywords: '模拟盘 每日选股 买卖 收益 净值 B超短 平稳回踩 创业板ETF 159915' }
             ]
         },
