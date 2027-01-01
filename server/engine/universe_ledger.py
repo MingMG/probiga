@@ -187,7 +187,8 @@ def order(pick, sessions, market, rule, scenario):
         if row.get("notice"):
             if age == maturity and pending is None:
                 pending = "TIME"
-                log.update(exit_decision=marked_on+" CLOSE" if auction else date+" "+GRID[afternoon],
+                due = morning if rule in ("AMAM", "PMAM") else afternoon
+                log.update(exit_decision=marked_on+" CLOSE" if auction else date+" "+GRID[due],
                            trigger=None, reason=pending)
             log["blocked"].append([date, "SUSPENDED", row["notice"]])
             continue
