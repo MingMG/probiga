@@ -299,10 +299,10 @@
         var el = state.container.querySelector('#ccHostsSec');
 
         var hostCards = hosts.map(function (h) {
-            var connCls = h.connection_state === 'ONLINE' ? 'ok' : (h.connection_state === 'NEVER_SEEN' ? '' : 'err');
+            var connCls = h.connection_state === 'ONLINE' ? 'ok' : (h.connection_state === 'STALE' ? 'warn' : (h.connection_state === 'NEVER_SEEN' ? '' : 'err'));
             var connLabel = h.connection_state === 'ONLINE'
                 ? ('在线 · ' + (h.heartbeat_age_seconds != null ? h.heartbeat_age_seconds + 's前' : '本机'))
-                : (h.connection_state === 'NEVER_SEEN' ? '待首次心跳' : ('失联 · ' + (h.heartbeat_age_seconds || '?') + 's前'));
+                : (h.connection_state === 'STALE' ? ('心跳延迟 · ' + (h.heartbeat_age_seconds || '?') + 's前') : (h.connection_state === 'NEVER_SEEN' ? '待首次心跳' : ('失联 · ' + (h.heartbeat_age_seconds || '?') + 's前')));
             var bizCls = h.biz_status === 'OK' ? 'ok' : (h.biz_status === 'WARN' ? 'warn' : (h.biz_status === 'ERROR' ? 'err' : ''));
             var cpuMem = (h.cpu_pct != null ? h.cpu_pct + '%' : '—') + ' / ' + (h.mem_pct != null ? h.mem_pct + '%' : '—');
             var disk = h.disk_free_gb != null ? ('余 ' + h.disk_free_gb + ' GB') : '—';

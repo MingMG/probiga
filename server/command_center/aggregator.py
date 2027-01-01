@@ -630,7 +630,7 @@ def _build_actions(
         })
 
     for h in hosts:
-        if h.get("connection_state") in ("STALE", "OFFLINE"):
+        if h.get("connection_state") == "OFFLINE":
             actions.append({
                 "id": f"act-host-{h['host_id']}",
                 "kind": "host_offline",
@@ -638,6 +638,15 @@ def _build_actions(
                 "host_id": h["host_id"],
                 "title": f"{h['display_name']} 已失联（最后心跳 {h.get('heartbeat_age_seconds')} 秒前）",
                 "impact": "暂停向该主机投递本机任务；重连后先对账再恢复，绝不重复执行。",
+            })
+        elif h.get("connection_state") == "STALE":
+            actions.append({
+                "id": f"act-host-{h['host_id']}",
+                "kind": "host_offline",
+                "level": "warning",
+                "host_id": h["host_id"],
+                "title": f"{h['display_name']} 心跳延迟（最后心跳 {h.get('heartbeat_age_seconds')} 秒前）",
+                "impact": "桥接器正在重连或采集中；超过 180 秒无心跳将判定为失联。",
             })
         elif h.get("connection_state") == "ONLINE" and h.get("biz_status") in ("WARN", "ERROR"):
             actions.append({
