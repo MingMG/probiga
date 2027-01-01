@@ -100,6 +100,7 @@ CREATE TABLE IF NOT EXISTS cc_session (
     status TEXT NOT NULL DEFAULT 'ACTIVE',
     gemini_session_id TEXT,
     gpt_thread_id TEXT,
+    source_external_id TEXT,
     gemini_session_mode TEXT NOT NULL DEFAULT 'managed',
     gpt_session_mode TEXT NOT NULL DEFAULT 'managed',
     gemini_role TEXT NOT NULL DEFAULT '独立分析与审查',
@@ -316,6 +317,13 @@ def initialize(path: str | Path | None = None) -> Path:
         con.execute("PRAGMA synchronous=FULL")
         con.execute("PRAGMA foreign_keys=ON")
         con.executescript(_SCHEMA)
+        cols = {r[1] for r in con.execute("PRAGMA table_info(cc_session)").fetchall()}
+        if "source_external_id" not in cols:
+            con.execute("ALTER TABLE cc_session ADD COLUMN source_external_id TEXT")
+        con.execute(
+            "UPDATE cc_session SET source_external_id=gpt_thread_id "
+            "WHERE source_external_id IS NULL AND gpt_session_mode='desktop_attached' AND gpt_thread_id IS NOT NULL"
+        )
         con.commit()
     finally:
         con.close()
@@ -740,19 +748,22 @@ def get_desktop_snapshot(path: str | Path | None, *, now: float | None = None) -
             "SELECT * FROM cc_desktop_snapshot ORDER BY collected_at DESC LIMIT 1"
         ).fetchone()
         attached_rows = con.execute(
-            "SELECT id, gpt_thread_id, status, auto_continue_enabled, auto_used_rounds, auto_max_rounds "
-            "FROM cc_session WHERE gpt_thread_id IS NOT NULL"
+            "SELECT id, gpt_thread_id, source_external_id, status, auto_continue_enabled, auto_used_rounds, auto_max_rounds "
+            "FROM cc_session WHERE gpt_thread_id IS NOT NULL OR source_external_id IS NOT NULL"
         ).fetchall()
-    attached_map = {
-        str(r["gpt_thread_id"]): {
+    attached_map: dict[str, dict[str, Any]] = {}
+    for r in attached_rows:
+        info = {
             "session_id": r["id"],
             "status": r["status"],
             "auto_continue_enabled": bool(r["auto_continue_enabled"]),
             "auto_used_rounds": int(r["auto_used_rounds"]),
             "auto_max_rounds": int(r["auto_max_rounds"]),
         }
-        for r in attached_rows
-    }
+        if r["gpt_thread_id"]:
+            attached_map[str(r["gpt_thread_id"])] = info
+        if r["source_external_id"]:
+            attached_map[str(r["source_external_id"])] = info
     if not row:
         return {"collected_at": None, "stale": True, "sessions": []}
     collected = float(row["collected_at"] or 0.0)
@@ -817,15 +828,16 @@ def attach_desktop_session(
     with _connect(path, write=True) as con:
         if src == "codex":
             existing = con.execute(
-                "SELECT id FROM cc_session WHERE gpt_thread_id=? ORDER BY updated_at DESC LIMIT 1",
-                (ext_id,),
+                "SELECT id FROM cc_session WHERE gpt_thread_id=? OR source_external_id=? ORDER BY updated_at DESC LIMIT 1",
+                (ext_id, ext_id),
             ).fetchone()
             if existing:
                 session_id = str(existing["id"])
                 con.execute(
                     "UPDATE cc_session SET title=?, worktree_path=COALESCE(?, worktree_path), "
+                    "source_external_id=COALESCE(source_external_id, ?), "
                     "gpt_session_mode='desktop_attached', updated_at=? WHERE id=?",
-                    (clean_title, clean_cwd, ts, session_id),
+                    (clean_title, clean_cwd, ext_id, ts, session_id),
                 )
         if session_id is None:
             session_id = "cc-" + uuid.uuid4().hex[:12]
@@ -837,10 +849,10 @@ def attach_desktop_session(
                 INSERT INTO cc_session (
                     id, title, goal, mode, known_total, stage_text, status,
                     gemini_role, gpt_role, gemini_session_mode, gpt_session_mode,
-                    gemini_session_id, gpt_thread_id, write_owner, worktree_path,
+                    gemini_session_id, gpt_thread_id, source_external_id, write_owner, worktree_path,
                     auto_continue_enabled, auto_max_rounds, auto_used_rounds, auto_budget_minutes,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, 'managed', ?, NULL, ?, 'none', ?, 0, ?, 0, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, 'managed', ?, NULL, ?, ?, 'none', ?, 0, ?, 0, ?, ?, ?)
                 """,
                 (
                     session_id,
@@ -852,6 +864,7 @@ def attach_desktop_session(
                     g_role,
                     c_role,
                     "desktop_attached" if src == "codex" else "managed",
+                    ext_id if src == "codex" else None,
                     ext_id if src == "codex" else None,
                     clean_cwd,
                     max_r,
@@ -1486,7 +1499,7 @@ def update_delivery_progress(
         if psid:
             col = "gemini_session_id" if row["provider"] == "gemini" else "gpt_thread_id"
             con.execute(
-                f"UPDATE cc_session SET {col}=COALESCE({col}, ?), updated_at=? WHERE id=?",
+                f"UPDATE cc_session SET {col}=?, updated_at=? WHERE id=?",
                 (psid, ts, row["session_id"]),
             )
         _emit(

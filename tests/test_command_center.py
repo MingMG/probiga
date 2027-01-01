@@ -694,3 +694,92 @@ def test_auto_continue_enable_immediately_fires_pending_and_desktop_sync_attach(
     c_re = store.claim_next_delivery(cc_env, worker_id="w-desk", providers=["gpt"], lease_seconds=120, now=now + 21)
     assert c_re is not None and c_re["content"] == "用户改写后的新指令"
     assert store.claim_next_delivery(cc_env, worker_id="w-desk", providers=["gpt"], lease_seconds=120, now=now + 22) is None
+
+    # 4. Regression: when Codex Desktop holds active-writer lock and bridge forks into fork_tid,
+    # store rebinds gpt_thread_id -> fork_tid while preserving source_external_id -> original desktop card stays linked
+    # and subsequent rounds resume fork_tid directly without re-forking.
+    assert store.update_delivery_progress(
+        cc_env, delivery_id=c_re["delivery_id"], worker_id="w-desk", generation=c_re["generation"],
+        progress_text="已自动分叉续跑", step_label="已自动分叉全量上下文续跑线程",
+        provider_session_id="01a2fork-new-tid", now=now + 23,
+    ) is True
+    store.complete_delivery(
+        cc_env, delivery_id=c_re["delivery_id"], worker_id="w-desk", generation=c_re["generation"],
+        status="completed", reply_text="分叉续跑成功", next_action_suggestion="继续第三轮",
+        stop_reason="continue_safe", provider_session_id="01a2fork-new-tid", now=now + 24,
+    )
+    snap_forked = store.get_desktop_snapshot(cc_env, now=now + 25)
+    assert snap_forked["sessions"][0]["attached_session_id"] == attached["id"]
+    # Auto-continue Round 2 must target the new fork_tid directly (never the locked original thread!)
+    c_next = store.claim_next_delivery(cc_env, worker_id="w-desk", providers=["gpt"], lease_seconds=120, now=now + 26)
+    assert c_next is not None and c_next["provider_session_id"] == "01a2fork-new-tid"
+    # Clicking the original desktop card again reuses the same session and its bound fork_tid
+    reattached2 = store.attach_desktop_session(
+        cc_env, source="codex", external_id="01a2ca25-test-tid", title=item["title"],
+        cwd=item["cwd"], mode="gpt", now=now + 27,
+    )
+    assert reattached2["id"] == attached["id"]
+    assert reattached2["agents"]["gpt"]["provider_session_id"] == "01a2fork-new-tid"
+
+
+def test_run_gpt_delivery_auto_forks_on_active_writer_conflict(monkeypatch, tmp_path):
+    from tools import run_command_center_bridge as bridge
+
+    calls: list[list[str]] = []
+    progress_steps: list[tuple[str | None, str | None]] = []
+
+    def fake_exec(cmd, *, cwd, prompt, initial_tid, timeout_seconds, on_progress):
+        calls.append(list(cmd))
+        if len(calls) == 1:
+            return (
+                1,
+                initial_tid,
+                "",
+                {},
+                "Error: thread/resume failed: thread 01a2ca25-locked already has an active writer (code -32600)",
+                120,
+            )
+        return (
+            0,
+            "01a2fork-9999",
+            '已在分叉线程完成本轮。\n```probiga-cc-meta\n{"next_action_suggestion":"下一轮","requires_decision":false,"stop_reason":"continue_safe"}\n```',
+            {"input_tokens": 100, "output_tokens": 20},
+            "",
+            350,
+        )
+
+    fork_calls: list[str] = []
+
+    def fake_fork(exe, source_tid, *, cwd, title, timeout_seconds=60.0):
+        fork_calls.append(source_tid)
+        return "01a2fork-9999"
+
+    monkeypatch.setattr(bridge, "_find_codex_executable", lambda: tmp_path / "codex.exe")
+    monkeypatch.setattr(bridge, "_is_codex_desktop_thread_busy", lambda tid: False)
+    monkeypatch.setattr(bridge, "_exec_codex_turn", fake_exec)
+    monkeypatch.setattr(bridge, "_fork_codex_thread", fake_fork)
+
+    def fake_progress(text, step_label, psid, turn_id, required=False):
+        progress_steps.append((step_label, psid))
+        return True
+
+    res = bridge.run_gpt_delivery(
+        {
+            "provider": "gpt",
+            "provider_session_id": "01a2ca25-locked",
+            "is_desktop_attached": True,
+            "desktop_cwd": str(tmp_path),
+            "session_title": "系统研究和自动审查",
+            "session_goal": "继续研究",
+            "role": "桌面原生研究线程",
+            "write_owner": "none",
+            "content": "换新思路继续跑",
+        },
+        fake_progress,
+        repo_root=tmp_path,
+    )
+    assert fork_calls == ["01a2ca25-locked"]
+    assert len(calls) == 2 and "01a2ca25-locked" in calls[0] and "01a2fork-9999" in calls[1]
+    assert res["provider_session_id"] == "01a2fork-9999"
+    assert res["stop_reason"] == "continue_safe"
+    assert ("已自动分叉全量上下文续跑线程", "01a2fork-9999") in progress_steps
