@@ -113,6 +113,18 @@ for _family in _COHORTS:
     _MORNING[_family + "_TRAIL"] = dict(_pair, take=None, arm=.04, trail=.025)
     _MORNING[_family + "_GAP"] = dict(_pair, min_gap=.005, gap=.025)
 
+_FIXED_FAMILIES = ("FB_STEADY", "FB_ASYM", "FB_PULL", "FB_DIFF")
+_FIXED_BASE = dict(stop=.04, take=.10, days=8, weight=.20, fixed_budget=10000.,
+                   gap=.02, min_gap=-.02, cooldown=9, lock_candidate=True, leaders=1)
+for _family in _FIXED_FAMILIES:
+    IDEAS[_family] = _FIXED_BASE
+    IDEAS[_family + "_WIDE"] = dict(_FIXED_BASE, stop=.06, take=.14, days=12)
+    IDEAS[_family + "_TRAIL"] = dict(_FIXED_BASE, stop=.05, take=None, arm=.07, trail=.025, days=12)
+    _MORNING[_family + "_CONF"] = dict(_FIXED_BASE, confirm_open=True)
+    _MORNING[_family + "_SMALL"] = dict(_FIXED_BASE, weight=.13, fixed_budget=6500.)
+    _MORNING[_family + "_FAST"] = dict(_FIXED_BASE, take=.07, days=4)
+    _MORNING[_family + "_FLOAT"] = {k: v for k, v in _FIXED_BASE.items() if k != "fixed_budget"}
+
 CONFIRM_OPEN = frozenset(k for k,v in _MORNING.items() if v.get("confirm_open"))
 
 
@@ -156,6 +168,10 @@ def policies():
     for rule in merged.values():
         if not (0 < rule["weight"] <= 1 and 0 < rule["stop"] < 1 and 0 < rule["days"] <= 60):
             raise ValueError("invalid execution policy")
+        if "fixed_budget" in rule and (
+                not (0 < rule["fixed_budget"] <= 50000)
+                or any(rule.get(k) for k in ("loss_brake", "risk", "breadth_size"))):
+            raise ValueError("invalid fixed budget policy")
     return merged
 
 
@@ -342,6 +358,50 @@ def choose(daily, days, start, last_signal, *, opening_filter, auctions=None):
                 "NC_BREAK": (breakout, (price/ceiling-1)/volatility),
             }
             pairs = {k: _cohort(mask, score, industries, returns) for k,(mask,score) in cohorts.items()}
+            # Low-frequency fixed-budget families: signal-close data and prior CAPCO industry only.
+            fb_base = base & known & (price <= 35) & (amt >= 2e8) & (span > 0)
+            fb_steady = (fb_base & (price > ma60) & (ma20 > ma60) & (price >= ma20)
+                         & (mom >= .02) & (mom <= .14) & (volatility <= .032) & (drawdown <= .07)
+                         & (pct >= 0) & (pct <= .04+1e-10) & (price >= op[i]))
+            w_c, w_pre, w_amt = c[i-9:i+1], pre[i-9:i+1], amount[i-9:i+1]
+            up_m, dn_m = w_c > w_pre, w_c < w_pre
+            up_cnt, dn_cnt = up_m.sum(axis=0), dn_m.sum(axis=0)
+            asym_ratio = (np.where(up_m, w_amt, 0.).sum(axis=0) / up_cnt) / (
+                np.where(dn_m, w_amt, 0.).sum(axis=0) / dn_cnt)
+            fb_asym = (fb_base & (up_cnt >= 3) & (dn_cnt >= 3) & (asym_ratio >= 1.35)
+                       & (price > ma60) & (mom >= 0) & (mom <= .18)
+                       & (pct >= -.01-1e-10) & (pct <= .05+1e-10) & (multiple <= 2.2))
+            prior20_hi = h[i-25:i-5].max(axis=0)
+            week_hi = h[i-5:i].max(axis=0)
+            shrink = amount[i] / amount[i-5:i].mean(axis=0)
+            fb_pull = (fb_base & (price > ma60) & (prior20_hi > 0) & (week_hi > prior20_hi)
+                       & (price <= .985*week_hi) & (price >= .98*prior20_hi)
+                       & (shrink <= .85) & (price >= op[i])
+                       & (pct >= -.015-1e-10) & (pct <= .035+1e-10))
+            fb_diff = np.zeros(len(stocks), bool)
+            fb_diff_score = np.full(len(stocks), np.nan)
+            ind_idx = np.flatnonzero(eligible & known)
+            if len(ind_idx):
+                ind_vals = industries[ind_idx]
+                for sector in np.unique(ind_vals):
+                    sub = ind_idx[ind_vals == sector]
+                    if len(sub) < 5:
+                        continue
+                    above = float((price[sub] > ma20[sub]).mean())
+                    med_mom = float(np.median(mom[sub]))
+                    if above >= .55 and med_mom >= .02:
+                        cand = sub[fb_base[sub] & (price[sub] > ma60[sub]) & (price[sub] >= ma20[sub])
+                                   & (mom[sub] >= 0) & (mom[sub] <= med_mom) & (mom[sub] <= .12)
+                                   & (pct[sub] >= 0) & (pct[sub] <= .035+1e-10) & (multiple[sub] <= 1.6)]
+                        if len(cand):
+                            fb_diff[cand] = True
+                            fb_diff_score[cand] = above * (med_mom - mom[cand] + .01) / volatility[cand]
+            fb_ranks = {
+                "FB_STEADY": (fb_steady, mom / volatility),
+                "FB_ASYM": (fb_asym, np.log(asym_ratio) / volatility),
+                "FB_PULL": (fb_pull, (week_hi / prior20_hi - 1) / (volatility * np.maximum(.3, shrink))),
+                "FB_DIFF": (fb_diff, fb_diff_score),
+            }
         ranks["JOINT"] = ranks["G_TREND"]
         ranks["GW_SELECT"], ranks["GW_BALANCE"] = ranks["GW_RANK"], ranks["GW_WICK"]
         for name in ("C_TIME", "CT_TAKE", "CT_HOLD", "CT_SIZE", "CT_UP", "CT_CONFIRM"):
@@ -356,12 +416,15 @@ def choose(daily, days, start, last_signal, *, opening_filter, auctions=None):
         votes = np.zeros(len(stocks))
         for name, policy in rules.items():
             family = "_".join(name.split("_")[:2]) if name.startswith("NC_") else None
+            fb_family = "_".join(name.split("_")[:2]) if name.startswith("FB_") else None
             if family:
                 mask, score = cohorts[family]
+            elif fb_family:
+                mask, score = fb_ranks[fb_family]
             else:
                 mask, score = (votes > 0, votes) if name == "MIX_RISK" else ranks[name]
             ok = eligible.copy()
-            if family:
+            if family or fb_family:
                 ok &= known
             if not np.isfinite(breadth[i-(1 if name == "C_REPAIR" else 4):i+1]).all():
                 ok[:] = False
@@ -387,6 +450,9 @@ def choose(daily, days, start, last_signal, *, opening_filter, auctions=None):
                 order = (np.lexsort((-prior_amt[ranked], -score[ranked])) if name == "G_REVERT"
                          else np.argsort(-score[ranked], kind="stable"))
                 leaders = ranked[order[:1 if name == "G_BOX" else policy.get("leaders", 2)]]
+            if policy.get("lock_candidate") and len(leaders):
+                # Lock cooldown on candidate close before opening filter, fill or omission.
+                next_signal[name] = i + policy["cooldown"] + 1
             if name in ("G_REVERT", "C_RESILIENT", "C_TIGHT", "C_FLUSH", "C_TIME"):
                 votes[leaders] += (1., .5)[:len(leaders)]
             for j in leaders[:2 if opening_filter else 1]:

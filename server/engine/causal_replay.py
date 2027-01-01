@@ -259,6 +259,7 @@ class _Book:
                     self._gap(code, day, order["reason"], self.open_time)
                 else:
                     weight = _WEIGHTS[w] if len(self.weapons) > 1 else .40
+                    fixed = None
                     if self.policy:
                         from server.engine.selection_study import budget_fraction, entry_policy
                         policy = entry_policy(self.policy, pick)
@@ -266,11 +267,20 @@ class _Book:
                             order["atr_fraction"] = pick["atr_fraction"]
                         if policy.get("breadth_size"):
                             order["open_breadth"] = pick["open_breadth"]
-                        weight = budget_fraction(policy, self.equity, self.prior_peak)
-                        if weight <= 0:
-                            order["reason"] = "DRAWDOWN_PAUSE"
+                        fixed = policy.get("fixed_budget")
+                        if fixed is None:
+                            weight = budget_fraction(policy, self.equity, self.prior_peak)
+                            if weight <= 0:
+                                order["reason"] = "DRAWDOWN_PAUSE"
+                                continue
+                    if fixed is not None:
+                        # Fixed-budget strategies abandon the whole order if cash is short.
+                        if available + 1e-9 < fixed:
+                            order["reason"] = "LOT_OR_CASH"
                             continue
-                    budget = round(min(self.equity * weight, available), 2)
+                        budget = round(float(fixed), 2)
+                    else:
+                        budget = round(min(self.equity * weight, available), 2)
                     if brake:
                         order["loss_brake"] = dict(prior_losses=losses, factor=factor, base_budget=budget,
                                                    prior_peak=self.prior_peak)
@@ -550,6 +560,8 @@ class _Book:
                 "missing": list(self.gaps.values()), "equity_curve": self.curve, "periods": periods,
                 "fees": self.account, "minute_participation_cap": .10, **_stats(self.trades),
                 **({"loss_brake_policy": self.policy} if self.policy and self.policy.get("loss_brake") else {}),
+                **({"fixed_budget": round(float(self.policy["fixed_budget"]), 2)}
+                   if self.policy and self.policy.get("fixed_budget") else {}),
                 "out_of_sample_status": "RETROSPECTIVE_NOT_PRISTINE",
                 "funding_eligible": False, "real_order_authority": False}
 
@@ -721,6 +733,9 @@ def audit_book(report):
         cash = positions = timing = True
         held, pending, fills = {}, {}, defaultdict(list)
         brake = report.get("loss_brake_policy")
+        fixed_budget = report.get("fixed_budget")
+        if fixed_budget is not None and not _positive(fixed_budget):
+            return failed
         opening_time = report.get("open_time", "09:26")
         timing &= opening_time in ("09:26", "09:30")
         sized = defaultdict(list)
@@ -733,6 +748,8 @@ def audit_book(report):
             timing &= day in days and hhmm in (opening_time, *_GRID)
             if side == "BUY":
                 timing &= (o.get("signal_date") or "") < day
+                if fixed_budget is not None and "budget" in o:
+                    cash &= o["budget"] == fixed_budget
                 if "loss_brake" in o or (brake and "budget" in o):
                     if not brake or not brake["loss_brake"] or "loss_brake" not in o:
                         return failed

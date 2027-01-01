@@ -305,13 +305,13 @@ def test_single_winner_roster_remains_readable():
     assert all("top3_count" not in row for row in evidence["summary"])
 
 
-@pytest.mark.parametrize("size", [45, 61, 81, 93, 108, 128])
+@pytest.mark.parametrize("size", [45, 61, 81, 93, 108, 128, 156])
 def test_full_stress_review_redacts_orders_and_fits_windows(tmp_path, monkeypatch, size):
     monkeypatch.setattr(review, "find_agy_executable", lambda: r"C:\Program Files\AGY\agy.exe")
     halves = size >= 61
     roster = {45:review._THREE_WINNER_POLICIES, 61:review._HALF_WINNER_POLICIES,
               81:review._BREADTH_POLICIES, 93:review._PULLBACK_POLICIES, 108:review._SMOOTH_POLICIES,
-              128:review._COHORT_POLICIES}[size]
+              128:review._COHORT_POLICIES, 156:review._BUDGET_POLICIES}[size]
     snapshot = {n:p for n,p in review.policies().items() if n in roster}
     assert len(snapshot) + len(review.STRATEGIES) == size
     h1, h2 = 40.12346, 43.144214
@@ -349,7 +349,7 @@ def test_full_stress_review_redacts_orders_and_fits_windows(tmp_path, monkeypatc
         # Non-control with a failing static H1 still gets its own full-path counterfactual.
         first = next(r for r in rows if r["strategy"] == "PB_FIRST" and r["cost_bps"] == 100)
         first.update(h1_top3_pnl_cny=21000., h1_ex_top3_pct=round(h1-42, 6))
-    if size == 128:
+    if size >= 128:
         data["request"]["industry_digest"] = "NEVER_SEND"
     if size == 108:
         six = {r["strategy"]: r for r in data["without_half_top3_summary"]}
@@ -375,7 +375,9 @@ def test_full_stress_review_redacts_orders_and_fits_windows(tmp_path, monkeypatc
         public = task["evidence"]
         assert "NEVER_SEND" not in prompt and "09:32" in task["rules"]
         assert set(task["response_schema"]["properties"]["strategy"]["enum"]) == set(review.STRATEGIES) | roster
-        if size == 128:
+        if size == 156:
+            assert all(n in task["rules"] for n in ("FB_STEADY", "FB_ASYM", "FB_PULL", "FB_DIFF", "定额", "中上协"))
+        elif size == 128:
             assert all(n in task["rules"] for n in ("NC_BREAK", "NC_RS", "跳六单", "中上协"))
         elif size == 108:
             assert all(n in task["rules"] for n in (*review._SMOOTH_NAMES, "CG_SMOOTH", "09:31", "09:32", "MA20"))
