@@ -493,3 +493,102 @@ def test_expanded_job_with_no_picks_roundtrips(tmp_path, monkeypatch):
     prompt=reviewer._research_json(dict(rules=reviewer.RULES,evidence=public,schema=reviewer.SCHEMA)).decode()
     assert len(prompt)<28000
     assert all(r["return_pct"] is None for r in result["summary"])
+
+
+def test_fixed_budget_families_lock_on_candidate_and_daily_proxy_respects_budget():
+    from server.engine.selection_study import CONFIRM_OPEN
+
+    all_rules = policies()
+    assert len(all_rules) == 149
+    for fam in ("FB_STEADY", "FB_ASYM", "FB_PULL", "FB_DIFF"):
+        assert all_rules[fam]["fixed_budget"] == 10000.
+        assert all_rules[fam + "_SMALL"]["fixed_budget"] == 6500.
+        assert "fixed_budget" not in all_rules[fam + "_FLOAT"]
+        assert fam + "_CONF" in CONFIRM_OPEN
+
+    daily, _ = example()
+    days = pd.bdate_range("2026-01-05", periods=76).strftime("%Y-%m-%d").tolist()
+    daily.codes = {A: 0}
+    d = daily.data
+    for k, v in d.items():
+        d[k] = np.concatenate([v, np.repeat(v[-1:], len(days) - len(v), axis=0)], axis=0)
+    c = np.linspace(9.0, 11.2, len(days))
+    d["close"][:, 0] = c
+    d["pre_close"][:, 0] = np.r_[c[0] - .03, c[:-1]]
+    d["open"][:, 0] = c - .01
+    d["high"][:, 0], d["low"][:, 0] = c + .05, c - .05
+    d["amount"][:, 0] = 3e8
+    d["regular_history"][:, 0] = True
+    d["price_history"][:, 0] = True
+    d["excluded"][:, 0] = False
+    daily.industry_publications = [("2025-12-31", {A: "CAPCO:C39"})]
+    # Gap out of [-2%, +2%] on first entry day (index 60); lock_candidate must still hold 9 sessions.
+    d["open"][60, 0] = d["close"][59, 0] * 1.05
+    picks, _ = choose(daily, days, days[60], days[74], opening_filter=True)
+    steady = [p["date"] for p in picks if p["weapon"] == "FB_STEADY"]
+    assert steady and steady[0] == days[70]
+    # Entry-day post-open fields must not affect signal-close selection.
+    d["high"][70, 0], d["low"][70, 0], d["close"][70, 0], d["amount"][70, 0] = 99., 1., 5., 0.
+    picks2, _ = choose(daily, days, days[60], days[74], opening_filter=True)
+    assert [p for p in picks2 if p["weapon"].startswith("FB_")] == [p for p in picks if p["weapon"].startswith("FB_")]
+
+    # Daily close proxy must also keep fixed_budget constant and reject when cash < fixed_budget.
+    dd, _ = data(DAYS)
+    dd[A, DAYS[1]]["close"] = 11.0
+    for day in DAYS[2:]:
+        dd[A, day].update(pre_close=11.0, open=11.0, close=11.0, limit_down=9.90, limit_up=12.10)
+    mapping = {(DAYS[0], "FB_STEADY"): dict(reference=10., code=A, signal_date="2026-06-29"),
+               (DAYS[3], "FB_STEADY"): dict(reference=11., code=A, signal_date=DAYS[2])}
+    book = _account(dd, DAYS, mapping, "FB_STEADY", .01)
+    assert [o["budget"] for o in book["orders"] if o["side"] == "BUY"] == [10000., 10000.]
+    assert book["trades"][0]["pnl"] > 0 and book["cash"] != 50000.
+
+    # Also exercise FB_ASYM, FB_PULL, and FB_DIFF causality with synthetic 6-stock universe.
+    d2, _ = example()
+    days2 = pd.bdate_range("2026-01-05", periods=66).strftime("%Y-%m-%d").tolist()
+    codes6 = [f"60000{k}" for k in range(1, 7)]
+    d2.codes = {c_: idx for idx, c_ in enumerate(codes6)}
+    for k, v in d2.data.items():
+        d2.data[k] = np.repeat(np.concatenate([v, v[-1:]], axis=0), 6, axis=1)
+    arr = d2.data
+    base_c = np.linspace(10.0, 11.0, len(days2))
+    arr["close"][:] = base_c[:, None]
+    arr["pre_close"][:] = np.r_[base_c[0] - .02, base_c[:-1]][:, None]
+    arr["open"][:] = arr["close"] - .01
+    arr["high"][:] = arr["close"] + .05
+    arr["low"][:] = arr["close"] - .05
+    arr["amount"][:] = 3e8
+    arr["regular_history"][:] = True
+    arr["price_history"][:] = True
+    arr["excluded"][:] = False
+    # Stock 0: FB_ASYM (up days high amount, down days low amount over last 10 sessions)
+    c0 = arr["close"][:, 0].copy()
+    for off, delta, a_val in zip(range(-10, 0), (.05, -.03, .05, -.03, .05, -.03, .05, -.03, .05, .02),
+                                 (5e8, 2e8, 5e8, 2e8, 5e8, 2e8, 5e8, 2e8, 5e8, 4e8)):
+        idx = len(days2) - 1 + off
+        c0[idx] = round(c0[idx - 1] + delta, 2)
+        arr["amount"][idx, 0] = a_val
+    c0[-1] = c0[-2]
+    arr["close"][:, 0] = c0
+    arr["pre_close"][1:, 0] = c0[:-1]
+    arr["open"][:, 0] = c0 - .01
+    arr["high"][:, 0], arr["low"][:, 0] = c0 + .05, c0 - .05
+    # Stock 1: FB_PULL (prior 5d broke prior 20d high, today shrunk-vol pullback holding above prior 20d high)
+    arr["high"][-7:-2, 1] = 11.45
+    arr["close"][-2, 1] = 11.15
+    arr["open"][-2, 1] = 11.10
+    arr["high"][-2, 1] = 11.20
+    arr["low"][-2, 1] = 11.05
+    arr["amount"][-7:-2, 1] = 4e8
+    arr["amount"][-2, 1] = 2e8
+    arr["pre_close"][-1, 1] = 11.15
+    arr["open"][-1, 1] = 11.15
+    # Stocks 2..5: CAPCO:C39 diffusion (>=5 stocks including stock 0,1)
+    d2.industry_publications = [("2025-12-31", {c_: "CAPCO:C39" for c_ in codes6})]
+    picks_all, _ = choose(d2, days2, days2[-1], days2[-2], opening_filter=True)
+    got_fams = {p["weapon"] for p in picks_all if p["weapon"] in ("FB_STEADY", "FB_ASYM", "FB_PULL", "FB_DIFF")}
+    assert got_fams == {"FB_STEADY", "FB_ASYM", "FB_PULL", "FB_DIFF"}
+    for k in ("high", "low", "close", "amount"):
+        arr[k][-1] *= 1.5
+    picks_after, _ = choose(d2, days2, days2[-1], days2[-2], opening_filter=True)
+    assert [p for p in picks_after if p["weapon"].startswith("FB_")] == [p for p in picks_all if p["weapon"].startswith("FB_")]
