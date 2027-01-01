@@ -173,6 +173,11 @@ def collect_whitelisted_processes() -> list[dict[str, Any]]:
     cc_db = Path.home() / ".cc-switch" / "cc-switch.db"
     return [
         {
+            "name": "MySQL84 主库",
+            "running": _has("mysqld"),
+            "detail": "本机数据库服务运行中" if _has("mysqld") else "未检测到 mysqld 进程",
+        },
+        {
             "name": "QMT 客户端",
             "running": _has("xtitclient", "xtminiqmt", "qmt"),
             "detail": "进程在线" if _has("xtitclient", "xtminiqmt", "qmt") else "未检测到客户端进程",
@@ -198,6 +203,157 @@ def collect_whitelisted_processes() -> list[dict[str, Any]]:
             "detail": "本机数据库只读可用" if cc_db.is_file() else "未检测到本机 CC Switch",
         },
     ]
+
+
+_SAFE_SSH_IDENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_ALIYUN_RO_PROBE_CMD = (
+    "printf 'HOST=%s\\nLOAD=%s %s\\nMEM=%s\\nDISK=%s\\nNGINX=%s\\nPORTS=%s\\n' "
+    '"$(hostname)" "$(cut -d\' \' -f1 /proc/loadavg)" "$(nproc)" '
+    '"$(free -b | awk \'/^Mem:/{print $2,$7}\')" '
+    '"$(df -B1 / | tail -n 1 | awk \'{print $2,$4}\')" '
+    '"$(systemctl is-active nginx 2>/dev/null || echo unknown)" '
+    '"$((ss -tln 2>/dev/null || netstat -tln 2>/dev/null) | awk \'NR>1{print $4}\' | tr \'\\n\' \' \')"'
+)
+
+
+def parse_aliyun_probe_output(raw_stdout: str, *, ssh_host: str) -> dict[str, Any] | None:
+    kv: dict[str, str] = {}
+    for line in (raw_stdout or "").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            kv[k.strip().upper()] = v.strip()
+    hostname = kv.get("HOST", "").strip()
+    if not hostname:
+        return None
+
+    cpu_pct: float | None = None
+    load_parts = kv.get("LOAD", "").split()
+    if len(load_parts) >= 2:
+        try:
+            load1 = float(load_parts[0])
+            cpus = max(1, int(load_parts[1]))
+            cpu_pct = round(min(100.0, (load1 / cpus) * 100.0), 1)
+        except ValueError:
+            pass
+
+    mem_pct: float | None = None
+    mem_parts = kv.get("MEM", "").split()
+    if len(mem_parts) >= 2:
+        try:
+            total_m, avail_m = float(mem_parts[0]), float(mem_parts[1])
+            if total_m > 0:
+                mem_pct = round(max(0.0, min(100.0, ((total_m - avail_m) / total_m) * 100.0)), 1)
+        except ValueError:
+            pass
+
+    disk_free_gb: float | None = None
+    disk_used_pct: float | None = None
+    disk_parts = kv.get("DISK", "").split()
+    if len(disk_parts) >= 2:
+        try:
+            total_d, avail_d = float(disk_parts[0]), float(disk_parts[1])
+            if total_d > 0:
+                disk_free_gb = round(avail_d / (1024**3), 1)
+                disk_used_pct = round(max(0.0, min(100.0, ((total_d - avail_d) / total_d) * 100.0)), 1)
+        except ValueError:
+            pass
+
+    nginx_state = kv.get("NGINX", "unknown").lower()
+    ports: set[int] = set()
+    for tok in kv.get("PORTS", "").split():
+        m = re.search(r":(\d+)$", tok)
+        if m:
+            ports.add(int(m.group(1)))
+
+    nginx_ok = nginx_state == "active"
+    tunnel_ok = 18000 in ports
+    other_pub_ok = 18090 in ports
+    processes = [
+        {
+            "name": "Nginx 公网网关 (80/443)",
+            "running": nginx_ok,
+            "detail": f"active · 端口 {','.join(str(p) for p in (80, 443) if p in ports) or '—'}" if nginx_ok else f"状态={nginx_state}",
+        },
+        {
+            "name": "ProBigA 反向隧道 (:18000)",
+            "running": tunnel_ok,
+            "detail": "隧道监听正常 → Windows 主站" if tunnel_ok else "未监听 :18000（公网回源断开）",
+        },
+        {
+            "name": "公网扩展服务 (:18090)",
+            "running": other_pub_ok,
+            "detail": "监听正常" if other_pub_ok else "未监听 :18090",
+        },
+    ]
+
+    if not nginx_ok or not tunnel_ok:
+        biz_status = "ERROR"
+        biz_summary = "公网网关或 :18000 反向隧道中断"
+    elif (disk_used_pct is not None and disk_used_pct >= 85.0) or (mem_pct is not None and mem_pct >= 90.0):
+        biz_status = "WARN"
+        biz_summary = f"公网网关正常 · 资源偏紧（磁盘 {disk_used_pct}% / 内存 {mem_pct}%）"
+    else:
+        biz_status = "OK"
+        biz_summary = "Nginx 公网入口与 :18000 反向隧道正常"
+
+    return {
+        "host_id": "aliyun-prod",
+        "display_name": f"阿里云公网服务器（{ssh_host}）",
+        "role": "公网 HTTPS 入口 (Nginx) · SSH 反向隧道 · 公网项目",
+        "platform": "linux",
+        "biz_status": biz_status,
+        "biz_summary": biz_summary,
+        "cpu_pct": cpu_pct,
+        "mem_pct": mem_pct,
+        "disk_free_gb": disk_free_gb,
+        "disk_used_pct": disk_used_pct,
+        "processes": processes,
+        "worktrees": [],
+        "meta": {"hostname": hostname, "ssh_host": ssh_host, "probe_source": "ssh_readonly"},
+    }
+
+
+def collect_aliyun_edge_heartbeat() -> dict[str, Any] | None:
+    ssh_host = os.environ.get("PROBIGA_REMOTE_SSH_HOST", "").strip()
+    if not ssh_host or not _SAFE_SSH_IDENT_RE.fullmatch(ssh_host):
+        return None
+    ssh_user = os.environ.get("PROBIGA_REMOTE_SSH_USER", "probiga-deploy").strip() or "probiga-deploy"
+    if not _SAFE_SSH_IDENT_RE.fullmatch(ssh_user):
+        return None
+    key_file = os.environ.get("PROBIGA_REMOTE_SSH_KEY_FILE", "").strip() or str(
+        Path.home() / ".ssh" / "probiga_deploy_ed25519"
+    )
+    known_hosts = os.environ.get("PROBIGA_SSH_KNOWN_HOSTS", "").strip() or str(
+        Path.home() / ".ssh" / "probiga_production_known_hosts"
+    )
+    if not Path(key_file).is_file() or not Path(known_hosts).is_file():
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                "ssh",
+                "-o", "BatchMode=yes",
+                "-o", "ConnectTimeout=6",
+                "-i", key_file,
+                "-o", f"UserKnownHostsFile={known_hosts}",
+                "-o", "StrictHostKeyChecking=yes",
+                f"{ssh_user}@{ssh_host}",
+                _ALIYUN_RO_PROBE_CMD,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode != 0:
+            logger.warning("Alibaba Cloud SSH probe failed (exit=%s): %s", proc.returncode, (proc.stderr or "").strip()[:160])
+            return None
+        return parse_aliyun_probe_output(proc.stdout, ssh_host=ssh_host)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.warning("Alibaba Cloud SSH probe error: %s", exc)
+        return None
 
 
 def collect_git_worktrees(repo_root: Path) -> tuple[str | None, list[dict[str, Any]]]:
@@ -1006,6 +1162,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--display-name", default=os.environ.get("PROBIGA_CC_HOST_NAME", "我的电脑（Windows 主机）"))
     parser.add_argument("--heartbeat-interval", type=float, default=10.0)
     parser.add_argument("--usage-interval", type=float, default=60.0)
+    parser.add_argument("--aliyun-interval", type=float, default=30.0)
     parser.add_argument("--once", action="store_true", help="Send one heartbeat + usage snapshot and exit")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv)
@@ -1038,6 +1195,11 @@ def main(argv: list[str] | None = None) -> int:
             )
             res = client.heartbeat(hb)
             logger.info("One-shot heartbeat ok: %s", res)
+            if args.aliyun_interval > 0:
+                aliyun_hb = collect_aliyun_edge_heartbeat()
+                if aliyun_hb:
+                    client.heartbeat(aliyun_hb)
+                    logger.info("One-shot aliyun heartbeat ok")
             return 0
 
         threads = [
@@ -1061,6 +1223,7 @@ def main(argv: list[str] | None = None) -> int:
             t.start()
 
         last_usage_at = 0.0
+        last_aliyun_at = 0.0
         while not stop_event.is_set():
             now_m = time.monotonic()
             usage_snap = None
@@ -1078,6 +1241,14 @@ def main(argv: list[str] | None = None) -> int:
                 client.heartbeat(hb)
             except Exception as exc:
                 logger.warning("Heartbeat failed: %s", exc)
+            if args.aliyun_interval > 0 and (now_m - last_aliyun_at >= args.aliyun_interval):
+                last_aliyun_at = now_m
+                aliyun_hb = collect_aliyun_edge_heartbeat()
+                if aliyun_hb:
+                    try:
+                        client.heartbeat(aliyun_hb)
+                    except Exception as exc:
+                        logger.warning("Alibaba Cloud heartbeat failed: %s", exc)
             stop_event.wait(max(5.0, args.heartbeat_interval))
     except KeyboardInterrupt:
         stop_event.set()
