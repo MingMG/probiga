@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from server.engine import dislocation, issuer_events, multiweek
+from server.engine import absolute_return, dislocation, issuer_events, multiweek
 from server.engine.medium_horizon import HOLD, METHODS, NAMES, confirm_estimates, rank_medium, revisions
 from server.engine.universe_ledger import AUCTION, GRID, HALTS, RULES, SHORT_STRESS, evaluate, fen, limits, risk
 from server.engine.universe_selection import FAMILIES, checked, daily_panel, demand, rank
@@ -31,6 +31,8 @@ MEDIUM_FILES = PRICE_FILES + ("reports.csv.gz", "printed-eps.json")
 STRESS = ("PRIMARY", "EARLY", "DELAY", "HIGHCOST", "WEIGHTED")
 WEEK_CASES = [(family, rule, stress) for family in multiweek.NAMES
               for rule in multiweek.METHODS for stress in STRESS]
+ABSOLUTE_CASES = [(family, rule, stress) for family in absolute_return.NAMES
+                  for rule in multiweek.METHODS for stress in STRESS]
 EVENT_CASES = [(family, rule, stress) for family in (*issuer_events.NAMES, "MIX")
                for rule in issuer_events.METHODS for stress in STRESS]
 DISLOCATION_CASES = [(family, rule, stress) for family in (*dislocation.NAMES, "MIX")
@@ -45,7 +47,7 @@ def digest(data):
 
 def protocol():
     base = Path(__file__).resolve().parents[2]
-    modules = ("server/engine/multiweek.py", "server/engine/issuer_events.py",
+    modules = ("server/engine/absolute_return.py", "server/engine/multiweek.py", "server/engine/issuer_events.py",
                "server/engine/dislocation.py", "server/engine/medium_horizon.py", "server/engine/universe_replay.py", "server/engine/universe_selection.py",
                "server/engine/universe_ledger.py", "server/engine/causal_research.py",
                "server/engine/causal_replay.py", "server/engine/market_truth.py",
@@ -56,7 +58,7 @@ def protocol():
 
 def validate_request(request):
     keys = {"study", "source_job", "source_receipt", "protocol", "files", "selections", "capital", "bps"}
-    weeks = request.get("design") == "WEEKS"
+    weeks = request.get("design") in ("WEEKS", "ABSOLUTE")
     medium = request.get("design") == "MEDIUM"
     notices = request.get("design") == "EVENT"
     dislocated = request.get("design") == "DISLOCATION"
@@ -169,6 +171,7 @@ def run(engine, folder, request):
     if folder.name != identity[:32]:
         raise ValueError("unexpected job directory")
     weeks = request.get("design") == "WEEKS"
+    absolute = request.get("design") == "ABSOLUTE"
     medium = request.get("design") == "MEDIUM"
     notices = request.get("design") == "EVENT"
     dislocated = request.get("design") == "DISLOCATION"
@@ -176,6 +179,8 @@ def run(engine, folder, request):
     horizon = issuer_events.HOLD if notices else dislocation.HOLD if dislocated else HOLD if medium else 7
     if weeks:
         cases, horizon = WEEK_CASES, multiweek.HOLD
+    if absolute:
+        cases, horizon = ABSOLUTE_CASES, multiweek.HOLD
     deadline = time.monotonic()+900
     progress = dict(pid=os.getpid(), run_uid=os.environ["PROBIGA_SCHEDULER_HISTORY_RUN_UID"],
                     total=len(cases)+len(YEARS), completed=0)
@@ -194,7 +199,7 @@ def run(engine, folder, request):
 
     tick("verify")
     load("rules.md")
-    if not (weeks or medium or dislocated or notices):
+    if not (weeks or absolute or medium or dislocated or notices):
         load("auction.md")
     source = folder.parent/request["source_job"]
     extras = csv("daily.csv.gz")
@@ -210,7 +215,9 @@ def run(engine, folder, request):
     for year in YEARS:
         panel = daily_panel(source, request["source_receipt"], extras, year, tick, aliases, events,
                             csv("refs-"+year+".csv.gz"))
-        if weeks:
+        if absolute:
+            selection = absolute_return.rank_absolute(panel, year)
+        elif weeks:
             selection = multiweek.rank_weeks(panel, year)
         elif notices:
             selection = issuer_events.rank_notices(panel, year, json.loads(load("notices.json")))
