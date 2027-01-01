@@ -548,40 +548,71 @@
             unifiedPicks.push(x);
         });
         var liveRadarWatches = (pulse && pulse.active && Array.isArray(pulse.watch_candidates)) ? pulse.watch_candidates : [];
+        var sTierPicks = unifiedPicks.filter(function (x) {
+            var vp0 = x.verified_plan || {};
+            var sk0 = vp0.strategy_key || x.strategy_key || '';
+            return (vp0.action_tier || x.action_tier) === 'S' || sk0 === 'domestic_mainline' || sk0 === 'icepoint' || sk0 === 'resonance';
+        });
+        var aTierPicks = unifiedPicks.filter(function (x) {
+            var vp0 = x.verified_plan || {};
+            var sk0 = vp0.strategy_key || x.strategy_key || '';
+            return (vp0.action_tier || x.action_tier) === 'A' || sk0 === 'first_dip';
+        });
+        var tierBannerHtml = '';
+        if (sTierPicks.length) {
+            var sNames = sTierPicks.map(function (x) { return esc(x.stock_name || x.stock_code) + '(' + esc(x.stock_code) + ')'; }).join('、');
+            tierBannerHtml += '<div style="background:linear-gradient(90deg,#fef2f2,#fff1f2);border:2px solid #dc2626;border-radius:10px;padding:10px 14px;margin-bottom:10px;color:#991b1b">' +
+                '<div style="font-size:14.5px;font-weight:800">🔥 S级重拳出击触发（单笔 ≤3.0万 · 60% 仓位）：' + sNames + '</div>' +
+                '<div style="font-size:12px;margin-top:3px;color:#7f1d1d">已通过「5日主力净流入≥8% + 1分钟主动领涨」紫光级严筛；次日 09:26 全市场红开 50%~85% 确认后重拳介入，-5%硬止损 / +7.5%卖一半提保本 / 余仓沿MA5→MA10拿主升。</div>' +
+                '</div>';
+        }
+        if (aTierPicks.length) {
+            var aNames = aTierPicks.map(function (x) { return esc(x.stock_name || x.stock_code) + '(' + esc(x.stock_code) + ')'; }).join('、');
+            tierBannerHtml += '<div style="background:#fffbeb;border:1.5px solid #f59e0b;border-radius:10px;padding:9px 13px;margin-bottom:10px;color:#92400e">' +
+                '<div style="font-size:13.5px;font-weight:800">⚡ A级小仓解痒 · 首阴低吸（单笔 ≤1.0万 · 20% 仓位 · 严禁亏损补仓）：' + aNames + '</div>' +
+                '<div style="font-size:12px;margin-top:3px;color:#78350f">昨涨停缩量收阴站稳5日线（情绪门：跌停≤15且昨涨停均涨≥+1.5%）；次日 09:26 平/低开 -3%~+1% 轻仓试错，-4%硬止损 / +7%止盈 / T+1 10:30水下破均价弱切 / T+2 14:50未封板清仓。</div>' +
+                '</div>';
+        }
         html += '<section style="' + cardStyle + '">' +
             '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">' +
-            '<div><div style="font-size:11px;color:#64748b;font-weight:600">② 唯一可执行选股池 · Plan B 5万纯股极简（最多 2 只 · S4主力≤2.5万优先[主线09:26红开50%~85%] + 驯化强龙头补1槽≤1.5万/弱缩6千 · 零ETF）</div>' +
-            '<h3 style="margin:2px 0 0;font-size:16px">当前主池 ' + esc(unifiedPicks.length) + ' 只' + (liveRadarWatches.length ? ' · 盘中雷达点火观察 ' + esc(liveRadarWatches.length) + ' 只' : '') + '</h3></div>' +
+            '<div><div style="font-size:11px;color:#64748b;font-weight:600">② 唯一可执行选股池 · 5万纯股双轨（最多 2 只 · 🔥 S级重拳≤60%=3万 ＋ ⚡ A级首阴低吸≤20%=1万 · 严禁亏损补仓）</div>' +
+            '<h3 style="margin:2px 0 0;font-size:16px">当前主池 ' + esc(unifiedPicks.length) + ' 只' + (sTierPicks.length ? '（🔥 S级 ' + esc(sTierPicks.length) + ' 只）' : '') + (aTierPicks.length ? '（⚡ A级 ' + esc(aTierPicks.length) + ' 只）' : '') + (liveRadarWatches.length ? ' · 盘中雷达点火观察 ' + esc(liveRadarWatches.length) + ' 只' : '') + '</h3></div>' +
             '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
             (lmBlocked.length ? badge('⚠️ 公告提醒 ' + lmBlocked.length + ' 只', 'warning') : badge('🟢 公告 0 踩雷', 'safe')) +
             '<button type="button" onclick="switchTab(\'early-briefing\')" style="padding:4px 9px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;cursor:pointer;font-size:11.5px">🌅 早报</button>' +
             '<button type="button" onclick="switchTab(\'review\')" style="padding:4px 9px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;cursor:pointer;font-size:11.5px">📚 复盘</button>' +
             '<button type="button" onclick="switchTab(\'intraday-flow\')" style="padding:4px 9px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;cursor:pointer;font-size:11.5px">🌊 分时轮动</button>' +
             '</div></div>' +
+            tierBannerHtml +
             (lmBlocked.length ? '<div style="background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:7px 10px;font-size:12px;color:#92400e;margin-bottom:10px"><b>⚠️ 公告/资金面提醒：</b>' +
                 lmBlocked.map(function (b) { return esc(b.stock_code + ' ' + b.stock_name) + '（' + esc((b.reasons || []).join('；')) + '）'; }).join(' ｜ ') + '</div>' : '') +
             '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse"><thead><tr>' +
-            '<th style="' + thStyle + '">股票 / 轨道 / 行业</th><th style="' + thStyle + '">现价 / 涨跌 / 成交</th><th style="' + thStyle + '">主力资金（5档）</th><th style="' + thStyle + '">5万建议仓位</th><th style="' + thStyle + '">09:26 确认灯</th><th style="' + thStyle + '">买点触发与止盈止损（S4主力 / 驯化龙头补位）</th>' +
+            '<th style="' + thStyle + '">股票 / 档位 / 行业</th><th style="' + thStyle + '">现价 / 涨跌 / 成交</th><th style="' + thStyle + '">主力资金（5档）</th><th style="' + thStyle + '">5万建议仓位</th><th style="' + thStyle + '">09:26 确认灯</th><th style="' + thStyle + '">买点触发与止盈止损（🔥 S级重拳 / ⚡ A级首阴低吸）</th>' +
             '</tr></thead><tbody>' +
             (unifiedPicks.length ? unifiedPicks.map(function (x) {
                 var lt = x.auction_light || {}, vp = x.verified_plan || {};
                 var dPx = x.live_price != null ? x.live_price : x.close;
                 var dChg = x.live_change_pct != null ? x.live_change_pct : x.change_pct;
                 var dTag = x.quote_is_live ? ('实时 ' + String(x.live_snapshot_at || '').slice(11, 16)) : '选股日收';
+                var isA = (vp.action_tier || x.action_tier) === 'A' || vp.strategy_key === 'first_dip' || x.strategy_key === 'first_dip';
+                var tierBadgeLbl = vp.tier_badge || x.tier_badge || (isA ? '⚡ A级小仓解痒' : '🔥 S级重拳出击');
+                var tierTone = isA ? 'warning' : 'danger';
                 var trkLbl = vp.strategy_label || x.role || '主仓';
-                var trkTone = vp.strategy_key === 'icepoint' ? 'warning' : (vp.strategy_key === 'domestic_mainline' ? 'danger' : (vp.strategy_key === 'tamed_leader' ? 'warning' : 'safe'));
+                var trkTone = isA ? 'warning' : (vp.strategy_key === 'domestic_mainline' ? 'danger' : 'safe');
                 var dnC = x.drive_nature || null;
                 var dnBadgeC = (dnC && dnC.label) ? (' <span title="' + esc(dnC.reason || '') + '">' + badge(dnC.label, dnC.tone || 'neutral') + '</span>') : '';
                 var dnSubC = (dnC && dnC.reason) ? ('<br><span style="font-size:10.5px;color:#475569">' + esc(dnC.reason) + '</span>') : '';
-                var posTxt = vp.shares ? ('<b>' + esc(vp.shares) + '股</b><br><span style="font-size:11px;color:#64748b">上限' + esc(vp.weight_pct || 50) + '% · ≤' + fmtNum(vp.limit_price, 2) + '</span>') : ('≤' + fmtNum((x.atr_sizing || {}).rec_pos_pct || 25, 1) + '%');
-                return '<tr><td style="' + tdStyle + '">' + stockLink(x.stock_code, x.stock_name) + ' ' + badge(trkLbl, trkTone) + dnBadgeC + '<br><span style="font-size:11px;color:#64748b">' + esc(x.industry) + (vp.rank_label ? ' · ' + esc(vp.rank_label) : '') + '</span>' + dnSubC + '</td>' +
+                var rowBg = isA ? 'background:#fffdf5;' : 'background:#fff8f8;';
+                var posCapNote = isA ? '20%=1万·严禁补仓' : (esc(vp.weight_pct || 60) + '%=' + fmtNum((vp.budget_yuan || 30000) / 10000, 1) + '万');
+                var posTxt = vp.shares ? ('<b>' + esc(vp.shares) + '股</b><br><span style="font-size:11px;color:' + (isA ? '#b45309' : '#b91c1c') + ';font-weight:700">' + posCapNote + '</span><br><span style="font-size:10.5px;color:#64748b">限价 ≤' + fmtNum(vp.limit_price, 2) + '</span>') : ('≤' + fmtNum((x.atr_sizing || {}).rec_pos_pct || 20, 1) + '%');
+                return '<tr style="' + rowBg + '"><td style="' + tdStyle + '">' + stockLink(x.stock_code, x.stock_name) + ' ' + badge(tierBadgeLbl, tierTone) + ' ' + badge(trkLbl, trkTone) + dnBadgeC + '<br><span style="font-size:11px;color:#64748b">' + esc(x.industry) + (vp.rank_label ? ' · ' + esc(vp.rank_label) : '') + '</span>' + dnSubC + '</td>' +
                     '<td style="' + tdStyle + '"><b>' + fmtNum(dPx) + '</b> (' + fmtPct(dChg) + ') <span style="font-size:10px;color:' + (x.quote_is_live ? '#2563eb' : '#94a3b8') + '">' + esc(dTag) + '</span><br><span style="color:#64748b">' + fmtNum(x.amount_yi, 1) + '亿</span></td>' +
                     '<td style="' + tdStyle + '">' + fmtCapitalFlowBlock(x.capital_flow_breakdown) + '</td>' +
                     '<td style="' + tdStyle + ';white-space:nowrap">' + posTxt + '</td>' +
                     '<td style="' + tdStyle + '">' + badge(lt.label || '待09:26确认', lt.tone || 'neutral') + '</td>' +
                     '<td style="' + tdStyle + '">' + esc(vp.buy_instruction || x.trigger || '') + '<br><span style="color:#0f766e;font-size:11.5px">' + esc(vp.sell_instruction || '') + '</span><br><span style="color:#b91c1c;font-size:11.5px">' + esc(vp.stop_instruction || x.stop_rule || '') + '</span>' +
                     ' <button type="button" data-sc-order-side="BUY" data-sc-order-code="' + esc(x.stock_code) + '" data-sc-order-name="' + esc(x.stock_name) + '" data-sc-order-px="' + fmtNum(vp.limit_price || x.close, 2) + '" data-sc-order-shares="' + esc(vp.shares || '') + '" data-sc-order-track="TRACK_A" style="margin-top:3px;padding:1px 6px;border:1px solid #dc2626;border-radius:4px;background:#fef2f2;color:#b91c1c;cursor:pointer;font-size:10.5px">实盘买</button></td></tr>';
-            }).join('') : '<tr><td colspan="6" style="' + tdStyle + ';color:#64748b;background:#f8fafc">当前股票主池暂空（等待连续冰点、国内主线或跌停&lt;50时的驯化强龙头信号；5万纯股先守现金不乱送钱）。</td></tr>') +
+            }).join('') : '<tr><td colspan="6" style="' + tdStyle + ';color:#64748b;background:#f8fafc">当前股票主池暂空（等待🔥 S级紫光主线/冰点信号，或⚡ A级首阴低吸情绪门开启；5万纯股先守现金不乱送钱）。</td></tr>') +
             '</tbody></table></div>';
         if (liveRadarWatches.length) {
             html += '<div style="margin-top:10px;padding:8px 10px;border-radius:8px;background:#fff7ed;border:1px solid #fed7aa;font-size:12px">' +

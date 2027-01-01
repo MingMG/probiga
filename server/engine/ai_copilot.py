@@ -210,6 +210,8 @@ def _compact_context(cockpit: Mapping[str, Any]) -> tuple[dict[str, Any], str, b
                 "name": x.get("stock_name"),
                 "ind": x.get("industry"),
                 "track": vp.get("strategy_label") or x.get("role"),
+                "tier": vp.get("tier_badge") or x.get("tier_badge") or "",
+                "weight_pct": vp.get("weight_pct"),
                 "drive": f"{dn.get('label', '')}({dn.get('reason', '')})" if dn.get("label") else "",
                 "px": x.get("live_price") if x.get("live_price") is not None else x.get("close"),
                 "chg": x.get("live_change_pct") if x.get("live_change_pct") is not None else x.get("change_pct"),
@@ -323,10 +325,14 @@ def _deterministic_brief(ctx: Mapping[str, Any]) -> str:
         )
 
     if cands:
-        names = "、".join(f"{c.get('name')}({c.get('ind') or ''})" for c in cands[:4])
-        line2 = f"【机会与节奏】5万纯股最多2只已锁定 {names}；S4主力优先≤50%(2.5万·主线需09:26红开50%~85%防高潮低走·+7.5%卖一半提保本)，S4不足2只时才用驯化强龙头补1槽(强30%/弱12%·+4.5%快盈/T+3清)。"
+        names = "、".join(f"{c.get('name')}({c.get('tier') or c.get('ind') or ''})" for c in cands[:4])
+        line2 = (
+            f"【机会与节奏】5万纯股最多2只已锁定 {names}；"
+            "🔥 S级重拳出击优先≤60%(3万·5日净流≥8%+1分钟主动领涨·主线需09:26红开50%~85%确认·-5%硬止损/+7.5%卖一半提保本)，"
+            "⚡ A级首阴低吸小仓解痒≤20%(1万·严禁亏损补仓·平/低开[-3%,+1%]·-4%止损/+7%止盈/T+1 10:30弱切/T+2 14:50清)。"
+        )
     else:
-        line2 = "【机会与节奏】当前无达标开仓标的（冰点/主线/驯化龙头均未触发或跌停≥50熔断），5万纯股管住手留现金等待确定性机会。"
+        line2 = "【机会与节奏】当前暂无🔥 S级重拳信号且⚡ A级首阴低吸情绪门未开，5万纯股管住手留现金等待确定性机会。"
 
     if holds:
         h_parts = []

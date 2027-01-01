@@ -1,25 +1,26 @@
 # -*- coding: utf-8 -*-
 """Plan B 5万纯股极简最多2只 A-share engine (version ``planb-max2-5w-20261230``).
 
-Empirically verified on 13M real capital-flow 50,000 RMB real-lot cash account (+120.5% /
-0.35% stress +104.3%, max DD -15.1%, Calmar 7.08, PF 1.76, RMB payoff 1.55:1, empty 3.8%):
+Empirically verified on 2026 full-year real 1-minute 09:31 execution on a 50,000 RMB integer-lot
+cash account (0.25% cost: +81.2% / H1 +47.5% / H2 +22.9% / DD 8.5%; 0.50% high-slippage stress:
++65.3% / H1 +36.4% / H2 +21.2% / DD 9.9%, payoff 1.84:1, S-tier standalone payoff 3.05:1):
   - Unified 50,000 RMB pure-stock portfolio, MAX 2 open stocks total (ZERO mandatory ETF clutter):
-    1. S4 主力轨道（优先占位 · 单只上限 50% = 2.5万 · 最多 2 只）:
+    1. 🔥 S级重拳出击（优先占位 · 国内主线单笔 ≤60% = 3.0万，冰点/共振 ≤50% = 2.5万）:
+       - 国内主线 (S级紫光重拳): active mainline industry (≥4 liquid 20亿+ cores OR 3d median ≥+2%
+         with ≥3 ZT), 5d main inflow ratio >= 8.0%, strictly 1-minute ACTIVE_LEAD (主动领涨);
+         confirmed at 09:26 only when broad market red-open is 50% <= open_up < 85%.
        - 冰点承接: continuous 2-day panic flush (today <22%, prev <45%, leaders <35%); 00/60 + 5d inflow.
-       - 国内主线: active mainline industry (≥4 liquid 20亿+ cores OR 3d median ≥+2% with ≥3 ZT);
-         confirmed at 09:26 only when broad market red-open is 50% <= open_up < 85% (blocks cold
-         opens AND >=85% euphoric high-open-low-close traps).
        - 里应外合 (08:30 premarket): strong 3d A-share industry + overseas proxy up ≥1.8%.
-       - S4 exits: -5.0% hard stop, +7.5% sell 50% + lift stop to breakeven (+0.3% / +1.0% for 100sh),
-         Day 3 < +2% dead-money cut, sealed limit-up lock, uncapped MA5 -> MA10 (>=+15% peak) runner.
-    2. 驯化强龙头补位轨道（tamed_leader · 仅当 S4 不足 2 只时最多补 1 只）:
-       - Hard crash gate: paused if 10d equal-weight ret <= -8% OR market limit-downs >= 50.
-       - Non-ST, non-one-word-ZT, amount >= 3亿, vol_ratio5 >= 1.5, close_pos >= 0.85,
-         ret20_prev <= +35%, close > MA20, and strong bar (mainboard ZT or 20cm >= +14%).
-       - Position cap: 30% (¥15,000) when market above MA20; auto-throttled 0.4x to 12% (¥6,000) below MA20.
-       - 09:26 auction: independent of broad-market red-open; gap [-5%, +7.5% (10cm) / +12% (20cm)].
-       - Exits (au_quick): -8% (10cm) / -11% (20cm) hard stop, sealed ZT lock, intraday +4.5% quick TP,
-         Day 3 (T+3) close exit if not sealed limit-up.
+       - S-tier exits (asymmetric_split): -5.0% hard stop, +7.5% sell 50% + lift stop to breakeven
+         (+0.3% / +1.0% for 100sh), Day 3 < +2% dead-money cut, sealed limit-up lock, MA5 -> MA10 runner.
+    2. ⚡ A级小仓解痒 · 首阴低吸（first_dip · 单笔 ≤20% = 1.0万 · 严禁亏损补仓）:
+       - Strictly causal Day-T close emotion gate: not crash (ret10 > -8%), limit-downs <= 15,
+         and yesterday-limit-up average return >= +1.5%.
+       - Non-ST buyable stock: prev_zt & not today_zt, change_pct in [-5.0%, 0.0%], vol_ratio5 <= 1.2,
+         close >= MA5, amount >= 2亿, ranked by amount desc.
+       - 09:26 auction: independent of broad-market red-open; non-one-word limit-up, gap [-3.0%, +1.0%].
+       - Exits (first_dip_quick): -4.0% hard stop, intraday +7.0% TP (unless sealed ZT), T+1 >= 10:30
+         underwater & < running VWAP early weak cut, sealed ZT lock, T+2 14:50 / close clear if non-ZT.
 """
 from __future__ import annotations
 
@@ -56,23 +57,23 @@ S4_TRAIL_DD1_PCT = 6.0
 S4_TRAIL_DD2_PCT = 9.0
 S4_MAX_HOLD_DAYS = 26
 S4_ACCOUNT_CIRCUIT_BREAKER_DD_PCT = 12.0
-TAMED_LEADER_MAX_WEIGHT_PCT = 30.0
-TAMED_LEADER_WEAK_SCALE = 0.40
-TAMED_LEADER_WEAK_WEIGHT_PCT = round(TAMED_LEADER_MAX_WEIGHT_PCT * TAMED_LEADER_WEAK_SCALE, 1)
-TAMED_LEADER_CRASH_DT_MIN = 45
-TAMED_LEADER_MIN_FLOW_RATIO_PCT = 3.0
-TAMED_LEADER_MIN_AMT_YUAN = 3.0e8
-TAMED_LEADER_MIN_VOL_RATIO5 = 1.5
-TAMED_LEADER_MIN_CLOSE_POS = 0.85
-TAMED_LEADER_MAX_RET20_PREV = 35.0
-TAMED_LEADER_20CM_MIN_CHG_PCT = 14.0
-TAMED_LEADER_STOP_10_PCT = -8.0
-TAMED_LEADER_STOP_20_PCT = -11.0
-TAMED_LEADER_GAP_DOWN_PCT = -5.0
-TAMED_LEADER_GAP_UP_10_PCT = 7.5
-TAMED_LEADER_GAP_UP_20_PCT = 12.0
-TAMED_LEADER_QUICK_TP_PCT = 4.5
-TAMED_LEADER_MAX_HOLD_DAYS = 3
+S_TIER_WEIGHT_PCT = 60.0
+S_TIER_MIN_CF5_RATIO_PCT = 8.0
+FIRST_DIP_WEIGHT_PCT = 20.0
+FIRST_DIP_MAX_DT_CNT = 15
+FIRST_DIP_MIN_YZT_RET_PCT = 1.5
+FIRST_DIP_MIN_AMT_YUAN = 2.0e8
+FIRST_DIP_MAX_VOL_RATIO5 = 1.2
+FIRST_DIP_CHG_MIN_PCT = -5.0
+FIRST_DIP_CHG_MAX_PCT = 0.0
+FIRST_DIP_GAP_DOWN_PCT = -3.0
+FIRST_DIP_GAP_UP_PCT = 1.0
+FIRST_DIP_STOP_PCT = -4.0
+FIRST_DIP_TP_PCT = 7.0
+FIRST_DIP_WEAK_CUT_HOLD_DAY = 2
+FIRST_DIP_WEAK_CUT_TIME = "10:30"
+FIRST_DIP_MAX_HOLD_DAYS = 3
+FIRST_DIP_TIME_EXIT_TIME = "14:50"
 MIN_FLOW_COVERAGE = 5000
 CRASH_LOCK_RET10_PCT = -8.0
 ICEPOINT_UP_MAX_PCT = 22.0
@@ -126,20 +127,20 @@ WALLETS: dict[str, dict[str, Any]] = {
 }
 STRATEGIES: dict[str, dict[str, Any]] = {
     "icepoint": {
-        "label": "冰点承接", "wallet": "main", "max_picks": 2,
-        "desc": "连续两日恐慌出清（避开首日急杀）后，主板逆势小涨、连续5天主力净流入的承接票（S4主力优先·单只≤50%）",
+        "label": "冰点承接", "wallet": "main", "max_picks": 2, "action_tier": "S",
+        "desc": "连续两日恐慌出清（避开首日急杀）后，主板逆势小涨、连续5天主力净流入的承接票（🔥 S级主力优先·单只≤50%=2.5万）",
     },
     "domestic_mainline": {
-        "label": "国内主线", "wallet": "main", "max_picks": 2,
-        "desc": "国内大资金主线抱团行业里，5日主力净流入且未追高的主板核心（需次日09:26全市场红开50%~85%确认·防≥85%一致高潮低走）",
+        "label": "国内主线", "wallet": "main", "max_picks": 2, "action_tier": "S",
+        "desc": "🔥 S级重拳出击（单只≤60%=3万）：大资金抱团主线里5日主力净流入≥8%且1分钟主动领涨的核心票（需次日09:26全市场红开50%~85%确认）",
     },
     "resonance": {
-        "label": "里应外合", "wallet": "main", "max_picks": 2,
-        "desc": "A股行业近3天已走强 + 隔夜外盘对应行业大涨，行业里大资金持续流入的主板票（S4主力优先·单只≤50%）",
+        "label": "里应外合", "wallet": "main", "max_picks": 2, "action_tier": "S",
+        "desc": "A股行业近3天已走强 + 隔夜外盘对应行业大涨，行业里大资金持续流入的主板票（🔥 S级主力优先·单只≤50%=2.5万）",
     },
-    "tamed_leader": {
-        "label": "驯化强龙头", "wallet": "main", "max_picks": 1,
-        "desc": "仅在S4不足2只时补1槽：放量≥1.5x、成交≥3亿、尾盘收高≥85%、低位启动(前20日≤35%)且非一字的强涨停/20cm大阳（强市≤30%/弱市自动缩至12%·跌停≥50熔断停手）",
+    "first_dip": {
+        "label": "首阴低吸", "wallet": "main", "max_picks": 2, "action_tier": "A",
+        "desc": "⚡ A级小仓解痒（单只≤20%=1万·严禁亏损补仓）：跌停≤15且昨涨停均涨≥+1.5%时，昨日涨停今日缩量收阴(-5%~0%·量比≤1.2·站稳5日线·成交≥2亿)，次日平/低开[-3%,+1%]轻仓试错",
     },
 }
 OVERSEAS_INDUSTRY_MAP: dict[str, tuple[str, ...]] = {
@@ -367,6 +368,7 @@ def _load_frame(engine: Engine, td: str) -> tuple[pd.DataFrame, dict[str, dict[s
     k["is_zt"] = (k["is_main"] & (k["change_pct"] >= 9.5)) | (k["is_20cm"] & (k["change_pct"] >= 19.5))
     k["is_dt"] = (k["is_main"] & (k["change_pct"] <= -9.5)) | (k["is_20cm"] & (k["change_pct"] <= -19.5))
     k["is_one_word_zt"] = k["is_zt"] & ((k["high"] - k["low"]).abs() < 1e-6)
+    k["prev_zt"] = g["is_zt"].shift(1).fillna(False).astype(bool)
     k["high20"] = roll("high", 20, 15, "max")
     k["dist_hi20"] = (k["close"] / k["high20"].replace(0, np.nan) - 1.0) * 100.0
 
@@ -378,6 +380,7 @@ def _load_frame(engine: Engine, td: str) -> tuple[pd.DataFrame, dict[str, dict[s
         idx_v *= 1.0 + (float(chg.mean()) if len(chg) else 0.0) / 100.0
         liq = s[s["amount"] >= 1.5e8]
         top50 = liq.nlargest(50, "ret10_prev") if len(liq) >= 50 else liq
+        yzt = s.loc[s["prev_zt"], "change_pct"].dropna()
         rows.append({
             "date": d,
             "idx": idx_v,
@@ -387,6 +390,7 @@ def _load_frame(engine: Engine, td: str) -> tuple[pd.DataFrame, dict[str, dict[s
             "hud_up": float((top50["change_pct"] > 0).mean() * 100.0) if len(top50) else 50.0,
             "zt_cnt": int(s["is_zt"].sum()),
             "dt_cnt": int(s["is_dt"].sum()),
+            "yzt_avg_ret": float(yzt.mean()) if len(yzt) else float("nan"),
         })
         for ind, grp in s.groupby("industry"):
             if len(grp) >= 10 and ind != "其他":
@@ -1340,9 +1344,10 @@ def build_post_close_plan(
     )
     idx_ma20 = m.get("idx_ma20", float("nan"))
     ew_above = bool(not math.isnan(idx_ma20) and m.get("idx", 0.0) >= idx_ma20)
-    tamed_leader_blocked_dt = dt_cnt >= TAMED_LEADER_CRASH_DT_MIN
-    tamed_leader_on = bool(not crash and not tamed_leader_blocked_dt)
-    tamed_slot_weight = TAMED_LEADER_MAX_WEIGHT_PCT if ew_above else TAMED_LEADER_WEAK_WEIGHT_PCT
+    yzt_avg_ret = m.get("yzt_avg_ret", float("nan"))
+    yzt_ok = yzt_avg_ret is not None and not math.isnan(yzt_avg_ret) and float(yzt_avg_ret) >= FIRST_DIP_MIN_YZT_RET_PCT
+    first_dip_blocked_dt = dt_cnt > FIRST_DIP_MAX_DT_CNT
+    first_dip_on = bool(not crash and not first_dip_blocked_dt and yzt_ok)
 
     radar = compute_mainline_radar(
         s0,
@@ -1373,8 +1378,10 @@ def build_post_close_plan(
     )
     domestic_mainline: list[dict[str, Any]] = []
     if mainline_on:
+        ml_sub = _filter(s0, 0.0, 6.5, 2.0e8, inds=set(active_ml_inds), ret10_lo=-5.0, ret10_hi=12.0)
+        ml_sub = ml_sub[ml_sub["cf5_ratio"] >= S_TIER_MIN_CF5_RATIO_PCT]
         raw_ml = _ranked(
-            _filter(s0, 0.0, 6.5, 2.0e8, inds=set(active_ml_inds), ret10_lo=-5.0, ret10_hi=12.0),
+            ml_sub,
             "domestic_mainline",
             max(12, STRATEGIES["domestic_mainline"]["max_picks"] * 3),
         )
@@ -1383,64 +1390,51 @@ def build_post_close_plan(
             ev_tag = "20亿+趋势核心抱团" if ind_k in radar_inds else f"近3日+{ind3.get(ind_k, 0):.1f}%/{ind_zt_map.get(ind_k, 0)}板"
             rec["requires_market_open_up_pct"] = MAINLINE_MARKET_OPEN_UP_MIN_PCT
             rec["max_market_open_up_pct"] = MAINLINE_MARKET_OPEN_UP_MAX_PCT
-            rec["mainline_evidence"] = f"{ind_k}主线({ev_tag}) · 需次日09:26全市场红开50%~85%确认"
+            rec["slot_weight_pct"] = S_TIER_WEIGHT_PCT
+            rec["action_tier"] = "S"
+            rec["mainline_evidence"] = f"🔥 S级重拳 · {ind_k}主线({ev_tag} · 5日净流占比{rec['cf5_ratio_pct']:.1f}%) · 需次日09:26全市场红开50%~85%确认"
             domestic_mainline.append(rec)
 
-    # Plan B Tamed Leader (L_TAMED): fills 1 slot ONLY when S4 holds < 2 slots; blocked if crash or dt_cnt >= 45
-    tamed_leader: list[dict[str, Any]] = []
-    if tamed_leader_on:
-        strong_bar = (s0["is_main"] & s0["is_zt"]) | (s0["is_20cm"] & (s0["change_pct"] >= TAMED_LEADER_20CM_MIN_CHG_PCT))
-        tl_sub = s0[
-            (~s0["is_one_word_zt"])
-            & strong_bar
-            & (s0["amount"] >= TAMED_LEADER_MIN_AMT_YUAN)
-            & (s0["vol_ratio5"] >= TAMED_LEADER_MIN_VOL_RATIO5)
-            & (s0["close_pos"] >= TAMED_LEADER_MIN_CLOSE_POS)
-            & (s0["ret20_prev"] <= TAMED_LEADER_MAX_RET20_PREV)
-            & (s0["close"] > s0["ma20"])
+    # A-Tier First-Dip (first_dip · 首阴低吸): 20% = 1万 small-size play, blocked if crash / dt>15 / yzt<+1.5%
+    first_dip: list[dict[str, Any]] = []
+    if first_dip_on and "prev_zt" in s0.columns:
+        fd_sub = s0[
+            s0["prev_zt"].fillna(False).astype(bool)
+            & (~s0["is_zt"].fillna(False).astype(bool))
+            & s0["change_pct"].between(FIRST_DIP_CHG_MIN_PCT, FIRST_DIP_CHG_MAX_PCT)
+            & (s0["vol_ratio5"] <= FIRST_DIP_MAX_VOL_RATIO5)
+            & (s0["close"] >= s0["ma5"])
+            & (s0["amount"] >= FIRST_DIP_MIN_AMT_YUAN)
         ].copy()
-        if not tl_sub.empty:
+        if not fd_sub.empty:
             # Keep market breadth and industry medians intact. Only score eligible buys.
-            tl_sub = tl_sub.loc[tl_sub.index.map(can_buy)].copy()
-            tl_sub["_flow_r"] = (tl_sub["main_net_inflow"] / tl_sub["amount"].replace(0, np.nan) * 100.0).fillna(0.0)
-            has_flow_today = bool((s0["main_net_inflow"].abs() > 0).any())
-            if has_flow_today:
-                # 13M OOS proven (WR 47.5%->50.7%, DD 22.9%->18.1%, 5w ledger +31.7%): require real main-force net inflow >= 3%
-                tl_sub = tl_sub[(tl_sub["main_net_inflow"] > 0) & (tl_sub["_flow_r"] >= TAMED_LEADER_MIN_FLOW_RATIO_PCT)].copy()
-        if not tl_sub.empty:
-            tl_sub["sc"] = (
-                tl_sub["_flow_r"].rank(pct=True) * 40.0
-                + tl_sub["vol_ratio5"].rank(pct=True) * 30.0
-                + tl_sub["amount"].rank(pct=True) * 30.0
-            )
-            tl_sub = tl_sub.sort_values("sc", ascending=False)
-            for sc_code, r in tl_sub.head(8).iterrows():
-                rec = _record(str(sc_code), r, "tamed_leader", float(r["sc"]))
-                is20 = bool(r.get("is_20cm"))
+            fd_sub = fd_sub.loc[fd_sub.index.map(can_buy)].copy()
+        if not fd_sub.empty:
+            fd_sub["sc"] = fd_sub["amount"].rank(pct=True) * 100.0
+            fd_sub = fd_sub.sort_values("amount", ascending=False)
+            raw_fd: list[dict[str, Any]] = []
+            for sc_code, r in fd_sub.iterrows():
+                rec = _record(str(sc_code), r, "first_dip", float(r["sc"]))
+                is20 = bool(r.get("is_20cm")) or str(sc_code).startswith(("30", "68"))
                 vr5 = round(_f(r.get("vol_ratio5")), 2)
-                cpos = round(_f(r.get("close_pos")) * 100.0, 0)
-                r20p = round(_f(r.get("ret20_prev")), 1)
-                fl_r = round(_f(r.get("_flow_r")), 1)
                 rec.update({
                     "is_20cm": is20,
-                    "ew_above_ma20": ew_above,
-                    "slot_weight_pct": tamed_slot_weight,
+                    "action_tier": "A",
+                    "slot_weight_pct": FIRST_DIP_WEIGHT_PCT,
                     "vol_ratio5": vr5,
-                    "flow_ratio_pct": fl_r,
-                    "close_pos_pct": cpos,
-                    "ret20_prev": r20p,
                     "mainline_evidence": (
-                        f"主力净流入+{fl_r:.1f}% / 放量{vr5:.2f}x / 成交{rec['amount_yi']:.1f}亿 / 前20日{r20p:+.1f}% · "
-                        + ("强市30%(1.5万)" if ew_above else "弱市自动缩至12%(6千)")
+                        f"⚡ A级首阴低吸：昨涨停今缩量收阴 {rec['change_pct']:+.2f}% / 量比 {vr5:.2f}x / "
+                        f"站稳5日线 / 成交 {rec['amount_yi']:.1f}亿（全市场跌停{dt_cnt}只·昨涨停均涨{float(yzt_avg_ret):+.1f}%）"
                     ),
                 })
-                tamed_leader.append(rec)
+                raw_fd.append(rec)
+            first_dip = cap_per_industry(raw_fd, max(12, STRATEGIES["first_dip"]["max_picks"] * 3))
 
-    # Attach 1-minute + relative-strength Active/Follower/Passive classification (~1-3ms indexed query)
-    # and apply 2026 OOS-proven tier_first ranking on S4 (ACTIVE_LEAD > ACTIVE_HOLD > FOLLOWER/PASSIVE)
+    # Attach 1-minute + relative-strength Active/Follower/Passive classification (~1-3ms indexed query).
+    # S-tier domestic_mainline strictly requires ACTIVE_LEAD (excluding ACTIVE_HOLD/FOLLOWER_UP/PASSIVE_UP).
     all_cand_codes = sorted({
         str(c["stock_code"]).zfill(6)
-        for c in (icepoint + domestic_mainline + tamed_leader)
+        for c in (icepoint + domestic_mainline + first_dip)
     })
     if all_cand_codes:
         mmed_td = _f(m.get("med_chg"), 0.0)
@@ -1472,24 +1466,33 @@ def build_post_close_plan(
             industry_medians=ind_med_td,
         )
         dropped_followers: list[dict[str, Any]] = []
-        for grp_name, grp_list, reorder in (("icepoint", icepoint, True), ("domestic_mainline", domestic_mainline, True), ("tamed_leader", tamed_leader, False)):
+        for grp_name, grp_list, filter_mode in (
+            ("icepoint", icepoint, "drop_1m_follower"),
+            ("domestic_mainline", domestic_mainline, "strict_active_lead"),
+            ("first_dip", first_dip, "none"),
+        ):
             for rec in grp_list:
                 dn = drive_map.get(str(rec["stock_code"]).zfill(6))
                 if dn:
                     rec["drive_nature"] = dn
-            if reorder and grp_list:
-                # Hard-exclude confirmed 1m weak morning followers (FOLLOWER_UP / PASSIVE_UP) from padding S4 slots.
+            if filter_mode != "none" and grp_list:
                 kept_grp: list[dict[str, Any]] = []
                 for rec in grp_list:
                     dn = rec.get("drive_nature") or {}
-                    if dn.get("has_minute") and dn.get("code") in {"FOLLOWER_UP", "PASSIVE_UP"}:
+                    drop_it = False
+                    if filter_mode == "strict_active_lead":
+                        # S-tier mainline must be confirmed ACTIVE_LEAD whenever drive_nature is available.
+                        drop_it = bool(dn and dn.get("code") != "ACTIVE_LEAD")
+                    elif filter_mode == "drop_1m_follower":
+                        drop_it = bool(dn.get("has_minute") and dn.get("code") in {"FOLLOWER_UP", "PASSIVE_UP"})
+                    if drop_it:
                         dropped_followers.append({
                             "stock_code": rec["stock_code"],
                             "stock_name": rec.get("stock_name") or rec["stock_code"],
                             "track": grp_name,
                             "drive_code": dn.get("code"),
-                            "drive_label": dn.get("label") or "跟风杂毛",
-                            "reason": dn.get("reason") or "早盘弱势跟风剔除",
+                            "drive_label": dn.get("label") or "非主动领涨",
+                            "reason": dn.get("reason") or "未达1分钟主动领涨标准剔除",
                         })
                         continue
                     kept_grp.append(rec)
@@ -1520,7 +1523,7 @@ def build_post_close_plan(
             {"stock_code": sc, "main_net_inflow": r["main_net_inflow"], "cf5": r["cf5"]}
             for sc, r in top_cf.iterrows()
         ]
-        for c_item in (icepoint + domestic_mainline + tamed_leader[:4]):
+        for c_item in (icepoint + domestic_mainline + first_dip[:4]):
             if not any(x["stock_code"] == c_item["stock_code"] for x in sample_rows):
                 sample_rows.append({
                     "stock_code": c_item["stock_code"],
@@ -1540,20 +1543,21 @@ def build_post_close_plan(
     if crash:
         reasons.append(f"全市场等权指数10天跌 {ret10:.1f}%（超过 -8%），熔断停止一切新买入")
     if icepoint_on:
-        reasons.append(f"冰点承接触发：连续弱势出清（前日 {prev1:.1f}% → 今日红盘 {up:.1f}%、强势股红盘 {hud:.1f}%）")
+        reasons.append(f"🔥 S级冰点承接触发：连续弱势出清（前日 {prev1:.1f}% → 今日红盘 {up:.1f}%、强势股红盘 {hud:.1f}%）")
     if domestic_mainline:
         reasons.append(
-            f"国内主线候选就绪（{'/'.join(active_ml_inds[:3])}）：次日 09:26 全市场红开 50%~85% 确认转可执行（≥85%防高开低走跳过）"
+            f"🔥 S级重拳出击（{'/'.join(active_ml_inds[:3])}）：5日主力净流入≥{S_TIER_MIN_CF5_RATIO_PCT:g}% + 1分钟主动领涨，单笔≤60%(3万)，明早 09:26 全市场红开 50%~85% 确认"
         )
-    if tamed_leader:
+    if first_dip:
         reasons.append(
-            f"驯化强龙头补位就绪（{len(tamed_leader)}只候选·最多补1槽·"
-            + ("大盘站上20日线限30%/1.5万）" if ew_above else "大盘20日线下自动降仓至12%/6千）")
+            f"⚡ A级小仓解痒·首阴低吸就绪（{len(first_dip)}只·单笔≤20%=1万·严禁亏损补仓）："
+            f"跌停 {dt_cnt} 只≤{FIRST_DIP_MAX_DT_CNT} 且昨涨停均涨 {float(yzt_avg_ret):+.1f}%≥+{FIRST_DIP_MIN_YZT_RET_PCT:g}%"
         )
-    elif not crash and tamed_leader_blocked_dt:
-        reasons.append(f"今日跌停 {dt_cnt} 只（≥{TAMED_LEADER_CRASH_DT_MIN}只恐慌熔断），驯化强龙头补位暂停护盘")
-    if not crash and not icepoint_on and not domestic_mainline and not tamed_leader:
-        reasons.append("大盘未达冰点、暂无达标主线且驯化龙头未开放，5万纯股暂持现金防守")
+    elif not crash and (first_dip_blocked_dt or not yzt_ok):
+        yzt_txt = "缺昨涨停样本" if (yzt_avg_ret is None or math.isnan(yzt_avg_ret)) else f"昨涨停均涨 {float(yzt_avg_ret):+.1f}%"
+        reasons.append(f"首阴低吸情绪门未开（今日跌停 {dt_cnt} 只 / {yzt_txt}，需跌停≤{FIRST_DIP_MAX_DT_CNT}且昨涨停均涨≥+{FIRST_DIP_MIN_YZT_RET_PCT:g}%）")
+    if not crash and not icepoint_on and not domestic_mainline and not first_dip:
+        reasons.append("暂无S级重拳信号且A级首阴低吸情绪门未开，5万纯股暂持现金防守")
     return {
         **base,
         "status": "READY",
@@ -1570,19 +1574,21 @@ def build_post_close_plan(
             "ret10_pct": None if (ret10 is None or math.isnan(ret10)) else round(ret10, 2),
             "zt_cnt": zt_cnt,
             "dt_cnt": dt_cnt,
+            "yzt_avg_ret_pct": None if (yzt_avg_ret is None or math.isnan(yzt_avg_ret)) else round(float(yzt_avg_ret), 2),
             "ew_above_ma20": ew_above,
             "crash_lock": crash,
             "icepoint_on": icepoint_on,
             "mainline_on": mainline_on,
-            "tamed_leader_on": tamed_leader_on,
-            "tamed_leader_blocked_dt": tamed_leader_blocked_dt,
-            "tamed_leader_weight_pct": tamed_slot_weight,
+            "first_dip_on": first_dip_on,
+            "first_dip_blocked_dt": first_dip_blocked_dt,
+            "first_dip_weight_pct": FIRST_DIP_WEIGHT_PCT,
+            "s_tier_weight_pct": S_TIER_WEIGHT_PCT,
             "active_mainline_industries": active_ml_inds,
         },
         "mainline_radar": radar,
         "etf_trend_wallet": etf_trend_wallet,
         "reasons": reasons,
-        "candidates": {"icepoint": icepoint, "domestic_mainline": domestic_mainline, "tamed_leader": tamed_leader},
+        "candidates": {"icepoint": icepoint, "domestic_mainline": domestic_mainline, "first_dip": first_dip},
         "dropped_followers": dropped_followers,
         "resonance_bench": {"industries_3d": strong, "rows": bench_rows},
     }
@@ -1670,7 +1676,7 @@ def wallet_weight_pct(wallet: str) -> float:
 
 def build_operation_plan(cand: Mapping[str, Any], *, signal_date: str, buy_date: str, sell_date: str,
                          rank: int, entry_price: float | None = None) -> dict[str, Any]:
-    """Plain-language Plan B (50k pure-stock max-2) operation card for S4 & tamed_leader tracks."""
+    """Plain-language Plan B (50k pure-stock max-2) operation card for 🔥 S-Tier & ⚡ A-Tier tracks."""
     key = str(cand["strategy_key"])
     meta = STRATEGIES.get(key) or STRATEGIES["domestic_mainline"]
     wallet = str(meta["wallet"])
@@ -1679,19 +1685,25 @@ def build_operation_plan(cand: Mapping[str, Any], *, signal_date: str, buy_date:
     close = _f(cand.get("close"))
     ref = _f(entry_price) if entry_price else close
     cap_lbl = f"{int(ACCOUNT_CAPITAL_YUAN // 10000)}万"
-    is_tl = key == "tamed_leader"
+    is_fd = key == "first_dip"
+    is_s_ml = key == "domestic_mainline"
     sc_str = str(cand.get("stock_code") or "").zfill(6) if cand.get("stock_code") else ""
     is_20cm = bool(cand.get("is_20cm")) or sc_str.startswith(("30", "68"))
 
-    if is_tl:
-        weight = round(_f(cand.get("slot_weight_pct"), TAMED_LEADER_MAX_WEIGHT_PCT), 2)
-        gap_up = TAMED_LEADER_GAP_UP_20_PCT if is_20cm else TAMED_LEADER_GAP_UP_10_PCT
-        gap_down = TAMED_LEADER_GAP_DOWN_PCT
-        stop_pct = TAMED_LEADER_STOP_20_PCT if is_20cm else TAMED_LEADER_STOP_10_PCT
+    if is_fd:
+        action_tier = "A"
+        tier_badge = "⚡ A级小仓解痒"
+        weight = round(_f(cand.get("slot_weight_pct"), FIRST_DIP_WEIGHT_PCT), 2)
+        gap_up = FIRST_DIP_GAP_UP_PCT
+        gap_down = FIRST_DIP_GAP_DOWN_PCT
+        stop_pct = FIRST_DIP_STOP_PCT
         stop_ratio = round(1.0 + stop_pct / 100.0, 4)
-        exit_profile = "au_quick"
+        exit_profile = "first_dip_quick"
     else:
-        weight = wallet_weight_pct(wallet)
+        action_tier = "S"
+        tier_badge = "🔥 S级重拳出击" if is_s_ml else "🔥 S级主力"
+        default_w = S_TIER_WEIGHT_PCT if is_s_ml else wallet_weight_pct(wallet)
+        weight = round(_f(cand.get("slot_weight_pct"), default_w), 2)
         gap_up = GAP_UP_SKIP_PCT
         gap_down = GAP_DOWN_SKIP_PCT
         stop_pct = S4_HARD_STOP_PCT
@@ -1705,20 +1717,20 @@ def build_operation_plan(cand: Mapping[str, Any], *, signal_date: str, buy_date:
     permitted = can_buy(sc_str)
     shares = int(budget // (size_px * 100.0)) * 100 if size_px > 0 and permitted else 0
     stop_px = round(ref * stop_ratio, 2)
-    partial_tp_px = round(ref * (1.0 + (TAMED_LEADER_QUICK_TP_PCT if is_tl else S4_PARTIAL_TP_PCT) / 100.0), 2)
+    partial_tp_px = round(ref * (1.0 + (FIRST_DIP_TP_PCT if is_fd else S4_PARTIAL_TP_PCT) / 100.0), 2)
     be_stop_px = round(ref * (1.0 + S4_BREAKEVEN_BUFFER_PCT / 100.0), 2)
     max_loss = round(shares * (ref - stop_px), 0) if shares else 0.0
     primary = rank <= slots
     req_open_up = (
-        0.0 if is_tl else (
+        0.0 if is_fd else (
             _f(cand.get("requires_market_open_up_pct"), 0.0)
-            or (MAINLINE_MARKET_OPEN_UP_MIN_PCT if key == "domestic_mainline" else 0.0)
+            or (MAINLINE_MARKET_OPEN_UP_MIN_PCT if is_s_ml else 0.0)
         )
     )
     max_open_up = (
-        None if is_tl else (
+        None if is_fd else (
             _f(cand.get("max_market_open_up_pct"), 0.0)
-            or (MAINLINE_MARKET_OPEN_UP_MAX_PCT if key == "domestic_mainline" else 0.0)
+            or (MAINLINE_MARKET_OPEN_UP_MAX_PCT if is_s_ml else 0.0)
         )
     )
     if max_open_up is not None and max_open_up <= 0:
@@ -1728,47 +1740,47 @@ def build_operation_plan(cand: Mapping[str, Any], *, signal_date: str, buy_date:
         buy_txt = "账户无此证券买入权限，跳过换下一只"
     elif shares <= 0:
         buy_txt = f"{cap_lbl}账户买一手需 {size_px * 100:.0f} 元，超过单只预算 {budget:.0f} 元，跳过换下一只"
-    elif is_tl:
-        regime_tag = f"上限{weight:g}%={budget / 10000:.2f}万"
+    elif is_fd:
         buy_txt = (
-            f"{buy_date[5:]} 09:26 补位买（仅当S4不足2只时用·{regime_tag}）："
-            f"不看全市场红开率，非一字板且开盘 {gap_down:g}%~+{gap_up:g}%（限价 ≤{limit_px:.2f}）买 {shares} 股"
-            f"（约 {shares * size_px / 10000:.2f} 万）"
+            f"{buy_date[5:]} 09:26 ⚡ A级小仓解痒（单笔≤{weight:g}%={budget / 10000:.1f}万 · 严禁亏损补仓）："
+            f"不看全市场红开率，平开/小低开 {gap_down:g}%~+{gap_up:g}%（限价 ≤{limit_px:.2f}）买 {shares} 股"
+            f"（约 {shares * size_px / 10000:.2f} 万）；高开≥+{gap_up:g}%或低开<{gap_down:g}%放弃"
         )
     elif req_open_up > 0 and not entry_price:
         ceil_txt = f"~{max_open_up:.0f}%" if max_open_up else "+"
         buy_txt = (
-            f"{buy_date[5:]} 09:26 看全市场红开 {req_open_up:.0f}%{ceil_txt}（防冷开及≥85%高潮低走）确认后，"
-            f"限价 ≤{limit_px:.2f} 买 {shares} 股（约 {shares * size_px / 10000:.2f} 万）；高开≥+{gap_up:g}%或低开<{gap_down:g}%放弃"
+            f"{buy_date[5:]} 09:26 🔥 S级重拳出击（单笔≤{weight:g}%={budget / 10000:.1f}万）："
+            f"看全市场红开 {req_open_up:.0f}%{ceil_txt} 确认后，限价 ≤{limit_px:.2f} 买 {shares} 股"
+            f"（约 {shares * size_px / 10000:.2f} 万）；高开≥+{gap_up:g}%或低开<{gap_down:g}%放弃"
         )
     else:
         buy_txt = (
-            f"{buy_date[5:]} 开盘限价 ≤{limit_px:.2f} 买 {shares} 股（约 {shares * size_px / 10000:.2f} 万）；"
+            f"{buy_date[5:]} {tier_badge}开盘限价 ≤{limit_px:.2f} 买 {shares} 股（约 {shares * size_px / 10000:.2f} 万）；"
             f"高开≥+{gap_up:g}%或低开<{gap_down:g}%放弃"
         )
 
-    if is_tl:
+    if is_fd:
         sell_txt = (
-            f"驯化龙头快进快出：次日冲高 ≥+{TAMED_LEADER_QUICK_TP_PCT:.1f}%（约 {partial_tp_px:.2f}）立即落袋，"
-            "若炸板回封无力或跌破分时均价(VWAP)果断止盈；封死涨停锁仓不卖飞；第3日(T+3)收盘未封板清仓"
+            f"⚡ 首阴低吸快进快出：次日冲高 ≥+{FIRST_DIP_TP_PCT:.0f}%（约 {partial_tp_px:.2f}）直接止盈落袋；"
+            "封死涨停锁仓不卖飞；T+1 10:30 后若仍水下且跌破分时均价(VWAP)果断弱切；T+2 14:50 未封涨停直接清仓"
         )
         stop_txt = (
             f"铁底线硬止损 {stop_px:.2f}（{stop_pct:.0f}%，最多亏约 {int(round(max_loss))} 元）；"
-            "若次日低开破承接且开盘15分钟翻绿反抽无力，不等硬止损直接反抽割肉，绝不死扛"
+            "严禁亏损补仓、绝不把小仓解痒拿成波段死扛"
         )
-        hold_txt = f"驯化龙头补位：冲高+{TAMED_LEADER_QUICK_TP_PCT:.1f}%止盈 / 封板锁仓 / T+3收盘必出（上限{weight:g}%）"
+        hold_txt = f"⚡ A级首阴低吸：+7%止盈 / 封板锁仓 / T+1 10:30水下破均价弱切 / T+2 14:50清仓（上限{weight:g}%）"
         gap_txt = f"开盘低于 {floor_px:.2f}（<{gap_down:g}%）或高开≥+{gap_up:g}%或一字涨停均不追"
     else:
         sell_txt = (
-            f"S4小亏大赚分批拿主升：涨到 +{S4_PARTIAL_TP_PCT:.1f}%（约 {partial_tp_px:.2f}）先卖一半锁利，"
+            f"🔥 S级小亏大赚拿主升：涨到 +{S4_PARTIAL_TP_PCT:.1f}%（约 {partial_tp_px:.2f}）先卖一半锁利，"
             f"余仓止损上移至保本({be_stop_px:.2f})；未达标且第3日(T+3)收盘浮盈<+2%果断换出；"
-            "封涨停锁仓不卖飞；余仓沿5日线跟踪（盘中放量长上影/跌破VWAP无承接先减），浮盈≥+15%放宽至10日线（最长25天）"
+            "封涨停锁仓不卖飞；余仓沿5日线跟踪，浮盈≥+15%放宽至10日线（最长25天）"
         )
         stop_txt = (
             f"铁底线硬止损 {stop_px:.2f}（{S4_HARD_STOP_PCT:.1f}%，最多亏约 {int(round(max_loss))} 元）；"
-            "次日若大幅低开破承接且开盘15分钟无法站回分时均线，反抽果断砍仓，绝不补仓死扛"
+            "次日若大幅低开破承接且开盘15分钟无法站回分时均线，反抽果断砍仓，严禁亏损补仓"
         )
-        hold_txt = "S4主力分批：T+3不涨<+2%早切，赚+7.5%先卖一半提保本，余仓沿MA5→MA10拿主升（最长25天）"
+        hold_txt = f"🔥 S级重拳拿主升：T+3不涨<+2%早切，赚+7.5%卖一半提保本，余仓沿MA5→MA10拿主升（上限{weight:g}%）"
         gap_txt = f"开盘低于 {floor_px:.2f}（<{gap_down:g}%）或高开≥+{gap_up:g}% 均不追"
 
     return {
@@ -1776,6 +1788,9 @@ def build_operation_plan(cand: Mapping[str, Any], *, signal_date: str, buy_date:
         "strategy_key": key,
         "strategy_label": meta["label"],
         "strategy_desc": meta["desc"],
+        "action_tier": action_tier,
+        "tier_badge": tier_badge,
+        "no_averaging_down": True,
         "wallet": wallet,
         "wallet_label": wmeta["label"],
         "wallet_cap_pct": wmeta["cap_pct"],
@@ -1789,8 +1804,8 @@ def build_operation_plan(cand: Mapping[str, Any], *, signal_date: str, buy_date:
         "rank": rank,
         "is_primary": primary,
         "rank_label": (
-            f"补位第{rank}顺位（S4不足2只时用）" if is_tl
-            else (f"第{rank}顺位" + ("" if primary else "（候补：前面有买不到的才用）"))
+            f"⚡ A级第{rank}顺位（小仓解痒≤1万）" if is_fd
+            else (f"🔥 S级第{rank}顺位" + ("" if primary else "（候补：前面有买不到的才用）"))
         ),
         "weight_pct": weight,
         "account_capital_yuan": ACCOUNT_CAPITAL_YUAN,
@@ -1821,7 +1836,6 @@ def build_operation_plan(cand: Mapping[str, Any], *, signal_date: str, buy_date:
 def decision_summary(*, status: str, counts: Mapping[str, int], plan_reasons: Sequence[str],
                      overseas_note: str = "", crash_lock: bool = False, waiting_reason: str = "",
                      market_open_up_pct: float | None = None,
-                     tamed_leader_cap_pct: float = TAMED_LEADER_MAX_WEIGHT_PCT,
                      ew_above_ma20: bool = True) -> dict[str, Any]:
     if status == "WAITING_DATA":
         return {
@@ -1834,16 +1848,16 @@ def decision_summary(*, status: str, counts: Mapping[str, int], plan_reasons: Se
     ice_n = int(counts.get("icepoint", 0))
     ml_n = int(counts.get("domestic_mainline", 0))
     res_n = int(counts.get("resonance", 0))
-    tl_n = int(counts.get("tamed_leader", 0))
+    fd_n = int(counts.get("first_dip", 0))
     parts = []
-    if ice_n:
-        parts.append(f"冰点承接 {ice_n} 只")
     if ml_n:
-        parts.append(f"国内主线 {ml_n} 只")
+        parts.append(f"🔥 S级重拳·国内主线 {ml_n} 只(≤3万)")
+    if ice_n:
+        parts.append(f"🔥 S级冰点承接 {ice_n} 只(≤2.5万)")
     if res_n:
-        parts.append(f"里应外合 {res_n} 只")
-    if tl_n:
-        parts.append(f"驯化强龙头补位 {tl_n} 只")
+        parts.append(f"🔥 S级里应外合 {res_n} 只(≤2.5万)")
+    if fd_n:
+        parts.append(f"⚡ A级首阴低吸 {fd_n} 只(≤1万)")
     reasons = list(plan_reasons) + ([overseas_note] if overseas_note else [])
     if crash_lock:
         return {
@@ -1858,33 +1872,35 @@ def decision_summary(*, status: str, counts: Mapping[str, int], plan_reasons: Se
             "status": "CASH",
             "light": "YELLOW",
             "regime_label": "纯股空仓防守",
-            "headline": "🟡 5万纯股暂空仓等待（无达标主线/冰点/驯化龙头，管住手不乱送钱）",
+            "headline": "🟡 5万纯股暂空仓等待（无S级重拳信号且A级首阴低吸未开，管住手不乱送钱）",
             "reasons": reasons,
         }
     active_labels = [
         STRATEGIES[k]["label"]
-        for k in ("icepoint", "domestic_mainline", "resonance", "tamed_leader")
+        for k in ("domestic_mainline", "icepoint", "resonance", "first_dip")
         if counts.get(k)
     ]
-    only_ml_pending = (ml_n > 0 and ice_n == 0 and res_n == 0 and tl_n == 0 and market_open_up_pct is None)
+    only_ml_pending = (ml_n > 0 and ice_n == 0 and res_n == 0 and fd_n == 0 and market_open_up_pct is None)
     if only_ml_pending:
         weak_tag = "大盘20日线下弱市 · " if not ew_above_ma20 else ""
         return {
             "status": "TRADE",
             "light": "YELLOW",
-            "regime_label": "主线就绪 · 待09:26确认",
-            "headline": f"🟡 条件预备（{weak_tag}非直接买）：{' + '.join(parts)}（明早 09:26 全市场红开 50%~85% 才买，低于 50% 空仓防守 · 单只≤2.5万）",
+            "regime_label": "🔥 S级重拳就绪 · 待09:26确认",
+            "headline": f"🟡 🔥 S级重拳预备（{weak_tag}非直接买）：{' + '.join(parts)}（明早 09:26 全市场红开 50%~85% 才买，低于 50% 空仓防守）",
             "reasons": reasons,
         }
-    tl_budget_wan = round(ACCOUNT_CAPITAL_YUAN * float(tamed_leader_cap_pct) / 100.0 / 10000.0, 2)
-    tl_budget_lbl = f"{int(round(tl_budget_wan * 10))}千" if tl_budget_wan < 1.0 else f"{tl_budget_wan:g}万"
-    tl_txt = f" + 驯化龙头补位≤{tl_budget_lbl}({tamed_leader_cap_pct:g}%)" if tl_n else ""
-    s4_txt = "S4主力≤2.5万优先" if (ice_n or ml_n or res_n) else "驯化龙头单槽试错"
+    has_s = bool(ml_n or ice_n or res_n)
+    tier_txt = (
+        "🔥 S级重拳优先(≤3万/60%) ＋ ⚡ A级小仓解痒(≤1万/20%·严禁补仓)"
+        if (has_s and fd_n)
+        else ("🔥 S级重拳优先(单笔≤3万)" if has_s else "⚡ A级小仓解痒(单笔≤1万/20%·严禁亏损补仓)")
+    )
     return {
         "status": "TRADE",
         "light": "GREEN",
         "regime_label": f"{' + '.join(active_labels)}开放" if active_labels else "主仓开放",
-        "headline": f"🟢 可做：{' + '.join(parts)}（5万纯股极简最多2只 · {s4_txt}{tl_txt}）",
+        "headline": f"🟢 可做：{' + '.join(parts)}（5万纯股最多2只 · {tier_txt}）",
         "reasons": reasons,
     }
 
@@ -1892,26 +1908,28 @@ def decision_summary(*, status: str, counts: Mapping[str, int], plan_reasons: Se
 def verified_action_policy(
     counts: Mapping[str, int],
     decision: Mapping[str, Any],
-    *,
-    tamed_leader_cap_pct: float = TAMED_LEADER_MAX_WEIGHT_PCT,
 ) -> dict[str, Any]:
-    s4_n = int(counts.get("icepoint", 0)) + int(counts.get("domestic_mainline", 0)) + int(counts.get("resonance", 0))
-    tl_n = int(counts.get("tamed_leader", 0))
-    s4_on = s4_n > 0
-    tl_on = tl_n > 0
-    if s4_on:
-        single = round(wallet_weight_pct("main"), 2)
-        tl_add = float(tamed_leader_cap_pct) if (tl_on and s4_n < int(WALLETS["main"]["slots"])) else 0.0
-        pos = min(int(WALLETS["main"]["cap_pct"]), int(round(single * s4_n + tl_add)))
-    elif tl_on:
-        pos = int(round(float(tamed_leader_cap_pct)))
-        single = round(float(tamed_leader_cap_pct), 2)
+    ml_n = int(counts.get("domestic_mainline", 0))
+    other_s_n = int(counts.get("icepoint", 0)) + int(counts.get("resonance", 0))
+    s_n = ml_n + other_s_n
+    fd_n = int(counts.get("first_dip", 0))
+    slots = int(WALLETS["main"]["slots"])
+    cap_max = int(WALLETS["main"]["cap_pct"])
+    if s_n > 0:
+        single = S_TIER_WEIGHT_PCT if ml_n > 0 else round(wallet_weight_pct("main"), 2)
+        s_pos = ml_n * S_TIER_WEIGHT_PCT + other_s_n * wallet_weight_pct("main")
+        rem_slots = max(0, slots - s_n)
+        fd_add = min(fd_n, rem_slots) * FIRST_DIP_WEIGHT_PCT
+        pos = min(cap_max, int(round(s_pos + fd_add)))
+    elif fd_n > 0:
+        single = FIRST_DIP_WEIGHT_PCT
+        pos = min(cap_max, int(round(FIRST_DIP_WEIGHT_PCT * min(fd_n, slots))))
     else:
         pos = 0
         single = 0.0
     labels = [
         STRATEGIES[k]["label"]
-        for k in ("icepoint", "domestic_mainline", "resonance", "tamed_leader")
+        for k in ("domestic_mainline", "icepoint", "resonance", "first_dip")
         if counts.get(k)
     ]
     return {

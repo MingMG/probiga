@@ -11,16 +11,16 @@ from server.engine import strategy_four_lanes as lanes, verified_strategy as pla
 DAY, BUY = "2026-12-30", "2026-12-31"
 
 
-def test_tamed_leader_refills_before_head_eight_without_changing_market(monkeypatch):
+def test_first_dip_refills_before_cap_without_changing_market(monkeypatch):
     codes = [f"68800{i}" for i in range(8)] + ["300123"]
     frame = pd.DataFrame([dict(
-        industry="sector", is_main=False, is_zt=True, is_20cm=True, is_one_word_zt=False,
-        change_pct=20. if i < 8 else 16., close=10., open=9., low=9., high=10.,
-        amount=(12-i)*1e8, vol_ratio5=12-i, close_pos=1., ret20_prev=10., ma20=9.,
-        main_net_inflow=(12-i)**2*1e7,
+        industry="sector", is_main=False, is_zt=False, prev_zt=True, is_20cm=True, is_one_word_zt=False,
+        change_pct=-2.0 if i < 8 else -1.5, close=10., open=10.2, low=9.8, high=10.3,
+        amount=(12 - i) * 1e8, vol_ratio5=0.85, close_pos=0.4, ret20_prev=10., ma5=9.8, ma20=9.,
+        main_net_inflow=1e7, cf5=2e7, cf5_ratio=2.0,
     ) for i, _ in enumerate(codes)], index=codes)
     monkeypatch.setattr(plan, "flow_coverage", lambda *_: (5500, 5500))
-    monkeypatch.setattr(plan, "_load_frame", lambda *_: (frame, {DAY: {"zt_cnt": 8}}, {}, "test"))
+    monkeypatch.setattr(plan, "_load_frame", lambda *_: (frame, {DAY: {"zt_cnt": 8, "dt_cnt": 5, "yzt_avg_ret": 2.6}}, {}, "test"))
     monkeypatch.setattr(plan, "compute_etf_trend_wallet", lambda *_: {})
     monkeypatch.setattr(plan, "compute_mainline_radar", lambda s, *a, **k: {"count": len(s)})
     observed = {}
@@ -29,16 +29,18 @@ def test_tamed_leader_refills_before_head_eight_without_changing_market(monkeypa
         return {}
     monkeypatch.setattr(plan, "classify_drive_nature", drive)
     result = plan.build_post_close_plan(None, DAY, record_audit=False)
-    pick, = result["candidates"]["tamed_leader"]
+    pick, = result["candidates"]["first_dip"]
     assert pick["stock_code"] == "300123" and pick["score"] == 100
+    assert pick["action_tier"] == "A" and pick["slot_weight_pct"] == 20.0
     assert result["mainline_radar"]["count"] == 9
-    assert result["market"]["zt_cnt"] == 8 and observed["sector"] == 20.
+    assert result["market"]["zt_cnt"] == 8 and observed["sector"] == -2.0
 
 
 def test_auction_filters_legacy_shortlist_without_mutating_archive():
     def item(code):
-        return dict(stock_code=code, close=10., strategy_key="tamed_leader",
-                    verified_plan=dict(strategy_key="tamed_leader", rank=2, signal_close=10.))
+        return dict(stock_code=code, close=10., strategy_key="first_dip",
+                    verified_plan=dict(strategy_key="first_dip", rank=2, signal_close=10.,
+                                       gap_up_skip_pct=1.0, gap_down_skip_pct=-3.0))
     old = dict(trade_date=DAY, applicable_trade_date=BUY, flat_items=[item("688001"), item("300123")])
     saved = deepcopy(old)
     quotes = {x["stock_code"]: {"open": 10., "pre_close": 10.} for x in old["flat_items"]}

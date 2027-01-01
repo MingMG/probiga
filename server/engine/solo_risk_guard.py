@@ -530,7 +530,7 @@ def _summarize_unified_paper_state(state: dict[str, Any]) -> dict[str, Any]:
         comb_ret = round((nav - 1.0) * 100.0, 2)
         tri_label = (
             f"5万纯股极简最多2只 净值 {comb_nav:.4f} ({comb_ret:+.2f}%)｜"
-            f"S4主力≤50%优先 + 驯化强龙头补位≤30%(弱12%)"
+            f"🔥 S级重拳≤60%(3万) + ⚡ A级首阴低吸≤20%(1万·严禁补仓)"
         )
     tri_wallet_summary = {
         "stock_weight_pct": stk_w_pct,
@@ -762,7 +762,7 @@ def _freeze_paper_buys(state, pool, truth, caps, now):
     """Reserve one ranked basket against opening cash, before any same-day sale proceeds."""
     from server.engine.causal_replay import ACCOUNT, entry_quantity
     from server.engine.market_truth import resolve_style_bucket
-    from server.engine.verified_strategy import MAX_PER_INDUSTRY, TAMED_LEADER_MAX_WEIGHT_PCT, WALLETS
+    from server.engine.verified_strategy import FIRST_DIP_WEIGHT_PCT, MAX_PER_INDUSTRY, S_TIER_WEIGHT_PCT, WALLETS
 
     candidates = list(pool.get("flat_items") or [])
     verified = bool(pool.get("verified_strategy_version") or any(it.get("verified_plan") or it.get("wallet") for it in candidates))
@@ -772,7 +772,7 @@ def _freeze_paper_buys(state, pool, truth, caps, now):
     else:
         blocked = (truth.get("no_trade_gate") or {}).get("no_trade")
     cap = min(float(caps.get("effective_position_cap_pct") or 0), 100)
-    single = min(float(caps.get("effective_single_cap_pct") or 0), 50)
+    single = min(float(caps.get("effective_single_cap_pct") or 0), S_TIER_WEIGHT_PCT)
     if blocked or cap <= 0 or single <= 0:
         return []
     held = list(state["open_positions"])
@@ -781,13 +781,14 @@ def _freeze_paper_buys(state, pool, truth, caps, now):
     equity = cash + invested
     remaining = min(cash, equity * cap / 100 - invested)
     orders = []
-    def quick(it):
+
+    def is_a_tier(it):
         vp = it.get("verified_plan") or {}
-        return (vp.get("strategy_key") or it.get("strategy_key")) == "tamed_leader" or (
-            vp.get("exit_profile") or it.get("exit_profile")) == "au_quick"
+        return (vp.get("strategy_key") or it.get("strategy_key")) == "first_dip" or (
+            vp.get("exit_profile") or it.get("exit_profile")) == "first_dip_quick"
 
     eligible = (it for it in candidates if can_buy(it.get("stock_code")))
-    for item in sorted(eligible, key=quick):
+    for item in sorted(eligible, key=is_a_tier):
         if len(held) >= WALLETS["main"]["slots"] or remaining <= 0:
             break
         code = str(item.get("stock_code") or "").strip()
@@ -795,17 +796,17 @@ def _freeze_paper_buys(state, pool, truth, caps, now):
         if (item.get("auction_status") != "EXECUTABLE" or item.get("watch_only")
                 or len(code) != 6 or not code.isdigit() or any(p["stock_code"] == code for p in held)
                 or str(item.get("stock_name") or "").upper().startswith(("N", "C", "ST", "*ST", "退"))
-                or (industry and sum(p.get("industry") == industry for p in held) >= MAX_PER_INDUSTRY)
-                or (quick(item) and any(quick(p) for p in held))):
+                or (industry and sum(p.get("industry") == industry for p in held) >= MAX_PER_INDUSTRY)):
             continue
         vp = item.get("verified_plan") or {}
         if vp.get("buy_date") and str(vp["buy_date"])[:10] != now[:10]:
             continue
         if verified and (vp.get("wallet") or item.get("wallet")) != "main":
             continue
+        a_tier = is_a_tier(item)
         weight = min(single, float(vp.get("max_slot_weight_pct") or vp.get("slot_weight_pct") or vp.get("weight_pct") or single))
-        if quick(item):
-            weight = min(weight, TAMED_LEADER_MAX_WEIGHT_PCT)
+        if a_tier:
+            weight = min(weight, FIRST_DIP_WEIGHT_PCT)
         budget = round(min(remaining, equity * weight / 100), 2)
         reference = _sf(item.get("auction_open"), 4)
         if not reference or reference <= 0 or budget <= 0:
@@ -823,8 +824,9 @@ def _freeze_paper_buys(state, pool, truth, caps, now):
             "auction_open": reference, "budget_yuan": budget, "shares": quantity,
             "strategy_key": vp.get("strategy_key") or item.get("strategy_key"),
             "strategy_label": vp.get("strategy_label") or item.get("strategy_label"),
-            "exit_profile": ("au_quick" if quick(item) else "asymmetric_split") if verified else "four_lanes",
-            "stop_ratio": vp.get("stop_ratio") or WALLETS["main"]["stop_ratio"],
+            "action_tier": "A" if a_tier else "S",
+            "exit_profile": ("first_dip_quick" if a_tier else "asymmetric_split") if verified else "four_lanes",
+            "stop_ratio": vp.get("stop_ratio") or (0.96 if a_tier else WALLETS["main"]["stop_ratio"]),
             "hard_stop": item.get("hard_stop_price") or item.get("stop_loss_price") or item.get("stop_price"),
             "take_profit_1": item.get("take_profit_1"), "limit_price": vp.get("limit_price"),
             "gap_down_floor_price": vp.get("gap_down_floor_price"),
@@ -849,7 +851,7 @@ def _reject_restricted_buys(book):
 def _paper_buy(state, order, bar, day):
     from server.common.research_execution_math import _execution_fee
     from server.engine.causal_replay import ACCOUNT, fill_reason
-    from server.engine.verified_strategy import S4_PARTIAL_TP_PCT, TAMED_LEADER_QUICK_TP_PCT
+    from server.engine.verified_strategy import FIRST_DIP_TP_PCT, S4_PARTIAL_TP_PCT
 
     if not can_buy(order["stock_code"]):
         return "BUY_NOT_PERMITTED"
@@ -876,7 +878,7 @@ def _paper_buy(state, order, bar, day):
         target = float(order.get("take_profit_1") or price * 1.12)
     else:
         stop = price * float(order["stop_ratio"])
-        target = price * (1 + (TAMED_LEADER_QUICK_TP_PCT if order["exit_profile"] == "au_quick" else S4_PARTIAL_TP_PCT) / 100)
+        target = price * (1 + (FIRST_DIP_TP_PCT if order["exit_profile"] == "first_dip_quick" else S4_PARTIAL_TP_PCT) / 100)
     state["cash"] = round(state["cash"] - cost, 2)
     state["open_positions"].append({
         **order, "entry_mode": "qmt_minute_0931", "entry_at": f"{day} {stamp}:00", "entry_date": day,
@@ -920,6 +922,8 @@ def _paper_sell(state, pos, bar, at, price, volume):
                    partial_exit_reason=order["reason"], hard_stop=stop, stop_price=stop)
         return False
     cost = float(pos.get("initial_cost_amount") or pos.get("cost_amount") or pos["entry_price"] * shares)
+    pos.pop("_day_pv", None)
+    pos.pop("_day_vol", None)
     trade = {
         **pos, "shares": pos.get("initial_shares") or shares, "exit_shares": shares,
         "exit_date": at[:10], "exit_at": at, "exit_signal_at": order["signal_at"], "exit_price": price,
@@ -966,8 +970,8 @@ def _paper_close_signal(pos, bar, bear):
         return None
     if close >= bar["limit_up"]:
         return None
-    if profile == "au_quick":
-        return "QUICK_TIME_EXIT" if days >= v.TAMED_LEADER_MAX_HOLD_DAYS else None
+    if profile == "first_dip_quick":
+        return "FIRST_DIP_TIME_EXIT" if days >= v.FIRST_DIP_MAX_HOLD_DAYS else None
     if (bar["high"] >= entry * (1 + v.S4_CLIMAX_HIGH_PCT / 100)
             and (close / bar["high"] - 1) * 100 <= v.S4_CLIMAX_PULLBACK_PCT
             and vr is not None and vr >= v.S4_CLIMAX_VOL_RATIO):
@@ -994,11 +998,13 @@ def _prepare_paper_position(pos, bar, day):
     bought = pos["entry_date"] == day
     entry = float(pos["entry_price"])
     profile = pos.setdefault("exit_profile", "asymmetric_split" if pos.get("wallet") else "four_lanes")
-    target = v.TAMED_LEADER_QUICK_TP_PCT if profile == "au_quick" else v.S4_PARTIAL_TP_PCT
+    target = v.FIRST_DIP_TP_PCT if profile == "first_dip_quick" else v.S4_PARTIAL_TP_PCT
     pos.setdefault("take_profit_1", round(entry * (1 + target / 100), 4))
-    pos.setdefault("hard_stop", pos.get("stop_price") or entry * (.94 if profile == "four_lanes" else .95))
+    pos.setdefault("hard_stop", pos.get("stop_price") or entry * (.94 if profile == "four_lanes" else (.96 if profile == "first_dip_quick" else .95)))
     pos["holding_days"] = 1 if bought else int(pos.get("holding_days") or 1) + 1
     pos["peak_price"] = float(pos.get("peak_price") or entry)
+    pos["_day_pv"] = 0.0
+    pos["_day_vol"] = 0.0
 
 
 def _paper_position_minute(state, pos, bar, day, index):
@@ -1011,6 +1017,9 @@ def _paper_position_minute(state, pos, bar, day, index):
     profile = pos["exit_profile"]
     stamp, price, volume = bar["minutes"][index]
     at = f"{day} {stamp}:00"
+    if volume > 0:
+        pos["_day_pv"] = float(pos.get("_day_pv") or 0.0) + price * volume
+        pos["_day_vol"] = float(pos.get("_day_vol") or 0.0) + volume
     if bought and at <= pos.get("entry_at", day + " 15:00:00"):
         return False
     if pos.get("pending_exit") and _paper_sell(state, pos, bar, at, price, volume):
@@ -1029,16 +1038,25 @@ def _paper_position_minute(state, pos, bar, day, index):
     elif (not bought and not pos.get("pending_exit") and not pos.get("partial_taken")
           and pos.get("take_profit_1") and pos["take_profit_1"] <= price < bar["limit_up"]):
         if profile != "asymmetric_split":
-            _queue_paper_exit(pos, at, "QUICK_TP" if profile == "au_quick" else "TAKE_PROFIT")
+            _queue_paper_exit(pos, at, "FIRST_DIP_TP" if profile == "first_dip_quick" else "TAKE_PROFIT")
         elif pos["shares"] >= 200:
             _queue_paper_exit(pos, at, "PARTIAL_TP", partial=True)
         else:
             stop = round(entry * (1 + v.S4_INDIVISIBLE_LOT_BE_PCT / 100), 4)
             pos.update(partial_taken=True, hard_stop=stop, stop_price=stop)
+    elif profile == "first_dip_quick" and not bought and not pos.get("pending_exit"):
+        vwap = (pos["_day_pv"] / pos["_day_vol"]) if float(pos.get("_day_vol") or 0.0) > 0 else price
+        hd = int(pos.get("holding_days") or 1)
+        if hd == v.FIRST_DIP_WEAK_CUT_HOLD_DAY and stamp >= v.FIRST_DIP_WEAK_CUT_TIME and price < entry and price < vwap:
+            _queue_paper_exit(pos, at, "FIRST_DIP_WEAK_CUT")
+        elif hd >= v.FIRST_DIP_MAX_HOLD_DAYS and stamp >= v.FIRST_DIP_TIME_EXIT_TIME and price < bar["limit_up"]:
+            _queue_paper_exit(pos, at, "FIRST_DIP_TIME_EXIT")
     return False
 
 
 def _mark_paper_position(pos, bar, day, bear):
+    pos.pop("_day_pv", None)
+    pos.pop("_day_vol", None)
     if bar["suspended"]:
         return
     bought = pos["entry_date"] == day
