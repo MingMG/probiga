@@ -2429,3 +2429,38 @@ def monitor_sector_members(
         "total": len(ordered),
         "members": ordered[:limit],
     }
+
+
+@router.get("/market/panorama")
+def market_panorama(
+    requested: str | None = Query(default=None, alias="date"),
+    force: bool = Query(default=False),
+) -> dict:
+    from server.engine.market_panorama import build_market_panorama
+
+    return build_market_panorama(get_engine(), requested_date=requested, _force=force)
+
+
+@router.get("/market/sector-stocks")
+def market_sector_stocks(
+    kind: str = Query(default="industry", pattern=r"^(concept|industry)$"),
+    name: str = Query(..., min_length=1, max_length=120),
+    code: str = Query(default="", max_length=80),
+    requested: str | None = Query(default=None, alias="date"),
+    limit: int = Query(default=25, ge=1, le=60),
+) -> dict:
+    from server.engine.market_panorama import build_sector_stocks_detail
+
+    return build_sector_stocks_detail(
+        get_engine(), kind=kind, name=name, code=code, trade_date=requested, limit=limit
+    )
+
+
+@router.post("/market/panorama/ai-attribution")
+def market_panorama_ai_attribution(
+    requested: str | None = Query(default=None, alias="date"),
+    force: bool = Query(default=False),
+) -> dict:
+    from server.engine.market_panorama import generate_panorama_ai_attribution
+
+    return generate_panorama_ai_attribution(get_engine(), requested_date=requested, force=force)
