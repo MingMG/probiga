@@ -19,7 +19,7 @@ from server.engine.market_truth import _kv_write
 
 KEY = "_planb_forward_matrix_2027"
 TASK = "planb_forward_matrix"
-VERSION = "planb-forward-matrix-20270102"
+VERSION = "planb-forward-matrix-20270102-v2"
 FIRST = pair.FIRST
 START = time(16, 15)
 INITIAL = 50_000.0
@@ -42,6 +42,10 @@ ARMS: tuple[dict[str, Any], ...] = (
          ml_floor=8.0, rank="pool", dip="15_20t_open"),
     dict(key="combo_5pct_env", group="双优联合对照", label="联合 · 主线5%稳排 + 首阴门控A",
          ml_floor=5.0, rank="stable", dip="vol_ma20_open"),
+    dict(key="fixed8_vol90", group="双AI收敛底座", label="收敛底座 · 主线8%稳排 + 首阴缩量>10%停",
+         ml_floor=8.0, rank="stable", dip="vol90"),
+    dict(key="fixed8_vol90_fdcap", group="双AI收敛假说", label="量能假说 · 底座 + <2.5万亿时首阴限个股占比<0.10%",
+         ml_floor=8.0, rank="stable", dip="vol90_fdcap010"),
 )
 ARM_MAP = {a["key"]: a for a in ARMS}
 
@@ -75,7 +79,7 @@ def register(engine) -> dict[str, Any]:
 
     days = pair.calendar(engine)
     book = read(engine)
-    if book is None:
+    if book is None or (not book.get("days") and book.get("version") != VERSION):
         book = dict(
             version=VERSION,
             strategy_version=plan.VERIFIED_STRATEGY_VERSION,
@@ -100,7 +104,7 @@ def register(engine) -> dict[str, Any]:
         interval_minutes=30,
         cron_time="",
         enabled=1,
-        description="盘后使用同一份严格时点特征与09:30/09:31行情，纯模拟并行跟踪8组主线与首阴变体。不触发实盘。",
+        description=f"盘后使用同一份严格时点特征与09:30/09:31行情，纯模拟并行跟踪{len(ARMS)}组主线与首阴变体。不触发实盘。",
     )
     upsert_scheduler_task(
         engine,
@@ -364,10 +368,32 @@ def build_signal_candidates(engine, signal: str, day: str, sell_date: str) -> tu
     return baskets, env
 
 
-def _dip_env_allowed(dip_mode: str, env: dict[str, Any], breadth: float) -> tuple[bool, str]:
+def _dip_env_allowed(
+    dip_mode: str,
+    env: dict[str, Any],
+    breadth: float,
+    item: dict[str, Any] | None = None,
+) -> tuple[bool, str]:
     if dip_mode == "off":
         return False, "对照组已关闭首阴模式"
     if dip_mode == "base":
+        return True, ""
+    if dip_mode == "vol90":
+        if env["amt_vs_20d_pct"] < -10.0:
+            return False, f"首阴缩量停：全市场缩量{env['amt_vs_20d_pct']:+.1f}%<-10%"
+        return True, ""
+    if dip_mode == "vol90_fdcap010":
+        if env["amt_vs_20d_pct"] < -10.0:
+            return False, f"首阴缩量停：全市场缩量{env['amt_vs_20d_pct']:+.1f}%<-10%"
+        mkt_yi = float(env.get("amount_yi") or 0.0)
+        if 0 < mkt_yi < 25000.0 and item is not None:
+            stock_yi = item.get("amount_yi")
+            if stock_yi is None and item.get("amount") is not None:
+                stock_yi = float(item["amount"]) / 1e8
+            if stock_yi is not None and isfinite(float(stock_yi)) and float(stock_yi) > 0:
+                ratio_pct = float(stock_yi) / mkt_yi * 100.0
+                if ratio_pct >= 0.10:
+                    return False, f"首阴量能假说拦回：市场{mkt_yi / 10000.0:.2f}万亿<2.5万亿且个股占比{ratio_pct:.3f}%≥0.10%"
         return True, ""
     if dip_mode == "vol_ma20_open":
         reasons: list[str] = []
@@ -415,7 +441,7 @@ def settle_arm(
         bar = bars[code]
         pick = picks[code] = dict(code=code, name=item["stock_name"], strategy=sk, gap_pct=None, action="不买入")
         if sk == "first_dip":
-            ok_dip, dip_reason = _dip_env_allowed(dip_mode, env, breadth)
+            ok_dip, dip_reason = _dip_env_allowed(dip_mode, env, breadth, item=item)
             if not ok_dip:
                 pick["reason"] = dip_reason
                 continue
@@ -619,7 +645,7 @@ def advance(engine, now: datetime) -> dict[str, Any]:
 
 def snapshot(book: dict[str, Any] | None, requested: str | None = None, now: datetime | None = None) -> dict[str, Any]:
     if not book:
-        return dict(status="BLOCKED", arms=[dict(a) for a in ARMS], history=[], message="2027 前瞻矩阵尚未登记")
+        return dict(status="BLOCKED", arm_specs=[dict(a) for a in ARMS], history=[], message="2027 前瞻矩阵尚未登记")
     arm_meta = book.get("arms") or [dict(a) for a in ARMS]
     history = [
         dict(
@@ -651,10 +677,10 @@ def snapshot(book: dict[str, Any] | None, requested: str | None = None, now: dat
         day_rec["arm_results"] = day_rec.pop("arms", {})
         res.update(day_rec)
     elif waiting and target == waiting:
-        res.update(book.get("pending") or dict(status="BLOCKED", message="等待收盘行情与 16:15 调度核对，8组同步结算。"))
+        res.update(book.get("pending") or dict(status="BLOCKED", message=f"等待收盘行情与 16:15 调度核对，{len(arm_meta)}组同步结算。"))
     else:
         res.update(
             status="NOT_STARTED",
-            message=f"2027 前瞻矩阵已登记就绪（首日 {FIRST}，交易日 16:15 起每半小时自动按 09:30/09:31 真实行情同步结算 8 组模拟账）。",
+            message=f"2027 前瞻矩阵已登记就绪（首日 {FIRST}，交易日 16:15 起每半小时自动按 09:30/09:31 真实行情同步结算 {len(arm_meta)} 组模拟账）。",
         )
     return res
