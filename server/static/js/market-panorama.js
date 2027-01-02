@@ -602,9 +602,9 @@
                 '<div style="min-width:0;flex:1">' +
                 '  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
                 '    <strong style="font-size:14px">' + esc(s.name) + '</strong>' +
-                '    <span class="mp-badge">' + esc(s.streak_label || '') + '</span>' + hBadge +
+                '    <span class="mp-badge ' + esc(s.stage_tone || '') + '">' + esc(s.stage_label || s.streak_label || '') + '</span>' + hBadge +
                 '  </div>' +
-                '  <div style="font-size:11.5px;color:#64748b;margin-top:3px">红盘 ' + fmtNum(s.breadth_pct, 0) + '% · 成交 ' + fmtNum(s.amount_yi, 0) + '亿' + (ldPrev ? (' · 前排：' + ldPrev) : '') + '</div>' +
+                '  <div style="font-size:11.5px;color:#64748b;margin-top:3px">红盘 ' + fmtNum(s.breadth_pct, 0) + '% · 成交 ' + fmtNum(s.amount_yi, 0) + '亿' + (s.amount_share_pct != null ? ('（占' + fmtNum(s.amount_share_pct, 1) + '%）') : '') + (s.trajectory ? (' · 轨迹：' + esc(s.trajectory)) : '') + (ldPrev ? (' · 前排：' + ldPrev) : '') + '</div>' +
                 '</div>' +
                 '<div style="display:flex;align-items:center;gap:8px;flex-shrink:0">' +
                 '  <span class="' + toneCls(s.pct) + '" style="font-size:14.5px;font-weight:800">' + fmtSigned(s.pct) + '</span>' +

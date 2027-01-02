@@ -2464,3 +2464,29 @@ def market_panorama_ai_attribution(
     from server.engine.market_panorama import generate_panorama_ai_attribution
 
     return generate_panorama_ai_attribution(get_engine(), requested_date=requested, force=force)
+
+
+@router.get("/market/follow-desk")
+def market_follow_desk(
+    requested: str | None = Query(default=None, alias="date"),
+    sector: str | None = Query(default=None, max_length=60),
+    force: bool = Query(default=False),
+) -> dict:
+    from server.engine.follow_market import build_follow_market_desk
+
+    return build_follow_market_desk(get_engine(), requested_date=requested, sector_name=sector, _force=force)
+
+
+@router.get("/market/follow-sector-buckets")
+def market_follow_sector_buckets(
+    name: str = Query(..., min_length=1, max_length=80),
+    code: str = Query(default="", max_length=60),
+    stage: str = Query(default="", max_length=40),
+    requested: str | None = Query(default=None, alias="date"),
+    limit: int = Query(default=24, ge=1, le=50),
+) -> dict:
+    from server.engine.follow_market import build_mainline_three_buckets
+
+    return build_mainline_three_buckets(
+        get_engine(), sector_name=name, sector_code=code, sector_stage=stage, trade_date=requested, limit=limit
+    )

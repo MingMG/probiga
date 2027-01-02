@@ -544,99 +544,10 @@ def _build_sectors_and_streaks(
     latest_sector_json: Mapping[str, Any],
     holdings_by_ind: Mapping[str, list[str]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Build Top 3 leading mainline industries (+ consecutive strong days) and Top 2 lagging."""
-    raw_items = [x for x in (latest_sector_json.get("items") or []) if isinstance(x, dict)]
-    if not raw_items:
-        return [], [], {}
+    """Delegate SW1 5-stage classification, 3-day rank trajectory, and turnover share to follow_market."""
+    from server.engine.follow_market import classify_sector_five_stages
 
-    # Compute consecutive strong days (ranked in Top 6 over previous trading days)
-    prev_top_sets: list[set[str]] = []
-    try:
-        prev_days = conn.execute(
-            text(
-                "SELECT trade_date, MAX(session_minute) AS max_m "
-                "FROM sm_intraday_alert_observation WHERE trade_date < :d "
-                "GROUP BY trade_date ORDER BY trade_date DESC LIMIT 4"
-            ),
-            {"d": target_date},
-        ).fetchall()
-        for pd, pm in prev_days:
-            s_raw = conn.execute(
-                text(
-                    "SELECT sector_json FROM sm_intraday_alert_observation "
-                    "WHERE trade_date = :d AND session_minute = :m ORDER BY observed_at DESC LIMIT 1"
-                ),
-                {"d": pd, "m": pm},
-            ).scalar()
-            s_doc = _parse_json(s_raw)
-            s_its = [x for x in (s_doc.get("items") or []) if isinstance(x, dict)]
-            s_its.sort(key=lambda x: -(_sf(x.get("equal_weight_return_pct"), -99.0) or -99.0))
-            prev_top_sets.append({str(x.get("industry_name") or x.get("name") or "") for x in s_its[:6]})
-    except Exception:
-        pass
-
-    def _streak_days(ind_name: str, is_top_today: bool) -> int:
-        if not is_top_today:
-            return 0
-        streak = 1
-        for pset in prev_top_sets:
-            if ind_name in pset:
-                streak += 1
-            else:
-                break
-        return streak
-
-    normalized: list[dict[str, Any]] = []
-    for x in raw_items:
-        nm = str(x.get("industry_name") or x.get("name") or "").strip()
-        if not nm:
-            continue
-        code = str(x.get("industry_code") or x.get("code") or f"SW1{nm}").strip()
-        pct = round(_sf(x.get("equal_weight_return_pct"), 0.0) or 0.0, 2)
-        br = round(_sf(x.get("positive_breadth_pct"), 0.0) or 0.0, 1)
-        amt_yi = round((_sf(x.get("amount"), 0.0) or 0.0) / 1e8, 1)
-        delta_yi = round((_sf(x.get("amount_delta"), 0.0) or 0.0) / 1e8, 1)
-        hits = list(holdings_by_ind.get(nm) or [])
-        normalized.append({
-            "kind": "industry",
-            "code": code,
-            "name": nm,
-            "pct": pct,
-            "breadth_pct": br,
-            "amount_yi": amt_yi,
-            "amount_delta_yi": delta_yi,
-            "member_count": int(x.get("member_count") or 0),
-            "holding_hits": hits,
-            "leaders_preview": [
-                {
-                    "stock_code": str(ld.get("stock_code") or "").zfill(6),
-                    "stock_name": str(ld.get("short_name") or ""),
-                    "change_pct": round(_sf(ld.get("change_pct"), 0.0) or 0.0, 2),
-                }
-                for ld in (x.get("leaders") or [])[:3]
-                if isinstance(ld, dict)
-            ],
-        })
-
-    by_ret = sorted(normalized, key=lambda s: (-s["pct"], -s["amount_yi"]))
-    top6_names = {s["name"] for s in by_ret[:6]}
-    sec_map: dict[str, dict[str, Any]] = {}
-    for s in normalized:
-        sd = _streak_days(s["name"], s["name"] in top6_names)
-        s["streak_days"] = sd
-        if sd >= 2:
-            s["streak_label"] = f"🔥 连续第 {sd} 天领涨"
-        elif s["name"] in top6_names:
-            s["streak_label"] = "✨ 今日首日走强"
-        elif s["pct"] < 0:
-            s["streak_label"] = "❄️ 资金偏弱流出"
-        else:
-            s["streak_label"] = "震荡跟随"
-        sec_map[s["name"]] = s
-
-    leading = by_ret[:4]
-    lagging = sorted(normalized, key=lambda s: (s["pct"], s["breadth_pct"]))[:3]
-    return leading, lagging, sec_map
+    return classify_sector_five_stages(conn, target_date, latest_sector_json, holdings_by_ind)
 
 
 def _extract_flash_title(title: Any, content: Any) -> str:
@@ -1108,6 +1019,17 @@ def build_market_panorama(engine: Engine, requested_date: str | None = None, *, 
         "ten_day": ten_day,
         "leading_sectors": leading_sectors,
         "lagging_sectors": lagging_sectors,
+        "sector_stages_map": {
+            nm: {
+                "stage_code": s.get("stage_code"),
+                "stage_label": s.get("stage_label"),
+                "pct": s.get("pct"),
+                "weak_days": s.get("weak_days", 0),
+                "rank": s.get("rank"),
+                "trajectory": s.get("trajectory", ""),
+            }
+            for nm, s in sec_map.items()
+        },
         "news_catalysts": catalysts,
         "short_term_heat": short_term_heat,
         "holdings": list(holdings_by_code.values()),
