@@ -15,12 +15,14 @@
         { id: 'my-cockpit', label: '🎯 今日交易', badge: '默认', matchTabs: ['my-cockpit'] },
         { id: 'portfolio', label: '💼 我的持仓', badge: '实盘', matchTabs: ['portfolio'] },
         { id: 'workbench', label: '🌊 大盘与资金', badge: '盘面', matchTabs: ['workbench', 'intraday-flow'] },
-        { id: 'trading', label: '📊 复盘与验证', badge: '复盘', matchTabs: ['trading', 'planb-auction', 'strategy-center', 'frozen-forward'] }
+        { id: 'trading', label: '📊 复盘与验证', badge: '复盘', matchTabs: ['trading', 'planb-auction', 'strategy-center', 'frozen-forward'] },
+        { id: 'command-center', label: '🧭 全景指挥中心', badge: '总控', matchTabs: ['command-center'] }
     ];
     var MORE_WS_STORAGE_KEY = 'probiga_ui_more_ws_open_v1';
     var PINNED_IDS = {
         'my-cockpit': true, portfolio: true, workbench: true, 'intraday-flow': true,
-        trading: true, 'planb-auction': true, 'strategy-center': true, 'frozen-forward': true
+        trading: true, 'planb-auction': true, 'strategy-center': true, 'frozen-forward': true,
+        'command-center': true
     };
     var FOREGROUND_SUBTAB_GROUPS = {
         workbench: {
@@ -74,7 +76,7 @@
             ]
         }
     };
-    var HIDDEN_SUBTAB_IDS = { 'my-cockpit': true, portfolio: true };
+    var HIDDEN_SUBTAB_IDS = { 'my-cockpit': true, portfolio: true, 'command-center': true };
 
     var WORKSPACES = [
         {
@@ -362,7 +364,7 @@
                 '</button>' +
             '</div>' +
             '<div class="modern-rail-scroll">' +
-                '<div class="modern-rail-section-label">核心实战（4页直达）</div>' +
+                '<div class="modern-rail-section-label">核心实战（5页直达）</div>' +
                 '<div class="modern-pin-list">';
         PINNED_ITEMS.forEach(function (pin) {
             var isCurrent = Array.isArray(pin.matchTabs)
