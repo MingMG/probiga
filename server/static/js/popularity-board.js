@@ -180,6 +180,9 @@
         if (item.is_one_word_zt) tags += '<span class="pb-pod-tag pb-pod-tag-warn">一字板难买</span>';
         else if (item.zt_streak >= 2) tags += '<span class="pb-pod-tag pb-pod-tag-warn">' + item.zt_streak + '连板</span>';
         else if (item.is_zt) tags += '<span class="pb-pod-tag">涨停</span>';
+        if (item.regulatory_anomaly && item.regulatory_anomaly.has_risk) {
+            tags += '<span class="pb-pod-tag pb-pod-tag-warn" title="' + esc(item.regulatory_anomaly.reason || '') + '">' + esc(item.regulatory_anomaly.short_label || '异动红线') + '</span>';
+        }
 
         var dayMeta = '当日 ' + fmtPct(item.change_pct) + ' · 额 ' + fmtNum(item.amount_yi, '亿', 1);
         if (item.main_inflow_yi != null) dayMeta += ' · 主力 ' + (item.main_inflow_yi >= 0 ? '+' : '') + item.main_inflow_yi.toFixed(2) + '亿';
@@ -222,6 +225,9 @@
         else if (item.zt_streak >= 2) pills += '<span class="pb-mini-tag zt">' + item.zt_streak + '板</span>';
         else if (item.is_zt) pills += '<span class="pb-mini-tag zt">涨停</span>';
         if (!item.buyable_5w) pills += '<span class="pb-mini-tag kcb">688</span>';
+        if (item.regulatory_anomaly && item.regulatory_anomaly.has_risk) {
+            pills += '<span class="pb-mini-tag yz" title="' + esc(item.regulatory_anomaly.reason || '') + '">' + esc(item.regulatory_anomaly.short_label || '异动') + '</span>';
+        }
 
         var subInfo = esc(item.industry) + ' · 当日 ' + fmtPct(item.change_pct) + ' · 额 ' + fmtNum(item.amount_yi, '亿', 1);
         if (item.float_mv_yi != null) subInfo += ' · 市值 ' + Math.round(item.float_mv_yi) + '亿';
@@ -300,6 +306,9 @@
                   '</div>' +
                 '</div>' +
                 '<div class="pb-modal-bd">' +
+                  ((item.regulatory_anomaly && item.regulatory_anomaly.has_risk)
+                    ? '<div style="margin-bottom:10px;padding:8px 10px;border-radius:8px;background:#fef2f2;border:1px solid #fecaca;color:#991b1b;font-size:12px"><b>' + esc(item.regulatory_anomaly.label) + '：</b>' + esc(item.regulatory_anomaly.reason || '') + '</div>'
+                    : '') +
                   '<div class="pb-metric-grid">' +
                     '<div class="pb-metric"><div class="pb-metric-l">信号日收盘</div><div class="pb-metric-v">' + fmtNum(item.close, '', 2) + '</div></div>' +
                     '<div class="pb-metric"><div class="pb-metric-l">信号日涨幅</div><div class="pb-metric-v ' + pctClass(item.change_pct) + '">' + fmtPct(item.change_pct) + '</div></div>' +
@@ -362,9 +371,12 @@
         var stylePills = '<button type="button" class="pb-style-pill' + (state.style === 'all' ? ' active' : '') + '" data-pb-style="all">全部8大流派 (144)</button>' +
             (data.styles || []).map(function (st) {
                 var avgTxt = st.avg_next_pct != null ? (' <span class="' + pctClass(st.avg_next_pct) + '">' + fmtPct(st.avg_next_pct) + '</span>') : '';
-                return '<button type="button" class="pb-style-pill' + (state.style === st.id ? ' active' : '') + '" data-pb-style="' + esc(st.id) + '" title="' + esc(st.desc) + '">' +
+                var dlt = st.momentum_delta_pct;
+                var momTxt = (dlt != null && Math.abs(dlt) >= 0.25) ? (' <span style="font-size:10px;color:' + (dlt > 0 ? '#dc2626' : '#16a34a') + '">' + (dlt > 0 ? '↗' : '↘') + '</span>') : '';
+                var tip = (st.desc || '') + (st.avg_next_5d_pct != null ? (' | 近5日次日均 ' + fmtPct(st.avg_next_5d_pct) + ' vs 近10日 ' + fmtPct(st.avg_next_pct)) : '');
+                return '<button type="button" class="pb-style-pill' + (state.style === st.id ? ' active' : '') + '" data-pb-style="' + esc(st.id) + '" title="' + esc(tip) + '">' +
                     '<span class="pb-style-dot" style="background:' + esc(st.color) + '"></span>' +
-                    esc(st.short) + avgTxt + '</button>';
+                    esc(st.short) + avgTxt + momTxt + '</button>';
             }).join('');
 
         var podiumHtml = top3.length

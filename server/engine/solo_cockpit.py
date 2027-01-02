@@ -1544,6 +1544,21 @@ def _cached_cockpit(engine, requested_date, *, _force: bool, fast: bool = False)
         except Exception:
             pass
 
+    all_anom_targets = dragons + pullbacks + real_holdings_items
+    all_anom_codes = sorted({str(x["stock_code"]).zfill(6) for x in all_anom_targets if x.get("stock_code")})
+    if all_anom_codes:
+        try:
+            from server.engine.market_behavior_engine import batch_regulatory_anomaly_map
+
+            with engine.connect() as conn:
+                anom_map = batch_regulatory_anomaly_map(conn, all_anom_codes, td)
+            for x in all_anom_targets:
+                sc = str(x.get("stock_code") or "").zfill(6)
+                if sc in anom_map:
+                    x["regulatory_anomaly"] = anom_map[sc]
+        except Exception:
+            pass
+
     payload = {
         "status": "ok",
         "trade_date": td,

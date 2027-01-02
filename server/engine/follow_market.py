@@ -844,10 +844,14 @@ def build_mainline_three_buckets(
         except Exception:
             dn_map = {}
         try:
+            from server.engine.market_behavior_engine import batch_regulatory_anomaly_map
+
             with engine.connect() as conn:
                 lm_map = screen_landmines(conn, top_codes, td)
+                anom_map = batch_regulatory_anomaly_map(conn, top_codes, td)
         except Exception:
             lm_map = {}
+            anom_map = {}
         try:
             attach_capital_flow_breakdown(engine, top_stocks, trade_date=td)
         except Exception:
@@ -856,8 +860,13 @@ def build_mainline_three_buckets(
             sc = s["stock_code"]
             s["drive_nature"] = dn_map.get(sc)
             s["landmines"] = list(lm_map.get(sc) or [])
+            anom = anom_map.get(sc)
+            s["regulatory_anomaly"] = anom
             if s["landmines"]:
                 s["gate_label"] = "💣 公告排雷警示：" + "；".join(s["landmines"][:2])
+                s["gate_tone"] = "danger"
+            elif anom and anom.get("level") == "TRIGGERED" and not s["is_688"] and not s["is_st"] and not s["is_held"]:
+                s["gate_label"] = "🚨 " + str(anom.get("label") or "触发严重异动红线") + " · 严禁盲目追高"
                 s["gate_tone"] = "danger"
             s.pop("_score", None)
 
