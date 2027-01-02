@@ -739,6 +739,7 @@
             '<div class="sc-v2-kpi"><div class="sc-v2-kpi-lbl">硬止损位 (-5%)</div><div class="sc-v2-kpi-val" style="color:#dc2626">' + fmtNum(hardStop, dec) + '</div><div class="sc-v2-kpi-sub">' + (stopDist != null ? ('距止损 ' + (stopDist >= 0 ? '+' : '') + stopDist.toFixed(1) + '%') : '破线严禁补仓') + '</div></div>' +
             '<div class="sc-v2-kpi"><div class="sc-v2-kpi-lbl">5日线 / +7.5%卖一半位</div><div class="sc-v2-kpi-val">' + fmtNum(h.ma5, dec) + ' / ' + fmtNum(tpHalf, dec) + '</div><div class="sc-v2-kpi-sub">成本 ' + fmtNum(cost || null, dec) + ' · MA10 ' + fmtNum(h.ma10, dec) + '</div></div>' +
             '</div>' +
+            '<div data-sc-hold-cmd="' + esc(h.stock_code) + '"></div>' +
             '<div class="sc-v2-advice"><div class="sc-v2-row" style="align-items:center">' +
             '<div><b>👉 明确动作：</b>' + esc(h.action || '沿 5 日线跟踪，破 -5% 硬止损不扛单。') + '</div>' +
             '<div style="flex-shrink:0">' + fmtCapitalFlowBlock(h.capital_flow_breakdown, fastMode) + '</div>' +
@@ -1042,8 +1043,8 @@
         }
         oppHtml += '</section>';
 
-        // Place Holdings FIRST always (user manages current money before buying new tickets)
-        html += holdingsHtml + oppHtml;
+        // Place Holdings FIRST, followed immediately by V3 4-Gear Follow-Market Desk, then fixed S/A reference pool
+        html += holdingsHtml + '<div id="scFollowMarketMount"></div>' + oppHtml;
 
         // =========================================================================
         // 5. COMPACT 2-COL UTILITY ROW: INSTANT DIAGNOSIS + HOTSPOT RADAR
@@ -1128,6 +1129,17 @@
 
         html += '</div>';
         container.innerHTML = html;
+
+        // Mount V3 4-Gear Follow-Market Desk (5-Stage Sector Radar <-> 3-Bucket Picker + Holding Command overlay)
+        var fmMount = container.querySelector('#scFollowMarketMount');
+        if (fmMount && global.FollowMarketPanel && typeof global.FollowMarketPanel.mount === 'function') {
+            global.FollowMarketPanel.mount(fmMount, container, {
+                tradeDate: currentTradeDate,
+                isFullSlots: isFullSlots,
+                usedSlots: hSplit.usedSlots,
+                remainingCash: remainingCash
+            });
+        }
 
         // Restore preserved user diagnosis input/output across silent refreshes
         if (prevDiagVal) {
