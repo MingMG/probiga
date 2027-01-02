@@ -613,6 +613,12 @@ def invalidate_solo_cockpit_cache(engine=None) -> None:
     """Clear memory and DB solo-cockpit caches immediately after a real trade fill or statement import."""
     with _CACHE_LOCK:
         _CACHE.clear()
+    try:
+        from server.engine.follow_market import invalidate_follow_market_cache
+
+        invalidate_follow_market_cache()
+    except Exception:
+        pass
     if engine is not None:
         try:
             with engine.begin() as conn:
@@ -795,6 +801,15 @@ def _with_live_quotes(engine, payload: dict[str, Any], *, fast: bool = False) ->
             out["holdings_last_synced_at"] = str(last_sync)[:19] if last_sync else ""
         except Exception:
             out.setdefault("holdings_last_synced_at", "")
+        try:
+            from server.engine.follow_market import compute_compound_brake_state
+
+            out["compound_sizing"] = compute_compound_brake_state(
+                engine,
+                holdings_items=(out.get("holdings_guard") or {}).get("items"),
+            )
+        except Exception:
+            out.setdefault("compound_sizing", {})
         if not fast:
             try:
                 from server.engine.intraday_pulse import apply_live_quotes_to_radar, build_live_intraday_pulse

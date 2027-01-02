@@ -126,6 +126,87 @@ def test_evaluate_holding_command_empirically_calibrated_rule3():
     assert c6["command_code"] == "HARD_STOP"
 
 
+def _make_compound_db():
+    eng = create_engine("sqlite://")
+    with eng.begin() as conn:
+        conn.execute(text("""
+            CREATE TABLE st_strategy_center_config (
+                strategy_key TEXT PRIMARY KEY, enabled INTEGER, base_weight REAL,
+                config_json TEXT, version INTEGER, updated_by TEXT, updated_at TEXT
+            )
+        """))
+        conn.execute(text("""
+            CREATE TABLE st_portfolio_trans_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, stock_code TEXT, trans_type TEXT,
+                price REAL, shares INTEGER, source TEXT, trans_date TEXT, created_at TEXT
+            )
+        """))
+    return eng
+
+
+def test_compound_sizing_scales_with_equity_and_enforces_sm_brake():
+    eng = _make_compound_db()
+    # Legacy pre-epoch sell (from old 20w account) MUST be ignored!
+    with eng.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO st_portfolio_trans_log (stock_code, trans_type, price, shares, source, trans_date, created_at) "
+            "VALUES ('300115','sell',24.75,6500,'broker_import','2026-12-30','2026-12-30 15:47:02')"
+        ))
+    st0 = fm.compute_compound_brake_state(eng, holdings_items=[])
+    assert st0["current_equity"] == 50000.0
+    assert st0["brake_scale"] == 1.0 and st0["s_budget_yuan"] == 30000.0 and st0["a_budget_yuan"] == 10000.0
+
+    # 1. Realized winning trade (+20,000 gross) -> true compound scales equity to ~70k & S-budget to ~42k!
+    with eng.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO st_portfolio_trans_log (stock_code, trans_type, price, shares, source, trans_date, created_at) VALUES "
+            "('000938','buy',20.0,2000,'trade','2027-01-04','2027-01-04 09:31:00'),"
+            "('000938','sell',30.0,2000,'trade','2027-01-06','2027-01-06 10:00:00')"
+        ))
+    st1 = fm.compute_compound_brake_state(eng, holdings_items=[])
+    assert st1["current_equity"] > 69900.0
+    assert st1["brake_scale"] == 1.0 and st1["consec_losses"] == 0
+    assert st1["s_budget_yuan"] > 41900.0  # True compounding: 60% of ~70k!
+
+    # 2. First settled loss (split across 2 same-day tranches) MUST count as ONLY 1 loss -> 50% brake!
+    with eng.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO st_portfolio_trans_log (stock_code, trans_type, price, shares, source, trans_date, created_at) VALUES "
+            "('000977','buy',50.0,600,'trade','2027-01-07','2027-01-07 09:31:00'),"
+            "('000977','sell',48.0,300,'trade','2027-01-08','2027-01-08 09:45:00'),"
+            "('000977','sell',47.5,300,'trade','2027-01-08','2027-01-08 10:15:00')"
+        ))
+    st2 = fm.compute_compound_brake_state(eng, holdings_items=[])
+    assert st2["consec_losses"] == 1 and st2["brake_scale"] == 0.50 and st2["brake_level"] == 1
+    assert st2["s_budget_yuan"] == pytest.approx(st2["current_equity"] * 0.30, abs=1.0)
+
+    # 3. Second consecutive settled loss -> 25% brake (1/4)!
+    with eng.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO st_portfolio_trans_log (stock_code, trans_type, price, shares, source, trans_date, created_at) VALUES "
+            "('000066','buy',20.0,500,'trade','2027-01-11','2027-01-11 09:31:00'),"
+            "('000066','sell',19.0,500,'trade','2027-01-12','2027-01-12 09:45:00')"
+        ))
+    st3 = fm.compute_compound_brake_state(eng, holdings_items=[])
+    assert st3["consec_losses"] == 2 and st3["brake_scale"] == 0.25 and st3["brake_level"] == 2
+    assert st3["s_budget_yuan"] == pytest.approx(st3["current_equity"] * 0.15, abs=1.0)
+
+    # 4. Winning closed trade restores 100% full compounding immediately!
+    with eng.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO st_portfolio_trans_log (stock_code, trans_type, price, shares, source, trans_date, created_at) VALUES "
+            "('002396','buy',25.0,400,'trade','2027-01-13','2027-01-13 09:31:00'),"
+            "('002396','sell',27.0,400,'trade','2027-01-14','2027-01-14 10:00:00')"
+        ))
+    st4 = fm.compute_compound_brake_state(eng, holdings_items=[])
+    assert st4["consec_losses"] == 0 and st4["brake_scale"] == 1.0 and st4["brake_level"] == 0
+
+    # 5. User can calibrate capital and reset epoch via save_compound_account_config
+    fm.save_compound_account_config(eng, initial_capital=80000.0, reset_epoch_now=False, epoch_since="2027-01-15 00:00:00")
+    st5 = fm.compute_compound_brake_state(eng, holdings_items=[])
+    assert st5["initial_capital"] == 80000.0 and st5["current_equity"] == 80000.0 and st5["s_budget_yuan"] == 48000.0
+
+
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js unavailable")
 def test_follow_market_js_syntax_and_contracts():
     root = Path(__file__).resolve().parents[1]

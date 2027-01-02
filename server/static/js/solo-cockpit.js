@@ -196,7 +196,7 @@
         }
     }
 
-    function splitHoldings(rawItems) {
+    function splitHoldings(rawItems, compoundSizing) {
         var main = [], tiny = [];
         (rawItems || []).forEach(function (h) {
             if (!h || h.source === 'PAPER_V2') return;
@@ -219,6 +219,13 @@
             var mv = Number(h.market_value || 0);
             return acc + (mv > 0 ? mv : 0);
         }, 0);
+        var cs = compoundSizing || {};
+        var equity = (cs.current_equity != null && !isNaN(Number(cs.current_equity)))
+            ? Number(cs.current_equity)
+            : Math.max(ACCOUNT_BASE_YUAN, totalMv);
+        var availCash = (cs.available_cash != null && !isNaN(Number(cs.available_cash)))
+            ? Number(cs.available_cash)
+            : Math.max(0, ACCOUNT_BASE_YUAN - totalCost);
         return {
             main: main,
             tiny: tiny,
@@ -226,8 +233,68 @@
             isFull: main.length >= MAX_HOLDING_SLOTS,
             totalMarketValue: totalMv,
             totalCostBasis: totalCost,
-            remainingCash: Math.max(0, ACCOUNT_BASE_YUAN - totalCost)
+            currentEquity: equity,
+            remainingCash: Math.max(0, availCash)
         };
+    }
+
+    function openCompoundConfigModal(cs, onSaved) {
+        if (typeof document === 'undefined') return;
+        var old = document.getElementById('scCompoundCfgOverlay');
+        if (old) old.remove();
+        var curCap = (cs && cs.initial_capital) || ACCOUNT_BASE_YUAN;
+        var curEq = (cs && cs.current_equity) || curCap;
+        var wrap = document.createElement('div');
+        wrap.id = 'scCompoundCfgOverlay';
+        wrap.style.cssText = 'position:fixed;inset:0;z-index:1320;background:rgba(15,23,42,.52);display:flex;align-items:center;justify-content:center;padding:16px';
+        wrap.innerHTML =
+            '<div style="background:#fff;border-radius:14px;width:430px;max-width:96vw;padding:18px 20px;box-shadow:0 24px 60px rgba(15,23,42,.3);font-size:13px;color:#0f172a">' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">' +
+            '<h3 style="margin:0;font-size:15.5px">⚙️ 校准真复利基准本金 &amp; 连亏刹车</h3>' +
+            '<button type="button" id="scCcClose" class="sc-v2-btn" style="padding:3px 9px">✕</button>' +
+            '</div>' +
+            '<div style="font-size:12px;color:#475569;line-height:1.55;margin-bottom:11px">系统按 <b>基准本金 + 本期已平仓盈亏 + 持仓浮盈亏</b> 实时计算真复利净值（当前净值 <b>¥' + fmtNum(curEq, 0) + '</b>）；每次平仓亏损自动触发 SM_BRAKE（亏 1 笔减半仓、连亏 2 笔降 1/4，盈利 1 笔恢复 100% 复利）。</div>' +
+            '<form id="scCcForm" style="display:grid;gap:10px">' +
+            '<div><label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px">复利起步/校准本金（元）</label>' +
+            '<input id="scCcCap" type="number" step="100" min="1000" max="50000000" required value="' + esc(curCap) + '" style="width:100%;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px;font-variant-numeric:tabular-nums"></div>' +
+            '<label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer">' +
+            '<input id="scCcReset" type="checkbox"> 从此刻起重新起算盈亏与连亏刹车（增减资或重置账户时勾选）</label>' +
+            '<div id="scCcErr" style="display:none;color:#b91c1c;background:#fef2f2;padding:7px 9px;border-radius:8px;font-size:12px"></div>' +
+            '<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">' +
+            '<button type="button" id="scCcCancel" class="sc-v2-btn">取消</button>' +
+            '<button type="submit" id="scCcSubmit" class="sc-v2-btn sc-v2-btn-primary">✅ 保存并重算仓位</button>' +
+            '</div></form></div>';
+        document.body.appendChild(wrap);
+        var close = function () { wrap.remove(); };
+        wrap.addEventListener('click', function (ev) { if (ev.target === wrap) close(); });
+        wrap.querySelector('#scCcClose').addEventListener('click', close);
+        wrap.querySelector('#scCcCancel').addEventListener('click', close);
+        wrap.querySelector('#scCcForm').addEventListener('submit', function (ev) {
+            ev.preventDefault();
+            var capVal = parseFloat(wrap.querySelector('#scCcCap').value || '0');
+            var rst = !!wrap.querySelector('#scCcReset').checked;
+            var errEl = wrap.querySelector('#scCcErr');
+            var btn = wrap.querySelector('#scCcSubmit');
+            if (!isFinite(capVal) || capVal < 1000) {
+                errEl.style.display = 'block'; errEl.textContent = '本金至少 1,000 元'; return;
+            }
+            btn.disabled = true; btn.textContent = '保存中…';
+            fetch('/api/market/compound-account?initial_capital=' + encodeURIComponent(capVal) + '&reset_epoch_now=' + (rst ? 'true' : 'false'), { method: 'POST' })
+                .then(function (r) { return r.json(); })
+                .then(function (d) {
+                    if (d && d.status === 'ok') {
+                        close();
+                        showToast('✅ 真复利基准已更新为 ¥' + fmtNum(capVal, 0), 'ok');
+                        if (typeof onSaved === 'function') onSaved(d);
+                    } else {
+                        btn.disabled = false; btn.textContent = '✅ 保存并重算仓位';
+                        errEl.style.display = 'block'; errEl.textContent = (d && (d.detail || d.error)) || '保存失败';
+                    }
+                }).catch(function () {
+                    btn.disabled = false; btn.textContent = '✅ 保存并重算仓位';
+                    errEl.style.display = 'block'; errEl.textContent = '网络请求失败';
+                });
+        });
     }
 
     function isQuoteStale(data) {
@@ -293,10 +360,13 @@
                 '<button type="button" class="sc-v2-btn sc-v2-btn-sell" data-qt-shares="' + maxHeld + '">全部清仓 (' + maxHeld + '股)</button>' +
                 '</div>';
         } else if (!isSell) {
+            var csNow = (lastPayload && lastPayload.compound_sizing) || {};
+            var aYuan = Math.max(1000, Math.round(Number(csNow.a_budget_yuan || 10000)));
+            var sYuan = Math.max(2000, Math.round(Number(csNow.s_budget_yuan || 30000)));
             quickChipsHtml = '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">' +
-                (cfg.suggestedShares >= 100 ? '<button type="button" class="sc-v2-btn" data-qt-shares="' + cfg.suggestedShares + '">按策略建议 (' + cfg.suggestedShares + '股)</button>' : '') +
-                '<button type="button" class="sc-v2-btn" data-qt-yuan="10000">1万档 (20%)</button>' +
-                '<button type="button" class="sc-v2-btn" data-qt-yuan="30000">3万档 (60%)</button>' +
+                (cfg.suggestedShares >= 100 ? '<button type="button" class="sc-v2-btn" data-qt-shares="' + cfg.suggestedShares + '">按复利建议 (' + cfg.suggestedShares + '股)</button>' : '') +
+                '<button type="button" class="sc-v2-btn" data-qt-yuan="' + aYuan + '">A档 ¥' + fmtNum(aYuan, 0) + '</button>' +
+                '<button type="button" class="sc-v2-btn" data-qt-yuan="' + sYuan + '">S档 ¥' + fmtNum(sYuan, 0) + '</button>' +
                 '</div>';
         }
 
@@ -756,8 +826,13 @@
         var tierBadgeLbl = vp.tier_badge || x.tier_badge || (isA ? '⚡ A级小仓解痒' : '🔥 S级重拳出击');
         var dnC = x.drive_nature || null;
 
-        // Dynamic remaining-cash share calculation
-        var targetBudget = isA ? 10000 : Number(vp.budget_yuan || 30000);
+        // True compounding + SM_BRAKE dynamic share calculation
+        var cs = optsCtx.compoundSizing || {};
+        var brakeScale = cs.brake_scale != null ? Number(cs.brake_scale) : 1.0;
+        var brakeLevel = Number(cs.brake_level || 0);
+        var targetBudget = isA
+            ? (cs.a_budget_yuan != null ? Number(cs.a_budget_yuan) : 10000 * brakeScale)
+            : (cs.s_budget_yuan != null ? Number(cs.s_budget_yuan) : Number(vp.budget_yuan || 30000) * brakeScale);
         var usableBudget = Math.min(targetBudget, Math.max(0, Number(optsCtx.remainingCash || 0)));
         var refPx = limitPx > 0 ? limitPx : dPx;
         var dynShares = refPx > 0 ? Math.floor((usableBudget / refPx) / 100) * 100 : 0;
@@ -769,6 +844,8 @@
         var blockReason = '';
         if (isStandby) {
             blockReason = '已满 2/2 只：需先卖出旧仓并点「记卖出」腾出槽位后解锁';
+        } else if (brakeLevel >= 3 || brakeScale <= 0) {
+            blockReason = (cs.brake_label || '账户回撤触及 -12% 熔断') + '：暂停新开仓，先复盘止血或校准本金';
         } else if (optsCtx.staleQuote) {
             blockReason = '实时行情已超时(>60秒)：暂停开仓，等行情恢复绿灯';
         } else if (lt.code === 'RED') {
@@ -776,7 +853,7 @@
         } else if (optsCtx.marketRed) {
             blockReason = '总开关红灯禁开仓：今日不新开仓，守住现金等环境转暖';
         } else if (dynShares < 100) {
-            blockReason = '剩余可用现金不足 1 手（剩余约 ¥' + fmtNum(optsCtx.remainingCash, 0) + '）：需先卖出旧仓释放现金';
+            blockReason = '当前复利预算/可用现金不足 1 手（预算 ¥' + fmtNum(usableBudget, 0) + '）：需等刹车解除或先卖旧仓';
         }
 
         var itemCls = isStandby ? 'is-standby' : (isA ? 'is-a' : 'is-s');
@@ -816,7 +893,7 @@
             (blockReason ? '<div style="margin-top:8px;padding:6px 10px;border-radius:7px;background:#fef2f2;border:1px solid #fecaca;font-size:12px;color:#991b1b"><b>拦截原因：</b>' + esc(blockReason) + '</div>' : '') +
             '<div class="sc-v2-kpis">' +
             '<div class="sc-v2-kpi"><div class="sc-v2-kpi-lbl">现价 / 今日</div><div class="sc-v2-kpi-val">' + fmtNum(dPx, 2) + ' ' + fmtPct(dChg) + '</div><div class="sc-v2-kpi-sub">' + (x.quote_is_live ? ('实时 ' + String(x.live_snapshot_at || '').slice(11, 16)) : '选股日收盘') + ' · 额 ' + fmtNum(x.amount_yi, 1) + '亿</div></div>' +
-            '<div class="sc-v2-kpi"><div class="sc-v2-kpi-lbl">5万动态建议仓位</div><div class="sc-v2-kpi-val" style="color:' + (isA ? '#b45309' : '#b91c1c') + '">' + (dynShares >= 100 ? (dynShares + ' 股') : '需先腾出资金') + '</div><div class="sc-v2-kpi-sub">' + (isA ? '20%=1万·严禁补仓' : (esc(vp.weight_pct || 60) + '%=' + fmtNum(targetBudget / 10000, 1) + '万')) + (dynShares >= 100 ? (' · 约¥' + fmtNum(estCost, 0)) : '') + '</div></div>' +
+            '<div class="sc-v2-kpi"><div class="sc-v2-kpi-lbl">真复利动态建议仓位' + (brakeLevel > 0 ? ' (刹车中)' : '') + '</div><div class="sc-v2-kpi-val" style="color:' + (isA ? '#b45309' : '#b91c1c') + '">' + (dynShares >= 100 ? (dynShares + ' 股') : '需先腾出资金') + '</div><div class="sc-v2-kpi-sub">' + (isA ? ('A档 ' + fmtNum(cs.a_weight_pct || 20, 0) + '%≈¥' + fmtNum(targetBudget, 0)) : ('S档 ' + fmtNum(cs.s_weight_pct || 60, 0) + '%≈¥' + fmtNum(targetBudget, 0))) + (dynShares >= 100 ? (' · 约¥' + fmtNum(estCost, 0)) : '') + '</div></div>' +
             '<div class="sc-v2-kpi"><div class="sc-v2-kpi-lbl">买点限价 / 硬止损</div><div class="sc-v2-kpi-val">≤ ' + fmtNum(refPx, 2) + '</div><div class="sc-v2-kpi-sub">参考止损 <b style="color:#dc2626">' + fmtNum(refStopPx, 2) + '</b> (' + (isA ? '-4%' : '-5%') + ')</div></div>' +
             '<div class="sc-v2-kpi"><div class="sc-v2-kpi-lbl">主力资金（5档）</div><div class="sc-v2-kpi-val">' + fmtCapitalFlowBlock(x.capital_flow_breakdown, optsCtx.fastMode) + '</div></div>' +
             '</div>' +
@@ -855,7 +932,8 @@
         var fastMode = !!data.fast_mode;
         var stale = isQuoteStale(data);
 
-        var hSplit = splitHoldings(hg.items || []);
+        var cs = data.compound_sizing || {};
+        var hSplit = splitHoldings(hg.items || [], cs);
         var mainHoldings = hSplit.main;
         var tinyResidues = hSplit.tiny;
         var isFullSlots = hSplit.isFull;
@@ -927,8 +1005,10 @@
             '<div class="sc-v2-actions">' + freshPillHtml + '</div>' +
             '</div>' +
             '<div style="display:flex;flex-wrap:wrap;gap:12px;font-size:12px;margin-top:8px;opacity:.92">' +
+            '<span>真复利净值 <b>¥' + fmtNum(hSplit.currentEquity, 0) + '</b>' + (cs.total_return_pct != null ? (' (' + (Number(cs.total_return_pct) >= 0 ? '+' : '') + Number(cs.total_return_pct).toFixed(1) + '%)') : '') + '</span>' +
             '<span>槽位 <b>' + hSplit.usedSlots + '/' + MAX_HOLDING_SLOTS + ' 只</b></span>' +
-            '<span>剩余可用约 <b>¥' + fmtNum(remainingCash, 0) + '</b></span>' +
+            '<span>可用现金 <b>¥' + fmtNum(remainingCash, 0) + '</b></span>' +
+            '<span>连亏刹车 <b>' + esc(cs.brake_label || '🟢 正常真复利滚仓 (100%)') + '</b></span>' +
             '<span>开仓上限 <b>≤' + esc(isFullSlots ? 0 : effCapPct) + '%</b></span>' +
             (pm
                 ? ('<span>实时红盘 <b>' + fmtNum(pm.up_pct, 1) + '%</b></span><span>实时成交 <b>' + fmtNum(pm.live_amount_yi, 0) + '亿</b></span>')
@@ -960,10 +1040,11 @@
         var holdingsHtml = '<section id="scHoldingsSection" class="sc-v2-card" style="border-left:4px solid ' + ((hg.alert_count || 0) > 0 ? '#dc2626' : '#0f766e') + '">' +
             '<div class="sc-v2-row" style="margin-bottom:10px">' +
             '<div style="min-width:0">' +
-            '<h3 style="margin:0;font-size:16px">💼 我的实盘持仓（' + hSplit.usedSlots + '/' + MAX_HOLDING_SLOTS + ' 只 · 市值 ¥' + fmtNum(hSplit.totalMarketValue, 0) + ' · 可用现金约 ¥' + fmtNum(remainingCash, 0) + '）</h3>' +
-            '<div style="font-size:11.5px;color:#64748b;margin-top:3px">铁纪律：-5% 硬止损绝不补仓 · 赚 +7.5% 先卖一半提保本 · 余仓沿 5 日线拿主升 · ' + (syncTs ? ('上次同步 ' + esc(syncTs)) : '尚未录入东财成交') + '</div>' +
+            '<h3 style="margin:0;font-size:16px">💼 我的实盘持仓（' + hSplit.usedSlots + '/' + MAX_HOLDING_SLOTS + ' 只 · 复利净值 ¥' + fmtNum(hSplit.currentEquity, 0) + ' · 可用 ¥' + fmtNum(remainingCash, 0) + '）</h3>' +
+            '<div style="font-size:11.5px;color:#64748b;margin-top:3px">真复利+SM_BRAKE：' + esc(cs.brake_reason || '赚了自动滚大仓位，亏 1 笔减半、连亏 2 笔降 1/4，盈利恢复 100%') + ' · ' + (syncTs ? ('上次同步 ' + esc(syncTs)) : '尚未录入东财成交') + '</div>' +
             '</div>' +
             '<div class="sc-v2-actions">' +
+            '<button type="button" id="scCompoundCfgBtn" class="sc-v2-btn">⚙️ 校准复利本金</button>' +
             '<button type="button" id="scManualAddBtn" class="sc-v2-btn sc-v2-btn-primary">➕ 补录持仓</button>' +
             '<button type="button" id="scImportEmBtn" class="sc-v2-btn">📥 导入东财成交</button>' +
             '</div></div>';
@@ -1007,6 +1088,7 @@
 
         var cardCtx = {
             remainingCash: remainingCash,
+            compoundSizing: cs,
             staleQuote: stale,
             marketRed: marketRed,
             fastMode: fastMode,
@@ -1137,7 +1219,8 @@
                 tradeDate: currentTradeDate,
                 isFullSlots: isFullSlots,
                 usedSlots: hSplit.usedSlots,
-                remainingCash: remainingCash
+                remainingCash: remainingCash,
+                compoundSizing: cs
             });
         }
 
@@ -1207,6 +1290,14 @@
         if (manualAddBtn) {
             manualAddBtn.addEventListener('click', function () {
                 openQuickTradeModal({ side: 'buy', code: '', name: '', price: '', shares: 100 });
+            });
+        }
+        var compBtn = container.querySelector('#scCompoundCfgBtn');
+        if (compBtn) {
+            compBtn.addEventListener('click', function () {
+                openCompoundConfigModal(cs, function () {
+                    global.SoloCockpit.load(currentRequestedDate, container, opts);
+                });
             });
         }
         var impBtn = container.querySelector('#scImportEmBtn');
