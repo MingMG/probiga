@@ -9,13 +9,13 @@ import pandas as pd
 
 from server.common.research_execution_math import can_buy
 from server.engine import planb_auction, solo_risk_guard as paper, verified_strategy as plan
-from server.engine.causal_replay import ACCOUNT, _GRID, cash_dividend
+from server.engine.causal_replay import ACCOUNT, _GRID, cash_dividend, entry_quantity
 from server.engine.paper_research import _mainlines, _market
 from server.engine.replay_archive import archive_first_minute
 
 # The old, proposed and one-factor variants share one tape, an opening clock and the same cash rules.
 TRACKS = {
-    "main": ("old", "gemini", "no_ma5", "cap80", "no_cap", "cf5_5", "no_ratio",
+    "main": ("old", "gemini", "no_ma5", "cap80", "no_cap", "cf5_5", "no_ratio", "no_floor5",
              "no_positive5", "no_daily_flow", "no_ma20", "no_floor", "no_ceiling", "no_lead"),
     "ice": ("old", "no_ma5", "no_prev", "no_ma20", "no_daily_flow", "no_positive5"),
     "dip": ("old", "no_ma5", "no_volume", "no_loss_floor", "no_limits", "no_premium",
@@ -29,6 +29,17 @@ MIXES = {
     "mix.no_dip": ("main.old", "ice.old"),
     "mix.no_ma5": ("main.no_ma5", "ice.no_ma5", "dip.old"),
 }
+FLOW_CASES = ("old", "cf5_5", "no_ratio", "no_floor5")
+GATES = ("amount15", "amount20", "expanding", "trend", "height", "breadth", "redopen", "recovery", "liquid_trend")
+DIP_CASES = [side + gate for gate in GATES for side in ("", "not_")]
+CASES.extend("dip." + gate for gate in DIP_CASES)
+for flow in FLOW_CASES:
+    tracks = ("main." + flow, "ice.old")
+    if flow != "old":
+        MIXES["mix." + flow] = tracks + ("dip.old",)
+        MIXES["mix." + flow + "_no_dip"] = tracks
+    for gate in DIP_CASES:
+        MIXES["mix." + flow + "_" + gate] = tracks + ("dip." + gate,)
 CASES.extend(MIXES)
 COSTS = (25, 50, 100)
 SPLIT = "2026-07-01"
@@ -62,12 +73,21 @@ def filter_rows(s, track, variant, active):
             & np.isfinite(s.ret10_prev) & s.ret10_prev.between(floor, cap)
             & np.isfinite(s.cf5_ratio) & np.isfinite(s.main_net_inflow)
             & ((variant == "no_daily_flow") | (s.main_net_inflow > 0))
-            & ((variant == "no_positive5") | (s.cf5 > 0)))
+            & ((variant in ("no_positive5", "no_floor5")) | (s.cf5 > 0)))
     if main:
         mask &= s.industry.isin(active)
-        if variant != "no_ratio":
+        if variant not in ("no_ratio", "no_floor5"):
             mask &= s.cf5_ratio >= (5 if variant == "cf5_5" else 8)
     return s.loc[mask]
+
+
+def market_gates(amount, prior_mean, above, height, up, opening):
+    # The first six and last conditions use yesterday's close. Auction breadth locks at 09:30.
+    return dict(amount15=amount >= 1.5e12, amount20=amount >= 2e12,
+                expanding=amount >= prior_mean, trend=above, height=height, breadth=up >= 50,
+                redopen=None if opening is None else opening >= 50,
+                recovery=None if opening is None else up < 50 and opening >= 50,
+                liquid_trend=amount >= 2e12 and above)
 
 
 class Universe:
@@ -84,6 +104,14 @@ class Universe:
             self.change = np.where(valid, (d["close"] / d["pre_close"] - 1) * 100, np.nan).round(2)
             self.ret10 = (d["close"][10:] / d["close"][:-10] - 1) * 100
         self.market_stats = _market(self.change, d["amount"], self.regular, self.ret10, 11, len(self.days))
+        # Include all traded Shanghai/Shenzhen A shares in turnover, even if not selectable.
+        self.turnover = np.sum(d["amount"], axis=1, where=valid)
+        self.index = np.asarray(market.sse_closes, dtype=float)
+        if len(self.index) != len(self.days) or not np.all(np.isfinite(self.index) & (self.index > 0)):
+            raise ValueError("incomplete index history")
+        band = np.where(self.main, .10, .20)
+        upper = np.floor(d["pre_close"] * (1 + band) * 100 + .5000001)
+        self.sealed = self.regular & ~d["unknown_name"] & (np.rint(d["close"] * 100) == upper)
 
     def snapshot(self, n):
         """For entry session n, features stop at n-1 and flow receipts at 08:30 on n."""
@@ -104,6 +132,15 @@ class Universe:
         published = [group for date, group in self.market.daily.industry_publications if date < signal]
         if n < 60:
             return None, info
+        amount = float(self.turnover[i])
+        mean = float(self.turnover[i-20:i].mean())
+        if not (0 < amount < np.inf and 0 < mean < np.inf):
+            raise ValueError("invalid market turnover")
+        close, ma20 = float(self.index[i]), float(self.index[n-20:n].mean())
+        leaders = self.names[self.sealed[n-5:n].all(axis=0)].tolist()
+        gates = market_gates(amount, mean, close > ma20, bool(leaders), float(self.market_stats[i, 1]), breadth)
+        info.update(turnover=amount, prior_turnover20=mean, sse=close, sse_ma20=ma20,
+                    five_boards=leaders, gates=gates)
         group = published[-1] if published else {}
         ok = (self.regular[i] & d["price_history"][n-21:n].all(axis=0)
               & self.chain[n-21:i].all(axis=0))
@@ -206,6 +243,9 @@ class Universe:
                     break
             if chosen:
                 selected[case] = chosen
+        for gate, passed in info["gates"].items():
+            if passed is not None and "dip.old" in selected:
+                selected["dip." + ("" if passed else "not_") + gate] = selected["dip.old"]
         # One shared account under the production data gate. Do not invent overnight signals.
         if info["flow_ready"]:
             for mix, tracks in MIXES.items():
@@ -289,7 +329,7 @@ class MissingPosition(ValueError):
     pass
 
 
-def settle(state, case, info, candidates, opening, bars, account):
+def settle(state, case, info, candidates, opening, bars, account, *, independent=False):
     day = info["entry"]
     record = dict(orders=[], rejected={}, sold=[], candidates=[r["stock_code"] for r in candidates])
     held = state["open_positions"]
@@ -320,6 +360,12 @@ def settle(state, case, info, candidates, opening, bars, account):
     frozen = paper._freeze_paper_buys(state, pool, {}, cap, day + " 09:30:00", account=account)
     for order in frozen:
         code = order["stock_code"]
+        if independent:
+            # No competing slots. Pre-size once at the plan limit under the highest fee stress.
+            order["shares"] = entry_quantity(code, day, order["limit_price"], order["budget_yuan"], costs(100))
+            if not order["shares"]:
+                record["rejected"][code] = "LOT_AT_LIMIT"
+                continue
         if not bars[code] or bars[code]["suspended"]:
             raise MissingPosition(f"{day} {code} missing frozen-order tape")
         partial = bars[code].get("first_only")
@@ -380,6 +426,57 @@ def settle(state, case, info, candidates, opening, bars, account):
     return record
 
 
+def fixed_returns(p):
+    """Reprice an unchanged, fully settled trade under each fee schedule."""
+    from server.common.research_execution_math import _execution_fee
+    def net(bps):
+        def cash(qty, price, sell):
+            gross = round(qty * price, 2)
+            fee = round(_execution_fee(gross, account=costs(bps), sell=sell), 2)
+            return round(gross - fee if sell else gross + fee, 2)
+        paid = cash(p["initial_shares"], p["entry_price"], False)
+        proceeds = cash(p["exit_shares"], p["exit_price"], True) + p.get("net_dividends", 0)
+        if p.get("partial_exit_at"):
+            proceeds += cash(p["initial_shares"] - p["exit_shares"], p["partial_exit_price"], True)
+        if bps == 100 and abs(proceeds - paid - p["pnl_yuan"]) > .011:
+            raise ValueError("independent signal settlement mismatch")
+        return round(100 * (proceeds / paid - 1), 6)
+    return {str(bps): net(bps) for bps in COSTS}
+
+
+def independent_signals(active, picks, info, opening, bars):
+    """A separate fresh wallet for every unique plan. Membership is frozen before fills."""
+    day = info["entry"]
+    new, done = {}, []
+    for case in ["main." + flow for flow in FLOW_CASES] + ["dip.old"]:
+        for item in picks.get(case, []):
+            code = item["stock_code"]
+            key = day + "." + case.split(".")[0] + "." + code
+            if key not in new:
+                new[key] = item
+                active[key] = dict(entry=day, code=code, cases=[], cf5_ratio=item.get("cf5_ratio"),
+                                   state=planb_auction.initial())
+            active[key]["cases"].append(case)
+    for key, signal in list(active.items()):
+        code, state = signal["code"], signal["state"]
+        try:
+            row = settle(state, signal["cases"][0], info, [new[key]] if key in new else [],
+                         opening, bars, costs(100), independent=True)
+        except MissingPosition as exc:
+            signal.update(status="BLOCKED", reason=str(exc))
+        else:
+            if row["sold"]:
+                sale, = row["sold"]
+                signal.update(status="CLOSED", trade=sale, returns=fixed_returns(sale))
+            elif state["open_positions"]:
+                continue
+            else:
+                signal.update(status="REJECTED", reason=row["rejected"][code])
+        del signal["state"]
+        done.append(active.pop(key))
+    return done
+
+
 def summarize(log, key):
     items = [(day, v["books"][key]) for day, v in log.items()]
     if not items or items[-1][1].get("error"):
@@ -432,6 +529,7 @@ def run(market, request):
                  if config[0] in ("dip.old", "dip.no_volume", "dip.no_premium")}
     schedules.update(quarterly)
     states = {key: planb_auction.initial() for key in schedules}
+    singles = {}
     log = {}
     supplements = market.hashes.get("planb-dividends.json")
     def quarter(day):
@@ -444,6 +542,7 @@ def run(market, request):
                 or restored.get("supplements") != supplements):
             raise ValueError("incompatible Plan B checkpoint")
         states = restored["states"]
+        singles = restored["singles"]
         for _, day in dates[:restored["count"]]:
             log[day] = json.loads((folder / ("book-" + day + ".json")).read_bytes())
     for j, (n, day) in enumerate(dates):
@@ -455,6 +554,7 @@ def run(market, request):
         picks, info = universe.select(n)
         codes = {r["stock_code"] for rows in picks.values() for r in rows}
         codes.update(p["stock_code"] for state in states.values() for p in state.get("open_positions", ()))
+        codes.update(signal["code"] for signal in singles.values())
         if codes:
             market.prepare(day, sorted(codes))
         opening = {c: universe.opening(c, n) for c in sorted(codes)}
@@ -471,9 +571,10 @@ def run(market, request):
                 books[key] = settle(state, case, info, picks.get(case, []), opening, bars, account)
             except MissingPosition as exc:
                 states[key] = books[key] = dict(error=str(exc))
-        log[day] = dict(info=info, books=books)
+        signals = independent_signals(singles, picks, info, opening, bars)
+        log[day] = dict(info=info, books=books, signals=signals)
         save(folder / ("book-" + day + ".json"), log[day])
-        save(checkpoint, dict(request=request, count=j+1, states=states, supplements=supplements))
+        save(checkpoint, dict(request=request, count=j+1, states=states, singles=singles, supplements=supplements))
     market.progress("Plan B audit", len(log), len(dates))
     if list(log) != [d for _, d in dates] or not log:
         raise ValueError("incomplete Plan B date coverage")
@@ -491,6 +592,8 @@ def run(market, request):
                   source_hash=_hash((folder / "sources.json").read_bytes()),
                   books={day: _hash((folder / ("book-" + day + ".json")).read_bytes()) for day in log},
                   summary=summary, costs={str(bps): costs(bps) for bps in COSTS}, split=SPLIT,
+                  independent_signals=[s for row in log.values() for s in row["signals"]]
+                      + [dict(s, status="OPEN") for s in singles.values()],
                   quarters=windows, independent_holdout=False,
                   scope="isolated and shared tracks, archived prices, published industries, timed flows")
     save(folder / "replay.json", report)

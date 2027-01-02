@@ -26,6 +26,14 @@ def test_independent_factors_do_not_drop_the_lower_bound_or_missing_values():
     assert ids("cf5_5") == [1, 6]
     prod = study.plan._filter(rows, 0, 6.5, 2e8, inds={"A"}, ret10_hi=12, min_cf5_ratio=8)
     assert prod.index.tolist() == ids("old")
+    rows.loc[0, ["ret10_prev", "cf5", "cf5_ratio"]] = [0., -10., -1.]
+    rows.loc[1, ["cf5", "cf5_ratio"]] = [5., 5.]
+    rows.loc[6, ["cf5", "cf5_ratio"]] = [1., 1.]
+    assert ids("old") == [] and ids("cf5_5") == [1]
+    assert ids("no_ratio") == [1, 6]
+    assert ids("no_floor5") == [0, 1, 6]
+    rows.loc[0, "cf5_ratio"] = np.nan
+    assert ids("no_floor5") == [1, 6]
 
 
 def item(code="600001", track="domestic_mainline"):
@@ -45,6 +53,40 @@ def test_independent_breadth_bounds():
     assert isinstance(study.confirm("mix.gemini", item(track="first_dip"), bar(), 49), dict)
     assert study.confirm("main.no_floor", item(), bar(), 86) == "BREADTH"
     assert study.confirm("main.no_ceiling", item(), bar(), 49) == "BREADTH"
+
+
+def test_gate_clock_and_no_inversion_on_missing_auction():
+    gates = study.market_gates(2e12, 2e12, True, True, 49, 50)
+    assert tuple(gates) == study.GATES and not gates["breadth"]
+    assert all(v for k, v in gates.items() if k != "breadth")
+    missing = study.market_gates(1.5e12, 2e12, False, False, 52, None)
+    assert missing["redopen"] is None and missing["recovery"] is None
+    assert missing["amount15"] and not missing["amount20"]
+    assert len(study.CASES) == len(set(study.CASES))
+
+
+def test_independent_signals_deduplicate_and_reprice_without_changing_lots():
+    live = {}
+    info = dict(signal="2026-03-01", entry="2026-03-02", breadth=60)
+    bars = {"600001": bar(10.01)}
+    selected = {"main.old": [item()], "main.no_ratio": [item()]}
+    assert not study.independent_signals(live, selected, info, bars, bars)
+    assert len(live) == 1
+    s, = live.values()
+    assert s["cases"] == ["main.old", "main.no_ratio"]
+    p, = s["state"]["open_positions"]
+    assert p["initial_shares"] == study.entry_quantity(
+        "600001", info["entry"], p["limit_price"], p["budget_yuan"], study.costs(100))
+    assert p["initial_shares"] < study.entry_quantity(
+        "600001", info["entry"], 10., p["budget_yuan"], study.costs(25))
+    info.update(signal="2026-03-02", entry="2026-03-03")
+    bars["600001"] = dict(bar(10.8), pre_close=10.01)
+    bars["600001"]["minutes"][2:] = [(t, 9.8, 100000) for t in study._GRID[2:]]
+    sale, = study.independent_signals(live, {}, info, bars, bars)
+    assert sale["status"] == "CLOSED" and sale["trade"]["partial_exit_at"].endswith("09:32:00")
+    assert sale["trade"]["exit_at"].endswith("09:34:00")
+    assert sale["returns"]["25"] > sale["returns"]["50"] > sale["returns"]["100"]
+    assert not live
     assert isinstance(study.confirm("main.no_floor", item(), bar(), 49), dict)
     assert isinstance(study.confirm("main.no_ceiling", item(), bar(), 85), dict)
 
@@ -104,12 +146,17 @@ def test_small_artificial_panel_save_resume_and_late_data(tmp_path):
     data["pre_close"][61, 0] = 10.9
     daily = Daily(data, days, codes)
     daily.industry_publications = [("2025-01-01", dict.fromkeys(codes, "A"))]
-    market = SimpleNamespace(folder=tmp_path, daily=daily, calendar=days, hashes={}, sources={},
+    market = SimpleNamespace(folder=tmp_path, daily=daily, calendar=days, sse_closes=[3000.] * len(days), hashes={}, sources={},
                              progress=lambda *a: None, prepare=lambda *a: None, get=lambda key: [])
     request = dict(start=days[60], source_start=days[60], end=days[-1])
     u = study.Universe(market)
     _, info = u.snapshot(61)
     assert not info["flow_ready"]
+    assert info["turnover"] == 1.8e9 and not info["gates"]["trend"]
+    assert not info["gates"]["height"]
+    market.sse_closes[61] = 9999.
+    data["amount"][61] = 1e12
+    assert study.Universe(market).snapshot(61)[1]["gates"] == info["gates"]
     data["available"][:] = [[int(d.replace("-", "")+"163000")] for d in days]
     _, info = u.snapshot(61)
     assert info["flow_ready"]
@@ -121,6 +168,7 @@ def test_small_artificial_panel_save_resume_and_late_data(tmp_path):
     assert not report["real_order_authority"]
     assert set(report["quarters"]) == {"2026Q1"}
     assert "mix.gemini:25" in report["summary"]
+    assert report["summary"]["mix.cf5_5_amount20:25"]["status"] == "COMPLETE"
     market.hashes["planb-dividends.json"] = "changed"
     with pytest.raises(ValueError, match="checkpoint"):
         study.run(market, request)
