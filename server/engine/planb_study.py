@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import Counter
+from itertools import product
 from math import isfinite
 
 import numpy as np
@@ -57,10 +58,29 @@ STOCK_BANDS = (5e8, 10e8, 20e8, 50e8, 100e8)
 BAND_BASES = [f"mix.{flow}_{gate}" for flow in ("old", "cf5_5", "fixed_8", "fixed_5", "fixed_0",
                                                "raw_5", "five_5", "today_5", "amount_5")
               for gate in ("vol90", "joint")] + ["mix.old", "mix.no_dip", "mix.fixed_5", "mix.fixed_5_no_dip"]
-SIZE_BASES = ("mix.old_vol90", "mix.old_joint", "mix.fixed_5_vol90", "mix.fixed_5_joint")
+CAPACITY_BASE = "mix.fixed_8_vol90"
+SIZE_BASES = ("mix.old_vol90", "mix.old_joint", "mix.fixed_5_vol90", "mix.fixed_5_joint", CAPACITY_BASE)
 CASES.extend(f"{base}_m{i}" for base in BAND_BASES for i in range(len(MARKET_BANDS) + 1))
 CASES.extend(f"{base}_s{i}" for base in SIZE_BASES for i in range(len(STOCK_BANDS) + 1))
 CASES.extend(base + suffix for base in SIZE_BASES for suffix in ("_small", "_large", "_share", "_fading"))
+# Thresholds in thousandths of a percent of market turnover. 100 means 0.1%.
+RELATIVE_CAPS = (25, 50, 75, 80, 90, 95, 100, 105, 110, 120, 125, 130, 135, 150, 175, 200, 250)
+ABSOLUTE_CAPS = (5, 10, 15, 20, 25, 30, 50)
+CAPACITY_RULES = {}
+for market, sector, relative, absolute in (
+    *product((0, 15), (0, 100), (0, *RELATIVE_CAPS), (0,)),
+    *product((0, 15), (0, 100), (0, 100), ABSOLUTE_CAPS),
+    *product((13, 20, 25), (0, 100), (0, 100), (0,)),
+    *product((0,), (90, 95, 105, 110, 120), (0, 100), (0,)),
+):
+    suffix = "".join(f"_{prefix}{value}" for prefix, value in
+                     zip(("turn", "sector", "rel", "amt"), (market, sector, relative, absolute)) if value)
+    if suffix:
+        CAPACITY_RULES[CAPACITY_BASE + suffix] = (market, sector, relative, absolute)
+CASES.extend(CAPACITY_RULES)
+ROBUSTNESS = ("", "_turn15", "_sector100", "_rel100", "_amt10", "_sector100_rel100", "_turn15_sector100_rel100")
+CASES.extend(f"{CAPACITY_BASE}{rule}_omit{month}" for rule in ROBUSTNESS for month in range(7, 13))
+CASES.extend(f"{CAPACITY_BASE}{rule}_only_{track}" for rule in ROBUSTNESS[1:] for track in STRATEGIES)
 COSTS = (25, 50, 100)
 SPLIT = "2026-07-01"
 
@@ -151,6 +171,32 @@ def capacity_cases(selected, info):
                 buckets.append("_share" if share >= 1 else "_fading")
             for suffix in buckets:
                 selected.setdefault(base + suffix, []).append(row)
+    basket = selected[CAPACITY_BASE]
+    if not basket:
+        return
+    for key, (market, sector, relative, absolute) in CAPACITY_RULES.items():
+        if total < market * 1e11:
+            continue
+        for row in basket:
+            share = info["sector_relative"].get(row["industry"])
+            if sector and (share is None or share < sector / 100):
+                continue
+            if relative and row["amount"] * 100000 >= total * relative:
+                continue
+            if absolute and row["amount"] >= absolute * 1e8:
+                continue
+            selected.setdefault(key, []).append(row)
+    # Skip new entries only. Carry positions through omitted months and keep the normal exit clock.
+    entry_month = int(info["entry"][5:7])
+    for rule in ROBUSTNESS:
+        key = CAPACITY_BASE + rule
+        kept = selected.get(key, [])
+        for month in range(7, 13):
+            if month != entry_month:
+                selected[f"{key}_omit{month}"] = kept
+        if rule:
+            for track, strategy in STRATEGIES.items():
+                selected[f"{key}_only_{track}"] = [r for r in basket if r["strategy_key"] != strategy or r in kept]
 
 
 def market_gates(amount, prior_mean, above, height, up, opening):
