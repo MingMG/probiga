@@ -71,8 +71,10 @@ def test_volume_vetoes_use_strict_below_and_distinct_windows():
 def test_capacity_filters_use_signal_liquidity_without_resorting_or_backfilling():
     rows = [dict(industry="A", amount=1.5e9), dict(industry="B", amount=5e8),
             dict(industry="其他", amount=10e9)]
+    for row, strategy in zip(rows, study.STRATEGIES.values()):
+        row["strategy_key"] = strategy
     selected = dict.fromkeys(study.BAND_BASES, rows)
-    study.capacity_cases(selected, dict(turnover=1.5e12, sector_relative={"A": 1., "B": .95}))
+    study.capacity_cases(selected, dict(entry="2026-07-01", turnover=1.5e12, sector_relative={"A": 1., "B": .95}))
     for base in study.SIZE_BASES:
         assert selected[base + "_m2"] == rows and base + "_m1" not in selected
         assert selected[base + "_s1"] == selected[base + "_small"] == selected[base + "_fading"] == [rows[1]]
@@ -80,6 +82,19 @@ def test_capacity_filters_use_signal_liquidity_without_resorting_or_backfilling(
         assert selected[base + "_s5"] == [rows[2]]
         assert selected[base + "_large"] == [rows[0], rows[2]]
     assert set(selected) <= set(study.CASES)
+    base = study.CAPACITY_BASE
+    assert selected[base + "_rel100"] == selected[base + "_small"] == [rows[1]]
+    assert selected[base + "_turn15_sector100"] == selected[base + "_share"] == [rows[0]]
+    assert base + "_turn15_sector100_rel100" not in selected
+    assert selected[base + "_rel105"] == rows[:2]
+    assert selected[base + "_sector95_rel100"] == [rows[1]]
+    assert selected[base + "_turn15_rel100_amt10"] == [rows[1]]
+    assert selected[base + "_rel100_only_main"] == rows[1:]
+    assert selected[base + "_turn15_sector100_rel100_only_ice"] == rows[::2]
+    assert base + "_turn20" not in selected and base + "_rel100_omit7" not in selected
+    assert selected[base + "_rel100_omit8"] == [rows[1]]
+    assert base + "_amt5" not in selected
+    assert selected[base] == rows
 
 
 def item(code="600001", track="domestic_mainline"):
