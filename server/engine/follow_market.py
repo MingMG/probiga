@@ -210,19 +210,20 @@ def classify_sector_five_stages(
         traj_parts.append(f"{short_td} #{rank}")
         trajectory = " → ".join(traj_parts)
 
-        # Check recent strong anchor (was Top 5 with real volume within last 2 days)
-        was_p1_hot = bool(prev1 and prev1["rank"] <= 5 and prev1["breadth_pct"] >= 70.0 and prev1["amount_share_pct"] >= 2.2)
-        was_p2_hot = bool(prev2 and prev2["rank"] <= 5 and prev2["breadth_pct"] >= 70.0 and prev2["amount_share_pct"] >= 2.2)
+        # Check recent strong offensive anchor (was Top 5 with real volume & >=+1.8% gain, not defensive safe-haven)
+        was_p1_hot = bool(prev1 and prev1["rank"] <= 5 and prev1["pct"] >= 1.8 and prev1["breadth_pct"] >= 70.0 and prev1["amount_share_pct"] >= 1.8)
+        was_p2_hot = bool(prev2 and prev2["rank"] <= 5 and prev2["pct"] >= 1.8 and prev2["breadth_pct"] >= 70.0 and prev2["amount_share_pct"] >= 1.8)
         had_washout_rebound = bool(was_p2_hot and prev1 and prev1["rank"] > 10 and rank <= 5)
+        is_thin_trap = bool(rank <= 5 and (share < 1.5 or (share < 2.0 and amt_yi < 180.0 and not had_washout_rebound and streak_days < 2)))
 
-        # Calibrated 5-Stage Classification (backed by 2025 IS / 2026 OOS backtest)
-        if pct >= 3.5 and br >= 85.0 and share >= 2.2:
+        # Calibrated 5-Stage Classification (backed by 2025 IS / 2026 OOS backtest + real 12/29-12/31 calibration)
+        if pct >= 3.5 and br >= 85.0 and not is_thin_trap:
             stage_code = "CONSENSUS_BURST"
             stage_label = "⚠️ 强一致高潮（惯性强·禁追高开）"
             stage_tone = "warn"
             advice = "全板块强一致爆发，次日惯性最强但易先分歧：有持仓锁仓看承接，空仓等低开/回踩抗跌核心再上，禁追 >+3% 高开。"
             actionable = True
-        elif rank <= 5 and br >= 70.0 and share >= 2.2:
+        elif rank <= 5 and pct >= 1.5 and br >= 70.0 and not is_thin_trap:
             if streak_days >= 2 or had_washout_rebound:
                 stage_code = "STRENGTHEN"
                 stage_label = f"🔥 持续加强（{'洗盘反包' if had_washout_rebound else f'连续第{streak_days}天'}）"
@@ -234,18 +235,18 @@ def classify_sector_five_stages(
                 stage_tone = "bull"
                 advice = "首日放量突围，放入重点主线池，观察次日早盘 09:26-09:45 承接确认后切入。"
             actionable = True
-        elif was_p1_hot and amt_yi >= (prev1["amount_yi"] * 0.72) and pct > -3.5:
-            stage_code = "DIVERGE_HOLD"
-            stage_label = "🔄 分歧抗跌（紫光买点窗）"
-            stage_tone = "bull"
-            advice = "昨日主线今日洗盘但成交未死！重点筛里面逆势翻红、站稳5日线的抗跌核心（真·紫光基因）。"
-            actionable = True
-        elif rank <= 5 and share < 2.2:
+        elif is_thin_trap:
             stage_code = "LOW_VOL_TRAP"
             stage_label = "⚠️ 缩量一日游（拦截）"
             stage_tone = "danger"
-            advice = f"虽排第 #{rank} 但成交仅占全市场 {share:.1f}%（<2.2%），历史回测次日易回落，防电风扇一日游。"
+            advice = f"虽排第 #{rank} 但成交仅占全市场 {share:.1f}%，历史回测次日易回落，防电风扇一日游。"
             actionable = False
+        elif was_p1_hot and br >= 12.0 and rank <= 26 and amt_yi >= (prev1["amount_yi"] * 0.72) and pct > -3.5:
+            stage_code = "DIVERGE_HOLD"
+            stage_label = "🔄 分歧抗跌（紫光买点窗）"
+            stage_tone = "bull"
+            advice = "昨日进攻主线今日洗盘但成交未死！重点筛里面逆势翻红、站稳5日线的抗跌核心（真·紫光基因）。"
+            actionable = True
         elif rank > 15 or br < 35.0 or pct < -0.5:
             stage_code = "EBB"
             stage_label = f"❄️ 退潮/抽血（连弱{weak_days}日）" if weak_days >= 2 else "❄️ 偏弱抽血"
@@ -273,12 +274,11 @@ def classify_sector_five_stages(
         })
         sec_map[nm] = s
 
-    # Active mainlines: prioritize actionable stages (DIVERGE_HOLD / CONSENSUS_BURST / STRENGTHEN / START), then top return
-    stage_order = {"DIVERGE_HOLD": 0, "STRENGTHEN": 1, "CONSENSUS_BURST": 2, "START": 3, "NEUTRAL": 4, "LOW_VOL_TRAP": 5, "EBB": 6}
+    # Active mainlines: prioritize today's leading offensive mainlines first (by rank), then DIVERGE_HOLD washout windows
+    stage_order = {"CONSENSUS_BURST": 0, "STRENGTHEN": 0, "START": 1, "DIVERGE_HOLD": 2, "NEUTRAL": 4, "LOW_VOL_TRAP": 5, "EBB": 6}
     active_cands = [s for s in normalized if s["actionable"]]
-    active_cands.sort(key=lambda s: (stage_order.get(s["stage_code"], 9), s["rank"]))
+    active_cands.sort(key=lambda s: (stage_order.get(s["stage_code"], 9), s["rank"], -s["amount_yi"]))
     if not active_cands:
-        # On pure ebb/chop days, still return top 2 non-trap sectors for visibility (marked non-actionable)
         active_cands = [s for s in normalized if s["stage_code"] != "LOW_VOL_TRAP"][:2]
     active_mainlines = active_cands[:4]
 
@@ -487,7 +487,7 @@ def build_mainline_three_buckets(
         elif sector_stage == "CONSENSUS_BURST":
             gate = "🟡 板块高潮 · 次日09:26-09:45低吸(-3.5%~+1.5%)不追高"
             gate_tone = "warning"
-        elif above_ma and amt_yi >= 8.0 and pb_pct < 3.0:
+        elif above_ma and chg >= 0.5 and amt_yi >= 8.0 and vol_ratio >= 1.1 and pb_pct < 3.0:
             gate = "✅ 形态达标 · 待次日09:26红开≥50%且开盘不追高>+2%"
             gate_tone = "safe"
         else:

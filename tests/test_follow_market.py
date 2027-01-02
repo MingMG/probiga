@@ -60,18 +60,25 @@ def test_five_stage_classifier_detects_diverge_hold_consensus_and_low_vol_trap()
         assert any(s["name"] == "煤炭" for s in ebb30)
         assert active30[0]["name"] == "计算机"
 
-        # On 12/31: 计算机 surges +6.08% & 97.7% breadth -> CONSENSUS_BURST with 3-day trajectory
+        # On 12/31: 计算机 surges +6.08% & 97.7% breadth -> CONSENSUS_BURST #1 selected FIRST;
+        # 银行 drops to dead last (breadth 0.0%) -> MUST be EBB (never DIVERGE_HOLD!);
+        # 国防军工 (2.14% share, 258B, washout rebound) -> STRENGTHEN (not LOW_VOL_TRAP!)
         s31_today = {
             "items": [
                 {"industry_code": "SW1计算机", "industry_name": "计算机", "equal_weight_return_pct": 6.08, "positive_breadth_pct": 97.7, "amount": 1.81e11},
                 {"industry_code": "SW1通信", "industry_name": "通信", "equal_weight_return_pct": 3.48, "positive_breadth_pct": 86.6, "amount": 7.6e10},
+                {"industry_code": "SW1国防军工", "industry_name": "国防军工", "equal_weight_return_pct": 3.02, "positive_breadth_pct": 97.5, "amount": 2.58e10},
                 {"industry_code": "SW1银行", "industry_name": "银行", "equal_weight_return_pct": -1.46, "positive_breadth_pct": 0.0, "amount": 4.0e10},
                 {"industry_code": "SW1地产", "industry_name": "地产", "equal_weight_return_pct": -0.80, "positive_breadth_pct": 20.0, "amount": 1.2e10},
             ]
         }
         active31, ebb31, map31 = fm.classify_sector_five_stages(conn, "2026-12-31", s31_today, {})
+        assert active31[0]["name"] == "计算机"
         assert map31["计算机"]["stage_code"] == "CONSENSUS_BURST"
         assert "12/29 #1" in map31["计算机"]["trajectory"] and "12/31 #1" in map31["计算机"]["trajectory"]
+        assert map31["银行"]["stage_code"] == "EBB"
+        assert any(s["name"] == "银行" for s in ebb31)
+        assert map31["国防军工"]["stage_code"] in ("START", "STRENGTHEN")
         assert map31["地产"]["weak_days"] >= 2
 
 
