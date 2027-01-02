@@ -2508,3 +2508,30 @@ def market_update_compound_account(
         return {"status": "ok", "config": cfg, "compound_sizing": st}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/market/popularity-board")
+def market_popularity_board(
+    requested: str | None = Query(default=None, alias="date"),
+    scope: str = Query(default="non688", pattern=r"^(all|non688|mainboard)$"),
+    contestants: str = Query(default="all", pattern=r"^(all|hot)$"),
+    style: str = Query(default="all", max_length=32),
+    exclude_yz: bool = Query(default=False),
+    limit: int = Query(default=30, ge=5, le=50),
+    force: bool = Query(default=False),
+) -> dict:
+    from server.engine.popularity_board import build_popularity_board
+
+    try:
+        return build_popularity_board(
+            get_engine(),
+            requested_date=requested,
+            scope=scope,
+            contestant_mode=contestants,
+            style_filter=style,
+            exclude_yz=exclude_yz,
+            limit=limit,
+            force=force,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

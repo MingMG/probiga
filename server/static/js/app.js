@@ -8138,6 +8138,11 @@
         'planb-auction': function (d, c) {
             return window.PlanBAuction.load(c, routeDecisionDateFromLocation(), fetchRawJsonWithTimeout, escHtml);
         },
+        'popularity-board': function (d, c) {
+            if (window.PopularityBoard && typeof window.PopularityBoard.load === 'function') {
+                return window.PopularityBoard.load(d, c, { status: setStatus });
+            }
+        },
         'frozen-forward': function (d, c) {
             return window.FrozenForward.load(c, routeDecisionDateFromLocation(), fetchRawJsonWithTimeout, escHtml);
         },
@@ -9752,6 +9757,7 @@
             {id:'strategy-today', icon:'📋', label:'票池',
                 aliases:['daily-pool','trading-v3-overview','trading-v3-candidates','recommended','jq-picks'],
                 aliasViews:{'trading-v3-overview':{tradingView:'overview', label:'今日策略'}, 'trading-v3-candidates':{tradingView:'candidates', label:'策略选股结果'}}},
+            {id:'popularity-board', icon:'🔥', label:'人气票排行榜'},
             {id:'screen', icon:'🎯', label:'自己选股'},
             {id:'strategy-center', icon:'🏆', label:'策略灵不灵',
                 aliases:['strategy-backtest','trading-v3-hypotheses','evolution-log'],

@@ -44,6 +44,7 @@
 
   <main class="content" id="contentArea" tabindex="-1">
     <div id="tab-my-cockpit" class="tab-content active"><div class="loading">正在加载今日交易台…</div></div>
+    <div id="tab-popularity-board" class="tab-content"><div class="loading">正在聚合 144 位模型选手共识排行榜…</div></div>
     <div id="tab-intraday-flow" class="tab-content"><div class="loading">正在读取盘中资金轮动…</div></div>
     <div id="tab-workbench" class="tab-content"><div class="loading">正在读取市场看板…</div></div>
     <div id="tab-market-overview" class="tab-content"><div class="loading">正在读取行情概览…</div></div>
@@ -238,6 +239,7 @@
 var API_BASE = '/api/hot-data';
 var PAGE_TITLES = {
   'my-cockpit':'🎯 我的实战交易台',
+  'popularity-board':'🔥 人气票排行榜',
   'intraday-flow':'🌊 盘中资金轮动',
   workbench:'A股大看板',
   'market-context':'市场环境',
@@ -304,12 +306,13 @@ var PAGE_TITLES = {
     <script src="/static/js/quant-strategy-workspace.js?v=4a35578884b1d48d"></script>
     <script src="/static/js/strategy-today.js?v=20261231-ledger"></script>
     <script src="/static/js/follow-market-panel.js?v=20270102-v2"></script>
+    <script src="/static/js/popularity-board.js?v=20270102-v1"></script>
     <script src="/static/js/solo-cockpit.js?v=20270102-v4"></script>
     <script src="/static/js/zhukuang-funnel.js?v=20261223b"></script>
     <script src="/static/js/planb-auction.js?v=1"></script>
     <script src="/static/js/frozen-forward.js?v=1"></script>
-    <script src="/static/js/ui-shell.js?v=20270102-v5"></script>
-    <script src="/static/js/app.js?v=20270102-v5"></script>
+    <script src="/static/js/ui-shell.js?v=20270102-v6"></script>
+    <script src="/static/js/app.js?v=20270102-v6"></script>
     <script src="/static/js/ai-float.js?v=20270102-v2"></script>
 </body>
 </html>
