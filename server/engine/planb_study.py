@@ -1,6 +1,7 @@
 """Paired historical Plan B experiments. Only the independent research queue runs this study."""
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import Counter
 from math import isfinite
 
@@ -15,7 +16,7 @@ from server.engine.replay_archive import archive_first_minute
 
 # The old, proposed and one-factor variants share one tape, an opening clock and the same cash rules.
 TRACKS = {
-    "main": ("old", "gemini", "no_ma5", "cap80", "no_cap", "cf5_5", "no_ratio", "no_floor5",
+    "main": ("old", "gemini", "no_ma5", "cap80", "no_cap", "cf5_5", "cf5_3", "no_ratio", "no_floor5",
              "no_positive5", "no_daily_flow", "no_ma20", "no_floor", "no_ceiling", "no_lead"),
     "ice": ("old", "no_ma5", "no_prev", "no_ma20", "no_daily_flow", "no_positive5"),
     "dip": ("old", "no_ma5", "no_volume", "no_loss_floor", "no_limits", "no_premium",
@@ -30,17 +31,36 @@ MIXES = {
     "mix.no_ma5": ("main.no_ma5", "ice.no_ma5", "dip.old"),
 }
 FLOW_CASES = ("old", "cf5_5", "no_ratio", "no_floor5")
+FLOORS = {"old": 8, "cf5_5": 5, "cf5_3": 3, "no_ratio": 0}
+RANKS = ("pool", "fixed", "raw", "five", "today", "amount")
+RANK_CASES = [f"{method}_{floor}" for method in RANKS for floor in FLOORS.values()]
+VOLUME_GATES = ("vol90", "joint", "full90", "fulljoint")
 GATES = ("amount15", "amount20", "expanding", "trend", "height", "breadth", "redopen", "recovery", "liquid_trend")
 DIP_CASES = [side + gate for gate in GATES for side in ("", "not_")]
-CASES.extend("dip." + gate for gate in DIP_CASES)
-for flow in FLOW_CASES:
+CASES.extend("dip." + gate for gate in (*DIP_CASES, *VOLUME_GATES))
+CASES.extend("main." + variant for variant in RANK_CASES)
+MAIN_CASES = (*FLOW_CASES, "cf5_3", *RANK_CASES)
+SIGNAL_CASES = ["main." + flow for flow in MAIN_CASES] + ["dip.old"]
+for flow in MAIN_CASES:
     tracks = ("main." + flow, "ice.old")
     if flow != "old":
         MIXES["mix." + flow] = tracks + ("dip.old",)
         MIXES["mix." + flow + "_no_dip"] = tracks
-    for gate in DIP_CASES:
+    gates = VOLUME_GATES if flow in FLOORS else VOLUME_GATES[:2]
+    if flow in FLOW_CASES:
+        gates = (*DIP_CASES, *gates)
+    for gate in gates:
         MIXES["mix." + flow + "_" + gate] = tracks + ("dip." + gate,)
 CASES.extend(MIXES)
+MARKET_BANDS = (1.3e12, 1.5e12, 2e12, 2.5e12)
+STOCK_BANDS = (5e8, 10e8, 20e8, 50e8, 100e8)
+BAND_BASES = [f"mix.{flow}_{gate}" for flow in ("old", "cf5_5", "fixed_8", "fixed_5", "fixed_0",
+                                               "raw_5", "five_5", "today_5", "amount_5")
+              for gate in ("vol90", "joint")] + ["mix.old", "mix.no_dip", "mix.fixed_5", "mix.fixed_5_no_dip"]
+SIZE_BASES = ("mix.old_vol90", "mix.old_joint", "mix.fixed_5_vol90", "mix.fixed_5_joint")
+CASES.extend(f"{base}_m{i}" for base in BAND_BASES for i in range(len(MARKET_BANDS) + 1))
+CASES.extend(f"{base}_s{i}" for base in SIZE_BASES for i in range(len(STOCK_BANDS) + 1))
+CASES.extend(base + suffix for base in SIZE_BASES for suffix in ("_small", "_large", "_share", "_fading"))
 COSTS = (25, 50, 100)
 SPLIT = "2026-07-01"
 
@@ -77,8 +97,60 @@ def filter_rows(s, track, variant, active):
     if main:
         mask &= s.industry.isin(active)
         if variant not in ("no_ratio", "no_floor5"):
-            mask &= s.cf5_ratio >= (5 if variant == "cf5_5" else 8)
+            mask &= s.cf5_ratio >= FLOORS.get(variant, 8)
     return s.loc[mask]
+
+
+def ranking_lists(rows):
+    """Start with positive five-day flows. Apply the floor before the industry and list caps."""
+    if rows.empty:
+        return {}
+    rows = rows.sort_index()  # Equal unrounded scores always break by ascending stock code.
+    five, today = rows.cf5_ratio, rows.main_net_inflow / rows.amount * 100
+
+    def blend(a, b):
+        # Combine ranks before normalization to preserve mathematical ties.
+        return (3 * a.rank() + 2 * b.rank()) * (20 / len(a))
+
+    fixed = dict(fixed=blend(five, today), raw=.6 * five + .4 * today,
+                 five=five, today=today, amount=rows.amount / 1e8)
+    records = {c: plan._record(c, r, STRATEGIES["main"], None) for c, r in rows.iterrows()}
+    lists = {}
+    for floor in FLOORS.values():
+        keep = five >= floor
+        if not keep.any():
+            continue
+        scores = dict(pool=blend(five[keep], today[keep]), **{k: v[keep] for k, v in fixed.items()})
+        for method, values in scores.items():
+            ranked = values.sort_values(ascending=False, kind="stable")
+            picks = [dict(records[c], score=round(float(v), 1)) for c, v in ranked.items()]
+            lists[f"main.{method}_{floor}"] = plan.cap_per_industry(picks, 12)
+    return lists
+
+
+def volume_gates(regular_ratio, full_ratio, ew_ratio):
+    """Pass unless turnover shrinks by over 10%, optionally requiring EW below MA20 as well."""
+    if not all(isfinite(x) and x > 0 for x in (regular_ratio, full_ratio, ew_ratio)):
+        raise ValueError("invalid volume or equal-weight benchmark")
+    return dict(vol90=regular_ratio >= .9, joint=regular_ratio >= .9 or ew_ratio >= 1,
+                full90=full_ratio >= .9, fulljoint=full_ratio >= .9 or ew_ratio >= 1)
+
+
+def capacity_cases(selected, info):
+    """Only restrict new entries, never reorder the shortlist or force out yesterday's positions."""
+    total = info["turnover"]
+    band = bisect_right(MARKET_BANDS, total)
+    for base in BAND_BASES:
+        selected[f"{base}_m{band}"] = selected[base]
+    for base in SIZE_BASES:
+        for row in selected[base]:
+            amount = row["amount"]
+            share = info["sector_relative"].get(row["industry"])
+            buckets = [f"_s{bisect_right(STOCK_BANDS, amount)}", "_small" if amount < .001 * total else "_large"]
+            if share is not None:
+                buckets.append("_share" if share >= 1 else "_fading")
+            for suffix in buckets:
+                selected.setdefault(base + suffix, []).append(row)
 
 
 def market_gates(amount, prior_mean, above, height, up, opening):
@@ -106,6 +178,7 @@ class Universe:
         self.market_stats = _market(self.change, d["amount"], self.regular, self.ret10, 11, len(self.days))
         # Include all traded Shanghai/Shenzhen A shares in turnover, even if not selectable.
         self.turnover = np.sum(d["amount"], axis=1, where=valid)
+        self.regular_turnover = np.sum(d["amount"], axis=1, where=self.regular & (d["amount"] > 0))
         self.index = np.asarray(market.sse_closes, dtype=float)
         if len(self.index) != len(self.days) or not np.all(np.isfinite(self.index) & (self.index > 0)):
             raise ValueError("incomplete index history")
@@ -139,7 +212,16 @@ class Universe:
         close, ma20 = float(self.index[i]), float(self.index[n-20:n].mean())
         leaders = self.names[self.sealed[n-5:n].all(axis=0)].tolist()
         gates = market_gates(amount, mean, close > ma20, bool(leaders), float(self.market_stats[i, 1]), breadth)
+        # Original study includes the signal day. The all-A sensitivity uses 20 preceding days.
+        regular20 = self.regular_turnover[n-20:n]
+        if not np.all(regular20 > 0) or not np.all(self.turnover[i-20:i] > 0):
+            raise ValueError("incomplete turnover window")
+        ew = np.cumprod(1 + self.market_stats[n-20:n, 0] / 100)
+        ew_ratio = float(ew[-1] / ew.mean())
+        regular_mean = float(regular20.mean())
+        gates.update(volume_gates(float(regular20[-1]) / regular_mean, amount / mean, ew_ratio))
         info.update(turnover=amount, prior_turnover20=mean, sse=close, sse_ma20=ma20,
+                    regular_turnover=float(regular20[-1]), regular_avg20=regular_mean, ew_to_ma20=ew_ratio,
                     five_boards=leaders, gates=gates)
         group = published[-1] if published else {}
         ok = (self.regular[i] & d["price_history"][n-21:n].all(axis=0)
@@ -207,6 +289,9 @@ class Universe:
                                                          for c, r in rows.iterrows()], 12)
                 else:
                     lists[case] = plan._ranked(rows, STRATEGIES[track], 12)
+                if case == "main.no_ratio":
+                    lists.update(ranking_lists(rows))
+                    info["rank_pool"] = rows[["cf5_ratio", "main_net_inflow", "amount", "industry"]].to_dict("index")
         codes = {p["stock_code"] for k, picks in lists.items() if not k.startswith("dip.") for p in picks}
         drive = {}
         if codes:
@@ -247,13 +332,28 @@ class Universe:
             if passed is not None and "dip.old" in selected:
                 selected["dip." + ("" if passed else "not_") + gate] = selected["dip.old"]
         # One shared account under the production data gate. Do not invent overnight signals.
+        info["instruments"] = {r["stock_code"]: dict(amount=r["amount"], industry=r["industry"])
+                               for rows in selected.values() for r in rows}
         if info["flow_ready"]:
+            # Use one published classification throughout the trailing window, including non-candidates.
+            group = next((g for date, g in reversed(self.market.daily.industry_publications)
+                          if date < info["signal"]), {})
+            sectors = {item["industry"] for item in info["instruments"].values()} - {"其他"}
+            info["sector_relative"] = {}
+            if sectors:
+                labels = np.array([group.get(c, "") for c in self.names])
+                amounts = np.where(self.d["price_history"][n-21:n], self.d["amount"][n-21:n], 0.)
+                for sector in sorted(sectors):
+                    shares = amounts[:, labels == sector].sum(axis=1) / self.turnover[n-21:n]
+                    if np.all(shares > 0):
+                        info["sector_relative"][sector] = float(shares[-1] / shares[:-1].mean())
             for mix, tracks in MIXES.items():
                 basket = {}
                 for branch in tracks:
                     for row in selected.get(branch, []):
                         basket.setdefault(row["stock_code"], row)
                 selected[mix] = list(basket.values())
+            capacity_cases(selected, info)
         return selected, info
 
     def opening(self, code, n):
@@ -448,7 +548,7 @@ def independent_signals(active, picks, info, opening, bars):
     """A separate fresh wallet for every unique plan. Membership is frozen before fills."""
     day = info["entry"]
     new, done = {}, []
-    for case in ["main." + flow for flow in FLOW_CASES] + ["dip.old"]:
+    for case in SIGNAL_CASES:
         for item in picks.get(case, []):
             code = item["stock_code"]
             key = day + "." + case.split(".")[0] + "." + code

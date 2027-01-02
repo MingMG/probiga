@@ -31,9 +31,55 @@ def test_independent_factors_do_not_drop_the_lower_bound_or_missing_values():
     rows.loc[6, ["cf5", "cf5_ratio"]] = [1., 1.]
     assert ids("old") == [] and ids("cf5_5") == [1]
     assert ids("no_ratio") == [1, 6]
+    assert ids("cf5_3") == [1]
     assert ids("no_floor5") == [0, 1, 6]
     rows.loc[0, "cf5_ratio"] = np.nan
     assert ids("no_floor5") == [1, 6]
+
+
+def test_threshold_changes_local_ranks_but_does_not_rescore_fixed_pool():
+    rows = pd.DataFrame(dict(cf5_ratio=[8., 9., 3.], main_net_inflow=[10., 5., 8.],
+                             amount=100., industry=["A", "A", "B"]), index=list("ABC"))
+    def ids(frame):
+        return {k: [p["stock_code"] for p in v] for k, v in study.ranking_lists(frame).items()}
+    result = ids(rows)
+    assert result == ids(rows.iloc[::-1])
+    assert result["main.pool_8"] == ["B", "A"]
+    assert result["main.fixed_8"] == ["A", "B"]
+    assert result["main.fixed_3"] == result["main.pool_0"] == list("ABC")
+    assert result["main.today_3"] == list("ACB")
+    assert result["main.five_3"] == list("BAC")
+    assert result["main.amount_0"] == list("ABC")
+    assert set(result) == {"main." + v for v in study.RANK_CASES}
+    rows["industry"] = "A"
+    rows["cf5_ratio"] = [2., 8., 9.]
+    rows["main_net_inflow"] = [15., 1., 5.]
+    assert ids(rows)["main.fixed_8"] == ["C", "B"]
+    assert ids(rows)["main.fixed_0"] == ["C", "A"]
+
+
+def test_volume_vetoes_use_strict_below_and_distinct_windows():
+    assert all(study.volume_gates(.90, .90, .99).values())
+    assert study.volume_gates(.89, .91, 1.) == dict(vol90=False, joint=True, full90=True, fulljoint=True)
+    assert not any(study.volume_gates(.89, .89, .99).values())
+    with pytest.raises(ValueError):
+        study.volume_gates(1., 1., np.nan)
+    assert study.MIXES["mix.fixed_5_joint"] == ("main.fixed_5", "ice.old", "dip.joint")
+    assert study.MIXES["mix.fixed_5_no_dip"] == study.MIXES["mix.fixed_5_vol90"][:2]
+
+
+def test_capacity_filters_use_signal_liquidity_without_resorting_or_backfilling():
+    rows = [dict(industry="A", amount=1.5e9), dict(industry="B", amount=5e8),
+            dict(industry="其他", amount=10e9)]
+    selected = dict.fromkeys(study.BAND_BASES, rows)
+    study.capacity_cases(selected, dict(turnover=1.5e12, sector_relative={"A": 1., "B": .95}))
+    for base in study.SIZE_BASES:
+        assert selected[base + "_m2"] == rows and base + "_m1" not in selected
+        assert selected[base + "_s1"] == selected[base + "_small"] == selected[base + "_fading"] == [rows[1]]
+        assert selected[base + "_s2"] == selected[base + "_share"] == [rows[0]]
+        assert selected[base + "_s5"] == [rows[2]]
+        assert selected[base + "_large"] == [rows[0], rows[2]]
+    assert set(selected) <= set(study.CASES)
 
 
 def item(code="600001", track="domestic_mainline"):
@@ -153,10 +199,14 @@ def test_small_artificial_panel_save_resume_and_late_data(tmp_path):
     _, info = u.snapshot(61)
     assert not info["flow_ready"]
     assert info["turnover"] == 1.8e9 and not info["gates"]["trend"]
+    assert info["regular_turnover"] == info["regular_avg20"] == 1.8e9
+    assert info["ew_to_ma20"] > 1
     assert not info["gates"]["height"]
     market.sse_closes[61] = 9999.
     data["amount"][61] = 1e12
     assert study.Universe(market).snapshot(61)[1]["gates"] == info["gates"]
+    after = study.Universe(market).snapshot(62)[1]
+    assert after["regular_avg20"] == (19 * 1.8e9 + 6e12) / 20 and after["prior_turnover20"] == 1.8e9
     data["available"][:] = [[int(d.replace("-", "")+"163000")] for d in days]
     _, info = u.snapshot(61)
     assert info["flow_ready"]
