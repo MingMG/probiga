@@ -240,13 +240,38 @@ def test_forward_matrix_gating_atomic_recovery_and_ui(monkeypatch):
     resp = TestClient(app).get("/api/planb-forward-matrix?date=" + DAY)
     assert resp.status_code == 200 and resp.headers["cache-control"] == "no-store"
     body = resp.json()
-    assert len(body["arm_specs"]) == 8
+    assert len(body["arm_specs"]) == 10
     arms = body["arm_results"]
-    # breadth=40% blocks mainline everywhere; shrink -12% blocks fd_vol_ma20_open; 1.75T+<50% allows fd_15_20t_open & ml_base_8pct!
+    # breadth=40% blocks mainline everywhere; shrink -12% blocks vol_ma20_open, fixed8_vol90 & fixed8_vol90_fdcap;
+    # 1.75T+<50% allows fd_15_20t_open & ml_base_8pct!
     assert len(arms["fd_off"]["trades"]) == 0
     assert len(arms["fd_vol_ma20_open"]["trades"]) == 0
+    assert len(arms["fixed8_vol90"]["trades"]) == 0
+    assert len(arms["fixed8_vol90_fdcap"]["trades"]) == 0
     assert len(arms["fd_15_20t_open"]["trades"]) == 1
     assert len(arms["ml_base_8pct"]["trades"]) == 1
+
+    # Verify vol90 and vol90_fdcap010 (<2.5T cap vs >=2.5T exemption)
+    env_2t = dict(env, amount_yi=20000.0, amt_vs_20d_pct=-5.0)
+    assert fm._dip_env_allowed("vol90", env_2t, 45.0, item={"amount_yi": 25.0})[0] is True
+    assert fm._dip_env_allowed("vol90_fdcap010", env_2t, 45.0, item={"amount_yi": 25.0})[0] is False  # 0.125% >= 0.10%
+    assert fm._dip_env_allowed("vol90_fdcap010", env_2t, 45.0, item={"amount_yi": 8.0})[0] is True    # 0.040% < 0.10%
+    env_28t = dict(env, amount_yi=28000.0, amt_vs_20d_pct=8.0)
+    assert fm._dip_env_allowed("vol90_fdcap010", env_28t, 45.0, item={"amount_yi": 35.0})[0] is True   # >=2.5T exempt
+
+    # Verify safe pre-settlement upgrade (days empty) vs fail-closed post-settlement guard (days non-empty)
+    with engine.begin() as c:
+        c.connection.driver_connection.create_function("NOW", 0, lambda: "2027-01-02 21:15:00")
+        c.connection.driver_connection.create_function("LAST_INSERT_ID", 0, lambda: 1)
+        c.execute(text("CREATE TABLE st_scheduled_tasks(id INTEGER PRIMARY KEY AUTOINCREMENT, task_name TEXT, group_name TEXT, task_type TEXT UNIQUE, script_path TEXT, script_args TEXT, cron_time TEXT, interval_minutes INTEGER, enabled INTEGER, date_param TEXT, date_param_desc TEXT, last_run_at TEXT, last_triggered_at TEXT, last_run_status TEXT, last_run_output TEXT, last_run_duration REAL, sort_order INTEGER, etl_sync_at TEXT, updated_at TEXT, description TEXT, created_at TEXT)"))
+    old_empty = dict(book, version="planb-forward-matrix-20270102", days={})
+    fm.commit(engine, old_empty)
+    reg_res = fm.register(engine)
+    assert reg_res["version"] == fm.VERSION and reg_res["arms"] == 10
+    old_settled = dict(saved, version="planb-forward-matrix-20270102")
+    fm.commit(engine, old_settled)
+    with pytest.raises(ValueError):
+        fm.register(engine)
 
     # Verify planb-auction.js renders both panels in Node without error
     js_check = f"""

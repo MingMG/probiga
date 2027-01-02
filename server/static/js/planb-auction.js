@@ -88,9 +88,10 @@
         const done = mdata.status === 'COMPLETE';
         const specs = Array.isArray(mdata.arm_specs) ? mdata.arm_specs : [];
         const dayArms = (done && mdata.arm_results && typeof mdata.arm_results === 'object') ? mdata.arm_results : null;
+        const armCount = specs.length || (dayArms ? Object.keys(dayArms).length : 0) || 10;
         let html = '<div class="qmt-results" style="margin-top:18px"><div class="qr-heading"><div>' +
-            '<h2>2027 前瞻并行对照矩阵（8组纯模拟）</h2>' +
-            '<p>同步跟踪主线资金门槛（8% / 5% / 仅正流入 + 修复小池重排漂移）与首阴市场量能门控（非缩量≥90%+20日线上+红开&lt;50% / 1.5~2.0万亿+红开&lt;50%），不改实盘参数、不发送真实委托。</p>' +
+            '<h2>2027 前瞻并行对照矩阵（' + armCount + '组纯模拟）</h2>' +
+            '<p>同步跟踪主线资金门槛（8% / 5% / 仅正流入 + 修复小池重排漂移）、首阴市场量能门控与双AI收敛假说（&lt;2.5万亿时首阴限个股占比&lt;0.10%），不改实盘参数、不发送真实委托。</p>' +
             '</div><span class="qr-simulation">仅模拟 · 5万元起始</span></div>';
         html += '<section class="qr-panel"><div class="qr-hero-top"><h3>' +
             [mdata.trade_date || mdata.latest_date || mdata.first_date || '2027-01-04', labels[mdata.status] || mdata.status || '等待结算'].filter(Boolean).join(' · ') +
@@ -113,7 +114,7 @@
                     amount(v.equity), diffBase, signed(v.daily_pnl), signed(v.total_pnl),
                     signed(v.return_pct, true), pct(v.drawdown_pct), esc(winRate), amount(v.cash)];
             });
-            html += table('8 组模拟净值对照', ['分组与口径', '总资产', '较基准差额', '当日净利', '累计净利', '累计收益率', '最大回撤', '平仓胜率', '可用现金'], rows);
+            html += table(armCount + ' 组模拟净值对照', ['分组与口径', '总资产', '较基准差额', '当日净利', '累计净利', '累计收益率', '最大回撤', '平仓胜率', '可用现金'], rows);
         } else {
             html += '</section>';
             if (specs.length) {
