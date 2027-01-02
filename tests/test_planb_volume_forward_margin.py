@@ -369,3 +369,26 @@ def test_eastmoney_margin_and_lifting_parsing_units_aggregation_and_readback():
         assert game["margin_feed"]["trade_date"] == "2026-12-30"
         assert pytest.approx(game["margin_feed"]["rzye_yi"], abs=0.2) == 21510.2
         assert pytest.approx(game["margin_feed"]["delta_yi"], abs=0.2) == -81.2
+
+    # 5) Verify CLI main() passes exact mysql_named_lock(..., timeout_seconds=10) signature
+    called_lock = {}
+    from contextlib import contextmanager
+    @contextmanager
+    def _fake_lock(_eng, name, *, timeout_seconds=0):
+        called_lock["name"] = name
+        called_lock["timeout_seconds"] = timeout_seconds
+        yield None
+    orig_lock = sync_ml.mysql_named_lock
+    orig_eng = sync_ml.create_tool_engine
+    orig_fetch = sync_ml.fetch_margin_frame
+    try:
+        sync_ml.mysql_named_lock = _fake_lock
+        sync_ml.create_tool_engine = lambda **kw: eng
+        sync_ml.fetch_margin_frame = lambda **kw: mdf
+        rc = sync_ml.main(["--dataset", "margin", "--days", "10", "--json"])
+        assert rc == 0
+        assert called_lock == {"name": "probiga:eastmoney_margin_lifting:margin", "timeout_seconds": 10}
+    finally:
+        sync_ml.mysql_named_lock = orig_lock
+        sync_ml.create_tool_engine = orig_eng
+        sync_ml.fetch_margin_frame = orig_fetch
