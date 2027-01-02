@@ -160,6 +160,15 @@ def test_domestic_mainline_selection_and_0926_market_open_red_gate():
                     {"c": sc, "d": d, "f": flow},
                 )
 
+    daily = build_post_close_plan(eng, td)
+    assert daily["market"]["mainline_on"] is True
+    assert not daily["candidates"]["domestic_mainline"]
+    with eng.begin() as conn:
+        conn.execute(text("CREATE TABLE sm_stock_minute (stock_code TEXT, trade_time TEXT, price REAL)"))
+        for sc in ("600101", "600102", "600103"):
+            for tm in ("09:45:00", "11:30:00"):
+                conn.execute(text("INSERT INTO sm_stock_minute VALUES (:sc,:tm,10.90)"),
+                             {"sc": sc, "tm": f"{td} {tm}"})
     plan = build_post_close_plan(eng, td)
     assert plan["status"] == "READY"
     assert plan["market"]["mainline_on"] is True
@@ -172,6 +181,7 @@ def test_domestic_mainline_selection_and_0926_market_open_red_gate():
         "schema": POOL_SCHEMA,
         "status": "READY",
         "trade_date": td,
+        "selection_rule_version": plan["selection_rule_version"],
         "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
         "flat_items": [{"stock_code": ml[0]["stock_code"], "stock_name": ml[0]["stock_name"], "lane": "mainline", "close": 10.0, "verified_plan": dict(vp)}],
     }

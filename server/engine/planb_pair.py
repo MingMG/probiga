@@ -76,6 +76,7 @@ def premarket(doc, signal, day):
     if (not edition or edition.get("status") != "READY" or edition.get("trade_date") != signal
             or edition.get("applicable_trade_date") != day or edition.get("edition") != "premarket"
             or edition.get("verified_strategy_version") != sim.VERSION
+            or edition.get("selection_rule_version") != sim.plan.SELECTION_RULE_VERSION
             or not day+" 00:00:00" <= str(edition.get("observed_at")) < day+" 09:26:00"
             or not isinstance(edition.get("flat_items"), list)):
         raise ValueError("缺少当日竞价前的原版 Plan B 名单，等待核验盘前任务")
@@ -149,7 +150,8 @@ def inputs(conn, signal, day, states):
     for x in items:
         code = x["stock_code"]
         bars[code]["auction_open"] = prints.get(code)
-    proof.update(signal=signal, premarket_at=edition["observed_at"], digest=sha256(
+    proof.update(signal=signal, selection_rule_version=edition["selection_rule_version"],
+                 premarket_at=edition["observed_at"], digest=sha256(
         json.dumps(edition, sort_keys=True, ensure_ascii=False).encode()).hexdigest())
     return items, breadth, bars, proof
 
@@ -202,7 +204,9 @@ def advance(engine, now):
 def snapshot(book, requested=None, now=None):
     if not book:
         return dict(status="BLOCKED", history=[], message="尚未登记，请查看对照调度")
-    history = [dict(date=d, breadth=r["breadth"], source=r["evidence"]["source"], **{s: r[s]["equity"] for s in sim.SIDES})
+    history = [dict(date=d, breadth=r["breadth"], source=r["evidence"]["source"],
+                    selection_rule_version=r["evidence"].get("selection_rule_version"),
+                    **{s: r[s]["equity"] for s in sim.SIDES})
                for d, r in sorted(book["days"].items(), reverse=True)]
     latest = history[0]["date"] if history else None
     waiting = due(book, now or datetime.now(CN))
@@ -210,6 +214,7 @@ def snapshot(book, requested=None, now=None):
     result = dict(trade_date=target, initial_cash=sim.INITIAL, first_date=FIRST, latest_date=latest, history=history)
     if target in book["days"]:
         result.update({k: v for k,v in book["days"][target].items() if k != "evidence"})
+        result["selection_rule_version"] = book["days"][target]["evidence"].get("selection_rule_version")
     elif waiting and target == waiting:
         result.update(book["pending"] or dict(status="BLOCKED", message="等待收盘行情和调度核对，两账同步结算。"))
     else:

@@ -24,6 +24,7 @@ from server.engine.solo_risk_guard import (
     sync_unified_paper_ledger,
 )
 from server.engine.verified_strategy import (
+    SELECTION_RULE_VERSION,
     VERIFIED_STRATEGY_VERSION,
     attach_etf_real_holdings_diff,
 )
@@ -220,8 +221,10 @@ def test_etf_real_holdings_diff_and_non_breaking_tri_wallet_nav():
     # Non-breaking tri_wallet_summary preserves 20-day stock counter
     state = _default_unified_paper_state()
     state["equity_curve"] = [
-        {"trade_date": "2026-12-25", "nav": 1.02, "strategy_version": VERIFIED_STRATEGY_VERSION},
-        {"trade_date": "2026-12-28", "nav": 1.02, "strategy_version": VERIFIED_STRATEGY_VERSION},
+        {"trade_date": "2026-12-23", "nav": 1.0, "strategy_version": VERIFIED_STRATEGY_VERSION},
+        {"trade_date": "2026-12-24", "nav": 1.0, "strategy_version": VERIFIED_STRATEGY_VERSION, "selection_rule_version": "other"},
+        {"trade_date": "2026-12-25", "nav": 1.02, "strategy_version": VERIFIED_STRATEGY_VERSION, "selection_rule_version": SELECTION_RULE_VERSION},
+        {"trade_date": "2026-12-28", "nav": 1.02, "strategy_version": VERIFIED_STRATEGY_VERSION, "selection_rule_version": SELECTION_RULE_VERSION},
     ]
     state["cash"] = 51000.0
     state["etf_paper_track"] = {"initial_capital": 15000.0, "total_equity": 15150.0, "nav": 1.01, "last_trade_date": "2026-12-28"}

@@ -46,6 +46,7 @@ from server.engine.market_truth import (
 )
 from server.engine.verified_strategy import (
     GAP_UP_SKIP_PCT as VERIFIED_GAP_UP_SKIP_PCT,
+    SELECTION_RULE_VERSION,
     STRATEGIES as VERIFIED_STRATEGIES,
     VERIFIED_STRATEGY_VERSION,
     auction_gate as verified_auction_gate,
@@ -334,7 +335,7 @@ def _make_candidate(
     close: float,
     change_pct: float,
     amount_yi: float,
-    net_inflow_yi: float,
+    net_inflow_yi: float | None,
     role: str,
     entry_rule: str,
     mainline_name: str = "",
@@ -408,7 +409,7 @@ def _make_candidate(
         "close": round(close, 2),
         "change_pct": round(change_pct, 2),
         "amount_yi": round(amount_yi, 2),
-        "net_inflow_yi": round(net_inflow_yi, 2),
+        "net_inflow_yi": round(net_inflow_yi, 2) if net_inflow_yi is not None else None,
         "score": round(score, 1),
         "ai_score": round(ai_score if ai_score is not None else score, 1),
         "short_term_score": round(short_term_score if short_term_score is not None else score, 1),
@@ -1537,8 +1538,9 @@ def verified_pool_item(
     reason = (
         f"{vp['strategy_label']}（{vp['wallet_label']}·{vp['rank_label']}）：{VERIFIED_STRATEGIES[key]['desc']}"
         f"{dn_tag}"
-        f"｜5日主力净流入 {float(cand.get('cf5_yi') or 0.0):+.2f}亿（占成交 {float(cand.get('cf5_ratio_pct') or 0.0):.2f}%）"
-        f"｜当日主力 {float(cand.get('net_inflow_yi') or 0.0):+.2f}亿"
+        + (f"｜5日主力净流入 {cand['cf5_yi']:+.2f}亿（占成交 {cand['cf5_ratio_pct']:.2f}%）"
+           if cand.get("cf5_yi") is not None and cand.get("cf5_ratio_pct") is not None else "｜5日资金数据不全")
+        + (f"｜当日主力 {cand['net_inflow_yi']:+.2f}亿" if cand.get("net_inflow_yi") is not None else "｜当日资金未知")
         + (f"｜{cand['resonance_evidence']}" if cand.get("resonance_evidence") else "")
         + (f"｜{cand['mainline_evidence']}" if cand.get("mainline_evidence") else "")
         + (f"｜⚠️{flaw_o['label']}" if flaw_o else "")
@@ -1560,7 +1562,7 @@ def verified_pool_item(
         close=float(cand.get("close") or 0.0),
         change_pct=float(cand.get("change_pct") or 0.0),
         amount_yi=float(cand.get("amount_yi") or 0.0),
-        net_inflow_yi=float(cand.get("net_inflow_yi") or 0.0),
+        net_inflow_yi=cand.get("net_inflow_yi"),
         role=f"{vp['strategy_label']}·{vp['wallet_label']}",
         entry_rule=str(vp["buy_instruction"]),
         score=float(cand.get("score") or 0.0),
@@ -1628,6 +1630,7 @@ def _pool_edition_summary(doc: Mapping[str, Any] | None) -> dict[str, Any] | Non
     pol = doc.get("action_policy") or {}
     return {
         "edition": str(doc.get("edition") or "post_close"),
+        "selection_rule_version": doc.get("selection_rule_version"),
         "trade_date": str(doc.get("trade_date") or ""),
         "execution_date": str(doc.get("execution_date") or ""),
         "data_cutoff_at": str(doc.get("data_cutoff_at") or ""),
@@ -1674,6 +1677,11 @@ def build_four_lane_pool(
     hist_doc = _kv_read(engine, ACTION_POOL_KEY) or {"schema": POOL_SCHEMA, "by_date": {}}
     by_date: dict[str, dict[str, Any]] = dict(hist_doc.get("by_date") or {})
     existing = by_date.get(td) if isinstance(by_date.get(td), dict) else None
+    # A prior close is an archive. The morning refresh may recompute privately, never relabel it.
+    if (persist and existing and existing.get("status") == "READY"
+            and existing.get("selection_rule_version") != SELECTION_RULE_VERSION
+            and (existing.get("auction_confirmed_at") or td < _now_shanghai().date().isoformat())):
+        return existing
     if (
         not force
         and existing
@@ -1681,6 +1689,7 @@ def build_four_lane_pool(
         and existing.get("status") == "READY"
         and existing.get("truth_hash") == truth.get("truth_hash")
         and existing.get("verified_strategy_version") == VERIFIED_STRATEGY_VERSION
+        and existing.get("selection_rule_version") == SELECTION_RULE_VERSION
         and (existing.get("auction_confirmed_at") or not has_restricted_picks(existing))
         and isinstance(existing.get("etf_trend_wallet"), dict)
         and isinstance((existing.get("mainline_radar") or {}).get("hot_clusters"), list)
@@ -1689,7 +1698,7 @@ def build_four_lane_pool(
 
     sentiment = truth.get("sentiment") or {}
     observed_at = _now_shanghai().strftime("%Y-%m-%d %H:%M:%S")
-    plan = build_post_close_plan(engine, td)
+    plan = build_post_close_plan(engine, td, record_audit=persist)
     base_doc: dict[str, Any] = {
         "schema": POOL_SCHEMA,
         "edition": "post_close",
@@ -1790,6 +1799,7 @@ def build_four_lane_pool(
     existing_premarket = (
         raw_existing_pm
         if isinstance(raw_existing_pm, dict)
+        and raw_existing_pm.get("selection_rule_version") == SELECTION_RULE_VERSION
         and not has_restricted_picks(raw_existing_pm)
         and (not truth.get("truth_hash") or raw_existing_pm.get("truth_hash") == truth.get("truth_hash"))
         else None
@@ -1803,6 +1813,7 @@ def build_four_lane_pool(
         "mainline_radar": plan.get("mainline_radar") or {},
         "etf_trend_wallet": plan.get("etf_trend_wallet") or {},
         "flow_audit": plan.get("flow_audit") or {},
+        "selection_rule_version": plan["selection_rule_version"],
         "verified_plan_context": plan,
         "dropped_followers": list(plan.get("dropped_followers") or []),
         "risk_vetoed": vetoed,
@@ -1899,6 +1910,11 @@ def confirm_auction_pool(
     persist: bool = True,
 ) -> dict[str, Any]:
     """09:26 gate for S4 asymmetric picks: open gap in [-3.5%, +4%) (+ broad red-open ≥50% for domestic mainline)."""
+    if (pool_doc.get("verified_strategy_version")
+            and pool_doc.get("selection_rule_version") != SELECTION_RULE_VERSION):
+        return {"schema": POOL_SCHEMA, "status": "UNAVAILABLE", "trade_date": pool_doc.get("trade_date"),
+                "no_trade": True, "lanes": {}, "flat_items": [],
+                "reason": "名单的选股规则版本不匹配，不能在竞价后重选或确认。"}
     updated = json.loads(json.dumps(pool_doc, ensure_ascii=False, default=str))
     items = [dict(x) for x in (updated.get("flat_items") or []) if isinstance(x, dict)]
     if not items and isinstance(updated.get("lanes"), Mapping):
@@ -2125,7 +2141,7 @@ def confirm_auction_pool(
         op = float(q["open"])
         vp = dict(item.get("verified_plan") or {})
         pre = float(q.get("pre_close") or vp.get("signal_close") or item.get("close") or 0)
-        gap_pct = ((op / pre - 1.0) * 100.0) if pre > 0 else float(q.get("change_pct") or 0)
+        gap_pct = round((op / pre - 1.0) * 100.0, 8) if pre > 0 else float(q.get("change_pct") or 0)
         lim = _limit_ratio(sc, item.get("stock_name", ""), trade_date=td or None)
         strat_k = str(vp.get("strategy_key") or item.get("strategy_key") or "")
         req_open_up = vp.get("requires_market_open_up_pct")
@@ -2560,6 +2576,9 @@ def load_action_pool(
     if pm_ed and pc_ed and (
         (pc_ed.get("truth_hash") and pm_ed.get("truth_hash") != pc_ed.get("truth_hash"))
         or pm_ed.get("verified_strategy_version") != pc_ed.get("verified_strategy_version")
+        or (pm_ed.get("selection_rule_version") != pc_ed.get("selection_rule_version")
+            and not (pm_ed.get("rebuilt_before_auction")
+                     and pm_ed.get("selection_rule_version") == SELECTION_RULE_VERSION))
     ):
         pm_ed = None
     req_ed = str(edition or "auto").strip().lower()

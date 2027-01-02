@@ -1,0 +1,114 @@
+"""Regression cases for clock, selection, costs, frozen capital and the one-factor study."""
+import json
+from datetime import date, timedelta
+from types import SimpleNamespace
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from server.engine import planb_study as study
+from server.engine.causal_research import Daily
+
+
+def test_independent_factors_do_not_drop_the_lower_bound_or_missing_values():
+    rows = pd.DataFrame(dict(ret10_prev=[-6, 5, 5, 50, 50, 90, 3, np.nan],
+                             ma5=[9, 9, 11, 9, 11, 9, 9, 9], main_net_inflow=5,
+                             cf5_ratio=[8, 8, 8, 8, 8, 8, 5, 8], cf5=10,
+                             is_main=True, industry="A", amount=3e8, amt5=3e8, change_pct=1, close=10, ma20=8))
+    def ids(variant):
+        return study.filter_rows(rows, "main", variant, {"A"}).index.tolist()
+    assert ids("old") == ids("no_positive5") == [1]
+    assert ids("no_ma5") == [1, 2]
+    assert ids("cap80") == [1, 3]
+    assert ids("gemini") == [1, 2, 3, 4]
+    assert ids("no_cap") == [1, 3, 5]
+    assert ids("cf5_5") == [1, 6]
+    prod = study.plan._filter(rows, 0, 6.5, 2e8, inds={"A"}, ret10_hi=12, min_cf5_ratio=8)
+    assert prod.index.tolist() == ids("old")
+
+
+def item(code="600001", track="domestic_mainline"):
+    r = dict(stock_code=code, stock_name=code, strategy_key=track, close=10.)
+    return dict(r, verified_plan=study.plan.build_operation_plan(
+        r, signal_date="2026-03-01", buy_date="2026-03-02", sell_date="", rank=1))
+
+
+def bar(price=10., volume=1e6):
+    return dict(suspended=False, excluded=False, auction_open=10., pre_close=10., close=price, high=price,
+                open=10., limit_up=11., limit_down=9., vol_ratio=1., ma5=10., ma10=10.,
+                minutes=[(t, price, volume) for t in study._GRID])
+
+
+def test_independent_breadth_bounds():
+    assert study.confirm("main.no_floor", item(), bar(), 86) == "BREADTH"
+    assert study.confirm("main.no_ceiling", item(), bar(), 49) == "BREADTH"
+    assert isinstance(study.confirm("main.no_floor", item(), bar(), 49), dict)
+    assert isinstance(study.confirm("main.no_ceiling", item(), bar(), 85), dict)
+
+
+def test_positions_occupy_cash_and_exits_wait_for_another_minute():
+    state = study.planb_auction.initial()
+    info = dict(signal="2026-03-01", entry="2026-03-02", breadth=60)
+    bars = {"600001": bar(10.01), "600002": bar(10.01)}
+    row = study.settle(state, "main.old", info, [item(c) for c in bars], bars, bars, study.costs(25))
+    assert len(row["positions"]) == 2 and row["cash"] < 2000
+    assert row["orders"][0]["price"] == 10.01 and row["orders"][0]["stamp"] == "09:31"
+    assert row["equity"] < 50000
+    info.update(signal="2026-03-02", entry="2026-03-03")
+    bars["600003"] = bar()
+    for c in ("600001", "600002"):
+        bars[c] = dict(bar(11.), pre_close=10.01)
+        bars[c]["minutes"][0] = ("09:31", 10.8, 1e6)
+        bars[c]["minutes"][1] = ("09:32", 10.9, 1e6)
+    row = study.settle(state, "main.old", info, [item("600003")], bars, bars, study.costs(25))
+    assert not row["orders"]
+    for p in state["open_positions"]:
+        assert p["partial_exit_signal_at"].endswith("09:31:00")
+        assert p["partial_exit_at"].endswith("09:32:00") and p["partial_exit_price"] == 10.9
+    with pytest.raises(study.MissingPosition):
+        study.settle(state, "main.old", info, [], bars, dict.fromkeys(bars), study.costs(25))
+
+
+def test_locked_unfilled_and_cost_stress():
+    def trial(row, bps):
+        state = study.planb_auction.initial()
+        info = dict(signal="2026-03-01", entry="2026-03-02", breadth=60)
+        return study.settle(state, "main.old", info, [item()], {"600001": bar()}, {"600001": row}, study.costs(bps))
+    with pytest.raises(study.MissingPosition, match="frozen-order"):
+        trial(None, 25)
+    assert trial(bar(11), 25)["rejected"]["600001"] == "LIMIT_UP"
+    assert trial(bar(volume=100), 25)["rejected"]["600001"] == "INSUFFICIENT_VOLUME"
+    assert trial(bar(), 25)["cash"] > trial(bar(), 50)["cash"] > trial(bar(), 100)["cash"]
+
+
+def test_small_artificial_panel_save_resume_and_late_data(tmp_path):
+    days = [(date(2026, 1, 1) + timedelta(days=i)).isoformat() for i in range(65)]
+    codes = {f"60000{i}": i for i in range(6)}
+    shape = (len(days), len(codes))
+    data = {key: np.full(shape, val, dtype=float) for key, val in dict(
+        open=10, high=10, low=10, close=10, pre_close=10, amount=3e8, volume=3e7,
+        flow=3e7, auction_open=10.01, available=20260501160000).items()}
+    for key in ("exists", "price_history", "regular_history", "suspended", "excluded", "unknown_name"):
+        data[key] = np.full(shape, key in ("exists", "price_history", "regular_history"))
+    data["close"][59, 0] = 11
+    data["pre_close"][60, 0] = 11
+    data["close"][60, 0] = 10.9
+    data["pre_close"][61, 0] = 10.9
+    daily = Daily(data, days, codes)
+    daily.industry_publications = [("2025-01-01", dict.fromkeys(codes, "A"))]
+    market = SimpleNamespace(folder=tmp_path, daily=daily, calendar=days, hashes={}, sources={},
+                             progress=lambda *a: None, prepare=lambda *a: None, get=lambda key: [])
+    request = dict(start=days[60], source_start=days[60], end=days[-1])
+    u = study.Universe(market)
+    _, info = u.snapshot(61)
+    assert not info["flow_ready"]
+    data["available"][:] = [[int(d.replace("-", "")+"163000")] for d in days]
+    _, info = u.snapshot(61)
+    assert info["flow_ready"]
+    receipt = study.run(market, request)
+    assert receipt == study.run(market, request)
+    report = json.loads((tmp_path/"replay.json").read_bytes())
+    assert len(report["coverage"]) == 5
+    assert report["summary"]["main.old:25"]["bought"] == 0
+    assert not report["real_order_authority"]

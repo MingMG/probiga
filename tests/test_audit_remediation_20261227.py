@@ -29,7 +29,7 @@ from server.engine.strategy_four_lanes import (
     confirm_auction_pool,
     verified_pool_item,
 )
-from server.engine.verified_strategy import VERIFIED_STRATEGY_VERSION, build_operation_plan
+from server.engine.verified_strategy import SELECTION_RULE_VERSION, VERIFIED_STRATEGY_VERSION, build_operation_plan
 from tools import gj_live_relay
 from tools.scan_tracked_secrets import scan_text
 
@@ -129,6 +129,7 @@ def test_confirm_auction_pool_reads_real_sm_stock_current_ddl_and_rejects_pre092
         "trade_date": "2026-12-25",
         "execution_date": "2026-12-28",
         "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
+        "selection_rule_version": SELECTION_RULE_VERSION,
         "flat_items": [it1, it2, it3],
         "lanes": {"short_term": [it1, it3], "swing": [], "main_wave": [], "mainline": [it2]},
     }

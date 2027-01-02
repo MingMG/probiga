@@ -56,6 +56,7 @@ def test_auction_filters_legacy_shortlist_without_mutating_archive():
 
 def test_premarket_scope_refill_does_not_overwrite_prior_close(monkeypatch):
     old = dict(status="READY", verified_strategy_version=plan.VERIFIED_STRATEGY_VERSION,
+               selection_rule_version=plan.SELECTION_RULE_VERSION,
                verified_plan_context={}, etf_trend_wallet={}, mainline_radar={"hot_clusters": []},
                flat_items=[{"stock_code": "688001"}])
     monkeypatch.setattr(pm, "_prev_trade_date", lambda *_: DAY)
