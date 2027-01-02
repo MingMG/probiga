@@ -31,6 +31,11 @@ class _Notice:
 # The last amount, where different, is the exchange price adjustment. An
 # ordinary investor receives the declared cash rate, not the diluted rate.
 _PAYMENTS = {
+    "d8f99409ad3e23734a6b6237e13b6fe73673023196a95463d55675a3bf2a63d9": _Notice(
+        "000969", "2025-12-31", "2026-06-17", "2026-06-18", "2026-06-18", "0.20",
+        "AN202606111823459227",
+        "https://disc.static.szse.cn/download/disc/disk03/finalpage/2026-06-12/9647f827-ca39-42e8-8524-ca4246726db1.PDF#page=2",
+        title="安泰科技:安泰科技股份有限公司2025年权益分派实施公告"),
     "56fce92c04f5ffd1893a9059655585777ea76e7fc0268f1380a7c8073f8285b0": _Notice(
         "600887", "2025-09-30", "2025-12-16", "2025-12-17", "2025-12-17", "0.48",
         "AN202512081796416438", "https://static.cninfo.com.cn/finalpage/2025-12-09/1224859455.PDF#page=1",

@@ -214,5 +214,46 @@ def test_follow_market_js_syntax_and_contracts():
         res = subprocess.run([shutil.which("node"), "--check", str(root / rel)], capture_output=True, text=True, timeout=10)
         assert res.returncode == 0, f"{rel}: {res.stderr}"
     src = (root / "server/static/js/follow-market-panel.js").read_text(encoding="utf-8")
-    for token in ("/api/market/follow-desk", "/api/market/follow-sector-buckets", "只看可买无雷", "今日一屏极简结论", "2025/2026"):
+    for token in ("/api/market/follow-desk", "/api/market/follow-sector-buckets", "只读研究", "市场观察摘要", "2025/2026"):
         assert token in src
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js unavailable")
+def test_follow_market_research_has_no_trade_entry():
+    code = r"""
+const assert = require('node:assert/strict');
+const panel = require('./server/static/js/follow-market-panel.js');
+const stocks = Array.from({length: 10}, (_, i) => ({
+    stock_code: String(i).padStart(6,'0'), stock_name: '样本' + i, price: 10,
+    bucket: 'breakout', bucket_label: '放量', gate_label: '次日低吸',
+}));
+const data = {
+    status:'ok', trade_date:'2027-01-04',
+    weather:{light:'GREEN', tag:'可买', metrics:[{k:'红盘率',v:'65%'}]},
+    sector_radar:{active_mainlines:[{name:'板块', stage_code:'DIVERGE_HOLD',
+        stage_label:'紫光买点窗', advice:'确认后切入'}]},
+    three_buckets:{stocks}, one_screen_brief:[{k:'示例',v:'可买100股'}],
+    compound_sizing:{available_cash:50000, follow_budget_yuan:25000, brake_level:0},
+    holdings_command:[{stock_code:'TEST', sector_stage_code:'DIVERGE_HOLD', action:'检查持仓'}],
+};
+global.fetch = async () => ({json:async () => data});
+const el = {querySelectorAll:() => [], querySelector:() => null};
+const slot = {getAttribute:() => 'TEST'};
+const root = {querySelectorAll:s => s === '[data-sc-hold-cmd]' ? [slot] : []};
+(async () => {
+    for (const is_live of [false, true]) {
+        data.is_live = is_live;
+        await panel.mount(el, root, {tradeDate:data.trade_date, remainingCash:50000});
+        assert.equal((el.innerHTML.match(/data-sc-kline=/g) || []).length, 10);
+        assert.match(el.innerHTML, /data-sc-ask-ai/);
+        assert.match(el.innerHTML, /市场观察摘要.*红盘率.*65%/);
+        assert.doesNotMatch(el.innerHTML, /data-sc-qt-|sc-v2-btn-buy|买点|记买入|可买|低吸|切入|单笔上限|100股/);
+        assert.match(slot.innerHTML, /检查持仓/);
+    }
+})().catch(e => {console.error(e); process.exitCode = 1;});
+"""
+    result = subprocess.run(
+        ["node", "-"], input=code, cwd=Path(__file__).resolve().parents[1],
+        encoding="utf-8", capture_output=True, timeout=10, check=False,
+    )
+    assert result.returncode == 0, result.stderr

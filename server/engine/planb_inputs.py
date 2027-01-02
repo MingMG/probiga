@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import time
@@ -10,6 +11,10 @@ import time
 from sqlalchemy import text
 
 from tools import run_causal_research as replay
+
+
+# Fixed nine-session extract, including each original archive digest and publication revision.
+TAPE_DIGEST = "2c29d4ef0d1da088ae1feb9cdd9038213b3e5a92996dd79a97a70578f7db8a87"
 
 
 def protocol():
@@ -35,7 +40,8 @@ def _request(job, receipt):
     if not re.fullmatch("[0-9a-f]{32}", job) or not re.fullmatch("[0-9a-f]{64}", receipt):
         raise ValueError("invalid Plan B source identity")
     return dict(study=replay.PLANB, source_job=job, source_receipt=receipt, protocol=protocol(),
-                capital=50000, start="2025-12-01", source_start="2026-01-05", end="2026-12-30")
+                capital=50000, start="2025-12-01", source_start="2026-01-05", end="2026-12-30",
+                tape_digest=TAPE_DIGEST)
 
 
 def validate_request(request):
@@ -121,6 +127,90 @@ def _load(market, source, request, original):
         raise ValueError("Plan B archived coverage changed")
 
 
+def _supplement_dividends(market, request):
+    """Bind newly verified settlement events without revising the sealed source replay."""
+    from server.engine.replay_actions import load_actions
+
+    def identity(row):
+        # A later ingestion of the same retained source revision can change these two fields.
+        return {k: v for k, v in row.items() if k not in {"source_batch", "received_at"}}
+
+    archived = market.daily.actions
+    ids = {row["event_id"] for row in archived.values()}
+    extra = {}
+    for row in load_actions(market.engine, request["source_start"], request["end"]):
+        key = row["code"], row["ex_date"]
+        if key in archived:
+            if identity(row) != identity(archived[key]):
+                raise ValueError(f"Plan B dividend conflicts with archive: {key}")
+            continue
+        if key in extra or row["event_id"] in ids or row["scope"] != "RETROSPECTIVE_SETTLEMENT_ONLY":
+            raise ValueError(f"ambiguous Plan B dividend: {key}")
+        ids.add(row["event_id"])
+        extra[key] = row
+
+    path = market.folder / "planb-dividends.json"
+    if not path.exists():
+        replay.save(path, list(extra.values()))
+    raw = path.read_bytes()
+    frozen = json.loads(raw)
+    if [identity(row) for row in frozen] != [identity(row) for row in extra.values()]:
+        raise ValueError("Plan B supplemental dividend evidence changed")
+    market.hashes[path.name] = replay._hash(raw)
+    market.daily.actions = {**archived, **{(row["code"], row["ex_date"]): row for row in frozen}}
+
+
+def _supplement_minutes(market, digest):
+    import numpy as np
+    from server.engine.causal_replay import _GRID
+
+    path = market.folder.parent / f"planb-tape-{digest}.json"
+    proofs = json.loads(_verified(path, digest))
+    if len({(p["code"], p["date"]) for p in proofs}) != len(proofs):
+        raise ValueError("duplicate Plan B minute session")
+    with np.load(market.folder / "auction_0930.npz", allow_pickle=False) as archive:
+        auction = {key: archive[key] for key in ("days", "codes", "open", "volume", "amount")}
+    for proof in proofs:
+        _attach_session(market, proof, auction, _GRID)
+    market.hashes[path.name] = digest
+
+
+def _attach_session(market, proof, auction, grid):
+    code, day = proof["code"], proof["date"]
+    rows = proof["bars"]
+    daily = market.daily.get((code, day))
+    if (not daily or daily["suspended"]
+            or proof["dataset"] != "neigezhu/china-a-share-1min-ohlcv"
+            or proof["revision"] != "ba589a11534825044fe5a6b84838f50ba8d8d188"
+            or not re.fullmatch("[0-9a-f]{64}", proof["sha256"])
+            or proof["file"] != f"data/stock_1m/{'SH' if code.startswith('6') else 'SZ'}/{code}.parquet"
+            or tuple(r[0] for r in rows) != ("09:30",) + grid):
+        raise ValueError("unexpected Plan B minute source or clock")
+    i, j = list(auction["days"]).index(day), list(auction["codes"]).index(code)
+    opening = [auction[k][i, j] for k in ("open", "volume", "amount")]
+    if (rows[0][4:] != opening or rows[0][4] != daily["auction_open"]
+            or [rows[0][1], max(r[2] for r in rows), min(r[3] for r in rows), rows[-1][4]]
+            != [daily[k] for k in ("open", "high", "low", "close")]
+            or sum(r[5] for r in rows) != daily["volume"]
+            or not 0 <= daily["amount"] - sum(r[6] for r in rows) <= sum(r[5] > 0 for r in rows)):
+        raise ValueError("Plan B supplement disagrees with daily bar or auction")
+    tape, qty, money = [], 0, 0
+    for stamp, op, hi, lo, close, vol, amount in rows:
+        if (not all(math.isfinite(x) for x in (op, hi, lo, close, vol, amount))
+                or not 0 < lo <= min(op, close) <= max(op, close) <= hi or vol < 0 or amount < 0
+                or not daily["low"] * vol - 1 <= amount <= daily["high"] * vol + 1):
+            raise ValueError("invalid supplemental minute")
+        qty += vol
+        money += amount
+        tape.append([stamp, close, money / qty, vol])
+    key = day + "-" + proof["sha256"][:16]
+    cached = market.folder / (key + ".json")
+    if not cached.exists():
+        replay.save(cached, dict(bars={code: tape}, sources={proof["dataset"]: len(tape)}))
+    if market._read_minutes(cached) != {code: tape}:
+        raise ValueError("conflicting supplemental minute cache")
+
+
 def run(engine, folder, request):
     from server.engine import planb_study
 
@@ -130,6 +220,8 @@ def run(engine, folder, request):
     market = replay.Market(None, folder, time.monotonic() + 1200)
     _load(market, folder.parent / request["source_job"], request, original)
     market.engine = engine
+    _supplement_dividends(market, request)
+    _supplement_minutes(market, request["tape_digest"])
     receipt = planb_study.run(market, request)
     _verified(folder / "replay.json", receipt)
     return receipt
