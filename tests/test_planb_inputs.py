@@ -10,6 +10,35 @@ from server.engine import planb_inputs as inputs
 from tools import run_causal_research as replay
 
 
+def test_supplement_requires_frozen_tape_and_matching_auction_and_turnover(tmp_path):
+    import numpy as np
+    from server.engine.causal_replay import _GRID
+    folder = tmp_path / "research"
+    folder.mkdir()
+    market = replay.Market(None, folder, time.monotonic()+5)
+    day, code = "2026-07-23", "002448"
+    rows = [[t, 10., 10., 10., 10., 100, 1000] for t in ("09:30",) + _GRID]
+    proof = [dict(code=code, date=day, bars=rows, file="data/stock_1m/SZ/002448.parquet",
+                  sha256="f"*64, dataset="neigezhu/china-a-share-1min-ohlcv",
+                  revision="ba589a11534825044fe5a6b84838f50ba8d8d188")]
+    raw = json.dumps(proof).encode()
+    digest = replay._hash(raw)
+    path = tmp_path / f"planb-tape-{digest}.json"
+    path.write_bytes(raw)
+    market.daily = {(code, day): dict(suspended=False, open=10., high=10., low=10., close=10.,
+                                      volume=24100, amount=241000, auction_open=10.)}
+    np.savez(folder / "auction_0930.npz", days=[day], codes=[code], open=[[10.]], volume=[[100]], amount=[[1000]])
+    inputs._supplement_minutes(market, digest)
+    market.prepare(day, [code])
+    assert len(market.get((code, day))) == 241
+    market.daily[code, day]["volume"] += 1
+    with pytest.raises(ValueError, match="disagrees"):
+        inputs._supplement_minutes(market, digest)
+    path.write_bytes(raw + b" ")
+    with pytest.raises(ValueError, match="digest mismatch"):
+        inputs._supplement_minutes(market, digest)
+
+
 @pytest.fixture
 def archive(tmp_path, monkeypatch):
     monkeypatch.setattr(inputs, "protocol", lambda: "f" * 64)
@@ -107,3 +136,64 @@ def test_reject_altered_evidence(archive, name):
     market = replay.Market(None, dest, time.monotonic() + 10)
     with pytest.raises(ValueError, match="digest mismatch"):
         inputs._load(market, source, inputs.request_for(engine, source.name), original)
+
+
+def test_planb_binds_verified_cash_to_new_replay_only(archive):
+    from types import SimpleNamespace
+
+    from server.engine import replay_actions
+    from server.engine.causal_replay import cash_dividend
+    from tests.test_replay_actions import _mock, _rows
+
+    _, source, dest, _ = archive
+    row, notice, proof = _rows("000969", "AN202606111823459227")
+    notice["title"] = "安泰科技:安泰科技股份有限公司2025年权益分派实施公告"
+    request = dict(source_start="2026-01-05", end="2026-12-30")
+    original = (source / "dividends.json").read_bytes()
+    key = ("000969", "2026-06-18")
+    path = dest / "planb-dividends.json"
+    for batch in ("first", "next"):
+        market = replay.Market(_mock([dict(row, batch_id=batch)], [notice]), dest, time.monotonic() + 10)
+        market.daily = SimpleNamespace(actions={})
+        inputs._supplement_dividends(market, request)
+        assert market.hashes[path.name] == replay._hash(path.read_bytes())
+        action, = json.loads(path.read_bytes())
+        assert market.daily.actions == {key: action}
+        assert action["scope"] == "RETROSPECTIVE_SETTLEMENT_ONLY"
+        assert action["record_date"] == "2026-06-17" and action["source_batch"] == "first"
+        payment = cash_dividend({"dividend": action, "pre_close": 24.45}, 24.65, 100, key[1])
+        assert (payment["gross"], payment["tax"], payment["net"]) == (20., 4., 16.)
+        assert cash_dividend({"dividend": action, "pre_close": 24.40}, 24.65, 100, key[1]) is None
+    assert (source / "dividends.json").read_bytes() == original
+    assert not (source / path.name).exists()
+    assert replay_actions._verified(row, dict(notice, title="未核验公告"), proof) is None
+    replay.save(path, [dict(action, gross_per_share=.21)])
+    market.engine = _mock([row], [notice])
+    market.daily.actions = {}
+    with pytest.raises(ValueError, match="evidence changed"):
+        inputs._supplement_dividends(market, request)
+    assert not market.daily.actions
+
+
+def test_reingestion_does_not_overwrite_sealed_events_or_allow_conflicts(archive, monkeypatch):
+    from types import SimpleNamespace
+
+    from server.engine import replay_actions
+
+    _, _, dest, _ = archive
+    request = dict(source_start="2026-01-05", end="2026-12-30")
+    market = replay.Market(None, dest, time.monotonic() + 10)
+    old = dict(code="000969", ex_date="2026-06-18", source_batch="old", received_at="old",
+               gross_per_share=.2, event_id="issuer-event", scope="RETROSPECTIVE_SETTLEMENT_ONLY")
+    market.daily = SimpleNamespace(actions={(old["code"], old["ex_date"]): old})
+    latest = dict(old, source_batch="new", received_at="new")
+    monkeypatch.setattr(replay_actions, "load_actions", lambda *args: [latest])
+    inputs._supplement_dividends(market, request)
+    assert market.daily.actions[old["code"], old["ex_date"]] == old
+    assert json.loads((dest / "planb-dividends.json").read_bytes()) == []
+    latest["gross_per_share"] = .25
+    with pytest.raises(ValueError, match="conflicts with archive"):
+        inputs._supplement_dividends(market, request)
+    latest["ex_date"] = "2026-06-19"
+    with pytest.raises(ValueError, match="ambiguous"):
+        inputs._supplement_dividends(market, request)

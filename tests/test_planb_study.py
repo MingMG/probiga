@@ -41,6 +41,8 @@ def bar(price=10., volume=1e6):
 
 
 def test_independent_breadth_bounds():
+    assert study.confirm("mix.gemini", item(), bar(), 49) == "BREADTH"
+    assert isinstance(study.confirm("mix.gemini", item(track="first_dip"), bar(), 49), dict)
     assert study.confirm("main.no_floor", item(), bar(), 86) == "BREADTH"
     assert study.confirm("main.no_ceiling", item(), bar(), 49) == "BREADTH"
     assert isinstance(study.confirm("main.no_floor", item(), bar(), 49), dict)
@@ -77,6 +79,11 @@ def test_locked_unfilled_and_cost_stress():
         return study.settle(state, "main.old", info, [item()], {"600001": bar()}, {"600001": row}, study.costs(bps))
     with pytest.raises(study.MissingPosition, match="frozen-order"):
         trial(None, 25)
+    evidence = dict(bar(10.75), first_only="archive")
+    evidence["minutes"] = evidence["minutes"][:1]
+    assert trial(evidence, 25)["rejected"]["600001"] == "LIMIT_PRICE_EXCEEDED"
+    with pytest.raises(study.MissingPosition, match="unresolved intraday"):
+        trial(dict(bar(), first_only="archive"), 25)
     assert trial(bar(11), 25)["rejected"]["600001"] == "LIMIT_UP"
     assert trial(bar(volume=100), 25)["rejected"]["600001"] == "INSUFFICIENT_VOLUME"
     assert trial(bar(), 25)["cash"] > trial(bar(), 50)["cash"] > trial(bar(), 100)["cash"]
@@ -112,3 +119,39 @@ def test_small_artificial_panel_save_resume_and_late_data(tmp_path):
     assert len(report["coverage"]) == 5
     assert report["summary"]["main.old:25"]["bought"] == 0
     assert not report["real_order_authority"]
+    assert set(report["quarters"]) == {"2026Q1"}
+    assert "mix.gemini:25" in report["summary"]
+    market.hashes["planb-dividends.json"] = "changed"
+    with pytest.raises(ValueError, match="checkpoint"):
+        study.run(market, request)
+
+
+def test_first_dip_requires_proof_no_stop_could_queue_on_partial_entry_day():
+    def replay(low):
+        quote = dict(bar(10.), first_only="archive", low=low)
+        quote["minutes"] = quote["minutes"][:1]
+        info = dict(signal="2026-03-01", entry="2026-03-02", breadth=60)
+        row = {"600001": quote}
+        return study.settle(study.planb_auction.initial(), "dip.old", info,
+                            [item(track="first_dip")], row, row, study.costs(25))
+    assert replay(9.61)["drawdown"] is None
+    assert replay(9.61)["positions"]
+    with pytest.raises(study.MissingPosition, match="unresolved intraday"):
+        replay(9.60)
+
+
+def test_dividend_on_sale_day_is_paid_once_and_only_after_order_freeze():
+    state = study.planb_auction.initial()
+    info = dict(signal="2026-03-01", entry="2026-03-02", breadth=60)
+    quote = {"600001": bar()}
+    study.settle(state, "main.old", info, [item()], quote, quote, study.costs(25))
+    p = state["open_positions"][0]
+    study.paper._queue_paper_exit(p, "2026-03-02 15:00:00", "HARD_STOP")
+    info.update(signal="2026-03-02", entry="2026-03-03")
+    quote["600001"].update(pre_close=9.8, dividend=dict(event_id="example", pay_date=info["entry"],
+                            ex_date=info["entry"], gross_per_share=.2))
+    result = study.settle(state, "main.old", info, [], quote, quote, study.costs(25))
+    sold = result["sold"][0]
+    assert sold["net_dividends"] == sold["shares"] * .16
+    assert result["equity"] == round(50000 + sold["pnl_yuan"], 2)
+    assert result["cash"] == result["equity"]

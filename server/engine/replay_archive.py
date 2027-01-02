@@ -67,6 +67,42 @@ def archive_daily(code, day):
     return bars[0] if bars and all(r == bars[0] for r in bars) else None
 
 
+def archive_first_minute(code, day, daily):
+    """Check a frozen order against 09:31 only. This cannot establish a full holding path."""
+    if not daily or daily.get("suspended") or daily.get("auction_open") != daily.get("open"):
+        return None
+    session = date.fromisoformat(day)
+    observed = None
+    for root, source in _roots():
+        ref = _daily(root, code, session)
+        if not ref:
+            continue
+        if any(daily.get(key) != value for key, value in ref.items()):
+            return None
+        dat = _session(root, code, session, MINUTE_PERIOD)
+        if dat is None:
+            continue
+        prints = [(r[1].strftime("%H:%M:%S"), float(r[3]), int(r[6]) * LOT_TO_SHARES, int(r[7]))
+                  for _, r in iter_minute_rows(dat, dat.records, frozenset(_GRID[:2]))]
+        if not prints:
+            continue
+        if tuple(r[0] for r in prints) != _GRID[:2] or prints[0][1] != ref["open"]:
+            return None
+        for _, price, qty, amount in prints:
+            if (qty <= 0 or amount <= 0 or not ref["low"] <= price <= ref["high"]
+                    or not ref["low"] * qty - 1 <= amount <= ref["high"] * qty + 1):
+                return None
+        if (abs(prints[0][1] * prints[0][2] - prints[0][3]) > 1
+                or sum(r[2] for r in prints) > ref["volume"]
+                or sum(r[3] for r in prints) > ref["amount"]):
+            return None
+        if observed is not None and observed != prints:
+            return None
+        if observed is None:
+            observed, origin = prints, source
+    return (observed[1][1], observed[1][2], origin) if observed else None
+
+
 def _reconciles(rows, daily):
     # Native minute turnover is truncated to whole CNY independently on each bar.
     residual = daily["amount"] - sum(row[4] for row in rows)
