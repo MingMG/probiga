@@ -83,12 +83,60 @@
         return html + '</div>';
     }
 
+    function renderMatrix(mdata, esc) {
+        if (!mdata || typeof mdata !== 'object') return '';
+        const done = mdata.status === 'COMPLETE';
+        const specs = Array.isArray(mdata.arm_specs) ? mdata.arm_specs : [];
+        const dayArms = (done && mdata.arm_results && typeof mdata.arm_results === 'object') ? mdata.arm_results : null;
+        let html = '<div class="qmt-results" style="margin-top:18px"><div class="qr-heading"><div>' +
+            '<h2>2027 前瞻并行对照矩阵（8组纯模拟）</h2>' +
+            '<p>同步跟踪主线资金门槛（8% / 5% / 仅正流入 + 修复小池重排漂移）与首阴市场量能门控（非缩量≥90%+20日线上+红开&lt;50% / 1.5~2.0万亿+红开&lt;50%），不改实盘参数、不发送真实委托。</p>' +
+            '</div><span class="qr-simulation">仅模拟 · 5万元起始</span></div>';
+        html += '<section class="qr-panel"><div class="qr-hero-top"><h3>' +
+            [mdata.trade_date || mdata.latest_date || mdata.first_date || '2027-01-04', labels[mdata.status] || mdata.status || '等待结算'].filter(Boolean).join(' · ') +
+            '</h3><span>已结算 ' + (mdata.settled_sessions || 0) + ' 个交易日 · 首个交易日 ' + (day(mdata.first_date) || '2027-01-04') + '</span></div>';
+        if (mdata.message) html += '<p class="qr-run-note" role="status">' + esc(mdata.message) + '</p>';
+        if (dayArms) {
+            const env = mdata.env || {};
+            const amtWy = Number.isFinite(env.amount_yi) ? (env.amount_yi / 10000).toFixed(2) + '万亿' : '—';
+            const vs20 = Number.isFinite(env.amt_vs_20d_pct) ? ((env.amt_vs_20d_pct >= 0 ? '+' : '') + env.amt_vs_20d_pct.toFixed(1) + '%') : '—';
+            const ma20 = env.ew_above_ma20 === true ? '站上20日线' : (env.ew_above_ma20 === false ? '破20日线' : '—');
+            html += '<div class="qr-roster"><span>信号日量能 ' + esc(amtWy) + '（较20日均 ' + esc(vs20) + '）</span>' +
+                '<span>' + esc(ma20) + '</span><span>次日高开比例 ' + pct(mdata.breadth) + '</span></div></section>';
+            const baseEq = dayArms.ml_base_8pct ? dayArms.ml_base_8pct.equity : NaN;
+            const ordered = specs.length ? specs : Object.keys(dayArms).map(k => ({key: k, group: '—', label: k}));
+            const rows = ordered.filter(a => dayArms[a.key]).map(a => {
+                const v = dayArms[a.key];
+                const winRate = v.closed_count > 0 ? ((v.win_count / v.closed_count) * 100).toFixed(1) + '% (' + v.win_count + '/' + v.closed_count + ')' : '—';
+                const diffBase = Number.isFinite(baseEq) && a.key !== 'ml_base_8pct' ? signed(v.equity - baseEq) : '基准';
+                return ['<b>' + esc(a.label) + '</b><small style="display:block;color:#64748b">' + esc(a.group) + '</small>',
+                    amount(v.equity), diffBase, signed(v.daily_pnl), signed(v.total_pnl),
+                    signed(v.return_pct, true), pct(v.drawdown_pct), esc(winRate), amount(v.cash)];
+            });
+            html += table('8 组模拟净值对照', ['分组与口径', '总资产', '较基准差额', '当日净利', '累计净利', '累计收益率', '最大回撤', '平仓胜率', '可用现金'], rows);
+        } else {
+            html += '</section>';
+            if (specs.length) {
+                html += table('已登记并行对照分组（2027-01-04 起每日 16:15 自动同步结算）',
+                    ['分组代码', '对照维度', '规则说明', '起始资金'],
+                    specs.map(a => [esc(a.key), esc(a.group), esc(a.label), amount(mdata.initial_cash || 50000, 0)]));
+            }
+        }
+        return html + '</div>';
+    }
+
     async function load(container, date, request, esc) {
         const token = {};
         container.auctionRequest = token;
         try {
-            const data = await request('/api/planb-auction' + (day(date) ? '?date=' + date : ''), 12000, {cache:'no-store'});
-            if (container.auctionRequest === token) container.innerHTML = render(data, date, esc);
+            const qs = day(date) ? '?date=' + date : '';
+            const [data, mdata] = await Promise.all([
+                request('/api/planb-auction' + qs, 12000, {cache:'no-store'}),
+                request('/api/planb-forward-matrix' + qs, 12000, {cache:'no-store'}).catch(() => null),
+            ]);
+            if (container.auctionRequest === token) {
+                container.innerHTML = render(data, date, esc) + renderMatrix(mdata, esc);
+            }
         } catch (err) {
             if (container.auctionRequest !== token) return;
             container.innerHTML = '<div class="qmt-results"><section class="qr-empty" role="alert">' +

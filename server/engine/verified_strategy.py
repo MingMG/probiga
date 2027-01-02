@@ -422,6 +422,8 @@ def _load_frame(engine: Engine, td: str) -> tuple[pd.DataFrame, dict[str, dict[s
                 ind_chg[(d, ind)] = float(grp["change_pct"].median())
     mdf = pd.DataFrame(rows).set_index("date")
     mdf["amt_ratio"] = mdf["amt"] / mdf["amt"].rolling(5).mean()
+    mdf["amt_ma20"] = mdf["amt"].shift(1).rolling(20, min_periods=10).mean()
+    mdf["amt_vs_20d_pct"] = (mdf["amt"] / mdf["amt_ma20"] - 1.0) * 100.0
     mdf["prev1_up"] = mdf["up"].shift(1)
     mdf["idx_ma20"] = mdf["idx"].rolling(20).mean()
     mdf["ret10"] = (mdf["idx"] / mdf["idx"].shift(10) - 1.0) * 100.0
@@ -472,6 +474,34 @@ def _score(sub: pd.DataFrame) -> pd.DataFrame:
     sub["inflow_ratio"] = sub["main_net_inflow"] / sub["amount"]
     sub["sc"] = sub["cf5_ratio"].rank(pct=True) * 60 + sub["inflow_ratio"].rank(pct=True) * 40
     return sub.sort_values("sc", ascending=False)
+
+
+def _score_stable(sub: pd.DataFrame, universe: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Rank candidates against a frozen eligible universe so loosening floors never reorders survivors."""
+    if sub.empty:
+        out = sub.copy()
+        out["inflow_ratio"] = pd.Series(dtype=float)
+        out["sc"] = pd.Series(dtype=float)
+        return out
+    ref = sub if universe is None or universe.empty else universe
+    ref = ref.sort_index().copy()
+    five = pd.to_numeric(ref["cf5_ratio"], errors="coerce")
+    amt = pd.to_numeric(ref["amount"], errors="coerce").replace(0, np.nan)
+    today = pd.to_numeric(ref["main_net_inflow"], errors="coerce") / amt * 100.0
+    valid = five.notna() & today.notna()
+    pool = ref.loc[valid]
+    if pool.empty:
+        return _score(sub)
+    n_pool = len(pool)
+    sc_series = (3.0 * five.loc[valid].rank() + 2.0 * today.loc[valid].rank()) * (20.0 / n_pool)
+    out = sub.sort_index().copy()
+    out["inflow_ratio"] = pd.to_numeric(out["main_net_inflow"], errors="coerce") / pd.to_numeric(out["amount"], errors="coerce").replace(0, np.nan)
+    out["sc"] = sc_series.reindex(out.index)
+    missing = out["sc"].isna()
+    if missing.any():
+        fallback = _score(out.loc[missing])
+        out.loc[missing, "sc"] = fallback["sc"]
+    return out.sort_values("sc", ascending=False, kind="stable")
 
 
 def _filter(s0: pd.DataFrame, lo: float, hi: float, min_amt: float, *, max_vol: float | None = None,
@@ -1609,6 +1639,9 @@ def build_post_close_plan(
             "hud_up_pct": round(hud, 2),
             "prev1_up_pct": None if math.isnan(prev1) else round(prev1, 2),
             "amt_ratio": None if math.isnan(amt_ratio) else round(amt_ratio, 3),
+            "total_amount_yi": None if math.isnan(_f(m.get("amt"), float("nan"))) else round(_f(m.get("amt")), 1),
+            "amt_ma20_yi": None if math.isnan(_f(m.get("amt_ma20"), float("nan"))) else round(_f(m.get("amt_ma20")), 1),
+            "amt_vs_20d_pct": None if math.isnan(_f(m.get("amt_vs_20d_pct"), float("nan"))) else round(_f(m.get("amt_vs_20d_pct")), 1),
             "ret10_pct": None if (ret10 is None or math.isnan(ret10)) else round(ret10, 2),
             "zt_cnt": zt_cnt,
             "dt_cnt": dt_cnt,

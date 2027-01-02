@@ -719,11 +719,36 @@ def _build_funding_calendar_section(conn: Connection, td_str: str) -> dict[str, 
             ).fetchone()
             n_lift = int(l_row[0] or 0) if l_row else 0
             amt_lift_yi = round(float(l_row[1] or 0.0) / 1e8, 1) if l_row else 0.0
+            top_items: list[dict[str, Any]] = []
+            if n_lift > 0:
+                t_rows = conn.execute(
+                    text(
+                        "SELECT stock_code, short_name, lift_date, amount, ratio "
+                        "FROM st_stock_lifting_last_month "
+                        "WHERE lift_date BETWEEN :s AND :e "
+                        "ORDER BY amount DESC LIMIT 3"
+                    ),
+                    {"s": td_str, "e": l_end},
+                ).fetchall()
+                for tr in t_rows:
+                    top_items.append({
+                        "code": str(tr[0] or "").zfill(6),
+                        "name": str(tr[1] or tr[0] or ""),
+                        "lift_date": str(tr[2] or "")[:10],
+                        "amount_yi": round(float(tr[3] or 0.0) / 1e8, 2),
+                        "ratio_pct": round(float(tr[4] or 0.0), 2) if tr[4] is not None else None,
+                    })
+            top_suffix = (
+                "（前排：" + "、".join(f"{it['name']} {it['amount_yi']:.1f}亿" for it in top_items[:2]) + "）"
+                if top_items
+                else ""
+            )
             lifting_info = {
                 "available": True,
                 "next_7d_count": n_lift,
                 "next_7d_amount_yi": amt_lift_yi,
-                "status_label": f"未来7日解禁 {n_lift} 只（约 {amt_lift_yi:.1f} 亿）",
+                "top_items": top_items,
+                "status_label": f"未来7日解禁 {n_lift} 只（约 {amt_lift_yi:.1f} 亿）{top_suffix}",
             }
     except Exception:
         pass
@@ -1308,12 +1333,16 @@ def _build_capital_game_section(
                     if len(m_row) >= 2
                     else None
                 )
+                m_td = str(m_row[0][0])[:10]
                 margin_feed = {
                     "available": True,
-                    "trade_date": str(m_row[0][0])[:10],
+                    "trade_date": m_td,
                     "rzye_yi": rzye_yi,
                     "delta_yi": delta_yi,
-                    "status_label": f"融资余额 {rzye_yi:,.1f} 亿" + (f"（日变 {delta_yi:+.1f} 亿）" if delta_yi is not None else ""),
+                    "status_label": (
+                        f"融资余额 {rzye_yi:,.1f} 亿"
+                        + (f"（日变 {delta_yi:+.1f} 亿 · 截至 {m_td}）" if delta_yi is not None else f"（截至 {m_td}）")
+                    ),
                 }
     except Exception:
         pass
