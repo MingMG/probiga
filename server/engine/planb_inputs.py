@@ -15,6 +15,7 @@ from tools import run_causal_research as replay
 
 # Sealed sessions for both ranking and execution, including original file hashes and revision.
 TAPE_DIGEST = "8ad9b816d4c5e89875da1dfa8037637ecad0d4704f856ce4fd7d72313e903bd5"
+SSE_DIGEST = "84e9577306a06bb52e0fb96eee32efbe5e7e681a685958d3e85f1a947f5e7510"
 
 
 def protocol():
@@ -41,7 +42,7 @@ def _request(job, receipt):
         raise ValueError("invalid Plan B source identity")
     return dict(study=replay.PLANB, source_job=job, source_receipt=receipt, protocol=protocol(),
                 capital=50000, start="2025-12-01", source_start="2026-01-05", end="2026-12-30",
-                tape_digest=TAPE_DIGEST)
+                tape_digest=TAPE_DIGEST, sse_digest=SSE_DIGEST)
 
 
 def validate_request(request):
@@ -226,6 +227,39 @@ def _attach_session(market, proof, auction, grid):
         raise ValueError("conflicting supplemental minute cache")
 
 
+def _index_closes(market, digest):
+    """QMT index bars are public at close. Bind the exact series, distinct from 000001.SZ."""
+    from datetime import date
+    from integrations.qmt.datadir import DAILY_PERIOD, iter_index_daily_rows, load_dat
+    from server.engine.replay_archive import _roots
+
+    path = market.folder / "sse-index.json"
+    if not path.exists():
+        dates = [date.fromisoformat(day) for day in market.calendar]
+        for root, _ in _roots():
+            archive = load_dat(root, "SH", DAILY_PERIOD, "000001")
+            if archive is None:
+                continue
+            series = [(dt.isoformat(), row[-1], float(row[4]), float(row[9]))
+                      for dt, row in iter_index_daily_rows(archive, dates)]
+            blob = json.dumps(series, separators=(",", ":"), allow_nan=False).encode()
+            if replay._hash(blob) == digest:
+                temp = path.with_suffix(".part")
+                temp.write_bytes(blob)
+                replay._receipt_io(temp.replace, path)
+                break
+        else:
+            raise ValueError("Plan B SSE Composite archive unavailable or changed")
+    rows = json.loads(_verified(path, digest))
+    if ([r[0] for r in rows] != list(market.calendar)
+            or any(symbol != "000001.SH" or not (0 < close < math.inf and 0 < prev < math.inf)
+                   or (i and abs(rows[i-1][2] - prev) > .0011)
+                   for i, (_, symbol, close, prev) in enumerate(rows))):
+        raise ValueError("invalid SSE Composite coverage")
+    market.hashes[path.name] = digest
+    return [r[2] for r in rows]
+
+
 def run(engine, folder, request):
     from server.engine import planb_study
 
@@ -234,6 +268,7 @@ def run(engine, folder, request):
         raise ValueError("Plan B source or protocol changed")
     market = replay.Market(None, folder, time.monotonic() + 1200)
     _load(market, folder.parent / request["source_job"], request, original)
+    market.sse_closes = _index_closes(market, request["sse_digest"])
     market.engine = engine
     _supplement_dividends(market, request)
     _supplement_minutes(market, request["tape_digest"])

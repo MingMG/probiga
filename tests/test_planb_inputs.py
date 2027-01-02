@@ -10,6 +10,24 @@ from server.engine import planb_inputs as inputs
 from tools import run_causal_research as replay
 
 
+def test_index_identity_coverage_and_archive_integrity(tmp_path):
+    from types import SimpleNamespace
+    market = SimpleNamespace(folder=tmp_path, calendar=["2026-01-05", "2026-01-06"], hashes={})
+    path = tmp_path / "sse-index.json"
+    def bind(symbol="000001.SH", previous=3000):
+        data = [[market.calendar[0], symbol, 3000, 2950], [market.calendar[1], symbol, 3200, previous]]
+        path.write_text(json.dumps(data))
+        return inputs._index_closes(market, replay._hash(path.read_bytes()))
+    assert bind() == [3000, 3200]
+    digest = market.hashes[path.name]
+    with pytest.raises(ValueError, match="coverage"):
+        bind("000001.SZ")
+    with pytest.raises(ValueError, match="coverage"):
+        bind(previous=3010)
+    with pytest.raises(ValueError, match="digest mismatch"):
+        inputs._index_closes(market, digest)
+
+
 def test_supplement_requires_frozen_tape_and_matching_auction_and_turnover(tmp_path):
     import numpy as np
     from server.engine.causal_replay import _GRID
