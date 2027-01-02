@@ -778,6 +778,7 @@
         var halfQty = qty >= 200 ? Math.floor((qty / 2) / 100) * 100 : 0;
         var sevCls = h.severity === 'danger' ? 'is-danger' : (h.severity === 'warning' ? 'is-warn' : 'is-safe');
         var dnH = h.drive_nature || null;
+        var raH = (h.regulatory_anomaly && h.regulatory_anomaly.has_risk) ? h.regulatory_anomaly : null;
         var srcLabel = h.source === 'USER_MAIN_PORTFOLIO' ? '东财主账户' : (h.source === 'GUOJIN_REAL' ? '国金实盘' : '实盘持仓');
         var aiPrompt = '帮我诊断实盘持仓 ' + h.stock_code + ' ' + (h.stock_name || '') +
             '（现价 ' + fmtNum(px, dec) + (cost ? '，成本 ' + fmtNum(cost, dec) : '') +
@@ -793,6 +794,7 @@
             '<button type="button" class="sc-v2-btn sc-v2-btn-copy" data-sc-copy="' + esc(h.stock_code) + '" data-sc-copy-lbl="' + esc(h.stock_code + ' ' + (h.stock_name || '')) + '">📋 复制</button>' +
             badge(h.label || '持有跟踪', h.severity || 'neutral') +
             ((dnH && dnH.label) ? '<span title="' + esc(dnH.reason || '') + '">' + badge(dnH.label, dnH.tone || 'neutral') + '</span>' : '') +
+            (raH ? '<span title="' + esc(raH.reason || '') + '">' + badge(raH.short_label || raH.label, raH.tone || 'warning') + '</span>' : '') +
             '<span style="font-size:11.5px;color:#64748b">' + esc((h.industry ? h.industry + ' · ' : '') + srcLabel) + '</span>' +
             '</div></div>' +
             '<div class="sc-v2-actions">' +
@@ -825,6 +827,7 @@
         var limitPx = Number(vp.limit_price || dPx || 0);
         var tierBadgeLbl = vp.tier_badge || x.tier_badge || (isA ? '⚡ A级小仓解痒' : '🔥 S级重拳出击');
         var dnC = x.drive_nature || null;
+        var raC = (x.regulatory_anomaly && x.regulatory_anomaly.has_risk) ? x.regulatory_anomaly : null;
 
         // True compounding + SM_BRAKE dynamic share calculation
         var cs = optsCtx.compoundSizing || {};
@@ -881,6 +884,7 @@
             badge(isStandby ? ('🔇 静默备选 · ' + tierBadgeLbl) : tierBadgeLbl, isStandby ? 'neutral' : (isA ? 'warning' : 'danger')) +
             badge(lt.label || '待09:26确认', lt.tone || 'neutral') +
             ((dnC && dnC.label) ? '<span title="' + esc(dnC.reason || '') + '">' + badge(dnC.label, dnC.tone || 'neutral') + '</span>' : '') +
+            (raC ? '<span title="' + esc(raC.reason || '') + '">' + badge(raC.short_label || raC.label, raC.tone || 'warning') + '</span>' : '') +
             '<span style="font-size:11.5px;color:#64748b">' + esc(x.industry || '') + (vp.rank_label ? ' · ' + esc(vp.rank_label) : '') + '</span>' +
             '</div>' +
             ((dnC && dnC.reason) ? '<div style="font-size:11.5px;color:#475569;margin-top:3px">' + esc(dnC.reason) + '</div>' : '') +
@@ -1125,8 +1129,8 @@
         }
         oppHtml += '</section>';
 
-        // Place Holdings FIRST, followed immediately by V3 4-Gear Follow-Market Desk, then fixed S/A reference pool
-        html += holdingsHtml + '<div id="scFollowMarketMount"></div>' + oppHtml;
+        // Place Holdings FIRST, followed by V3 4-Gear Follow-Market Desk, 5-Dim Market Behavior Panel, then fixed S/A pool
+        html += holdingsHtml + '<div id="scFollowMarketMount"></div><div id="scMarketBehaviorMount"></div>' + oppHtml;
 
         // =========================================================================
         // 5. COMPACT 2-COL UTILITY ROW: INSTANT DIAGNOSIS + HOTSPOT RADAR
@@ -1221,6 +1225,14 @@
                 usedSlots: hSplit.usedSlots,
                 remainingCash: remainingCash,
                 compoundSizing: cs
+            });
+        }
+
+        // Mount 5-Dimension Market Behavior & Capital Context Panel (read-only environmental deduction)
+        var mbMount = container.querySelector('#scMarketBehaviorMount');
+        if (mbMount && global.MarketBehaviorPanel && typeof global.MarketBehaviorPanel.mount === 'function') {
+            global.MarketBehaviorPanel.mount(mbMount, {
+                tradeDate: currentTradeDate
             });
         }
 

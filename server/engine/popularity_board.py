@@ -301,6 +301,12 @@ def _build_day_snapshot_bundle(engine: Engine, trade_date: str, all_dates_desc: 
             text("SELECT stock_code, short_name, industry, market_cap FROM sm_stock_snapshot"),
             conn,
         )
+        try:
+            from server.engine.market_behavior_engine import load_benchmark_returns
+
+            bench_returns = load_benchmark_returns(conn, trade_date)
+        except Exception:
+            bench_returns = {}
 
     if kdf.empty:
         raise ValueError(f"{trade_date} 附近无有效日线数据")
@@ -496,6 +502,7 @@ def _build_day_snapshot_bundle(engine: Engine, trade_date: str, all_dates_desc: 
     ret5 = _ret_k(5)
     ret10 = _ret_k(10)
     ret20 = _ret_k(20)
+    ret30 = _ret_k(30)
     ret20_prev = np.full_like(ret20, np.nan)
     ret20_prev[1:] = ret20[:-1]
     prev_zt = np.zeros_like(is_zt)
@@ -578,7 +585,9 @@ def _build_day_snapshot_bundle(engine: Engine, trade_date: str, all_dates_desc: 
         "ret5": ret5,
         "ret10": ret10,
         "ret20": ret20,
+        "ret30": ret30,
         "ret20_prev": ret20_prev,
+        "bench_returns": bench_returns,
         "prev_zt": prev_zt,
         "ind_rank": ind_rank,
         "ind_med_col": ind_med_col,
@@ -876,12 +885,15 @@ def build_popularity_board(
     c_stats: dict[str, dict[str, Any]] = {}
     recent_daily_board_stats: list[dict[str, Any]] = []
 
-    # Pre-collect contestant rolling returns AND daily Top-3 consensus settlement over last 10 sessions
+    # Pre-collect contestant rolling returns (10d + recent 5d) AND daily Top-3 consensus settlement
     per_c_rets: dict[str, list[float]] = {c.cid: [] for c in CONTESTANTS}
+    per_c_rets_5d: dict[str, list[float]] = {c.cid: [] for c in CONTESTANTS}
     per_c_prim_rets: dict[str, list[float]] = {c.cid: [] for c in CONTESTANTS}
+    recent_5d_cutoff = max(lookback_start, t_idx - 5)
 
     for ht in hist_indices:
         h_next = ht + 1
+        in_5d = ht >= recent_5d_cutoff
         votes_h: dict[int, list[int]] = {}  # si -> [total, primary]
         for spec in CONTESTANTS:
             picks = _evaluate_contestant_day(bundle, spec, ht, univ, exclude_yz)
@@ -898,6 +910,8 @@ def build_popularity_board(
                 if bundle["traded"][h_next, si] and np.isfinite(bundle["chg"][h_next, si]):
                     r_next = float(bundle["chg"][h_next, si])
                     per_c_rets[spec.cid].append(r_next)
+                    if in_5d:
+                        per_c_rets_5d[spec.cid].append(r_next)
                     if rank_pos == 0:
                         per_c_prim_rets[spec.cid].append(r_next)
 
@@ -920,10 +934,13 @@ def build_popularity_board(
     hot_count = 0
     for spec in CONTESTANTS:
         arr = per_c_rets[spec.cid]
+        arr5 = per_c_rets_5d[spec.cid]
         parr = per_c_prim_rets[spec.cid]
         n_tr = len(arr)
         avg_r = float(np.mean(arr)) if n_tr else None
+        avg_r5 = float(np.mean(arr5)) if arr5 else None
         wr = float(np.mean([x > 0 for x in arr]) * 100.0) if n_tr else None
+        wr5 = float(np.mean([x > 0 for x in arr5]) * 100.0) if arr5 else None
         p_avg = float(np.mean(parr)) if parr else None
         is_hot = bool(n_tr >= 5 and avg_r is not None and avg_r > 0.0)
         if is_hot:
@@ -936,8 +953,10 @@ def build_popularity_board(
             "rule_summary": spec.rule_summary,
             "recent_n": n_tr,
             "recent_avg_pct": _safe_round(avg_r, 2),
+            "recent_5d_avg_pct": _safe_round(avg_r5, 2),
             "recent_primary_avg_pct": _safe_round(p_avg, 2),
             "recent_win_rate": _safe_round(wr, 1),
+            "recent_5d_win_rate": _safe_round(wr5, 1),
             "is_hot": is_hot,
         }
 
@@ -988,6 +1007,10 @@ def build_popularity_board(
     )
     max_votes = len(votes_map[ranked_sis[0]]) if ranked_sis else 1
 
+    from server.engine.market_behavior_engine import benchmark_index_for_stock, evaluate_regulatory_anomaly
+
+    bench_returns = bundle.get("bench_returns") or {}
+    ret30_mat = bundle.get("ret30")
     items: list[dict[str, Any]] = []
     for rk, si in enumerate(ranked_sis[:limit], 1):
         voters = votes_map[si]
@@ -996,6 +1019,11 @@ def build_popularity_board(
         is688 = bool(bundle["is_688"][si])
         is300 = bool(bundle["is_300"][si])
         board_label = "科创688(需50万)" if is688 else ("创业300" if is300 else "主板")
+        b_code, _ = benchmark_index_for_stock(code)
+        bm = bench_returns.get(b_code) or {"ret_10d": 0.0, "ret_30d": 0.0}
+        r10_v = _safe_round(bundle["ret10"][t_idx, si], 2)
+        r30_v = _safe_round(ret30_mat[t_idx, si], 2) if ret30_mat is not None else None
+        reg_anom = evaluate_regulatory_anomaly(code, r10_v, r30_v, bm.get("ret_10d", 0.0), bm.get("ret_30d", 0.0))
 
         # Real next-day settlement (STRICTLY null when trade_date is latest session!)
         next_close_pct = None
@@ -1044,6 +1072,7 @@ def build_popularity_board(
             "next_close_pct": next_close_pct,
             "next_high_pct": next_high_pct,
             "next_open_pct": next_open_pct,
+            "regulatory_anomaly": reg_anom,
             "top_styles": [{"name": k, "count": v} for k, v in top_styles],
             "voters": voters,
         })
@@ -1062,13 +1091,18 @@ def build_popularity_board(
             "top10_win_rate": _safe_round(float(np.mean([x > 0 for x in top10_r]) * 100.0), 1) if top10_r else None,
         }
 
-    # Style leaderboard (10-day rolling real average next-day return per style)
+    # Style leaderboard (10-day + 5-day rolling real average next-day return per style)
     style_summary = []
     for st in STYLE_CATALOG:
         sid = st["id"]
         sub_c = [c_stats[c.cid] for c in CONTESTANTS if c.style_id == sid]
         avgs = [x["recent_avg_pct"] for x in sub_c if x["recent_avg_pct"] is not None]
+        avgs5 = [x["recent_5d_avg_pct"] for x in sub_c if x["recent_5d_avg_pct"] is not None]
         wrs = [x["recent_win_rate"] for x in sub_c if x["recent_win_rate"] is not None]
+        wrs5 = [x["recent_5d_win_rate"] for x in sub_c if x["recent_5d_win_rate"] is not None]
+        a10 = _safe_round(float(np.mean(avgs)), 2) if avgs else None
+        a5 = _safe_round(float(np.mean(avgs5)), 2) if avgs5 else None
+        delta = _safe_round(a5 - a10, 2) if (a5 is not None and a10 is not None) else None
         style_summary.append({
             "id": sid,
             "name": st["name"],
@@ -1077,8 +1111,11 @@ def build_popularity_board(
             "desc": st["desc"],
             "count": len(sub_c),
             "hot_count": sum(1 for x in sub_c if x["is_hot"]),
-            "avg_next_pct": _safe_round(float(np.mean(avgs)), 2) if avgs else None,
+            "avg_next_pct": a10,
+            "avg_next_5d_pct": a5,
+            "momentum_delta_pct": delta,
             "avg_win_rate": _safe_round(float(np.mean(wrs)), 1) if wrs else None,
+            "avg_win_rate_5d": _safe_round(float(np.mean(wrs5)), 1) if wrs5 else None,
         })
     style_summary.sort(key=lambda x: -(x["avg_next_pct"] if x["avg_next_pct"] is not None else -99.0))
 

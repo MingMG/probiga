@@ -253,6 +253,7 @@
                 pickHtml += visible.slice(0, 10).map(function (st) {
                     var trapped = st.is_688 || st.is_st || Number(st.pullback_pct || 0) >= 4.0 || (st.landmines && st.landmines.length);
                     var dn = st.drive_nature || null;
+                    var ra = (st.regulatory_anomaly && st.regulatory_anomaly.has_risk) ? st.regulatory_anomaly : null;
                     var cf = st.capital_flow_breakdown || null;
                     var cfTxt = (cf && cf.available) ? esc(cf.main_label || '—') : '—';
                     var budget = Math.min(Math.max(0, remainingCash), Math.max(0, followBudget));
@@ -268,6 +269,7 @@
                         '    <button type="button" class="sc-v2-btn sc-v2-btn-copy" data-sc-copy="' + esc(st.stock_code) + '" data-sc-copy-lbl="' + esc(st.stock_code + ' ' + st.stock_name) + '">📋 复制</button>' +
                         '    <span class="fm-badge info">' + esc(st.bucket_label) + '</span>' +
                         ((dn && dn.label) ? '<span class="fm-badge ' + esc(dn.tone || '') + '" title="' + esc(dn.reason || '') + '">' + esc(dn.label) + '</span>' : '') +
+                        (ra ? '<span class="fm-badge ' + esc(ra.tone || 'warning') + '" title="' + esc(ra.reason || '') + '">' + esc(ra.short_label || ra.label) + '</span>' : '') +
                         (st.is_held ? '<span class="fm-badge danger">💼 你已持有</span>' : '') +
                         '  </div>' +
                         '  <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">' +

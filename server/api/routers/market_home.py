@@ -2535,3 +2535,20 @@ def market_popularity_board(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/market/behavior-context")
+def market_behavior_context(
+    requested: str | None = Query(default=None, alias="date"),
+    force: bool = Query(default=False),
+) -> dict:
+    from server.engine.market_behavior_engine import build_market_behavior_context
+
+    try:
+        return build_market_behavior_context(
+            get_engine(),
+            requested_date=requested,
+            force=force,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

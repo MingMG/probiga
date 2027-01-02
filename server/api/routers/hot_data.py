@@ -16090,6 +16090,71 @@ def run_recommended_stocks(
     )
 
 
+_INSTITUTIONAL_LHB_NAMES = ("机构专用", "机构", "机构投资者")
+
+
+def _read_lhb_institutional_summary(stock_code: str, trade_date: str) -> dict:
+    """Read strictly verified institutional LHB seats (<= trade_date) without misattributing total LHB net."""
+    inst_rows = _read_sql("""
+        SELECT trade_date, reason, operate_name, a_buy_amount, a_sell_amount, a_net_amount
+        FROM st_a_list_info
+        WHERE stock_code = :c
+          AND trade_date >= DATE_SUB(:td, INTERVAL 30 DAY)
+          AND trade_date <= :td
+          AND operate_name IN ('机构专用', '机构', '机构投资者')
+    """, {"c": stock_code, "td": trade_date})
+    # Deduplicate overlapping listing reasons on the same trade_date: keep the single reason
+    # with largest gross institutional turnover so multiple distinct institutional seats on one
+    # reason are preserved while multi-reason duplicates are never double-counted.
+    by_day_reason: dict[str, dict[str, list[dict]]] = {}
+    for row in inst_rows or []:
+        d = str(row.get("trade_date") or "")[:10]
+        r = str(row.get("reason") or "")
+        by_day_reason.setdefault(d, {}).setdefault(r, []).append(row)
+    inst_net_buy = 0.0
+    inst_seat_count = 0
+    inst_days = 0
+    for d, rmap in by_day_reason.items():
+        best_rows = max(
+            rmap.values(),
+            key=lambda grp: sum(
+                abs(float(x.get("a_buy_amount") or 0)) + abs(float(x.get("a_sell_amount") or 0))
+                for x in grp
+            ),
+        )
+        inst_days += 1
+        inst_seat_count += len(best_rows)
+        for x in best_rows:
+            net = x.get("a_net_amount")
+            if net is not None:
+                inst_net_buy += float(net)
+            else:
+                inst_net_buy += float(x.get("a_buy_amount") or 0) - float(x.get("a_sell_amount") or 0)
+
+    daily_rows = _read_sql("""
+        SELECT trade_date, a_net_amount, a_amount
+        FROM st_a_list_daily
+        WHERE stock_code = :c
+          AND trade_date >= DATE_SUB(:td, INTERVAL 30 DAY)
+          AND trade_date <= :td
+    """, {"c": stock_code, "td": trade_date})
+    daily_best: dict[str, tuple[float, float]] = {}
+    for row in daily_rows or []:
+        d = str(row.get("trade_date") or "")[:10]
+        gross = abs(float(row.get("a_amount") or 0))
+        net = float(row.get("a_net_amount") or 0)
+        prev = daily_best.get(d)
+        if prev is None or gross > prev[0]:
+            daily_best[d] = (gross, net)
+    return {
+        "lhb_days": len(daily_best),
+        "lhb_total_net_buy": sum(v[1] for v in daily_best.values()),
+        "inst_days": inst_days,
+        "inst_seat_count": inst_seat_count,
+        "inst_net_buy": inst_net_buy,
+    }
+
+
 def _compute_mainforce_behavior_fast(
     stock_code: str,
     trade_date: str = None,
@@ -16177,14 +16242,12 @@ def _compute_mainforce_behavior_fast(
     holder = holder_rows[0] if holder_rows else {}
     holder_change = float(holder.get("holder_num_ratio") or 0) if holder else 0
 
-    lhb_rows = _read_sql("""
-        SELECT COUNT(*) AS cnt, SUM(a_net_amount) AS inst_net_buy
-        FROM st_a_list_daily
-        WHERE stock_code = :c AND trade_date >= DATE_SUB(:td, INTERVAL 30 DAY)
-    """, {"c": stock_code, "td": trade_date})
-    lhb = lhb_rows[0] if lhb_rows else {}
-    lhb_count = int(lhb.get("cnt") or 0)
-    lhb_net_buy = float(lhb.get("inst_net_buy") or 0)
+    lhb = _read_lhb_institutional_summary(stock_code, trade_date)
+    lhb_count = int(lhb["lhb_days"])
+    lhb_total_net_buy = float(lhb["lhb_total_net_buy"])
+    inst_seat_count = int(lhb["inst_seat_count"])
+    inst_days = int(lhb["inst_days"])
+    inst_net_buy = float(lhb["inst_net_buy"])
 
     price_chg = float(snapshot.get("change_pct") or 0)
     chg3 = float(snapshot.get("change_3d") or 0)
@@ -16296,14 +16359,16 @@ def _compute_mainforce_behavior_fast(
 
     inst_score = 50
     inst_direction = "中性"
-    if lhb_count > 0 and lhb_net_buy > 0:
+    if inst_seat_count > 0 and inst_net_buy > 0:
         inst_score = 72
         inst_direction = "建仓"
-        inst_detail = f"近30日{lhb_count}次龙虎榜，机构净买入{lhb_net_buy/1e8:.2f}亿"
-    elif lhb_count > 0 and lhb_net_buy < 0:
+        inst_detail = f"近30日{inst_days}日机构专用席位上榜（{inst_seat_count}席），机构净买入{inst_net_buy/1e8:.2f}亿"
+    elif inst_seat_count > 0 and inst_net_buy < 0:
         inst_score = 26
         inst_direction = "出货"
-        inst_detail = f"近30日{lhb_count}次龙虎榜，机构净卖出{abs(lhb_net_buy)/1e8:.2f}亿"
+        inst_detail = f"近30日{inst_days}日机构专用席位上榜（{inst_seat_count}席），机构净卖出{abs(inst_net_buy)/1e8:.2f}亿"
+    elif lhb_count > 0:
+        inst_detail = f"近30日{lhb_count}日龙虎榜（无机构专用席位；全榜净额{lhb_total_net_buy/1e8:+.2f}亿，非机构资金未归因机构）"
     else:
         inst_detail = "近30日无显著龙虎榜机构信号"
 
@@ -16342,10 +16407,12 @@ def _compute_mainforce_behavior_fast(
         _add_evidence("筹码集中", "建仓", 80, f"股东人数减少{abs(holder_change):.1f}%")
     elif holder_change > 5:
         _add_evidence("筹码分散", "出货", 78, f"股东人数增加{holder_change:.1f}%")
-    if lhb_count > 0 and lhb_net_buy > 0:
-        _add_evidence("龙虎榜", "建仓", 72, f"近30日机构净买入{lhb_net_buy/1e8:.2f}亿")
-    elif lhb_count > 0 and lhb_net_buy < 0:
-        _add_evidence("龙虎榜", "出货", 72, f"近30日机构净卖出{abs(lhb_net_buy)/1e8:.2f}亿")
+    if inst_seat_count > 0 and inst_net_buy > 0:
+        _add_evidence("龙虎榜机构", "建仓", 72, f"近30日机构专用席位净买入{inst_net_buy/1e8:.2f}亿")
+    elif inst_seat_count > 0 and inst_net_buy < 0:
+        _add_evidence("龙虎榜机构", "出货", 72, f"近30日机构专用席位净卖出{abs(inst_net_buy)/1e8:.2f}亿")
+    elif lhb_count > 0:
+        _add_evidence("龙虎榜", "中性", 55, f"近30日{lhb_count}日龙虎榜无机构席位，全榜净额{lhb_total_net_buy/1e8:+.2f}亿")
 
     weights = {"volume_price": 0.25, "capital_flow": 0.30, "kline_pattern": 0.20,
                "chip_concentration": 0.15, "institutional": 0.10}
@@ -16472,14 +16539,12 @@ def _compute_mainforce_behavior(stock_code: str, trade_date: str = None) -> dict
     sm_flows = [float(r["sm_net_inflow"] or 0) for r in flows]
 
     # ── 3. 龙虎榜数据 ──
-    lhb_rows = _read_sql("""
-        SELECT COUNT(*) AS cnt, SUM(a_net_amount) AS inst_net_buy
-        FROM st_a_list_daily
-        WHERE stock_code = :c AND trade_date >= DATE_SUB(:td, INTERVAL 30 DAY)
-    """, {"c": stock_code, "td": trade_date})
-    lhb = lhb_rows[0] if lhb_rows else {}
-    lhb_count = int(lhb.get("cnt") or 0)
-    lhb_net_buy = float(lhb.get("inst_net_buy") or 0)
+    lhb = _read_lhb_institutional_summary(stock_code, trade_date)
+    lhb_count = int(lhb["lhb_days"])
+    lhb_total_net_buy = float(lhb["lhb_total_net_buy"])
+    inst_seat_count = int(lhb["inst_seat_count"])
+    inst_days = int(lhb["inst_days"])
+    inst_net_buy = float(lhb["inst_net_buy"])
 
     # ── 4. 股东人数 ──
     holder_rows = _read_sql("""
@@ -16736,17 +16801,19 @@ def _compute_mainforce_behavior(stock_code: str, trade_date: str = None) -> dict
     inst_direction = "中性"
     inst_detail = ""
 
-    if lhb_count > 0:
-        if lhb_net_buy > 0:
-            inst_score = 70 + min(15, lhb_net_buy / 1e8 * 5)
+    if inst_seat_count > 0:
+        if inst_net_buy > 0:
+            inst_score = 70 + min(15, inst_net_buy / 1e8 * 5)
             inst_direction = "建仓"
-            inst_detail = f"近30日{lhb_count}次龙虎榜，机构净买入{lhb_net_buy/1e8:.2f}亿"
-        elif lhb_net_buy < 0:
+            inst_detail = f"近30日{inst_days}日机构专用席位上榜（{inst_seat_count}席），机构净买入{inst_net_buy/1e8:.2f}亿"
+        elif inst_net_buy < 0:
             inst_score = 25
             inst_direction = "出货"
-            inst_detail = f"近30日{lhb_count}次龙虎榜，机构净卖出{abs(lhb_net_buy)/1e8:.2f}亿"
+            inst_detail = f"近30日{inst_days}日机构专用席位上榜（{inst_seat_count}席），机构净卖出{abs(inst_net_buy)/1e8:.2f}亿"
         else:
-            inst_detail = f"近30日{lhb_count}次龙虎榜，买卖平衡"
+            inst_detail = f"近30日{inst_days}日机构专用席位买卖平衡"
+    elif lhb_count > 0:
+        inst_detail = f"近30日{lhb_count}日龙虎榜（无机构专用席位；全榜净额{lhb_total_net_buy/1e8:+.2f}亿，非机构资金未归因机构）"
     else:
         inst_detail = "近30日无龙虎榜记录"
 

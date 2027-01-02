@@ -3063,7 +3063,8 @@ class HotDataDetailHelperTest(unittest.TestCase):
                 [snapshot],
                 flow_rows,
                 [{"holder_num_ratio": 8.0}],
-                [{"cnt": 1, "inst_net_buy": -30_000_000}],
+                [{"trade_date": "2026-06-26", "reason": "日振幅达15%", "operate_name": "机构专用", "a_buy_amount": 0, "a_sell_amount": 30_000_000, "a_net_amount": -30_000_000}],
+                [{"trade_date": "2026-06-26", "a_net_amount": -30_000_000, "a_amount": 30_000_000}],
             ],
         ):
             out = hot_data._compute_mainforce_behavior_fast("000001", "2026-06-26")
@@ -3072,7 +3073,7 @@ class HotDataDetailHelperTest(unittest.TestCase):
         evidence_dirs = {item["direction"] for item in out["evidence"]}
         self.assertIn("出货", evidence_dirs)
         self.assertIn("散户流入", evidence_text)
-        self.assertIn("机构净卖出", evidence_text)
+        self.assertIn("机构专用席位净卖出", evidence_text)
 
     def test_mainforce_fast_analysis_falls_back_to_daily_kline_when_snapshot_lags(self):
         kline_rows = []
@@ -3097,7 +3098,8 @@ class HotDataDetailHelperTest(unittest.TestCase):
                      list(reversed(kline_rows)),
                      flow_rows,
                      [],
-                     [{"cnt": 0, "inst_net_buy": 0}],
+                     [],
+                     [],
                  ],
              ):
             out = hot_data._compute_mainforce_behavior_fast("000001", "2026-07-07")
