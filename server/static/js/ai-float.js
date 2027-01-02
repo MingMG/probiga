@@ -129,9 +129,9 @@
     launcher.type = 'button';
     launcher.id = 'aiFloatLauncher';
     launcher.className = 'ai-float-launcher';
-    launcher.setAttribute('aria-label', '打开个股预期悬浮对话窗');
-    launcher.title = '打开个股预期悬浮窗（可拖动、自由缩放）';
-    launcher.innerHTML = '<span class="ai-float-dot" aria-hidden="true"></span><span>个股预期</span>';
+    launcher.setAttribute('aria-label', '打开 AI 自由问答浮窗');
+    launcher.title = '打开 AI 自由问答浮窗（可拖动、自由缩放，支持问任意股票/大盘）';
+    launcher.innerHTML = '<span class="ai-float-dot" aria-hidden="true"></span><span>🧠 AI 自由问答</span>';
 
     var win = document.createElement('section');
     win.id = 'aiFloatWindow';

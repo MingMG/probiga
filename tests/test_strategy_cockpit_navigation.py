@@ -10,7 +10,8 @@ def test_product_navigation_keeps_trading_views_and_defaults_to_market_board():
     desk = (ROOT / "server/static/trading-v3.html").read_text(encoding="utf-8")
 
     assert 'id="tab-trading" class="tab-content"' in index
-    assert 'id="tab-workbench" class="tab-content active"' in index
+    assert 'id="tab-my-cockpit" class="tab-content active"' in index
+    assert 'id="tab-workbench" class="tab-content"' in index
     assert 'id="tab-trading-day" class="tab-content"' in index
     assert 'id="tab-market-context" class="tab-content"' in index
     assert '/static/js/market-home.js?v=' in index
@@ -18,8 +19,8 @@ def test_product_navigation_keeps_trading_views_and_defaults_to_market_board():
     assert "var APP_NAV = [" in app
     assert 'id="btnLayoutToggle"' not in index
     assert 'id="navigationToggle"' in index
-    assert "var initialTab = routeTab || 'workbench';" in app
-    for route in ("overview", "positions", "candidates", "intraday", "hypotheses"):
+    assert "var initialTab = routeTab || 'my-cockpit';" in app
+    for route in ("overview", "candidates", "intraday", "hypotheses"):
         assert f"'trading-v3-{route}'" in app.split("var APP_NAV = [", 1)[1].split("var sidebarRouteByTab", 1)[0]
     for label in ["今日策略", "我的持仓", "盘中应急", "连续跟踪"]:
         assert label in desk

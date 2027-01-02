@@ -15,9 +15,9 @@
 <link rel="stylesheet" href="/static/css/qmt-strategy-results.css?v=1">
 <link rel="stylesheet" href="/static/css/project-workflow.css?v=1">
 <link rel="stylesheet" href="/static/css/command-center.css?v=1">
-<link rel="stylesheet" href="/static/css/ui-shell.css?v=20261205a">
+<link rel="stylesheet" href="/static/css/ui-shell.css?v=20270102-v2">
 <link rel="stylesheet" href="/static/css/strategy-today.css?v=a7d4b2cd10f4ec44">
-<link rel="stylesheet" href="/static/css/ai-float.css?v=20261219a">
+<link rel="stylesheet" href="/static/css/ai-float.css?v=20270102-v2">
 <script src="/static/js/vendor/chart.umd.min.js?v=4.4.0" defer></script>
 <script src="/static/js/auth.js?v=3"></script>
 </head>
@@ -32,7 +32,7 @@
   <nav class="recent-tabs-bar" id="recentTabsBar" aria-label="最近打开的模块"></nav>
   <header class="header">
     <button id="navigationToggle" class="navigation-toggle" onclick="toggleNavigation()" aria-label="展开或收起导航" aria-controls="sidebar" aria-expanded="false">☰</button>
-    <h1 id="pageTitle">A股大看板</h1>
+    <h1 id="pageTitle">今日交易</h1>
     <form class="global-stock-search" onsubmit="workbenchSearch(event)"><label class="sr-only" for="globalStockSearch">查看个股详情</label><input id="globalStockSearch" inputmode="numeric" maxlength="6" placeholder="输入6位股票代码" oninput="this.setCustomValidity('')"><button type="submit" aria-label="搜索股票">⌕</button></form>
     <label class="date-control"><span>观察日期</span><input type="date" id="datePicker" class="date-input" onchange="onDecisionDateChange()" aria-label="页面请求日期"></label>
     <button class="btn-refresh" onclick="refreshAll()">刷新</button>
@@ -43,9 +43,9 @@
   <nav class="shell-view-tabs" id="shellViewTabs" role="tablist" aria-label="当前栏目的页面" hidden></nav>
 
   <main class="content" id="contentArea" tabindex="-1">
-    <div id="tab-my-cockpit" class="tab-content"><div class="loading">正在加载我的实战交易台…</div></div>
+    <div id="tab-my-cockpit" class="tab-content active"><div class="loading">正在加载今日交易台…</div></div>
     <div id="tab-intraday-flow" class="tab-content"><div class="loading">正在读取盘中资金轮动…</div></div>
-    <div id="tab-workbench" class="tab-content active"><div class="loading">正在读取市场看板…</div></div>
+    <div id="tab-workbench" class="tab-content"><div class="loading">正在读取市场看板…</div></div>
     <div id="tab-market-overview" class="tab-content"><div class="loading">正在读取行情概览…</div></div>
     <div id="tab-trading-day" class="tab-content"><div class="loading">正在读取今日观察…</div></div>
     <div id="tab-market-context" class="tab-content"><div class="loading">正在读取市场证据…</div></div>
@@ -302,12 +302,12 @@ var PAGE_TITLES = {
     <script src="/static/js/research-tools.js?v=f70e7796203e2241"></script>
     <script src="/static/js/quant-strategy-workspace.js?v=4a35578884b1d48d"></script>
     <script src="/static/js/strategy-today.js?v=20261231-ledger"></script>
-    <script src="/static/js/solo-cockpit.js?v=20261231-halves-v4"></script>
+    <script src="/static/js/solo-cockpit.js?v=20270102-v2"></script>
     <script src="/static/js/zhukuang-funnel.js?v=20261223b"></script>
     <script src="/static/js/planb-auction.js?v=1"></script>
     <script src="/static/js/frozen-forward.js?v=1"></script>
-    <script src="/static/js/ui-shell.js?v=20270101-auction1"></script>
-    <script src="/static/js/app.js?v=20270101-auction1"></script>
-    <script src="/static/js/ai-float.js?v=20261223b"></script>
+    <script src="/static/js/ui-shell.js?v=20270102-v2"></script>
+    <script src="/static/js/app.js?v=20270102-v2"></script>
+    <script src="/static/js/ai-float.js?v=20270102-v2"></script>
 </body>
 </html>

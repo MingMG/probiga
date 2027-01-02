@@ -178,3 +178,113 @@ def test_monitor_data_no_unbound_local_error_with_current_overview(monkeypatch):
     assert res["status"] == "available"
     assert res["trade_date"] == "2026-12-30"
     assert res["up_count"] == 1300
+
+
+def test_fast_mode_skips_replay_scorecard_and_cache_invalidation(monkeypatch):
+    """V2 fast-mode contract: skips heavy replay scorecard & clears cache on portfolio mutation."""
+    base = {
+        "status": "ok",
+        "trade_date": "2026-12-31",
+        "unified_paper_ledger": {"schema": cockpit._PAPER_SCHEMA, "tri_wallet_summary": {}},
+        "playbooks": {"dragons": [], "pullbacks": []},
+        "holdings_guard": {"count": 0, "alert_count": 0, "items": []},
+    }
+    monkeypatch.setattr(cockpit, "_CACHE", {"__LATEST__": (time.monotonic(), "v1", base)})
+    monkeypatch.setattr("server.engine.market_truth.resolve_latest_trade_date", lambda e: "")
+    monkeypatch.setattr("server.engine.market_truth.read_unified_db_version", lambda e: "v1")
+    called = {"fast": None, "replay": 0}
+
+    def _fake_live(_e, doc, *, fast=False):
+        called["fast"] = fast
+        return dict(doc, fast_mode=fast, server_now="2027-01-02 10:30:00", quote_age_seconds=None, holdings_last_synced_at="")
+
+    monkeypatch.setattr(cockpit, "_with_live_quotes", _fake_live)
+    monkeypatch.setattr(cockpit, "_replay_scorecard", lambda *_a, **_k: called.__setitem__("replay", called["replay"] + 1) or {})
+
+    fast_doc = cockpit.build_solo_cockpit_fast(None)
+    assert fast_doc["fast_mode"] is True
+    assert called["fast"] is True
+    assert called["replay"] == 0
+    assert "backtest_scorecard" not in fast_doc
+
+    cockpit.invalidate_solo_cockpit_cache(None)
+    assert cockpit._CACHE == {}
+
+
+def test_slim_wecom_auction_card_format():
+    """V2 09:26 WeCom auction push emits a crisp, scannable action card."""
+    from server.common.battle_chain_delivery import render_battle_chain_markdown
+
+    bundle = {
+        "status": "READY",
+        "trade_date": "2026-12-31",
+        "close_trade_date": "2026-12-31",
+        "applicable_trade_date": "2027-01-04",
+        "market_truth": {
+            "cycle_label": "修复窗口",
+            "metrics": {"breadth_pct": 62.4, "up_count": 3100, "down_count": 1800, "limit_up_count": 72, "limit_down_count": 4, "total_amount_yi": 16200},
+            "no_trade_gate": {"light": "GREEN", "position_cap_pct": 60, "single_stock_cap_pct": 60},
+        },
+        "action_pool": {
+            "verified_strategy_version": "planb-max2-5w-s4-v2",
+            "decision": {"headline": "绿灯进攻 · 5万纯股最多2只"},
+            "flat_items": [
+                {
+                    "stock_code": "600271",
+                    "stock_name": "航天信息",
+                    "close": 11.98,
+                    "verified_plan": {
+                        "action_tier": "S",
+                        "strategy_key": "domestic_mainline",
+                        "tier_badge": "🔥 S级重拳出击",
+                        "shares": 2500,
+                        "weight_pct": 60,
+                        "budget_yuan": 30000,
+                        "limit_price": 12.10,
+                    },
+                }
+            ],
+        },
+        "daily_playbook": {
+            "real_holdings_diagnosis": [
+                {"stock_code": "000938", "stock_name": "紫光股份", "source": "USER_MAIN_PORTFOLIO", "market_value": 27900, "pnl_pct": 8.5, "action": "涨停封死锁仓"},
+            ]
+        },
+        "effective_caps": {"position_cap_pct": 60, "single_stock_cap_pct": 60},
+    }
+    bundle["action_pool"]["auction_summary"] = {"market_open_up_pct": 62.4}
+    bundle["action_pool"]["flat_items"][0]["auction_status"] = "EXECUTABLE"
+    bundle["action_pool"]["flat_items"][0]["auction_open"] = 12.05
+    res = render_battle_chain_markdown(
+        "auction",
+        market_truth=bundle["market_truth"],
+        action_pool=bundle["action_pool"],
+        daily_playbook=bundle["daily_playbook"],
+        handoffs=[{"stock_code": "000938", "stock_name": "紫光股份", "action": "涨停封死锁仓"}],
+    )
+    md = str(res.get("markdown") or "")
+    assert "09:26 行动令" in md
+    assert "600271 航天信息" in md
+    assert "000938" in md
+    assert len(md.splitlines()) <= 12
+
+
+def test_v2_solo_cockpit_js_contract():
+    """Verify V2 solo-cockpit.js exports fast-load, 15s refresh stop, 3s trade logger, K-line, and AI float hooks."""
+    from pathlib import Path
+
+    src = (Path(__file__).resolve().parents[1] / "server/static/js/solo-cockpit.js").read_text(encoding="utf-8")
+    for token in (
+        "mode=fast",
+        "REFRESH_INTERVAL_MS = 15000",
+        "openQuickTradeModal",
+        "/api/portfolio/transact/",
+        "openAiStockFloat",
+        "openKlineModal",
+        "stop: stopTimers",
+        "renderBacktestCardHtml",
+        "mountBacktestScorecard",
+        "已满 2/2 只",
+        "静默备选",
+    ):
+        assert token in src, f"missing V2 token in solo-cockpit.js: {token}"

@@ -609,7 +609,22 @@ def evaluate_auction_light(
     return {"code": "YELLOW", "label": f"🟡 弱势观察 ({gap:+.1f}%)", "tone": "warning"}
 
 
-def _with_live_quotes(engine, payload: dict[str, Any]) -> dict[str, Any]:
+def invalidate_solo_cockpit_cache(engine=None) -> None:
+    """Clear memory and DB solo-cockpit caches immediately after a real trade fill or statement import."""
+    with _CACHE_LOCK:
+        _CACHE.clear()
+    if engine is not None:
+        try:
+            with engine.begin() as conn:
+                conn.execute(
+                    text("DELETE FROM st_strategy_center_config WHERE strategy_key = :k"),
+                    {"k": _DB_CACHE_KEY},
+                )
+        except Exception:
+            pass
+
+
+def _with_live_quotes(engine, payload: dict[str, Any], *, fast: bool = False) -> dict[str, Any]:
     """Attach fresh <3ms sm_stock_current live quotes on a shallow-cloned solo_cockpit payload."""
     if not isinstance(payload, dict) or payload.get("status") != "ok":
         return payload
@@ -716,8 +731,9 @@ def _with_live_quotes(engine, payload: dict[str, Any]) -> dict[str, Any]:
                 )
             )
 
-        enrich_candidates_live_news_and_badges(engine, all_items)
-        attach_capital_flow_breakdown(engine, flow_targets, trade_date=close_td)
+        if not fast:
+            enrich_candidates_live_news_and_badges(engine, all_items)
+            attach_capital_flow_breakdown(engine, flow_targets, trade_date=close_td)
         lm = overlay_live_quotes_on_items(engine, all_items + hg_items, pool_trade_date=td)
         for h in hg_items:
             lpx = _safe_float(h.get("live_price"))
@@ -756,34 +772,58 @@ def _with_live_quotes(engine, payload: dict[str, Any]) -> dict[str, Any]:
         hg["alert_count"] = sum(1 for h in hg_items if h.get("severity") == "danger")
         out["quote_is_live"] = bool(lm.get("quote_is_live"))
         out["live_snapshot_at"] = lm.get("live_snapshot_at")
+        now_cn = datetime.now(timezone(timedelta(hours=8))).replace(tzinfo=None)
+        out["server_now"] = now_cn.strftime("%Y-%m-%d %H:%M:%S")
+        out["fast_mode"] = bool(fast)
+        snap_ts = str(lm.get("live_snapshot_at") or "").strip()[:19]
+        q_age = None
+        if out["quote_is_live"] and len(snap_ts) >= 16:
+            try:
+                q_age = max(0, int((now_cn - datetime.fromisoformat(snap_ts)).total_seconds()))
+            except ValueError:
+                q_age = None
+        out["quote_age_seconds"] = q_age
         try:
-            from server.engine.intraday_pulse import apply_live_quotes_to_radar, build_live_intraday_pulse
-
-            pulse = build_live_intraday_pulse(
-                engine,
-                close_trade_date=close_td,
-                mainline_radar=out.get("mainline_radar"),
-                decision=out.get("decision"),
-            )
-            out["live_intraday_pulse"] = pulse
-            if pulse.get("active"):
-                out["mainline_radar"] = apply_live_quotes_to_radar(out.get("mainline_radar"), pulse)
+            with engine.connect() as sconn:
+                last_sync = sconn.execute(
+                    text("SELECT MAX(etl_sync_at) FROM st_user_portfolio WHERE is_holding = 1")
+                ).scalar()
+                if not last_sync:
+                    last_sync = sconn.execute(
+                        text("SELECT MAX(trans_date) FROM st_trade_flow WHERE source IN ('watchlist', 'broker_import')")
+                    ).scalar()
+            out["holdings_last_synced_at"] = str(last_sync)[:19] if last_sync else ""
         except Exception:
-            out.setdefault("live_intraday_pulse", {"active": False})
-        try:
-            from server.engine.ai_copilot import get_ai_trading_copilot
+            out.setdefault("holdings_last_synced_at", "")
+        if not fast:
+            try:
+                from server.engine.intraday_pulse import apply_live_quotes_to_radar, build_live_intraday_pulse
 
-            out["ai_copilot"] = get_ai_trading_copilot(engine, out, force_refresh=False, allow_async_llm=True)
-        except Exception:
-            out.setdefault("ai_copilot", {"status": "UNAVAILABLE", "text": ""})
-        try:
-            from server.engine.arena_evolution import build_arena_leaderboard, load_daily_self_review
+                pulse = build_live_intraday_pulse(
+                    engine,
+                    close_trade_date=close_td,
+                    mainline_radar=out.get("mainline_radar"),
+                    decision=out.get("decision"),
+                )
+                out["live_intraday_pulse"] = pulse
+                if pulse.get("active"):
+                    out["mainline_radar"] = apply_live_quotes_to_radar(out.get("mainline_radar"), pulse)
+            except Exception:
+                out.setdefault("live_intraday_pulse", {"active": False})
+            try:
+                from server.engine.ai_copilot import get_ai_trading_copilot
 
-            out["arena_leaderboard"] = build_arena_leaderboard(engine, champion_ledger=out.get("unified_paper_ledger"))
-            out["self_review"] = load_daily_self_review(engine)
-        except Exception:
-            out.setdefault("arena_leaderboard", {"rows": []})
-            out.setdefault("self_review", {})
+                out["ai_copilot"] = get_ai_trading_copilot(engine, out, force_refresh=False, allow_async_llm=True)
+            except Exception:
+                out.setdefault("ai_copilot", {"status": "UNAVAILABLE", "text": ""})
+            try:
+                from server.engine.arena_evolution import build_arena_leaderboard, load_daily_self_review
+
+                out["arena_leaderboard"] = build_arena_leaderboard(engine, champion_ledger=out.get("unified_paper_ledger"))
+                out["self_review"] = load_daily_self_review(engine)
+            except Exception:
+                out.setdefault("arena_leaderboard", {"rows": []})
+                out.setdefault("self_review", {})
         return out
     except Exception:
         return payload
@@ -795,7 +835,12 @@ def build_solo_cockpit(engine, requested_date: str | None = None, *, _force: boo
     return dict(base, backtest_scorecard=_replay_scorecard(engine, requested_date))
 
 
-def _cached_cockpit(engine, requested_date, *, _force: bool) -> dict[str, Any]:
+def build_solo_cockpit_fast(engine, requested_date: str | None = None, *, _force: bool = False) -> dict[str, Any]:
+    """Low-latency (<300ms cached) trading-desk snapshot: skips heavy replay scorecard, AI LLM & arena."""
+    return _cached_cockpit(engine, requested_date, _force=_force, fast=True)
+
+
+def _cached_cockpit(engine, requested_date, *, _force: bool, fast: bool = False) -> dict[str, Any]:
     """Build single-screen solo-trader cockpit strictly from the unified 4-lane chain (<1s cold, <50ms cached)."""
     from server.engine.market_truth import SCHEMA as MT_SCHEMA, read_unified_db_version, resolve_latest_trade_date
     from server.engine.verified_strategy import VERIFIED_STRATEGY_VERSION as _VER_VER
@@ -835,7 +880,7 @@ def _cached_cockpit(engine, requested_date, *, _force: bool) -> dict[str, Any]:
             if hit:
                 hit_ts, hit_ver, hit_payload = hit
                 if _cockpit_schema_ok(hit_payload) and ((live_ver and hit_ver == live_ver and (now - hit_ts) < _CACHE_TTL) or (not live_ver and (now - hit_ts) < _CACHE_TTL)):
-                    return _with_live_quotes(engine, hit_payload)
+                    return _with_live_quotes(engine, hit_payload, fast=True) if fast else _with_live_quotes(engine, hit_payload)
                 _CACHE.pop(cache_key, None)
         db_hit = _db_cache_read(engine, cache_key, expected_version=live_ver)
         if db_hit and _cockpit_schema_ok(db_hit[1]):
@@ -853,7 +898,7 @@ def _cached_cockpit(engine, requested_date, *, _force: bool) -> dict[str, Any]:
                             with _CACHE_LOCK:
                                 _REFRESHING.discard(cache_key)
                     threading.Thread(target=_bg_db, daemon=True).start()
-            return _with_live_quotes(engine, db_payload)
+            return _with_live_quotes(engine, db_payload, fast=True) if fast else _with_live_quotes(engine, db_payload)
 
     from server.common.battle_chain_delivery import load_unified_battle_bundle
     from server.engine.strategy_four_lanes import evaluate_holding_handoffs
@@ -1592,7 +1637,7 @@ def _cached_cockpit(engine, requested_date, *, _force: bool) -> dict[str, Any]:
         if len(_CACHE) > 24:
             _CACHE.pop(next(iter(_CACHE)))
     _db_cache_write(engine, cache_key, payload, source_version=live_ver)
-    return _with_live_quotes(engine, payload)
+    return _with_live_quotes(engine, payload, fast=True) if fast else _with_live_quotes(engine, payload)
 
 
 def diagnose_single_stock(

@@ -24,7 +24,8 @@ def test_index_wires_ui_shell_assets_toggle_and_preserves_target_pages():
     assert 'id="modernRail"' in html
     assert 'id="modernSubTabs"' in html
     assert 'id="modernCommandPalette"' in html
-    assert 'id="tab-workbench" class="tab-content active"' in html
+    assert 'id="tab-my-cockpit" class="tab-content active"' in html
+    assert 'id="tab-workbench" class="tab-content"' in html
     assert 'id="tab-intraday-flow" class="tab-content"' in html
     assert 'id="btnLayoutToggle"' not in html
 
@@ -50,19 +51,25 @@ def test_ui_shell_covers_all_app_nav_items_and_switches_modes_cleanly():
         + ");\n"
         + r"""
 const navIds = APP_NAV.flatMap(g => g.items.map(it => it.id));
-const wsIds = shell.WORKSPACES.flatMap(w => w.items.map(it => it.id));
-assert.equal(new Set(wsIds).size, wsIds.length, 'duplicate tab id in WORKSPACES');
-assert.deepEqual([...wsIds].sort(), [...navIds].sort(), 'WORKSPACES must cover 100% of APP_NAV');
+const navAliases = APP_NAV.flatMap(g => g.items.flatMap(it => it.aliases || []));
+const knownClassicIds = new Set([...navIds, ...navAliases]);
+const wsDirectIds = shell.WORKSPACES.flatMap(w => w.items.map(it => it.id));
+const wsAllIds = shell.WORKSPACES.flatMap(w => w.items.flatMap(it => [it.id, ...(it.views || []).map(v => v.id)]));
+const wsAllSet = new Set(wsAllIds);
+assert.equal(new Set(wsDirectIds).size, wsDirectIds.length, 'duplicate tab id in WORKSPACES');
+assert.deepEqual(navIds.filter(id => !wsAllSet.has(id)), [], 'WORKSPACES must cover 100% of APP_NAV');
+assert.deepEqual(wsAllIds.filter(id => !knownClassicIds.has(id)), [], 'WORKSPACES must not invent unknown tab ids');
 
 assert.deepEqual(
   shell.PINNED_ITEMS.map(item => item.id),
-  ['workbench', 'intraday-flow'],
-  'A股大看板 and 盘中资金轮动 must remain pinned'
+  ['my-cockpit', 'portfolio', 'workbench', 'trading'],
+  'V2 foreground shell must pin the 4 approved core tabs'
 );
-assert.equal(shell.WORKSPACES[0].items[0].id, 'workbench');
-assert.equal(shell.WORKSPACES[0].items[1].id, 'intraday-flow');
-assert.equal(shell.WORKSPACES[0].items[0].keep, true);
+assert.equal(shell.WORKSPACES[0].items[0].id, 'my-cockpit');
+assert.equal(shell.WORKSPACES[0].items[1].id, 'workbench');
+assert.equal(shell.WORKSPACES[0].items[2].id, 'intraday-flow');
 assert.equal(shell.WORKSPACES[0].items[1].keep, true);
+assert.equal(shell.WORKSPACES[0].items[2].keep, true);
 
 // Command palette search: 6-digit code + legacy Chinese feature names
 const stockHits = shell.filterCommandItems('002371');
@@ -78,14 +85,15 @@ assert.ok(boardHits.some(x => x.id === 'workbench'));
 const hunterHits = shell.filterCommandItems('狩猎场');
 assert.ok(hunterHits.some(x => x.id === 'hunter'));
 
-// Every visible shell view must be backed by a valid classic alias of the same menu item.
+// Every visible shell view must be backed by either a classic alias or an APP_NAV item.
+const navSet = new Set(navIds);
 for (const item of APP_NAV.flatMap(g => g.items)) {
   const wsItem = shell.WORKSPACES.flatMap(w => w.items).find(it => it.id === item.id);
-  if (!wsItem.views) continue;
+  if (!wsItem || !wsItem.views) continue;
   const viewIds = wsItem.views.map(v => v.id).filter(id => id !== item.id);
   const aliasSet = new Set(item.aliases || []);
   for (const vid of viewIds) {
-    assert.ok(aliasSet.has(vid), item.id + ' view ' + vid + ' must be in classic aliases');
+    assert.ok(aliasSet.has(vid) || navSet.has(vid), item.id + ' view ' + vid + ' must be in classic aliases or APP_NAV');
   }
 }
 const strategyWs = shell.WORKSPACES.find(w => w.id === 'strategy');
@@ -104,7 +112,8 @@ const nodes = {
     getAttribute(k) { return this.attrs[k]; },
   },
   modernRail: { innerHTML: '' },
-  modernSubTabs: { innerHTML: '' },
+  modernSubTabs: { innerHTML: '', style: {} },
+  recentTabsBar: { innerHTML: '', style: {} },
   shellViewTabs: { innerHTML: '', hidden: true },
   pageTitle: { textContent: '' },
 };
@@ -115,10 +124,14 @@ global.localStorage = {
 };
 global.document = {
   readyState: 'complete',
-  documentElement: { setAttribute(k, v) { attrs['html:' + k] = v; } },
+  head: { appendChild() {} },
+  createElement: () => ({ id: '', textContent: '' }),
+  documentElement: { setAttribute(k, v) { attrs['html:' + k] = v; }, style: { setProperty() {} } },
   body: {
     classList: {
       toggle(c, force) { if (force) classes.add(c); else classes.delete(c); },
+      add(c) { classes.add(c); },
+      remove(c) { classes.delete(c); },
       contains(c) { return classes.has(c); },
     },
     setAttribute(k, v) { attrs['body:' + k] = v; },
@@ -127,6 +140,7 @@ global.document = {
   addEventListener() {},
 };
 global.PAGE_TITLES = {
+  'my-cockpit': '🎯 今日交易',
   workbench: 'A股大看板',
   'intraday-flow': '🌊 盘中资金轮动',
 };
@@ -148,22 +162,23 @@ const live = require("""
 assert.equal(live.getMode(), 'modern');
 assert.equal(classes.has('ui-shell-modern'), true);
 assert.match(nodes.uiShellToggleBtn.innerHTML, /切回旧版/);
-assert.match(nodes.modernRail.innerHTML, /A股大看板/);
-assert.match(nodes.modernRail.innerHTML, /盘中资金轮动/);
-assert.match(nodes.modernSubTabs.innerHTML, /盘中资金轮动/);
+assert.match(nodes.modernRail.innerHTML, /今日交易/);
+assert.match(nodes.modernRail.innerHTML, /我的持仓/);
+assert.match(nodes.modernRail.innerHTML, /大盘与资金/);
+assert.match(nodes.modernRail.innerHTML, /复盘与验证/);
+assert.equal(nodes.modernSubTabs.style.display, 'none', 'my-cockpit hides sub-tabs cleanly');
+assert.equal(nodes.recentTabsBar.style.display, 'none', 'modern mode suppresses redundant recentTabsBar');
 
 live.syncActiveTab('intraday-flow', 'intraday-flow');
 assert.equal(nodes.pageTitle.textContent, '盘中资金轮动', 'modern title strips emoji prefix');
 assert.equal(nodes.shellViewTabs.hidden, true, 'pages without views hide the view bar');
-
-live.syncActiveTab('trading-v3-candidates', 'strategy-today');
-assert.equal(nodes.pageTitle.textContent, '票池 · V3 策略与观察池');
-assert.equal(nodes.shellViewTabs.hidden, false);
-assert.match(nodes.shellViewTabs.innerHTML, /class="shell-view-btn active" data-shell-view="trading-v3-candidates"/);
-assert.match(nodes.modernSubTabs.innerHTML, /class="modern-subtab-btn active" data-modern-subtab="strategy-today"/);
+assert.equal(nodes.modernSubTabs.style.display, '', 'workbench/intraday-flow displays 2-button sub-tab switcher');
+assert.match(nodes.modernSubTabs.innerHTML, /A股大看板/);
+assert.match(nodes.modernSubTabs.innerHTML, /盘中资金轮动/);
 
 live.syncActiveTab('strategy-backtest', 'strategy-center');
 assert.equal(nodes.pageTitle.textContent, '策略灵不灵 · 历史回测');
+assert.equal(nodes.shellViewTabs.hidden, false);
 assert.match(nodes.shellViewTabs.innerHTML, /哪个策略准/);
 
 live.syncActiveTab('intraday-flow', 'intraday-flow');
