@@ -62,8 +62,8 @@ assert.deepEqual(wsAllIds.filter(id => !knownClassicIds.has(id)), [], 'WORKSPACE
 
 assert.deepEqual(
   shell.PINNED_ITEMS.map(item => item.id),
-  ['my-cockpit', 'portfolio', 'workbench', 'trading'],
-  'V2 foreground shell must pin the 4 approved core tabs'
+  ['my-cockpit', 'portfolio', 'workbench', 'trading', 'command-center'],
+  'V2 foreground shell must pin the 5 approved core tabs including command-center'
 );
 assert.equal(shell.WORKSPACES[0].items[0].id, 'my-cockpit');
 assert.equal(shell.WORKSPACES[0].items[1].id, 'workbench');
@@ -166,8 +166,13 @@ assert.match(nodes.modernRail.innerHTML, /今日交易/);
 assert.match(nodes.modernRail.innerHTML, /我的持仓/);
 assert.match(nodes.modernRail.innerHTML, /大盘与资金/);
 assert.match(nodes.modernRail.innerHTML, /复盘与验证/);
+assert.match(nodes.modernRail.innerHTML, /全景指挥中心/);
 assert.equal(nodes.modernSubTabs.style.display, 'none', 'my-cockpit hides sub-tabs cleanly');
 assert.equal(nodes.recentTabsBar.style.display, 'none', 'modern mode suppresses redundant recentTabsBar');
+
+live.syncActiveTab('command-center', 'command-center');
+assert.equal(nodes.modernSubTabs.style.display, 'none', 'command-center hides sub-tabs cleanly');
+assert.match(nodes.modernRail.innerHTML, /id="modernMoreWsList" style="margin-top:6px;display:none"/, 'command-center keeps research drawer collapsed');
 
 live.syncActiveTab('intraday-flow', 'intraday-flow');
 assert.equal(nodes.pageTitle.textContent, '盘中资金轮动', 'modern title strips emoji prefix');

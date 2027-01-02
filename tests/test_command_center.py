@@ -858,3 +858,37 @@ def test_parallel_session_claims_and_cancel_queued_delivery(cc_env):
         "本轮结论。\n\n下一步最有价值的方向，是研究如何保留强势股的盈利空间，同时限制预警解除后的仓位放大。\n\n本轮完整成果"
     )
     assert "保留强势股的盈利空间" in inline_sug and "限制预警解除后的仓位放大" in inline_sug
+
+
+def test_command_center_humanizes_webhook_heartbeat_and_markdown_safely():
+    """Command-center cards must turn webhook URLs, <heartbeat> XML, and raw markdown tables into clean XSS-safe Chinese."""
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    if not shutil.which("node"):
+        pytest.skip("Node.js unavailable")
+    js_path = Path(__file__).resolve().parents[1] / "server/static/js/command-center.js"
+    script = (
+        "const assert = require('node:assert/strict');\n"
+        f"const cc = require({repr(str(js_path))});\n"
+        r"""
+assert.equal(cc.humanizeTitle('https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=[REDACTED]'), '企微机器人推送任务');
+assert.equal(cc.humanizeTitle('## **策略研究**'), '策略研究');
+
+const hb = '<heartbeat> <automation_id>0a3133f7</automation_id> <decision>DONT_NOTIFY</decision> <message>今日休市，模拟盘正常。</message> </heartbeat>';
+const hbHtml = cc.renderHumanHtml(hb);
+assert.equal(hbHtml, '巡检静默：今日休市，模拟盘正常。');
+assert.ok(!hbHtml.includes('<heartbeat>'));
+
+const md = '已完成。**核心结论明确** ## 一、回测结果 | 策略 | 收益 | |---|---| | 主线 | +18% | <script>alert(1)</script>';
+const mdHtml = cc.renderHumanHtml(md);
+assert.ok(mdHtml.includes('<strong>核心结论明确</strong>'));
+assert.ok(mdHtml.includes('【一、回测结果】'));
+assert.ok(!mdHtml.includes('|---|'));
+assert.ok(!mdHtml.includes('<script>'));
+assert.ok(mdHtml.includes('&lt;script&gt;'));
+"""
+    )
+    res = subprocess.run([shutil.which("node"), "-"], input=script, text=True, encoding="utf-8", capture_output=True, timeout=15)
+    assert res.returncode == 0, res.stdout + res.stderr

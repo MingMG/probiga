@@ -34,6 +34,55 @@
             .replace(/'/g, '&#39;');
     }
 
+    function humanizeTitle(raw) {
+        var s = String(raw == null ? '' : raw).trim();
+        if (!s) return '未命名任务';
+        if (/qyapi\.weixin\.qq\.com\/cgi-bin\/webhook/i.test(s)) return '企微机器人推送任务';
+        if (/^https?:\/\/\S+$/i.test(s)) return '外部接口调用任务';
+        return s
+            .replace(/^#+\s*/, '')
+            .replace(/\*\*(.+?)\*\*/g, '$1')
+            .replace(/`([^`]+)`/g, '$1')
+            .replace(/\s+/g, ' ')
+            .trim();
+    }
+
+    function cleanMarkdownPlain(raw) {
+        var s = String(raw == null ? '' : raw).trim();
+        if (!s) return '';
+        if (/<heartbeat\b/i.test(s) || /<message\b/i.test(s)) {
+            var msgM = s.match(/<message[^>]*>([\s\S]*?)<\/message>/i);
+            var decM = s.match(/<decision[^>]*>([\s\S]*?)<\/decision>/i);
+            if (msgM && msgM[1] && msgM[1].trim()) {
+                var prefix = (decM && /DONT_NOTIFY/i.test(decM[1])) ? '巡检静默：' : '自动巡检：';
+                s = prefix + msgM[1].trim();
+            } else {
+                s = s.replace(/<\/?(?:heartbeat|automation_id|decision|message)[^>]*>/gi, ' ').replace(/\s+/g, ' ').trim();
+            }
+        }
+        s = s.replace(/\|(?:\s*:?-{2,}:?\s*\|)+/g, ' ');
+        s = s.replace(/(?:^|\s)#{1,6}\s+([^\n|]{1,48}?)(?=\s{2,}|\n|\||$)/g, function (_m, h) {
+            return '\n【' + h.trim().replace(/\*+/g, '') + '】';
+        });
+        s = s.replace(/\|\s*\|/g, ' · ').replace(/\s*\|\s*/g, ' · ');
+        s = s.replace(/`([^`]+)`/g, '$1')
+            .replace(/(?:\s*·\s*){2,}/g, ' · ')
+            .replace(/^\s*·\s*|\s*·\s*$/g, '')
+            .replace(/[ \t]{2,}/g, ' ')
+            .replace(/\n{3,}/g, '\n\n')
+            .trim();
+        return s;
+    }
+
+    function renderHumanHtml(raw) {
+        var plain = cleanMarkdownPlain(raw);
+        if (!plain) return '';
+        return esc(plain)
+            .replace(/\*\*([^*]{1,120})\*\*/g, '<strong>$1</strong>')
+            .replace(/\*\*/g, '')
+            .replace(/\n+/g, '<br>');
+    }
+
     function fmtTokens(n) {
         var v = Number(n || 0);
         if (!Number.isFinite(v) || v <= 0) return '0';
@@ -284,12 +333,12 @@
                         '<div class="cc-sec-head">' +
                         '  <div class="cc-sec-title">' +
                         '    <span class="cc-badge ' + (a.requires_decision ? 'err' : 'warn') + '">' + (a.requires_decision ? '等你拍板' : '待续推（网页版 Tab + 发送）') + '</span>' +
-                        '    <strong>' + esc(who) + ' · ' + esc(a.session_title) + '</strong>' +
+                        '    <strong>' + esc(who) + ' · ' + esc(humanizeTitle(a.session_title)) + '</strong>' +
                         '  </div>' +
                         '  <span class="cc-sub">' + esc(a.created_at || '') + '</span>' +
                         '</div>' +
-                        '<div class="cc-sub" style="color:#0f172a">' + esc(a.summary || '') + '</div>' +
-                        (hasSug ? '<div class="cc-action-draft"><strong>建议下一步：</strong>' + esc(a.next_action_suggestion) + '</div>' : '') +
+                        '<div class="cc-sub" style="color:#0f172a;line-height:1.55">' + renderHumanHtml(a.summary || '') + '</div>' +
+                        (hasSug ? '<div class="cc-action-draft"><strong>建议下一步：</strong>' + renderHumanHtml(a.next_action_suggestion) + '</div>' : '') +
                         '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
                         (hasSug ? '<button type="button" class="cc-btn primary" data-act-cont="' + idx + '">⚡ 一键采用并继续（Tab+发送）</button>' : '') +
                         (hasSug ? '<button type="button" class="cc-btn" data-act-edit="' + idx + '">✏️ 修改后发送</button>' : '') +
@@ -470,7 +519,7 @@
                     ? '<div class="cc-sub" style="color:#1d4ed8;background:#eff6ff;border:1px solid #bfdbfe;border-radius:6px;padding:6px 8px;font-weight:500">⚡ 实时进展：' + esc(item.attached_progress) + '</div>'
                     : '';
                 var replyPreview = item.last_reply
-                    ? '<div class="cc-sub" style="color:#0f172a;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;padding:8px;line-height:1.5;max-height:92px;overflow:auto">' + esc(item.last_reply) + '</div>'
+                    ? '<div class="cc-sub" style="color:#0f172a;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;padding:8px;line-height:1.55;max-height:108px;overflow:auto">' + renderHumanHtml(item.last_reply) + '</div>'
                     : '<div class="cc-sub">暂无最新回复摘要</div>';
                 var controls = isCodex
                     ? ('<textarea class="cc-textarea" style="min-height:54px;font-size:12px" data-desk-draft="' + esc(item.external_id) + '" placeholder="直接输入下一轮指令（留空或改写后点下方按钮，直接发进 Codex 桌面原线程继续跑）…">' + esc(draftVal) + '</textarea>' +
@@ -484,7 +533,7 @@
                        '</div>');
                 return '<div class="cc-card" style="background:#ffffff;gap:8px">' +
                     '<div class="cc-sec-head">' +
-                    '  <strong>' + (isCodex ? '◉ ' : '◆ ') + esc(item.title) + '</strong>' +
+                    '  <strong>' + (isCodex ? '◉ ' : '◆ ') + esc(humanizeTitle(item.title)) + '</strong>' +
                     '  <span class="cc-sub">' + esc(item.updated_at || '') + '</span>' +
                     '</div>' +
                     '<div style="display:flex;gap:6px;flex-wrap:wrap">' + metaBadges + '</div>' +
@@ -883,9 +932,9 @@
                     '  <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap"><span class="cc-badge ' + badgeCls + '">' + esc(who) + '</span>' + (msg.tag ? '<span class="cc-badge">' + esc(msg.tag) + '</span>' : '') + '</div>' +
                     '  <span class="cc-sub">' + esc(msg.created_at || '') + '</span>' +
                     '</div>' +
-                    (msg.quote_preview ? '<div class="cc-action-draft">引用证据：' + esc(msg.quote_preview) + '</div>' : '') +
-                    '<div class="cc-msg-body">' + esc(msg.content) + '</div>' +
-                    (msg.next_action_suggestion ? '<div class="cc-action-draft"><strong>建议下一步：</strong>' + esc(msg.next_action_suggestion) + '</div>' : '') +
+                    (msg.quote_preview ? '<div class="cc-action-draft">引用证据：' + renderHumanHtml(msg.quote_preview) + '</div>' : '') +
+                    '<div class="cc-msg-body">' + renderHumanHtml(msg.content) + '</div>' +
+                    (msg.next_action_suggestion ? '<div class="cc-action-draft"><strong>建议下一步：</strong>' + renderHumanHtml(msg.next_action_suggestion) + '</div>' : '') +
                     (quoteBtn || contBtn ? '<div style="display:flex;gap:6px;flex-wrap:wrap">' + contBtn + quoteBtn + '</div>' : '') +
                     receiptsHtml +
                     '</div>';
@@ -903,7 +952,7 @@
                     '<div class="cc-kv"><span>会话 ID</span><span>' + esc(a.provider_session_id || '首轮执行后绑定') + '</span></div>' +
                     '<div class="cc-kv"><span>写锁权限</span><span>' + (a.has_write_lock ? '独占写锁' : '只读/无写权') + '</span></div>' +
                     '<div class="cc-kv"><span>当前进展</span><span>' + esc(a.detail) + '</span></div>' +
-                    (a.last_reply_preview ? '<div class="cc-action-draft">' + esc(a.last_reply_preview) + '</div>' : '') +
+                    (a.last_reply_preview ? '<div class="cc-action-draft">' + renderHumanHtml(a.last_reply_preview) + '</div>' : '') +
                     '</div>';
             }).join('');
             viewHtml = '<div class="cc-grid-2">' + cards + '</div>';
@@ -1260,5 +1309,17 @@
         clearTimers();
     }
 
-    root.ProBigACommandCenter = { load: load, stop: stop };
-})(window);
+    var api = {
+        load: load,
+        stop: stop,
+        humanizeTitle: humanizeTitle,
+        cleanMarkdownPlain: cleanMarkdownPlain,
+        renderHumanHtml: renderHumanHtml
+    };
+    if (typeof module !== 'undefined' && module.exports) {
+        module.exports = api;
+    }
+    if (root) {
+        root.ProBigACommandCenter = api;
+    }
+})(typeof window !== 'undefined' ? window : globalThis);
