@@ -1570,6 +1570,11 @@ def _cached_cockpit(engine, requested_date, *, _force: bool, fast: bool = False)
         "auction_confirmed_at": pool.get("auction_confirmed_at"),
         "data_cutoff_at": str(pool.get("data_cutoff_at") or ""),
         "verified_strategy_version": pool.get("verified_strategy_version"),
+        "ablation_audit": (
+            pool.get("ablation_audit")
+            or (pool.get("verified_plan_context") or {}).get("ablation_audit")
+            or __import__("server.engine.verified_strategy", fromlist=["ABLATION_AUDIT_SUMMARY"]).ABLATION_AUDIT_SUMMARY
+        ),
         "decision": pool.get("decision") or {},
         "mainline_radar": pool.get("mainline_radar") or {},
         "etf_trend_wallet": etf_trend_wallet_view,
