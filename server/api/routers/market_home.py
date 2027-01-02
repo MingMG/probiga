@@ -2447,7 +2447,7 @@ def market_sector_stocks(
     name: str = Query(..., min_length=1, max_length=120),
     code: str = Query(default="", max_length=80),
     requested: str | None = Query(default=None, alias="date"),
-    limit: int = Query(default=25, ge=1, le=60),
+    limit: int = Query(default=30, ge=1, le=60),
 ) -> dict:
     from server.engine.market_panorama import build_sector_stocks_detail
 

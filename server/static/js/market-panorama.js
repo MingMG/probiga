@@ -468,7 +468,7 @@
         var url = '/api/market/sector-stocks?kind=' + encodeURIComponent(sec.kind || 'industry') +
             '&name=' + encodeURIComponent(sec.name) +
             '&code=' + encodeURIComponent(sec.code || '') +
-            (td ? '&date=' + encodeURIComponent(td) : '') + '&limit=25';
+            (td ? '&date=' + encodeURIComponent(td) : '') + '&limit=30';
         fetch(url, { cache: 'no-store' })
             .then(function (r) { return r.json(); })
             .then(function (d) {
@@ -714,19 +714,6 @@
             b.addEventListener('click', function () {
                 state.chartView = b.getAttribute('data-mp-cview');
                 render(data, container);
-            });
-        });
-        container.querySelectorAll('[data-mp-hover]').forEach(function (r) {
-            r.addEventListener('mouseenter', function () {
-                var ni = Number(r.getAttribute('data-mp-hover'));
-                if (state.hoverIdx !== ni) {
-                    state.hoverIdx = ni;
-                    var area = container.querySelector('#mpChartArea');
-                    if (area && state.chartView === 'intraday') {
-                        area.innerHTML = renderIntradaySvg(intr);
-                        bindChartEvents(area, intr, data);
-                    }
-                }
             });
         });
         bindChartEvents(container.querySelector('#mpChartArea'), intr, data);

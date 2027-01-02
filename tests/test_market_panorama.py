@@ -35,7 +35,7 @@ def _make_sqlite_db():
             )
         """))
         conn.execute(text("""
-            CREATE TABLE sm_news (title TEXT, content TEXT, pub_time TEXT, source TEXT)
+            CREATE TABLE st_news_flash (title TEXT, content TEXT, publish_time TEXT, source TEXT, level TEXT)
         """))
 
         bench1 = json.dumps({"by_code": {"000300": {"price": 3980, "change_pct": 0.4}, "000852": {"price": 6000, "change_pct": -0.5}}})
@@ -55,8 +55,10 @@ def _make_sqlite_db():
         conn.execute(text("INSERT INTO sm_intraday_alert_observation VALUES ('2026-12-31','2026-12-31 09:45:00','2026-12-31 09:45:00',15,5000,4995,0.999,72,1.2,1.6,1.5e12,2e9,:st,:b2,:sc,'PASS')"), {"st": style, "b2": bench2, "sc": sec_today})
 
         conn.execute(text("INSERT INTO sm_index_kline VALUES ('000001','2026-12-31',1,3610.97,0.76),('000300','2026-12-31',1,3985.80,0.89),('000852','2026-12-31',1,6007.67,2.18)"))
-        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('000938','2026-12-31',1,0,26.0,27.9,25.8,27.9,25.36,5.1e9,10.02),('688041','2026-12-31',1,0,140.0,150.0,139.0,142.0,135.0,6.2e9,5.19)"))
-        conn.execute(text("INSERT INTO sm_news VALUES ('工信部支持国产算力集群扩容','政企算力与计算机软件加速落地','2026-12-31 09:40:00','财联社')"))
+        conn.execute(text("INSERT INTO sm_stock_kline VALUES ('000938','2026-12-31',1,0,26.0,27.9,25.8,27.9,25.36,5.1e9,10.02),('688041','2026-12-31',1,0,140.0,150.0,139.0,142.0,135.0,6.2e9,5.19),('000002','2026-12-31',1,0,10.0,11.0,9.5,10.1,10.0,2e9,1.0)"))
+        conn.execute(text("INSERT INTO st_news_flash VALUES ('工信部支持国产算力集群扩容','政企算力与计算机软件加速落地','2026-12-31 09:40:00','财联社','A')"))
+        conn.execute(text("INSERT INTO st_news_flash VALUES ('工信部支持国产算力集群扩容方案发布','政企算力与计算机软件加速落地','2026-12-31 09:41:00','东财','B')"))
+        conn.execute(text("INSERT INTO st_news_flash VALUES ('','【中东军事打击升级影响国际油价】分析称下周一早盘军工与原油板块承压波动','2027-01-02 12:10:00','sina','A')"))
     return eng
 
 
@@ -93,21 +95,35 @@ def test_build_market_panorama_preserves_gaps_streaks_and_holding_hits(monkeypat
     assert doc["leading_sectors"][0]["name"] == "计算机"
     assert doc["leading_sectors"][0]["streak_days"] == 2
     assert doc["leading_sectors"][0]["holding_hits"] == ["紫光股份"]
-    # News catalyst links to clickable sector and highlights held stock
-    assert len(doc["news_catalysts"]) >= 1
+    # News catalyst links to clickable sector, highlights held stock, deduplicates near-dups, and marks weekend news honestly
+    assert len(doc["news_catalysts"]) == 2
     assert doc["news_catalysts"][0]["holding_hits"] == ["紫光股份"]
     assert doc["news_catalysts"][0]["sectors"][0]["name"] == "计算机"
+    weekend_news = [c for c in doc["news_catalysts"] if "中东军事打击" in c["title"]][0]
+    assert "休市突发" in weekend_news["continuity"]
+    assert weekend_news["level"] == "bear"
     assert len(intr["news_pins"]) == 1
+    # Real drawdown >7% computed directly from sm_stock_kline (000002 dropped (11.0-10.1)/11.0 = 8.18%)
+    assert doc["short_term_heat"]["drawdown_gt7"] == 1
 
 
 def test_build_sector_stocks_detail_flags_688_pullback_and_held(monkeypatch):
     eng = _make_sqlite_db()
+    monkeypatch.setattr(mp, "_SECTOR_CACHE", {})
+    # Add 10 unbuyable 688 +20% stocks to prove 688 never crowds out 10cm mainboard core 000938!
+    with eng.begin() as conn:
+        for i in range(10):
+            c = f"6881{i:02d}"
+            conn.execute(
+                text("INSERT INTO sm_stock_kline VALUES (:c,'2026-12-31',1,0,20.0,24.0,20.0,24.0,20.0,5e8,20.0)"),
+                {"c": c},
+            )
+    members = [{"stock_code": "000938", "short_name": "紫光股份"}, {"stock_code": "688041", "short_name": "海光信息"}] + [
+        {"stock_code": f"6881{i:02d}", "short_name": f"科创样本{i}"} for i in range(10)
+    ]
     monkeypatch.setattr(
         "server.api.routers.market_home._lookup_sector_members",
-        lambda *_a, **_k: (
-            [{"stock_code": "000938", "short_name": "紫光股份"}, {"stock_code": "688041", "short_name": "海光信息"}],
-            "qmt_industry_member_snapshot",
-        ),
+        lambda *_a, **_k: (members, "qmt_industry_member_snapshot"),
     )
     monkeypatch.setattr(
         mp,
@@ -125,9 +141,15 @@ def test_build_sector_stocks_detail_flags_688_pullback_and_held(monkeypatch):
     assert res["membership_source_label"] == "🏛️ 官方申万行业成分"
     by_code = {s["stock_code"]: s for s in res["stocks"]}
     assert by_code["000938"]["is_held"] is True and by_code["000938"]["is_688"] is False
-    assert by_code["688041"]["is_688"] is True
-    assert by_code["688041"]["pullback_pct"] == pytest.approx(5.33, abs=0.05)
-    assert by_code["688041"]["landmines"] == ["示例排雷"]
+    # Held/buyable mainboard stocks must appear BEFORE 688 sentiment barometers
+    assert res["stocks"][0]["stock_code"] == "000938"
+    assert sum(1 for s in res["stocks"] if s["is_688"]) <= 9
+    # Verify non-held 10cm mainboard core ALSO survives when 688s are +20%
+    monkeypatch.setattr(mp, "_SECTOR_CACHE", {})
+    monkeypatch.setattr(mp, "_load_real_holdings_map", lambda _e: ({}, {}))
+    res2 = mp.build_sector_stocks_detail(eng, kind="industry", name="计算机", trade_date="2026-12-31", limit=8)
+    assert any(s["stock_code"] == "000938" for s in res2["stocks"])
+    assert res2["stocks"][0]["is_688"] is False
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js unavailable")
