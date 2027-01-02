@@ -914,6 +914,7 @@
         var prevDiagVal = (container.querySelector('#scDiagInput') || {}).value || '';
         var prevDiagOut = (container.querySelector('#scDiagOut') || {}).innerHTML || '';
         var prevOpsOpen = !!(container.querySelector('#scOpsDrawer') && container.querySelector('#scOpsDrawer').open);
+        var prevFmOpen = !!(container.querySelector('#scFollowResearchDrawer') && container.querySelector('#scFollowResearchDrawer').open);
 
         currentTradeDate = String(data.trade_date || '');
         var mk = data.market || {}, sec = data.sector_rotation || {}, pb = data.playbooks || {}, hg = data.holdings_guard || {};
@@ -1001,30 +1002,72 @@
         }
 
         var pm = (pulse && pulse.active && pulse.metrics) ? pulse.metrics : null;
-        html += '<section style="border-radius:12px;padding:14px 16px;margin-bottom:13px;' + bannerStyle + '">' +
+        var orderedTopPicks = isFullSlots ? [] : (sTierPicks.concat(aTierPicks).length ? sTierPicks.concat(aTierPicks) : unifiedPicks);
+        var todayModeLabel = '🛡️ 空仓防守模式';
+        if (stale) todayModeLabel = '🔴 行情超时 · 暂停开仓';
+        else if (isFullSlots) todayModeLabel = '🟡 满仓 2/2 · 专心守仓';
+        else if (marketRed) todayModeLabel = '🔴 弱市/熔断 · 空仓防守';
+        else if (sTierPicks.length) todayModeLabel = '🔥 主线/冰点 S级模式';
+        else if (aTierPicks.length) todayModeLabel = '⚡ 首阴低吸 A级轻仓模式';
+
+        var topCoreLineHtml = '';
+        if (stale || marketRed) {
+            topCoreLineHtml = '今日不动手，守住现金与现有持仓止损线。';
+        } else if (isFullSlots) {
+            topCoreLineHtml = '已满 2/2 只槽位，先管好下方现有持仓（卖出腾出槽位后再看新票）。';
+        } else if (orderedTopPicks.length) {
+            topCoreLineHtml = orderedTopPicks.slice(0, 3).map(function (x) {
+                var vp1 = x.verified_plan || {};
+                var px1 = Number(vp1.limit_price || x.live_price || x.close || 0);
+                var isA1 = (vp1.action_tier || x.action_tier) === 'A' || vp1.strategy_key === 'first_dip';
+                var stop1 = px1 > 0 ? (px1 * (isA1 ? 0.96 : 0.95)) : null;
+                return '<button type="button" class="sc-v2-btn" style="padding:2px 8px;font-size:11.5px;margin-right:5px" data-sc-kline="' + esc(x.stock_code) + '" data-sc-name="' + esc(x.stock_name || '') + '">' +
+                    (isA1 ? '⚡' : '🔥') + ' <b>' + esc(x.stock_name || x.stock_code) + '</b> ' + esc(x.stock_code) +
+                    ' · 限≤' + fmtNum(px1, 2) + (stop1 ? (' / 止损' + fmtNum(stop1, 2)) : '') + '</button>';
+            }).join('');
+        } else {
+            topCoreLineHtml = '今日无满足精炼核心模式的标的，管住手空仓等信号。';
+        }
+
+        var holdAlertCnt = Number(hg.alert_count || 0);
+        var holdOneLine = mainHoldings.length
+            ? (holdAlertCnt > 0
+                ? ('⚠️ ' + mainHoldings.length + ' 只实盘持仓中有 ' + holdAlertCnt + ' 只触发止损/预警，优先处理下方持仓卡！')
+                : ('✅ 持有 ' + mainHoldings.length + '/' + MAX_HOLDING_SLOTS + ' 只，均在防守线内按 5 日线正常跟踪。'))
+            : '当前系统记录实盘持仓 0 只（如已在东财买入，请点下方「补录持仓」同步）。';
+
+        html += '<section id="scQuickDecisionCard" style="border-radius:12px;padding:14px 16px;margin-bottom:13px;' + bannerStyle + '">' +
             '<div class="sc-v2-row">' +
-            '<div style="min-width:0;flex:1"><div style="font-size:17px;font-weight:800;line-height:1.35">' + esc(bannerTitle) + '</div>' +
-            (bannerSub ? '<div style="font-size:12.5px;margin-top:5px;line-height:1.5;opacity:.94">' + esc(bannerSub) + '</div>' : '') +
+            '<div style="min-width:0;flex:1">' +
+            '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
+            '<span style="display:inline-block;padding:2px 9px;border-radius:999px;background:rgba(15,23,42,.08);font-size:12px;font-weight:800">' + esc(todayModeLabel) + '</span>' +
+            '<span style="font-size:16px;font-weight:800;line-height:1.35">' + esc(bannerTitle) + '</span>' +
+            '</div>' +
+            (bannerSub ? '<div style="font-size:12px;margin-top:4px;line-height:1.45;opacity:.92">' + esc(bannerSub) + '</div>' : '') +
             '</div>' +
             '<div class="sc-v2-actions">' + freshPillHtml + '</div>' +
             '</div>' +
-            '<div style="display:flex;flex-wrap:wrap;gap:12px;font-size:12px;margin-top:8px;opacity:.92">' +
-            '<span>真复利净值 <b>¥' + fmtNum(hSplit.currentEquity, 0) + '</b>' + (cs.total_return_pct != null ? (' (' + (Number(cs.total_return_pct) >= 0 ? '+' : '') + Number(cs.total_return_pct).toFixed(1) + '%)') : '') + '</span>' +
-            '<span>槽位 <b>' + hSplit.usedSlots + '/' + MAX_HOLDING_SLOTS + ' 只</b></span>' +
-            '<span>可用现金 <b>¥' + fmtNum(remainingCash, 0) + '</b></span>' +
-            '<span>连亏刹车 <b>' + esc(cs.brake_label || '🟢 正常真复利滚仓 (100%)') + '</b></span>' +
+            '<div style="margin-top:9px;padding:8px 10px;border-radius:8px;background:rgba(255,255,255,.72);border:1px solid rgba(15,23,42,.08);font-size:12px;line-height:1.65;color:#0f172a">' +
+            '<div><b>🎯 今日核心票：</b>' + topCoreLineHtml + '</div>' +
+            '<div style="margin-top:2px"><b>💼 持仓指令：</b>' + esc(holdOneLine) + '</div>' +
+            '</div>' +
+            '<div style="display:flex;flex-wrap:wrap;gap:12px;font-size:11.8px;margin-top:8px;opacity:.92">' +
+            '<span>复利净值 <b>¥' + fmtNum(hSplit.currentEquity, 0) + '</b>' + (cs.total_return_pct != null ? (' (' + (Number(cs.total_return_pct) >= 0 ? '+' : '') + Number(cs.total_return_pct).toFixed(1) + '%)') : '') + '</span>' +
+            '<span>槽位 <b>' + hSplit.usedSlots + '/' + MAX_HOLDING_SLOTS + '</b></span>' +
+            '<span>可用 <b>¥' + fmtNum(remainingCash, 0) + '</b></span>' +
+            '<span>刹车 <b>' + esc(cs.brake_label || '🟢 正常(100%)') + '</b></span>' +
             '<span>开仓上限 <b>≤' + esc(isFullSlots ? 0 : effCapPct) + '%</b></span>' +
             (pm
                 ? ('<span>实时红盘 <b>' + fmtNum(pm.up_pct, 1) + '%</b></span><span>实时成交 <b>' + fmtNum(pm.live_amount_yi, 0) + '亿</b></span>')
-                : ('<span>' + esc(dateSpanText) + '</span><span>红盘率 <b>' + fmtNum(mk.breadth_pct, 1) + '%</b></span><span>涨停 <b>' + esc(mk.limit_up) + '</b> / 跌停 <b>' + esc(mk.limit_down) + '</b></span>')) +
+                : ('<span>' + esc(dateSpanText) + '</span><span>红盘 <b>' + fmtNum(mk.breadth_pct, 1) + '%</b></span><span>涨停 <b>' + esc(mk.limit_up) + '</b>/跌停 <b>' + esc(mk.limit_down) + '</b></span>')) +
             (mt20.status === 'READY' && mt20.label ? '<span>' + (mt20.bear_gate_active ? '📉 ' : '📈 ') + esc(mt20.label) + '</span>' : '') +
             '</div></section>';
 
         // =========================================================================
-        // 2. PROMINENT AI TRADING COPILOT + FLOATING FREE-CHAT LAUNCHER
+        // 2. AI TRADING COPILOT HTML (placed right after core execution pool)
         // =========================================================================
         var cpLines = String(copilot.text || '').split(/\n+/).filter(function (l) { return l.trim(); });
-        html += '<section id="scAiCopilotCard" class="sc-v2-card" style="border-left:4px solid #2563eb;background:linear-gradient(90deg,#f8fbff,#ffffff)">' +
+        var aiCopilotHtml = '<section id="scAiCopilotCard" class="sc-v2-card" style="border-left:4px solid #2563eb;background:linear-gradient(90deg,#f8fbff,#ffffff)">' +
             '<div class="sc-v2-row" style="margin-bottom:7px;align-items:center">' +
             '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><b style="font-size:14.5px;color:#0f172a">🧠 AI 交易参谋（结合盘面 / 主线 / 你的持仓）</b><span id="scAiCopilotBadge">' + buildCopilotBadge(copilot, fastMode) + '</span></div>' +
             '<div class="sc-v2-actions">' +
@@ -1127,10 +1170,40 @@
                         ' <span style="color:#64748b">(' + esc(w.industry) + '·5日流+' + fmtNum(w.cf5_yi, 2) + '亿)</span></span>';
                 }).join('') + '</div></div>';
         }
+        var abl = data.ablation_audit || null;
+        if (abl && Array.isArray(abl.pruned_rules) && abl.pruned_rules.length) {
+            oppHtml += '<details style="margin-top:10px;font-size:12px;color:#475569">' +
+                '<summary style="cursor:pointer;font-weight:700;color:#0f766e">🧪 查看本池规则瘦身与 7年/13月留一消融证据（去冗余 · 扣0.25%成本 · 诚实风控提示）</summary>' +
+                '<div style="margin-top:6px;padding:9px 11px;border-radius:8px;background:#f8fafc;border:1px solid #e2e8f0;line-height:1.6">' +
+                '<div style="font-weight:700;color:#0f172a;margin-bottom:3px">✂️ 已删减的冗余/卡龙头条件：</div>' +
+                '<ul style="margin:0 0 6px;padding-left:18px">' +
+                abl.pruned_rules.map(function (r) { return '<li><b>' + esc(r.rule) + '</b>：' + esc(r.evidence) + '</li>'; }).join('') +
+                '</ul>' +
+                '<div style="font-weight:700;color:#0f172a;margin-bottom:3px">🛡️ 实证保留的核心护城河：</div>' +
+                '<ul style="margin:0 0 6px;padding-left:18px">' +
+                (abl.kept_rules || []).map(function (k) { return '<li>' + esc(k) + '</li>'; }).join('') +
+                '</ul>' +
+                ((abl.honest_warnings && abl.honest_warnings.length)
+                    ? ('<div style="padding:6px 8px;border-radius:6px;background:#fffbeb;border:1px solid #fde68a;color:#92400e"><b>⚠️ 诚实局限披露：</b>' + abl.honest_warnings.map(esc).join(' ｜ ') + '</div>')
+                    : '') +
+                '</div></details>';
+        }
         oppHtml += '</section>';
 
-        // Place Holdings FIRST, followed by V3 4-Gear Follow-Market Desk, 5-Dim Market Behavior Panel, then fixed S/A pool
-        html += holdingsHtml + '<div id="scFollowMarketMount"></div><div id="scMarketBehaviorMount"></div>' + oppHtml;
+        // Action-First Hierarchy: Top Quick Decision -> Real Holdings -> Core Refined Picks -> AI Copilot -> Deep Research Layer
+        html += holdingsHtml + oppHtml + aiCopilotHtml +
+            '<div style="margin:14px 0 8px;display:flex;align-items:center;gap:8px;font-size:12px;font-weight:700;color:#64748b">' +
+            '<span>🔬 深度市场研究层（高复杂度环境推演与板块雷达 · 只读参考，不干扰上方买卖执行）</span>' +
+            '<span style="flex:1;height:1px;background:#e2e8f0"></span>' +
+            '</div>' +
+            '<div id="scMarketBehaviorMount"></div>' +
+            '<details id="scFollowResearchDrawer" class="sc-v2-card" style="background:#f8fafc;border:1px solid #dbe4f0"' + (prevFmOpen ? ' open' : '') + '>' +
+            '<summary style="cursor:pointer;font-size:13.5px;font-weight:800;color:#0f172a;list-style:none;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">' +
+            '<span>🔎 跟随市场四环雷达（板块五阶段轮动 + 三桶个股观察 · 点击展开）</span>' +
+            '<span style="font-size:11.5px;font-weight:600;color:#64748b">持仓指挥棒仍自动同步至上方实盘持仓卡</span>' +
+            '</summary>' +
+            '<div id="scFollowMarketMount" style="margin-top:10px"></div>' +
+            '</details>';
 
         // =========================================================================
         // 5. COMPACT 2-COL UTILITY ROW: INSTANT DIAGNOSIS + HOTSPOT RADAR

@@ -81,7 +81,37 @@ ICEPOINT_HUD_UP_MAX_PCT = 35.0
 ICEPOINT_PREV1_UP_MAX_PCT = 45.0
 MAINLINE_MARKET_OPEN_UP_MIN_PCT = 50.0
 MAINLINE_MARKET_OPEN_UP_MAX_PCT = 85.0
+# Aligned with exchange 10d +100% severe-anomaly DANGER zone (80%); replaces the over-tight 12% cap
+# that pruned true mainline leaders in 2026 H2 leave-one-out ablation (+12.6% vs -7.8%, DD 10.1% vs 19.3%).
+MAINLINE_MAX_RET10_PREV_PCT = 80.0
 DOMESTIC_MAINLINE_MIN_ZT = 3
+
+# Auditable record of the 2027-01-02 leave-one-out ablation study (net of 0.25% RT cost, unbuyable opens excluded).
+ABLATION_AUDIT_SUMMARY: dict[str, Any] = {
+    "date": "2027-01-02",
+    "cost_rt_pct": 0.25,
+    "cost_stress_pct": 0.50,
+    "pruned_rules": [
+        {
+            "rule": "删除 _filter() 中冗余的 close > MA5（保留 close > MA20）",
+            "evidence": "13个月全量资金流消融 0% 损耗（完全共线）；7年冰点回测样本内(-1.42%→-1.11%)与样本外(-0.21%/回撤15.7%→+0.03%/回撤10.6%)双双改善。",
+        },
+        {
+            "rule": "国内主线前10日涨幅上限从 12% 放宽至 80%（对齐交易所10日严重异动警戒线）",
+            "evidence": "原 12% 上限把已启动的真主线核心全切掉。放宽后（保留 09:26 [50%,85%) 兼容2027对照账本）：13个月净收益由 -7.8%(H2 -1.29%, 回撤19.3%) 提升至 +12.6%(H1 +0.62%/H2 +0.14%, 盈亏比1.22, 回撤降至10.1%)，0.50%高滑点压力测试仍为正(+0.17%/笔)。",
+        },
+    ],
+    "kept_rules": [
+        "保留 5日主力净流占比≥8% 与 当日净流入>0（降到5%或删除后回撤升至 15%～31.6%）",
+        "保留 09:26 全市场红开≥50% 门禁（删除后 H1/H2 回撤飙升至 30%/45%）；<85% 上限暂保留以维持 2027 planb_pair 实盘对照账本口径一致",
+        "保留 冰点前日红盘<45% 防急杀（7年样本外与13个月均验证可降回撤）",
+        "保留 首阴低吸全部 6 条量价/情绪护城河（逐条删除均导致7年样本外回撤扩大至 31%～58%）",
+    ],
+    "honest_warnings": [
+        "首阴低吸（A级20%小仓）在 7 年日线口径（未模拟盘中 10:30 破均价弱切）下全周期为负期望（IS -0.96% / OOS -0.64%），仅在全市场成交≥2万亿时日线转正(+0.08%)；务必严守小仓试错、10:30 弱切与严禁亏损补仓纪律。",
+        "资金流日线表仅 2025-12 起全市场覆盖（13个月），国内主线资金流规则仍需通过 2027 年 planb_pair 实盘前瞻持续检验。",
+    ],
+}
 GAP_UP_SKIP_PCT = 4.0
 GAP_DOWN_SKIP_PCT = -3.5
 MAX_PER_INDUSTRY = 2
@@ -451,9 +481,10 @@ def _score(sub: pd.DataFrame) -> pd.DataFrame:
 
 def _filter(s0: pd.DataFrame, lo: float, hi: float, min_amt: float, *, max_vol: float | None = None,
             inds: set[str] | None = None, ret10_lo: float = -5.0, ret10_hi: float = 10.0) -> pd.DataFrame:
+    # Redundant close > ma5 pruned after LOO ablation proved 100% collinearity on 13M flow & worse 7Y OOS DD.
     sub = s0[
         s0["is_main"] & (s0["amount"] >= min_amt) & s0["change_pct"].between(lo, hi)
-        & (s0["close"] > s0["ma5"]) & (s0["close"] > s0["ma20"]) & s0["ret10_prev"].between(ret10_lo, ret10_hi)
+        & (s0["close"] > s0["ma20"]) & s0["ret10_prev"].between(ret10_lo, ret10_hi)
         & (s0["main_net_inflow"] > 0) & (s0["cf5"] > 0)
     ]
     if max_vol is not None:
@@ -1378,7 +1409,10 @@ def build_post_close_plan(
     )
     domestic_mainline: list[dict[str, Any]] = []
     if mainline_on:
-        ml_sub = _filter(s0, 0.0, 6.5, 2.0e8, inds=set(active_ml_inds), ret10_lo=-5.0, ret10_hi=12.0)
+        ml_sub = _filter(
+            s0, 0.0, 6.5, 2.0e8, inds=set(active_ml_inds),
+            ret10_lo=-5.0, ret10_hi=MAINLINE_MAX_RET10_PREV_PCT,
+        )
         ml_sub = ml_sub[ml_sub["cf5_ratio"] >= S_TIER_MIN_CF5_RATIO_PCT]
         raw_ml = _ranked(
             ml_sub,
@@ -1561,6 +1595,7 @@ def build_post_close_plan(
     return {
         **base,
         "status": "READY",
+        "ablation_audit": ABLATION_AUDIT_SUMMARY,
         "flow_fingerprint": fingerprint,
         "flow_audit": {
             "revised_after_first_capture": bool((audit_entry or {}).get("revised_after_first_capture")),
