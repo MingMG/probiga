@@ -6,7 +6,7 @@ from sqlalchemy import create_engine, inspect, text
 
 from server.common.qmt_index_minute_grid import CORE_GRID
 from server.engine import solo_risk_guard as guard
-from server.engine.verified_strategy import VERIFIED_STRATEGY_VERSION
+from server.engine.verified_strategy import SELECTION_RULE_VERSION, VERIFIED_STRATEGY_VERSION
 
 CAPS = {"effective_position_cap_pct": 100, "effective_single_cap_pct": 50}
 DAY = "2026-12-22"
@@ -49,6 +49,7 @@ def freeze_paper(engine, *, market_truth, action_pool, effective_caps, mode="auc
     day = action_pool["execution_date"]
     action_pool = dict(action_pool)
     action_pool.setdefault("trade_date", market_truth["trade_date"])
+    action_pool.setdefault("selection_rule_version", SELECTION_RULE_VERSION)
     action_pool.setdefault("stage", "AUCTION_CONFIRMED")
     action_pool.setdefault("auction_confirmed_at", f"{day} 09:26:10")
     with patch.object(guard, "_now_shanghai_str", return_value=f"{day} {time}"):

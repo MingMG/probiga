@@ -476,6 +476,7 @@ def _summarize_unified_paper_state(state: dict[str, Any]) -> dict[str, Any]:
     from server.engine.verified_strategy import (
         ACCOUNT_CAPITAL_YUAN,
         ETF_TREND_BUDGET_YUAN,
+        SELECTION_RULE_VERSION,
         VERIFIED_STRATEGY_VERSION,
         WALLETS,
     )
@@ -499,7 +500,8 @@ def _summarize_unified_paper_state(state: dict[str, Any]) -> dict[str, Any]:
     cash_pct = round((cash / total_equity) * 100.0, 1) if total_equity > 0 else 100.0
     defense_days = int(state.get("cash_defense_days") or 0)
     eq_curve = list(state.get("equity_curve") or [])
-    v_days = sum(1 for e in eq_curve if e.get("strategy_version") == VERIFIED_STRATEGY_VERSION)
+    v_days = sum(1 for e in eq_curve if e.get("strategy_version") == VERIFIED_STRATEGY_VERSION
+                 and e.get("selection_rule_version") == SELECTION_RULE_VERSION)
     main_mv = sum(
         float(p.get("shares") or 0) * float(p.get("latest_price") or p.get("entry_price") or 0.0)
         for p in open_pos if p.get("wallet") == "main"
@@ -551,9 +553,10 @@ def _summarize_unified_paper_state(state: dict[str, Any]) -> dict[str, Any]:
     return {
         "schema": str(state.get("schema") or _PAPER_SCHEMA),
         "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
+        "validation_selection_rule_version": SELECTION_RULE_VERSION,
         "verified_validation_days": v_days,
         "verified_validation_target_days": 20,
-        "verified_validation_label": f"模拟盘实盘前检验进度：{v_days}/20 个交易日（版本 {VERIFIED_STRATEGY_VERSION}）",
+        "verified_validation_label": f"模拟盘当前选股规则检验进度：{v_days}/20 个交易日（{SELECTION_RULE_VERSION}）",
         "mode": "SIMULATION_ONLY",
         "label": f"Plan B 5万纯股最多2只自动模拟盘（SIMULATION_ONLY · {VERIFIED_STRATEGY_VERSION}）",
         "entry_timing_rule": "09:26 冻结委托，09:31 分钟价模拟，卖出最早在触发后下一分钟且遵循 T+1。单边滑点 0.50% 另计费用。",
@@ -758,7 +761,7 @@ def _auction_evidence(book, day):
     return {"status": "COMPLETE", "trade_date": day, "confirmed_at": confirmed, "frozen_at": frozen}
 
 
-def _freeze_paper_buys(state, pool, truth, caps, now):
+def _freeze_paper_buys(state, pool, truth, caps, now, *, account=None):
     """Reserve one ranked basket against opening cash, before any same-day sale proceeds."""
     from server.engine.causal_replay import ACCOUNT, entry_quantity
     from server.engine.market_truth import resolve_style_bucket
@@ -811,7 +814,7 @@ def _freeze_paper_buys(state, pool, truth, caps, now):
         reference = _sf(item.get("auction_open"), 4)
         if not reference or reference <= 0 or budget <= 0:
             continue
-        quantity = entry_quantity(code, now[:10], reference, budget, ACCOUNT)
+        quantity = entry_quantity(code, now[:10], reference, budget, account or ACCOUNT)
         if quantity <= 0:
             continue
         bucket, label = resolve_style_bucket(item)
@@ -833,6 +836,7 @@ def _freeze_paper_buys(state, pool, truth, caps, now):
             "weight_pct": weight, "wallet": "main" if verified else None,
             "wallet_label": WALLETS["main"]["label"] if verified else None,
             "verified_strategy_version": state["verified_strategy_version"], "sell_date": vp.get("sell_date"),
+            "selection_rule_version": pool.get("selection_rule_version"),
         }
         orders.append(order)
         held.append(order)
@@ -848,7 +852,7 @@ def _reject_restricted_buys(book):
             book.setdefault("unfilled_orders", []).insert(0, {**order, "reason": "BUY_NOT_PERMITTED"})
 
 
-def _paper_buy(state, order, bar, day):
+def _paper_buy(state, order, bar, day, *, account=None):
     from server.common.research_execution_math import _execution_fee
     from server.engine.causal_replay import ACCOUNT, fill_reason
     from server.engine.verified_strategy import FIRST_DIP_TP_PCT, S4_PARTIAL_TP_PCT
@@ -869,7 +873,7 @@ def _paper_buy(state, order, bar, day):
     if order.get("gap_down_floor_price") and price < float(order["gap_down_floor_price"]):
         return "BELOW_PRICE_FLOOR"
     gross = round(price * shares, 2)
-    fee = round(_execution_fee(gross, account=ACCOUNT, sell=False), 2)
+    fee = round(_execution_fee(gross, account=account or ACCOUNT, sell=False), 2)
     cost = round(gross + fee, 2)
     if cost > min(order["budget_yuan"], state["cash"]):
         return "BUDGET_EXCEEDED"
@@ -895,7 +899,7 @@ def _queue_paper_exit(pos, at, reason, *, partial=False):
                            "shares": (pos["shares"] // 200) * 100 if partial else pos["shares"]}
 
 
-def _paper_sell(state, pos, bar, at, price, volume):
+def _paper_sell(state, pos, bar, at, price, volume, *, account=None):
     from server.common.research_execution_math import _execution_fee
     from server.engine.causal_replay import ACCOUNT, fill_reason
     from server.engine.verified_strategy import S4_BREAKEVEN_BUFFER_PCT
@@ -909,7 +913,7 @@ def _paper_sell(state, pos, bar, at, price, volume):
         order.update(last_attempt_at=at, last_rejection=reason)
         return False
     gross = round(price * shares, 2)
-    fee = round(_execution_fee(gross, account=ACCOUNT, sell=True), 2)
+    fee = round(_execution_fee(gross, account=account or ACCOUNT, sell=True), 2)
     proceeds = round(gross - fee, 2)
     state["cash"] = round(state["cash"] + proceeds, 2)
     total = round(float(pos.get("realized_proceeds_yuan") or 0) + proceeds, 2)
@@ -1007,7 +1011,7 @@ def _prepare_paper_position(pos, bar, day):
     pos["_day_vol"] = 0.0
 
 
-def _paper_position_minute(state, pos, bar, day, index):
+def _paper_position_minute(state, pos, bar, day, index, *, account=None):
     from server.engine import verified_strategy as v
 
     if bar["suspended"]:
@@ -1022,7 +1026,7 @@ def _paper_position_minute(state, pos, bar, day, index):
         pos["_day_vol"] = float(pos.get("_day_vol") or 0.0) + volume
     if bought and at <= pos.get("entry_at", day + " 15:00:00"):
         return False
-    if pos.get("pending_exit") and _paper_sell(state, pos, bar, at, price, volume):
+    if pos.get("pending_exit") and _paper_sell(state, pos, bar, at, price, volume, account=account):
         return True
     if volume <= 0:
         return False
@@ -1153,6 +1157,7 @@ def _review_paper_day(conn, state, day, truth):
         "eff_pos_cap_pct": state.get("auction_cap_pct") if frozen else None,
         "market_median_pct": (truth.get("metrics") or {}).get("return_median_pct"),
         "strategy_version": state["verified_strategy_version"] if frozen else None,
+        "selection_rule_version": state.get("auction_selection_rule_version") if frozen else None,
     }
     state.update(last_trade_date=day, last_review_date=day, review_status="COMPLETE", blocked_date="", missing_quotes=[], blocked_reason="",
                  nav=nav, peak_nav=peak, max_drawdown_pct=max(state["max_drawdown_pct"], dd),
@@ -1194,6 +1199,7 @@ def sync_unified_paper_ledger(
     """Freeze before the open. Settle from full minute evidence after close. No broker orders."""
     from server.engine.gj_live_broker import _kv_get, _kv_set
     from server.engine.causal_replay import ACCOUNT
+    from server.engine.verified_strategy import SELECTION_RULE_VERSION
 
     if mode not in {"review", "auction"}:
         raise ValueError("invalid paper ledger mode")
@@ -1213,6 +1219,7 @@ def sync_unified_paper_ledger(
                     or date.fromisoformat(day).weekday() >= 5
                     or (market_truth.get("applicable_trade_date") and str(market_truth["applicable_trade_date"])[:10] != day)
                     or state.get("last_auction_date") == day
+                    or action_pool.get("selection_rule_version") != SELECTION_RULE_VERSION
                     or action_pool.get("verified_strategy_version") not in (None, "", state["verified_strategy_version"])):
                 return _summarize_unified_paper_state(state)
         _catch_up_paper_days(conn, state, day)
@@ -1222,6 +1229,7 @@ def sync_unified_paper_ledger(
                 if _confirmed_auction(action_pool, signal_day, day, now):
                     state.update(pending_orders=_freeze_paper_buys(state, action_pool, market_truth, effective_caps, now),
                                  auction_confirmed_at=action_pool["auction_confirmed_at"],
+                                 auction_selection_rule_version=action_pool.get("selection_rule_version"),
                                  last_auction_date=day, auction_frozen_at=now, last_trade_date=day,
                                  auction_cap_pct=effective_caps.get("effective_position_cap_pct"), review_status="NOT_STARTED")
             else:

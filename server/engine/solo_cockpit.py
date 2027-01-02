@@ -19,7 +19,7 @@ import threading
 import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 import numpy as np
 from sqlalchemy import text
@@ -36,6 +36,7 @@ from server.engine.solo_risk_guard import (
     screen_landmines,
 )
 from server.engine.verified_strategy import (
+    SELECTION_RULE_VERSION,
     S4_HARD_STOP_PCT,
     S4_PARTIAL_TP_PCT,
 )
@@ -855,6 +856,17 @@ def build_solo_cockpit_fast(engine, requested_date: str | None = None, *, _force
     return _cached_cockpit(engine, requested_date, _force=_force, fast=True)
 
 
+def _pool_rule_audit(pool: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Only display the rule description frozen with this exact candidate pool."""
+    context = pool.get("verified_plan_context") or {}
+    version = pool.get("selection_rule_version")
+    audit = context.get("ablation_audit") or pool.get("ablation_audit")
+    if (version and context.get("selection_rule_version", version) == version
+            and isinstance(audit, dict) and audit.get("selection_rule_version") == version):
+        return audit
+    return None
+
+
 def _cached_cockpit(engine, requested_date, *, _force: bool, fast: bool = False) -> dict[str, Any]:
     """Build single-screen solo-trader cockpit strictly from the unified 4-lane chain (<1s cold, <50ms cached)."""
     from server.engine.market_truth import SCHEMA as MT_SCHEMA, read_unified_db_version, resolve_latest_trade_date
@@ -866,6 +878,12 @@ def _cached_cockpit(engine, requested_date, *, _force: bool, fast: bool = False)
         if not isinstance(doc, dict):
             return False
         if doc.get("verified_strategy_version") and doc.get("verified_strategy_version") != _VER_VER:
+            return False
+        if doc.get("verified_strategy_version") and "selection_rule_version" not in doc:
+            return False
+        if doc.get("selection_rule_version") not in (None, SELECTION_RULE_VERSION):
+            return False
+        if doc.get("ablation_audit") and not _pool_rule_audit(doc):
             return False
         mt_s = ((doc.get("unified_truth") or {}).get("market_truth") or {}).get("schema")
         if mt_s and mt_s != MT_SCHEMA:
@@ -1410,7 +1428,7 @@ def _cached_cockpit(engine, requested_date, *, _force: bool, fast: bool = False)
             "change_pct": float(item.get("change_pct") or 0.0),
             "amount_yi": float(item.get("amount_yi") or 0.0),
             "turnover_pct": float(sn.get("turn_pct") or 0.0),
-            "net_inflow_yi": float(item.get("net_inflow_yi") or 0.0),
+            "net_inflow_yi": _safe_float(item.get("net_inflow_yi")),
             "cf5_yi": item.get("cf5_yi"),
             "cf5_ratio_pct": item.get("cf5_ratio_pct"),
             "vol20": item.get("vol20"),
@@ -1421,6 +1439,7 @@ def _cached_cockpit(engine, requested_date, *, _force: bool, fast: bool = False)
             "stop_price": item.get("stop_price") or hard_stop,
             "hard_stop": hard_stop,
             "auction_status": item.get("auction_status"),
+            "watch_only": bool(item.get("watch_only")),
             "auction_open": item.get("auction_open"),
             "auction_note": item.get("auction_note"),
             "premarket_adjustment": item.get("premarket_adjustment"),
@@ -1492,6 +1511,7 @@ def _cached_cockpit(engine, requested_date, *, _force: bool, fast: bool = False)
             "stop_price": item.get("stop_price") or hard_stop,
             "hard_stop": hard_stop,
             "auction_status": item.get("auction_status"),
+            "watch_only": bool(item.get("watch_only")),
             "auction_open": item.get("auction_open"),
             "auction_note": item.get("auction_note"),
             "premarket_adjustment": item.get("premarket_adjustment"),
@@ -1570,11 +1590,9 @@ def _cached_cockpit(engine, requested_date, *, _force: bool, fast: bool = False)
         "auction_confirmed_at": pool.get("auction_confirmed_at"),
         "data_cutoff_at": str(pool.get("data_cutoff_at") or ""),
         "verified_strategy_version": pool.get("verified_strategy_version"),
-        "ablation_audit": (
-            pool.get("ablation_audit")
-            or (pool.get("verified_plan_context") or {}).get("ablation_audit")
-            or __import__("server.engine.verified_strategy", fromlist=["ABLATION_AUDIT_SUMMARY"]).ABLATION_AUDIT_SUMMARY
-        ),
+        "selection_rule_version": pool.get("selection_rule_version"),
+        "selection_rule_current": pool.get("selection_rule_version") == SELECTION_RULE_VERSION,
+        "ablation_audit": _pool_rule_audit(pool),
         "decision": pool.get("decision") or {},
         "mainline_radar": pool.get("mainline_radar") or {},
         "etf_trend_wallet": etf_trend_wallet_view,

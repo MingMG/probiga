@@ -40,6 +40,7 @@ from server.engine.strategy_four_lanes import (
 )
 from server.engine.verified_strategy import (
     MAX_PER_INDUSTRY,
+    SELECTION_RULE_VERSION,
     VERIFIED_STRATEGY_VERSION,
     attach_domestic_news_to_radar,
     build_operation_plan,
@@ -146,6 +147,8 @@ def refresh_premarket_recommend_pool(
         return {"status": "UNAVAILABLE", "reason": "previous_trade_date_unavailable", "execution_date": exec_d}
 
     base_pool = load_action_pool(engine, trade_date=prev_td, edition="post_close")
+    stale_selection = (base_pool.get("status") == "READY"
+                       and base_pool.get("selection_rule_version") != SELECTION_RULE_VERSION)
     need_rebuild = (
         base_pool.get("status") != "READY"
         or base_pool.get("verified_strategy_version") != VERIFIED_STRATEGY_VERSION
@@ -157,10 +160,18 @@ def refresh_premarket_recommend_pool(
     restricted = has_restricted_picks(base_pool)
     if restricted and (base_pool.get("auction_confirmed_at") or exec_d < now.date().isoformat()):
         persist = False
-    refresh_scope = (restricted and is_live_morning and now.strftime("%H:%M") < "09:26"
+    refresh_scope = ((restricted or stale_selection) and is_live_morning and now.strftime("%H:%M") < "09:26"
                      and not base_pool.get("auction_confirmed_at"))
+    if stale_selection and not refresh_scope:
+        return {"status": "UNAVAILABLE", "trade_date": prev_td, "execution_date": exec_d,
+                "reason": "选股规则版本不匹配，只能在当日竞价确认前重建名单。"}
     if need_rebuild or refresh_scope:
-        truth = load_market_truth(engine, trade_date=prev_td, auto_build=True)
+        truth = load_market_truth(engine, trade_date=prev_td, auto_build=not stale_selection)
+        if stale_selection and (truth.get("trade_date") != prev_td or truth.get("status") != "READY"
+                                or not base_pool.get("truth_hash")
+                                or truth.get("truth_hash") != base_pool["truth_hash"]):
+            return {"status": "UNAVAILABLE", "trade_date": prev_td, "execution_date": exec_d,
+                    "reason": "无法核对前一交易日的行情快照，未重建名单。"}
         if truth.get("status") == "READY":
             base_pool = build_four_lane_pool(engine, truth, trade_date=prev_td,
                                              persist=persist and not refresh_scope, force=True)
@@ -186,7 +197,7 @@ def refresh_premarket_recommend_pool(
             "removed_items": [],
         }
 
-    if base_pool.get("status") != "READY":
+    if base_pool.get("status") != "READY" or base_pool.get("selection_rule_version") != SELECTION_RULE_VERSION:
         return {
             "status": "UNAVAILABLE",
             "reason": str(base_pool.get("reason") or "post_close_pool_unavailable"),
@@ -411,6 +422,9 @@ def refresh_premarket_recommend_pool(
         or compute_etf_trend_wallet(engine, prev_td)
     )
     observed_at = _now_shanghai().strftime("%Y-%m-%d %H:%M:%S")
+    if stale_selection and observed_at >= f"{exec_d} 09:26:00":
+        return {"status": "UNAVAILABLE", "trade_date": prev_td, "execution_date": exec_d,
+                "reason": "重算结束时已到竞价确认时间，未替换原名单。"}
     premarket_doc: dict[str, Any] = {
         "schema": POOL_SCHEMA,
         "status": "READY",
@@ -424,6 +438,8 @@ def refresh_premarket_recommend_pool(
         "observed_at": observed_at,
         "truth_hash": base_pool.get("truth_hash"),
         "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
+        "selection_rule_version": base_pool["selection_rule_version"],
+        "rebuilt_before_auction": stale_selection,
         "overseas_status": overseas.get("status"),
         "overseas_note": overseas.get("note") or "",
         "flow_coverage": base_pool.get("flow_coverage"),

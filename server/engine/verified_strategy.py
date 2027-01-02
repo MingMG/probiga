@@ -81,37 +81,25 @@ ICEPOINT_HUD_UP_MAX_PCT = 35.0
 ICEPOINT_PREV1_UP_MAX_PCT = 45.0
 MAINLINE_MARKET_OPEN_UP_MIN_PCT = 50.0
 MAINLINE_MARKET_OPEN_UP_MAX_PCT = 85.0
-# Aligned with exchange 10d +100% severe-anomaly DANGER zone (80%); replaces the over-tight 12% cap
-# that pruned true mainline leaders in 2026 H2 leave-one-out ablation (+12.6% vs -7.8%, DD 10.1% vs 19.3%).
-MAINLINE_MAX_RET10_PREV_PCT = 80.0
+MAINLINE_MAX_RET10_PREV_PCT = 12.0
 DOMESTIC_MAINLINE_MIN_ZT = 3
 
-# Auditable record of the 2027-01-02 leave-one-out ablation study (net of 0.25% RT cost, unbuyable opens excluded).
-ABLATION_AUDIT_SUMMARY: dict[str, Any] = {
-    "date": "2027-01-02",
-    "cost_rt_pct": 0.25,
-    "cost_stress_pct": 0.50,
-    "pruned_rules": [
-        {
-            "rule": "删除 _filter() 中冗余的 close > MA5（保留 close > MA20）",
-            "evidence": "13个月全量资金流消融 0% 损耗（完全共线）；7年冰点回测样本内(-1.42%→-1.11%)与样本外(-0.21%/回撤15.7%→+0.03%/回撤10.6%)双双改善。",
-        },
-        {
-            "rule": "国内主线前10日涨幅上限从 12% 放宽至 80%（对齐交易所10日严重异动警戒线）",
-            "evidence": "原 12% 上限把已启动的真主线核心全切掉。放宽后（保留 09:26 [50%,85%) 兼容2027对照账本）：13个月净收益由 -7.8%(H2 -1.29%, 回撤19.3%) 提升至 +12.6%(H1 +0.62%/H2 +0.14%, 盈亏比1.22, 回撤降至10.1%)，0.50%高滑点压力测试仍为正(+0.17%/笔)。",
-        },
+# The auction comparison contract is independent of the candidate selection rules.
+SELECTION_RULE_VERSION = "planb-ma5-ret10-12-20270102"
+SELECTION_RULE_AUDIT = {
+    "selection_rule_version": SELECTION_RULE_VERSION,
+    "status": "BASELINE",
+    "rules": [
+        "国内主线、冰点承接和里应外合均要求收盘价高于5日线和20日线。",
+        f"国内主线要求信号日前10日涨幅在 -5% 至 +{MAINLINE_MAX_RET10_PREV_PCT:g}% 之间，5日主力净流入占比至少为 {S_TIER_MIN_CF5_RATIO_PCT:g}%。",
+        "国内主线还要通过主动领涨筛选和次日竞价确认，全市场红开比例须达到50%且低于85%。",
     ],
-    "kept_rules": [
-        "保留 5日主力净流占比≥8% 与 当日净流入>0（降到5%或删除后回撤升至 15%～31.6%）",
-        "保留 09:26 全市场红开≥50% 门禁（删除后 H1/H2 回撤飙升至 30%/45%）；<85% 上限暂保留以维持 2027 planb_pair 实盘对照账本口径一致",
-        "保留 冰点前日红盘<45% 防急杀（7年样本外与13个月均验证可降回撤）",
-        "保留 首阴低吸全部 6 条量价/情绪护城河（逐条删除均导致7年样本外回撤扩大至 31%～58%）",
-    ],
-    "honest_warnings": [
-        "首阴低吸（A级20%小仓）在 7 年日线口径（未模拟盘中 10:30 破均价弱切）下全周期为负期望（IS -0.96% / OOS -0.64%），仅在全市场成交≥2万亿时日线转正(+0.08%)；务必严守小仓试错、10:30 弱切与严禁亏损补仓纪律。",
-        "资金流日线表仅 2025-12 起全市场覆盖（13个月），国内主线资金流规则仍需通过 2027 年 planb_pair 实盘前瞻持续检验。",
+    "limitations": [
+        "这些是本池使用的选股条件，尚无完整复现交易流程的收益结论。",
+        "国内主线须有分时领涨证据。竞价模拟对照只比较是否启用红开比例过滤。",
     ],
 }
+
 GAP_UP_SKIP_PCT = 4.0
 GAP_DOWN_SKIP_PCT = -3.5
 MAX_PER_INDUSTRY = 2
@@ -193,6 +181,14 @@ def _f(v: Any, default: float = 0.0) -> float:
         return default
 
 
+def _flow(value: Any, *, scale: float = 1.0, digits: int | None = None) -> float | None:
+    """Keep unknown flow distinct from an observed zero in snapshots and cards."""
+    number = _f(value, float("nan")) / scale
+    if not math.isfinite(number):
+        return None
+    return round(number, digits) if digits is not None else number
+
+
 def flow_coverage(engine: Engine, trade_date: str) -> tuple[int, int]:
     """Return ``(flow_rows, kline_rows)`` for ``trade_date`` using indexed joins (zero full scan)."""
     with engine.connect() as conn:
@@ -208,7 +204,7 @@ def flow_coverage(engine: Engine, trade_date: str) -> tuple[int, int]:
                 "SELECT COUNT(*) FROM sm_stock_kline k "
                 "INNER JOIN sm_stock_capital_flow_daily f "
                 "  ON f.stock_code = k.stock_code AND f.trade_date = k.trade_date "
-                "WHERE k.k_type = 1 AND k.adjust_type = 0 AND k.trade_date = :d AND k.close > 0"
+                "WHERE k.k_type = 1 AND k.adjust_type = 0 AND k.trade_date = :d AND k.close > 0 AND f.main_net_inflow IS NOT NULL"
             ),
             {"d": trade_date},
         ).scalar()
@@ -253,8 +249,8 @@ def record_flow_audit_snapshot(
         "sample_flows": [
             {
                 "stock_code": str(x.get("stock_code") or ""),
-                "main_net_inflow": round(_f(x.get("main_net_inflow")), 2),
-                "cf5": round(_f(x.get("cf5")), 2),
+                "main_net_inflow": _flow(x.get("main_net_inflow"), digits=2),
+                "cf5": _flow(x.get("cf5"), digits=2),
             }
             for x in list(sample_flows)[:30]
         ],
@@ -361,14 +357,13 @@ def _load_frame(engine: Engine, td: str) -> tuple[pd.DataFrame, dict[str, dict[s
 
     cf["stock_code"] = cf["stock_code"].astype(str).str.zfill(6)
     cf["trade_date"] = cf["trade_date"].astype(str).str.slice(0, 10)
-    cf["main_net_inflow"] = pd.to_numeric(cf["main_net_inflow"], errors="coerce").fillna(0.0)
+    cf["main_net_inflow"] = pd.to_numeric(cf["main_net_inflow"], errors="coerce").replace([np.inf, -np.inf], np.nan)
     cf = cf.drop_duplicates(["stock_code", "trade_date"], keep="last")
     td_flow = cf[cf["trade_date"] == td].sort_values("stock_code")
     fingerprint = hashlib.sha256(
         "|".join(f"{c}:{v:.2f}" for c, v in zip(td_flow["stock_code"], td_flow["main_net_inflow"])).encode("utf-8")
     ).hexdigest()
     k = k.merge(cf, on=["stock_code", "trade_date"], how="left")
-    k["main_net_inflow"] = k["main_net_inflow"].fillna(0.0)
 
     k = k.sort_values(["stock_code", "trade_date"]).reset_index(drop=True)
     k["is_main"] = k["stock_code"].str.startswith(("00", "60"))
@@ -384,7 +379,7 @@ def _load_frame(engine: Engine, td: str) -> tuple[pd.DataFrame, dict[str, dict[s
     k["amt5"] = roll("amount", 5, 5, "mean")
     k["vol_ratio5"] = k["amount"] / k["amt5"].replace(0, np.nan)
     k["vol20"] = roll("change_pct", 20, 15, "std")
-    k["cf5"] = roll("main_net_inflow", 5, 1, "sum")
+    k["cf5"] = roll("main_net_inflow", 5, 5, "sum")
     k["cf5_ratio"] = k["cf5"] / (k["amt5"] * 5.0).replace(0, np.nan) * 100.0
     k["ret10_prev"] = (g["close"].shift(1) / g["close"].shift(11).replace(0, np.nan) - 1.0) * 100.0
     k["ret20"] = (k["close"] / g["close"].shift(20).replace(0, np.nan) - 1.0) * 100.0
@@ -480,12 +475,18 @@ def _score(sub: pd.DataFrame) -> pd.DataFrame:
 
 
 def _filter(s0: pd.DataFrame, lo: float, hi: float, min_amt: float, *, max_vol: float | None = None,
-            inds: set[str] | None = None, ret10_lo: float = -5.0, ret10_hi: float = 10.0) -> pd.DataFrame:
-    # Redundant close > ma5 pruned after LOO ablation proved 100% collinearity on 13M flow & worse 7Y OOS DD.
+            inds: set[str] | None = None, ret10_lo: float = -5.0, ret10_hi: float = 10.0,
+            min_cf5_ratio: float | None = None) -> pd.DataFrame:
+    if min_cf5_ratio is None:
+        flow_ok = s0["cf5"] > 0
+    else:
+        flow_ok = (np.isfinite(s0["amt5"]) & (s0["amt5"] > 0)
+                   & np.isfinite(s0["cf5_ratio"]) & (s0["cf5_ratio"] >= min_cf5_ratio))
     sub = s0[
         s0["is_main"] & (s0["amount"] >= min_amt) & s0["change_pct"].between(lo, hi)
-        & (s0["close"] > s0["ma20"]) & s0["ret10_prev"].between(ret10_lo, ret10_hi)
-        & (s0["main_net_inflow"] > 0) & (s0["cf5"] > 0)
+        & (s0["close"] > s0["ma5"]) & (s0["close"] > s0["ma20"])
+        & s0["ret10_prev"].between(ret10_lo, ret10_hi)
+        & (s0["main_net_inflow"] > 0) & flow_ok
     ]
     if max_vol is not None:
         sub = sub[sub["vol20"] <= max_vol]
@@ -518,12 +519,12 @@ def _record(sc: str, r: Mapping[str, Any], strategy: str, score: float | None) -
         "close": round(_f(r.get("close")), 2),
         "change_pct": round(_f(r.get("change_pct")), 2),
         "amount_yi": round(_f(r.get("amount")) / 1e8, 2),
-        "net_inflow_yi": round(_f(r.get("main_net_inflow")) / 1e8, 3),
-        "cf5_yi": round(_f(r.get("cf5")) / 1e8, 3),
-        "cf5_ratio_pct": round(_f(r.get("cf5_ratio")), 3),
-        "main_net_inflow": _f(r.get("main_net_inflow")),
+        "net_inflow_yi": _flow(r.get("main_net_inflow"), scale=1e8, digits=3),
+        "cf5_yi": _flow(r.get("cf5"), scale=1e8, digits=3),
+        "cf5_ratio_pct": _flow(r.get("cf5_ratio"), digits=3),
+        "main_net_inflow": _flow(r.get("main_net_inflow")),
         "amount": _f(r.get("amount")),
-        "cf5_ratio": _f(r.get("cf5_ratio")),
+        "cf5_ratio": _flow(r.get("cf5_ratio")),
         "ret10_prev": round(_f(r.get("ret10_prev")), 2),
         "vol20": round(_f(r.get("vol20")), 2),
     }
@@ -545,10 +546,11 @@ def classify_drive_nature(
     kline_map: Mapping[str, Mapping[str, Any]] | None = None,
     market_median_pct: float | None = None,
     industry_medians: Mapping[str, float] | None = None,
+    minute_prices: Mapping[str, list[tuple[str, float]]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Classify each stock's strictly causal intraday drive nature on ``trade_date``.
 
-    Distinguishes 6 classes using indexed 1-minute bars (``idx_sm_code_time``: ~1-3ms) plus
+    Distinguishes intraday strength and daily-only observations using indexed 1-minute bars (``idx_sm_code_time``: ~1-3ms) plus
     daily sector/market relative strength & main capital flow (falls back gracefully to daily
     bars when ``sm_stock_minute`` is absent):
       - ACTIVE_LEAD (tier 2): 09:45 >= +0.8%, 11:30 >= +0.5%, beat market >= +1.5% (or sealed ZT <= 10:15)
@@ -568,7 +570,7 @@ def classify_drive_nature(
     }
     mmed = market_median_pct
     imeds: dict[str, float] = {str(k): float(v) for k, v in (industry_medians or {}).items()}
-    mmap: dict[str, list[tuple[str, float]]] = {}
+    mmap = dict(minute_prices or {})
 
     if engine is not None:
         try:
@@ -656,7 +658,7 @@ def classify_drive_nature(
                             f"ORDER BY stock_code ASC, trade_time ASC"
                         ),
                         mparams,
-                    ).fetchall()
+                    ).fetchall() if minute_prices is None else ()
                     for msc, mtt, mpx in mrows:
                         sc = str(msc).strip().zfill(6)
                         ts_s = str(mtt or "")
@@ -699,30 +701,31 @@ def classify_drive_nature(
         lim_pct = 19.5 if sc.startswith(("30", "68")) else 9.5
         if has_min:
             for hhmm, px in bars:
-                pct_m = (px / pc - 1.0) * 100.0
-                if hhmm <= "09:45":
+                if not math.isfinite(px) or px <= 0:
+                    continue
+                pct_m = round((px / pc - 1.0) * 100.0, 8)
+                if hhmm == "09:45":
                     v945 = pct_m
-                if hhmm <= "11:30":
+                if hhmm == "11:30":
                     v1130 = pct_m
                 if t3 is None and pct_m >= 3.0:
                     t3 = hhmm
                 if tzt is None and pct_m >= lim_pct:
                     tzt = hhmm
-            if v945 is None:
-                v945 = (bars[0][1] / pc - 1.0) * 100.0
-            if v1130 is None:
-                v1130 = v945
 
         if chg >= 0.0:
             early_zt = bool(tzt is not None and tzt <= "10:15")
             if has_min:
-                is_lead = early_zt or (v945 >= 0.8 and v1130 >= 0.5 and alpha_mkt >= 1.5)
-                is_hold = (v1130 >= 0.0 and alpha_mkt >= 0.8)
+                is_lead = early_zt or (v945 is not None and v1130 is not None
+                                       and v945 >= 0.8 and v1130 >= 0.5 and alpha_mkt >= 1.5)
+                is_hold = v1130 is not None and v1130 >= 0.0 and alpha_mkt >= 0.8
             else:
                 is_lead = (chg >= 2.0 and alpha_mkt >= 2.0 and cpos >= 0.65 and (mf is None or mf > 0))
                 is_hold = (alpha_mkt >= 1.0 and alpha_sec >= 0.5 and (mf is None or mf >= 0))
 
-            if is_lead:
+            if is_lead and not has_min:
+                code_n, label_n, tone_n, tier_n = "DAILY_STRENGTH", "日线强势（缺分时）", "neutral", 2
+            elif is_lead:
                 code_n, label_n, tone_n, tier_n = "ACTIVE_LEAD", "🔥 主动领涨", "safe", 2
             elif is_hold:
                 code_n, label_n, tone_n, tier_n = "ACTIVE_HOLD", "🟢 主动承接", "safe", 1
@@ -1223,7 +1226,7 @@ def compute_hotspot_cluster_radar(
                 "stock_code": str(r["stock_code"]),
                 "stock_name": str(r["name"] or r["stock_code"]),
                 "change_pct": round(_f(r["change_pct"]), 2),
-                "net_inflow_yi": round(_f(r["main_net_inflow"]) / 1e8, 2),
+                "net_inflow_yi": _flow(r["main_net_inflow"], scale=1e8, digits=2),
                 "is_zt": bool(r["is_zt"]),
             }
             for _, r in top_g.iterrows()
@@ -1412,8 +1415,8 @@ def build_post_close_plan(
         ml_sub = _filter(
             s0, 0.0, 6.5, 2.0e8, inds=set(active_ml_inds),
             ret10_lo=-5.0, ret10_hi=MAINLINE_MAX_RET10_PREV_PCT,
+            min_cf5_ratio=S_TIER_MIN_CF5_RATIO_PCT,
         )
-        ml_sub = ml_sub[ml_sub["cf5_ratio"] >= S_TIER_MIN_CF5_RATIO_PCT]
         raw_ml = _ranked(
             ml_sub,
             "domestic_mainline",
@@ -1485,7 +1488,7 @@ def build_post_close_plan(
                 "close": _f(s0.loc[sc_c, "close"]),
                 "change_pct": _f(s0.loc[sc_c, "change_pct"]),
                 "amount": _f(s0.loc[sc_c, "amount"]),
-                "main_net_inflow": _f(s0.loc[sc_c, "main_net_inflow"]),
+                "main_net_inflow": _flow(s0.loc[sc_c, "main_net_inflow"]),
                 "industry": str(s0.loc[sc_c, "industry"] or ""),
             }
             for sc_c in all_cand_codes
@@ -1515,8 +1518,7 @@ def build_post_close_plan(
                     dn = rec.get("drive_nature") or {}
                     drop_it = False
                     if filter_mode == "strict_active_lead":
-                        # S-tier mainline must be confirmed ACTIVE_LEAD whenever drive_nature is available.
-                        drop_it = bool(dn and dn.get("code") != "ACTIVE_LEAD")
+                        drop_it = not dn.get("has_minute") or dn.get("code") != "ACTIVE_LEAD"
                     elif filter_mode == "drop_1m_follower":
                         drop_it = bool(dn.get("has_minute") and dn.get("code") in {"FOLLOWER_UP", "PASSIVE_UP"})
                     if drop_it:
@@ -1562,7 +1564,7 @@ def build_post_close_plan(
                 sample_rows.append({
                     "stock_code": c_item["stock_code"],
                     "main_net_inflow": c_item.get("main_net_inflow"),
-                    "cf5": _f(c_item.get("cf5_yi")) * 1e8,
+                    "cf5": s0.at[c_item["stock_code"], "cf5"],
                 })
         audit_entry = record_flow_audit_snapshot(
             engine,
@@ -1595,7 +1597,8 @@ def build_post_close_plan(
     return {
         **base,
         "status": "READY",
-        "ablation_audit": ABLATION_AUDIT_SUMMARY,
+        "selection_rule_version": SELECTION_RULE_VERSION,
+        "ablation_audit": SELECTION_RULE_AUDIT,
         "flow_fingerprint": fingerprint,
         "flow_audit": {
             "revised_after_first_capture": bool((audit_entry or {}).get("revised_after_first_capture")),

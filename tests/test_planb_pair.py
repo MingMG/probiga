@@ -80,6 +80,9 @@ def test_preauction_provenance_and_version():
               verified_strategy_version=sim.VERSION, observed_at=DAY+" 08:30:12",decision={"status":"TRADE"},
               flat_items=[example(),dict(strategy_key="tamed_leader")])
     doc = {"by_date":{PRIOR:{"editions":{"premarket":ed}}}}
+    with pytest.raises(ValueError):
+        db.premarket(doc,PRIOR,DAY)
+    ed["selection_rule_version"] = sim.plan.SELECTION_RULE_VERSION
     assert db.premarket(doc,PRIOR,DAY)[1]==[example()]
     ed["observed_at"]=DAY+" 09:26:00"
     with pytest.raises(ValueError):

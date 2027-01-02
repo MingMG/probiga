@@ -30,6 +30,7 @@ from server.engine.verified_strategy import (
     FLOW_AUDIT_KEY,
     MAX_PER_INDUSTRY,
     MIN_FLOW_COVERAGE,
+    SELECTION_RULE_VERSION,
     VERIFIED_STRATEGY_VERSION,
     build_operation_plan,
     build_post_close_plan,
@@ -338,6 +339,7 @@ def test_auction_gate_resizes_100k_plan_and_blocks_extreme_gaps():
         "schema": POOL_SCHEMA,
         "status": "READY",
         "trade_date": "2026-12-23",
+        "selection_rule_version": SELECTION_RULE_VERSION,
         "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
         "flat_items": [
             {"stock_code": "600101", "stock_name": "正常高开", "lane": "short_term", "close": 10.0, "verified_plan": dict(vp_base)},

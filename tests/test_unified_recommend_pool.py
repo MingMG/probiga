@@ -9,6 +9,7 @@ import pandas as pd
 from sqlalchemy import create_engine, text
 from sqlalchemy.pool import StaticPool
 
+from server.engine.verified_strategy import SELECTION_RULE_VERSION
 from biz.analysis.premarket_recommend_refresh import (
     find_missed_recent_recommend_dates,
     refresh_premarket_recommend_pool,
@@ -202,6 +203,7 @@ def test_premarket_refresh_zero_lookahead_and_dual_editions(monkeypatch):
     post_close = {
         "schema": POOL_SCHEMA, "status": "READY", "edition": "post_close",
         "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
+        "selection_rule_version": SELECTION_RULE_VERSION,
         "trade_date": prev_d, "data_cutoff_at": f"{prev_d} 15:00:00",
         "action_policy": {"action_level": "LIGHT_TRIAL", "action_label": "轻仓试错（防守）", "position_cap_pct": 15, "single_stock_cap_pct": 5},
         "lanes": {"short_term": [items[0]], "swing": [items[1]], "main_wave": [items[2]], "mainline": []},
@@ -351,6 +353,7 @@ def test_premarket_dynamic_catalyst_addition_zero_lookahead(monkeypatch):
         "schema": POOL_SCHEMA, "status": "READY", "edition": "post_close", "stage": "PRE_AUCTION_WATCH",
         "trade_date": prev_d, "data_cutoff_at": f"{prev_d} 15:00:00",
         "verified_strategy_version": VERIFIED_STRATEGY_VERSION,
+        "selection_rule_version": SELECTION_RULE_VERSION,
         "verified_plan_context": plan_ctx,
         "action_policy": {"action_level": "WATCH_ONLY", "action_label": "空仓等待", "position_cap_pct": 0, "single_stock_cap_pct": 0},
         "lanes": {k: [] for k in LANE_ORDER}, "flat_items": [], "total_candidates": 0,

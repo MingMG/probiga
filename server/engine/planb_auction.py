@@ -80,6 +80,7 @@ def settle(previous, day, signal, items, breadth, bars, *, filtered):
             raise ValueError(f"{p['stock_code']} 持仓前收变化，需核对权益")
     eligible, picks = _auction(items, bars, breadth, filtered)
     pool = dict(flat_items=eligible, trade_date=signal, verified_strategy_version=VERSION,
+                selection_rule_version=plan.SELECTION_RULE_VERSION,
                 auction_confirmed_at=None)
     caps = dict(effective_position_cap_pct=100, effective_single_cap_pct=50)
     orders = paper._freeze_paper_buys(state, pool, {}, caps, day+" 09:30:00")
