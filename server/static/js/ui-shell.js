@@ -28,14 +28,14 @@
         workbench: {
             label: '🌊 大盘与资金',
             items: [
-                { id: 'workbench', label: 'A股大看板' },
+                { id: 'workbench', label: '大盘全景' },
                 { id: 'intraday-flow', label: '盘中资金轮动' }
             ]
         },
         'intraday-flow': {
             label: '🌊 大盘与资金',
             items: [
-                { id: 'workbench', label: 'A股大看板' },
+                { id: 'workbench', label: '大盘全景' },
                 { id: 'intraday-flow', label: '盘中资金轮动' }
             ]
         },
@@ -85,7 +85,7 @@
             icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="5" rx="2"/><rect x="13" y="10" width="8" height="11" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/></svg>',
             items: [
                 { id: 'my-cockpit', label: '今日交易', keep: true, keywords: '今日交易 实战 交易台 龙头 低吸 持仓 预警 秒诊 竞价 5万' },
-                { id: 'workbench', label: 'A股大看板', keep: true, keywords: '首页 总览 看板 日历 更新时间流' },
+                { id: 'workbench', label: '大盘全景', keep: true, keywords: '首页 总览 大看板 A股大看板 大盘全景 真假指数 红盘率 催化' },
                 { id: 'intraday-flow', label: '盘中资金轮动', keep: true, keywords: '资金 分时 板块 轮动 脉冲 接力' },
                 { id: 'market-overview', label: '行情概览', keywords: '行情概览 指数 涨跌分布 情绪 涨停梯队 持仓风险 我的策略票池 做T预警' },
                 { id: 'early-briefing', label: '盘前早报', keywords: '早报 盘前 计划' },

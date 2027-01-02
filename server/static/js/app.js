@@ -68,6 +68,7 @@
         ACTIVE_TAB = String(tabId || '');
         window._activeTab = ACTIVE_TAB;
         if (previousTab === 'my-cockpit' && ACTIVE_TAB !== 'my-cockpit' && window.SoloCockpit && typeof window.SoloCockpit.stop === 'function') window.SoloCockpit.stop();
+        if (previousTab === 'workbench' && ACTIVE_TAB !== 'workbench' && window.MarketPanorama && typeof window.MarketPanorama.stop === 'function') window.MarketPanorama.stop();
         if ((previousTab === 'workbench' || previousTab === 'market-overview') && ACTIVE_TAB !== previousTab && window.MarketHome) window.MarketHome.stop();
         if (previousTab === 'intraday-flow' && ACTIVE_TAB !== 'intraday-flow' && window.IntradayFlowRotation) window.IntradayFlowRotation.stop();
         if (previousTab === 'market-context' && ACTIVE_TAB !== 'market-context' && window.MarketWorkbench) window.MarketWorkbench.stop();
@@ -80,7 +81,7 @@
         stopBackgroundTabTimers(ACTIVE_TAB);
         if (document.body) {
             document.body.classList.toggle('ai-workspace-active', ACTIVE_TAB === 'ai-stock' || ACTIVE_TAB === 'ai-general');
-            document.body.classList.toggle('market-home-active', ACTIVE_TAB === 'workbench' || ACTIVE_TAB === 'market-overview');
+            document.body.classList.toggle('market-home-active', ACTIVE_TAB === 'market-overview');
             document.body.classList.toggle('date-control-hidden', !!DATE_INDEPENDENT_TABS[ACTIVE_TAB]);
         }
         if (window.ProBigAUiShell && typeof window.ProBigAUiShell.syncActiveTab === 'function') {
@@ -8115,6 +8116,9 @@
             });
         },
         workbench: function (d, c) {
+            if (window.MarketPanorama && typeof window.MarketPanorama.load === 'function') {
+                return window.MarketPanorama.load(d, c, { status: setStatus });
+            }
             return loadMarketHomeTab(d, c, { tabId: 'workbench', onlyOverview: false });
         },
         'market-overview': function (d, c) {

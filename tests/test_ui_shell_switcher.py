@@ -178,7 +178,7 @@ live.syncActiveTab('intraday-flow', 'intraday-flow');
 assert.equal(nodes.pageTitle.textContent, '盘中资金轮动', 'modern title strips emoji prefix');
 assert.equal(nodes.shellViewTabs.hidden, true, 'pages without views hide the view bar');
 assert.equal(nodes.modernSubTabs.style.display, '', 'workbench/intraday-flow displays 2-button sub-tab switcher');
-assert.match(nodes.modernSubTabs.innerHTML, /A股大看板/);
+assert.match(nodes.modernSubTabs.innerHTML, /大盘全景/);
 assert.match(nodes.modernSubTabs.innerHTML, /盘中资金轮动/);
 
 live.syncActiveTab('strategy-backtest', 'strategy-center');
