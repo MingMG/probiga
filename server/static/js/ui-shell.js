@@ -13,6 +13,7 @@
 
     var PINNED_ITEMS = [
         { id: 'my-cockpit', label: '🎯 今日交易', badge: '默认', matchTabs: ['my-cockpit'] },
+        { id: 'popularity-board', label: '🔥 人气票榜', badge: '144人', matchTabs: ['popularity-board'] },
         { id: 'portfolio', label: '💼 我的持仓', badge: '实盘', matchTabs: ['portfolio'] },
         { id: 'workbench', label: '🌊 大盘与资金', badge: '盘面', matchTabs: ['workbench', 'intraday-flow'] },
         { id: 'trading', label: '📊 复盘与验证', badge: '复盘', matchTabs: ['trading', 'planb-auction', 'strategy-center', 'frozen-forward'] },
@@ -20,7 +21,7 @@
     ];
     var MORE_WS_STORAGE_KEY = 'probiga_ui_more_ws_open_v1';
     var PINNED_IDS = {
-        'my-cockpit': true, portfolio: true, workbench: true, 'intraday-flow': true,
+        'my-cockpit': true, 'popularity-board': true, portfolio: true, workbench: true, 'intraday-flow': true,
         trading: true, 'planb-auction': true, 'strategy-center': true, 'frozen-forward': true,
         'command-center': true
     };
@@ -76,7 +77,7 @@
             ]
         }
     };
-    var HIDDEN_SUBTAB_IDS = { 'my-cockpit': true, portfolio: true, 'command-center': true };
+    var HIDDEN_SUBTAB_IDS = { 'my-cockpit': true, 'popularity-board': true, portfolio: true, 'command-center': true };
 
     var WORKSPACES = [
         {
@@ -85,6 +86,7 @@
             icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="5" rx="2"/><rect x="13" y="10" width="8" height="11" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/></svg>',
             items: [
                 { id: 'my-cockpit', label: '今日交易', keep: true, keywords: '今日交易 实战 交易台 龙头 低吸 持仓 预警 秒诊 竞价 5万' },
+                { id: 'popularity-board', label: '🔥 人气票排行榜', keep: true, keywords: '人气票 排行榜 144 选手 共识 投票 首选 顽主杯 次日结算' },
                 { id: 'workbench', label: '大盘全景', keep: true, keywords: '首页 总览 大看板 A股大看板 大盘全景 真假指数 红盘率 催化' },
                 { id: 'intraday-flow', label: '盘中资金轮动', keep: true, keywords: '资金 分时 板块 轮动 脉冲 接力' },
                 { id: 'market-overview', label: '行情概览', keywords: '行情概览 指数 涨跌分布 情绪 涨停梯队 持仓风险 我的策略票池 做T预警' },
