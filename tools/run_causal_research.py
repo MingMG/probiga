@@ -33,6 +33,7 @@ TASK = "causal_replay_research"
 JOB = "CAUSAL_REPLAY"
 UNIVERSE = "UNIVERSE_REPLAY"
 PLANB = "PLANB_ABLATION"
+DIP_HISTORY = "PLANB_DIP_HISTORY"
 SCRIPT = "tools/run_causal_research.py"
 COSTS = (.0025, .005, .01)
 
@@ -145,6 +146,11 @@ def _replay_owner_finished(conn, slot, job):
 
 def _job_type(request):
     if "study" not in request:
+        return JOB
+    if request["study"] == DIP_HISTORY:
+        from server.engine.planb_dip_history import request_for as dip_request
+        if request != dip_request(request.get("source", "")):
+            raise ValueError("invalid historical dip study")
         return JOB
     if request["study"] == PLANB:
         from server.engine.planb_inputs import validate_request
@@ -959,6 +965,8 @@ def worker(engine):
             raise ValueError("research request identity mismatch")
         if job.job_type == UNIVERSE:
             from server.engine.universe_replay import run as execute
+        elif request.get("study") == DIP_HISTORY:
+            from server.engine.planb_dip_history import run as execute
         elif request.get("study") == PLANB:
             from server.engine.planb_inputs import run as execute
         elif request != request_for(request["start"], request["end"], request["last_signal"],
@@ -1047,6 +1055,7 @@ def main():
     submit = parser.add_mutually_exclusive_group()
     submit.add_argument("--submit", nargs=3, metavar=("FIRST_SESSION", "LAST_SESSION", "LAST_SIGNAL"))
     submit.add_argument("--planb-study", metavar="SOURCE_JOB", help="Register Plan B research only; the standalone scheduler executes it")
+    submit.add_argument("--dip-history", metavar="SHA256", help="Register a paired first-dip study on a sealed daily and minute panel")
     parser.add_argument("--history-from",type=int,help="Expand selection studies and test independent close rules from this year")
     parser.add_argument("--archive-digest",help="SHA-256 of newly reconciled market evidence")
     parser.add_argument("--flow-digest",help="SHA-256 of staged verified close-flow receipts")
@@ -1054,12 +1063,15 @@ def main():
     parser.add_argument("--auction-digest",help="SHA-256 of the independent 09:30 opening print archive")
     parser.add_argument("--industry-digest", help="SHA-256 of staged historical CAPCO publications")
     args = parser.parse_args()
-    if args.planb_study is not None and any(v is not None for k, v in vars(args).items() if k != "planb_study"):
-        parser.error("--planb-study uses only the source job's archived evidence")
+    if (args.planb_study or args.dip_history) and sum(v is not None for v in vars(args).values()) != 1:
+        parser.error("Plan B studies use only their own archived evidence")
     load_project_env()
     engine = create_batch_engine(pool_timeout=5, connect_args=dict(connect_timeout=5,read_timeout=24,write_timeout=15))
     try:
-        if args.planb_study is not None:
+        if args.dip_history is not None:
+            from server.engine.planb_dip_history import request_for as dip_request
+            print(json.dumps(dict(registered=enqueue(engine, dip_request(args.dip_history)))))
+        elif args.planb_study is not None:
             from server.engine.planb_inputs import request_for as planb_request
             print(json.dumps(dict(registered=enqueue(engine, planb_request(engine, args.planb_study)))))
         elif args.submit:
