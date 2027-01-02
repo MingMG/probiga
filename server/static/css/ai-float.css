@@ -1,8 +1,8 @@
 /* Floating, draggable & resizable Stock Expectation Dock (Antigravity) */
 .ai-float-launcher {
   position: fixed;
-  right: 14px;
-  bottom: 14px;
+  right: 18px;
+  bottom: 68px;
   z-index: 10020;
   display: inline-flex;
   align-items: center;
@@ -207,6 +207,6 @@ body.ai-workspace-active .ai-float-launcher {
 }
 
 @media (max-width: 640px) {
-  .ai-float-launcher { right: 14px; bottom: 14px; padding: 9px 13px; font-size: 12px; }
+  .ai-float-launcher { right: 14px; bottom: 66px; padding: 9px 13px; font-size: 12px; }
   .ai-float-window { min-width: 280px; min-height: 320px; border-radius: 12px; }
 }
