@@ -13,8 +13,8 @@ from sqlalchemy import text
 from tools import run_causal_research as replay
 
 
-# Fixed nine-session extract, including each original archive digest and publication revision.
-TAPE_DIGEST = "2c29d4ef0d1da088ae1feb9cdd9038213b3e5a92996dd79a97a70578f7db8a87"
+# Sealed sessions for both ranking and execution, including original file hashes and revision.
+TAPE_DIGEST = "99b76fa68d077dbfb95ccf2e84fbd9e2503828c99f9340543c7abca0459107cb"
 
 
 def protocol():
@@ -188,7 +188,9 @@ def _attach_session(market, proof, auction, grid):
         raise ValueError("unexpected Plan B minute source or clock")
     i, j = list(auction["days"]).index(day), list(auction["codes"]).index(code)
     opening = [auction[k][i, j] for k in ("open", "volume", "amount")]
-    if (rows[0][4:] != opening or rows[0][4] != daily["auction_open"]
+    # The public minute file truncates turnover to whole yuan. The auction may carry cents.
+    if (rows[0][4:6] != opening[:2] or not math.isfinite(opening[2])
+            or rows[0][6] != math.floor(opening[2]) or rows[0][4] != daily["auction_open"]
             or [rows[0][1], max(r[2] for r in rows), min(r[3] for r in rows), rows[-1][4]]
             != [daily[k] for k in ("open", "high", "low", "close")]
             or sum(r[5] for r in rows) != daily["volume"]

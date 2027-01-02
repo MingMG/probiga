@@ -31,6 +31,15 @@ def test_supplement_requires_frozen_tape_and_matching_auction_and_turnover(tmp_p
     inputs._supplement_minutes(market, digest)
     market.prepare(day, [code])
     assert len(market.get((code, day))) == 241
+    # 002382 on July 29 has 6405072.03 in the auction, 6405072 in the minute file.
+    auction = dict(days=[day], codes=[code], open=[[10.]], volume=[[100]])
+    np.savez(folder / "auction_0930.npz", **auction, amount=[[1000.03]])
+    inputs._supplement_minutes(market, digest)
+    for amount in (999.99, 1001., np.nan):
+        np.savez(folder / "auction_0930.npz", **auction, amount=[[amount]])
+        with pytest.raises(ValueError, match="disagrees"):
+            inputs._supplement_minutes(market, digest)
+    np.savez(folder / "auction_0930.npz", **auction, amount=[[1000.]])
     market.daily[code, day]["volume"] += 1
     with pytest.raises(ValueError, match="disagrees"):
         inputs._supplement_minutes(market, digest)
