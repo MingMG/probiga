@@ -29,6 +29,7 @@ _LOG = logging.getLogger(__name__)
 _CN_TZ = timezone(timedelta(hours=8))
 
 _PANORAMA_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_SECTOR_CACHE: dict[tuple[str, str, str, str, int], tuple[float, dict[str, Any]]] = {}
 _AI_ATTR_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _CACHE_LOCK = threading.Lock()
 
@@ -47,20 +48,25 @@ _INDUSTRY_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("计算机", ("计算机", "算力", "软件", "信创", "大模型", "人工智能", "AI", "云计算", "鸿蒙", "政务云", "智算")),
     ("通信", ("通信", "光模块", "CPO", "5G", "6G", "算力互联", "数据中心", "服务器", "卫星通信")),
     ("电子", ("电子", "芯片", "半导体", "光刻机", "消费电子", "PCB", "果链", "存储")),
-    ("国防军工", ("军工", "商业航天", "卫星", "火箭", "低空", "无人机", "船舶", "航母", "导弹")),
+    ("国防军工", ("军工", "商业航天", "卫星", "火箭", "低空", "无人机", "船舶", "航母", "导弹", "军事", "战争", "伊朗", "中东", "防务", "军费", "袭击", "打击")),
     ("电力设备", ("光伏", "锂电", "固态电池", "储能", "风电", "电网", "特高压", "核电", "新能源")),
-    ("机械设备", ("机器人", "人形机器人", "具身智能", "工业母机", "工程机械")),
+    ("机械设备", ("机器人", "人形机器人", "具身智能", "工业母机", "工程机械", "魔法原子", "宇树")),
     ("医药生物", ("医药", "创新药", "CXO", "医疗", "生物")),
     ("汽车", ("汽车", "智驾", "自动驾驶", "无人驾驶", "新能源车", "整车")),
     ("银行", ("银行", "降准", "降息", "LPR", "高股息", "红利")),
-    ("非银金融", ("券商", "证券", "保险", "并购重组", "IPO")),
-    ("有色金属", ("黄金", "稀土", "铜", "铝", "有色", "锂矿", "贵金属")),
+    ("非银金融", ("券商", "证券", "保险", "并购重组", "IPO", "证监会", "先行赔付", "股市")),
+    ("有色金属", ("黄金", "金价", "稀土", "铜", "铝", "有色", "锂矿", "贵金属", "白银", "避险")),
     ("食品饮料", ("白酒", "消费", "促消费", "食品", "饮料")),
     ("煤炭", ("煤炭", "煤价")),
-    ("石油石化", ("石油", "原油", "油运", "天然气", "化工")),
-    ("交通运输", ("航运", "港口", "物流", "航空", "高铁")),
+    ("石油石化", ("石油", "原油", "油价", "油运", "天然气", "化工", "中东", "伊朗", "霍尔木兹", "OPEC")),
+    ("交通运输", ("航运", "油运", "海峡", "港口", "物流", "航空", "高铁")),
     ("房地产", ("地产", "房地产", "楼市", "住房", "城中村")),
     ("传媒", ("传媒", "游戏", "影视", "短剧", "AI应用")),
+)
+
+_BEAR_NEWS_KWS: tuple[str, ...] = (
+    "承压", "下跌", "袭击", "战争", "打击", "报复", "尚未投产", "搬空",
+    "罚没", "问询函", "风险警示", "跌停", "下调", "制裁", "立案",
 )
 
 
@@ -131,10 +137,16 @@ def _resolve_target_date(conn, requested_date: str | None) -> str:
     if req:
         return req
     obs_d = conn.execute(text("SELECT MAX(trade_date) FROM sm_intraday_alert_observation")).scalar()
-    k_d = conn.execute(
-        text("SELECT MAX(trade_date) FROM sm_stock_kline WHERE k_type = 1 AND adjust_type = 0")
+    idx_d = conn.execute(
+        text("SELECT MAX(trade_date) FROM sm_index_kline WHERE k_type = 1 AND index_code = '000001'")
     ).scalar()
-    cands = [str(x)[:10] for x in (obs_d, k_d) if x]
+    cands = [str(x)[:10] for x in (obs_d, idx_d) if x]
+    if not cands:
+        k_d = conn.execute(
+            text("SELECT MAX(trade_date) FROM sm_stock_kline WHERE k_type = 1 AND adjust_type = 0")
+        ).scalar()
+        if k_d:
+            cands.append(str(k_d)[:10])
     return max(cands) if cands else _now_cn().strftime("%Y-%m-%d")
 
 
@@ -298,9 +310,14 @@ def _build_intraday_series(conn, engine: Engine, target_date: str) -> dict[str, 
             if est:
                 est_amt_yi = est
         prev_td = conn.execute(
-            text("SELECT MAX(trade_date) FROM sm_stock_kline WHERE k_type = 1 AND adjust_type = 0 AND trade_date < :d"),
+            text("SELECT MAX(trade_date) FROM sm_index_kline WHERE k_type = 1 AND index_code = '000001' AND trade_date < :d"),
             {"d": obs_date},
         ).scalar()
+        if not prev_td:
+            prev_td = conn.execute(
+                text("SELECT MAX(trade_date) FROM sm_stock_kline WHERE k_type = 1 AND adjust_type = 0 AND trade_date < :d"),
+                {"d": obs_date},
+            ).scalar()
         if prev_td:
             prev_amt = _prev_day_total_amount_yi(engine, str(prev_td)[:10])
             if prev_amt and prev_amt > 0 and est_amt_yi > 0:
@@ -456,12 +473,21 @@ def _build_ten_day_thermometer(conn, target_date: str) -> list[dict[str, Any]]:
     try:
         dates_rows = conn.execute(
             text(
-                "SELECT DISTINCT trade_date FROM sm_stock_kline "
-                "WHERE k_type = 1 AND adjust_type = 0 AND trade_date <= :d "
+                "SELECT DISTINCT trade_date FROM sm_index_kline "
+                "WHERE k_type = 1 AND index_code = '000001' AND trade_date <= :d "
                 "ORDER BY trade_date DESC LIMIT 25"
             ),
             {"d": target_date},
         ).fetchall()
+        if not dates_rows:
+            dates_rows = conn.execute(
+                text(
+                    "SELECT DISTINCT trade_date FROM sm_stock_kline "
+                    "WHERE k_type = 1 AND adjust_type = 0 AND trade_date <= :d "
+                    "ORDER BY trade_date DESC LIMIT 25"
+                ),
+                {"d": target_date},
+            ).fetchall()
         dates = sorted(str(r[0])[:10] for r in dates_rows if r and r[0])
         if not dates:
             return []
@@ -613,6 +639,43 @@ def _build_sectors_and_streaks(
     return leading, lagging, sec_map
 
 
+def _extract_flash_title(title: Any, content: Any) -> str:
+    t = str(title or "").strip()
+    c = str(content or "").strip()
+    if t:
+        return t
+    if c.startswith("【") and "】" in c[1:64]:
+        end = c.index("】", 1)
+        cand = c[1:end].strip()
+        if cand:
+            return cand
+    for sep in ("。", "；", "\n"):
+        if sep in c[:60]:
+            part = c.split(sep, 1)[0].strip()
+            if len(part) >= 8:
+                return part
+    return c[:48].strip()
+
+
+def _title_bigrams(text_s: str) -> set[str]:
+    clean = "".join(ch for ch in str(text_s or "") if ch.isalnum() or "\u4e00" <= ch <= "\u9fff")
+    if len(clean) < 2:
+        return {clean} if clean else set()
+    return {clean[i : i + 2] for i in range(len(clean) - 1)}
+
+
+def _is_near_dup_title(title: str, seen_bigrams: list[set[str]]) -> bool:
+    bg = _title_bigrams(title)
+    if not bg:
+        return True
+    for prev in seen_bigrams:
+        inter = len(bg & prev)
+        union = len(bg | prev)
+        if union > 0 and (inter / union) >= 0.40:
+            return True
+    return False
+
+
 def _build_news_catalysts(
     engine: Engine,
     conn,
@@ -622,61 +685,63 @@ def _build_news_catalysts(
     holdings_by_ind: Mapping[str, list[str]],
     mainlines: Sequence[Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Build live news catalysts with holding priority, 15-min continuity check, and clickable sectors."""
+    """Build live news catalysts with holding priority, 15-min continuity check, dedup, and clickable sectors."""
     raw_events: list[dict[str, Any]] = []
+    # 1) Pull live breaking flashes from st_news_flash first so fresh intraday/weekend news surfaces immediately.
+    try:
+        td_dt = datetime.fromisoformat(target_date)
+        since_dt = (min(td_dt, _now_cn()) - timedelta(days=2)).strftime("%Y-%m-%d 00:00:00")
+        until_dt = (td_dt + timedelta(days=3)).strftime("%Y-%m-%d 23:59:59")
+        nrows = conn.execute(
+            text(
+                "SELECT title, content, publish_time, source, level FROM st_news_flash "
+                "WHERE publish_time >= :since AND publish_time <= :until ORDER BY publish_time DESC LIMIT 80"
+            ),
+            {"since": since_dt, "until": until_dt},
+        ).mappings().all()
+        for nr in nrows:
+            ttl = _extract_flash_title(nr.get("title"), nr.get("content"))
+            if not ttl or len(ttl) < 6:
+                continue
+            body = f"{ttl} {str(nr.get('content') or '')[:140]}"
+            matched_inds = [ind for ind, kws in _INDUSTRY_KEYWORDS if any(kw in body for kw in kws)]
+            if not matched_inds:
+                continue
+            is_bear = any(bk in body for bk in _BEAR_NEWS_KWS)
+            raw_events.append({
+                "title": ttl,
+                "published_at": str(nr.get("publish_time") or "")[:19],
+                "source": str(nr.get("source") or "财经快讯"),
+                "direction": "BEARISH" if is_bear else "BULLISH",
+                "matched_mainlines": matched_inds[:2],
+                "priority": "P0_CRITICAL" if str(nr.get("level") or "") in {"A", "1", "red"} else "P1_HIGH",
+            })
+    except Exception:
+        pass
+
+    # 2) Merge structured market event stream (with intraday resonance window gains when available).
     try:
         from server.engine.market_events import apply_intraday_sector_resonance, load_event_stream
 
         es = load_event_stream(engine)
         evs = list((es or {}).get("events") or [])
         if evs:
-            raw_events = apply_intraday_sector_resonance(engine, evs[:16], mainlines=mainlines)
+            raw_events.extend(apply_intraday_sector_resonance(engine, evs[:20], mainlines=mainlines))
     except Exception:
         pass
 
-    # Supplement with fresh domestic news rows if event stream is empty or sparse
-    if len(raw_events) < 3:
-        try:
-            nrows = conn.execute(
-                text(
-                    "SELECT title, content, pub_time, source FROM sm_news "
-                    "WHERE pub_time >= :since ORDER BY pub_time DESC LIMIT 30"
-                ),
-                {"since": (datetime.fromisoformat(target_date) - timedelta(days=2)).strftime("%Y-%m-%d 00:00:00")},
-            ).mappings().all()
-            seen_t = {str(e.get("title") or "")[:30] for e in raw_events}
-            for nr in nrows:
-                ttl = str(nr.get("title") or "").strip()
-                if not ttl or ttl[:30] in seen_t:
-                    continue
-                body = f"{ttl} {str(nr.get('content') or '')[:120]}"
-                matched_inds = [ind for ind, kws in _INDUSTRY_KEYWORDS if any(kw in body for kw in kws)]
-                if not matched_inds:
-                    continue
-                seen_t.add(ttl[:30])
-                raw_events.append({
-                    "title": ttl,
-                    "published_at": str(nr.get("pub_time") or "")[:19],
-                    "source": str(nr.get("source") or "财经快讯"),
-                    "direction": "BULLISH",
-                    "direction_label": "行业催化",
-                    "matched_mainlines": matched_inds[:2],
-                    "priority": "P1_HIGH",
-                })
-                if len(raw_events) >= 8:
-                    break
-        except Exception:
-            pass
-
     ml_code_map = {str(m.get("name") or ""): str(m.get("concept_code") or "") for m in mainlines if m.get("name")}
     catalysts: list[dict[str, Any]] = []
-    for ev in raw_events[:12]:
+    seen_bigrams: list[set[str]] = []
+    topic_counts: dict[str, int] = {}
+    for ev in raw_events:
         title = str(ev.get("title") or "").strip()
-        if not title:
+        if not title or _is_near_dup_title(title, seen_bigrams):
             continue
         pub_at = str(ev.get("published_at") or ev.get("pub_time") or "")[:19]
         hhmm = pub_at[11:16] if len(pub_at) >= 16 else (pub_at[:10] or "近期")
         pub_day = pub_at[:10]
+        is_post_close_breaking = bool(pub_day and target_date and pub_day > target_date)
 
         # Resolve clickable sectors (both matched concepts and matched SW1 industries)
         sectors: list[dict[str, Any]] = []
@@ -713,6 +778,11 @@ def _build_news_catalysts(
         if not sectors:
             continue
 
+        # Keep diversity across primary sectors (max 2 stories per identical primary sector)
+        pri_sec = sectors[0]["name"]
+        if topic_counts.get(pri_sec, 0) >= 2:
+            continue
+
         # Detect holding overlap
         h_hits: list[str] = []
         for s in sectors:
@@ -724,14 +794,14 @@ def _build_news_catalysts(
                 if hv["stock_name"] not in h_hits:
                     h_hits.append(hv["stock_name"])
 
-        # 15-min continuity check vs current sector move
+        # 15-min continuity check vs current sector move (never misattribute post-close breaking news to prior close!)
         top_s = sectors[0]
         cur_pct = _sf(top_s.get("pct"))
         win_gain = _sf(ev.get("resonance_window_gain_pct"))
         direction = str(ev.get("direction") or "").upper()
-        if direction in {"BEARISH", "NEGATIVE", "RISK"}:
+        if direction in {"BEARISH", "NEGATIVE", "RISK"} or any(bk in title for bk in _BEAR_NEWS_KWS):
             level = "bear"
-            badge_lbl = "🟢 利空警示"
+            badge_lbl = "🟢 利空/风险"
         elif ev.get("priority") == "P0_CRITICAL":
             level = "bull"
             badge_lbl = "🔴 重磅催化"
@@ -739,7 +809,10 @@ def _build_news_catalysts(
             level = "watch"
             badge_lbl = "🟡 盘面催化"
 
-        if cur_pct is not None and win_gain is not None:
+        if is_post_close_breaking:
+            cont_lbl = f"⏳ 休市突发（待下个交易日竞价验证 · {top_s['name']}上日 {cur_pct:+.1f}%）" if cur_pct is not None else "⏳ 休市突发（待下个交易日开盘验证）"
+            cont_tone = "flat"
+        elif cur_pct is not None and win_gain is not None:
             if win_gain >= 0.5 and cur_pct >= win_gain:
                 cont_lbl = f"🔥 持续加强（短窗 {win_gain:+.1f}% → 当前 {cur_pct:+.1f}%）"
                 cont_tone = "up"
@@ -766,7 +839,9 @@ def _build_news_catalysts(
             cont_lbl = "⏳ 待开盘/竞价验证资金认不认"
             cont_tone = "flat"
 
-        if level == "bear":
+        if is_post_close_breaking and level == "bear":
+            impact = f"可能影响：休市期间突发风险，下个交易日早盘重点看 {'、'.join(s['name'] for s in sectors[:2])} 竞价承接，防高开低走或情绪扰动。"
+        elif level == "bear":
             impact = f"可能影响：压制 {'、'.join(s['name'] for s in sectors[:2])} 短线承接，防获利盘兑现，不盲目抄底。"
         elif cont_tone == "up":
             impact = f"可能影响：资金正在向 {'、'.join(s['name'] for s in sectors[:2])} 聚焦，点击下方板块看主动领涨核心股（避开跟风杂毛）。"
@@ -775,6 +850,8 @@ def _build_news_catalysts(
         else:
             impact = f"可能影响：涉及 {'、'.join(s['name'] for s in sectors[:2])}，观察放量承接后再判断是否切入主线。"
 
+        seen_bigrams.append(_title_bigrams(title))
+        topic_counts[pri_sec] = topic_counts.get(pri_sec, 0) + 1
         catalysts.append({
             "time": hhmm if pub_day == target_date else (pub_at[5:16] or hhmm),
             "published_at": pub_at,
@@ -789,9 +866,12 @@ def _build_news_catalysts(
             "impact": impact,
             "sectors": sectors[:3],
         })
+        if len(catalysts) >= 12:
+            break
 
-    # Pin holding-related catalysts first, then stronger continuity
-    catalysts.sort(key=lambda c: (0 if c["holding_hits"] else 1, 0 if c["continuity_tone"] == "up" else 1))
+    # Pin holding-related catalysts first, then newest breaking news first
+    catalysts.sort(key=lambda c: c["published_at"] or "", reverse=True)
+    catalysts.sort(key=lambda c: 0 if c["holding_hits"] else 1)
     return catalysts[:6]
 
 
@@ -879,6 +959,22 @@ def build_market_panorama(engine: Engine, requested_date: str | None = None, *, 
             engine, conn, intraday.get("trade_date") or td, sec_map, holdings_by_code, holdings_by_ind, mt.get("mainlines") or []
         )
 
+        # Real intraday drawdown >7% count (~7ms indexed query) when market_truth omits it
+        dd7_count = None
+        try:
+            dd7_val = conn.execute(
+                text(
+                    "SELECT SUM(CASE WHEN high > 0 AND (high - close) / high >= 0.07 THEN 1 ELSE 0 END) "
+                    "FROM sm_stock_kline WHERE k_type = 1 AND adjust_type = 0 AND trade_date = :d AND close > 0 "
+                    "AND (stock_code LIKE '00%' OR stock_code LIKE '30%' OR stock_code LIKE '60%' OR stock_code LIKE '68%')"
+                ),
+                {"d": td},
+            ).scalar()
+            if dd7_val is not None:
+                dd7_count = int(dd7_val)
+        except Exception:
+            dd7_count = None
+
         # External gate (overseas markets)
         ext_gate: dict[str, Any] = {}
         try:
@@ -949,7 +1045,7 @@ def build_market_panorama(engine: Engine, requested_date: str | None = None, *, 
         "broken_rate_pct": broken_rate,
         "prev_zt_avg_pct": _sf(mt_metrics.get("prev_zt_avg_chg_pct")),
         "max_boards": mt_metrics.get("max_boards"),
-        "drawdown_gt7": mt_metrics.get("intraday_drawdown_gt7_count"),
+        "drawdown_gt7": mt_metrics.get("intraday_drawdown_gt7_count") if mt_metrics.get("intraday_drawdown_gt7_count") is not None else dd7_count,
     }
 
     # Attach clickable news pins onto intraday timeline for same-day catalysts
@@ -1037,7 +1133,7 @@ def build_sector_stocks_detail(
     name: str,
     code: str = "",
     trade_date: str | None = None,
-    limit: int = 25,
+    limit: int = 30,
 ) -> dict[str, Any]:
     """Resolve sector constituent stocks with Active/Follower tags, 688 guard, landmines, and pullback warning."""
     from server.api.routers.market_home import _lookup_sector_members
@@ -1045,10 +1141,18 @@ def build_sector_stocks_detail(
     from server.engine.solo_risk_guard import screen_landmines
 
     now_cn = _now_cn()
+    is_live = _is_intraday_now(now_cn)
+    k = "industry" if str(kind or "").lower() == "industry" else "concept"
+    cache_key = (k, str(code or ""), str(name or ""), str(trade_date or "")[:10], int(limit))
+    now_m = time.monotonic()
+    with _CACHE_LOCK:
+        hit = _SECTOR_CACHE.get(cache_key)
+        if hit and (now_m - hit[0]) < (15.0 if is_live else 60.0):
+            return dict(hit[1])
+
     with engine.connect() as conn:
         td = _resolve_target_date(conn, trade_date)
 
-    k = "industry" if str(kind or "").lower() == "industry" else "concept"
     raw_members, source = _lookup_sector_members(k, code, name, td, now=now_cn, limit=max(limit * 4, 80))
     if not raw_members and k == "concept":
         raw_members, source = _lookup_sector_members("industry", code, name, td, now=now_cn, limit=max(limit * 4, 80))
@@ -1179,16 +1283,53 @@ def build_sector_stocks_detail(
             "is_live": bool(q.get("is_live")),
         })
 
-    # Prioritize held stocks, then active leaders & large-turnover cores
-    ranked.sort(
+    # Blend held + buyable non-688 leaders + buyable large-turnover cores (so 688 20cm never crowds out 10cm mainboard dragons!)
+    buyable = [x for x in ranked if not x["is_688"]]
+    star688 = [x for x in ranked if x["is_688"]]
+
+    def _by_pct(x: dict[str, Any]) -> tuple[Any, ...]:
+        return (x["change_pct"] is None, -(x["change_pct"] if x["change_pct"] is not None else -99.0), -x["amount_yi"])
+
+    selected_map: dict[str, dict[str, Any]] = {}
+    for x in ranked:
+        if x["is_held"]:
+            selected_map[x["stock_code"]] = x
+    buy_leaders = sorted(buyable, key=_by_pct)
+    buy_cores = sorted(
+        [x for x in buyable if (x["change_pct"] is None or x["change_pct"] >= -1.0)],
+        key=lambda x: (-x["amount_yi"], -(x["change_pct"] if x["change_pct"] is not None else -99.0)),
+    )
+    star_leaders = sorted(star688, key=_by_pct)
+
+    core_quota = min(10, max(4, limit // 3))
+    star_quota = min(5, max(2, limit // 6))
+    leader_quota = max(limit - core_quota - star_quota, 6)
+
+    for bucket, quota in ((buy_leaders, leader_quota), (buy_cores, core_quota), (star_leaders, star_quota)):
+        added = 0
+        for x in bucket:
+            if len(selected_map) >= limit or added >= quota:
+                break
+            if x["stock_code"] not in selected_map:
+                selected_map[x["stock_code"]] = x
+                added += 1
+    for bucket in (buy_leaders, star_leaders):
+        for x in bucket:
+            if len(selected_map) >= limit:
+                break
+            selected_map.setdefault(x["stock_code"], x)
+
+    # Display held first, then buyable non-688 leaders/cores, then 688 sentiment barometers at bottom
+    top_stocks = sorted(
+        selected_map.values(),
         key=lambda x: (
             0 if x["is_held"] else 1,
+            1 if x["is_688"] else 0,
             x["change_pct"] is None,
             -(x["change_pct"] if x["change_pct"] is not None else -99.0),
             -x["amount_yi"],
-        )
+        ),
     )
-    top_stocks = ranked[:limit]
     top_codes = [s["stock_code"] for s in top_stocks]
 
     # Enrich top 25 with Active/Follower drive nature, 5-tier capital flow, and announcement landmines
@@ -1213,7 +1354,7 @@ def build_sector_stocks_detail(
             s["drive_nature"] = dn_map.get(sc)
             s["landmines"] = list(lm_map.get(sc) or [])
 
-    return {
+    res_doc = {
         "status": "ok",
         "kind": k,
         "code": code,
@@ -1224,6 +1365,11 @@ def build_sector_stocks_detail(
         "total": len(member_map),
         "stocks": top_stocks,
     }
+    with _CACHE_LOCK:
+        _SECTOR_CACHE[cache_key] = (now_m, res_doc)
+        if len(_SECTOR_CACHE) > 48:
+            _SECTOR_CACHE.pop(next(iter(_SECTOR_CACHE)))
+    return res_doc
 
 
 def generate_panorama_ai_attribution(engine: Engine, requested_date: str | None = None, *, force: bool = False) -> dict[str, Any]:
