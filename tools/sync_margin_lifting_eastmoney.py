@@ -376,7 +376,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.register_tasks:
             result["registered_tasks"] = register_tasks(engine)
 
-        with mysql_named_lock(engine, f"probiga:eastmoney_margin_lifting:{args.dataset}", timeout=10):
+        with mysql_named_lock(engine, f"probiga:eastmoney_margin_lifting:{args.dataset}", timeout_seconds=10):
             session = requests.Session()
             if args.dataset in ("margin", "both"):
                 m_start = (
