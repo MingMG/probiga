@@ -488,3 +488,147 @@ def test_post_close_capital_flow_prefers_indexed_minute_snapshot_and_avoids_redu
     assert res3["fallback"] is True
     assert res3["data_time"] == "2026-12-02 18:01:00"
     assert seen_daily_dates == ["2026-12-02"]
+
+
+def _seed_qmt_membership_snapshot(conn, snapshot_date: str, members: list[dict], *, captured_at: str | None = None):
+    from integrations.bigqmt.reference import PROVIDER_ID
+    from server.engine.strategy_industry_history import _canonical_qmt_industry_hash
+
+    ts = captured_at or f"{snapshot_date} 16:00:00"
+    digest = _canonical_qmt_industry_hash(members)
+    industries = {row["industry_code"] for row in members}
+    conn.execute(
+        text(
+            "INSERT INTO qmt_membership_snapshot_run "
+            "(snapshot_date, source, quality_status, capture_mode, industry_count, industry_relation_count, industry_hash, captured_at) "
+            "VALUES (:d, :src, 'QMT_VALIDATED', 'qmt_close_full_refresh', :icnt, :rcnt, :h, :ts)"
+        ),
+        {"d": snapshot_date, "src": PROVIDER_ID, "icnt": len(industries), "rcnt": len(members), "h": digest, "ts": ts},
+    )
+    for row in members:
+        conn.execute(
+            text(
+                "INSERT INTO qmt_industry_member_snapshot "
+                "(snapshot_date, source, industry_code, industry_name, industry_type, stock_code, short_name, quality_status, captured_at) "
+                "VALUES (:d, :src, :ic, :inm, :it, :sc, :sn, 'QMT_VALIDATED', :ts)"
+            ),
+            {
+                "d": snapshot_date,
+                "src": PROVIDER_ID,
+                "ic": row["industry_code"],
+                "inm": row["industry_name"],
+                "it": row["industry_type"],
+                "sc": row["stock_code"],
+                "sn": row["short_name"],
+                "ts": ts,
+            },
+        )
+    return digest
+
+
+def test_membership_carries_forward_verified_prior_session_without_future_leakage(monkeypatch):
+    engine = create_engine("sqlite://")
+    days = []
+    cursor = date.fromisoformat("2026-12-31")
+    while len(days) < 35:
+        if cursor.weekday() < 5:
+            days.append(cursor.isoformat())
+        cursor -= timedelta(days=1)
+    days.reverse()
+    with engine.begin() as conn:
+        conn.exec_driver_sql("CREATE TABLE si_trade_calendar (trade_date TEXT,trade_status INT)")
+        conn.exec_driver_sql("CREATE TABLE qmt_history_coverage_manifest (trade_date TEXT,dataset TEXT,status TEXT,strategy_eligible INT,captured_at TEXT,manifest_hash TEXT)")
+        conn.exec_driver_sql("CREATE TABLE sm_stock_kline (stock_code TEXT,short_name TEXT,trade_date TEXT,close REAL,high REAL,amount REAL,data_source TEXT,quality_status TEXT,permission_status TEXT,k_type INT,adjust_type INT,etl_sync_at TEXT)")
+        conn.exec_driver_sql(
+            "CREATE TABLE qmt_membership_snapshot_run ("
+            "snapshot_date TEXT, source TEXT, quality_status TEXT, capture_mode TEXT, "
+            "industry_count INT, industry_relation_count INT, industry_hash TEXT, captured_at TEXT)"
+        )
+        conn.exec_driver_sql(
+            "CREATE TABLE qmt_industry_member_snapshot ("
+            "snapshot_date TEXT, source TEXT, industry_code TEXT, industry_name TEXT, "
+            "industry_type TEXT, stock_code TEXT, short_name TEXT, quality_status TEXT, captured_at TEXT)"
+        )
+        conn.execute(text("INSERT INTO si_trade_calendar VALUES (:day,1)"), [{"day": d} for d in days])
+        # Reproduce 2026-12-31 production gap: 12-30 verified snapshot exists, 12-31 missing.
+        # Also insert a later 2027-01-04 snapshot to prove no future leakage for 12-31 or 12-29.
+        prev_day = days[-2]
+        target_day = days[-1]
+        earlier_day = days[-4]
+        _seed_qmt_membership_snapshot(
+            conn,
+            earlier_day,
+            [{"industry_code": "I1", "industry_name": "电子", "industry_type": "L1", "stock_code": "000001", "short_name": "平安银行"}],
+        )
+        prev_hash = _seed_qmt_membership_snapshot(
+            conn,
+            prev_day,
+            [
+                {"industry_code": "I1", "industry_name": "电子", "industry_type": "L1", "stock_code": "000001", "short_name": "平安银行"},
+                {"industry_code": "I2", "industry_name": "银行", "industry_type": "L1", "stock_code": "000002", "short_name": "万科A"},
+            ],
+        )
+        _seed_qmt_membership_snapshot(
+            conn,
+            "2027-01-04",
+            [{"industry_code": "I9", "industry_name": "煤炭", "industry_type": "L1", "stock_code": "000001", "short_name": "平安银行"}],
+        )
+        for d in days[-30:]:
+            quote(conn, "000001", d, 120 if d == target_day else 100)
+            quote(conn, "000002", d, 100)
+
+    monkeypatch.setattr(tools, "get_engine", lambda: engine)
+    monkeypatch.setattr(tools, "get_kline_engine", lambda: engine)
+
+    # Case 1: target_day (2026-12-31) carries forward immediately preceding open session (2026-12-30).
+    result = tools.build_industry_breadth(target_day, period=30, days=1)
+    assert result["trade_date"] == target_day
+    assert result["membership_snapshot_date"] == prev_day
+    assert result["membership_fallback_reason"] == "QMT_VALIDATED_PREVIOUS_OPEN_SESSION"
+    assert result["membership_hash"] == prev_hash
+    assert result["sample_count"] == 2 and result["above_count"] == 1
+    assert f"沿用{prev_day}已核验QMT一级行业快照" in result["reconstruction_basis"]
+
+    # Case 2: multi-day gap (days[-3] has neither days[-3] nor days[-4] if querying days[-2] wait -> test days[-3] missing while days[-4] exists, and test days[-2]+1 vs gap).
+    # Create a 2-session gap by checking a day 2 open sessions after earlier_day where prior session is absent.
+    gap_day = days[-3]
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM qmt_membership_snapshot_run WHERE snapshot_date = :d"), {"d": prev_day})
+        conn.execute(text("DELETE FROM qmt_industry_member_snapshot WHERE snapshot_date = :d"), {"d": prev_day})
+    # Now both target_day (days[-1]) and prev_day (days[-2]) and gap_day (days[-3]) lack snapshots;
+    # only earlier_day (days[-4]) and future 2027-01-04 exist.
+    run_gap, members_gap = tools._membership(target_day, tools.monotonic() + 30)
+    assert run_gap["trade_date"] == earlier_day
+    assert run_gap["fallback_reason"] == "RETROSPECTIVE_RESEARCH_LAST_KNOWN_QMT_SNAPSHOT"
+    assert [m["industry_name"] for m in members_gap] == ["电子"]
+    engine.dispose()
+
+
+def test_research_tools_ui_renders_carry_forward_and_actionable_error():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node unavailable")
+    path = Path(__file__).resolve().parents[1] / "server/static/js/research-tools.js"
+    body = r'''
+const assert=require('node:assert/strict');
+const tools=require(PATH), container={dataset:{},innerHTML:''};
+const okHtml=tools.render('breadth',{
+ trade_date:'2026-12-31',status:'available',period:30,days:1,
+ sample_count:100,above_count:40,breadth_pct:40,average_breadth:45,total_heat:90,
+ membership_snapshot_date:'2026-12-30',membership_captured_at:'2026-12-30T19:50:45',membership_hash:'a'.repeat(64),
+ groups:[{name:'科技与自主可控',industries:[{industry_code:'I1',industry_name:'电子',short_name:'电子'}]}],
+ columns:[{industry_code:'I1',industry_name:'电子',short_name:'电子',group:'科技与自主可控',member_count:50}],
+ matrix:[{trade_date:'2026-12-31',average_breadth:45,total_heat:90,sample_count:100,above_count:40,breadth_pct:40,values:[80],counts:[[40,50]]}],
+ rows:[],method:'m',reconstruction_basis:'r'
+});
+assert.ok(okHtml.includes('沿用 2026-12-30 已核验QMT快照'));
+(async()=>{
+ await tools.load('breadth','2026-12-31',container,{request:async()=>{throw new Error('build_industry_breadth: 测试异常');}});
+ assert.ok(!container.innerHTML.includes('build_industry_breadth:'));
+ assert.ok(container.innerHTML.includes('测试异常'));
+ assert.ok(container.innerHTML.includes('data-rt-refresh'));
+ assert.ok(container.innerHTML.includes('重新加载'));
+})().catch(error=>{console.error(error);process.exitCode=1;});
+'''.replace("PATH", json.dumps(str(path)))
+    result = subprocess.run([node, "-e", body], capture_output=True, text=True, encoding="utf-8", timeout=10)
+    assert result.returncode == 0, result.stdout + result.stderr

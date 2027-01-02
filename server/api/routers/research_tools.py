@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import hashlib
 import math
 from statistics import mean, median
@@ -25,7 +25,13 @@ from server.common.qmt_datadir_daily_coverage import (
 )
 from server.common.qmt_announcement_pit import _live_announcement_reply_budget
 from server.common.verified_daily_market_truth import VERIFIED_FREE_DAILY_ROW_SOURCES
-from server.engine.strategy_industry_history import _exact_snapshot_contract, L1_INDUSTRY_TYPES
+from integrations.bigqmt.reference import PROVIDER_ID
+from server.engine.strategy_industry_history import (
+    IndustrySnapshotNotReady,
+    L1_INDUSTRY_TYPES,
+    _exact_snapshot_contract,
+    select_industry_history_source,
+)
 
 router = APIRouter(tags=["research-tools"])
 
@@ -77,8 +83,29 @@ def _quality(params):
 def _membership(day, deadline):
     with get_engine().connect() as connection:
         with _live_announcement_reply_budget(connection, deadline=deadline, stage="research-industry-membership"):
-            run, members = _exact_snapshot_contract(connection, trade_date=day)
-    return run, [row for row in members if row["industry_type"] in L1_INDUSTRY_TYPES]
+            try:
+                source_date, fallback_reason = select_industry_history_source(
+                    connection, trade_date=day,
+                )
+            except IndustrySnapshotNotReady:
+                day_end = datetime.combine(date.fromisoformat(day) + timedelta(days=1), datetime.min.time())
+                prior = connection.execute(text("""
+                    SELECT /*+ MAX_EXECUTION_TIME(2000) */ snapshot_date
+                    FROM qmt_membership_snapshot_run
+                    WHERE snapshot_date < :target
+                      AND source = :source
+                      AND quality_status = 'QMT_VALIDATED'
+                      AND capture_mode = 'qmt_close_full_refresh'
+                      AND captured_at < :day_end
+                    ORDER BY snapshot_date DESC, captured_at DESC
+                    LIMIT 1
+                """), {"target": day, "source": PROVIDER_ID, "day_end": day_end}).scalar()
+                if not prior:
+                    raise
+                source_date = date.fromisoformat(str(prior)[:10]).isoformat()
+                fallback_reason = "RETROSPECTIVE_RESEARCH_LAST_KNOWN_QMT_SNAPSHOT"
+            run, members = _exact_snapshot_contract(connection, trade_date=source_date)
+    return {**run, "fallback_reason": fallback_reason}, [row for row in members if row["industry_type"] in L1_INDUSTRY_TYPES]
 
 
 def _envelope(day, now, *, requested_date=None):
@@ -440,8 +467,10 @@ def build_period_drawdowns(day, *, start, tmt=False):
     complete_sample = len(rows)
     ranked = rows[:100]
     membership = {}
+    membership_date = None
     if tmt:
-        _, members = _membership(day, deadline)
+        run, members = _membership(day, deadline)
+        membership_date = str(run.get("trade_date") or day)[:10]
         membership = {row["stock_code"]: row["industry_name"] for row in members}
         ranked = [row for row in ranked if any(name in membership.get(row["stock_code"], "") for name in ("电子", "计算机", "通信", "传媒"))]
     output = [{"stock_code": row["stock_code"], "short_name": row["short_name"],
@@ -450,11 +479,14 @@ def build_period_drawdowns(day, *, start, tmt=False):
                "drawdown_pct": (float(row["peak"]) - float(row["last_close"])) / float(row["peak"]) * 100,
                "industry": membership.get(row["stock_code"])} for row in ranked if row["last_close"] is not None]
     output.sort(key=lambda row: (-row["drawdown_pct"], row["stock_code"]))
+    coverage_note = "只使用窗口内每个交易日都有已核验不复权日线的股票；新上市、停牌或缺行情的非完整窗口样本不参与排序。"
+    if tmt and membership_date and membership_date != day:
+        coverage_note += f" {day}当日QMT行业快照尚未发布，TMT行业成分沿用{membership_date}已核验快照（无未来数据）。"
     return {**_envelope(day, now, requested_date=requested_day), "status":"available" if complete_sample else "unavailable",
             "start_date": start, "session_count": len(window), "tmt": tmt, "native_partitions":native_evidence,
             "complete_sample_count": complete_sample, "liquidity_top_count": min(100, complete_sample), "rows": output,
             "method": "完整窗口样本按区间成交额取前100，再按当日QMT一级行业筛选TMT；(区间最高价－所选收盘价)/区间最高价。",
-            "coverage_note": "只使用窗口内每个交易日都有已核验不复权日线的股票；新上市、停牌或缺行情的非完整窗口样本不参与排序。"}
+            "coverage_note": coverage_note}
 
 
 BREADTH_GROUPS = (
@@ -639,6 +671,13 @@ def build_industry_breadth(day, *, period=30, days=25):
             "breadth_pct": above_n / sample_n * 100 if sample_n else None,
         })
     rows.sort(key=lambda row: (row["breadth_pct"] is None, -(row["breadth_pct"] or 0), row["industry_code"]))
+    membership_date = str(run.get("trade_date") or day)[:10]
+    fallback_reason = str(run.get("fallback_reason") or "")
+    basis = (
+        "按申万一级行业主线分组展示近N个交易日均线宽度热力图，默认30日均线；行业成分采用观察日QMT一级行业快照。"
+        if membership_date == day and not fallback_reason
+        else f"按申万一级行业主线分组展示近N个交易日均线宽度热力图，默认30日均线；{day}当日QMT行业快照尚未发布，已沿用{membership_date}已核验QMT一级行业快照（无未来数据）。"
+    )
     return {
         **_envelope(day, now, requested_date=requested_day),
         "period": period, "days": len(matrix), "requested_days": days,
@@ -646,10 +685,11 @@ def build_industry_breadth(day, *, period=30, days=25):
         "breadth_pct": latest_row["breadth_pct"],
         "average_breadth": latest_row["average_breadth"], "total_heat": latest_row["total_heat"],
         "membership_hash": run["industry_hash"], "membership_captured_at": run["captured_at"],
+        "membership_snapshot_date": membership_date, "membership_fallback_reason": fallback_reason,
         "native_partitions": native_evidence,
         "groups": groups, "columns": columns, "matrix": matrix, "rows": rows,
         "method": "收盘价严格高于含当日在内的N个交易日收盘价均值；行业宽度=站上均线数/有效成员数×100；总热度=各有效行业宽度之和，平均(宽度指数)=总热度/有效行业数。",
-        "reconstruction_basis": "按申万一级行业主线分组展示近N个交易日均线宽度热力图，默认30日均线；行业成分采用观察日QMT一级行业快照。",
+        "reconstruction_basis": basis,
     }
 
 
@@ -668,7 +708,8 @@ def _serve(builder, *args, cache_seconds=120, **kwargs):
     except ValueError as exc:
         raise HTTPException(422, detail=str(exc)) from exc
     except (SQLAlchemyError, RuntimeError, TimeoutError, requests.RequestException) as exc:
-        raise HTTPException(503, detail=builder.__name__ + ": " + str(exc)[:200]) from exc
+        msg = str(exc).strip()[:200] or "研究数据服务暂不可用，请稍后重试"
+        raise HTTPException(503, detail=msg) from exc
 
 
 @router.get("/research/seat-observation")

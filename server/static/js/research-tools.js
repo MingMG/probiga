@@ -96,10 +96,13 @@
                 stock(x),escape(x.industry || '未启用行业筛选'),format(x.peak),format(x.price),pct(-x.drawdown_pct),money(x.period_amount)
             ])))+'</section><p class="rt-note">'+escape(data.method)+'<br>'+escape(data.coverage_note)+
             (Object.keys(data.native_partitions||{}).length?'<br>复用已认证原生归档分区：'+Object.keys(data.native_partitions).map(escape).join('、'):'')+'</p>';
+        const memberLine = data.membership_snapshot_date && data.membership_snapshot_date !== data.trade_date
+            ? '行业成分：沿用 ' + escape(data.membership_snapshot_date) + ' 已核验QMT快照（采集于 ' + escape(data.membership_captured_at) + ' · ' + escape(data.membership_hash) + '）'
+            : '行业成分：' + escape(data.membership_captured_at) + ' · ' + escape(data.membership_hash);
         return '<div class="rt-kpis">'+metric('均线窗口',format(data.period,'日',0))+metric('宽度指数（平均）',format(data.average_breadth,'',1))+
             metric('总热度',format(data.total_heat,'',0))+metric('全样本宽度',format(data.breadth_pct,'%',1)+'<small>'+format(data.above_count,'',0)+' / '+format(data.sample_count,'只',0)+'</small>')+'</div>'+
             renderBreadthHeatmap(data)+'<p class="rt-note">'+escape(data.method)+'<br>'+escape(data.reconstruction_basis)+
-            '<br>行业成分：'+escape(data.membership_captured_at)+' · '+escape(data.membership_hash)+'</p>';
+            '<br>'+memberLine+'</p>';
     }
 
     function controls(kind, state, data) {
@@ -141,7 +144,10 @@
                 if (kind==='seats') state.seat=data.selected_seat;
                 shell(render(kind,data)+'<footer>数据可用时间 '+escape(data.known_at)+(kind==='futures'||kind==='global'&&state.mode==='latest'?' · 最新批次，保留真实市场时间':' · 历史研究按当前取得的证据展示')+'</footer>');
             } catch (error) {
-                if (current() && request===sequence) shell((latest?render(kind,latest):'')+'<p class="rt-error" role="alert">'+escape(error.message || '数据读取失败')+'；已显示的数据保留原采集时间。</p>');
+                const rawMsg = String(error && error.message || '数据读取失败').replace(/^build_[a-z_]+:\s*/i, '');
+                const note = latest ? '以下仍保留上次成功读取的数据，可点击重新加载。' : '当前未能读取该日期的研究数据，请点击重试或切换其他已收盘交易日。';
+                const errCard = '<div class="rt-error" role="alert"><p><strong>加载失败：</strong>'+escape(rawMsg)+'</p><p>'+note+'</p><button type="button" data-rt-refresh>重新加载</button></div>';
+                if (current() && request===sequence) shell((latest?render(kind,latest):'')+errCard);
             } finally {
                 if ((kind==='futures'||kind==='global'&&state.mode==='latest') && current() && request===sequence) timer=setTimeout(()=>{if(current())refresh();},120000);
             }
