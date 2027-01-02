@@ -97,6 +97,48 @@ def test_capacity_filters_use_signal_liquidity_without_resorting_or_backfilling(
     assert selected[base] == rows
 
 
+def test_regime_caps_use_strict_shares_and_keep_both_original_lists():
+    rows = [dict(strategy_key="first_dip", amount=amount)
+            for amount in (6e9, 4.5e9, 3e9, 3e9 - 1)]
+    selected = dict.fromkeys(study.REGIME_BASES, rows)
+    study.regime_cases(selected, dict(turnover=3e12, regular_turnover=90, regular_avg20=100))
+    for base in study.REGIME_BASES:
+        assert all(base + suffix in study.CASES for suffix in study.REGIME_SUFFIXES)
+        assert selected[base] == selected[base + "_hotfree"] == selected[base + "_combined"] == rows
+        assert selected[base + "_hot15"] == rows[2:]
+        assert selected[base + "_hot20"] == rows[1:]
+        assert selected[base + "_cap10"] == selected[base + "_mild"] == rows[3:]
+        assert selected[base + "_lowdip"] == selected[base + "_lowmild"] == rows
+    assert set(selected) <= set(study.CASES)
+
+
+@pytest.mark.parametrize("total,volume,low,mild", [
+    (2.5e12, 90, False, True), (2.5e12 - 1, 99, True, True),
+    (2e12, 100, True, False), (2e12 - 1, 101, True, False),
+])
+def test_regime_limits_only_apply_to_the_intended_branches(total, volume, low, mild):
+    base = study.CAPACITY_BASE
+    rows = [dict(strategy_key=sk, amount=3e9) for sk in study.STRATEGIES.values()]
+    selected = {base: rows}
+    study.regime_cases(selected, dict(turnover=total, regular_turnover=volume, regular_avg20=100))
+    for suffix in ("_cap10", "_hot15", "_hot20", "_hotfree"):
+        assert base + suffix not in selected
+    assert selected[base + "_dip10"] == rows[:2]
+    assert selected[base + "_mild"] == (rows[:2] if mild else rows)
+    assert selected[base + "_lowdip"] == (rows[:2] if low else rows)
+    assert selected[base + "_lowmild"] == (rows[:2] if low and mild else rows)
+    assert selected.get(base + "_combined", []) == (rows[:2] if mild else [])
+    assert selected.get(base + "_free20", []) == (rows if total >= 2e12 else [])
+    assert selected[base + "_dipfree20"] == (rows if total >= 2e12 else rows[:2])
+
+
+def test_regime_standalone_dip_needs_no_flow_or_industry_data():
+    rows = [dict(strategy_key="first_dip", amount=1e9)]
+    selected = {"dip.vol90": rows}
+    study.regime_cases(selected, dict(flow_ready=False, turnover=2e12, regular_turnover=95, regular_avg20=100))
+    assert selected == {"dip.vol90" + s: rows for s in ("", *study.REGIME_SUFFIXES)}
+
+
 def item(code="600001", track="domestic_mainline"):
     r = dict(stock_code=code, stock_name=code, strategy_key=track, close=10.)
     return dict(r, verified_plan=study.plan.build_operation_plan(

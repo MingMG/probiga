@@ -168,13 +168,45 @@ def _mk_item(code: str, sk: str) -> dict:
     is_fd = sk == "first_dip"
     rec = dict(
         stock_code=code, stock_name=f"样本{code}", industry="电子", strategy_key=sk,
-        close=10.0, change_pct=-2.0 if is_fd else 3.0, amount_yi=5.0,
+        close=10.0, change_pct=-2.0 if is_fd else 3.0, amount_yi=5.0, amount=5e8,
         action_tier="A" if is_fd else "S", slot_weight_pct=20.0 if is_fd else 60.0,
     )
     rec["verified_plan"] = vs.build_operation_plan(
         rec, signal_date=PRIOR, buy_date=DAY, sell_date="2027-01-05", rank=1
     )
     return rec
+
+
+def test_forward_matrix_uses_verified_frame_and_dynamic_flow_coverage(monkeypatch):
+    # Exercise the real builder without replacing it with a ready-made basket.
+    monkeypatch.setattr(vs, "flow_coverage", lambda e, d: (5100, 5700))
+    with pytest.raises(ValueError, match="5130"):
+        fm.build_signal_candidates(None, PRIOR, DAY, DAY)
+    monkeypatch.setattr(vs, "flow_coverage", lambda e, d: (5200, 5700))
+    monkeypatch.setattr(vs, "_load_frame", lambda e, d: None)
+    with pytest.raises(ValueError, match="信号面板"):
+        fm.build_signal_candidates(None, PRIOR, DAY, DAY)
+
+
+@pytest.mark.parametrize("market,ratio,blocked,base_blocked", [
+    (2.49e12, .9, True, False), (2.50e12, .9, False, False),
+    (2.51e12, .89999, True, True), (2.50e12-1, 1.01, True, False),
+])
+def test_new_pair_strict_turnover_boundaries_and_common_sizing(market, ratio, blocked, base_blocked):
+    env = dict(turnover=market, regular_ratio=ratio, ew_above_ma20=False)
+    fd = dict(_mk_item("000002", "first_dip"), amount=market / 1000)
+    ml = dict(_mk_item("600001", "domestic_mainline"), amount=5e9)
+    bars = {it["stock_code"]: _mk_bar(10, 10) for it in [fd, ml]}
+    for mode, skip in zip(fm.PAIRED_MODES, (base_blocked, blocked)):
+        state, row = fm.settle_arm(fm.initial_state(), DAY, PRIOR, [ml, fd], 70., bars, env, mode)
+        assert row["picks"][0]["action"] == "模拟买入"
+        assert row["picks"][1]["stock_share_pct"] == pytest.approx(.1)
+        assert (row["picks"][1]["action"] != "模拟买入") == skip
+        assert 23000 <= state["open_positions"][0]["initial_cost_amount"] <= 25000
+    if ratio >= .9:
+        fd["amount"] -= 1
+        _, row = fm.settle_arm(fm.initial_state(), DAY, PRIOR, [fd], 70., bars, env, "vol90_fdcap010")
+        assert row["picks"][0]["action"] == "模拟买入"
 
 
 def test_forward_matrix_gating_atomic_recovery_and_ui(monkeypatch):
@@ -192,6 +224,27 @@ def test_forward_matrix_gating_atomic_recovery_and_ui(monkeypatch):
         days={}, pending=None,
     )
     fm.commit(engine, book)
+    with engine.begin() as c:
+        c.execute(text("CREATE TABLE st_scheduled_tasks (id INTEGER,enabled INTEGER,script_path TEXT,"
+                       "script_args TEXT, interval_minutes INTEGER,task_type TEXT)"))
+        c.execute(text("INSERT INTO st_scheduled_tasks VALUES(157,1,'tools/run_planb_forward_matrix.py',"
+                       "'--settle',30,'planb_forward_matrix')"))
+    monkeypatch.setattr("server.common.scheduler_tasks.upsert_scheduler_task", lambda *a, **k: None)
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2027, 1, 2, tzinfo=tz)
+    monkeypatch.setattr(fm, "datetime", Clock)
+    old = dict(deepcopy(book), version="planb-forward-matrix-20270102")
+    old["arms"] = old["arms"][:8]
+    old["states"] = {a["key"]: old["states"][a["key"]] for a in old["arms"]}
+    fm.commit(engine, dict(old, pending={"attempts": 1}))
+    with pytest.raises(ValueError, match="保留"):
+        fm.register(engine)
+    assert fm.read(engine)["pending"] == {"attempts": 1}
+    fm.commit(engine, old)
+    assert fm.register(engine)["arms"] == fm.register(engine)["arms"] == 10
+    assert fm.read(engine) == book
 
     # Signal day: 1.75T (in 1.5~2.0T), shrinking -12% (< -10%), above MA20, next day breadth=40% (<50%)
     # -> fd_off blocks dip, fd_vol_ma20_open blocks dip (shrink -12%), fd_15_20t_open ALLOWS dip!
@@ -203,7 +256,7 @@ def test_forward_matrix_gating_atomic_recovery_and_ui(monkeypatch):
     }
     env = dict(
         signal=PRIOR, flow_coverage=5100, flow_fingerprint="fp",
-        amount_yi=17500.0, amt_ma20_yi=19900.0, amt_vs_20d_pct=-12.1,
+        amount_yi=17500.0, amt_ma20_yi=19900.0, amt_vs_20d_pct=-12.1, turnover=1.75e12, regular_ratio=.879,
         ew_above_ma20=True, crash_lock=False, icepoint_on=False, first_dip_on=True,
         dt_cnt=3, yzt_avg_ret_pct=3.2, active_mainline_industries=["电子"],
     )
@@ -212,12 +265,18 @@ def test_forward_matrix_gating_atomic_recovery_and_ui(monkeypatch):
     monkeypatch.setattr(fm, "_load_opening_and_bars", lambda *a, **k: (40.0, bars, {"source": "09:30 竞价成交重建"}))
 
     now = datetime.fromisoformat(DAY + " 16:15:00").replace(tzinfo=fm.CN)
+    morning = now.replace(hour=8, minute=0)
+    assert fm.advance(engine, morning)["prepared"] == DAY
+    frozen = fm.read(engine)
+    assert fm.advance(engine, morning)["prepared"] is None and fm.read(engine) == frozen
+    assert fm.snapshot(frozen, now=morning)["prepared"]["date"] == DAY
+    env["regular_ratio"] = 1.2
     assert fm.advance(engine, datetime.fromisoformat(DAY + " 16:14:00").replace(tzinfo=fm.CN))["status"] == "NOT_STARTED"
 
     # Simulate mid-settlement crash -> must NOT write partial day
     real_settle = fm.settle_arm
     def fail_once(*a, **k):
-        if a[-1] == "15_20t_open":
+        if a[-1] == "vol90_fdcap010":
             raise ValueError("模拟中断")
         return real_settle(*a, **k)
     monkeypatch.setattr(fm, "settle_arm", fail_once)
@@ -231,7 +290,7 @@ def test_forward_matrix_gating_atomic_recovery_and_ui(monkeypatch):
     r1 = fm.advance(engine, now)
     assert r1["status"] == "COMPLETE" and r1["written"] == 1
     saved = deepcopy(fm.read(engine))
-    assert fm.advance(engine, now)["written"] == 0 and fm.read(engine) == saved
+    assert fm.advance(engine, now)["written"] == 0 and fm.read(engine)["days"] == saved["days"]
 
     # Verify API response structure (arm_specs list + arm_results dict, no key collision!)
     monkeypatch.setattr(api, "get_engine", lambda: engine)
@@ -242,36 +301,24 @@ def test_forward_matrix_gating_atomic_recovery_and_ui(monkeypatch):
     body = resp.json()
     assert len(body["arm_specs"]) == 10
     arms = body["arm_results"]
-    # breadth=40% blocks mainline everywhere; shrink -12% blocks vol_ma20_open, fixed8_vol90 & fixed8_vol90_fdcap;
-    # 1.75T+<50% allows fd_15_20t_open & ml_base_8pct!
+    # breadth=40% blocks mainline everywhere; shrink -12% blocks fd_vol_ma20_open; 1.75T+<50% allows fd_15_20t_open & ml_base_8pct!
     assert len(arms["fd_off"]["trades"]) == 0
     assert len(arms["fd_vol_ma20_open"]["trades"]) == 0
-    assert len(arms["fixed8_vol90"]["trades"]) == 0
-    assert len(arms["fixed8_vol90_fdcap"]["trades"]) == 0
     assert len(arms["fd_15_20t_open"]["trades"]) == 1
     assert len(arms["ml_base_8pct"]["trades"]) == 1
-
-    # Verify vol90 and vol90_fdcap010 (<2.5T cap vs >=2.5T exemption)
-    env_2t = dict(env, amount_yi=20000.0, amt_vs_20d_pct=-5.0)
-    assert fm._dip_env_allowed("vol90", env_2t, 45.0, item={"amount_yi": 25.0})[0] is True
-    assert fm._dip_env_allowed("vol90_fdcap010", env_2t, 45.0, item={"amount_yi": 25.0})[0] is False  # 0.125% >= 0.10%
-    assert fm._dip_env_allowed("vol90_fdcap010", env_2t, 45.0, item={"amount_yi": 8.0})[0] is True    # 0.040% < 0.10%
-    env_28t = dict(env, amount_yi=28000.0, amt_vs_20d_pct=8.0)
-    assert fm._dip_env_allowed("vol90_fdcap010", env_28t, 45.0, item={"amount_yi": 35.0})[0] is True   # >=2.5T exempt
-
-    # Verify safe pre-settlement upgrade (days empty) vs fail-closed post-settlement guard (days non-empty)
-    with engine.begin() as c:
-        c.connection.driver_connection.create_function("NOW", 0, lambda: "2027-01-02 21:15:00")
-        c.connection.driver_connection.create_function("LAST_INSERT_ID", 0, lambda: 1)
-        c.execute(text("CREATE TABLE st_scheduled_tasks(id INTEGER PRIMARY KEY AUTOINCREMENT, task_name TEXT, group_name TEXT, task_type TEXT UNIQUE, script_path TEXT, script_args TEXT, cron_time TEXT, interval_minutes INTEGER, enabled INTEGER, date_param TEXT, date_param_desc TEXT, last_run_at TEXT, last_triggered_at TEXT, last_run_status TEXT, last_run_output TEXT, last_run_duration REAL, sort_order INTEGER, etl_sync_at TEXT, updated_at TEXT, description TEXT, created_at TEXT)"))
-    old_empty = dict(book, version="planb-forward-matrix-20270102", days={})
-    fm.commit(engine, old_empty)
-    reg_res = fm.register(engine)
-    assert reg_res["version"] == fm.VERSION and reg_res["arms"] == 10
-    old_settled = dict(saved, version="planb-forward-matrix-20270102")
-    fm.commit(engine, old_settled)
+    assert body["env"]["regular_ratio"] == .879 and not arms[fm.PAIRED_BASE]["trades"]
+    assert arms[fm.PAIRED_CAP]["paired_delta"] == 0
+    assert not arms[fm.PAIRED_CAP]["trades"]
+    # The two plans differ on first-dip size alone. Use raw yuan even when display values round.
+    env_2t = dict(env, turnover=2e12, regular_ratio=.95)
+    assert fm._dip_env_allowed("vol90", env_2t, 45.0, item={"amount": 25e8})[0]
+    assert not fm._dip_env_allowed("vol90_fdcap010", env_2t, 45.0, item={"amount": 25e8})[0]
+    assert fm._dip_env_allowed("vol90_fdcap010", env_2t, 45.0, item={"amount": 8e8})[0]
+    assert fm._dip_env_allowed("vol90_fdcap010", dict(env_2t, turnover=2.8e12), 45., item={"amount": 35e8})[0]
+    fm.commit(engine, dict(saved, version="planb-forward-matrix-20270102"))
     with pytest.raises(ValueError):
         fm.register(engine)
+    assert fm.read(engine)["days"] == saved["days"]
 
     # Verify planb-auction.js renders both panels in Node without error
     js_check = f"""
@@ -288,6 +335,7 @@ const esc = s => String(s == null ? '' : s);
     assert.ok(container.innerHTML.includes('2027 前瞻并行对照矩阵'));
     assert.ok(container.innerHTML.includes('首阴门控A'));
     assert.ok(container.innerHTML.includes('较基准差额'));
+    assert.ok(container.innerHTML.includes('低量组减基础组'));
 }})().catch(e => {{ console.error(e); process.exitCode = 1; }});
 """
     jres = subprocess.run(
@@ -295,6 +343,13 @@ const esc = s => String(s == null ? '' : s);
         capture_output=True, encoding="utf-8", timeout=20, check=False,
     )
     assert jres.returncode == 0, jres.stderr
+
+    # A missing pre-open snapshot may not be recreated using end-of-day features.
+    fm.commit(engine, book)
+    monkeypatch.setattr(fm, "build_signal_candidates", lambda *a, **k: pytest.fail("look-ahead"))
+    assert fm.advance(engine, now)["written"] == 1
+    gap = fm.snapshot(fm.read(engine), now=now)
+    assert gap["no_signal"] and all(not x["trades"] for x in gap["arm_results"].values())
 
 
 def test_eastmoney_margin_and_lifting_parsing_units_aggregation_and_readback():
