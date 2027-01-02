@@ -48,6 +48,33 @@ def test_supplement_requires_frozen_tape_and_matching_auction_and_turnover(tmp_p
         inputs._supplement_minutes(market, digest)
 
 
+def test_opening_only_cannot_populate_a_full_tape_or_hide_bad_first_print():
+    from types import SimpleNamespace
+    import numpy as np
+    day, code = "2026-08-05", "002304"
+    rows = [["09:30", 41.94, 41.94, 41.94, 41.94, 21100, 884934],
+            ["09:31", 42., 42., 41.72, 41.81, 168800, 7065002],
+            ["14:07", 41.22, 41.22, 41.21, 41.21, 21000, 863303]]
+    proof = dict(code=code, date=day, bars=rows, file="data/stock_1m/SZ/002304.parquet",
+                 sha256="f"*64, dataset="neigezhu/china-a-share-1min-ohlcv",
+                 revision="ba589a11534825044fe5a6b84838f50ba8d8d188")
+    market = SimpleNamespace(planb_first_minutes={}, daily={(code, day): dict(
+        suspended=False, open=41.94, auction_open=41.94, high=42., low=41.21, close=41.21,
+        volume=sum(r[5] for r in rows), amount=sum(r[6] for r in rows))})
+    auction = dict(days=[day], codes=[code], open=np.array([[41.94]]),
+                   volume=np.array([[21100]]), amount=np.array([[884934]]))
+    grid = ("09:31", "14:07")
+    with pytest.raises(ValueError, match="invalid supplemental minute"):
+        inputs._attach_session(market, proof, auction, grid)
+    proof["scope"] = "OPENING_ONLY"
+    inputs._attach_session(market, proof, auction, grid)
+    assert market.planb_first_minutes[code, day] == (41.81, 168800, proof["dataset"])
+    rows[1][-1] = 7000000
+    market.daily[code, day]["amount"] = sum(r[6] for r in rows)
+    with pytest.raises(ValueError, match="invalid opening minute"):
+        inputs._attach_session(market, proof, auction, grid)
+
+
 @pytest.fixture
 def archive(tmp_path, monkeypatch):
     monkeypatch.setattr(inputs, "protocol", lambda: "f" * 64)
