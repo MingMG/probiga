@@ -14,7 +14,7 @@ from tools import run_causal_research as replay
 
 
 # Sealed sessions for both ranking and execution, including original file hashes and revision.
-TAPE_DIGEST = "99b76fa68d077dbfb95ccf2e84fbd9e2503828c99f9340543c7abca0459107cb"
+TAPE_DIGEST = "8ad9b816d4c5e89875da1dfa8037637ecad0d4704f856ce4fd7d72313e903bd5"
 
 
 def protocol():
@@ -170,6 +170,7 @@ def _supplement_minutes(market, digest):
         raise ValueError("duplicate Plan B minute session")
     with np.load(market.folder / "auction_0930.npz", allow_pickle=False) as archive:
         auction = {key: archive[key] for key in ("days", "codes", "open", "volume", "amount")}
+    market.planb_first_minutes = {}
     for proof in proofs:
         _attach_session(market, proof, auction, _GRID)
     market.hashes[path.name] = digest
@@ -196,6 +197,18 @@ def _attach_session(market, proof, auction, grid):
             or sum(r[5] for r in rows) != daily["volume"]
             or not 0 <= daily["amount"] - sum(r[6] for r in rows) <= sum(r[5] > 0 for r in rows)):
         raise ValueError("Plan B supplement disagrees with daily bar or auction")
+    # If later prints cannot be reconciled, bind only the independently verified opening.
+    # Never publish such a session to the full-minute cache or use it to rank candidates.
+    if proof.get("scope") == "OPENING_ONLY":
+        for _, op, hi, lo, close, vol, amount in rows[:2]:
+            if not (all(math.isfinite(x) for x in (op, hi, lo, close, vol, amount))
+                    and daily["low"] <= lo <= min(op, close) <= max(op, close) <= hi <= daily["high"]
+                    and vol > 0 and lo * vol - 1 <= amount <= hi * vol + 1):
+                raise ValueError("invalid opening minute")
+        market.planb_first_minutes[code, day] = (rows[1][4], rows[1][5], proof["dataset"])
+        return
+    if "scope" in proof:
+        raise ValueError("unknown Plan B tape scope")
     tape, qty, money = [], 0, 0
     for stamp, op, hi, lo, close, vol, amount in rows:
         if (not all(math.isfinite(x) for x in (op, hi, lo, close, vol, amount))

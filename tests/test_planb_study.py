@@ -140,6 +140,28 @@ def test_first_dip_requires_proof_no_stop_could_queue_on_partial_entry_day():
         replay(9.60)
 
 
+def test_previously_queued_sale_needs_full_opening_fill_to_use_first_minute_alone():
+    def replay(*, volume=168800, partial=False, queued=True):
+        state = study.planb_auction.initial()
+        bars = {"600001": bar()}
+        info = dict(signal="2026-03-01", entry="2026-03-02", breadth=60)
+        study.settle(state, "main.old", info, [item()], bars, bars, study.costs(25))
+        p, = state["open_positions"]
+        if queued:
+            study.paper._queue_paper_exit(p, "2026-03-02 15:00:00", "TIME_CUT", partial=partial)
+        info.update(signal="2026-03-02", entry="2026-03-03")
+        bars["600001"].update(minutes=[("09:31", 9.90, volume)], first_only="public")
+        return study.settle(state, "main.old", info, [], bars, bars, study.costs(25))
+
+    row = replay()
+    assert not row["positions"] and row["cash"] == row["equity"]
+    sold, = row["sold"]
+    assert sold["exit_at"] == "2026-03-03 09:31:00" and sold["first_minute_source"] == "public"
+    for params in (dict(volume=100), dict(partial=True), dict(queued=False)):
+        with pytest.raises(study.MissingPosition):
+            replay(**params)
+
+
 def test_dividend_on_sale_day_is_paid_once_and_only_after_order_freeze():
     state = study.planb_auction.initial()
     info = dict(signal="2026-03-01", entry="2026-03-02", breadth=60)

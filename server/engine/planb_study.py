@@ -231,6 +231,11 @@ class Universe:
         tape = minutes(self.market, code, day)
         if not tape and bar["limit_up"]:
             first = archive_first_minute(code, day, bar)
+            supplement = getattr(self.market, "planb_first_minutes", {}).get((code, day))
+            if supplement:
+                if first and first[:2] != supplement[:2]:
+                    raise ValueError(f"{day} {code} conflicting first minute")
+                first = supplement
             if first:
                 price, volume, source = first
                 return dict(bar, minutes=[("09:31", price, volume)], first_only=source)
@@ -292,7 +297,7 @@ def settle(state, case, info, candidates, opening, bars, account):
     for p in held:
         code = p["stock_code"]
         b = bars[code]
-        if not b or b.get("first_only"):
+        if not b or (b.get("first_only") and not p.get("pending_exit")):
             raise MissingPosition(f"{day} {code} missing position evidence")
         if not b["suspended"] and abs(b["pre_close"] - p["latest_price"]) > .005:
             payment = cash_dividend(b, p["latest_price"], p["shares"], day)
@@ -343,15 +348,19 @@ def settle(state, case, info, candidates, opening, bars, account):
             break
         for p in list(held):
             bar = bars[p["stock_code"]]
-            if bar.get("first_only"):
+            if bar.get("first_only") and p["entry_date"] == day:
                 continue
             if paper._paper_position_minute(state, p, bar, day, i, account=account):
                 held.remove(p)
                 closed = state["closed_trades"].pop(0)
+                if bar.get("first_only"):
+                    closed["first_minute_source"] = bar["first_only"]
                 if closed.get("net_dividends"):
                     closed["pnl_yuan"] = round(closed["pnl_yuan"] + closed["net_dividends"], 2)
                     closed["net_ret_pct"] = round(100 * closed["pnl_yuan"] / closed["initial_cost_amount"], 2)
                 record["sold"].append(closed)
+            elif bar.get("first_only"):
+                raise MissingPosition(f"{day} {p['stock_code']} incomplete opening exit")
             elif case == "dip.no_weak_cut" and (p.get("pending_exit") or {}).get("reason") == "FIRST_DIP_WEAK_CUT":
                 del p["pending_exit"]
         if not state.get("unknown_minute_drawdown"):
