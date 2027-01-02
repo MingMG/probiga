@@ -83,30 +83,76 @@
         return html + '</div>';
     }
 
-    function renderMatrix(mdata, esc) {
-        if (!mdata || typeof mdata !== 'object') return '';
+    function renderDipPair(arms, env, esc) {
+        const base = arms?.fixed8_vol90, capped = arms?.fixed8_vol90_fdcap;
+        let html = '<section class="qr-panel"><div class="qr-panel-head"><h3>首阴成交占比对照</h3>' +
+            '<span>两组均按固定池排名，主线门槛 8%，保留冰点，单股仓位上限 50%</span></div>' +
+            '<p>常规股成交额较 20 日均额缩量超过 10% 时，两组都暂停首阴。均额含信号日。' +
+            '低量组仅在沪深成交额低于 2.5 万亿元时，额外要求首阴个股成交占比低于 0.1%。主线和冰点不受此限制。</p>' +
+            '<p>两组首阴单股上限 20%，目标往返总成本 0.25%，仍计最低佣金。原 8 组沿用原仓位和费用设置，比较过滤效果请看这两组的权益差。</p>';
+        if (!arms) return html + '<p class="qr-run-note">结算后可查看两组权益差和首阴候选处理记录。</p></section>';
+        const status = env.regular_ratio < 0.9 ? '两组暂停首阴' :
+            env.turnover < 2.5e12 ? '低量组启用 0.1% 上限' : '两组均不限制成交占比';
+        html += '<div class="qr-schedule" style="margin-top:14px">' +
+            '<div><span>基础组权益（元）</span><strong>' + amount(base.equity) + '</strong></div>' +
+            '<div><span>低量组权益（元）</span><strong>' + amount(capped.equity) + '</strong></div>' +
+            '<div><span>低量组减基础组（元）</span><strong>' + signed(capped.paired_delta) + '</strong></div></div>' +
+            '<div class="qr-roster"><span>沪深成交 ' + amount(env.turnover / 1e8) + ' 亿元</span>' +
+            '<span>常规股成交额 / 20 日均额 ' + pct(env.regular_ratio * 100) + '</span><span>' + status + '</span></div>';
+        const rows = [[base, '基础组'], [capped, '低量组']].flatMap(([arm, label]) =>
+            arm.picks.filter(p => p.strategy === 'first_dip').map(p => [label, esc(p.name) + '<small>' + esc(p.code) + '</small>',
+                Number.isFinite(p.stock_share_pct) ? amount(p.stock_share_pct, 4) + '%' : '—', esc(p.action), esc(p.reason)]));
+        return rows.length ? html + '</section>' + table('两组首阴候选', ['分组','证券','个股成交占比','处理','原因'], rows)
+            : html + '<p class="qr-run-note">当日无首阴候选。</p></section>';
+    }
+
+    function renderMatrix(mdata, date, esc) {
+        const unavailable = '<div class="qmt-results"><section class="qr-empty" role="alert"><strong>前瞻对照暂不可用</strong>' +
+            '<p>未收到完整的分组数据，请重新加载或检查调度。</p><a class="qr-button" href="' + link(date) + '">重新加载</a> ' +
+            help + '</section></div>';
+        if (!mdata || !Object.hasOwn(labels, mdata.status)) return unavailable;
         const done = mdata.status === 'COMPLETE';
         const specs = Array.isArray(mdata.arm_specs) ? mdata.arm_specs : [];
-        const dayArms = (done && mdata.arm_results && typeof mdata.arm_results === 'object') ? mdata.arm_results : null;
-        const armCount = specs.length || (dayArms ? Object.keys(dayArms).length : 0) || 10;
+        if (!specs.length || specs.some(a => !a?.key)) return unavailable;
+        const dayArms = done ? mdata.arm_results : null;
+        const env = mdata.env || {};
+        const paired = specs.some(a => a.key === 'fixed8_vol90_fdcap');
+        const current = day(mdata.trade_date);
+        if (done) {
+            if (!current || (date && date !== current) || specs.some(a => !Number.isFinite(dayArms?.[a.key]?.equity))) return unavailable;
+            if (paired && !mdata.no_signal) {
+                const base = dayArms.fixed8_vol90, capped = dayArms.fixed8_vol90_fdcap;
+                if (![env.turnover, env.regular_ratio, capped.paired_delta].every(Number.isFinite) ||
+                    !Array.isArray(base?.picks) || !Array.isArray(capped.picks) ||
+                    Math.abs(capped.equity - base.equity - capped.paired_delta) > 0.005) return unavailable;
+            }
+        }
         let html = '<div class="qmt-results" style="margin-top:18px"><div class="qr-heading"><div>' +
-            '<h2>2027 前瞻并行对照矩阵（' + armCount + '组纯模拟）</h2>' +
-            '<p>同步跟踪主线资金门槛（8% / 5% / 仅正流入 + 修复小池重排漂移）、首阴市场量能门控与双AI收敛假说（&lt;2.5万亿时首阴限个股占比&lt;0.10%），不改实盘参数、不发送真实委托。</p>' +
-            '</div><span class="qr-simulation">仅模拟 · 5万元起始</span></div>';
+            '<h2>2027 前瞻并行对照矩阵（' + specs.length + ' 组纯模拟）</h2>' +
+            '<p>比较主线资金门槛、排序和首阴入场条件。各组独立记账，不发送真实委托。</p>' +
+            '</div><span class="qr-simulation">每组起始 ' + amount(mdata.initial_cash, 0) + ' 元</span></div>';
         html += '<section class="qr-panel"><div class="qr-hero-top"><h3>' +
-            [mdata.trade_date || mdata.latest_date || mdata.first_date || '2027-01-04', labels[mdata.status] || mdata.status || '等待结算'].filter(Boolean).join(' · ') +
-            '</h3><span>已结算 ' + (mdata.settled_sessions || 0) + ' 个交易日 · 首个交易日 ' + (day(mdata.first_date) || '2027-01-04') + '</span></div>';
+            [current || day(mdata.latest_date) || day(mdata.first_date), labels[mdata.status]].filter(Boolean).join(' · ') +
+            '</h3><span>已结算 ' + amount(mdata.settled_sessions, 0) + ' 个交易日 · 首个交易日 ' + day(mdata.first_date) + '</span></div>';
         if (mdata.message) html += '<p class="qr-run-note" role="status">' + esc(mdata.message) + '</p>';
+        if (mdata.prepared && !date) {
+            const p = mdata.prepared;
+            html += '<p class="qr-run-note">已固定 ' + day(p.date) + ' 盘前候选，信号日 ' + day(p.env.signal) +
+                '。沪深成交 ' + amount(p.env.turnover / 1e8) + ' 亿元，常规股成交额相对 20 日均额 ' +
+                pct(p.env.regular_ratio * 100) + '。待竞价确认，尚未记入成交。</p>';
+        }
+        if (mdata.no_signal) html += '<div class="qr-toolbar">' + help + '</div>';
+        if (mdata.status === 'BLOCKED') html += '<div class="qr-toolbar">' + help + '</div>';
+        html += '</section>';
+        if (paired && !mdata.no_signal) html += renderDipPair(dayArms, env, esc);
         if (dayArms) {
-            const env = mdata.env || {};
             const amtWy = Number.isFinite(env.amount_yi) ? (env.amount_yi / 10000).toFixed(2) + '万亿' : '—';
             const vs20 = Number.isFinite(env.amt_vs_20d_pct) ? ((env.amt_vs_20d_pct >= 0 ? '+' : '') + env.amt_vs_20d_pct.toFixed(1) + '%') : '—';
             const ma20 = env.ew_above_ma20 === true ? '站上20日线' : (env.ew_above_ma20 === false ? '破20日线' : '—');
-            html += '<div class="qr-roster"><span>信号日量能 ' + esc(amtWy) + '（较20日均 ' + esc(vs20) + '）</span>' +
-                '<span>' + esc(ma20) + '</span><span>次日高开比例 ' + pct(mdata.breadth) + '</span></div></section>';
+            html += '<div class="qr-roster"><span>原分组信号日成交 ' + esc(amtWy) + '（较此前20日均 ' + esc(vs20) + '）</span>' +
+                '<span>' + esc(ma20) + '</span><span>次日高开比例 ' + pct(mdata.breadth) + '</span></div>';
             const baseEq = dayArms.ml_base_8pct ? dayArms.ml_base_8pct.equity : NaN;
-            const ordered = specs.length ? specs : Object.keys(dayArms).map(k => ({key: k, group: '—', label: k}));
-            const rows = ordered.filter(a => dayArms[a.key]).map(a => {
+            const rows = specs.map(a => {
                 const v = dayArms[a.key];
                 const winRate = v.closed_count > 0 ? ((v.win_count / v.closed_count) * 100).toFixed(1) + '% (' + v.win_count + '/' + v.closed_count + ')' : '—';
                 const diffBase = Number.isFinite(baseEq) && a.key !== 'ml_base_8pct' ? signed(v.equity - baseEq) : '基准';
@@ -114,14 +160,10 @@
                     amount(v.equity), diffBase, signed(v.daily_pnl), signed(v.total_pnl),
                     signed(v.return_pct, true), pct(v.drawdown_pct), esc(winRate), amount(v.cash)];
             });
-            html += table(armCount + ' 组模拟净值对照', ['分组与口径', '总资产', '较基准差额', '当日净利', '累计净利', '累计收益率', '最大回撤', '平仓胜率', '可用现金'], rows);
+            html += table(specs.length + ' 组模拟净值对照', ['分组与口径', '总资产', '较基准差额（原小池）', '当日净利', '累计净利', '累计收益率', '最大回撤', '平仓胜率', '可用现金'], rows);
         } else {
-            html += '</section>';
-            if (specs.length) {
-                html += table('已登记并行对照分组（2027-01-04 起每日 16:15 自动同步结算）',
-                    ['分组代码', '对照维度', '规则说明', '起始资金'],
-                    specs.map(a => [esc(a.key), esc(a.group), esc(a.label), amount(mdata.initial_cash || 50000, 0)]));
-            }
+            html += table('已登记并行对照分组', ['规则说明', '对照维度', '起始资金', '分组代码'],
+                specs.map(a => [esc(a.label), esc(a.group), amount(mdata.initial_cash, 0), esc(a.key)]));
         }
         return html + '</div>';
     }
@@ -136,7 +178,7 @@
                 request('/api/planb-forward-matrix' + qs, 12000, {cache:'no-store'}).catch(() => null),
             ]);
             if (container.auctionRequest === token) {
-                container.innerHTML = render(data, date, esc) + renderMatrix(mdata, esc);
+                container.innerHTML = render(data, date, esc) + renderMatrix(mdata, date, esc);
             }
         } catch (err) {
             if (container.auctionRequest !== token) return;

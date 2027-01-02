@@ -1,4 +1,4 @@
-"""Register or advance the 2027 8-arm Plan B forward-test paper matrix. No broker or live order path."""
+"""Register or advance the 2027 Plan B forward-test paper matrix. No broker or live order path."""
 from __future__ import annotations
 
 import argparse

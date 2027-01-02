@@ -81,6 +81,10 @@ CASES.extend(CAPACITY_RULES)
 ROBUSTNESS = ("", "_turn15", "_sector100", "_rel100", "_amt10", "_sector100_rel100", "_turn15_sector100_rel100")
 CASES.extend(f"{CAPACITY_BASE}{rule}_omit{month}" for rule in ROBUSTNESS for month in range(7, 13))
 CASES.extend(f"{CAPACITY_BASE}{rule}_only_{track}" for rule in ROBUSTNESS[1:] for track in STRATEGIES)
+REGIME_BASES = (CAPACITY_BASE, "dip.vol90")
+REGIME_SUFFIXES = ("_cap10", "_hot15", "_hot20", "_hotfree", "_mild", "_lowdip", "_lowmild",
+                   "_combined", "_dip10", "_free20", "_dipfree20")
+CASES.extend(base + suffix for base in REGIME_BASES for suffix in REGIME_SUFFIXES)
 COSTS = (25, 50, 100)
 SPLIT = "2026-07-01"
 
@@ -154,6 +158,36 @@ def volume_gates(regular_ratio, full_ratio, ew_ratio):
         raise ValueError("invalid volume or equal-weight benchmark")
     return dict(vol90=regular_ratio >= .9, joint=regular_ratio >= .9 or ew_ratio >= 1,
                 full90=full_ratio >= .9, fulljoint=full_ratio >= .9 or ew_ratio >= 1)
+
+
+def regime_cases(selected, info):
+    """Filter only the final entry lists. Standalone first dips do not require flow coverage."""
+    total = info["turnover"]
+    hot, low = total > 2.5e12, total < 2.5e12
+    mild = .9 <= info["regular_turnover"] / info["regular_avg20"] < 1
+    for base in REGIME_BASES:
+        for row in selected.get(base, ()):
+            dip = row["strategy_key"] == STRATEGIES["dip"]
+            amount = row["amount"] * 100000
+            if amount < total * 100:
+                allowed = REGIME_SUFFIXES
+            else:
+                # At or above the 0.1% cap, only an explicit relaxation can admit this row.
+                relax = {
+                    "_hot15": hot and amount < total * 150,
+                    "_hot20": hot and amount < total * 200,
+                    "_hotfree": hot,
+                    "_mild": not (dip and mild),
+                    "_lowdip": not (dip and low),
+                    "_lowmild": not (dip and low and mild),
+                    "_combined": hot or (mild and not dip),
+                    "_dip10": not dip,
+                    "_free20": total >= 2e12,
+                    "_dipfree20": not dip or total >= 2e12,
+                }
+                allowed = (suffix for suffix, passed in relax.items() if passed)
+            for suffix in allowed:
+                selected.setdefault(base + suffix, []).append(row)
 
 
 def capacity_cases(selected, info):
@@ -400,6 +434,7 @@ class Universe:
                         basket.setdefault(row["stock_code"], row)
                 selected[mix] = list(basket.values())
             capacity_cases(selected, info)
+        regime_cases(selected, info)
         return selected, info
 
     def opening(self, code, n):
