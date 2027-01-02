@@ -2490,3 +2490,21 @@ def market_follow_sector_buckets(
     return build_mainline_three_buckets(
         get_engine(), sector_name=name, sector_code=code, sector_stage=stage, trade_date=requested, limit=limit
     )
+
+
+@router.post("/market/compound-account")
+def market_update_compound_account(
+    initial_capital: float = Query(..., ge=1000.0, le=50000000.0),
+    reset_epoch_now: bool = Query(default=False),
+) -> dict:
+    from server.engine.follow_market import compute_compound_brake_state, save_compound_account_config
+    from server.engine.solo_cockpit import invalidate_solo_cockpit_cache
+
+    eng = get_engine()
+    try:
+        cfg = save_compound_account_config(eng, initial_capital=initial_capital, reset_epoch_now=reset_epoch_now)
+        invalidate_solo_cockpit_cache(eng)
+        st = compute_compound_brake_state(eng)
+        return {"status": "ok", "config": cfg, "compound_sizing": st}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

@@ -139,8 +139,12 @@
         var brief = d.one_screen_brief || [];
         var bt = d.backtest_evidence || {};
         var ctx = state.ctx || {};
+        var cs = (ctx.compoundSizing && ctx.compoundSizing.current_equity != null) ? ctx.compoundSizing : (d.compound_sizing || {});
+        var brakeLevel = Number(cs.brake_level || 0);
+        var brakeScale = cs.brake_scale != null ? Number(cs.brake_scale) : 1.0;
+        var followBudget = cs.follow_budget_yuan != null ? Number(cs.follow_budget_yuan) : 25000 * brakeScale;
         var isFullSlots = !!ctx.isFullSlots;
-        var remainingCash = Number(ctx.remainingCash || 0);
+        var remainingCash = cs.available_cash != null ? Number(cs.available_cash) : Number(ctx.remainingCash || 0);
         var usedSlots = Number(ctx.usedSlots || 0);
         var isRed = w.light === 'RED';
 
@@ -230,6 +234,9 @@
                     return '<button type="button" data-fm-bk="' + b[0] + '" class="sc-v2-btn' + (act ? ' sc-v2-btn-primary' : '') + '">' + b[1] + '</button>';
                 }).join('') + '</div>';
 
+            if (brakeLevel >= 1) {
+                pickHtml += '<div style="padding:7px 10px;border-radius:8px;background:' + (brakeLevel >= 2 ? '#fef2f2' : '#fffbeb') + ';border:1px solid ' + (brakeLevel >= 2 ? '#fca5a5' : '#fcd34d') + ';color:' + (brakeLevel >= 2 ? '#991b1b' : '#92400e') + ';font-size:12px;font-weight:700;margin-bottom:9px">' + esc(cs.brake_label || '连亏刹车生效') + '：' + esc(cs.brake_reason || '') + '（当前单笔上限 ¥' + fmtNum(followBudget, 0) + '）</div>';
+            }
             if (isFullSlots) {
                 pickHtml += '<div style="padding:7px 10px;border-radius:8px;background:#fffbeb;border:1px solid #fcd34d;color:#92400e;font-size:12px;font-weight:600;margin-bottom:9px">⏸️ 已满 2/2 只实盘槽位（当前仅观察）：在上方持仓点「记卖出」腾出槽位后自动解锁「记买入」。</div>';
             }
@@ -248,9 +255,9 @@
                     var dn = st.drive_nature || null;
                     var cf = st.capital_flow_breakdown || null;
                     var cfTxt = (cf && cf.available) ? esc(cf.main_label || '—') : '—';
-                    var budget = Math.min(remainingCash > 0 ? remainingCash : 25000, 25000);
-                    var sugShares = st.price > 0 ? Math.floor((budget / st.price) / 100) * 100 : 100;
-                    var canLogBuy = !isFullSlots && !trapped && !st.is_held && sugShares >= 100;
+                    var budget = Math.min(Math.max(0, remainingCash), Math.max(0, followBudget));
+                    var sugShares = st.price > 0 ? Math.floor((budget / st.price) / 100) * 100 : 0;
+                    var canLogBuy = !isFullSlots && brakeLevel < 3 && brakeScale > 0 && !trapped && !st.is_held && sugShares >= 100;
                     var aiQ = '请按「跟随市场四环逻辑」分析 ' + st.stock_code + ' ' + st.stock_name + '（所属 ' + selSec.name + ' · ' + st.bucket_label + '），明日 09:26-09:45 什么开盘承接才值得买，买错止损位在哪？';
 
                     return '<div class="fm-stk' + (trapped ? ' is-muted' : '') + '">' +

@@ -37,6 +37,288 @@ _FOLLOW_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 _BUCKET_CACHE: dict[tuple[str, str, str, int], tuple[float, dict[str, Any]]] = {}
 _CACHE_LOCK = threading.Lock()
 
+KEY_COMPOUND_CFG = "_solo_compound_account_v1"
+DEFAULT_INITIAL_CAPITAL = 50_000.0
+DEFAULT_EPOCH_SINCE = "2026-12-31 09:41:00"
+_COMM_RATE = 0.0003
+_MIN_COMM = 5.0
+_STAMP_TAX = 0.0005
+
+
+def invalidate_follow_market_cache() -> None:
+    """Clear follow-market caches immediately after any real trade fill or capital calibration."""
+    with _CACHE_LOCK:
+        _FOLLOW_CACHE.clear()
+        _BUCKET_CACHE.clear()
+
+
+def load_compound_account_config(engine: Engine) -> dict[str, Any]:
+    """Load persisted compound account base capital & epoch (zero-DDL via st_strategy_center_config)."""
+    cfg = {
+        "initial_capital": DEFAULT_INITIAL_CAPITAL,
+        "epoch_since": DEFAULT_EPOCH_SINCE,
+        "updated_at": "",
+    }
+    if engine is None:
+        return cfg
+    try:
+        from server.engine.gj_live_broker import _kv_get
+
+        with engine.connect() as conn:
+            saved = _kv_get(conn, KEY_COMPOUND_CFG, None)
+        if isinstance(saved, dict):
+            cap = _sf(saved.get("initial_capital"))
+            if cap is not None and cap >= 1000.0:
+                cfg["initial_capital"] = round(cap, 2)
+            ep = str(saved.get("epoch_since") or "").strip()
+            if ep:
+                cfg["epoch_since"] = ep[:19]
+            cfg["updated_at"] = str(saved.get("updated_at") or "")[:19]
+    except Exception as exc:
+        _LOG.debug("load_compound_account_config fallback: %s", exc)
+    return cfg
+
+
+def save_compound_account_config(
+    engine: Engine,
+    *,
+    initial_capital: float,
+    reset_epoch_now: bool = False,
+    epoch_since: str | None = None,
+) -> dict[str, Any]:
+    """Persist user's real compounding base capital (and optionally reset streak epoch to now)."""
+    from server.engine.gj_live_broker import _kv_set
+    from server.engine.market_panorama import _now_cn
+
+    cap = round(float(initial_capital), 2)
+    if not (1000.0 <= cap <= 50_000_000.0):
+        raise ValueError("初始/基准本金需在 1,000 ~ 50,000,000 元之间")
+    cur = load_compound_account_config(engine)
+    now_str = _now_cn().strftime("%Y-%m-%d %H:%M:%S")
+    new_epoch = now_str if reset_epoch_now else (str(epoch_since or "").strip()[:19] or cur["epoch_since"])
+    doc = {
+        "initial_capital": cap,
+        "epoch_since": new_epoch,
+        "updated_at": now_str,
+    }
+    with engine.begin() as conn:
+        _kv_set(conn, KEY_COMPOUND_CFG, doc, updated_by="solo_compound_account")
+    invalidate_follow_market_cache()
+    return doc
+
+
+def compute_compound_brake_state(
+    engine: Engine,
+    *,
+    holdings_items: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """True compounding equity + empirically-calibrated SM_BRAKE loss-streak governor.
+
+    - Replays settled real fills in ``st_portfolio_trans_log`` since ``epoch_since`` (ignoring legacy pre-reset
+      account history), grouping same-day same-stock sell tranches into 1 settled outcome so split-tranche exits
+      never double-trigger a loss streak.
+    - Scaling (verified on 2026 1-minute 176-strategy audit where SM_BRAKE was the sole H1+H2 dual-positive rule):
+        * 0 consecutive settled losses -> 100% true compound sizing (S 60% / Follow 50% / A 20% of current equity)
+        * 1 consecutive settled loss   ->  50% brake (halved budget; restores to 100% after next winning close)
+        * 2+ consecutive settled losses -> 25% brake (1/4 trial budget; restores to 100% after next winning close)
+        * Drawdown <= -12% from peak   ->   0% circuit breaker (pause new buys until review/reset)
+    """
+    cfg = load_compound_account_config(engine)
+    init_cap = float(cfg["initial_capital"])
+    epoch_since = str(cfg["epoch_since"])
+
+    # 1. Replay settled fills since epoch_since
+    rows: list[Mapping[str, Any]] = []
+    if engine is not None:
+        try:
+            with engine.connect() as conn:
+                rows = list(
+                    conn.execute(
+                        text(
+                            "SELECT id, stock_code, trans_type, price, shares, source, trans_date, created_at "
+                            "FROM st_portfolio_trans_log "
+                            "WHERE created_at >= :ep "
+                            "ORDER BY trans_date ASC, id ASC"
+                        ),
+                        {"ep": epoch_since},
+                    ).mappings().all()
+                )
+        except Exception as exc:
+            _LOG.debug("st_portfolio_trans_log read skipped: %s", exc)
+
+    # Track per-stock weighted average cost and aggregate same-(code, close_date) sells into 1 settled trade
+    open_pos: dict[str, list[float]] = {}  # code -> [shares, avg_cost]
+    settled_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    settled_order: list[tuple[str, str]] = []
+
+    for r in rows:
+        sc = str(r.get("stock_code") or "").strip().zfill(6)
+        side = str(r.get("trans_type") or "").strip().lower()
+        px = _sf(r.get("price"), 0.0) or 0.0
+        sh = int(_sf(r.get("shares"), 0.0) or 0)
+        td_s = str(r.get("trans_date") or r.get("created_at") or "")[:10]
+        if not sc or px <= 0 or sh <= 0:
+            continue
+        if side == "buy":
+            cur_sh, cur_c = open_pos.get(sc, [0.0, 0.0])
+            gross = px * sh
+            buy_fee = max(_MIN_COMM, gross * _COMM_RATE)
+            new_sh = cur_sh + sh
+            new_c = (cur_sh * cur_c + gross + buy_fee) / new_sh if new_sh > 0 else px
+            open_pos[sc] = [new_sh, new_c]
+        elif side == "sell":
+            cur_sh, cur_c = open_pos.get(sc, [0.0, 0.0])
+            if cur_sh <= 0 or cur_c <= 0:
+                continue  # Sell of a pre-epoch legacy holding -> do not distort new compound epoch
+            sell_sh = min(cur_sh, float(sh))
+            gross = px * sell_sh
+            sell_fee = max(_MIN_COMM, gross * _COMM_RATE) + gross * _STAMP_TAX
+            cost_basis = cur_c * sell_sh
+            pnl_y = gross - sell_fee - cost_basis
+            rem = cur_sh - sell_sh
+            if rem <= 1e-6:
+                open_pos.pop(sc, None)
+            else:
+                open_pos[sc] = [rem, cur_c]
+
+            skey = (sc, td_s)
+            if skey not in settled_by_key:
+                settled_by_key[skey] = {
+                    "stock_code": sc,
+                    "close_date": td_s,
+                    "shares": 0,
+                    "cost_basis": 0.0,
+                    "pnl_yuan": 0.0,
+                }
+                settled_order.append(skey)
+            rec = settled_by_key[skey]
+            rec["shares"] += int(sell_sh)
+            rec["cost_basis"] += cost_basis
+            rec["pnl_yuan"] += pnl_y
+
+    settled_trades: list[dict[str, Any]] = []
+    realized_cum = 0.0
+    peak_eq = init_cap
+    for skey in settled_order:
+        rec = settled_by_key[skey]
+        pnl_y = round(rec["pnl_yuan"], 2)
+        cb = max(1.0, rec["cost_basis"])
+        ret_p = round(pnl_y / cb * 100.0, 2)
+        realized_cum += pnl_y
+        eq_after = init_cap + realized_cum
+        if eq_after > peak_eq:
+            peak_eq = eq_after
+        settled_trades.append({
+            "stock_code": rec["stock_code"],
+            "close_date": rec["close_date"],
+            "shares": rec["shares"],
+            "pnl_yuan": pnl_y,
+            "ret_pct": ret_p,
+            "is_win": pnl_y >= 0,
+        })
+
+    # 2. Compute live open holdings market value & cost (excluding PAPER_V2 and <2k GuoJin tiny residue)
+    if holdings_items is None and engine is not None:
+        try:
+            from server.engine.solo_risk_guard import load_real_holdings
+
+            holdings_items = load_real_holdings(engine) or []
+        except Exception:
+            holdings_items = []
+
+    open_mv = 0.0
+    open_cost = 0.0
+    for h in (holdings_items or []):
+        if not isinstance(h, Mapping) or h.get("source") == "PAPER_V2":
+            continue
+        px_h = _sf(h.get("live_price"))
+        if px_h is None:
+            px_h = _sf(h.get("close"), 0.0) or 0.0
+        qty_h = int(_sf(h.get("qty"), 0.0) or 0)
+        mv_h = _sf(h.get("market_value"))
+        if mv_h is None or mv_h <= 0:
+            mv_h = px_h * qty_h if (px_h > 0 and qty_h > 0) else 0.0
+        if h.get("source") == "GUOJIN_REAL" and 0 < mv_h < 2000.0:
+            continue
+        cost_h = _sf(h.get("cost_price"), 0.0) or 0.0
+        cost_val = (cost_h * qty_h) if (cost_h > 0 and qty_h > 0) else mv_h
+        open_mv += mv_h
+        open_cost += cost_val
+
+    floating_pnl = round(open_mv - open_cost, 2)
+    realized_pnl = round(realized_cum, 2)
+    current_equity = round(max(0.0, init_cap + realized_pnl + floating_pnl), 2)
+    available_cash = round(max(0.0, init_cap + realized_pnl - open_cost), 2)
+    peak_eq = round(max(peak_eq, current_equity, init_cap), 2)
+    drawdown_pct = round((current_equity / peak_eq - 1.0) * 100.0, 2) if peak_eq > 0 else 0.0
+    total_return_pct = round((current_equity / init_cap - 1.0) * 100.0, 2) if init_cap > 0 else 0.0
+
+    # 3. Trailing consecutive settled losses -> SM_BRAKE governor
+    consec_losses = 0
+    for st in reversed(settled_trades):
+        if st["pnl_yuan"] < 0:
+            consec_losses += 1
+        else:
+            break
+
+    if drawdown_pct <= -12.0:
+        brake_scale = 0.0
+        brake_level = 3
+        brake_tone = "danger"
+        brake_label = f"🚨 回撤 {drawdown_pct:.1f}% 触及 -12% 熔断 · 暂停开仓"
+        brake_reason = "账户从高点回撤达到 12% 红线，新开仓已锁定为 0%，先复盘止血或手动校准后恢复。"
+    elif consec_losses >= 2:
+        brake_scale = 0.25
+        brake_level = 2
+        brake_tone = "danger"
+        brake_label = f"🔴 连亏 {consec_losses} 笔 · 刹车降至 1/4 仓 (25%)"
+        brake_reason = f"近期连续平仓亏损 {consec_losses} 笔，自动触发 SM_BRAKE 2 档（单笔预算缩至正常 1/4）；下笔平仓盈利后立刻恢复 100% 真复利滚仓。"
+    elif consec_losses == 1:
+        brake_scale = 0.50
+        brake_level = 1
+        brake_tone = "warning"
+        brake_label = "🟡 刚亏 1 笔 · 刹车减半仓 (50%)"
+        brake_reason = "上一笔平仓亏损，自动触发 SM_BRAKE 1 档（下笔预算减半，防止连亏放大回撤）；盈利 1 笔立刻恢复 100% 真复利滚仓。"
+    else:
+        brake_scale = 1.0
+        brake_level = 0
+        brake_tone = "safe"
+        brake_label = "🟢 正常真复利滚仓 (100%)"
+        brake_reason = f"按当前净值 ¥{current_equity:,.0f} 动态真复利算仓（赚了自动加码、亏 1 笔减半、连亏 2 笔降 1/4）。"
+
+    s_budget = round(current_equity * 0.60 * brake_scale, 2)
+    follow_budget = round(current_equity * 0.50 * brake_scale, 2)
+    a_budget = round(current_equity * 0.20 * brake_scale, 2)
+
+    return {
+        "initial_capital": round(init_cap, 2),
+        "epoch_since": epoch_since,
+        "updated_at": cfg.get("updated_at", ""),
+        "current_equity": current_equity,
+        "available_cash": available_cash,
+        "open_market_value": round(open_mv, 2),
+        "open_cost_basis": round(open_cost, 2),
+        "realized_pnl_yuan": realized_pnl,
+        "floating_pnl_yuan": floating_pnl,
+        "total_return_pct": total_return_pct,
+        "peak_equity": peak_eq,
+        "drawdown_pct": drawdown_pct,
+        "settled_count": len(settled_trades),
+        "consec_losses": consec_losses,
+        "brake_scale": brake_scale,
+        "brake_level": brake_level,
+        "brake_tone": brake_tone,
+        "brake_label": brake_label,
+        "brake_reason": brake_reason,
+        "s_weight_pct": round(60.0 * brake_scale, 1),
+        "follow_weight_pct": round(50.0 * brake_scale, 1),
+        "a_weight_pct": round(20.0 * brake_scale, 1),
+        "s_budget_yuan": s_budget,
+        "follow_budget_yuan": follow_budget,
+        "a_budget_yuan": a_budget,
+        "recent_settled": settled_trades[-5:][::-1],
+    }
+
 # Honest 2025 IS / 2026 OOS empirical evidence from local sm_stock_kline (4,069 buyable stocks, T+1 next-open, 0.15% cost)
 BACKTEST_EVIDENCE: dict[str, Any] = {
     "sample": "2025-02~2025-12 样本内 vs 2026-01~2026-12 样本外（4,069只可买非688/非ST股，次日开盘T+1买，双边0.15%摩擦）",
@@ -860,6 +1142,8 @@ def build_follow_market_desk(
         {"k": "无好机会原则", "v": "坚决空仓等待，绝不在缩量一日游或退潮垃圾板块硬做"},
     ]
 
+    compound_sizing = compute_compound_brake_state(engine)
+
     payload = {
         "status": "ok",
         "trade_date": td,
@@ -874,6 +1158,7 @@ def build_follow_market_desk(
         },
         "three_buckets": three_buckets,
         "holdings_command": holdings_cmd_items,
+        "compound_sizing": compound_sizing,
         "one_screen_brief": one_screen_brief,
         "backtest_evidence": BACKTEST_EVIDENCE,
     }
