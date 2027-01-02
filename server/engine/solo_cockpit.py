@@ -867,6 +867,175 @@ def _pool_rule_audit(pool: Mapping[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def evaluate_market_mode_guidance(
+    *,
+    amount_yi: float | None,
+    avg_20d_yi: float | None,
+    ew_above_ma20: bool | None,
+    crash_lock: bool = False,
+    icepoint_on: bool = False,
+    market_open_up_pct: float | None = None,
+) -> dict[str, Any]:
+    """Read-only market volume/trend/open-up mode routing & first-dip danger guard."""
+    from server.engine.market_behavior_engine import EMPIRICAL_7Y_CAPACITY, classify_capacity_tier
+
+    amt = _safe_float(amount_yi, 1)
+    avg20 = _safe_float(avg_20d_yi, 1)
+    open_up = _safe_float(market_open_up_pct, 1)
+    amt_wan_yi = round(amt / 10000.0, 2) if (amt is not None and amt > 0) else None
+    vs_20d_pct = round((amt / avg20 - 1.0) * 100.0, 1) if (amt is not None and avg20 is not None and avg20 > 0) else None
+    tier_key = classify_capacity_tier(amt_wan_yi) if amt_wan_yi is not None else "unknown"
+    tier_meta = EMPIRICAL_7Y_CAPACITY.get(tier_key) if tier_key in EMPIRICAL_7Y_CAPACITY else None
+    tier_label = str(tier_meta["label"]) if tier_meta else "量能未知"
+
+    shrink_gt_10 = vs_20d_pct is not None and vs_20d_pct < -10.0
+    below_ma20 = ew_above_ma20 is False
+    open_ge_50 = open_up is not None and open_up >= 50.0
+
+    triggered: list[dict[str, str]] = []
+    if shrink_gt_10:
+        triggered.append({
+            "code": "VOL_SHRINK_GT10",
+            "label": f"全市场缩量 {vs_20d_pct:+.1f}%（低于20日均额90%）",
+            "detail": "2026实测全市场缩量>10%时首阴胜率仅14.3%、均值-3.57%",
+        })
+    if below_ma20:
+        triggered.append({
+            "code": "BELOW_MA20",
+            "label": "全A等权跌破20日线",
+            "detail": "2026实测破20日线时首阴均值-2.13%，2024-2025样本外同为负",
+        })
+    if open_ge_50:
+        triggered.append({
+            "code": "OPEN_UP_GE50",
+            "label": f"09:26 全市场红开 {open_up:.1f}%（≥50%）",
+            "detail": "2026实测次日红开≥50%时首阴胜率仅12.5%、均值-3.30%（资金转向主线一致）",
+        })
+
+    if amt_wan_yi is None:
+        cap_note = "全市场成交额未知"
+    elif 1.5 <= amt_wan_yi < 2.0:
+        cap_note = f"成交 {amt_wan_yi:.2f}万亿（1.5~2.0万亿活跃区间）"
+    elif amt_wan_yi >= 2.0:
+        cap_note = f"成交 {amt_wan_yi:.2f}万亿（≥2万亿放量区间，主线承载力强，首阴需严控缩量与红开）"
+    else:
+        cap_note = f"成交 {amt_wan_yi:.2f}万亿（<1.5万亿存量区间，控制出手频率）"
+
+    if triggered:
+        fd_status, fd_tone = "WARNING", "danger"
+        fd_headline = "⚠️ 首阴触发高危环境（" + " + ".join(t["label"] for t in triggered) + "）"
+        fd_action = "建议跳过首阴低吸（仅作只读避雷提醒，未改动原有选股参数）"
+    elif vs_20d_pct is None and ew_above_ma20 is None:
+        fd_status, fd_tone = "UNKNOWN", "neutral"
+        fd_headline = "首阴量能/趋势基准暂缺"
+        fd_action = "待成交额与20日线数据完备后再核对首阴环境"
+    else:
+        fd_status, fd_tone = "SAFE", "safe"
+        fd_headline = "✅ 未触发首阴三大高危雷区（非缩量 + 20日线上" + (" + 红开<50%" if open_up is not None else "，待09:26确认红开<50%") + "）"
+        fd_action = "若09:26全市场红开低于50%且个股达标，可按A级小仓计划观察"
+
+    if crash_lock:
+        mode_code, mode_label, tone = "DEFENSE", "🛑 极端回撤熔断 · 空仓防守", "danger"
+        summary = "全市场10日回撤触发熔断，暂停所有新开仓。"
+    elif icepoint_on:
+        mode_code, mode_label, tone = "ICEPOINT", "🔥 冰点出清 · 优先冰点承接", "safe"
+        summary = f"连续弱势出清触发冰点窗口；{cap_note}。"
+    elif open_up is not None:
+        if 50.0 <= open_up < 85.0:
+            mode_code, mode_label, tone = "MAINLINE_OFFENSE", "🔥 红开50%~85% · 主线进攻（首阴回避）", "safe"
+            summary = f"09:26 红开 {open_up:.1f}% 落在主线进攻带，优先看S级主线；红开≥50%时首阴历史胜率低，建议跳过首阴。"
+        elif open_up >= 85.0:
+            mode_code, mode_label, tone = "OVERHEATED_DEFENSE", "⚠️ 竞价过热(≥85%) · 谨防一致兑现", "danger"
+            summary = f"09:26 红开 {open_up:.1f}% 过热，主线不追高、首阴同步回避。"
+        elif not shrink_gt_10 and ew_above_ma20 is True:
+            mode_code, mode_label, tone = "FIRST_DIP_WINDOW", "⚡ 分歧且非缩量/站20日线 · 仅看首阴分歧", "warning"
+            summary = f"09:26 红开 {open_up:.1f}% 低于主线门槛，但全市场未明显缩量且站上20日线，仅适合A级首阴小仓观察。"
+        else:
+            mode_code, mode_label, tone = "DEFENSE", "🛡️ 分歧叠加缩量/破20日线 · 空仓防守", "danger"
+            summary = f"09:26 红开 {open_up:.1f}% 偏弱且触发缩量或破20日线，主线与首阴均建议防守等待。"
+    else:
+        if shrink_gt_10 or below_ma20:
+            mode_code, mode_label, tone = "CAUTIOUS_DEFENSE", "🛡️ 缩量/20日线下 · 偏防守（首阴建议跳过）", "danger"
+            summary = f"{cap_note}；次日主线仍以09:26红开50%~85%为准，首阴触发避雷建议跳过。"
+        elif amt_wan_yi is not None and amt_wan_yi >= 1.5:
+            mode_code, mode_label, tone = "READY_DUAL", "💧 量能充沛 + 20日线上 · 次日按09:26红开分流", "safe"
+            summary = f"{cap_note}；次日09:26红开50%~85%优先做主线，红开<50%才观察首阴。"
+        else:
+            mode_code, mode_label, tone = "READY_MODERATE", "💧 存量平稳 + 20日线上 · 严守09:26红开分流", "warning"
+            summary = f"{cap_note}；次日09:26红开50%~85%优先主线，红开<50%轻仓观察首阴。"
+
+    return {
+        "available": amt is not None or ew_above_ma20 is not None,
+        "advisory_only": True,
+        "amount_yi": amt,
+        "amount_wan_yi": amt_wan_yi,
+        "avg_20d_yi": avg20,
+        "vs_20d_pct": vs_20d_pct,
+        "tier_key": tier_key,
+        "tier_label": tier_label,
+        "ew_above_ma20": ew_above_ma20,
+        "market_open_up_pct": open_up,
+        "mode_code": mode_code,
+        "mode_label": mode_label,
+        "tone": tone,
+        "summary": summary,
+        "first_dip_guard": {
+            "status": fd_status,
+            "tone": fd_tone,
+            "triggered_rules": triggered,
+            "headline": fd_headline,
+            "action_hint": fd_action,
+            "capacity_note": cap_note,
+        },
+    }
+
+
+def build_market_mode_guidance(
+    engine,
+    td: str,
+    *,
+    market_ctx: Mapping[str, Any] | None = None,
+    ew_above_ma20: bool | None = None,
+    crash_lock: bool = False,
+    icepoint_on: bool = False,
+    market_open_up_pct: float | None = None,
+) -> dict[str, Any]:
+    """Query prior-20d market turnover from verified daily bars and build mode guidance."""
+    amt_yi: float | None = None
+    avg_20d_yi: float | None = None
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    "SELECT /*+ MAX_EXECUTION_TIME(2500) */ trade_date, SUM(amount)/1e8 AS amt_yi "
+                    "FROM sm_stock_kline "
+                    "WHERE k_type = 1 AND adjust_type = 0 AND trade_date <= :td AND amount > 0 "
+                    "GROUP BY trade_date ORDER BY trade_date DESC LIMIT 22"
+                ),
+                {"td": td},
+            ).fetchall()
+        if rows:
+            ordered = list(reversed([(str(r[0])[:10], float(r[1] or 0.0)) for r in rows if float(r[1] or 0.0) > 0]))
+            if ordered:
+                amt_yi = ordered[-1][1]
+                prior_20 = [a for _, a in ordered[:-1][-20:]]
+                avg_20d_yi = (sum(prior_20) / len(prior_20)) if len(prior_20) >= 10 else None
+    except Exception:
+        pass
+    if amt_yi is None and isinstance(market_ctx, Mapping):
+        amt_yi = _safe_float(market_ctx.get("total_amount_yi"), 1)
+    if avg_20d_yi is None and isinstance(market_ctx, Mapping):
+        avg_20d_yi = _safe_float(market_ctx.get("amt_ma20_yi"), 1)
+    return evaluate_market_mode_guidance(
+        amount_yi=amt_yi,
+        avg_20d_yi=avg_20d_yi,
+        ew_above_ma20=ew_above_ma20,
+        crash_lock=crash_lock,
+        icepoint_on=icepoint_on,
+        market_open_up_pct=market_open_up_pct,
+    )
+
+
 def _cached_cockpit(engine, requested_date, *, _force: bool, fast: bool = False) -> dict[str, Any]:
     """Build single-screen solo-trader cockpit strictly from the unified 4-lane chain (<1s cold, <50ms cached)."""
     from server.engine.market_truth import SCHEMA as MT_SCHEMA, read_unified_db_version, resolve_latest_trade_date
@@ -884,6 +1053,8 @@ def _cached_cockpit(engine, requested_date, *, _force: bool, fast: bool = False)
         if doc.get("selection_rule_version") not in (None, SELECTION_RULE_VERSION):
             return False
         if doc.get("ablation_audit") and not _pool_rule_audit(doc):
+            return False
+        if isinstance(doc.get("market"), dict) and "market_mode_guidance" not in doc:
             return False
         mt_s = ((doc.get("unified_truth") or {}).get("market_truth") or {}).get("schema")
         if mt_s and mt_s != MT_SCHEMA:
@@ -1579,6 +1750,31 @@ def _cached_cockpit(engine, requested_date, *, _force: bool, fast: bool = False)
         except Exception:
             pass
 
+    ver_mkt_ctx = (pool.get("verified_plan_context") or {}).get("market") if isinstance(pool.get("verified_plan_context"), dict) else {}
+    if not isinstance(ver_mkt_ctx, dict):
+        ver_mkt_ctx = {}
+    mt20_raw = mt.get("market_trend_20d") if isinstance(mt.get("market_trend_20d"), dict) else {}
+    if ver_mode and "ew_above_ma20" in ver_mkt_ctx:
+        ew_above_val: bool | None = bool(ver_mkt_ctx.get("ew_above_ma20"))
+    elif "above_ma20" in mt20_raw and mt20_raw.get("above_ma20") is not None:
+        ew_above_val = bool(mt20_raw.get("above_ma20"))
+    else:
+        ew_above_val = None
+    pool_open_up = pool.get("market_open_up_pct")
+    if pool_open_up is None and isinstance(pool.get("auction_summary"), dict):
+        pool_open_up = (pool.get("auction_summary") or {}).get("market_open_up_pct")
+    if pool_open_up is None:
+        pool_open_up = pool.get("auction_market_open_up_pct")
+    market_mode_guidance = build_market_mode_guidance(
+        engine,
+        td,
+        market_ctx={**ver_mkt_ctx, "total_amount_yi": ver_mkt_ctx.get("total_amount_yi") or amt_yi},
+        ew_above_ma20=ew_above_val,
+        crash_lock=bool(ver_mkt_ctx.get("crash_lock")),
+        icepoint_on=bool(ver_mkt_ctx.get("icepoint_on")),
+        market_open_up_pct=_safe_float(pool_open_up, 2),
+    )
+
     payload = {
         "status": "ok",
         "trade_date": td,
@@ -1593,6 +1789,7 @@ def _cached_cockpit(engine, requested_date, *, _force: bool, fast: bool = False)
         "selection_rule_version": pool.get("selection_rule_version"),
         "selection_rule_current": pool.get("selection_rule_version") == SELECTION_RULE_VERSION,
         "ablation_audit": _pool_rule_audit(pool),
+        "market_mode_guidance": market_mode_guidance,
         "decision": pool.get("decision") or {},
         "mainline_radar": pool.get("mainline_radar") or {},
         "etf_trend_wallet": etf_trend_wallet_view,
@@ -1652,6 +1849,7 @@ def _cached_cockpit(engine, requested_date, *, _force: bool, fast: bool = False)
                 else (mt.get("market_trend_20d") or {})
             ),
             "defensive_etf_allocation": defensive_etf_alloc,
+            "mode_guidance": market_mode_guidance,
         },
         "all_weather": {
             "action": str(mt_policy.get("action_level") or "LIGHT_TRIAL"),
