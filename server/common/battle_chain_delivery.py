@@ -1370,7 +1370,37 @@ def render_battle_chain_markdown(
             flags.append(f"🚨 {facts.get('huddle_label', '抱团瓦解：旧抱团只卖不买')}")
         lines.append(f"- **风格切换预警**：{'｜'.join(flags)}")
 
-    if window in {"premarket", "auction", "review"}:
+    if window == "auction" and ver_mode:
+        # Slim 5-line actionable 09:26 WeCom card: verdict + exact executable order card + holding stops only
+        auc_sum = pool.get("auction_summary") or {}
+        open_up = auc_sum.get("market_open_up_pct")
+        if open_up is None:
+            open_up = pool.get("market_open_up_pct")
+        items_a = list(pool.get("flat_items") or [])
+        exec_a = [x for x in items_a if str(x.get("auction_status") or "").upper() == "EXECUTABLE"]
+        inv_a = [x for x in items_a if str(x.get("auction_status") or "").upper() in {"INVALIDATED", "PREMARKET_EXCLUDED"}]
+        open_txt = f"全市场红开 `{float(open_up):.1f}%`" if open_up is not None else "红开待核"
+        if exec_a:
+            lines.append(f"### 🟢 09:26 行动令（{open_txt} · 可买 `{len(exec_a)}` 只 · 5万最多2只）")
+            for it in exec_a[:2]:
+                vp = it.get("verified_plan") or {}
+                t_tag = vp.get("tier_badge") or ("⚡ A级小仓" if it.get("strategy_key") == "first_dip" else "🔥 S级重拳")
+                lines.append(
+                    f"- **{t_tag} `{it['stock_code']} {it['stock_name']}`**：开盘 `{it.get('auction_open', it.get('close'))}` "
+                    f"｜限价 `≤{vp.get('limit_price', '—')}` 买 **`{vp.get('shares', 0)}股`**（上限 `{vp.get('weight_pct', '—')}%`）"
+                    f"｜硬止损 `{vp.get('stop_price', '—')}`｜止盈 `{vp.get('partial_tp_price', '—')}`"
+                )
+        else:
+            why_a = "；".join(
+                f"{x['stock_code']}{x['stock_name']}({x.get('auction_note') or x.get('auction_status')})"
+                for x in inv_a[:3]
+            ) or "今日无达标竞价买点"
+            lines.append(f"### 🟡 09:26 行动令（{open_txt} · 今日不开新仓）")
+            lines.append(f"- **放弃原因**：{why_a}")
+        if handoffs:
+            lines.append("- **持仓优先处理**：" + "｜".join(f"`{hf['stock_code']}{hf['stock_name']}` {hf['action']}" for hf in handoffs[:3]))
+        lines.append("- 👉 打开「今日交易」照卡下单并 3 秒记成交（严禁买成第 3 只、严禁亏损补仓）")
+    elif window in {"premarket", "auction", "review"}:
         # Item 7 order on 18:15 review & 08:45 premarket: ① Post-mortem -> ② Real Holdings Priority -> ③ A/B/C Playbook
         if daily_playbook and window in {"review", "premarket"}:
             pm = daily_playbook.get("postmortem") or {}

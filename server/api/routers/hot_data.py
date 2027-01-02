@@ -10496,6 +10496,11 @@ def _portfolio_import_statement_sync(raw: bytes, filename: str, *, preview: bool
                     reconciled += int(aligned)
                     historical += older
         _invalidate_portfolio_snapshot_cache()
+        try:
+            from server.engine.solo_cockpit import invalidate_solo_cockpit_cache
+            invalidate_solo_cockpit_cache(get_engine())
+        except Exception:
+            pass
         imported = len(rows) - duplicates
         return {"status": "ok", "mode": mode, "imported": imported, "skipped": duplicates,
                 "skipped_non_trade": non_trade, "reconciled_from_balance": reconciled,
@@ -10569,6 +10574,11 @@ def portfolio_transact(stock_code: str, body: PortfolioTransact):
             book.save(old, cost, remaining, (old.get("position_source") or "manual") if old_shares else "today_buy",
                       old.get("position_date") if old_shares else date.today())
         _invalidate_portfolio_snapshot_cache()
+        try:
+            from server.engine.solo_cockpit import invalidate_solo_cockpit_cache
+            invalidate_solo_cockpit_cache(get_engine())
+        except Exception:
+            pass
         return result
     except Exception as e:
         return {"status": "error", "error": str(e)}

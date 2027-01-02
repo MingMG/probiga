@@ -12,19 +12,69 @@
     };
 
     var PINNED_ITEMS = [
-        { id: 'command-center', label: '🧭 全景指挥中心', badge: '总控' },
-        { id: 'my-cockpit', label: '🎯 我的实战交易台', badge: '交易' },
-        { id: 'workbench', label: 'A股大看板', badge: '大盘' },
-        { id: 'intraday-flow', label: '盘中资金轮动', badge: '资金' },
-        { id: 'strategy-today', label: '票池', badge: '选股' },
-        { id: 'portfolio', label: '我的实盘持仓', badge: '实盘' },
-        { id: 'strategy-center', label: '策略灵不灵', badge: '回测' }
+        { id: 'my-cockpit', label: '🎯 今日交易', badge: '默认', matchTabs: ['my-cockpit'] },
+        { id: 'portfolio', label: '💼 我的持仓', badge: '实盘', matchTabs: ['portfolio'] },
+        { id: 'workbench', label: '🌊 大盘与资金', badge: '盘面', matchTabs: ['workbench', 'intraday-flow'] },
+        { id: 'trading', label: '📊 复盘与验证', badge: '复盘', matchTabs: ['trading', 'planb-auction', 'strategy-center', 'frozen-forward'] }
     ];
     var MORE_WS_STORAGE_KEY = 'probiga_ui_more_ws_open_v1';
     var PINNED_IDS = {
-        'command-center': true, 'my-cockpit': true, workbench: true, 'intraday-flow': true,
-        'strategy-today': true, portfolio: true, 'strategy-center': true
+        'my-cockpit': true, portfolio: true, workbench: true, 'intraday-flow': true,
+        trading: true, 'planb-auction': true, 'strategy-center': true, 'frozen-forward': true
     };
+    var FOREGROUND_SUBTAB_GROUPS = {
+        workbench: {
+            label: '🌊 大盘与资金',
+            items: [
+                { id: 'workbench', label: 'A股大看板' },
+                { id: 'intraday-flow', label: '盘中资金轮动' }
+            ]
+        },
+        'intraday-flow': {
+            label: '🌊 大盘与资金',
+            items: [
+                { id: 'workbench', label: 'A股大看板' },
+                { id: 'intraday-flow', label: '盘中资金轮动' }
+            ]
+        },
+        trading: {
+            label: '📊 复盘与验证',
+            items: [
+                { id: 'trading', label: '统一模拟盘与复盘' },
+                { id: 'planb-auction', label: 'Plan B 竞价对照' },
+                { id: 'strategy-center', label: '策略灵不灵' },
+                { id: 'frozen-forward', label: '2027 冻结组合' }
+            ]
+        },
+        'planb-auction': {
+            label: '📊 复盘与验证',
+            items: [
+                { id: 'trading', label: '统一模拟盘与复盘' },
+                { id: 'planb-auction', label: 'Plan B 竞价对照' },
+                { id: 'strategy-center', label: '策略灵不灵' },
+                { id: 'frozen-forward', label: '2027 冻结组合' }
+            ]
+        },
+        'strategy-center': {
+            label: '📊 复盘与验证',
+            items: [
+                { id: 'trading', label: '统一模拟盘与复盘' },
+                { id: 'planb-auction', label: 'Plan B 竞价对照' },
+                { id: 'strategy-center', label: '策略灵不灵' },
+                { id: 'frozen-forward', label: '2027 冻结组合' }
+            ]
+        },
+        'frozen-forward': {
+            label: '📊 复盘与验证',
+            items: [
+                { id: 'trading', label: '统一模拟盘与复盘' },
+                { id: 'planb-auction', label: 'Plan B 竞价对照' },
+                { id: 'strategy-center', label: '策略灵不灵' },
+                { id: 'frozen-forward', label: '2027 冻结组合' }
+            ]
+        }
+    };
+    var HIDDEN_SUBTAB_IDS = { 'my-cockpit': true, portfolio: true };
 
     var WORKSPACES = [
         {
@@ -32,7 +82,7 @@
             label: '今日驾驶舱',
             icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="5" rx="2"/><rect x="13" y="10" width="8" height="11" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/></svg>',
             items: [
-                { id: 'my-cockpit', label: '🎯 我的实战交易台', keep: true, keywords: '实战 交易台 三战法 龙头 低吸 持仓 预警 秒诊 竞价' },
+                { id: 'my-cockpit', label: '今日交易', keep: true, keywords: '今日交易 实战 交易台 龙头 低吸 持仓 预警 秒诊 竞价 5万' },
                 { id: 'workbench', label: 'A股大看板', keep: true, keywords: '首页 总览 看板 日历 更新时间流' },
                 { id: 'intraday-flow', label: '盘中资金轮动', keep: true, keywords: '资金 分时 板块 轮动 脉冲 接力' },
                 { id: 'market-overview', label: '行情概览', keywords: '行情概览 指数 涨跌分布 情绪 涨停梯队 持仓风险 我的策略票池 做T预警' },
@@ -196,8 +246,8 @@
     }
 
     var currentMode = 'modern';
-    var activeTabId = 'workbench';
-    var activeCanonicalId = 'workbench';
+    var activeTabId = 'my-cockpit';
+    var activeCanonicalId = 'my-cockpit';
     var cmdSelectedIndex = 0;
     var cmdVisibleItems = [];
     var booted = false;
@@ -301,9 +351,9 @@
         var activeWs = findWorkspaceForTab(activeCanonicalId);
         var html = '' +
             '<div class="modern-rail-head">' +
-                '<button type="button" class="modern-brand" onclick="ProBigAUiShell.navigate(\'workbench\')" aria-label="返回A股大看板">' +
+                '<button type="button" class="modern-brand" onclick="ProBigAUiShell.navigate(\'my-cockpit\')" aria-label="返回今日交易">' +
                     '<span class="modern-brand-mark">PB</span>' +
-                    '<span class="modern-brand-text"><strong>ProBigA</strong><span>投研与模拟工作台</span></span>' +
+                    '<span class="modern-brand-text"><strong>ProBigA</strong><span>5万纯股实战台</span></span>' +
                 '</button>' +
             '</div>' +
             '<div class="modern-rail-search">' +
@@ -312,10 +362,12 @@
                 '</button>' +
             '</div>' +
             '<div class="modern-rail-scroll">' +
-                '<div class="modern-rail-section-label">核心实战（6页直达）</div>' +
+                '<div class="modern-rail-section-label">核心实战（4页直达）</div>' +
                 '<div class="modern-pin-list">';
         PINNED_ITEMS.forEach(function (pin) {
-            var isCurrent = activeCanonicalId === pin.id;
+            var isCurrent = Array.isArray(pin.matchTabs)
+                ? pin.matchTabs.indexOf(activeCanonicalId) !== -1
+                : activeCanonicalId === pin.id;
             html += '<button type="button" class="modern-pin-btn' + (isCurrent ? ' active' : '') + '" data-modern-pin="' + esc(pin.id) + '" onclick="ProBigAUiShell.navigate(\'' + esc(pin.id) + '\')">' +
                 '<span>' + esc(pin.label) + '</span>' +
                 '<span class="modern-pin-badge">' + esc(pin.badge) + '</span>' +
@@ -328,7 +380,7 @@
         html += '</div>' +
             '<div style="margin-top:12px;border-top:1px solid rgba(148,163,184,0.18);padding-top:10px">' +
             '<button type="button" id="modernMoreWsToggle" onclick="ProBigAUiShell.toggleMoreWorkspaces()" style="width:100%;display:flex;justify-content:space-between;align-items:center;padding:6px 8px;border:none;border-radius:8px;background:rgba(148,163,184,0.1);color:#94a3b8;font-size:11.5px;font-weight:700;cursor:pointer">' +
-                '<span>📂 更多历史/研究/运维页</span><span>' + (moreOpen ? '▾' : '▸') + '</span>' +
+                '<span>🔬 研究与系统后台</span><span>' + (moreOpen ? '▾' : '▸') + '</span>' +
             '</button>' +
             '<div class="modern-ws-list" id="modernMoreWsList" style="margin-top:6px;' + (moreOpen ? '' : 'display:none') + '">';
         WORKSPACES.forEach(function (ws) {
@@ -344,7 +396,7 @@
             '<div class="modern-rail-foot">' +
                 '<div class="modern-safety-pill">' +
                     '<span class="modern-safety-dot" aria-hidden="true"></span>' +
-                    '<div><strong>单人实战极简模式</strong><span>国金实盘总控在「实战交易台」</span></div>' +
+                    '<div><strong>V2 极简实战模式</strong><span>绝不自动下单 · ⌘K 随时搜全站</span></div>' +
                 '</div>' +
             '</div>';
         rail.innerHTML = html;
@@ -354,6 +406,26 @@
         if (typeof document === 'undefined') return;
         var bar = document.getElementById('modernSubTabs');
         if (!bar) return;
+        if (HIDDEN_SUBTAB_IDS[activeCanonicalId]) {
+            bar.style.display = 'none';
+            bar.innerHTML = '';
+            return;
+        }
+        var fg = FOREGROUND_SUBTAB_GROUPS[activeCanonicalId];
+        if (fg) {
+            bar.style.display = '';
+            var fgHtml = '<span class="modern-subtab-ws">' + esc(fg.label) + '</span><div class="modern-subtab-list" role="tablist">';
+            fg.items.forEach(function (item) {
+                var isCurrent = item.id === activeCanonicalId;
+                fgHtml += '<button type="button" role="tab" aria-selected="' + (isCurrent ? 'true' : 'false') + '" class="modern-subtab-btn' + (isCurrent ? ' active' : '') + '" data-modern-subtab="' + esc(item.id) + '" onclick="ProBigAUiShell.navigate(\'' + esc(item.id) + '\')">' +
+                    '<span>' + esc(item.label) + '</span>' +
+                    '</button>';
+            });
+            fgHtml += '</div>';
+            bar.innerHTML = fgHtml;
+            return;
+        }
+        bar.style.display = '';
         var activeWs = findWorkspaceForTab(activeCanonicalId);
         var html = '<span class="modern-subtab-ws">' + esc(activeWs.label) + '</span><div class="modern-subtab-list" role="tablist">';
         activeWs.items.forEach(function (item) {
@@ -518,6 +590,7 @@
             renderModernSubTabs();
         }
         renderViewTabs();
+        renderRecentTabs();
         refreshTitle(activeTabId);
         if (typeof window !== 'undefined' && typeof Event === 'function') {
             try { window.dispatchEvent(new Event('resize')); } catch (e) {}
@@ -615,7 +688,7 @@
         var bar = document.getElementById('recentTabsBar');
         if (!bar) return;
         ensureRecentTabsStyle();
-        if (!recentTabs.length) {
+        if (currentMode === 'modern' || !recentTabs.length) {
             bar.style.display = 'none';
             if (document.body) document.body.classList.remove('has-recent-tabs');
             if (document.documentElement) document.documentElement.style.setProperty('--recent-tabs-h', '0px');
@@ -679,7 +752,7 @@
         if (!list) return;
         var willOpen = list.style.display === 'none';
         list.style.display = willOpen ? '' : 'none';
-        if (btn) btn.innerHTML = '<span>📂 更多历史/研究/运维页</span><span>' + (willOpen ? '▾' : '▸') + '</span>';
+        if (btn) btn.innerHTML = '<span>🔬 研究与系统后台</span><span>' + (willOpen ? '▾' : '▸') + '</span>';
         try {
             if (typeof localStorage !== 'undefined' && localStorage) {
                 localStorage.setItem(MORE_WS_STORAGE_KEY, willOpen ? '1' : '0');

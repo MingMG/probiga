@@ -2374,10 +2374,13 @@ def strategy_center_zhukuang_funnel(
 @router.get("/strategy-center/solo-cockpit")
 def strategy_center_solo_cockpit(
     trade_date: str | None = Query(default=None),
+    mode: str = Query(default="full"),
 ):
     try:
-        from server.engine.solo_cockpit import build_solo_cockpit
+        from server.engine.solo_cockpit import build_solo_cockpit, build_solo_cockpit_fast
 
+        if str(mode or "").strip().lower() == "fast":
+            return build_solo_cockpit_fast(get_engine(), requested_date=trade_date)
         return build_solo_cockpit(get_engine(), requested_date=trade_date)
     except Exception as exc:
         return _safe_read_degraded(

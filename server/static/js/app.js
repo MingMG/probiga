@@ -67,6 +67,7 @@
         var previousTab = ACTIVE_TAB;
         ACTIVE_TAB = String(tabId || '');
         window._activeTab = ACTIVE_TAB;
+        if (previousTab === 'my-cockpit' && ACTIVE_TAB !== 'my-cockpit' && window.SoloCockpit && typeof window.SoloCockpit.stop === 'function') window.SoloCockpit.stop();
         if ((previousTab === 'workbench' || previousTab === 'market-overview') && ACTIVE_TAB !== previousTab && window.MarketHome) window.MarketHome.stop();
         if (previousTab === 'intraday-flow' && ACTIVE_TAB !== 'intraday-flow' && window.IntradayFlowRotation) window.IntradayFlowRotation.stop();
         if (previousTab === 'market-context' && ACTIVE_TAB !== 'market-context' && window.MarketWorkbench) window.MarketWorkbench.stop();
@@ -8027,6 +8028,10 @@
                     '</section>';
             }
 
+            h += '<details id="scTradingBacktestWrap" style="margin-top:14px;padding:12px 14px;border-radius:12px;background:#fff;border:1px solid #e2e8f0">' +
+                '<summary style="cursor:pointer;font-weight:700;color:#334155;font-size:13.5px;user-select:none">📚 5 万元历史回放与压力研究（已从「今日交易」迁移至此 · 点击按需展开）</summary>' +
+                '<div id="scTradingBacktestMount" style="margin-top:10px;font-size:12.5px;color:#64748b">点击展开加载历史回放报告…</div></details>';
+
             h += '<details style="margin-top:14px;padding:8px 12px;border-radius:8px;background:#f8fafc;border:1px dashed #e2e8f0;font-size:11.5px;color:#94a3b8">' +
                 '<summary style="cursor:pointer;color:#64748b;user-select:none">历史归档模拟盘入口（仅后台留档对照，不参与主票池）</summary>' +
                 '<div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:8px;padding-top:6px;border-top:1px solid #e2e8f0">' +
@@ -8037,7 +8042,22 @@
                 '<a href="javascript:void(0)" onclick="switchTab(\'zhukuang-funnel\')" style="color:#64748b;text-decoration:underline">竹筐30天盲选跟踪</a>' +
                 '</div></details></div>';
             container.innerHTML = h;
-            setStatus('统一模拟盘已更新');
+            var btWrap = container.querySelector('#scTradingBacktestWrap');
+            var btMount = container.querySelector('#scTradingBacktestMount');
+            if (btWrap && btMount) {
+                var btRendered = false;
+                btWrap.addEventListener('toggle', function () {
+                    if (!btWrap.open || btRendered) return;
+                    btRendered = true;
+                    if (window.SoloCockpit && typeof window.SoloCockpit.renderBacktestCardHtml === 'function' && data.backtest_scorecard) {
+                        btMount.innerHTML = window.SoloCockpit.renderBacktestCardHtml(data.backtest_scorecard);
+                    } else if (window.SoloCockpit && typeof window.SoloCockpit.mountBacktestScorecard === 'function') {
+                        btMount.innerHTML = '';
+                        window.SoloCockpit.mountBacktestScorecard(btMount);
+                    }
+                });
+            }
+            setStatus('复盘与验证已更新');
         }).catch(function (err) {
             container.innerHTML = '<div class="loading" style="color:#b91c1c">统一模拟盘加载失败：' + escHtml((err && err.message) || err) + '</div>';
             setStatus('统一模拟盘加载失败', true);
@@ -8053,7 +8073,11 @@
         'my-cockpit': function (d, c) {
             return window.SoloCockpit.load(d, c, {
                 status: setStatus,
-                openChart: function (code) { if (typeof window.openStockDetail === 'function') window.openStockDetail(code); }
+                openChart: function (code, name) {
+                    if (typeof window.openKlineModal === 'function') window.openKlineModal(code, name || code);
+                    else if (typeof window.openStockDetail === 'function') window.openStockDetail(code);
+                },
+                openDetail: function (code) { if (typeof window.openStockDetail === 'function') window.openStockDetail(code); }
             });
         },
         'zhukuang-funnel': function (d, c) {
@@ -9670,6 +9694,7 @@
     /* ===== 功能导航 ===== */
     var APP_NAV = [
         {id:'desk', group:'今日工作台', items:[
+            {id:'my-cockpit', icon:'🎯', label:'今日交易'},
             {id:'early-briefing', icon:'🌅', label:'盘前早报'},
             {id:'review', icon:'📋', label:'每日复盘'},
             {id:'intraday-flow', icon:'🌊', label:'盘中资金轮动'},
@@ -15577,7 +15602,7 @@
     }
 
     window.addEventListener('popstate', function() {
-        var tab = routeTabFromLocation() || 'workbench';
+        var tab = routeTabFromLocation() || 'my-cockpit';
         var routeDate = normalizedTradingRouteDate(routeDecisionDateFromLocation(), tab);
         var picker = el('datePicker');
         if (picker) picker.value = routeDate || (MARKET_CLOCK || {}).ui_trade_date || localDateString(new Date());
@@ -15605,7 +15630,7 @@
         var today = localDateString(new Date());
         el('datePicker').value = today;
         var routeTab = routeTabFromLocation();
-        var initialTab = routeTab || 'workbench';
+        var initialTab = routeTab || 'my-cockpit';
         renderSidebar(APP_NAV, initialTab);
         loadMarketClock().then(function () {
             var routeDate = normalizedTradingRouteDate(routeDecisionDateFromLocation(), initialTab);
